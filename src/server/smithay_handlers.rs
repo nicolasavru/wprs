@@ -59,6 +59,7 @@ use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_data_device_manager::DndAction;
 use smithay::reexports::wayland_server::protocol::wl_output;
 use smithay::reexports::wayland_server::protocol::wl_seat;
+use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Client;
@@ -402,14 +403,15 @@ impl XdgShellHandler for WprsServerState {
             }
 
             let surface_state_to_send = surface_state.clone_without_buffer();
+            let client = surface_state_to_send.client;
+            let surface = surface_state_to_send.id;
             self.serializer
                 .writer()
-                .send(SendType::Object(Request::Surface(log_and_return!(
-                    SurfaceRequest::new(
-                        surface,
-                        SurfaceRequestPayload::Commit(surface_state_to_send),
-                    )
-                ))));
+                .send(SendType::Object(Request::Surface(SurfaceRequest {
+                    client,
+                    surface,
+                    payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                })));
         });
     }
 
@@ -861,11 +863,21 @@ pub fn commit_impl(
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
     match &surface_attributes.buffer {
         Some(SmithayBufferAssignment::NewBuffer(buffer)) if !skip_buffer => {
-            compositor_utils::with_buffer_contents(buffer, |data, spec| {
+            match compositor_utils::with_buffer_contents(buffer, |data, spec| {
                 surface_state.set_buffer(&spec, data, &mut state.compressor)
-            })
-            .location(loc!())?
-            .location(loc!())?;
+            }) {
+                Ok(Ok(())) => {},
+                Ok(Err(err)) => {
+                    buffer.post_error(wl_shm::Error::InvalidStride, err.root_cause().to_string());
+                    buffer.release();
+                    surface_attributes.buffer = None;
+                    return Err(err).location(loc!());
+                },
+                Err(err) => {
+                    surface_attributes.buffer = None;
+                    return Err(err).location(loc!());
+                },
+            }
 
             let raw_buffer_to_send = surface_state_to_send
                 .update_with_external_buffer(&surface_state.buffer)
@@ -908,16 +920,16 @@ pub fn commit_impl(
     );
     surface_state_to_send.damage = Some(damage);
 
+    let client = surface_state_to_send.client;
+    let surface = surface_state_to_send.id;
     state
         .serializer
         .writer()
-        .send(SendType::Object(Request::Surface(
-            SurfaceRequest::new(
-                surface,
-                SurfaceRequestPayload::Commit(surface_state_to_send),
-            )
-            .location(loc!())?,
-        )));
+        .send(SendType::Object(Request::Surface(SurfaceRequest {
+            client,
+            surface,
+            payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+        })));
     Ok(true)
 }
 
@@ -1255,3 +1267,404 @@ impl PointerConstraintsHandler for WprsServerState {}
 impl OutputHandler for WprsServerState {}
 
 smithay::delegate_dispatch2!(WprsServerState);
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use crossbeam_channel::Receiver;
+    use nix::fcntl;
+    use nix::fcntl::FcntlArg;
+    use nix::fcntl::SealFlag;
+    use nix::sys::memfd;
+    use nix::sys::memfd::MFdFlags;
+    use nix::unistd;
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+    use smithay::wayland::shm::BufferAccessError;
+    use smithay_client_toolkit::reexports::client::Connection;
+    use smithay_client_toolkit::reexports::client::Dispatch;
+    use smithay_client_toolkit::reexports::client::EventQueue;
+    use smithay_client_toolkit::reexports::client::QueueHandle;
+    use smithay_client_toolkit::reexports::client::backend::WaylandError;
+    use smithay_client_toolkit::reexports::client::delegate_noop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_buffer as client_wl_buffer;
+    use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+    use smithay_client_toolkit::reexports::client::protocol::wl_compositor;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm as client_wl_shm;
+    use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool;
+    use smithay_client_toolkit::reexports::client::protocol::wl_surface as client_wl_surface;
+
+    use super::*;
+    use crate::serialization::Serializer;
+
+    #[derive(Default)]
+    struct ShmTestClient {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<client_wl_shm::WlShm>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for ShmTestClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            else {
+                return;
+            };
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                },
+                "wl_shm" => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                _ => {},
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for ShmTestClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    delegate_noop!(ShmTestClient: ignore wl_compositor::WlCompositor);
+    delegate_noop!(ShmTestClient: ignore client_wl_surface::WlSurface);
+    delegate_noop!(ShmTestClient: ignore client_wl_shm::WlShm);
+    delegate_noop!(ShmTestClient: ignore wl_shm_pool::WlShmPool);
+    delegate_noop!(ShmTestClient: ignore client_wl_buffer::WlBuffer);
+
+    struct ConnectedShmClient {
+        conn: Connection,
+        queue: EventQueue<ShmTestClient>,
+        qh: QueueHandle<ShmTestClient>,
+        _registry: wl_registry::WlRegistry,
+        data: ShmTestClient,
+    }
+
+    impl ConnectedShmClient {
+        fn compositor(&self) -> &wl_compositor::WlCompositor {
+            self.data.compositor.as_ref().unwrap()
+        }
+
+        fn shm(&self) -> &client_wl_shm::WlShm {
+            self.data.shm.as_ref().unwrap()
+        }
+    }
+
+    struct ShmTestHarness {
+        display: Display<WprsServerState>,
+        _event_loop: EventLoop<'static, WprsServerState>,
+        state: WprsServerState,
+        rx: Receiver<SendType<Request>>,
+    }
+
+    impl ShmTestHarness {
+        fn new() -> Self {
+            let display: Display<WprsServerState> = Display::new().unwrap();
+            let event_loop: EventLoop<'static, WprsServerState> = EventLoop::try_new().unwrap();
+            let (mut serializer, rx) = Serializer::new_test();
+            serializer.set_other_end_connected(true);
+            let state = WprsServerState::new(
+                display.handle(),
+                event_loop.handle(),
+                serializer,
+                true,
+                Duration::from_millis(16),
+                false,
+            );
+            Self {
+                display,
+                _event_loop: event_loop,
+                state,
+                rx,
+            }
+        }
+
+        fn connect_client(&mut self) -> ConnectedShmClient {
+            let (srv, cli) = UnixStream::pair().unwrap();
+            let writer = self.state.serializer.writer().into_inner();
+            self.display
+                .handle()
+                .insert_client(srv, Arc::new(ClientState::new(writer)))
+                .unwrap();
+            let conn = Connection::from_socket(cli).unwrap();
+            let queue: EventQueue<ShmTestClient> = conn.new_event_queue();
+            let qh = queue.handle();
+            let registry = conn.display().get_registry(&qh, ());
+            let mut connected = ConnectedShmClient {
+                conn,
+                queue,
+                qh,
+                _registry: registry,
+                data: ShmTestClient::default(),
+            };
+            self.roundtrip(&mut connected);
+            connected
+        }
+
+        fn pump_server(&mut self) {
+            self.display.dispatch_clients(&mut self.state).unwrap();
+            self.display.flush_clients().unwrap();
+        }
+
+        fn roundtrip(&mut self, cli: &mut ConnectedShmClient) {
+            let done = Arc::new(AtomicBool::new(false));
+            let _cb = cli.conn.display().sync(&cli.qh, Arc::clone(&done));
+            cli.conn.flush().unwrap();
+            self.pump_server();
+            for _ in 0..64 {
+                if let Some(guard) = cli.conn.prepare_read() {
+                    match guard.read() {
+                        Ok(_) => {},
+                        Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {},
+                        Err(err) => panic!("Wayland read failed during roundtrip: {err}."),
+                    }
+                }
+                cli.queue.dispatch_pending(&mut cli.data).unwrap();
+                self.pump_server();
+                if done.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+            panic!("Roundtrip did not complete within 64 iterations.");
+        }
+
+        fn sole_surface(&self) -> WlSurface {
+            assert_eq!(self.state.object_map.len(), 1);
+            let obj_id = self.state.object_map.values().next().unwrap().clone();
+            WlSurface::from_id(&self.display.handle(), obj_id).unwrap()
+        }
+    }
+
+    fn create_memfd(size: usize, allow_sealing: bool) -> OwnedFd {
+        let mut flags = MFdFlags::MFD_CLOEXEC;
+        if allow_sealing {
+            flags |= MFdFlags::MFD_ALLOW_SEALING;
+        }
+        let fd = memfd::memfd_create(c"wprs-shm-test", flags).unwrap();
+        unistd::ftruncate(&fd, size as i64).unwrap();
+        fd
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn commit_impl_posts_invalid_stride_and_clears_buffer_on_unaligned_shm_stride() {
+        let mut harness = ShmTestHarness::new();
+
+        // Direct `commit` call verifies `commit_impl` clears `surface_attributes.buffer`
+        // itself while the surface is still alive (before disconnect cleanup runs),
+        // and queues `wl_shm::Error::InvalidStride` on `wl_buffer`.
+        let mut cli = harness.connect_client();
+        let surface = cli.compositor().create_surface(&cli.qh, ());
+        surface.commit();
+        harness.roundtrip(&mut cli);
+        let _ = harness.rx.try_iter().count();
+        let server_surface = harness.sole_surface();
+
+        let fd = create_memfd(4096, false);
+        let pool = cli.shm().create_pool(fd.as_fd(), 4096, &cli.qh, ());
+        let bad_buf = pool.create_buffer(0, 1, 1, 5, client_wl_shm::Format::Xrgb8888, &cli.qh, ());
+        surface.attach(Some(&bad_buf), 0, 0);
+        harness.roundtrip(&mut cli);
+        compositor::with_states(&server_surface, |data| {
+            let mut guard = data.cached_state.get::<SurfaceAttributes>();
+            let pending_buf = guard.pending().buffer.take();
+            assert!(matches!(
+                pending_buf,
+                Some(SmithayBufferAssignment::NewBuffer(_))
+            ));
+            guard.current().buffer = pending_buf;
+        });
+
+        let err = commit(&server_surface, &mut harness.state, false, false)
+            .expect_err("unaligned stride must return Err");
+        assert!(
+            err.root_cause().to_string().contains("not a multiple of 4"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            server_surface.is_alive(),
+            "surface must still be alive so buffer clearing is verified before disconnect cleanup"
+        );
+        let buffer_cleared = compositor::with_states(&server_surface, |data| {
+            data.cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .buffer
+                .is_none()
+        });
+        assert!(
+            buffer_cleared,
+            "rejected unaligned-stride buffer must not remain wedged in surface_attributes.buffer"
+        );
+        let emitted: Vec<_> = harness.rx.try_iter().collect();
+        assert!(
+            matches!(
+                emitted.as_slice(),
+                [SendType::Object(Request::ClientDisconnected(_))]
+            ),
+            "rejected unaligned-stride commit must emit only ClientDisconnected (no RawBuffer/Commit): {emitted:?}"
+        );
+
+        harness.display.flush_clients().unwrap();
+        if let Some(guard) = cli.conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = cli.queue.dispatch_pending(&mut cli.data);
+        let proto_err = cli
+            .conn
+            .protocol_error()
+            .expect("client must receive wl_shm::Error::InvalidStride protocol error");
+        assert_eq!(proto_err.code, client_wl_shm::Error::InvalidStride as u32);
+        assert_eq!(proto_err.object_interface, "wl_buffer");
+        assert!(
+            proto_err.message.contains("not a multiple of 4"),
+            "unexpected protocol error message: {}",
+            proto_err.message
+        );
+
+        // Full Wayland wire commit path also delivers `wl_shm::Error::InvalidStride`
+        // without forwarding any RawBuffer or Commit messages.
+        let mut wire_cli = harness.connect_client();
+        let _ = harness.rx.try_iter().count();
+        let wire_fd = create_memfd(4096, false);
+        let wire_pool = wire_cli
+            .shm()
+            .create_pool(wire_fd.as_fd(), 4096, &wire_cli.qh, ());
+        let wire_bad_buf = wire_pool.create_buffer(
+            0,
+            1,
+            1,
+            5,
+            client_wl_shm::Format::Xrgb8888,
+            &wire_cli.qh,
+            (),
+        );
+        let wire_surface = wire_cli.compositor().create_surface(&wire_cli.qh, ());
+        wire_surface.attach(Some(&wire_bad_buf), 0, 0);
+        wire_surface.commit();
+        wire_cli.conn.flush().unwrap();
+
+        harness.pump_server();
+        let emitted: Vec<_> = harness.rx.try_iter().collect();
+        assert!(
+            !emitted.iter().any(|msg| matches!(
+                msg,
+                SendType::RawBuffer(_)
+                    | SendType::Object(Request::Surface(SurfaceRequest {
+                        payload: SurfaceRequestPayload::Commit(_),
+                        ..
+                    }))
+            )),
+            "rejected wire commit must not emit RawBuffer or Commit messages: {emitted:?}"
+        );
+        if let Some(guard) = wire_cli.conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = wire_cli.queue.dispatch_pending(&mut wire_cli.data);
+        let wire_err = wire_cli
+            .conn
+            .protocol_error()
+            .expect("wire client must receive wl_shm::Error::InvalidStride protocol error");
+        assert_eq!(wire_err.code, client_wl_shm::Error::InvalidStride as u32);
+        assert_eq!(wire_err.object_interface, "wl_buffer");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn commit_impl_clears_buffer_without_panicking_on_bad_map() {
+        let mut harness = ShmTestHarness::new();
+        let mut cli = harness.connect_client();
+
+        let surface = cli.compositor().create_surface(&cli.qh, ());
+        surface.commit();
+        harness.roundtrip(&mut cli);
+        let _ = harness.rx.try_iter().count();
+        let server_surface = harness.sole_surface();
+
+        let fd = create_memfd(4096, true);
+        let pool = cli.shm().create_pool(fd.as_fd(), 4096, &cli.qh, ());
+        let buf = pool.create_buffer(0, 1, 1, 4, client_wl_shm::Format::Xrgb8888, &cli.qh, ());
+        surface.attach(Some(&buf), 0, 0);
+        harness.roundtrip(&mut cli);
+        let pending_buf = compositor::with_states(&server_surface, |data| {
+            data.cached_state
+                .get::<SurfaceAttributes>()
+                .pending()
+                .buffer
+                .take()
+        });
+        assert!(
+            matches!(pending_buf, Some(SmithayBufferAssignment::NewBuffer(_))),
+            "expected attached wl_buffer in pending surface attributes"
+        );
+
+        fcntl::fcntl(&fd, FcntlArg::F_ADD_SEALS(SealFlag::F_SEAL_FUTURE_WRITE)).unwrap();
+        pool.resize(8192);
+        cli.conn.flush().unwrap();
+        harness
+            .display
+            .dispatch_clients(&mut harness.state)
+            .unwrap();
+        let _ = harness.rx.try_iter().count();
+
+        compositor::with_states(&server_surface, |data| {
+            data.cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .buffer = pending_buf;
+        });
+        let err = commit(&server_surface, &mut harness.state, false, false)
+            .expect_err("commit with nullified shm pool map must return Err(BadMap)");
+        assert!(
+            err.chain().any(|cause| matches!(
+                cause.downcast_ref::<BufferAccessError>(),
+                Some(BufferAccessError::BadMap)
+            )),
+            "expected BufferAccessError::BadMap in error chain, got: {err:#}"
+        );
+
+        let buffer_cleared = compositor::with_states(&server_surface, |data| {
+            data.cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .buffer
+                .is_none()
+        });
+        assert!(
+            buffer_cleared,
+            "BadMap commit must clear surface_attributes.buffer without panicking"
+        );
+        assert!(
+            harness.rx.try_iter().next().is_none(),
+            "BadMap commit must not emit RawBuffer or Commit messages"
+        );
+    }
+}
