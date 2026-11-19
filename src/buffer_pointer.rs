@@ -17,7 +17,6 @@ use std::iter::FusedIterator;
 use std::marker::PhantomData;
 use std::mem;
 use std::mem::MaybeUninit;
-use std::ops::Range;
 
 use crate::utils;
 use crate::utils::AssertN;
@@ -147,18 +146,18 @@ impl<'a, T: 'a + Copy> BufferPointer<'a, T> {
         unsafe { KnownSizeBufferPointer::new_impl(self.ptr, self.lifetime) }
     }
 
-    fn as_ptr_range(&self) -> Range<*const T> {
-        // SAFETY: precondition for BufferPointer::new requires self.ptr to be valid
-        // for reads of self.len elements.
-        self.ptr..unsafe { self.ptr.add(self.len) }
-    }
-
     /// # Panics
     /// If `dst.len() < self.len()` or if `dst` overlaps with `self`.
     pub fn copy_to_nonoverlapping(self, dst: &mut [T]) {
         assert!(dst.len() >= self.len());
-        assert!(!self.as_ptr_range().contains(&dst.as_ptr()));
-        assert!(!dst.as_ptr_range().contains(&self.ptr));
+        let src_start = self.ptr().addr();
+        let src_end = src_start + self.len() * mem::size_of::<T>();
+        let dst_start = dst.as_ptr().addr();
+        let dst_end = dst_start + mem::size_of_val(dst);
+        assert!(
+            self.is_empty() || src_end <= dst_start || dst_end <= src_start,
+            "BufferPointer::copy_to_nonoverlapping ranges overlap"
+        );
 
         // SAFETY: precondition for BufferPointer::new requires self.ptr to be
         // valid for reads of self.len elements and we verified that dst.len()
@@ -170,11 +169,9 @@ impl<'a, T: 'a + Copy> BufferPointer<'a, T> {
     }
 }
 
-// SAFETY: pointers are unsafe when they are dereferenced, not created, so it
-// makes no sense for pointers to not be Send, but that can't be changed at this
-// point for backward compatibility reasons. See
-// https://doc.rust-lang.org/nomicon/send-and-sync.html.
-unsafe impl<'a, T: 'a + Copy> Send for BufferPointer<'a, T> {}
+// SAFETY: `BufferPointer` provides read-only copy access to `T` values across
+// threads, requiring `T: Send + Sync` in addition to `Copy`.
+unsafe impl<'a, T: 'a + Copy + Send + Sync> Send for BufferPointer<'a, T> {}
 
 impl<'a, T: 'a + Copy> IntoIterator for &'a BufferPointer<'a, T> {
     type Item = T;
@@ -212,7 +209,8 @@ impl<T: Copy> Iterator for BufferPointerIter<'_, T> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.ptr.len, Some(self.ptr.len))
+        let rem = self.ptr.len - self.idx;
+        (rem, Some(rem))
     }
 }
 
@@ -263,14 +261,13 @@ impl<T: Copy> FusedIterator for Chunks<'_, T> {}
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ArrayChunks<'a, T: 'a + Copy, const N: usize> {
     ptr: BufferPointer<'a, T>,
-    rem: Option<BufferPointer<'a, T>>,
 }
 
 impl<'a, T: 'a + Copy, const N: usize> ArrayChunks<'a, T, N> {
     #[inline]
     fn new(ptr: BufferPointer<'a, T>) -> Self {
         _ = AssertN::<N>::NE_0;
-        Self { ptr, rem: None }
+        Self { ptr }
     }
 }
 
@@ -280,7 +277,6 @@ impl<'a, T: 'a + Copy, const N: usize> Iterator for ArrayChunks<'a, T, N> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.ptr.len < N {
-            self.rem = Some(self.ptr);
             None
         } else {
             let (fst, snd) = self.ptr.split_at(N);
@@ -291,7 +287,7 @@ impl<'a, T: 'a + Copy, const N: usize> Iterator for ArrayChunks<'a, T, N> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = utils::n_chunks(self.ptr.len, N);
+        let n = self.ptr.len / N;
         (n, Some(n))
     }
 }
@@ -352,8 +348,16 @@ impl<'a, T: 'a + Copy, const N: usize> KnownSizeBufferPointer<'a, T, N> {
         self.len() == 0
     }
 
-    pub fn get(&self, i: usize) -> &T {
-        unsafe { &*self.ptr.add(i) }
+    /// Reads and returns element `i` by value without creating a Rust
+    /// reference into potentially shared memory.
+    ///
+    /// # Panics
+    /// If `i >= N`.
+    #[inline]
+    pub fn get(&self, i: usize) -> T {
+        assert!(i < N);
+        // SAFETY: `self.ptr` is valid for reads of `N` elements and `i < N`.
+        unsafe { self.ptr.add(i).read() }
     }
 
     pub fn copy_to_array(self) -> [T; N] {
@@ -407,8 +411,13 @@ impl<'a, T: 'a + Copy, const N: usize> KnownSizeBufferPointer<'a, T, N> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::ptr;
     use std::slice;
+    use std::sync::MutexGuard;
+
+    use static_assertions::assert_impl_all;
+    use static_assertions::assert_not_impl_any;
 
     use super::*;
 
@@ -546,6 +555,49 @@ mod tests {
         let a_bufptr = unsafe { BufferPointer::new(&a_ptr, a.len() - 1) };
 
         a_bufptr.copy_to_nonoverlapping(&mut a);
+    }
+
+    assert_impl_all!(BufferPointer<'static, u32>: Send);
+
+    // Witness types independently pinning both `+ Sync` and `+ Send` bounds.
+    assert_impl_all!(PhantomData<Cell<u8>>: Send);
+    assert_not_impl_any!(BufferPointer<'static, PhantomData<Cell<u8>>>: Send);
+
+    assert_impl_all!(PhantomData<MutexGuard<'static, ()>>: Sync);
+    assert_not_impl_any!(BufferPointer<'static, PhantomData<MutexGuard<'static, ()>>>: Send);
+
+    #[test]
+    fn test_copy_to_nonoverlapping_empty_inside_dst() {
+        let mut dst = [10u32, 20, 30, 40];
+        let dst_start = dst.as_ptr().addr();
+        let dst_end = dst_start + mem::size_of_val(&dst);
+        let empty_ptr = ptr::without_provenance::<u32>(dst_start + mem::size_of::<u32>());
+        assert!(dst_start < empty_ptr.addr() && empty_ptr.addr() < dst_end);
+
+        // SAFETY: `empty_ptr` is non-null and aligned for `u32`, which is valid
+        // for zero-element reads without requiring allocation provenance.
+        let src = unsafe { BufferPointer::new(&empty_ptr, 0) };
+        src.copy_to_nonoverlapping(&mut dst);
+        assert_eq!(dst, [10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn test_copy_to_nonoverlapping_adjacent_halves() {
+        let mut buf = [1u32, 2, 3, 4];
+        let (left, right) = buf.split_at_mut(2);
+        let left_ptr = left.as_ptr();
+        // SAFETY: `left` is a live initialized `[u32; 2]` slice disjoint from `right`.
+        let left_bp = unsafe { BufferPointer::new(&left_ptr, left.len()) };
+        left_bp.copy_to_nonoverlapping(right);
+        assert_eq!(buf, [1, 2, 1, 2]);
+
+        let mut buf = [1u32, 2, 3, 4];
+        let (left, right) = buf.split_at_mut(2);
+        let right_ptr = right.as_ptr();
+        // SAFETY: `right` is a live initialized `[u32; 2]` slice disjoint from `left`.
+        let right_bp = unsafe { BufferPointer::new(&right_ptr, right.len()) };
+        right_bp.copy_to_nonoverlapping(left);
+        assert_eq!(buf, [3, 4, 3, 4]);
     }
 
     #[test]
