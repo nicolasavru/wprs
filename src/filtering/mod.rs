@@ -4627,8 +4627,9 @@ fn plan_incremental_scan(
 ) -> Result<(Vec<ScanSubBand>, Vec<BaseScanEntry>, usize)> {
     let width = metadata.width as u32;
     let height = metadata.height as u32;
-    let regions: Vec<RowBand> = match bands {
-        None => vec![RowBand { y0: 0, y1: height }],
+    let full_band = [RowBand { y0: 0, y1: height }];
+    let regions: &[RowBand] = match bands {
+        None => &full_band,
         Some(bands) => {
             let mut prev_y1 = 0u32;
             for band in bands {
@@ -4641,7 +4642,7 @@ fn plan_incremental_scan(
                 }
                 prev_y1 = band.y1;
             }
-            bands.to_vec()
+            bands
         },
     };
 
@@ -4650,7 +4651,7 @@ fn plan_incremental_scan(
     let mut base_entries = Vec::new();
     let mut total_slots = 0usize;
 
-    for region in regions {
+    for &region in regions {
         let band_h = region.y1 - region.y0;
         if band_h < MIN_2D_BAND_HEIGHT {
             let max_strip_w = (TILE_PIXELS as u32 / band_h).max(1);
@@ -7235,9 +7236,12 @@ fn filter_and_compress_full_streaming_with_tier(
         return;
     }
 
-    let tile_rects: Vec<TileRect> = base_entries.into_iter().map(BaseScanEntry::rect).collect();
+    let tile_rects: Vec<TileRect> = base_entries
+        .iter()
+        .copied()
+        .map(BaseScanEntry::rect)
+        .collect();
     let n_tiles = tile_rects.len();
-    let rects_for_workers = tile_rects.clone();
     let shadow_rows = shadow_opt.as_deref_mut().map(|shadow| ShadowRows {
         base: shadow.raw_pixels_mut().as_mut_ptr(),
         stride,
@@ -7268,11 +7272,11 @@ fn filter_and_compress_full_streaming_with_tier(
             if tile_idx >= n_tiles {
                 break;
             }
-            let rect = rects_for_workers[tile_idx];
+            let rect = base_entries[tile_idx].rect();
             let shadow_ptr;
             let (encode_aos, meta) = if let Some(shadow) = &shadow_rows {
                 if disconnected {
-                    // SAFETY: `rects_for_workers` are pairwise disjoint and in-bounds,
+                    // SAFETY: `base_entries` are pairwise disjoint and in-bounds,
                     // and each `tile_idx` is claimed once.
                     unsafe {
                         copy_rect_to_shadow(data, shadow, stride, rect);
@@ -7280,7 +7284,7 @@ fn filter_and_compress_full_streaming_with_tier(
                     }
                     continue;
                 }
-                // SAFETY: `rects_for_workers` are pairwise disjoint and in-bounds,
+                // SAFETY: `base_entries` are pairwise disjoint and in-bounds,
                 // and each `tile_idx` is claimed once.
                 let scan_meta = unsafe {
                     let meta = if has_alpha {
@@ -7344,7 +7348,7 @@ fn filter_and_compress_full_streaming_with_tier(
     });
 
     if let Some(shadow) = shadow_opt {
-        // SAFETY: Every tile in `rects_for_workers` was copied into `shadow`
+        // SAFETY: Every tile in `base_entries` was copied into `shadow`
         // (even on early stream disconnect) and right-edge tiles zeroed
         // trailing row-stride padding, initializing all `byte_len` bytes.
         unsafe { shadow.raw_pixels_mut().set_len(byte_len) };
