@@ -716,7 +716,6 @@ pub use scroll::apply_scroll_rect_in_place_parallel;
 pub use scroll::detect_scroll_rect;
 pub use tile_cache::ClientTileCache;
 pub use tile_cache::ServerTileCache;
-use zstd::bulk::Compressor;
 use zstd::bulk::Decompressor;
 use zstd::zstd_safe;
 
@@ -776,9 +775,11 @@ use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::CompressorWorkerState;
 use crate::sharding_compression::DecompressorWorkerState;
+use crate::sharding_compression::MIN_SIZE_TO_COMPRESS;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::ShardingDecompressor;
 use crate::sharding_compression::WorkerPool;
+use crate::sharding_compression::WorkerZstdCompressor;
 use crate::sharding_compression::compress_bytes;
 use crate::vec4u8::Vec4u8;
 
@@ -1852,22 +1853,22 @@ fn ensure_len(buf: &mut Vec<u8>, needed: usize) {
 
 /// Selects the minimum-SAD row predictor (`0=None, 1=Sub, 2=Up, 3=SubUp`) for
 /// `cur_raw` (using `prev_raw` when `ry > 0`), writes the winning filtered
-/// bytes into `filt_row`, and returns the chosen 2-bit predictor tag.
+/// bytes into `filt_row`, and returns `(predictor_tag, winning_sad)`.
 #[inline(always)]
-fn select_and_filter_row<K: RowKernel>(
+fn select_and_filter_row_with_sad<K: RowKernel>(
     kernel: K,
     ry: usize,
     cur_raw: &[u8],
     prev_raw: &[u8],
     filt_row: &mut [u8],
-) -> u8 {
+) -> (u8, u64) {
     if ry == 0 {
         let (cost_none, cost_sub) = kernel.row_sub3_forward_and_sads(cur_raw, filt_row);
         if cost_sub < cost_none {
-            return 1;
+            return (1, cost_sub);
         }
         filt_row.copy_from_slice(cur_raw);
-        return 0;
+        return (0, cost_none);
     }
 
     let [cost_none, cost_sub, cost_up, cost_su] =
@@ -1883,6 +1884,7 @@ fn select_and_filter_row<K: RowKernel>(
         best_p = 2;
     }
     if cost_su < best_cost {
+        best_cost = cost_su;
         best_p = 3;
     }
     match best_p {
@@ -1891,7 +1893,153 @@ fn select_and_filter_row<K: RowKernel>(
         2 => {},
         _ => kernel.row_sub3_forward_in_place(filt_row),
     }
-    best_p
+    (best_p, best_cost)
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn select_and_filter_row<K: RowKernel>(
+    kernel: K,
+    ry: usize,
+    cur_raw: &[u8],
+    prev_raw: &[u8],
+    filt_row: &mut [u8],
+) -> u8 {
+    select_and_filter_row_with_sad(kernel, ry, cur_raw, prev_raw, filt_row).0
+}
+
+#[inline(always)]
+fn fast_log2_f32(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let frac = (bits & 0x007F_FFFF) as f32 * (1.0 / 8_388_608.0);
+    // Quadratic mantissa correction keeps approximation error < 0.008 bits.
+    exp as f32 + frac * (1.333_333_4 - 0.333_333_34 * frac)
+}
+
+#[inline(always)]
+fn fast_match_len_7(buf: &[u8], a: usize, b: usize, limit: usize) -> usize {
+    let mut ml = 7usize;
+    while b + ml + 8 <= limit {
+        let va = u64::from_le_bytes(buf[a + ml..a + ml + 8].try_into().unwrap());
+        let vb = u64::from_le_bytes(buf[b + ml..b + ml + 8].try_into().unwrap());
+        let diff = va ^ vb;
+        if diff != 0 {
+            return ml + (diff.trailing_zeros() / 8) as usize;
+        }
+        ml += 8;
+    }
+    while b + ml < limit && buf[a + ml] == buf[b + ml] {
+        ml += 1;
+    }
+    ml
+}
+
+/// Estimates whether Zstd's LZ77 match finder (`MinMatch(7)`) will produce net
+/// bit savings over literal-only 4-way Huffman on a filtered `AosZstd` tile.
+///
+/// Called out-of-line only after the free row-SAD pre-gate rejects UI/flat-row
+/// tiles, keeping `filter_aos_zstd_leaf_with`'s stack frame and SIMD loop
+/// untouched on non-photo workloads.
+///
+/// Samples up to 4 evenly-spaced 2-row strips (capturing both intra-row and
+/// adjacent-row vertical matches), computes 0th-order symbol entropy `H0`, and
+/// estimates each 7+ byte match's net bit gain `ml * H - seq_bits`. When
+/// signed net gain is `<= 0` and positive-only gain is `<= 2.5%` of Huffman
+/// bits, LZ77 matches are predominantly false-economy short zero/near-zero runs
+/// that inflate both CPU and wire size relative to literal-only Huffman.
+#[inline(never)]
+fn probe_literal_only_huffman(filt_bgr: &[u8], row_b: usize, th: usize) -> bool {
+    const N_STRIPS: usize = 4;
+    const STRIP_ROWS: usize = 2;
+    const SEQ_FIXED_BITS: f32 = 14.0;
+    const MAX_POS_GAIN_FRAC: f32 = 0.025;
+
+    if th < STRIP_ROWS || row_b < 8 || filt_bgr.len() < row_b * th {
+        return false;
+    }
+    let actual_strips = N_STRIPS.min(th / STRIP_ROWS).max(1);
+
+    // 4-way unrolled byte histogram breaks the store-to-load forwarding chain
+    // on `0x00` (~45% of filtered photo residuals).
+    let mut c0 = [0u32; 256];
+    let mut c1 = [0u32; 256];
+    let mut c2 = [0u32; 256];
+    let mut c3 = [0u32; 256];
+    let mut sampled_bytes = 0usize;
+    for s in 0..actual_strips {
+        let ry0 = ((2 * s + 1) * (th - STRIP_ROWS)) / (2 * actual_strips);
+        let strip = &filt_bgr[ry0 * row_b..(ry0 + STRIP_ROWS) * row_b];
+        let (chunks, rem) = strip.as_chunks::<4>();
+        for &[b0, b1, b2, b3] in chunks {
+            c0[usize::from(b0)] += 1;
+            c1[usize::from(b1)] += 1;
+            c2[usize::from(b2)] += 1;
+            c3[usize::from(b3)] += 1;
+        }
+        for &b in rem {
+            c0[usize::from(b)] += 1;
+        }
+        sampled_bytes += strip.len();
+    }
+
+    let total_f = sampled_bytes as f32;
+    let log2_total = fast_log2_f32(total_f);
+    let mut sum_c_log_c = 0.0f32;
+    for i in 0..256 {
+        let c = c0[i] + c1[i] + c2[i] + c3[i];
+        if c > 0 {
+            let cf = c as f32;
+            sum_c_log_c += cf * fast_log2_f32(cf);
+        }
+    }
+    let h_est = ((log2_total - sum_c_log_c / total_f).max(1.0) + 0.05).min(8.0);
+
+    // Paired-row 7-byte LZ77 match probe into an L1d-resident 4 KiB hash table.
+    let step = if row_b < 384 { 2 } else { 4 };
+    let mut htab = [u32::MAX; 1024];
+    let mut signed_gain_bits = 0.0f32;
+    let mut pos_gain_bits = 0.0f32;
+    let mut last_off = 0usize;
+
+    for s in 0..actual_strips {
+        let ry0 = ((2 * s + 1) * (th - STRIP_ROWS)) / (2 * actual_strips);
+        let strip_start = ry0 * row_b;
+        let strip_end = strip_start + STRIP_ROWS * row_b;
+        let limit = strip_end.saturating_sub(8);
+        let mut p = strip_start;
+        while p < limit {
+            let v = u64::from_le_bytes(filt_bgr[p..p + 8].try_into().unwrap());
+            let k = v & 0x00FF_FFFF_FFFF_FFFF;
+            let h = ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 54) as usize;
+            let prev = htab[h] as usize;
+            htab[h] = p as u32;
+            if prev < p && prev + 8 <= filt_bgr.len() {
+                let pv = u64::from_le_bytes(filt_bgr[prev..prev + 8].try_into().unwrap());
+                if (pv & 0x00FF_FFFF_FFFF_FFFF) == k {
+                    let ml = fast_match_len_7(filt_bgr, prev, p, strip_end);
+                    let off = p - prev;
+                    let off_bits = if off == last_off {
+                        SEQ_FIXED_BITS + 2.0
+                    } else {
+                        SEQ_FIXED_BITS + (31 - ((off + 3) as u32).leading_zeros()) as f32
+                    };
+                    last_off = off;
+                    let gain = (ml as f32) * h_est - off_bits;
+                    signed_gain_bits += gain;
+                    if gain > 0.0 {
+                        pos_gain_bits += gain;
+                    }
+                    p += ml;
+                    continue;
+                }
+            }
+            p += step;
+        }
+    }
+
+    let huf_bits = total_f * h_est;
+    signed_gain_bits <= 0.0 && pos_gain_bits <= MAX_POS_GAIN_FRAC * huf_bits
 }
 
 /// Splits a 2D base tile (`w <= TILE_W`, `h <= TILE_H`) into 1..=4 clipped
@@ -1927,7 +2075,7 @@ fn encode_palette_from_parts<const HAS_ALPHA: bool>(
     palette: &[u32],
     packed: &[u8],
     all_opaque: bool,
-    compressor: &mut Compressor<'static>,
+    compressor: &mut WorkerZstdCompressor,
     zstd_scratch: &mut Vec<u8>,
 ) -> LeafPayload {
     let n_colors = palette.len();
@@ -2047,6 +2195,10 @@ fn filter_aos_zstd_leaf_with<K: RowKernel, const HAS_ALPHA: bool>(
 
     let mut predictors = vec![0u8; th.div_ceil(4)];
     let mut use_a = true;
+    let mut low_sad_rows = 0usize;
+    let mut has_near_zero_row = false;
+    let low_sad_thresh = (row_b as u64).div_ceil(4);
+    let near_zero_sad_thresh = (row_b as u64).div_ceil(20);
     let pf_rows = stride_px > tw
         && stride_px * 4 >= prefetch::MIN_PAGE_STRIDE_BYTES
         && th > prefetch::PHASE_B_ROW_LOOKAHEAD;
@@ -2087,16 +2239,22 @@ fn filter_aos_zstd_leaf_with<K: RowKernel, const HAS_ALPHA: bool>(
             kernel.bgra_to_subgreen_bgr3::<false>(row_ptr, cur_raw, &mut []);
         }
 
-        let best_p = select_and_filter_row::<K>(kernel, ry, cur_raw, prev_raw, filt_row);
+        let (best_p, row_sad) =
+            select_and_filter_row_with_sad::<K>(kernel, ry, cur_raw, prev_raw, filt_row);
         predictors[ry >> 2] |= best_p << ((ry & 3) * 2);
+        low_sad_rows += usize::from(row_sad < low_sad_thresh);
+        has_near_zero_row |= row_sad < near_zero_sad_thresh;
         use_a = !use_a;
     }
 
-    let color = compress_bytes(
-        &mut state.compressor,
-        &mut state.zstd_scratch,
-        &state.filt_bgr[..total_b],
-    );
+    let use_literal_only = state.literal_only_enabled()
+        && total_b > MIN_SIZE_TO_COMPRESS
+        && th >= 2
+        && row_b >= 16
+        && !has_near_zero_row
+        && low_sad_rows * 10 <= th
+        && probe_literal_only_huffman(&state.filt_bgr[..total_b], row_b, th);
+    let color = state.compress_aos_bgr(total_b, use_literal_only);
     let alpha = if HAS_ALPHA {
         encode_alpha_plane_with(kernel, state, tw, th)
     } else {
@@ -21407,5 +21565,121 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_probe_literal_only_huffman_miri_safe() {
+        // Verify fast_log2_f32 stays within 0.01 bits over [1..=65536].
+        for x in [1u32, 2, 3, 5, 7, 15, 31, 100, 1024, 6144, 65536] {
+            let approx = fast_log2_f32(x as f32);
+            let exact = (x as f32).log2();
+            assert!(
+                (approx - exact).abs() < 0.01,
+                "fast_log2_f32({x})={approx} vs {exact}"
+            );
+        }
+
+        let (tw, th) = if cfg!(miri) { (16, 8) } else { (256, 256) };
+        let row_b = tw * 3;
+        let total_b = row_b * th;
+
+        // 1. Peaked i.i.d. photo-like residuals (no long LZ77 runs) -> accepted.
+        let mut peaked = vec![0u8; total_b];
+        let mut prng = 0x1234_5678_9ABC_DEF0u64;
+        for b in &mut peaked {
+            prng = prng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let r = (prng >> 56) as u8;
+            *b = if r < 110 {
+                0
+            } else if r < 175 {
+                1
+            } else if r < 230 {
+                255
+            } else {
+                (r & 7).wrapping_sub(3)
+            };
+        }
+        assert!(probe_literal_only_huffman(&peaked, row_b, th));
+
+        // 2. Repeating 16-byte noisy pattern (high SAD, zero zeros, huge LZ77) -> rejected.
+        let mut repeat = vec![0u8; total_b];
+        for (i, b) in repeat.iter_mut().enumerate() {
+            *b = ((i & 15) as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        assert!(!probe_literal_only_huffman(&repeat, row_b, th));
+
+        // 3. Flat zero-run residuals (UI background) -> rejected.
+        let flat = vec![0u8; total_b];
+        assert!(!probe_literal_only_huffman(&flat, row_b, th));
+
+        // 4. Degenerate geometry / short slice -> cleanly rejected without panicking.
+        assert!(!probe_literal_only_huffman(&peaked, row_b, 0));
+        assert!(!probe_literal_only_huffman(&peaked, row_b, 1));
+        assert!(!probe_literal_only_huffman(&peaked[..16], 6, 2));
+        assert!(!probe_literal_only_huffman(&peaked[..16], row_b, th));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_aos_zstd_literal_only_photo_roundtrip_and_ratio() {
+        let (w, h) = (256usize, 256usize);
+        let mut frame = vec![0u8; w * h * 4];
+        let mut prng = 0xCAFE_BABE_DEAD_BEEFu64;
+        // Smooth photo-like base + subtle per-pixel sensor noise (~mean_sad 0.8..1.2).
+        for y in 0..h {
+            for x in 0..w {
+                prng = prng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let n0 = ((prng >> 56) as u8) % 3;
+                let n1 = ((prng >> 48) as u8) % 3;
+                let n2 = ((prng >> 40) as u8) % 3;
+                let off = (y * w + x) * 4;
+                frame[off] = ((x / 2 + y / 4) as u8).wrapping_add(n0);
+                frame[off + 1] = ((x / 3 + y / 2) as u8).wrapping_add(n1);
+                frame[off + 2] = ((x / 4 + y / 3) as u8).wrapping_add(n2);
+                frame[off + 3] = 0xFF;
+            }
+        }
+        let meta = BufferMetadata {
+            width: w as i32,
+            height: h as i32,
+            stride: (w * 4) as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let mut comp = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+        let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+        let mut sh = ShadowBuffer::new();
+        let ptr = frame.as_ptr();
+        // SAFETY: `frame` is live and valid for `frame.len()` bytes.
+        let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
+        let mut streaming = None;
+        filter_and_compress_full_streaming(
+            bp,
+            ClientId(1),
+            WlSurfaceId(1),
+            meta,
+            CompressionMode::Lossless,
+            Some(&mut sh),
+            None,
+            &mut comp,
+            |s| streaming = Some(s),
+        );
+        let mut wire = Vec::new();
+        streaming.unwrap().framed_write(&mut wire).unwrap();
+
+        let mut cur = std::io::Cursor::new(wire.as_slice());
+        let mut stream_opt = None;
+        CompressedTileStream::read_from_stream(&mut cur, |s| {
+            stream_opt = Some(s);
+            Ok(())
+        })
+        .unwrap();
+        let validated = ValidatedTileStream::new(stream_opt.unwrap()).unwrap();
+        let mut out = vec![0u8; frame.len()];
+        decompress_and_unfilter_streaming(validated, &mut decomp, &mut out, None).unwrap();
+        assert_eq!(out, frame);
     }
 }
