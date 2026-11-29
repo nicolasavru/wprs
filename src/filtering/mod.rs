@@ -125,6 +125,16 @@ mod arch {
             super::encode_alpha_plane_with(ScalarKernel, state, tw, th)
         }
 
+        #[inline(never)]
+        pub(super) fn is_bimodal_text_safe(
+            self,
+            aos: BufferPointer<Vec4u8>,
+            stride_px: usize,
+            rect: TileRect,
+        ) -> bool {
+            super::palette::is_bimodal_text_safe_with(ScalarKernel, aos, stride_px, rect)
+        }
+
         #[inline(always)]
         pub(super) fn pack_palette_indices(
             self,
@@ -731,6 +741,7 @@ use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::decode_palette_tile;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::parse_palette_header;
+use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::palette::validate_palette_indices_scalar;
 use crate::filtering::tile_cache::ColdSubQuads;
 use crate::filtering::tile_cache::SlotScans;
@@ -1130,6 +1141,17 @@ pub(crate) trait RowKernel: Copy {
     /// `src` must be readable for `len` bytes, `dst` must be writable for `len`
     /// bytes, and `[src, src + len)` must not overlap `[dst, dst + len)`.
     unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize);
+
+    /// Counts `(smooth_cnt, sharp_cnt, edge_runs)` across the `tw - 1`
+    /// horizontal adjacent pixel pairs in `row_ptr[..tw]` (`tw >= 2`), where
+    /// each pair's RGB delta is `max(|dB|, |dG|, |dR|)` (ignoring byte 3),
+    /// `smooth` is `<= BIMODAL_SMOOTH_MAX_DELTA`, `sharp` is
+    /// `>= BIMODAL_SHARP_MIN_DELTA`, and `edge_runs` counts maximal contiguous
+    /// runs of sharp pairs (`sharp[x] && !sharp[x - 1]`).
+    ///
+    /// # Safety
+    /// `row_ptr` must be valid for `tw` `Vec4u8` reads (`tw >= 2`).
+    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize);
 
     /// Runs Phase-1b scroll ruler sampling out-of-line from Tier 0 so unchanged
     /// frames never allocate the 4 KiB hash table or trigger stack probes.
@@ -1802,6 +1824,12 @@ impl RowKernel for ScalarKernel {
         // SAFETY: Caller guarantees non-overlapping readable `src` and writable `dst`.
         unsafe { ptr::copy_nonoverlapping(src, dst, len) };
     }
+
+    #[inline(always)]
+    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+        // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
+        unsafe { scan_bimodal_row_scalar(row_ptr, tw) }
+    }
 }
 
 #[cfg_attr(
@@ -2398,15 +2426,19 @@ fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     }
 
     // Non-splittable (`<= 128x128`): single-pass fused palette + text-safe
-    // classification — never scans pixels twice on overflow.
+    // classification — never scans pixels twice on overflow; bimodal gradient
+    // text detection runs out-of-line only on `Photo` rects about to hit JPEG.
     if tw <= SUBTILE_W && th <= SUBTILE_H {
-        let scan = if HAS_ALPHA && !meta.tile.all_opaque {
+        let mut scan = if HAS_ALPHA && !meta.tile.all_opaque {
             state.palette.scan_hybrid_leaf::<true>(aos, stride_px, rect)
         } else {
             state
                 .palette
                 .scan_hybrid_leaf::<false>(aos, stride_px, rect)
         };
+        if scan == HybridScan::Photo && tier.is_bimodal_text_safe(aos, stride_px, rect) {
+            scan = HybridScan::TextSafeNoPalette;
+        }
         return TilePayload::Leaf(match scan {
             HybridScan::Solid(px) => LeafPayload::Solid(px),
             HybridScan::Palette { n_colors } => {
@@ -2507,7 +2539,7 @@ fn filter_hybrid_tile<const HAS_ALPHA: bool>(
             text_safe_count += 1;
             continue;
         }
-        let scan = if HAS_ALPHA && !qmeta.all_opaque {
+        let mut scan = if HAS_ALPHA && !qmeta.all_opaque {
             state
                 .palette
                 .scan_hybrid_quadrant::<true>(q, aos, stride_px, quads[q])
@@ -2516,6 +2548,9 @@ fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                 .palette
                 .scan_hybrid_quadrant::<false>(q, aos, stride_px, quads[q])
         };
+        if scan == HybridScan::Photo && tier.is_bimodal_text_safe(aos, stride_px, quads[q]) {
+            scan = HybridScan::TextSafeNoPalette;
+        }
         scans[q] = scan;
         text_safe_count += usize::from(scan.is_text_safe());
     }
@@ -10010,6 +10045,115 @@ mod tests {
         // byte copy must match `ScalarKernel` bit-for-bit across all alignments
         // and edge cases.
         verify_scroll_kernel_matches_scalar(kernel, tier_name);
+
+        // Bimodal horizontal delta / edge-run row scanner must match
+        // `ScalarKernel` bit-for-bit across all widths, channel boundaries,
+        // alpha variations, and SIMD chunk seams.
+        verify_bimodal_kernel_matches_scalar(kernel, tier_name);
+    }
+
+    #[inline(always)]
+    fn verify_bimodal_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str) {
+        let check_row = |label: &str, row: &[Vec4u8]| {
+            let tw = row.len();
+            // SAFETY: `row` has `tw >= 2` initialized pixels.
+            let got = unsafe { kernel.scan_bimodal_row(row.as_ptr(), tw) };
+            // SAFETY: `row` has `tw >= 2` initialized pixels.
+            let exp = unsafe { ScalarKernel.scan_bimodal_row(row.as_ptr(), tw) };
+            assert_eq!(
+                got, exp,
+                "[{tier_name}] scan_bimodal_row mismatch on {label} (tw={tw})"
+            );
+        };
+
+        // 1. Exhaustive widths `2..=129` across alternating sharp/smooth,
+        //    all-smooth, all-sharp, and pseudo-random multi-band rows.
+        let mut rng = 0xB10D_A17E_575A_FE01u64;
+        for tw in 2..=129usize {
+            let mut smooth_row = Vec::with_capacity(tw);
+            let mut sharp_row = Vec::with_capacity(tw);
+            let mut alt_row = Vec::with_capacity(tw);
+            let mut rand_row = Vec::with_capacity(tw);
+            let mut r_b = 100u8;
+            let mut r_g = 120u8;
+            let mut r_r = 140u8;
+            for x in 0..tw {
+                let a = ((x * 53 + tw * 17) & 0xFF) as u8;
+                smooth_row.push(Vec4u8(
+                    (20 + (x * 2) % 200) as u8,
+                    (40 + x % 180) as u8,
+                    (60 + (x * 3) % 190) as u8,
+                    a,
+                ));
+                let hi = if x % 2 == 0 { 10u8 } else { 220u8 };
+                sharp_row.push(Vec4u8(hi, hi, hi, a));
+                let alt_v = if (x % 4) < 2 { 30u8 } else { 190u8 };
+                alt_row.push(Vec4u8(alt_v, 100, 100, a));
+
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let mode = (rng >> 56) & 7;
+                let step = match mode {
+                    0..=3 => ((rng >> 48) & 3) as i16,
+                    4 | 5 => 4 + (((rng >> 48) % 36) as i16),
+                    _ => 40 + (((rng >> 48) % 80) as i16),
+                };
+                let sign = if ((rng >> 40) & 1) == 0 { 1 } else { -1 };
+                match (rng >> 32) % 3 {
+                    0 => r_b = (i16::from(r_b) + sign * step).clamp(0, 255) as u8,
+                    1 => r_g = (i16::from(r_g) + sign * step).clamp(0, 255) as u8,
+                    _ => r_r = (i16::from(r_r) + sign * step).clamp(0, 255) as u8,
+                }
+                rand_row.push(Vec4u8(r_b, r_g, r_r, (rng >> 24) as u8));
+            }
+            check_row("smooth", &smooth_row);
+            check_row("sharp_all", &sharp_row);
+            check_row("alt_runs", &alt_row);
+            check_row("rand", &rand_row);
+        }
+
+        // 2. Exact delta boundaries (`0, 1, 2, 3, 4, 39, 40, 41, 127, 128, 255`)
+        //    on B, G, R independently plus alpha-only jumps (alpha must be ignored!).
+        for ch in 0..4usize {
+            let mut row = Vec::with_capacity(64);
+            let mut cur = [128u8, 128, 128, 0];
+            row.push(Vec4u8(cur[0], cur[1], cur[2], cur[3]));
+            for &d in &[
+                0u8, 1, 2, 3, 4, 39, 40, 41, 127, 128, 255, 40, 40, 3, 40, 39, 4, 3,
+            ] {
+                cur[ch] = if cur[ch] >= d {
+                    cur[ch] - d
+                } else {
+                    cur[ch].saturating_add(d)
+                };
+                // Also scramble alpha on every step when testing RGB channels.
+                if ch < 3 {
+                    cur[3] = cur[3].wrapping_add(97);
+                }
+                row.push(Vec4u8(cur[0], cur[1], cur[2], cur[3]));
+            }
+            check_row("channel_boundaries", &row);
+        }
+
+        // 3. Sharp edge-run carry across every SIMD chunk boundary (`4, 8, 16, 32, 64`),
+        //    both merged (`sharp[k-1] && sharp[k]`) and split (`sharp[k-1] && !sharp[k] && sharp[k+1]`).
+        for seam in [4usize, 5, 8, 9, 16, 17, 32, 33, 64, 65] {
+            for gap in [0usize, 1] {
+                let tw = seam + 19;
+                let mut row = vec![Vec4u8(100, 100, 100, 0xFF); tw];
+                // Pair `seam` is `(row[seam - 1], row[seam])`.
+                row[seam - 1] = Vec4u8(100, 100, 100, 0xFF);
+                row[seam] = Vec4u8(200, 100, 100, 0xFF); // sharp at pair `seam`
+                if gap == 0 {
+                    row[seam + 1] = Vec4u8(100, 100, 100, 0xFF); // sharp at pair `seam + 1` (same run!)
+                } else {
+                    row[seam + 1] = Vec4u8(200, 100, 100, 0xFF); // smooth at pair `seam + 1`
+                    row[seam + 2] = Vec4u8(100, 100, 100, 0xFF); // sharp at pair `seam + 2` (new run!)
+                }
+                check_row("chunk_seam_run", &row);
+            }
+        }
     }
 
     #[inline(always)]
@@ -18630,12 +18774,15 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         // Exact oracle for RGB `is_text_safe` matching the reference two-pass
-        // hybrid classifier (`<= 256` unique RGB colors OR `>= 35%` dominant RGB).
+        // hybrid classifier (`<= 256` unique RGB colors, `>= 35%` dominant RGB,
+        // or bimodal smooth-gradient + multi-stroke sharp edges).
         fn ref_is_text_safe(frame: &[u8], stride_px: usize, rect: TileRect) -> bool {
             let mut counts = std::collections::HashMap::<u32, usize>::new();
-            let n_px = rect.w as usize * rect.h as usize;
-            for ry in 0..rect.h as usize {
-                for rx in 0..rect.w as usize {
+            let tw = rect.w as usize;
+            let th = rect.h as usize;
+            let n_px = tw * th;
+            for ry in 0..th {
+                for rx in 0..tw {
                     let off = ((rect.y as usize + ry) * stride_px + rect.x as usize + rx) * 4;
                     let rgb =
                         u32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], 0xFF]);
@@ -18645,7 +18792,48 @@ mod tests {
             if counts.len() <= 256 {
                 return true;
             }
-            counts.values().copied().max().unwrap_or(0) * 100 >= n_px * 35
+            if counts.values().copied().max().unwrap_or(0) * 100 >= n_px * 35 {
+                return true;
+            }
+            if tw < 2 || th < 6 {
+                return false;
+            }
+            let n_pairs = th * (tw - 1);
+            let mut smooth = 0usize;
+            let mut sharp = 0usize;
+            let mut text_rows = 0usize;
+            for ry in 0..th {
+                let mut prev_sharp = false;
+                let mut runs = 0usize;
+                for rx in 1..tw {
+                    let o1 = ((rect.y as usize + ry) * stride_px + rect.x as usize + rx) * 4;
+                    let o0 = o1 - 4;
+                    let d = frame[o1]
+                        .abs_diff(frame[o0])
+                        .max(frame[o1 + 1].abs_diff(frame[o0 + 1]))
+                        .max(frame[o1 + 2].abs_diff(frame[o0 + 2]));
+                    if d <= 3 {
+                        smooth += 1;
+                        prev_sharp = false;
+                    } else if d >= 40 {
+                        sharp += 1;
+                        if !prev_sharp {
+                            runs += 1;
+                        }
+                        prev_sharp = true;
+                    } else {
+                        prev_sharp = false;
+                    }
+                }
+                if runs >= 6 {
+                    text_rows += 1;
+                }
+            }
+            let mid = n_pairs - smooth - sharp;
+            smooth * 100 >= n_pairs * 60
+                && sharp * 100 >= n_pairs
+                && mid * 100 <= n_pairs * 12
+                && text_rows >= 6
         }
 
         fn ref_filter_hybrid_tile<const HAS_ALPHA: bool>(
@@ -19059,6 +19247,207 @@ mod tests {
         fill_n_colors(&mut buf, stride, tr(0, 0, 256, 128), 20, 0, |_| 0xFF);
         fill_n_colors(&mut buf, stride, tr(0, 128, 256, 8), 2000, 0, |_| 0xFF);
         check_case("edge_256x136_thin_bottom_photo", &buf, re);
+
+        // 4. Bimodal gradient-backed text (`> 256` unique RGB, `< 35%` dominant):
+        //    both standalone `128x128` leaf and mixed `256x256` Split (1 bimodal
+        //    gradient-text quadrant + 3 natural photo quadrants).
+        let fill_bimodal_grad_text = |buf: &mut [u8], r: TileRect, alpha_fn: fn(usize) -> u8| {
+            for ry in 0..r.h as usize {
+                for rx in 0..r.w as usize {
+                    let off = ((r.y as usize + ry) * stride + r.x as usize + rx) * 4;
+                    let is_stroke =
+                        (20..60).contains(&ry) && (rx % 9) < 2 && (8..116).contains(&rx);
+                    if is_stroke {
+                        buf[off] = 250;
+                        buf[off + 1] = 250;
+                        buf[off + 2] = 252;
+                    } else {
+                        // Smooth 2D diagonal gradient (`> 256` unique RGB, step `<= 2`).
+                        buf[off] = (60 + rx) as u8;
+                        buf[off + 1] = (40 + ry) as u8;
+                        buf[off + 2] = (140 + ((rx + ry) / 2)) as u8;
+                    }
+                    buf[off + 3] = alpha_fn(ry * r.w as usize + rx);
+                }
+            }
+        };
+        fill_bimodal_grad_text(&mut buf, q0, |_| 0xFF);
+        check_case("leaf_bimodal_grad_text_opaque", &buf, q0);
+        fill_bimodal_grad_text(&mut buf, q0, |i| 0x80 + (i & 0x7F) as u8);
+        check_case("leaf_bimodal_grad_text_translucent", &buf, q0);
+
+        fill_n_colors(&mut buf, stride, r256, 12_000, 0, |_| 0xFF);
+        fill_bimodal_grad_text(&mut buf, q1, |_| 0xFF);
+        check_case("split_mixed_bimodal_quad_plus_3_photo", &buf, r256);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_hybrid_bimodal_protects_gradient_text_and_keeps_photos_jpeg() {
+        let mut comp = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+        let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+        let hybrid = CompressionMode::Hybrid {
+            quality: 90,
+            subsamp: JpegSubsamp::Sub444,
+        };
+        let encode_and_check = |label: &str,
+                                frame: &[u8],
+                                w: usize,
+                                h: usize,
+                                expect_lossless: bool,
+                                comp: &mut ShardingCompressor,
+                                decomp: &mut ShardingDecompressor| {
+            let meta = BufferMetadata {
+                width: w as i32,
+                height: h as i32,
+                stride: (w * 4) as i32,
+                format: BufferFormat::Xrgb8888,
+            };
+            let ptr = frame.as_ptr();
+            let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
+            let ct = filter_and_compress(bp, meta, hybrid, comp);
+            assert_eq!(ct.tiles.len(), 1, "{label}: expected 1 tile");
+            let mut decoded = vec![0u8; frame.len()];
+            decompress_and_unfilter(&ct, decomp, &mut decoded).unwrap();
+            if expect_lossless {
+                assert!(
+                    matches!(
+                        ct.tiles[0].payload,
+                        TilePayload::Leaf(LeafPayload::AosZstd { .. })
+                    ),
+                    "{label}: expected bimodal TextSafe AosZstd, got {:?}",
+                    ct.tiles[0].payload
+                );
+                assert_eq!(decoded, frame, "{label}: lossless decode must be bit-exact");
+            } else {
+                assert!(
+                    matches!(
+                        ct.tiles[0].payload,
+                        TilePayload::Leaf(LeafPayload::Jpeg { .. })
+                    ),
+                    "{label}: expected Photo Jpeg, got {:?}",
+                    ct.tiles[0].payload
+                );
+            }
+        };
+
+        let (w, h) = (128usize, 128usize);
+
+        // 1. Positive: crisp white glyph strokes over smooth 2D gradient (>256 colors, <2% dom).
+        let mut grad_text = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                let stroke = (16..40).contains(&y) && (x % 8) < 2 && (10..110).contains(&x);
+                if stroke {
+                    grad_text[off..off + 4].copy_from_slice(&[255, 255, 255, 0xFF]);
+                } else {
+                    grad_text[off] = (180 - x / 2) as u8;
+                    grad_text[off + 1] = (55 + y / 2) as u8;
+                    grad_text[off + 2] = (90 + (x + y) / 2) as u8;
+                    grad_text[off + 3] = 0xFF;
+                }
+            }
+        }
+        encode_and_check("grad_text", &grad_text, w, h, true, &mut comp, &mut decomp);
+
+        // 2. Positive: multi-band syntax diff (5 bands <25% each + AA strokes, >256 colors).
+        let bands: [[u8; 3]; 5] = [
+            [255, 242, 232],
+            [230, 228, 255],
+            [228, 248, 224],
+            [250, 248, 246],
+            [212, 242, 255],
+        ];
+        let mut multiband = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let band = bands[(y * 5) / h];
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                let phase = x % 7;
+                // Add slight horizontal tint across gutter/body so unique RGB > 256.
+                let bg = [
+                    band[0].saturating_sub((x / 16) as u8),
+                    band[1].saturating_sub((y % 8) as u8),
+                    band[2],
+                ];
+                let px = if (y % 16) < 10 && phase < 2 && (8..120).contains(&x) {
+                    [35, 30, 160]
+                } else if (y % 16) < 10 && phase == 2 && (8..120).contains(&x) {
+                    // 1-px AA blend
+                    [(bg[0] / 2) + 17, (bg[1] / 2) + 15, (bg[2] / 2) + 80]
+                } else {
+                    bg
+                };
+                multiband[off..off + 4].copy_from_slice(&[px[0], px[1], px[2], 0xFF]);
+            }
+        }
+        encode_and_check(
+            "multiband_diff",
+            &multiband,
+            w,
+            h,
+            true,
+            &mut comp,
+            &mut decomp,
+        );
+
+        // 3. Negative: pure smooth 2D gradient (>256 colors, 0 sharp edges) -> Jpeg.
+        let mut pure_grad = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                pure_grad[off] = (40 + x) as u8;
+                pure_grad[off + 1] = (60 + y) as u8;
+                pure_grad[off + 2] = (80 + (x + y) / 2) as u8;
+                pure_grad[off + 3] = 0xFF;
+            }
+        }
+        encode_and_check("pure_grad", &pure_grad, w, h, false, &mut comp, &mut decomp);
+
+        // 4. Negative: bokeh + single glossy diagonal specular ribbon (2 runs/row) -> Jpeg.
+        let mut ribbon = pure_grad.clone();
+        for y in 0..h {
+            let cx = 24 + y / 2;
+            for x in cx.saturating_sub(2)..=(cx + 2).min(w - 1) {
+                let off = (y * w + x) * 4;
+                ribbon[off..off + 4].copy_from_slice(&[252, 252, 252, 0xFF]);
+            }
+        }
+        encode_and_check(
+            "glossy_ribbon_2runs",
+            &ribbon,
+            w,
+            h,
+            false,
+            &mut comp,
+            &mut decomp,
+        );
+
+        // 5. Negative: broadband natural-like texture (`mid` steps 8..30) -> Jpeg.
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let mut photo = vec![0u8; w * h * 4];
+        let mut cur = [120u8; 3];
+        for y in 0..h {
+            for x in 0..w {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                for (c, ch) in cur.iter_mut().enumerate() {
+                    let delta = ((rng >> (40 + c * 6)) & 31) as i16 - 16;
+                    *ch = (i16::from(*ch) + delta).clamp(10, 245) as u8;
+                }
+                let off = (y * w + x) * 4;
+                photo[off..off + 4].copy_from_slice(&[cur[0], cur[1], cur[2], 0xFF]);
+            }
+        }
+        encode_and_check(
+            "broadband_photo",
+            &photo,
+            w,
+            h,
+            false,
+            &mut comp,
+            &mut decomp,
+        );
     }
 
     #[test]

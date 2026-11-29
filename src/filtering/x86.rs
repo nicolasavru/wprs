@@ -775,6 +775,7 @@ mod avx512 {
     use std::arch::x86_64::_mm512_cmpeq_epi8_mask;
     use std::arch::x86_64::_mm512_cmpeq_epi32_mask;
     use std::arch::x86_64::_mm512_cmpneq_epi8_mask;
+    use std::arch::x86_64::_mm512_cmpneq_epi32_mask;
     use std::arch::x86_64::_mm512_cvtepi16_epi8;
     use std::arch::x86_64::_mm512_cvtepi32_epi8;
     use std::arch::x86_64::_mm512_cvtepu8_epi32;
@@ -795,6 +796,7 @@ mod avx512 {
     use std::arch::x86_64::_mm512_maskz_permutexvar_epi8;
     use std::arch::x86_64::_mm512_maskz_sub_epi8;
     use std::arch::x86_64::_mm512_max_epu8;
+    use std::arch::x86_64::_mm512_min_epu8;
     use std::arch::x86_64::_mm512_mul_epu32;
     use std::arch::x86_64::_mm512_or_si512;
     use std::arch::x86_64::_mm512_permutex2var_epi8;
@@ -825,6 +827,8 @@ mod avx512 {
     use crate::filtering::ActiveRowBandCtx;
     use crate::filtering::QuadBbox;
     use crate::filtering::RowKernel;
+    use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
+    use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
     use crate::filtering::palette::MAX_PALETTE_COLORS;
     use crate::filtering::palette::PaletteLut4;
     use crate::filtering::palette::decode_palette_1bpp_scalar;
@@ -832,6 +836,7 @@ mod avx512 {
     use crate::filtering::palette::decode_palette_4bpp_scalar;
     use crate::filtering::palette::decode_palette_8bpp_scalar;
     use crate::filtering::palette::pack_palette_indices_scalar;
+    use crate::filtering::palette::scan_bimodal_row_scalar;
     use crate::filtering::palette::validate_palette_indices_scalar;
     use crate::filtering::tile_hash;
     use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
@@ -2194,6 +2199,65 @@ mod avx512 {
 
     #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
     #[inline]
+    unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+        debug_assert!(tw >= 2);
+        if tw < 17 {
+            // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
+            return unsafe { scan_bimodal_row_scalar(row_ptr, tw) };
+        }
+        // SAFETY: Caller guarantees AVX-512BW/VL/VBMI and `row_ptr` valid for
+        // `tw >= 17` pixels; every 16-pixel (`64 B`) load at `x - 1` and `x`
+        // (`1 <= x <= tw - 16`) stays strictly inside `[0..tw)`.
+        unsafe {
+            let mask_rgb = _mm512_set1_epi32(0x00FF_FFFF);
+            let v_smooth = _mm512_set1_epi8(BIMODAL_SMOOTH_MAX_DELTA.cast_signed());
+            let v_sharp_m1 = _mm512_set1_epi8((BIMODAL_SHARP_MIN_DELTA - 1).cast_signed());
+            let zero = _mm512_setzero_si512();
+
+            let mut smooth = 0usize;
+            let mut sharp = 0usize;
+            let mut runs = 0usize;
+            let mut prev_sharp = 0u16;
+            let mut x = 1usize;
+
+            while x + 16 <= tw {
+                let a = _mm512_loadu_si512(row_ptr.add(x - 1).cast::<__m512i>());
+                let b = _mm512_loadu_si512(row_ptr.add(x).cast::<__m512i>());
+                let diff = _mm512_and_si512(
+                    _mm512_sub_epi8(_mm512_max_epu8(a, b), _mm512_min_epu8(a, b)),
+                    mask_rgb,
+                );
+                let sm = _mm512_cmpeq_epi32_mask(_mm512_subs_epu8(diff, v_smooth), zero);
+                let sh = _mm512_cmpneq_epi32_mask(_mm512_subs_epu8(diff, v_sharp_m1), zero);
+                smooth += sm.count_ones() as usize;
+                sharp += sh.count_ones() as usize;
+                runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+                prev_sharp = sh >> 15;
+                x += 16;
+            }
+
+            if x < tw {
+                let shift = 16 - (tw - x);
+                let a = _mm512_loadu_si512(row_ptr.add(tw - 17).cast::<__m512i>());
+                let b = _mm512_loadu_si512(row_ptr.add(tw - 16).cast::<__m512i>());
+                let diff = _mm512_and_si512(
+                    _mm512_sub_epi8(_mm512_max_epu8(a, b), _mm512_min_epu8(a, b)),
+                    mask_rgb,
+                );
+                let sm = _mm512_cmpeq_epi32_mask(_mm512_subs_epu8(diff, v_smooth), zero) >> shift;
+                let sh =
+                    _mm512_cmpneq_epi32_mask(_mm512_subs_epu8(diff, v_sharp_m1), zero) >> shift;
+                smooth += sm.count_ones() as usize;
+                sharp += sh.count_ones() as usize;
+                runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+            }
+
+            (smooth, sharp, runs)
+        }
+    }
+
+    #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+    #[inline]
     unsafe fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
         let first = *data.first()?;
         let lim = (data.len() / 64) * 64;
@@ -3205,6 +3269,16 @@ mod avx512 {
         }
 
         #[inline(always)]
+        unsafe fn scan_bimodal_row(
+            self,
+            row_ptr: *const Vec4u8,
+            tw: usize,
+        ) -> (usize, usize, usize) {
+            // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller guarantees `row_ptr` valid for `tw >= 2`.
+            unsafe { scan_bimodal_row_impl(row_ptr, tw) }
+        }
+
+        #[inline(always)]
         unsafe fn detect_scroll_phase1b<const HAS_ALPHA: bool>(
             self,
             aos: BufferPointer<Vec4u8>,
@@ -3693,6 +3767,7 @@ mod avx2 {
     use std::arch::x86_64::__m256i;
     use std::arch::x86_64::_mm_abs_epi8;
     use std::arch::x86_64::_mm_add_epi8;
+    use std::arch::x86_64::_mm_add_epi32;
     use std::arch::x86_64::_mm_add_epi64;
     use std::arch::x86_64::_mm_alignr_epi8;
     use std::arch::x86_64::_mm_blend_epi32;
@@ -3739,6 +3814,7 @@ mod avx2 {
     use std::arch::x86_64::_mm256_madd_epi16;
     use std::arch::x86_64::_mm256_maddubs_epi16;
     use std::arch::x86_64::_mm256_max_epu8;
+    use std::arch::x86_64::_mm256_min_epu8;
     use std::arch::x86_64::_mm256_movemask_epi8;
     use std::arch::x86_64::_mm256_movemask_ps;
     use std::arch::x86_64::_mm256_mul_epu32;
@@ -3768,6 +3844,7 @@ mod avx2 {
     use std::arch::x86_64::_mm256_storeu_si256;
     use std::arch::x86_64::_mm256_stream_si256;
     use std::arch::x86_64::_mm256_sub_epi8;
+    use std::arch::x86_64::_mm256_sub_epi32;
     use std::arch::x86_64::_mm256_subs_epu8;
     use std::arch::x86_64::_mm256_testz_si256;
     use std::arch::x86_64::_mm256_unpackhi_epi8;
@@ -3784,6 +3861,8 @@ mod avx2 {
     use crate::filtering::ActiveRowBandCtx;
     use crate::filtering::QuadBbox;
     use crate::filtering::RowKernel;
+    use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
+    use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
     use crate::filtering::palette::MAX_PALETTE_COLORS;
     use crate::filtering::palette::PaletteLut4;
     use crate::filtering::palette::decode_palette_1bpp_scalar;
@@ -3791,6 +3870,7 @@ mod avx2 {
     use crate::filtering::palette::decode_palette_4bpp_scalar;
     use crate::filtering::palette::decode_palette_8bpp_scalar;
     use crate::filtering::palette::pack_palette_indices_scalar;
+    use crate::filtering::palette::scan_bimodal_row_scalar;
     use crate::filtering::palette::validate_palette_indices_scalar;
     use crate::filtering::tile_hash;
     use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
@@ -5229,6 +5309,75 @@ mod avx2 {
 
     #[target_feature(enable = "avx2")]
     #[inline]
+    unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+        debug_assert!(tw >= 2);
+        if tw < 9 {
+            // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
+            return unsafe { scan_bimodal_row_scalar(row_ptr, tw) };
+        }
+        // SAFETY: Caller guarantees AVX2 and `row_ptr` valid for `tw >= 9`
+        // pixels; every 8-pixel (`32 B`) load at `x - 1` and `x`
+        // (`1 <= x <= tw - 8`) stays strictly inside `[0..tw)`.
+        unsafe {
+            let mask_rgb = _mm256_set1_epi32(0x00FF_FFFF);
+            let v_smooth = _mm256_set1_epi8(BIMODAL_SMOOTH_MAX_DELTA.cast_signed());
+            let v_sharp_m1 = _mm256_set1_epi8((BIMODAL_SHARP_MIN_DELTA - 1).cast_signed());
+            let zero = _mm256_setzero_si256();
+            let mut v_smooth_acc = zero;
+
+            let mut sharp = 0usize;
+            let mut runs = 0usize;
+            let mut prev_sharp = 0u32;
+            let mut x = 1usize;
+
+            while x + 8 <= tw {
+                let a = _mm256_loadu_si256(row_ptr.add(x - 1).cast::<__m256i>());
+                let b = _mm256_loadu_si256(row_ptr.add(x).cast::<__m256i>());
+                let diff = _mm256_and_si256(
+                    _mm256_sub_epi8(_mm256_max_epu8(a, b), _mm256_min_epu8(a, b)),
+                    mask_rgb,
+                );
+                let sm_lane = _mm256_cmpeq_epi32(_mm256_subs_epu8(diff, v_smooth), zero);
+                v_smooth_acc = _mm256_sub_epi32(v_smooth_acc, sm_lane);
+                let not_sh = _mm256_cmpeq_epi32(_mm256_subs_epu8(diff, v_sharp_m1), zero);
+                let sh = _mm256_movemask_ps(_mm256_castsi256_ps(not_sh)).cast_unsigned() ^ 0xFF;
+                sharp += sh.count_ones() as usize;
+                runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+                prev_sharp = sh >> 7;
+                x += 8;
+            }
+
+            let lo = _mm256_castsi256_si128(v_smooth_acc);
+            let hi = _mm256_extracti128_si256::<1>(v_smooth_acc);
+            let sum4 = _mm_add_epi32(lo, hi);
+            let sum2 = _mm_add_epi32(sum4, _mm_srli_si128::<8>(sum4));
+            let sum1 = _mm_add_epi32(sum2, _mm_srli_si128::<4>(sum2));
+            let mut smooth = _mm_cvtsi128_si32(sum1).cast_unsigned() as usize;
+
+            if x < tw {
+                let shift = 8 - (tw - x);
+                let a = _mm256_loadu_si256(row_ptr.add(tw - 9).cast::<__m256i>());
+                let b = _mm256_loadu_si256(row_ptr.add(tw - 8).cast::<__m256i>());
+                let diff = _mm256_and_si256(
+                    _mm256_sub_epi8(_mm256_max_epu8(a, b), _mm256_min_epu8(a, b)),
+                    mask_rgb,
+                );
+                let sm_lane = _mm256_cmpeq_epi32(_mm256_subs_epu8(diff, v_smooth), zero);
+                let sm = _mm256_movemask_ps(_mm256_castsi256_ps(sm_lane)).cast_unsigned() >> shift;
+                let not_sh = _mm256_cmpeq_epi32(_mm256_subs_epu8(diff, v_sharp_m1), zero);
+                let sh = (_mm256_movemask_ps(_mm256_castsi256_ps(not_sh)).cast_unsigned() ^ 0xFF)
+                    >> shift;
+                smooth += sm.count_ones() as usize;
+                sharp += sh.count_ones() as usize;
+                runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+            }
+
+            (smooth, sharp, runs)
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
     unsafe fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
         let first = *data.first()?;
         let lim = (data.len() / 32) * 32;
@@ -6397,6 +6546,16 @@ mod avx2 {
         }
 
         #[inline(always)]
+        unsafe fn scan_bimodal_row(
+            self,
+            row_ptr: *const Vec4u8,
+            tw: usize,
+        ) -> (usize, usize, usize) {
+            // SAFETY: `self` witnesses AVX2; caller guarantees `row_ptr` valid for `tw >= 2`.
+            unsafe { scan_bimodal_row_impl(row_ptr, tw) }
+        }
+
+        #[inline(always)]
         unsafe fn detect_scroll_phase1b<const HAS_ALPHA: bool>(
             self,
             aos: BufferPointer<Vec4u8>,
@@ -6526,6 +6685,7 @@ mod ssse3 {
     use std::arch::x86_64::__m128i;
     use std::arch::x86_64::_mm_abs_epi8;
     use std::arch::x86_64::_mm_add_epi8;
+    use std::arch::x86_64::_mm_add_epi32;
     use std::arch::x86_64::_mm_add_epi64;
     use std::arch::x86_64::_mm_alignr_epi8;
     use std::arch::x86_64::_mm_and_si128;
@@ -6541,6 +6701,7 @@ mod ssse3 {
     use std::arch::x86_64::_mm_madd_epi16;
     use std::arch::x86_64::_mm_maddubs_epi16;
     use std::arch::x86_64::_mm_max_epu8;
+    use std::arch::x86_64::_mm_min_epu8;
     use std::arch::x86_64::_mm_movemask_epi8;
     use std::arch::x86_64::_mm_movemask_ps;
     use std::arch::x86_64::_mm_mul_epu32;
@@ -6567,6 +6728,7 @@ mod ssse3 {
     use std::arch::x86_64::_mm_storeu_si128;
     use std::arch::x86_64::_mm_stream_si128;
     use std::arch::x86_64::_mm_sub_epi8;
+    use std::arch::x86_64::_mm_sub_epi32;
     use std::arch::x86_64::_mm_subs_epu8;
     use std::arch::x86_64::_mm_unpackhi_epi8;
     use std::arch::x86_64::_mm_unpackhi_epi16;
@@ -6581,6 +6743,8 @@ mod ssse3 {
     use crate::filtering::ActiveRowBandCtx;
     use crate::filtering::QuadBbox;
     use crate::filtering::RowKernel;
+    use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
+    use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
     use crate::filtering::palette::MAX_PALETTE_COLORS;
     use crate::filtering::palette::PaletteLut4;
     use crate::filtering::palette::decode_palette_1bpp_scalar;
@@ -6588,6 +6752,7 @@ mod ssse3 {
     use crate::filtering::palette::decode_palette_4bpp_scalar;
     use crate::filtering::palette::decode_palette_8bpp_scalar;
     use crate::filtering::palette::pack_palette_indices_scalar;
+    use crate::filtering::palette::scan_bimodal_row_scalar;
     use crate::filtering::palette::validate_palette_indices_scalar;
     use crate::filtering::tile_hash;
     use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
@@ -7607,6 +7772,71 @@ mod ssse3 {
             if tail != 0 {
                 copy_lt64_ssse3(s.add(i), d.add(i), tail);
             }
+        }
+    }
+
+    #[target_feature(enable = "ssse3")]
+    #[inline]
+    unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+        debug_assert!(tw >= 2);
+        if tw < 5 {
+            // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
+            return unsafe { scan_bimodal_row_scalar(row_ptr, tw) };
+        }
+        // SAFETY: Caller guarantees SSSE3 and `row_ptr` valid for `tw >= 5`
+        // pixels; every 4-pixel (`16 B`) load at `x - 1` and `x`
+        // (`1 <= x <= tw - 4`) stays strictly inside `[0..tw)`.
+        unsafe {
+            let mask_rgb = _mm_set1_epi32(0x00FF_FFFF);
+            let v_smooth = _mm_set1_epi8(BIMODAL_SMOOTH_MAX_DELTA.cast_signed());
+            let v_sharp_m1 = _mm_set1_epi8((BIMODAL_SHARP_MIN_DELTA - 1).cast_signed());
+            let zero = _mm_setzero_si128();
+            let mut v_smooth_acc = zero;
+
+            let mut sharp = 0usize;
+            let mut runs = 0usize;
+            let mut prev_sharp = 0u32;
+            let mut x = 1usize;
+
+            while x + 4 <= tw {
+                let a = _mm_loadu_si128(row_ptr.add(x - 1).cast::<__m128i>());
+                let b = _mm_loadu_si128(row_ptr.add(x).cast::<__m128i>());
+                let diff = _mm_and_si128(
+                    _mm_sub_epi8(_mm_max_epu8(a, b), _mm_min_epu8(a, b)),
+                    mask_rgb,
+                );
+                let sm_lane = _mm_cmpeq_epi32(_mm_subs_epu8(diff, v_smooth), zero);
+                v_smooth_acc = _mm_sub_epi32(v_smooth_acc, sm_lane);
+                let not_sh = _mm_cmpeq_epi32(_mm_subs_epu8(diff, v_sharp_m1), zero);
+                let sh = _mm_movemask_ps(_mm_castsi128_ps(not_sh)).cast_unsigned() ^ 0xF;
+                sharp += sh.count_ones() as usize;
+                runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+                prev_sharp = sh >> 3;
+                x += 4;
+            }
+
+            let sum2 = _mm_add_epi32(v_smooth_acc, _mm_srli_si128::<8>(v_smooth_acc));
+            let sum1 = _mm_add_epi32(sum2, _mm_srli_si128::<4>(sum2));
+            let mut smooth = _mm_cvtsi128_si32(sum1).cast_unsigned() as usize;
+
+            if x < tw {
+                let shift = 4 - (tw - x);
+                let a = _mm_loadu_si128(row_ptr.add(tw - 5).cast::<__m128i>());
+                let b = _mm_loadu_si128(row_ptr.add(tw - 4).cast::<__m128i>());
+                let diff = _mm_and_si128(
+                    _mm_sub_epi8(_mm_max_epu8(a, b), _mm_min_epu8(a, b)),
+                    mask_rgb,
+                );
+                let sm_lane = _mm_cmpeq_epi32(_mm_subs_epu8(diff, v_smooth), zero);
+                let sm = _mm_movemask_ps(_mm_castsi128_ps(sm_lane)).cast_unsigned() >> shift;
+                let not_sh = _mm_cmpeq_epi32(_mm_subs_epu8(diff, v_sharp_m1), zero);
+                let sh = (_mm_movemask_ps(_mm_castsi128_ps(not_sh)).cast_unsigned() ^ 0xF) >> shift;
+                smooth += sm.count_ones() as usize;
+                sharp += sh.count_ones() as usize;
+                runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+            }
+
+            (smooth, sharp, runs)
         }
     }
 
@@ -8716,6 +8946,16 @@ mod ssse3 {
         }
 
         #[inline(always)]
+        unsafe fn scan_bimodal_row(
+            self,
+            row_ptr: *const Vec4u8,
+            tw: usize,
+        ) -> (usize, usize, usize) {
+            // SAFETY: `self` witnesses SSSE3; caller guarantees `row_ptr` valid for `tw >= 2`.
+            unsafe { scan_bimodal_row_impl(row_ptr, tw) }
+        }
+
+        #[inline(always)]
         unsafe fn detect_scroll_phase1b<const HAS_ALPHA: bool>(
             self,
             aos: BufferPointer<Vec4u8>,
@@ -8908,6 +9148,18 @@ macro_rules! define_tier_wrappers {
                 // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`.
                 let kernel = unsafe { super::$tier_mod::Kernel::new_unchecked() };
                 crate::filtering::encode_alpha_plane_with(kernel, state, tw, th)
+            }
+
+            #[target_feature(enable = $feat)]
+            #[inline(never)]
+            pub(super) unsafe fn is_bimodal_text_safe(
+                aos: BufferPointer<Vec4u8>,
+                stride_px: usize,
+                rect: TileRect,
+            ) -> bool {
+                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`.
+                let kernel = unsafe { super::$tier_mod::Kernel::new_unchecked() };
+                crate::filtering::palette::is_bimodal_text_safe_with(kernel, aos, stride_px, rect)
             }
 
             #[target_feature(enable = $feat)]
@@ -9512,6 +9764,49 @@ impl X86Tier {
             // SAFETY: `X86Tier::Avx512` is produced only after verifying
             // `avx512bw + avx512vl + avx512vbmi`.
             Self::Avx512 => unsafe { dispatch_avx512::encode_alpha_plane(state, tw, th) },
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_bimodal_text_safe(
+        self,
+        aos: BufferPointer<Vec4u8>,
+        stride_px: usize,
+        rect: TileRect,
+    ) -> bool {
+        match self {
+            #[cfg(all(
+                not(target_feature = "ssse3"),
+                not(target_feature = "avx2"),
+                not(all(
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl",
+                    target_feature = "avx512vbmi",
+                )),
+            ))]
+            Self::Scalar => {
+                super::palette::is_bimodal_text_safe_with(ScalarKernel, aos, stride_px, rect)
+            },
+            #[cfg(all(
+                not(target_feature = "avx2"),
+                not(all(
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl",
+                    target_feature = "avx512vbmi",
+                )),
+            ))]
+            // SAFETY: `X86Tier::Ssse3` is produced only after verifying `ssse3`.
+            Self::Ssse3 => unsafe { dispatch_ssse3::is_bimodal_text_safe(aos, stride_px, rect) },
+            #[cfg(not(all(
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+                target_feature = "avx512vbmi",
+            )))]
+            // SAFETY: `X86Tier::Avx2` is produced only after verifying `avx2`.
+            Self::Avx2 => unsafe { dispatch_avx2::is_bimodal_text_safe(aos, stride_px, rect) },
+            // SAFETY: `X86Tier::Avx512` is produced only after verifying
+            // `avx512bw + avx512vl + avx512vbmi`.
+            Self::Avx512 => unsafe { dispatch_avx512::is_bimodal_text_safe(aos, stride_px, rect) },
         }
     }
 

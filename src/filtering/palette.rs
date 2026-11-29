@@ -101,6 +101,38 @@ const _: () = assert!(SUBTILE_PIXELS * 4 == TILE_PIXELS);
 /// unique RGB colors on a solid background.
 const TEXT_SAFE_DOMINANT_BG_PCT: usize = 35;
 
+/// Maximum per-channel RGB delta `max(|dB|, |dG|, |dR|)` counted as a smooth
+/// adjacent pixel step (flat fill, CSS/desktop gradient, or frosted-glass blur)
+/// in the bimodal text-safe heuristic.
+pub(crate) const BIMODAL_SMOOTH_MAX_DELTA: u8 = 3;
+
+/// Minimum per-channel RGB delta `max(|dB|, |dG|, |dR|)` counted as a sharp
+/// glyph or UI stroke edge in the bimodal text-safe heuristic.
+pub(crate) const BIMODAL_SHARP_MIN_DELTA: u8 = 40;
+
+/// Minimum smooth-step share (%) required for bimodal text-safe classification.
+/// Allows dense monospace text (`~65%` smooth + `~28%` sharp + `~7%` mid) while
+/// rejecting high-contrast random pixel noise (`~50%` smooth).
+const BIMODAL_MIN_SMOOTH_PCT: usize = 60;
+
+/// Minimum sharp-edge share (%) required to distinguish gradient-backed text
+/// from pure smooth gradients with no crisp foreground strokes.
+const BIMODAL_MIN_SHARP_PCT: usize = 1;
+
+/// Maximum mid-range broadband texture share (%) (`4..=39` per-channel delta)
+/// permitted between the smooth and sharp modes.
+const BIMODAL_MAX_MID_PCT: usize = 12;
+
+/// Minimum distinct sharp horizontal edge runs (`sharp[x] && !sharp[x - 1]`) on
+/// a single row to count as a multi-stroke text row, rejecting single object
+/// silhouettes, horizons, 3D spheres, and glossy specular ribbons (`1..=3`
+/// runs/row).
+const BIMODAL_MIN_ROW_EDGE_RUNS: usize = 6;
+
+/// Minimum rows reaching [`BIMODAL_MIN_ROW_EDGE_RUNS`] required to classify a
+/// `Photo` quadrant as bimodal gradient-backed text.
+const BIMODAL_MIN_TEXT_ROWS: usize = 6;
+
 /// Loads one 4-byte `Vec4u8` pixel at `row_ptr.add(x)` as a little-endian
 /// `u32` (`[b, g, r, a]`) in a single unaligned 32-bit load, preventing LLVM
 /// from splitting masked `Xrgb8888` reads into byte + halfword loads.
@@ -112,6 +144,127 @@ unsafe fn load_pixel_le(row_ptr: *const Vec4u8, x: usize) -> u32 {
     // SAFETY: `Vec4u8` is `#[repr(C, packed)]` with size 4 and no padding;
     // caller guarantees `row_ptr.add(x)` is valid for a 4-byte read.
     u32::from_le(unsafe { row_ptr.add(x).cast::<u32>().read_unaligned() })
+}
+
+/// Portable scalar reference for [`RowKernel::scan_bimodal_row`]: counts
+/// `(smooth_cnt, sharp_cnt, edge_runs)` over the `tw - 1` horizontal adjacent
+/// pixel pairs in `row_ptr[..tw]`, ignoring byte 3 (alpha / padding).
+///
+/// # Safety
+/// `row_ptr` must be valid for `tw` `Vec4u8` reads (`tw >= 2`).
+#[inline(always)]
+pub(crate) unsafe fn scan_bimodal_row_scalar(
+    row_ptr: *const Vec4u8,
+    tw: usize,
+) -> (usize, usize, usize) {
+    debug_assert!(tw >= 2);
+    // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
+    let mut prev = unsafe { load_pixel_le(row_ptr, 0) };
+    let mut smooth = 0usize;
+    let mut sharp = 0usize;
+    let mut runs = 0usize;
+    let mut prev_sharp = false;
+    for x in 1..tw {
+        // SAFETY: `x < tw` and `row_ptr` is valid for `tw` reads.
+        let cur = unsafe { load_pixel_le(row_ptr, x) };
+        let db = (cur as u8).abs_diff(prev as u8);
+        let dg = ((cur >> 8) as u8).abs_diff((prev >> 8) as u8);
+        let dr = ((cur >> 16) as u8).abs_diff((prev >> 16) as u8);
+        let d = db.max(dg).max(dr);
+        if d <= BIMODAL_SMOOTH_MAX_DELTA {
+            smooth += 1;
+            prev_sharp = false;
+        } else if d >= BIMODAL_SHARP_MIN_DELTA {
+            sharp += 1;
+            if !prev_sharp {
+                runs += 1;
+            }
+            prev_sharp = true;
+        } else {
+            prev_sharp = false;
+        }
+        prev = cur;
+    }
+    (smooth, sharp, runs)
+}
+
+/// Classifies a non-palette, non-dominant-color rect (`HybridScan::Photo`) as
+/// bimodal gradient/frosted-glass text (`true`) vs photographic (`false`).
+///
+/// Crisp text and UI rendered over smooth CSS gradients, blurred translucent
+/// terminals, or multi-band diffs exhibit a bimodal horizontal pixel-delta
+/// distribution: mostly smooth steps (`<= 3`), sparse sharp multi-stroke glyph
+/// edges (`>= 40` across `>= 6` rows of `>= 6` distinct edge runs), and very
+/// little mid-range broadband texture (`4..=39`, `<= 12%`). Monotonic per-row
+/// early bailouts reject textured photos within the first few dozen rows with
+/// exact equivalence to a full-rect scan.
+#[inline(always)]
+pub(crate) fn is_bimodal_text_safe_with<K: RowKernel>(
+    kernel: K,
+    aos: BufferPointer<Vec4u8>,
+    stride_px: usize,
+    rect: TileRect,
+) -> bool {
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    if tw < 2 || th < BIMODAL_MIN_TEXT_ROWS {
+        return false;
+    }
+    debug_assert!((y0 + th - 1) * stride_px + x0 + tw <= aos.len());
+
+    let row_pairs = tw - 1;
+    let n_pairs = th * row_pairs;
+    let min_smooth = (n_pairs * BIMODAL_MIN_SMOOTH_PCT).div_ceil(100);
+    let max_non_smooth = n_pairs - min_smooth;
+    let min_sharp = (n_pairs * BIMODAL_MIN_SHARP_PCT).div_ceil(100);
+    let max_mid = (n_pairs * BIMODAL_MAX_MID_PCT) / 100;
+
+    let mut smooth_cnt = 0usize;
+    let mut sharp_cnt = 0usize;
+    let mut text_rows = 0usize;
+    let mut scanned_pairs = 0usize;
+    let pf_rows = stride_px > tw && stride_px * 4 >= super::prefetch::MIN_PAGE_STRIDE_BYTES;
+
+    // SAFETY: Caller guarantees `rect` is non-empty and inside `aos`.
+    let mut row_ptr = unsafe { aos.ptr().add(y0 * stride_px + x0) };
+    for ry in 0..th {
+        if pf_rows && ry + super::prefetch::PHASE_B_ROW_LOOKAHEAD < th {
+            // SAFETY: Caller guarantees all `th` rows of `rect` lie inside `aos`.
+            unsafe {
+                super::prefetch::row_t0(
+                    row_ptr
+                        .add(super::prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                        .cast::<u8>(),
+                    tw * 4,
+                );
+            }
+        }
+        // SAFETY: `row_ptr` is valid for `tw >= 2` `Vec4u8` reads.
+        let (row_smooth, row_sharp, row_runs) = unsafe { kernel.scan_bimodal_row(row_ptr, tw) };
+        debug_assert!(row_smooth + row_sharp <= row_pairs);
+        smooth_cnt += row_smooth;
+        sharp_cnt += row_sharp;
+        text_rows += usize::from(row_runs >= BIMODAL_MIN_ROW_EDGE_RUNS);
+        scanned_pairs += row_pairs;
+
+        // Exact monotonic early bailouts: `non_smooth` and `mid = non_smooth - sharp_cnt`
+        // only grow across rows, and `text_rows` can gain at most `th - 1 - ry`.
+        let non_smooth = scanned_pairs - smooth_cnt;
+        if non_smooth > max_non_smooth
+            || non_smooth - sharp_cnt > max_mid
+            || text_rows + (th - 1 - ry) < BIMODAL_MIN_TEXT_ROWS
+        {
+            return false;
+        }
+        if ry + 1 < th {
+            // SAFETY: Caller guarantees all `th` rows of `rect` lie inside `aos`.
+            row_ptr = unsafe { row_ptr.add(stride_px) };
+        }
+    }
+
+    sharp_cnt >= min_sharp
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -945,11 +1098,12 @@ pub(crate) enum HybridScan {
     /// are already populated in [`PaletteScratch`] (ready for packing + zstd).
     Palette { n_colors: usize },
     /// Rect exceeds 256 palette colors (cannot use `Palette`), but is `TextSafe`
-    /// (`<= 256` unique RGB colors on translucent `Argb8888`, or a single RGB
-    /// color covering `>= 35%` of pixels); encodes via `AosZstd`.
+    /// (`<= 256` unique RGB colors on translucent `Argb8888`, a single RGB color
+    /// covering `>= 35%` of pixels, or bimodal smooth-gradient + multi-stroke
+    /// sharp edges); encodes via `AosZstd`.
     TextSafeNoPalette,
-    /// Neither `<= 256` unique RGB colors nor `>= 35%` dominant background;
-    /// eligible for JPEG encoding.
+    /// Neither `<= 256` unique RGB colors, `>= 35%` dominant background, nor
+    /// bimodal gradient-backed text; eligible for JPEG encoding.
     Photo,
 }
 
@@ -2401,5 +2555,300 @@ mod tests {
             scratch.scan_hybrid_leaf::<true>(bp, 16, rect),
             HybridScan::TextSafeNoPalette
         );
+    }
+
+    fn oracle_is_bimodal_text_safe(frame: &[Vec4u8], stride_px: usize, rect: TileRect) -> bool {
+        let tw = rect.w as usize;
+        let th = rect.h as usize;
+        if tw < 2 || th < BIMODAL_MIN_TEXT_ROWS {
+            return false;
+        }
+        let n_pairs = th * (tw - 1);
+        let mut smooth = 0usize;
+        let mut sharp = 0usize;
+        let mut text_rows = 0usize;
+        for ry in 0..th {
+            let mut prev_sharp = false;
+            let mut runs = 0usize;
+            for rx in 1..tw {
+                let p0 = frame[(rect.y as usize + ry) * stride_px + rect.x as usize + rx - 1];
+                let p1 = frame[(rect.y as usize + ry) * stride_px + rect.x as usize + rx];
+                let d =
+                    p0.0.abs_diff(p1.0)
+                        .max(p0.1.abs_diff(p1.1))
+                        .max(p0.2.abs_diff(p1.2));
+                if d <= BIMODAL_SMOOTH_MAX_DELTA {
+                    smooth += 1;
+                    prev_sharp = false;
+                } else if d >= BIMODAL_SHARP_MIN_DELTA {
+                    sharp += 1;
+                    if !prev_sharp {
+                        runs += 1;
+                    }
+                    prev_sharp = true;
+                } else {
+                    prev_sharp = false;
+                }
+            }
+            if runs >= BIMODAL_MIN_ROW_EDGE_RUNS {
+                text_rows += 1;
+            }
+        }
+        let mid = n_pairs - smooth - sharp;
+        smooth * 100 >= n_pairs * BIMODAL_MIN_SMOOTH_PCT
+            && sharp * 100 >= n_pairs * BIMODAL_MIN_SHARP_PCT
+            && mid * 100 <= n_pairs * BIMODAL_MAX_MID_PCT
+            && text_rows >= BIMODAL_MIN_TEXT_ROWS
+    }
+
+    #[test]
+    fn test_is_bimodal_text_safe_thresholds_and_scenarios() {
+        let check = |label: &str, frame: &[Vec4u8], stride_px: usize, rect: TileRect, exp: bool| {
+            assert_eq!(
+                oracle_is_bimodal_text_safe(frame, stride_px, rect),
+                exp,
+                "oracle mismatch on {label}"
+            );
+            let ptr = frame.as_ptr();
+            let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
+            assert_eq!(
+                is_bimodal_text_safe_with(ScalarKernel, bp, stride_px, rect),
+                exp,
+                "scalar mismatch on {label}"
+            );
+            for tier in Tier::supported_tiers() {
+                assert_eq!(
+                    tier.is_bimodal_text_safe(bp, stride_px, rect),
+                    exp,
+                    "tier {tier:?} mismatch on {label}"
+                );
+            }
+        };
+
+        // 1. Degenerate small rects (`tw < 2` or `th < 6`) -> false.
+        let tiny = vec![Vec4u8(0, 0, 0, 0xFF); 32 * 5];
+        check(
+            "tw_1",
+            &tiny,
+            1,
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 16,
+            },
+            false,
+        );
+        check(
+            "th_5",
+            &tiny,
+            32,
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 5,
+            },
+            false,
+        );
+
+        // 2. Exact `text_rows` (`5` vs `6`), `row_runs` (`5` vs `6`), and delta
+        //    boundaries (`3` vs `4` smooth, `39` vs `40` sharp) across B/G/R,
+        //    while varying alpha arbitrarily (alpha must be ignored).
+        let (w, h) = (33usize, 16usize);
+        let rect = TileRect {
+            x: 0,
+            y: 0,
+            w: w as u32,
+            h: h as u32,
+        };
+        let build_strokes =
+            |n_rows: usize, n_runs: usize, bg_step: u8, edge_delta: u8, ch: usize| {
+                let mut buf = vec![Vec4u8(40, 40, 40, 0xFF); w * h];
+                let bg_ch = (ch + 1) % 3;
+                for ry in 0..h {
+                    for rx in 0..w {
+                        let mut c = [40u8, 40, 40, ((ry * 31 + rx * 17) & 0xFF) as u8];
+                        c[bg_ch] = 40u8.saturating_add((rx as u8).saturating_mul(bg_step));
+                        if ry < n_rows && rx >= 2 && (rx - 2) / 3 < n_runs && (rx - 2) % 3 == 0 {
+                            // Each 1-px pulse separated by 2 background px creates a
+                            // contiguous 2-pair sharp run (`rise` + `fall`) of exact
+                            // amplitude `edge_delta` on `ch`.
+                            c[ch] = c[ch].saturating_add(edge_delta);
+                        }
+                        buf[ry * w + rx] = Vec4u8(c[0], c[1], c[2], c[3]);
+                    }
+                }
+                buf
+            };
+        for ch in 0..3usize {
+            // `6` rows x `6` runs, smooth step `3`, sharp delta `40` -> true!
+            check(
+                "exact_pass_ch",
+                &build_strokes(6, 6, 3, 40, ch),
+                w,
+                rect,
+                true,
+            );
+            // `5` rows -> false!
+            check(
+                "rows_5_fail",
+                &build_strokes(5, 6, 3, 40, ch),
+                w,
+                rect,
+                false,
+            );
+            // `5` runs/row -> false!
+            check(
+                "runs_5_fail",
+                &build_strokes(6, 5, 3, 40, ch),
+                w,
+                rect,
+                false,
+            );
+            // Delta `39` (< 40) -> false!
+            check(
+                "delta_39_fail",
+                &build_strokes(6, 6, 3, 39, ch),
+                w,
+                rect,
+                false,
+            );
+            // Smooth background step `4` (> 3 -> mid-range!) -> false!
+            check(
+                "bg_step_4_fail",
+                &build_strokes(6, 6, 4, 40, ch),
+                w,
+                rect,
+                false,
+            );
+        }
+
+        // 3. Exact `mid` boundary (`<= 12%` passes, `> 12%` fails) and `smooth`
+        //    boundary (`>= 60%` passes, `< 60%` fails) placed on the LAST row to
+        //    verify exact equivalence with early bailout!
+        //    Use `w = 26` (`25` pairs/row) x `h = 20` -> `n_pairs = 500`:
+        //    `max_mid = 60` (`12%`), `min_smooth = 300` (`60%`).
+        let (bw, bh) = (26usize, 20usize);
+        let brect = TileRect {
+            x: 0,
+            y: 0,
+            w: bw as u32,
+            h: bh as u32,
+        };
+        let build_mid_case = |mid_pairs: usize| {
+            let mut buf = vec![Vec4u8(100, 100, 100, 0xFF); bw * bh];
+            // Top 6 rows: 6 sharp runs each (12 sharp pairs/row = 72 sharp pairs = 14.4%).
+            for ry in 0..6 {
+                for k in 0..6 {
+                    buf[ry * bw + 2 + k * 3] = Vec4u8(180, 100, 100, 0xFF);
+                }
+            }
+            // Place `mid_pairs` delta=10 steps starting at the bottom rows.
+            let mut left = mid_pairs;
+            for ry in (6..bh).rev() {
+                let mut cur = 50u8;
+                for rx in 0..bw {
+                    if rx > 0 && left > 0 {
+                        cur = if cur < 200 { cur + 10 } else { cur - 10 };
+                        left -= 1;
+                    }
+                    buf[ry * bw + rx] = Vec4u8(cur, 100, 100, 0xFF);
+                }
+            }
+            buf
+        };
+        check("mid_exact_60_of_500", &build_mid_case(60), bw, brect, true);
+        check("mid_61_of_500_fail", &build_mid_case(61), bw, brect, false);
+
+        // 4. Glossy specular ribbon / silhouette (`2` runs/row across all 64 rows) -> false.
+        let mut ribbon = vec![Vec4u8(20, 40, 70, 0xFF); 64 * 64];
+        for ry in 0..64 {
+            for rx in 0..64 {
+                let b = (20 + rx) as u8;
+                let g = (40 + ry) as u8;
+                let r = (70 + (rx + ry) / 2) as u8;
+                let cx = 20 + ry / 3;
+                ribbon[ry * 64 + rx] = if rx >= cx && rx <= cx + 3 {
+                    Vec4u8(250, 250, 250, 0xFF)
+                } else {
+                    Vec4u8(b, g, r, 0xFF)
+                };
+            }
+        }
+        check(
+            "glossy_ribbon_2_runs",
+            &ribbon,
+            64,
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 64,
+            },
+            false,
+        );
+
+        // 5. Padded stride + non-zero `(x0, y0)` isolation: hostile mid-texture
+        //    outside `rect` must not poison an inner bimodal text rect, and
+        //    bimodal text outside `rect` must not leak into an inner photo rect.
+        let stride_px = 80usize;
+        let mut padded = vec![Vec4u8(0, 0, 0, 0xFF); stride_px * 40];
+        for y in 0..40 {
+            for x in 0..stride_px {
+                // Mid-range broadband texture outside.
+                let v = ((x * 13 + y * 19) % 200) as u8;
+                padded[y * stride_px + x] = Vec4u8(v, v.wrapping_add(17), v.wrapping_add(37), 0xFF);
+            }
+        }
+        let inner = TileRect {
+            x: 11,
+            y: 7,
+            w: 40,
+            h: 20,
+        };
+        let good = build_strokes(6, 6, 2, 50, 1);
+        for ry in 0..inner.h as usize {
+            for rx in 0..inner.w as usize {
+                let src = if ry < h && rx < w {
+                    good[ry * w + rx]
+                } else {
+                    Vec4u8(40, 40, 40, 0xFF)
+                };
+                padded[(inner.y as usize + ry) * stride_px + inner.x as usize + rx] = src;
+            }
+        }
+        check("padded_inner_bimodal", &padded, stride_px, inner, true);
+
+        // 6. Randomized early-bailout vs full-oracle equivalence across widths
+        //    spanning scalar, SSSE3 (4), AVX2 (8), and AVX-512 (16) seams.
+        let mut rng = 0xD00D_F00D_CAFE_BABEu64;
+        for case in 0..32usize {
+            let rw = 10 + (case * 7) % 55;
+            let rh = 6 + (case * 3) % 18;
+            let mut buf = Vec::with_capacity(rw * rh);
+            for _ in 0..(rw * rh) {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let kind = (rng >> 58) as usize;
+                let v = if kind < 45 {
+                    100 + ((rng >> 48) & 1) as u8
+                } else if kind < 55 && case % 2 == 0 {
+                    200
+                } else {
+                    100 + ((rng >> 40) % 25) as u8
+                };
+                buf.push(Vec4u8(v, 100, 100, (rng >> 24) as u8));
+            }
+            let r = TileRect {
+                x: 0,
+                y: 0,
+                w: rw as u32,
+                h: rh as u32,
+            };
+            let exp = oracle_is_bimodal_text_safe(&buf, rw, r);
+            check("rand_oracle_parity", &buf, rw, r, exp);
+        }
     }
 }
