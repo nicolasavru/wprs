@@ -15,7 +15,9 @@
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::ffi::CStr;
+use std::ffi::c_char;
 use std::ffi::c_int;
+use std::ffi::c_uint;
 use std::ffi::c_void;
 use std::hint;
 use std::num::NonZeroUsize;
@@ -44,6 +46,8 @@ use crate::filtering::palette::PaletteScratch;
 use crate::prelude::*;
 use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::JpegSubsamp;
+use crate::serialization::framing::MAX_JPEG_QUALITY;
+use crate::serialization::framing::MIN_JPEG_QUALITY;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TILE_W;
 
@@ -859,41 +863,220 @@ fn tj_error(handle: turbojpeg::raw::tjhandle) -> anyhow::Error {
     anyhow!("turbojpeg: {}", msg.to_string_lossy())
 }
 
-struct RawJpegCompressor {
-    handle: turbojpeg::raw::tjhandle,
+// Perceptual YCbCr luma base quantization matrix (`kBaseQuantMatrixYCbCr[0..64]`)
+// and low-quality frequency exponents (`kExponent`) from upstream `libjxl`
+// (`lib/jpegli/quant.cc`), stored in natural 8x8 row-major DCT order.
+const JPEGLI_YCBCR_GLOBAL_SCALE: f32 = 1.7396601;
+// Chroma-to-luma quantization ratio (`YC135`): balanced 2-table perceptual
+// chroma scaling without aggressive Cb rolloff on saturated desktop UI edges.
+const JPEGLI_YC135_CHROMA_RATIO: f32 = 1.35;
+// Butteraugli-equivalent distance target at `quality == 90`, matching stock
+// Annex K Q90 bitrate while sharply reducing ringing and chroma bleed.
+const JPEGLI_Q90_DISTANCE: f32 = 1.15;
+// Non-linear low-frequency scaling knee (`kDist0` in `lib/jpegli/quant.cc`).
+const JPEGLI_NONLINEAR_DIST0: f32 = 1.5;
+
+#[rustfmt::skip]
+const JPEGLI_YCBCR_Y_BASE: [f32; 64] = [
+    1.239741, 1.7227116, 2.9212167, 2.8127375, 3.3398197, 3.4636037, 3.8409152, 3.86956,
+    1.7227116, 2.0928895, 2.8456762, 2.7045069, 3.4407673, 3.1662323, 4.025209, 4.0353246,
+    2.9212167, 2.8456762, 2.9587402, 3.3862948, 3.6195238, 3.904628, 3.7578359, 4.2374477,
+    2.8127375, 2.7045069, 3.3862948, 3.3800588, 4.167987, 4.8055105, 4.784259, 4.605934,
+    3.3398197, 3.4407673, 3.6195238, 4.167987, 4.579851, 4.923237, 5.574107, 5.4853334,
+    3.4636037, 3.1662323, 3.904628, 4.8055105, 4.923237, 5.43936, 5.093896, 6.0872254,
+    3.8409152, 4.025209, 3.7578359, 4.784259, 5.574107, 5.093896, 5.438461, 5.403736,
+    3.86956, 4.0353246, 4.2374477, 4.605934, 5.4853334, 6.0872254, 5.403736, 4.377871,
+];
+
+#[rustfmt::skip]
+const JPEGLI_DISTANCE_EXPONENT: [f32; 64] = [
+    1.00, 0.51, 0.67, 0.74, 1.00, 1.00, 1.00, 1.00,
+    0.51, 0.66, 0.69, 0.87, 1.00, 1.00, 1.00, 1.00,
+    0.67, 0.69, 0.84, 0.83, 0.96, 1.00, 1.00, 1.00,
+    0.74, 0.87, 0.83, 1.00, 1.00, 0.91, 0.91, 1.00,
+    1.00, 1.00, 0.96, 1.00, 1.00, 1.00, 1.00, 1.00,
+    1.00, 1.00, 1.00, 0.91, 1.00, 1.00, 1.00, 1.00,
+    1.00, 1.00, 1.00, 0.91, 1.00, 1.00, 1.00, 1.00,
+    1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00,
+];
+
+/// Maps JPEG quality `1..=100` to `jpegli` Butteraugli distance
+/// (`jpegli_quality_to_distance` in upstream `libjxl` `lib/jpegli/encode.cc`),
+/// returning `1.0` at `quality == 90`.
+fn jpegli_quality_to_distance(quality: u8) -> f32 {
+    let q = quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
+    if q >= 100 {
+        0.01
+    } else if q >= 30 {
+        0.1 + f32::from(100 - q) * 0.09
+    } else {
+        let qf = f32::from(q);
+        (53.0 / 3000.0) * qf * qf - (23.0 / 20.0) * qf + 25.0
+    }
 }
 
-// SAFETY: Each libjpeg-turbo handle owns independent compression state and is
-// moved into a single worker thread slot (never shared concurrently).
+/// Computes the baseline 8-bit (`1..=255`) `jpegli-YC135` luma (`Y`) and
+/// chroma (`Cb`/`Cr`) quantization tables in natural 8x8 DCT order for
+/// `quality` (`1..=100`), normalized to `d = 1.15` at `quality == 90`.
+fn compute_jpegli_yc135_tables(quality: u8) -> ([c_uint; 64], [c_uint; 64]) {
+    let distance = jpegli_quality_to_distance(quality) * JPEGLI_Q90_DISTANCE;
+    let mut y_table = [1 as c_uint; 64];
+    let mut c_table = [1 as c_uint; 64];
+    for k in 0..64 {
+        let dist_scale = if distance < JPEGLI_NONLINEAR_DIST0 {
+            distance
+        } else {
+            let exp = JPEGLI_DISTANCE_EXPONENT[k];
+            let mul = JPEGLI_NONLINEAR_DIST0.powf(1.0 - exp);
+            (0.5 * distance).max(mul * distance.powf(exp))
+        };
+        let y_f = JPEGLI_YCBCR_GLOBAL_SCALE * dist_scale * JPEGLI_YCBCR_Y_BASE[k];
+        let c_f = y_f * JPEGLI_YC135_CHROMA_RATIO;
+        y_table[k] = (y_f.round() as i32).clamp(1, 255) as c_uint;
+        c_table[k] = (c_f.round() as i32).clamp(1, 255) as c_uint;
+    }
+    (y_table, c_table)
+}
+
+#[repr(C)]
+struct WprsJpegCompressor {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn wprs_jpeg_compressor_new() -> *mut WprsJpegCompressor;
+    fn wprs_jpeg_compressor_free(comp: *mut WprsJpegCompressor);
+    fn wprs_jpeg_compress_bgrx(
+        comp: *mut WprsJpegCompressor,
+        src_bgrx: *const u8,
+        width: u32,
+        pitch: usize,
+        height: u32,
+        y_h_samp: c_int,
+        y_v_samp: c_int,
+        y_table: *const c_uint,
+        c_table: *const c_uint,
+        dst_buf: *mut u8,
+        dst_cap: usize,
+        out_len: *mut usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+}
+
+struct RawJpegCompressor {
+    handle: *mut WprsJpegCompressor,
+    cached_quality: Option<u8>,
+    y_table: [c_uint; 64],
+    c_table: [c_uint; 64],
+}
+
+// SAFETY: Each `WprsJpegCompressor` owns an independent `jpeg_compress_struct`
+// and is moved into a single worker thread slot (never shared concurrently).
 unsafe impl Send for RawJpegCompressor {}
 
 impl Drop for RawJpegCompressor {
     fn drop(&mut self) {
-        // SAFETY: `self.handle` was created by `tj3Init` and is destroyed once.
-        unsafe { turbojpeg::raw::tj3Destroy(self.handle) };
+        // SAFETY: `self.handle` was created by `wprs_jpeg_compressor_new` and
+        // is destroyed once.
+        unsafe { wprs_jpeg_compressor_free(self.handle) };
     }
 }
 
 impl RawJpegCompressor {
     fn new() -> Result<Self> {
-        // SAFETY: `tj3Init` takes a valid `TJINIT` enum value.
-        let handle =
-            unsafe { turbojpeg::raw::tj3Init(turbojpeg::raw::TJINIT_TJINIT_COMPRESS as c_int) };
+        // SAFETY: Allocates and initializes an opaque `wprs_jpeg_compressor`.
+        let handle = unsafe { wprs_jpeg_compressor_new() };
         if handle.is_null() {
-            return Err(tj_error(ptr::null_mut()));
+            bail!("libjpeg-turbo: failed to initialize JPEG compressor");
         }
-        let mut this = Self { handle };
-        this.set(turbojpeg::raw::TJPARAM_TJPARAM_NOREALLOC, 1)?;
-        Ok(this)
+        Ok(Self {
+            handle,
+            cached_quality: None,
+            y_table: [1; 64],
+            c_table: [1; 64],
+        })
     }
 
-    fn set(&mut self, param: turbojpeg::raw::TJPARAM, value: c_int) -> Result<()> {
-        // SAFETY: `self.handle` is a valid live compressor handle.
-        let res = unsafe { turbojpeg::raw::tj3Set(self.handle, param as c_int, value) };
-        if res != 0 {
-            return Err(tj_error(self.handle));
+    /// Compresses a `width x height` BGRX rectangle starting at `src` (row
+    /// stride `pitch` bytes) into `dst`, returning the number of JPEG bytes
+    /// written.
+    ///
+    /// # Safety
+    /// `src` must point to `height` readable, initialized rows of `width * 4`
+    /// bytes separated by `pitch >= width * 4` bytes, with no concurrent
+    /// mutation within `[row * pitch .. row * pitch + width * 4)`.
+    unsafe fn compress_bgrx_into(
+        &mut self,
+        src: *const u8,
+        width: usize,
+        pitch: usize,
+        height: usize,
+        quality: u8,
+        subsamp: JpegSubsamp,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
+            bail!(
+                "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
+            );
         }
-        Ok(())
+        if width == 0 || height == 0 || pitch < width.saturating_mul(4) {
+            bail!("invalid JPEG encode geometry {width}x{height} pitch={pitch}");
+        }
+        let width_u32: u32 = width.try_into().context(loc!(), "JPEG width exceeds u32")?;
+        let height_u32: u32 = height
+            .try_into()
+            .context(loc!(), "JPEG height exceeds u32")?;
+
+        if self.cached_quality != Some(quality) {
+            let (y_table, c_table) = compute_jpegli_yc135_tables(quality);
+            self.y_table = y_table;
+            self.c_table = c_table;
+            self.cached_quality = Some(quality);
+        }
+
+        let (y_h_samp, y_v_samp): (c_int, c_int) = match subsamp {
+            JpegSubsamp::Sub444 => (1, 1),
+            JpegSubsamp::Sub422 => (2, 1),
+            JpegSubsamp::Sub420 => (2, 2),
+        };
+        let mut out_len = 0usize;
+        let mut err_buf = [0 as c_char; 256];
+        // SAFETY: `self.handle` is live, caller upholds the `src` geometry
+        // contract, `y_table` and `c_table` each contain 64 initialized
+        // entries, and `dst` / `err_buf` are valid writable buffers.
+        let rc = unsafe {
+            wprs_jpeg_compress_bgrx(
+                self.handle,
+                src,
+                width_u32,
+                pitch,
+                height_u32,
+                y_h_samp,
+                y_v_samp,
+                self.y_table.as_ptr(),
+                self.c_table.as_ptr(),
+                dst.as_mut_ptr(),
+                dst.len(),
+                &mut out_len,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            // SAFETY: `wprs_jpeg_compress_bgrx` NUL-terminates `err_buf` on
+            // failure whenever `err_cap > 0`.
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) };
+            bail!("libjpeg-turbo: {}", msg.to_string_lossy());
+        }
+        if out_len > dst.len() {
+            bail!(
+                "libjpeg-turbo returned invalid output size {out_len} (cap {})",
+                dst.len()
+            );
+        }
+        Ok(out_len)
     }
 }
 
@@ -1180,8 +1363,6 @@ pub(crate) struct CompressorWorkerState {
     pub(crate) filt_alpha: Vec<u8>,
     pub(crate) palette: PaletteScratch,
     jpeg_compressor: Option<RawJpegCompressor>,
-    jpeg_quality: u8,
-    jpeg_subsamp: JpegSubsamp,
     pub(crate) jpeg_pixels: Vec<u8>,
     jpeg_out: Vec<u8>,
     pub(crate) worker_idx: usize,
@@ -1202,8 +1383,6 @@ impl CompressorWorkerState {
             filt_alpha: Vec::new(),
             palette: PaletteScratch::new(),
             jpeg_compressor: None,
-            jpeg_quality: 0,
-            jpeg_subsamp: JpegSubsamp::Sub444,
             jpeg_pixels: Vec::new(),
             jpeg_out: Vec::new(),
             worker_idx,
@@ -1260,8 +1439,9 @@ impl CompressorWorkerState {
     }
 
     /// Compresses a `width x height` BGRX rectangle starting at `src` with row
-    /// stride `pitch` bytes directly via `tj3Compress8`, lazily initializing
-    /// `RawJpegCompressor` and reusing `self.jpeg_out` across tiles.
+    /// stride `pitch` bytes via `libjpeg-turbo` using `jpegli-YC135` perceptual
+    /// quantization tables, lazily initializing `RawJpegCompressor` and reusing
+    /// `self.jpeg_out` across tiles.
     ///
     /// # Safety
     /// `src` must point to `height` readable, initialized rows of `width * 4`
@@ -1279,70 +1459,40 @@ impl CompressorWorkerState {
         quality: u8,
         subsamp: JpegSubsamp,
     ) -> Result<Vec<u8>> {
-        if width == 0 || height == 0 || pitch < width * 4 {
+        if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
+            bail!(
+                "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
+            );
+        }
+        if width == 0 || height == 0 || pitch < width.saturating_mul(4) {
             bail!("invalid JPEG encode geometry {width}x{height} pitch={pitch}");
         }
-        let width_i: c_int = width
-            .try_into()
-            .context(loc!(), "JPEG width exceeds c_int")?;
-        let pitch_i: c_int = pitch
-            .try_into()
-            .context(loc!(), "JPEG pitch exceeds c_int")?;
-        let height_i: c_int = height
-            .try_into()
-            .context(loc!(), "JPEG height exceeds c_int")?;
 
-        let tj_subsamp: turbojpeg::Subsamp = subsamp.into();
-        let needed = turbojpeg::compressed_buf_len(width, height, tj_subsamp).location(loc!())?;
+        let needed =
+            turbojpeg::compressed_buf_len(width, height, subsamp.into()).location(loc!())?;
         if self.jpeg_out.len() < needed {
             self.jpeg_out.resize(needed, 0);
         }
-        let newly_created = self.jpeg_compressor.is_none();
         let comp = match &mut self.jpeg_compressor {
             Some(c) => c,
             None => self
                 .jpeg_compressor
                 .insert(RawJpegCompressor::new().location(loc!())?),
         };
-        if newly_created || self.jpeg_quality != quality {
-            comp.set(
-                turbojpeg::raw::TJPARAM_TJPARAM_QUALITY,
-                c_int::from(quality),
-            )
-            .location(loc!())?;
-            self.jpeg_quality = quality;
-        }
-        if newly_created || self.jpeg_subsamp != subsamp {
-            comp.set(turbojpeg::raw::TJPARAM_TJPARAM_SUBSAMP, tj_subsamp as c_int)
-                .location(loc!())?;
-            self.jpeg_subsamp = subsamp;
-        }
-        let mut out_ptr = self.jpeg_out.as_mut_ptr();
-        let mut out_len: turbojpeg::raw::size_t = needed
-            .try_into()
-            .context(loc!(), "JPEG output buffer len exceeds size_t")?;
         // SAFETY: Caller guarantees `src` is valid for `height` rows of
-        // `width * 4` bytes at stride `pitch`, `comp.handle` has
-        // `TJPARAM_NOREALLOC = 1`, and `out_ptr` has `needed` writable bytes.
-        let res = unsafe {
-            turbojpeg::raw::tj3Compress8(
-                comp.handle,
+        // `width * 4` bytes at stride `pitch`.
+        let written = unsafe {
+            comp.compress_bgrx_into(
                 src,
-                width_i,
-                pitch_i,
-                height_i,
-                turbojpeg::raw::TJPF_TJPF_BGRX,
-                &mut out_ptr,
-                &mut out_len,
+                width,
+                pitch,
+                height,
+                quality,
+                subsamp,
+                &mut self.jpeg_out[..needed],
             )
-        };
-        if res != 0 {
-            return Err(tj_error(comp.handle)).location(loc!());
         }
-        let written = out_len as usize;
-        if out_ptr.is_null() || written > needed {
-            bail!("turbojpeg returned invalid output size {written} (cap {needed})");
-        }
+        .location(loc!())?;
         Ok(self.jpeg_out[..written].to_vec())
     }
 
@@ -2254,5 +2404,405 @@ mod tests {
             barrier_all.wait();
         });
         assert_eq!(ran.load(Ordering::SeqCst), THREADS);
+    }
+
+    #[rustfmt::skip]
+    const EXPECTED_Q90_Y: [c_uint; 64] = [
+         2,  3,  6,  6,  7,  7,  8,  8,
+         3,  4,  6,  5,  7,  6,  8,  8,
+         6,  6,  6,  7,  7,  8,  8,  8,
+         6,  5,  7,  7,  8, 10, 10,  9,
+         7,  7,  7,  8,  9, 10, 11, 11,
+         7,  6,  8, 10, 10, 11, 10, 12,
+         8,  8,  8, 10, 11, 10, 11, 11,
+         8,  8,  8,  9, 11, 12, 11,  9,
+    ];
+
+    #[rustfmt::skip]
+    const EXPECTED_Q90_C: [c_uint; 64] = [
+         3,  5,  8,  8,  9,  9, 10, 10,
+         5,  6,  8,  7,  9,  9, 11, 11,
+         8,  8,  8,  9, 10, 11, 10, 11,
+         8,  7,  9,  9, 11, 13, 13, 12,
+         9,  9, 10, 11, 12, 13, 15, 15,
+         9,  9, 11, 13, 13, 15, 14, 16,
+        10, 11, 10, 13, 15, 14, 15, 15,
+        10, 11, 11, 12, 15, 16, 15, 12,
+    ];
+
+    // ITU-T T.81 Table A.6 zigzag-to-natural-order index map.
+    #[rustfmt::skip]
+    const JPEG_ZIGZAG_TO_NATURAL: [usize; 64] = [
+         0,  1,  8, 16,  9,  2,  3, 10,
+        17, 24, 32, 25, 18, 11,  4,  5,
+        12, 19, 26, 33, 40, 48, 41, 34,
+        27, 20, 13,  6,  7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36,
+        29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46,
+        53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+
+    #[test]
+    fn test_jpegli_yc135_tables_monotonic_bounds_and_q90_values() {
+        let (y90, c90) = compute_jpegli_yc135_tables(90);
+        assert_eq!(y90, EXPECTED_Q90_Y);
+        assert_eq!(c90, EXPECTED_Q90_C);
+
+        let (y100, c100) = compute_jpegli_yc135_tables(100);
+        assert_eq!(y100, [1 as c_uint; 64]);
+        assert_eq!(c100, [1 as c_uint; 64]);
+
+        let mut prev = compute_jpegli_yc135_tables(MIN_JPEG_QUALITY);
+        for (&yv, &cv) in prev.0.iter().zip(prev.1.iter()) {
+            assert!((1..=255).contains(&yv));
+            assert!((1..=255).contains(&cv));
+            assert!(cv >= yv);
+        }
+        for q in (MIN_JPEG_QUALITY + 1)..=MAX_JPEG_QUALITY {
+            let cur = compute_jpegli_yc135_tables(q);
+            for k in 0..64 {
+                assert!((1..=255).contains(&cur.0[k]), "q={q} k={k}");
+                assert!((1..=255).contains(&cur.1[k]), "q={q} k={k}");
+                assert!(cur.1[k] >= cur.0[k], "q={q} k={k}");
+                assert!(
+                    cur.0[k] <= prev.0[k],
+                    "Y non-monotonic at q={q} k={k}: {} > {}",
+                    cur.0[k],
+                    prev.0[k]
+                );
+                assert!(
+                    cur.1[k] <= prev.1[k],
+                    "C non-monotonic at q={q} k={k}: {} > {}",
+                    cur.1[k],
+                    prev.1[k]
+                );
+            }
+            prev = cur;
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_jpeg_dqt_marker_matches_jpegli_yc135_q90() {
+        let mut comp_state = CompressorWorkerState::new(0, 1).unwrap();
+        let w = 64usize;
+        let h = 64usize;
+        let mut bgrx = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                bgrx[off] = ((x * 4 + y) & 0xFF) as u8;
+                bgrx[off + 1] = ((x * 2 + y * 3) & 0xFF) as u8;
+                bgrx[off + 2] = (((x * 5) ^ (y * 7)) & 0xFF) as u8;
+                bgrx[off + 3] = 0xAA;
+            }
+        }
+
+        for (subsamp, expected_y_hv) in [
+            (JpegSubsamp::Sub444, 0x11u8),
+            (JpegSubsamp::Sub422, 0x21u8),
+            (JpegSubsamp::Sub420, 0x22u8),
+        ] {
+            // SAFETY: `bgrx` has `w * h * 4` initialized bytes.
+            let jpeg = unsafe {
+                comp_state.compress_jpeg_strided_raw(bgrx.as_ptr(), w, w * 4, h, 90, subsamp)
+            }
+            .unwrap();
+            assert!(jpeg.len() >= 4 && jpeg[0] == 0xFF && jpeg[1] == 0xD8);
+
+            let mut dqt_tables: [Option<[c_uint; 64]>; 4] = [None; 4];
+            let mut sof0_comps: Option<[(u8, u8); 3]> = None;
+            let mut pos = 2usize;
+            while pos + 2 <= jpeg.len() {
+                assert_eq!(jpeg[pos], 0xFF, "expected marker at offset {pos}");
+                while pos < jpeg.len() && jpeg[pos] == 0xFF {
+                    pos += 1;
+                }
+                assert!(pos < jpeg.len());
+                let marker = jpeg[pos];
+                pos += 1;
+                if marker == 0xDA || marker == 0xD9 {
+                    break;
+                }
+                assert!(pos + 2 <= jpeg.len());
+                let seg_len = u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]) as usize;
+                assert!(seg_len >= 2 && pos + seg_len <= jpeg.len());
+                let payload = &jpeg[pos + 2..pos + seg_len];
+                pos += seg_len;
+
+                if marker == 0xDB {
+                    let mut p = 0usize;
+                    while p < payload.len() {
+                        let pq_tq = payload[p];
+                        p += 1;
+                        let pq = pq_tq >> 4;
+                        let tq = (pq_tq & 0x0F) as usize;
+                        assert_eq!(pq, 0, "expected 8-bit baseline DQT precision");
+                        assert!(tq < 4 && p + 64 <= payload.len());
+                        let mut natural = [0 as c_uint; 64];
+                        for (zz_idx, &nat_idx) in JPEG_ZIGZAG_TO_NATURAL.iter().enumerate() {
+                            natural[nat_idx] = c_uint::from(payload[p + zz_idx]);
+                        }
+                        dqt_tables[tq] = Some(natural);
+                        p += 64;
+                    }
+                } else if marker == 0xC0 {
+                    assert_eq!(payload[0], 8, "expected 8-bit baseline SOF0");
+                    assert_eq!(u16::from_be_bytes([payload[1], payload[2]]) as usize, h);
+                    assert_eq!(u16::from_be_bytes([payload[3], payload[4]]) as usize, w);
+                    assert_eq!(payload[5], 3, "expected 3 YCbCr components");
+                    let mut comps = [(0u8, 0u8); 3];
+                    for (ci, slot) in comps.iter_mut().enumerate() {
+                        let base = 6 + ci * 3;
+                        *slot = (payload[base + 1], payload[base + 2]);
+                    }
+                    sof0_comps = Some(comps);
+                }
+            }
+
+            assert_eq!(dqt_tables[0], Some(EXPECTED_Q90_Y), "{subsamp:?} Y DQT");
+            assert_eq!(dqt_tables[1], Some(EXPECTED_Q90_C), "{subsamp:?} C DQT");
+            assert_eq!(dqt_tables[2], None);
+            assert_eq!(dqt_tables[3], None);
+            assert_eq!(
+                sof0_comps,
+                Some([(expected_y_hv, 0), (0x11, 1), (0x11, 1)]),
+                "{subsamp:?} SOF0 components"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_jpeg_roundtrip_qualities_subsamp_odd_dims_and_strided() {
+        let mut comp_state = CompressorWorkerState::new(0, 1).unwrap();
+        let mut decomp_state = DecompressorWorkerState::new(0).unwrap();
+
+        let make_strided_bgrx = |w: usize, h: usize, stride_px: usize| -> Vec<u8> {
+            let tri = |v: usize| -> u8 {
+                let m = v % 510;
+                if m < 255 { m as u8 } else { (510 - m) as u8 }
+            };
+            let mut buf = vec![0x5Au8; h * stride_px * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * stride_px + x) * 4;
+                    buf[off] = tri(x * 3 + y * 5 + 17);
+                    buf[off + 1] = tri(x * 7 + y * 2 + 63);
+                    buf[off + 2] = tri(x * 2 + y * 9 + 111);
+                    buf[off + 3] = 0x33;
+                }
+            }
+            buf
+        };
+
+        for (w, h, pad_px) in [(1, 1, 7), (17, 19, 13), (64, 64, 0), (255, 129, 37)] {
+            let stride_px = w + pad_px;
+            let src = make_strided_bgrx(w, h, stride_px);
+            let dst_stride_px = w + 11;
+
+            for subsamp in [
+                JpegSubsamp::Sub444,
+                JpegSubsamp::Sub422,
+                JpegSubsamp::Sub420,
+            ] {
+                let mut prev_q90_jpeg = Vec::new();
+                let mut prev_q70_jpeg = Vec::new();
+                for quality in [1u8, 50, 70, 85, 90, 95, 100] {
+                    // SAFETY: `src` owns `h * stride_px * 4` initialized bytes.
+                    let jpeg = unsafe {
+                        comp_state.compress_jpeg_strided_raw(
+                            src.as_ptr(),
+                            w,
+                            stride_px * 4,
+                            h,
+                            quality,
+                            subsamp,
+                        )
+                    }
+                    .unwrap();
+                    if quality == 70 {
+                        prev_q70_jpeg = jpeg.clone();
+                    } else if quality == 90 {
+                        prev_q90_jpeg = jpeg.clone();
+                    }
+
+                    let mut dst = vec![0xA5u8; h * dst_stride_px * 4];
+                    // SAFETY: `dst` owns `h * dst_stride_px * 4` writable bytes.
+                    unsafe {
+                        decomp_state.decompress_jpeg_into_raw(
+                            &jpeg,
+                            w,
+                            h,
+                            dst.as_mut_ptr(),
+                            dst_stride_px * 4,
+                        )
+                    }
+                    .unwrap();
+
+                    let mut sse = 0u64;
+                    for y in 0..h {
+                        for x in 0..w {
+                            let s_off = (y * stride_px + x) * 4;
+                            let d_off = (y * dst_stride_px + x) * 4;
+                            assert_eq!(dst[d_off + 3], 0xFF, "alpha must be 0xFF");
+                            for ch in 0..3 {
+                                let d = i64::from(src[s_off + ch]) - i64::from(dst[d_off + ch]);
+                                sse += (d * d) as u64;
+                            }
+                        }
+                        let pad_start = (y * dst_stride_px + w) * 4;
+                        let pad_end = (y + 1) * dst_stride_px * 4;
+                        assert!(
+                            dst[pad_start..pad_end].iter().all(|&b| b == 0xA5),
+                            "decode overwrote row padding"
+                        );
+                    }
+                    if w >= 64 && subsamp == JpegSubsamp::Sub444 && quality >= 90 {
+                        let mse = sse as f64 / ((w * h * 3) as f64);
+                        let psnr = if mse == 0.0 {
+                            99.0
+                        } else {
+                            10.0 * ((255.0 * 255.0) / mse).log10()
+                        };
+                        let min_psnr = if quality == 100 { 48.0 } else { 40.0 };
+                        assert!(
+                            psnr >= min_psnr,
+                            "{w}x{h} Q{quality} {subsamp:?}: PSNR {psnr:.2} < {min_psnr}"
+                        );
+                    }
+                }
+                if w >= 17 {
+                    assert_ne!(
+                        prev_q70_jpeg, prev_q90_jpeg,
+                        "cached DQT tables must update when quality changes"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_jpeg_error_recovery_and_invalid_args() {
+        let mut comp = RawJpegCompressor::new().unwrap();
+        let mut fresh = RawJpegCompressor::new().unwrap();
+        let mut decomp_state = DecompressorWorkerState::new(0).unwrap();
+
+        let w = 64usize;
+        let h = 64usize;
+        let mut src = vec![0u8; w * h * 4];
+        let mut prng = 0x1234_5678_9ABC_DEF0u64;
+        for chunk in src.as_chunks_mut::<4>().0 {
+            prng = prng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            chunk[0] = (prng >> 56) as u8;
+            chunk[1] = (prng >> 48) as u8;
+            chunk[2] = (prng >> 40) as u8;
+            chunk[3] = 0xFF;
+        }
+
+        // Tiny destination buffers must fail cleanly via setjmp/longjmp (no
+        // abort) and leave `comp` completely reusable.
+        for cap in [0usize, 1, 16, 128, 512] {
+            let mut tiny = vec![0u8; cap];
+            // SAFETY: `src` has `w * h * 4` initialized bytes.
+            let err = unsafe {
+                comp.compress_bgrx_into(
+                    src.as_ptr(),
+                    w,
+                    w * 4,
+                    h,
+                    90,
+                    JpegSubsamp::Sub444,
+                    &mut tiny,
+                )
+            }
+            .expect_err(&format!("expected overflow error for cap={cap}"));
+            assert!(
+                !err.to_string().is_empty(),
+                "error message must be non-empty for cap={cap}"
+            );
+        }
+
+        // Invalid quality and geometry must fail cleanly without corrupting state.
+        let needed = turbojpeg::compressed_buf_len(w, h, turbojpeg::Subsamp::None).unwrap();
+        let mut ok_buf = vec![0u8; needed];
+        for bad_q in [0u8, 101, 255] {
+            // SAFETY: `src` has `w * h * 4` initialized bytes.
+            assert!(
+                unsafe {
+                    comp.compress_bgrx_into(
+                        src.as_ptr(),
+                        w,
+                        w * 4,
+                        h,
+                        bad_q,
+                        JpegSubsamp::Sub444,
+                        &mut ok_buf,
+                    )
+                }
+                .is_err()
+            );
+        }
+        // SAFETY: Geometry check rejects before reading `src`.
+        assert!(
+            unsafe {
+                comp.compress_bgrx_into(
+                    src.as_ptr(),
+                    w,
+                    w * 4 - 1,
+                    h,
+                    90,
+                    JpegSubsamp::Sub444,
+                    &mut ok_buf,
+                )
+            }
+            .is_err()
+        );
+
+        // Subsequent compress on the same handle must succeed and match a fresh
+        // compressor bit-for-bit.
+        // SAFETY: `src` has `w * h * 4` initialized bytes.
+        let written = unsafe {
+            comp.compress_bgrx_into(
+                src.as_ptr(),
+                w,
+                w * 4,
+                h,
+                90,
+                JpegSubsamp::Sub444,
+                &mut ok_buf,
+            )
+        }
+        .unwrap();
+        let mut ref_buf = vec![0u8; needed];
+        // SAFETY: `src` has `w * h * 4` initialized bytes.
+        let ref_written = unsafe {
+            fresh.compress_bgrx_into(
+                src.as_ptr(),
+                w,
+                w * 4,
+                h,
+                90,
+                JpegSubsamp::Sub444,
+                &mut ref_buf,
+            )
+        }
+        .unwrap();
+        assert_eq!(&ok_buf[..written], &ref_buf[..ref_written]);
+
+        decomp_state
+            .decompress_jpeg_to_scratch(&ok_buf[..written], w, h)
+            .unwrap();
+        assert!(
+            decomp_state.jpeg_pixels[..w * h * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 0xFF)
+        );
     }
 }
