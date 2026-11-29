@@ -21,15 +21,27 @@ Evaluated changing the global Zstd configuration away from level 1 with
 matching `LDM`, and `hashLog` 15/17).
 
 Rejected because negative levels (`L-3`, `L-1`) default-disable Huffman literal
-coding and bloat wire size by `+28.9%` to `+41.5%` (even with
-`LiteralCompressionMode::Enable`, `L-1` only cuts encode `-3%` to `-4%` vs
-`-71%` to `-74%` for literal-only `ZSTD_compressSequencesAndLiterals` on photos,
-and `L-2` and below still bloat wire). Levels `2`–`5` regress both wire size
-(`+2.1%` to `+4.1%`) and encode speed (`1.6x`–`3.8x` slower) because Zstd drops
-`minMatch` from `6` to `5`/`4` and emits false-economy short matches on peaked
-image residuals. `L6` and `L9` cost `4.7x`–`6.3x` encode CPU for `-0.3%` to
-`-5.3%` wire; `LDM` costs `+70%` encode CPU for `-1.9%` wire; `hashLog` 15/17
-slows encode `+15%` with `+0.1%` wire.
+coding and bloat wire size by `+28.9%` to `+41.5%`. Even with explicit
+`ZSTD_c_literalCompressionMode = ZSTD_lcm_huffman`, applying level `-2`
+universally bloats non-AoS classes (`+3.78%` real / `+29.68%` synthetic
+`1/2/4-bpp` palette, `+3.51%` real `8-bpp` palette, `+1.69%` to `+10.80%` wire
+and `+10.2%` to `+21.5%` encode/decode slowdown on non-constant alpha, and
+`+2.24%` dormant shadow RAM); only 3-byte AoS BGR tiles benefit from level `-2`
+with Huffman literals (`stepSize = 3` matching BGR stride and L1d-resident
+`hashLog = 13`). On AoS BGR tiles, `L-3` and `L-4` still bloat real UI/IDE
+wire (`+1.43%` to `+2.14%`), `L-1` keeps `stepSize = 2`, explicit `hashLog = 12`
+bloats warm diffs (`+0.74%` to `+0.80%`), and `MinMatch < 7` (`4`/`5`/`6`)
+regresses both wire and speed across AoS (`+0.86%` to `+6.80%` wire, `+3.9%` to
+`+22.9%` decode), `8-bpp` palette (`+0.24%` to `+2.90%` wire), and alpha
+(`+0.99%` to `+19.09%` wire). Literal-only Huffman
+(`ZSTD_compressSequencesAndLiterals`) was also rejected on non-constant alpha
+(`+114.6%` to `+2299.7%` wire, oracle `-0.001%`) and `8-bpp` palette (`+451.5%`
+real wire, oracle `0.000%`, `1/1,808` tiles). Levels `2`–`5` regress both wire
+size (`+2.1%` to `+4.1%`) and encode speed (`1.6x`–`3.8x` slower) because Zstd
+drops `minMatch` from `6` to `5`/`4` and emits false-economy short matches on
+peaked image residuals. `L6` and `L9` cost `4.7x`–`6.3x` encode CPU for `-0.3%`
+to `-5.3%` wire; `LDM` costs `+70%` encode CPU for `-1.9%` wire; `hashLog`
+`15`/`17` slows encode `+15%` with `+0.1%` wire.
 
 ### OpenZL replacing Zstd L1 `MinMatch(7)`
 
@@ -229,6 +241,55 @@ encode (`+0.27%`) and full-corpus streaming E2E (`+0.96%` MT / `+0.70%` 1T),
 while GCC C-PGO and Rust+C PGO overfit seen workloads and regressed unseen E2E
 (`+2.04%`). `std::hint::cold_path()` produced zero instruction diff on error
 paths and no repeatable win on non-error branches.
+
+### MozJPEG tables, raw 3-table `jpegli`, and per-tile `4:2:0` JPEG gate
+
+Evaluated MozJPEG Tables 2/3/4 (MS-SSIM, ImageMagick/Robidoux, PSNR-HVS-M), raw
+3-table `jpegli`, and a visually-lossless per-tile `4:2:0` chroma-subsampling
+gate for `Hybrid` mode (`Q90 4:4:4` baseline).
+
+Rejected all three in favor of 2-table `jpegli-YC135` (`4:4:4` default). Without
+MozJPEG trellis quantization, Table 3 regressed `screenshot_web` `4:4:4` quality
+(`-1.31 dB` PSNR, `+18.2%` EdgeMAE, `MaxE 52 -> 60` at `+0.8%` JPEG bytes), and
+Tables 2/4 inflated iso-PSNR wire `+1.9%` to `+6.0%` on 4K/photo tiles. Raw
+3-table `jpegli` lacked adaptive quantization, so its coarse `Cb` matrix
+regressed worst-tile `SSIM_min` (`0.898 -> 0.865`) and `MaxE` (`52 -> 87` web,
+`43 -> 82` 4K) on saturated blue/yellow UI. A visually-lossless per-tile `4:2:0`
+gate had almost zero ceiling because low-chroma tiles already compress cheaply
+via `4:4:4` DCT EOB: even an unreachable zero-FP oracle (`dDE_max <= 2.5`,
+`dMaxE <= 6`) saved only `0.00%` of `desktop_4k` and `-0.24%` of
+`screenshot_web` Hybrid wire (`-0.01%` to `-0.08%` for practical zero-FP gates)
+while adding `0.71`–`1.46 ms/frame` of 1T scan overhead.
+
+### RGB/BGR subpixel LCD edge-polarity `TextSafe` detection in Hybrid mode
+
+Evaluated detecting horizontal RGB/BGR LCD subpixel antialiasing fringing
+(`B - R` vs `G[x+1] - G[x-1]` polarity, wide-baseline chroma-centered `w2`, and
+tint-invariant 2-channel monotone phase-shift `ph1` with optional 2D vertical
+guards) strictly incrementally on top of `Palette <= 256`, `35%` dominant-color
+Misra-Gries, and bimodal gradient `is_bimodal_text_safe`.
+
+Rejected at Phase 0 on five independent disqualifiers. First, zero real-corpus
+true positives remained after bimodal `TextSafe` (`ide_corpus` 4K subpixel-RGB
+frames had `0/4,320` `Photo` quadrants; `screenshot_web` and `desktop_4k` had
+zero subpixel-AA quadrants; bimodal `TextSafe` already caught `32/62` realistic
+PangoCairo subpixel-AA tiles including `6/6` smooth gradients/frosted terminals
+and `12/18` photo overlays). Second, raw `B - R` polarity failed both precision
+and recall (`126/1,574` `photo_3d` FPs bloating `Q85 4:2:0` wire `+34.79%`, and
+only `4/30` recall on remaining subpixel tiles). Third, LCD `+/-0.33 px` R/B
+shifts are physically indistinguishable from camera lens lateral/radial
+chromatic aberration: even tint-invariant `ph1` triggered `1`–`10/1,574` FPs on
+unmodified `photo_3d` (`+2.08%` wire) and `22`–`29/189` (`11.6%`–`15.3%`) FPs on
+`photo_pano` under `0.08%`–`0.25%` radial CA (`6`–`11/189` even with a 2D
+vertical guard, since midline radial CA is purely horizontal). Fourth, broadband
+photo/noisy tiles that bypass bimodal `TextSafe` bloat `3.98x`–`4.88x` at
+`Q85 4:2:0` (`2.10x`–`2.70x` at `Q90 4:4:4`) when forced to lossless `AosZstd`;
+adding a smooth-background gate dropped `100%` of photo overlays and noisy
+gradients, leaving only tiny 1-word gradient buttons at `4.46x` Q85 wire. Fifth,
+unlike bimodal `TextSafe` (early-bailing `1,574/1,574` photo quadrants at
+`63.2%` of rows), subpixel polarity cannot bail out early and adds `+36.7%` to
+`+57.9%` 1T photo scan time without ~800–1,200+ lines of multiply-heavy 4-arch
+SIMD.
 
 ## Intentionally Not Tried (Low Expected Ceiling / Unfavorable Tradeoff)
 
