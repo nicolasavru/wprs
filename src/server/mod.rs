@@ -327,6 +327,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
 
         state.object_map.remove(&surface_state.id);
         state.synced_buffers.remove(&surface_state.id);
+        state.pending_pointer_hints.remove(&surface_state.id);
         state.dirty_sync_surfaces.remove(&surface_state.id);
         state.committed_surfaces.remove(&surface_state.id);
         let was_deferred = state.frame_backpressure.remove_deferred(surface_state.id);
@@ -344,6 +345,29 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
         state.flush_ready_deferred_sync_ancestors();
     }
     state.on_dnd_surface_destroyed(surface);
+}
+
+/// Per-surface advisory logical pointer scroll/drag translation hint
+/// accumulated between Wayland commits and consumed on the next buffer encode.
+#[derive(Debug, Copy, Clone, Default)]
+pub(crate) struct PendingPointerHint {
+    pub(crate) focus_logical: Option<(f64, f64)>,
+    pub(crate) delta_logical: (f64, f64),
+}
+
+impl PendingPointerHint {
+    #[inline]
+    pub(crate) fn record(&mut self, focus: (f64, f64), dx: f64, dy: f64) {
+        if focus.0.is_finite() && focus.1.is_finite() {
+            self.focus_logical = Some(focus);
+        }
+        if dx.is_finite() {
+            self.delta_logical.0 += dx;
+        }
+        if dy.is_finite() {
+            self.delta_logical.1 += dy;
+        }
+    }
 }
 
 pub struct WprsServerState {
@@ -387,6 +411,12 @@ pub struct WprsServerState {
     /// currently connected client for each surface so `commit_impl` can diff
     /// incremental updates and skip unchanged quadrants/frames.
     pub synced_buffers: HashMap<WlSurfaceId, SyncedSurfaceBuffer>,
+    /// Advisory logical pointer scroll/drag hints queued per surface between
+    /// pointer events and the next `wl_surface.commit` buffer encode.
+    pub(crate) pending_pointer_hints: HashMap<WlSurfaceId, PendingPointerHint>,
+    /// Last pointer position in surface-local logical coordinates, used to
+    /// derive button-held drag deltas.
+    last_pointer_pos: Option<(WlSurfaceId, (f64, f64))>,
     /// Tracks synchronized subsurfaces that sent a `Commit` to `wprsc` since
     /// their desynchronized ancestor last committed, so bufferless parent sync
     /// commits still forward `Commit(parent)` to flush them on `wprsc`.
@@ -473,6 +503,8 @@ impl WprsServerState {
             tile_cache: ServerTileCache::new(),
             object_map: HashMap::new(),
             synced_buffers: HashMap::new(),
+            pending_pointer_hints: HashMap::new(),
+            last_pointer_pos: None,
             dirty_sync_surfaces: HashSet::new(),
             committed_surfaces: HashSet::new(),
             active_conn_id: None,

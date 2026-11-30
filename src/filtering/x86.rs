@@ -77,8 +77,8 @@ use crate::filtering::tile_hash::RectScanMeta;
 use crate::prelude::*;
 use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::CompressedTile;
+use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::LeafPayload;
-use crate::serialization::framing::ScrollRect;
 use crate::serialization::framing::TileRect;
 use crate::sharding_compression::CompressorWorkerState;
 use crate::sharding_compression::DecompressorWorkerState;
@@ -680,7 +680,7 @@ macro_rules! impl_finish_active_row_band_aes {
 
         #[inline(never)]
         #[target_feature(enable = $base_feat)]
-        unsafe fn detect_scroll_phase1b_impl<const HAS_ALPHA: bool>(
+        unsafe fn detect_copy_rects_after_tier0_impl<const HAS_ALPHA: bool>(
             kernel: Kernel,
             aos: crate::buffer_pointer::BufferPointer<crate::vec4u8::Vec4u8>,
             prev: &[crate::vec4u8::Vec4u8],
@@ -688,51 +688,15 @@ macro_rules! impl_finish_active_row_band_aes {
             stride_px: usize,
             band_y0: usize,
             band_y1: usize,
-            n_strips: usize,
-            tier0_step_y: usize,
-            changed_rows: &[u16; crate::filtering::scroll::MAX_STRIPS],
-            changed_non_uniform: &[u16; crate::filtering::scroll::MAX_STRIPS],
-            min_y: &[u32; crate::filtering::scroll::MAX_STRIPS],
-            max_y: &[u32; crate::filtering::scroll::MAX_STRIPS],
-        ) -> Option<(crate::serialization::framing::ScrollRect, u64)> {
+            grid: &crate::filtering::scroll::Tier0Grid,
+            hints: &crate::filtering::scroll::FrameHints,
+            out: &mut Vec<crate::serialization::framing::CopyRect>,
+        ) {
             // SAFETY: Caller upholds band and buffer bounds invariants.
             unsafe {
-                crate::filtering::scroll::detect_scroll_phase1b_with::<Kernel, HAS_ALPHA>(
-                    kernel,
-                    aos,
-                    prev,
-                    width,
-                    stride_px,
-                    band_y0,
-                    band_y1,
-                    n_strips,
-                    tier0_step_y,
-                    changed_rows,
-                    changed_non_uniform,
-                    min_y,
-                    max_y,
-                )
-            }
-        }
-
-        #[inline(never)]
-        #[target_feature(enable = $base_feat)]
-        unsafe fn expand_and_verify_scroll_candidate_impl<const HAS_ALPHA: bool>(
-            kernel: Kernel,
-            aos: crate::buffer_pointer::BufferPointer<crate::vec4u8::Vec4u8>,
-            prev: &[crate::vec4u8::Vec4u8],
-            width: usize,
-            stride_px: usize,
-            band_y0: usize,
-            band_y1: usize,
-            seed_sx: usize,
-            dy: i32,
-        ) -> Option<(crate::serialization::framing::ScrollRect, u64)> {
-            // SAFETY: Caller upholds band and buffer bounds invariants.
-            unsafe {
-                crate::filtering::scroll::expand_and_verify_candidate_with::<Kernel, HAS_ALPHA>(
-                    kernel, aos, prev, width, stride_px, band_y0, band_y1, seed_sx, dy,
-                )
+                crate::filtering::scroll::detect_copy_rects_after_tier0_with::<Kernel, HAS_ALPHA>(
+                    kernel, aos, prev, width, stride_px, band_y0, band_y1, grid, hints, out,
+                );
             }
         }
     };
@@ -3279,7 +3243,7 @@ mod avx512 {
         }
 
         #[inline(always)]
-        unsafe fn detect_scroll_phase1b<const HAS_ALPHA: bool>(
+        unsafe fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
             self,
             aos: BufferPointer<Vec4u8>,
             prev: &[Vec4u8],
@@ -3287,50 +3251,15 @@ mod avx512 {
             stride_px: usize,
             band_y0: usize,
             band_y1: usize,
-            n_strips: usize,
-            tier0_step_y: usize,
-            changed_rows: &[u16; crate::filtering::scroll::MAX_STRIPS],
-            changed_non_uniform: &[u16; crate::filtering::scroll::MAX_STRIPS],
-            min_y: &[u32; crate::filtering::scroll::MAX_STRIPS],
-            max_y: &[u32; crate::filtering::scroll::MAX_STRIPS],
-        ) -> Option<(crate::serialization::framing::ScrollRect, u64)> {
-            // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller upholds band bounds invariants.
+            grid: &crate::filtering::scroll::Tier0Grid,
+            hints: &crate::filtering::scroll::FrameHints,
+            out: &mut Vec<crate::serialization::framing::CopyRect>,
+        ) {
+            // SAFETY: `self` witnesses CPU features; caller upholds band bounds invariants.
             unsafe {
-                detect_scroll_phase1b_impl::<HAS_ALPHA>(
-                    self,
-                    aos,
-                    prev,
-                    width,
-                    stride_px,
-                    band_y0,
-                    band_y1,
-                    n_strips,
-                    tier0_step_y,
-                    changed_rows,
-                    changed_non_uniform,
-                    min_y,
-                    max_y,
-                )
-            }
-        }
-
-        #[inline(always)]
-        unsafe fn expand_and_verify_scroll_candidate<const HAS_ALPHA: bool>(
-            self,
-            aos: BufferPointer<Vec4u8>,
-            prev: &[Vec4u8],
-            width: usize,
-            stride_px: usize,
-            band_y0: usize,
-            band_y1: usize,
-            seed_sx: usize,
-            dy: i32,
-        ) -> Option<(crate::serialization::framing::ScrollRect, u64)> {
-            // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller upholds band bounds invariants.
-            unsafe {
-                expand_and_verify_scroll_candidate_impl::<HAS_ALPHA>(
-                    self, aos, prev, width, stride_px, band_y0, band_y1, seed_sx, dy,
-                )
+                detect_copy_rects_after_tier0_impl::<HAS_ALPHA>(
+                    self, aos, prev, width, stride_px, band_y0, band_y1, grid, hints, out,
+                );
             }
         }
 
@@ -6556,7 +6485,7 @@ mod avx2 {
         }
 
         #[inline(always)]
-        unsafe fn detect_scroll_phase1b<const HAS_ALPHA: bool>(
+        unsafe fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
             self,
             aos: BufferPointer<Vec4u8>,
             prev: &[Vec4u8],
@@ -6564,50 +6493,15 @@ mod avx2 {
             stride_px: usize,
             band_y0: usize,
             band_y1: usize,
-            n_strips: usize,
-            tier0_step_y: usize,
-            changed_rows: &[u16; crate::filtering::scroll::MAX_STRIPS],
-            changed_non_uniform: &[u16; crate::filtering::scroll::MAX_STRIPS],
-            min_y: &[u32; crate::filtering::scroll::MAX_STRIPS],
-            max_y: &[u32; crate::filtering::scroll::MAX_STRIPS],
-        ) -> Option<(crate::serialization::framing::ScrollRect, u64)> {
+            grid: &crate::filtering::scroll::Tier0Grid,
+            hints: &crate::filtering::scroll::FrameHints,
+            out: &mut Vec<crate::serialization::framing::CopyRect>,
+        ) {
             // SAFETY: `self` witnesses AVX2; caller upholds band bounds invariants.
             unsafe {
-                detect_scroll_phase1b_impl::<HAS_ALPHA>(
-                    self,
-                    aos,
-                    prev,
-                    width,
-                    stride_px,
-                    band_y0,
-                    band_y1,
-                    n_strips,
-                    tier0_step_y,
-                    changed_rows,
-                    changed_non_uniform,
-                    min_y,
-                    max_y,
-                )
-            }
-        }
-
-        #[inline(always)]
-        unsafe fn expand_and_verify_scroll_candidate<const HAS_ALPHA: bool>(
-            self,
-            aos: BufferPointer<Vec4u8>,
-            prev: &[Vec4u8],
-            width: usize,
-            stride_px: usize,
-            band_y0: usize,
-            band_y1: usize,
-            seed_sx: usize,
-            dy: i32,
-        ) -> Option<(crate::serialization::framing::ScrollRect, u64)> {
-            // SAFETY: `self` witnesses AVX2; caller upholds band bounds invariants.
-            unsafe {
-                expand_and_verify_scroll_candidate_impl::<HAS_ALPHA>(
-                    self, aos, prev, width, stride_px, band_y0, band_y1, seed_sx, dy,
-                )
+                detect_copy_rects_after_tier0_impl::<HAS_ALPHA>(
+                    self, aos, prev, width, stride_px, band_y0, band_y1, grid, hints, out,
+                );
             }
         }
 
@@ -8956,7 +8850,7 @@ mod ssse3 {
         }
 
         #[inline(always)]
-        unsafe fn detect_scroll_phase1b<const HAS_ALPHA: bool>(
+        unsafe fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
             self,
             aos: BufferPointer<Vec4u8>,
             prev: &[Vec4u8],
@@ -8964,50 +8858,15 @@ mod ssse3 {
             stride_px: usize,
             band_y0: usize,
             band_y1: usize,
-            n_strips: usize,
-            tier0_step_y: usize,
-            changed_rows: &[u16; crate::filtering::scroll::MAX_STRIPS],
-            changed_non_uniform: &[u16; crate::filtering::scroll::MAX_STRIPS],
-            min_y: &[u32; crate::filtering::scroll::MAX_STRIPS],
-            max_y: &[u32; crate::filtering::scroll::MAX_STRIPS],
-        ) -> Option<(crate::serialization::framing::ScrollRect, u64)> {
+            grid: &crate::filtering::scroll::Tier0Grid,
+            hints: &crate::filtering::scroll::FrameHints,
+            out: &mut Vec<crate::serialization::framing::CopyRect>,
+        ) {
             // SAFETY: `self` witnesses SSSE3; caller upholds band bounds invariants.
             unsafe {
-                detect_scroll_phase1b_impl::<HAS_ALPHA>(
-                    self,
-                    aos,
-                    prev,
-                    width,
-                    stride_px,
-                    band_y0,
-                    band_y1,
-                    n_strips,
-                    tier0_step_y,
-                    changed_rows,
-                    changed_non_uniform,
-                    min_y,
-                    max_y,
-                )
-            }
-        }
-
-        #[inline(always)]
-        unsafe fn expand_and_verify_scroll_candidate<const HAS_ALPHA: bool>(
-            self,
-            aos: BufferPointer<Vec4u8>,
-            prev: &[Vec4u8],
-            width: usize,
-            stride_px: usize,
-            band_y0: usize,
-            band_y1: usize,
-            seed_sx: usize,
-            dy: i32,
-        ) -> Option<(crate::serialization::framing::ScrollRect, u64)> {
-            // SAFETY: `self` witnesses SSSE3; caller upholds band bounds invariants.
-            unsafe {
-                expand_and_verify_scroll_candidate_impl::<HAS_ALPHA>(
-                    self, aos, prev, width, stride_px, band_y0, band_y1, seed_sx, dy,
-                )
+                detect_copy_rects_after_tier0_impl::<HAS_ALPHA>(
+                    self, aos, prev, width, stride_px, band_y0, band_y1, grid, hints, out,
+                );
             }
         }
 
@@ -9104,8 +8963,8 @@ macro_rules! define_tier_wrappers {
             use crate::prelude::*;
             use crate::serialization::framing::AlphaChannel;
             use crate::serialization::framing::CompressedTile;
+            use crate::serialization::framing::CopyRect;
             use crate::serialization::framing::LeafPayload;
-            use crate::serialization::framing::ScrollRect;
             use crate::serialization::framing::TileRect;
             use crate::sharding_compression::CompressorWorkerState;
             use crate::sharding_compression::DecompressorWorkerState;
@@ -9416,7 +9275,7 @@ macro_rules! define_tier_wrappers {
                 stride_px: usize,
                 n_qx: usize,
                 sub_bands: &[ScanSubBand],
-                sr: ScrollRect,
+                sr: CopyRect,
                 dirty_slots: &[AtomicU32],
                 slot_scans: Option<&SlotScans>,
                 cache_non_empty: bool,
@@ -9502,21 +9361,25 @@ macro_rules! define_tier_wrappers {
 
             #[target_feature(enable = $feat)]
             #[inline(never)]
-            pub(super) unsafe fn detect_scroll_in_band<const HAS_ALPHA: bool>(
+            pub(super) unsafe fn detect_copy_rects_in_band<const HAS_ALPHA: bool>(
                 aos: BufferPointer<Vec4u8>,
                 prev: &[Vec4u8],
                 width: usize,
                 stride_px: usize,
                 band_y0: usize,
                 band_y1: usize,
-            ) -> (Option<(ScrollRect, u64)>, u64) {
+                hints: &crate::filtering::scroll::FrameHints,
+                out: &mut Vec<CopyRect>,
+            ) -> u64 {
                 // SAFETY: Caller verified CPU feature support and band bounds invariants.
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::scroll::detect_scroll_in_band_with::<
+                    crate::filtering::scroll::detect_copy_rects_in_band_with::<
                         super::$tier_mod::Kernel,
                         HAS_ALPHA,
-                    >(kernel, aos, prev, width, stride_px, band_y0, band_y1)
+                    >(
+                        kernel, aos, prev, width, stride_px, band_y0, band_y1, hints, out,
+                    )
                 }
             }
 
@@ -9525,7 +9388,8 @@ macro_rules! define_tier_wrappers {
             pub(super) unsafe fn apply_scroll_rows_stream<const PREFETCH_SRC: bool>(
                 base: *mut u8,
                 stride: usize,
-                sx: usize,
+                src_x: usize,
+                dst_x: usize,
                 len: usize,
                 src_y0: usize,
                 dst_y0: usize,
@@ -9540,7 +9404,8 @@ macro_rules! define_tier_wrappers {
                         super::$tier_mod::Kernel,
                         PREFETCH_SRC,
                     >(
-                        kernel, base, stride, sx, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                        kernel, base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev,
+                        disjoint,
                     );
                 }
             }
@@ -10589,7 +10454,7 @@ impl X86Tier {
         stride_px: usize,
         n_qx: usize,
         sub_bands: &[ScanSubBand],
-        sr: ScrollRect,
+        sr: CopyRect,
         dirty_slots: &[AtomicU32],
         slot_scans: Option<&SlotScans>,
         cache_non_empty: bool,
@@ -10911,9 +10776,9 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::scroll::detect_scroll_in_band_with`] invariants.
+    /// Caller must uphold [`super::scroll::detect_copy_rects_in_band_with`] invariants.
     #[inline(always)]
-    pub(super) unsafe fn detect_scroll_in_band<const HAS_ALPHA: bool>(
+    pub(super) unsafe fn detect_copy_rects_in_band<const HAS_ALPHA: bool>(
         self,
         aos: BufferPointer<Vec4u8>,
         prev: &[Vec4u8],
@@ -10921,7 +10786,9 @@ impl X86Tier {
         stride_px: usize,
         band_y0: usize,
         band_y1: usize,
-    ) -> (Option<(ScrollRect, u64)>, u64) {
+        hints: &super::scroll::FrameHints,
+        out: &mut Vec<CopyRect>,
+    ) -> u64 {
         // SAFETY: Each arm's tier witness verifies required CPU features, and
         // caller upholds band and buffer bounds invariants.
         unsafe {
@@ -10936,7 +10803,7 @@ impl X86Tier {
                     )),
                 ))]
                 Self::Scalar => {
-                    super::scroll::detect_scroll_in_band_with::<ScalarKernel, HAS_ALPHA>(
+                    super::scroll::detect_copy_rects_in_band_with::<ScalarKernel, HAS_ALPHA>(
                         ScalarKernel,
                         aos,
                         prev,
@@ -10944,6 +10811,8 @@ impl X86Tier {
                         stride_px,
                         band_y0,
                         band_y1,
+                        hints,
+                        out,
                     )
                 },
                 #[cfg(all(
@@ -10954,19 +10823,19 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Ssse3 => dispatch_ssse3::detect_scroll_in_band::<HAS_ALPHA>(
-                    aos, prev, width, stride_px, band_y0, band_y1,
+                Self::Ssse3 => dispatch_ssse3::detect_copy_rects_in_band::<HAS_ALPHA>(
+                    aos, prev, width, stride_px, band_y0, band_y1, hints, out,
                 ),
                 #[cfg(not(all(
                     target_feature = "avx512bw",
                     target_feature = "avx512vl",
                     target_feature = "avx512vbmi",
                 )))]
-                Self::Avx2 => dispatch_avx2::detect_scroll_in_band::<HAS_ALPHA>(
-                    aos, prev, width, stride_px, band_y0, band_y1,
+                Self::Avx2 => dispatch_avx2::detect_copy_rects_in_band::<HAS_ALPHA>(
+                    aos, prev, width, stride_px, band_y0, band_y1, hints, out,
                 ),
-                Self::Avx512 => dispatch_avx512::detect_scroll_in_band::<HAS_ALPHA>(
-                    aos, prev, width, stride_px, band_y0, band_y1,
+                Self::Avx512 => dispatch_avx512::detect_copy_rects_in_band::<HAS_ALPHA>(
+                    aos, prev, width, stride_px, band_y0, band_y1, hints, out,
                 ),
             }
         }
@@ -10979,7 +10848,8 @@ impl X86Tier {
         self,
         base: *mut u8,
         stride: usize,
-        sx: usize,
+        src_x: usize,
+        dst_x: usize,
         len: usize,
         src_y0: usize,
         dst_y0: usize,
@@ -11002,7 +10872,7 @@ impl X86Tier {
                     )),
                 ))]
                 Self::Scalar => super::scroll::apply_scroll_rows_temporal(
-                    base, stride, sx, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                    base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
                 ),
                 #[cfg(all(
                     not(target_feature = "avx2"),
@@ -11015,11 +10885,11 @@ impl X86Tier {
                 Self::Ssse3 => {
                     if pf_src {
                         dispatch_ssse3::apply_scroll_rows_stream::<true>(
-                            base, stride, sx, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                            base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
                         );
                     } else {
                         dispatch_ssse3::apply_scroll_rows_stream::<false>(
-                            base, stride, sx, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                            base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
                         );
                     }
                 },
@@ -11031,22 +10901,22 @@ impl X86Tier {
                 Self::Avx2 => {
                     if pf_src {
                         dispatch_avx2::apply_scroll_rows_stream::<true>(
-                            base, stride, sx, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                            base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
                         );
                     } else {
                         dispatch_avx2::apply_scroll_rows_stream::<false>(
-                            base, stride, sx, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                            base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
                         );
                     }
                 },
                 Self::Avx512 => {
                     if pf_src {
                         dispatch_avx512::apply_scroll_rows_stream::<true>(
-                            base, stride, sx, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                            base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
                         );
                     } else {
                         dispatch_avx512::apply_scroll_rows_stream::<false>(
-                            base, stride, sx, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                            base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
                         );
                     }
                 },

@@ -152,8 +152,10 @@ impl WprsServerState {
 
         // Remove the existing shadow buffer before reading `wl_shm` so a
         // `BadMap` or validation failure never leaves a half-updated shadow
-        // in `synced_buffers`.
+        // in `synced_buffers`. Consume any pending advisory pointer hint on
+        // every commit so stale hints never leak to future frames.
         let prev_synced = self.synced_buffers.remove(&surface_state.id);
+        let pending_hint = self.pending_pointer_hints.remove(&surface_state.id);
         let mut raw_buffer_sent = false;
         let writer = self.serializer.writer();
         let frame_backpressure = &mut self.frame_backpressure;
@@ -203,7 +205,22 @@ impl WprsServerState {
                             metadata.stride as usize,
                             scan_bands.as_deref(),
                         );
-                        let diff = filtering::filter_and_compress_incremental_streaming(
+                        let frame_hints = filtering::FrameHints {
+                            translation: pending_hint.and_then(|hint| {
+                                compositor_utils::surface_translation_hint_to_buffer(
+                                    hint.focus_logical,
+                                    hint.delta_logical,
+                                    surface_state.buffer_scale,
+                                    surface_state
+                                        .buffer_transform
+                                        .unwrap_or(Transform::Normal)
+                                        .into(),
+                                    surface_state.viewport_state.as_ref(),
+                                    (metadata.width, metadata.height),
+                                )
+                            }),
+                        };
+                        let diff = filtering::filter_and_compress_incremental_streaming_with_hints(
                             data,
                             surface_state.client,
                             surface_state.id,
@@ -213,6 +230,7 @@ impl WprsServerState {
                             &mut synced.shadow,
                             Some(tile_cache),
                             compressor,
+                            frame_hints,
                             |mut raw_buffer_to_send| {
                                 raw_buffer_to_send.header.frame_seq =
                                     frame_backpressure.allocate_seq();
@@ -226,13 +244,10 @@ impl WprsServerState {
                         if diff.is_unchanged() {
                             return Ok(InnerOutcome::Unchanged { synced });
                         }
-                        let total_damage =
-                            usize::from(diff.scroll_rect.is_some()) + diff.dirty_tiles.len();
+                        let total_damage = diff.copy_rects.len() + diff.dirty_tiles.len();
                         let damage = (total_damage < constants::SENT_DAMAGE_LIMIT).then(|| {
                             let mut rects = Vec::with_capacity(total_damage);
-                            if let Some(sr) = diff.scroll_rect {
-                                rects.push(sr.dst_damage_rect());
-                            }
+                            rects.extend(diff.copy_rects.iter().map(|cr| cr.dst_damage_rect()));
                             rects.extend(diff.dirty_tiles.into_iter().map(|r| {
                                 Rectangle::new(r.x as i32, r.y as i32, r.w as i32, r.h as i32)
                             }));
@@ -479,6 +494,7 @@ impl XdgShellHandler for WprsServerState {
         if toplevel.wl_surface().client().is_some() {
             let surface_id = WlSurfaceId::new(toplevel.wl_surface());
             self.synced_buffers.remove(&surface_id);
+            self.pending_pointer_hints.remove(&surface_id);
             self.dirty_sync_surfaces.remove(&surface_id);
             self.frame_backpressure.remove_deferred(surface_id);
             self.deferred_sync_ancestors.remove(&surface_id);
@@ -533,6 +549,7 @@ impl XdgShellHandler for WprsServerState {
         if let Some(client) = popup.wl_surface().client() {
             let surface_id = WlSurfaceId::new(popup.wl_surface());
             self.synced_buffers.remove(&surface_id);
+            self.pending_pointer_hints.remove(&surface_id);
             self.dirty_sync_surfaces.remove(&surface_id);
             self.frame_backpressure.remove_deferred(surface_id);
             self.deferred_sync_ancestors.remove(&surface_id);
@@ -1281,6 +1298,7 @@ pub fn commit_impl(
             tracked.pending_buffer_delta = None;
             tracked.state.buffer = None;
             state.synced_buffers.remove(&surface_id);
+            state.pending_pointer_hints.remove(&surface_id);
             if state.frame_backpressure.remove_deferred(surface_id) {
                 state.release_held_frame_callbacks(surface_id);
             }
@@ -4634,13 +4652,13 @@ mod tests {
             let stream = rx.recv().unwrap();
             let seq = stream.header.frame_seq;
             let validated = ValidatedTileStream::new(stream).unwrap();
-            let sr = validated.scroll_rect();
+            let copy_rects = validated.copy_rects().to_vec();
             let tiles = validated
                 .incremental_tile_rects()
                 .map(<[_]>::to_vec)
                 .unwrap_or_default();
-            if let Some(sr) = sr {
-                filtering::apply_scroll_rect_in_place(canvas, stride, sr);
+            if !copy_rects.is_empty() {
+                filtering::apply_copy_rects_in_place(canvas, stride, &copy_rects);
             }
             filtering::decompress_and_unfilter_streaming(
                 validated,
@@ -4650,7 +4668,7 @@ mod tests {
             )
             .unwrap();
             reader.join().unwrap();
-            (seq, sr, tiles, wire_len)
+            (seq, copy_rects, tiles, wire_len)
         };
 
         // 1. Initial full commit.
@@ -4662,8 +4680,8 @@ mod tests {
         let mut full_wire_len = 0usize;
         for msg in msgs {
             if let SendType::RawBuffer(rb) = msg {
-                let (seq, sr, _, wire_len) = decode_rb(rb, &mut canvas);
-                assert_eq!(sr, None);
+                let (seq, crs, _, wire_len) = decode_rb(rb, &mut canvas);
+                assert!(crs.is_empty());
                 full_wire_len = wire_len;
                 h.ack_frame(seq);
             }
@@ -4681,18 +4699,18 @@ mod tests {
             surface.commit();
             h.roundtrip();
 
-            let mut got_sr = None;
+            let mut got_crs = Vec::new();
             let mut got_tiles = Vec::new();
             let mut got_damage = None;
             for msg in h.drain_messages() {
                 match msg {
                     SendType::RawBuffer(rb) => {
-                        let (seq, sr, tiles, wire_len) = decode_rb(rb, &mut canvas);
+                        let (seq, crs, tiles, wire_len) = decode_rb(rb, &mut canvas);
                         assert!(
                             wire_len * 3 < full_wire_len,
                             "expected >=3x wire reduction for dy={expected_dy}: {wire_len} vs {full_wire_len}"
                         );
-                        got_sr = sr;
+                        got_crs = crs;
                         got_tiles = tiles;
                         h.ack_frame(seq);
                     },
@@ -4705,8 +4723,10 @@ mod tests {
                     _ => {},
                 }
             }
-            let sr = got_sr.expect("wprsd must emit ScrollRect");
-            assert_eq!(sr.dy, expected_dy);
+            assert_eq!(got_crs.len(), 1, "wprsd must emit 1 CopyRect");
+            let sr = got_crs[0];
+            assert_eq!(sr.dx(), 0);
+            assert_eq!(sr.dy(), i64::from(expected_dy));
             let dmg = got_damage.expect("wprsd must emit explicit damage list");
             assert!(dmg.contains(&sr.dst_damage_rect()));
             for t in &got_tiles {
@@ -5141,5 +5161,239 @@ mod tests {
         assert_eq!(resized_canvas, frame[..new_len]);
         assert!(!h.state.synced_buffers[&sid].shadow.is_compressed());
         assert_eq!(h.state.synced_buffers[&sid].shadow.len(), new_len);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_wprsd_pointer_translation_hint_consumed_and_2d_copy_rect_wire() {
+        use std::io::Seek;
+        use std::io::Write;
+        use std::num::NonZeroUsize;
+
+        use crate::filtering::ClientTileCache;
+        use crate::filtering::ValidatedTileStream;
+        use crate::serialization::framing::CompressedTileStream;
+        use crate::serialization::wayland::AxisScroll;
+        use crate::serialization::wayland::PointerEvent;
+        use crate::serialization::wayland::PointerEventKind;
+        use crate::sharding_compression::ShardingDecompressor;
+
+        let mut h = WaylandTestHarness::new(true);
+        let conn_id = h.conn_id.unwrap();
+        let compositor = h.client_data.compositor.clone().unwrap();
+        let wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+        let shm = h.client_data.shm.clone().unwrap();
+        let surface = compositor.create_surface(&h.qh, ());
+        let xdg = wm_base.get_xdg_surface(&surface, &h.qh, ());
+        let _toplevel = xdg.get_toplevel(&h.qh, ());
+        surface.commit();
+        h.roundtrip();
+        let sid = h.server_surface_id(&surface);
+        h.drain_messages();
+
+        let width = 1024usize;
+        let height = 768usize;
+        let stride = width * 4;
+        let byte_len = height * stride;
+
+        // Wide textured canvas for horizontal pan (`dx = -80, dy = 0`) and diagonal pan.
+        let doc_w = width + 256;
+        let doc_h = height + 256;
+        let mut doc = vec![0u8; doc_w * doc_h * 4];
+        for y in 0..doc_h {
+            for x in 0..doc_w {
+                let off = (y * doc_w + x) * 4;
+                let hval = (x as u64)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add((y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                let glyph = ((hval >> 24) & 0x7) == 0;
+                if glyph {
+                    doc[off] = ((hval >> 8) & 0xFF) as u8;
+                    doc[off + 1] = ((hval >> 16) & 0xFF) as u8;
+                    doc[off + 2] = ((hval >> 32) & 0xFF) as u8;
+                } else {
+                    doc[off] = (230 - ((y / 24) & 31)) as u8;
+                    doc[off + 1] = (232 - ((x / 32) & 31)) as u8;
+                    doc[off + 2] = 240;
+                }
+                doc[off + 3] = 0xFF;
+            }
+        }
+        let crop_doc = |ox: usize, oy: usize| -> Vec<u8> {
+            let mut out = vec![0u8; byte_len];
+            for y in 0..height {
+                let src = ((oy + y) * doc_w + ox) * 4;
+                out[y * stride..(y + 1) * stride].copy_from_slice(&doc[src..src + stride]);
+            }
+            out
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "wprs_hint_2d_test_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let f0 = crop_doc(100, 100);
+        file.write_all(&f0).unwrap();
+        _ = std::fs::remove_file(&path);
+        let pool = shm.create_pool(file.as_fd(), byte_len as i32, &h.qh, ());
+        let buf = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            stride as i32,
+            wl_shm::Format::Xrgb8888,
+            &h.qh,
+            (),
+        );
+
+        let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
+        let mut client_cache = ClientTileCache::new();
+        let mut canvas = vec![0u8; byte_len];
+
+        let mut decode_rb = |rb: crate::serialization::framing::StreamingCompressedTiles,
+                             canvas: &mut [u8]| {
+            let mut wire = Vec::new();
+            rb.framed_write(&mut wire).unwrap();
+            let mut parsed = None;
+            CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+                parsed = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let stream = parsed.unwrap();
+            let seq = stream.header.frame_seq;
+            let val = ValidatedTileStream::new(stream).unwrap();
+            let crs = val.copy_rects().to_vec();
+            if !crs.is_empty() {
+                filtering::apply_copy_rects_in_place(canvas, stride, &crs);
+            }
+            filtering::decompress_and_unfilter_streaming(
+                val,
+                &mut decomp,
+                canvas,
+                Some(&mut client_cache),
+            )
+            .unwrap();
+            (seq, crs)
+        };
+
+        // 1. Initial full frame.
+        surface.attach(Some(&buf), 0, 0);
+        surface.commit();
+        h.roundtrip();
+        for msg in h.drain_messages() {
+            if let SendType::RawBuffer(rb) = msg {
+                let (seq, crs) = decode_rb(rb, &mut canvas);
+                assert!(crs.is_empty());
+                h.ack_frame(seq);
+            }
+        }
+        assert_eq!(canvas, f0);
+
+        // 2. Deliver a horizontal wl_pointer.axis event (`horizontal.absolute = +80.0`
+        //    -> content shifts left by `dx = -80`), verify hint is queued and consumed
+        //    on commit, and emits a horizontal CopyRect + bit-exact reconstruction.
+        h.state.handle_event(
+            conn_id,
+            RecvType::Object(Event::PointerFrame(vec![
+                PointerEvent {
+                    surface_id: sid,
+                    position: (512.0, 384.0).into(),
+                    kind: PointerEventKind::Enter { serial: 1 },
+                },
+                PointerEvent {
+                    surface_id: sid,
+                    position: (512.0, 384.0).into(),
+                    kind: PointerEventKind::Axis {
+                        horizontal: AxisScroll {
+                            absolute: 80.0,
+                            ..Default::default()
+                        },
+                        vertical: AxisScroll::default(),
+                        source: None,
+                    },
+                },
+            ])),
+        );
+        assert!(
+            h.state.pending_pointer_hints.contains_key(&sid),
+            "axis event must queue PendingPointerHint"
+        );
+
+        let f1 = crop_doc(180, 100);
+        file.rewind().unwrap();
+        file.write_all(&f1).unwrap();
+        surface.attach(Some(&buf), 0, 0);
+        surface.damage_buffer(0, 0, width as i32, height as i32);
+        surface.commit();
+        h.roundtrip();
+
+        assert!(
+            !h.state.pending_pointer_hints.contains_key(&sid),
+            "PendingPointerHint must be consumed on commit"
+        );
+        let mut got_crs = Vec::new();
+        for msg in h.drain_messages() {
+            if let SendType::RawBuffer(rb) = msg {
+                let (seq, crs) = decode_rb(rb, &mut canvas);
+                got_crs = crs;
+                h.ack_frame(seq);
+            }
+        }
+        assert_eq!(got_crs.len(), 1);
+        assert_eq!((got_crs[0].dx(), got_crs[0].dy()), (-80, 0));
+        assert_eq!(canvas, f1);
+
+        // 3. Deliver a button-held diagonal drag (`dx = +48, dy = +32`), verify
+        //    drag hint is queued, consumed, and decodes bit-exactly.
+        h.state.handle_event(
+            conn_id,
+            RecvType::Object(Event::PointerFrame(vec![
+                PointerEvent {
+                    surface_id: sid,
+                    position: (400.0, 300.0).into(),
+                    kind: PointerEventKind::Press {
+                        serial: 2,
+                        button: 0x110,
+                    },
+                },
+                PointerEvent {
+                    surface_id: sid,
+                    position: (448.0, 332.0).into(),
+                    kind: PointerEventKind::Motion,
+                },
+            ])),
+        );
+        assert!(h.state.pending_pointer_hints.contains_key(&sid));
+
+        let f2 = crop_doc(132, 68);
+        file.rewind().unwrap();
+        file.write_all(&f2).unwrap();
+        surface.attach(Some(&buf), 0, 0);
+        surface.damage_buffer(0, 0, width as i32, height as i32);
+        surface.commit();
+        h.roundtrip();
+        assert!(!h.state.pending_pointer_hints.contains_key(&sid));
+        let mut got_crs2 = Vec::new();
+        for msg in h.drain_messages() {
+            if let SendType::RawBuffer(rb) = msg {
+                let (seq, crs) = decode_rb(rb, &mut canvas);
+                got_crs2 = crs;
+                h.ack_frame(seq);
+            }
+        }
+        assert_eq!(got_crs2.len(), 1);
+        assert_eq!((got_crs2[0].dx(), got_crs2[0].dy()), (48, 32));
+        assert_eq!(canvas, f2);
     }
 }

@@ -156,59 +156,79 @@ pub(crate) fn rect_covered_by(rect: TileRect, cover: &[TileRect]) -> bool {
     cover.iter().any(|&c| rect_contains(c, rect))
 }
 
-/// Partitions `[0, width) x [0, height) \ hole` into up to 4 pairwise-disjoint
-/// rectangles. Caller must ensure `hole` lies within `[0, width) x [0, height)`.
-pub(crate) fn rect_complement(width: u32, height: u32, hole: TileRect) -> ([TileRect; 4], usize) {
-    let dummy = TileRect {
+/// Partitions `[0, width) x [0, height) \ union(holes)` into pairwise-disjoint
+/// rectangles. Callers must ensure every rectangle in `holes` lies within
+/// `[0, width) x [0, height)`.
+pub(crate) fn rects_complement(width: u32, height: u32, holes: &[TileRect]) -> Vec<TileRect> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let mut rem = vec![TileRect {
         x: 0,
         y: 0,
-        w: 0,
-        h: 0,
-    };
-    let mut out = [dummy; 4];
-    let mut n = 0;
-    let hx0 = hole.x;
-    let hy0 = hole.y;
-    let hx1 = hole.x + hole.w;
-    let hy1 = hole.y + hole.h;
-
-    if hy0 > 0 {
-        out[n] = TileRect {
-            x: 0,
-            y: 0,
-            w: width,
-            h: hy0,
-        };
-        n += 1;
+        w: width,
+        h: height,
+    }];
+    let mut next = Vec::new();
+    for &hole in holes {
+        if hole.w == 0 || hole.h == 0 {
+            continue;
+        }
+        let hx0 = hole.x;
+        let hy0 = hole.y;
+        let hx1 = hole.x + hole.w;
+        let hy1 = hole.y + hole.h;
+        next.clear();
+        for &r in &rem {
+            let rx0 = r.x;
+            let ry0 = r.y;
+            let rx1 = r.x + r.w;
+            let ry1 = r.y + r.h;
+            let ix0 = rx0.max(hx0);
+            let iy0 = ry0.max(hy0);
+            let ix1 = rx1.min(hx1);
+            let iy1 = ry1.min(hy1);
+            if ix0 >= ix1 || iy0 >= iy1 {
+                next.push(r);
+                continue;
+            }
+            if iy0 > ry0 {
+                next.push(TileRect {
+                    x: rx0,
+                    y: ry0,
+                    w: r.w,
+                    h: iy0 - ry0,
+                });
+            }
+            if iy1 < ry1 {
+                next.push(TileRect {
+                    x: rx0,
+                    y: iy1,
+                    w: r.w,
+                    h: ry1 - iy1,
+                });
+            }
+            let mid_h = iy1 - iy0;
+            if ix0 > rx0 {
+                next.push(TileRect {
+                    x: rx0,
+                    y: iy0,
+                    w: ix0 - rx0,
+                    h: mid_h,
+                });
+            }
+            if ix1 < rx1 {
+                next.push(TileRect {
+                    x: ix1,
+                    y: iy0,
+                    w: rx1 - ix1,
+                    h: mid_h,
+                });
+            }
+        }
+        std::mem::swap(&mut rem, &mut next);
     }
-    if hy1 < height {
-        out[n] = TileRect {
-            x: 0,
-            y: hy1,
-            w: width,
-            h: height - hy1,
-        };
-        n += 1;
-    }
-    if hx0 > 0 && hole.h > 0 {
-        out[n] = TileRect {
-            x: 0,
-            y: hy0,
-            w: hx0,
-            h: hole.h,
-        };
-        n += 1;
-    }
-    if hx1 < width && hole.h > 0 {
-        out[n] = TileRect {
-            x: hx1,
-            y: hy0,
-            w: width - hx1,
-            h: hole.h,
-        };
-        n += 1;
-    }
-    (out, n)
+    rem
 }
 
 /// Captures a frame's 2D dirty tile rects as initial back-slot history,
@@ -485,22 +505,33 @@ mod tests {
     }
 
     #[test]
-    fn test_rect_complement_exact_partition() {
+    fn test_rects_complement_exact_partition() {
         let w = 640u32;
         let h = 480u32;
-        for hole in [
-            tr(0, 0, 640, 444),
-            tr(0, 36, 640, 444),
-            tr(200, 60, 400, 360),
-            tr(0, 0, 640, 480),
-            tr(100, 0, 200, 480),
-        ] {
-            let (parts, n) = rect_complement(w, h, hole);
-            let mut area = u64::from(hole.w) * u64::from(hole.h);
-            for (i, &p) in parts[..n].iter().enumerate() {
+        let cases: &[&[TileRect]] = &[
+            &[],
+            &[tr(0, 0, 640, 444)],
+            &[tr(0, 36, 640, 444)],
+            &[tr(200, 60, 400, 360)],
+            &[tr(0, 0, 640, 480)],
+            &[tr(100, 0, 200, 480)],
+            &[tr(20, 40, 260, 400), tr(340, 40, 260, 400)],
+            &[
+                tr(10, 10, 180, 180),
+                tr(240, 20, 160, 170),
+                tr(30, 240, 250, 200),
+                tr(360, 260, 260, 200),
+            ],
+        ];
+        for &holes in cases {
+            let parts = rects_complement(w, h, holes);
+            let mut area: u64 = holes.iter().map(|r| u64::from(r.w) * u64::from(r.h)).sum();
+            for (i, &p) in parts.iter().enumerate() {
                 assert!(p.w > 0 && p.h > 0);
                 assert!(p.x + p.w <= w && p.y + p.h <= h);
-                assert!(!p.overlaps(hole));
+                for &hole in holes {
+                    assert!(!p.overlaps(hole));
+                }
                 for &q in &parts[..i] {
                     assert!(!p.overlaps(q));
                 }

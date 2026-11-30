@@ -625,6 +625,8 @@ impl WprsServerState {
             match event.kind {
                 PointerEventKind::Enter { serial } => {
                     debug!("pointer entered at {:?}", event.position);
+                    self.last_pointer_pos =
+                        Some((event.surface_id, (event.position.x, event.position.y)));
                     let serial = self.serial_map.insert(serial);
                     pointer.motion(
                         self,
@@ -638,6 +640,7 @@ impl WprsServerState {
                 },
                 PointerEventKind::Leave { serial } => {
                     debug!("pointer left");
+                    self.last_pointer_pos = None;
 
                     // During a proxied drag/drop, the host compositor sends
                     // `wl_pointer.leave` and drives the session via
@@ -672,6 +675,21 @@ impl WprsServerState {
                 },
                 PointerEventKind::Motion => {
                     debug!("pointer moved to {:?}", event.position);
+                    let cur = (event.position.x, event.position.y);
+                    if !self.pressed_buttons.is_empty()
+                        && let Some((prev_sid, (px, py))) = self.last_pointer_pos
+                        && prev_sid == event.surface_id
+                    {
+                        let dx = cur.0 - px;
+                        let dy = cur.1 - py;
+                        if dx != 0.0 || dy != 0.0 {
+                            self.pending_pointer_hints
+                                .entry(event.surface_id)
+                                .or_default()
+                                .record(cur, dx, dy);
+                        }
+                    }
+                    self.last_pointer_pos = Some((event.surface_id, cur));
                     pointer.motion(
                         self,
                         Some((surface, (0 as f64, 0 as f64).into())),
@@ -684,6 +702,8 @@ impl WprsServerState {
                 },
                 PointerEventKind::Press { serial, button } => {
                     debug!("button {:x} pressed at {:?}", button, event.position);
+                    self.last_pointer_pos =
+                        Some((event.surface_id, (event.position.x, event.position.y)));
                     let serial = self.serial_map.insert(serial);
                     pointer.button(
                         self,
@@ -718,6 +738,23 @@ impl WprsServerState {
                     debug!(
                         "axis event: horizontal {horizontal:?}, vertical {vertical:?}, source {source:?}"
                     );
+                    let axis_delta = |a: crate::serialization::wayland::AxisScroll| -> f64 {
+                        if a.absolute != 0.0 {
+                            a.absolute
+                        } else if a.v120 != 0 {
+                            (f64::from(a.v120) / 120.0) * 15.0
+                        } else {
+                            0.0
+                        }
+                    };
+                    let dx = -axis_delta(horizontal);
+                    let dy = -axis_delta(vertical);
+                    if dx != 0.0 || dy != 0.0 {
+                        self.pending_pointer_hints
+                            .entry(event.surface_id)
+                            .or_default()
+                            .record((event.position.x, event.position.y), dx, dy);
+                    }
                     pointer.axis(
                         self,
                         compositor_utils::build_axis_frame(time, horizontal, vertical, source),
@@ -1256,6 +1293,8 @@ impl WprsServerState {
         // lossless client never inherits a prior hybrid client's setting.
         self.compression_mode = CompressionMode::Lossless;
         self.synced_buffers.clear();
+        self.pending_pointer_hints.clear();
+        self.last_pointer_pos = None;
         self.tile_cache.reset_for_peer();
         self.dirty_sync_surfaces.clear();
         self.committed_surfaces.clear();
@@ -1482,6 +1521,7 @@ impl WprsServerState {
                 // Also reset the peer tile cache in band so any client-side cache
                 // desync self-heals on the next emitted frame.
                 self.synced_buffers.remove(&surface_event.surface_id);
+                self.pending_pointer_hints.remove(&surface_event.surface_id);
                 self.tile_cache.reset_for_peer();
                 return Ok(());
             },

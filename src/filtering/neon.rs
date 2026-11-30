@@ -141,8 +141,8 @@ use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
 use crate::prelude::*;
 use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::CompressedTile;
+use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::LeafPayload;
-use crate::serialization::framing::ScrollRect;
 use crate::serialization::framing::TileRect;
 use crate::serialization::framing::packed_palette_indices_len;
 use crate::sharding_compression::CompressorWorkerState;
@@ -1927,7 +1927,7 @@ impl Tier {
         stride_px: usize,
         n_qx: usize,
         sub_bands: &[ScanSubBand],
-        sr: ScrollRect,
+        sr: CopyRect,
         dirty_slots: &[AtomicU32],
         slot_scans: Option<&SlotScans>,
         cache_non_empty: bool,
@@ -2021,9 +2021,9 @@ impl Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::scroll::detect_scroll_in_band_with`] invariants.
+    /// Caller must uphold [`super::scroll::detect_copy_rects_in_band_with`] invariants.
     #[inline(never)]
-    pub(super) unsafe fn detect_scroll_in_band<const HAS_ALPHA: bool>(
+    pub(super) unsafe fn detect_copy_rects_in_band<const HAS_ALPHA: bool>(
         self,
         aos: BufferPointer<Vec4u8>,
         prev: &[Vec4u8],
@@ -2031,11 +2031,13 @@ impl Tier {
         stride_px: usize,
         band_y0: usize,
         band_y1: usize,
-    ) -> (Option<(ScrollRect, u64)>, u64) {
+        hints: &super::scroll::FrameHints,
+        out: &mut Vec<CopyRect>,
+    ) -> u64 {
         // SAFETY: Caller upholds band and buffer bounds invariants.
         unsafe {
-            super::scroll::detect_scroll_in_band_with::<Kernel, HAS_ALPHA>(
-                Kernel, aos, prev, width, stride_px, band_y0, band_y1,
+            super::scroll::detect_copy_rects_in_band_with::<Kernel, HAS_ALPHA>(
+                Kernel, aos, prev, width, stride_px, band_y0, band_y1, hints, out,
             )
         }
     }
@@ -2047,7 +2049,8 @@ impl Tier {
         self,
         base: *mut u8,
         stride: usize,
-        sx: usize,
+        src_x: usize,
+        dst_x: usize,
         len: usize,
         src_y0: usize,
         dst_y0: usize,
@@ -2058,7 +2061,7 @@ impl Tier {
         // SAFETY: Caller upholds disjoint-stripe and buffer bounds invariants.
         unsafe {
             super::scroll::apply_scroll_rows_temporal(
-                base, stride, sx, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
             );
         }
     }

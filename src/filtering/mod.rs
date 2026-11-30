@@ -77,8 +77,8 @@ mod arch {
     use crate::prelude::*;
     use crate::serialization::framing::AlphaChannel;
     use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::CopyRect;
     use crate::serialization::framing::LeafPayload;
-    use crate::serialization::framing::ScrollRect;
     use crate::serialization::framing::TileRect;
     use crate::sharding_compression::CompressorWorkerState;
     use crate::sharding_compression::DecompressorWorkerState;
@@ -425,7 +425,7 @@ mod arch {
             stride_px: usize,
             n_qx: usize,
             sub_bands: &[ScanSubBand],
-            sr: ScrollRect,
+            sr: CopyRect,
             dirty_slots: &[AtomicU32],
             slot_scans: Option<&SlotScans>,
             cache_non_empty: bool,
@@ -526,9 +526,9 @@ mod arch {
         }
 
         /// # Safety
-        /// Caller must uphold [`super::scroll::detect_scroll_in_band_with`] invariants.
+        /// Caller must uphold [`super::scroll::detect_copy_rects_in_band_with`] invariants.
         #[inline(never)]
-        pub(super) unsafe fn detect_scroll_in_band<const HAS_ALPHA: bool>(
+        pub(super) unsafe fn detect_copy_rects_in_band<const HAS_ALPHA: bool>(
             self,
             aos: BufferPointer<Vec4u8>,
             prev: &[Vec4u8],
@@ -536,10 +536,12 @@ mod arch {
             stride_px: usize,
             band_y0: usize,
             band_y1: usize,
-        ) -> (Option<(ScrollRect, u64)>, u64) {
+            hints: &super::scroll::FrameHints,
+            out: &mut Vec<CopyRect>,
+        ) -> u64 {
             // SAFETY: Caller upholds band and buffer bounds invariants.
             unsafe {
-                super::scroll::detect_scroll_in_band_with::<ScalarKernel, HAS_ALPHA>(
+                super::scroll::detect_copy_rects_in_band_with::<ScalarKernel, HAS_ALPHA>(
                     ScalarKernel,
                     aos,
                     prev,
@@ -547,6 +549,8 @@ mod arch {
                     stride_px,
                     band_y0,
                     band_y1,
+                    hints,
+                    out,
                 )
             }
         }
@@ -558,7 +562,8 @@ mod arch {
             self,
             base: *mut u8,
             stride: usize,
-            sx: usize,
+            src_x: usize,
+            dst_x: usize,
             len: usize,
             src_y0: usize,
             dst_y0: usize,
@@ -569,7 +574,7 @@ mod arch {
             // SAFETY: Caller upholds disjoint-stripe and buffer bounds invariants.
             unsafe {
                 super::scroll::apply_scroll_rows_temporal(
-                    base, stride, sx, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                    base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
                 );
             }
         }
@@ -721,9 +726,14 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-pub use scroll::apply_scroll_rect_in_place;
-pub use scroll::apply_scroll_rect_in_place_parallel;
-pub use scroll::detect_scroll_rect;
+pub use scroll::FrameHints;
+pub use scroll::TranslationHint;
+pub use scroll::apply_copy_rect_in_place;
+pub use scroll::apply_copy_rect_in_place_parallel;
+pub use scroll::apply_copy_rects_in_place;
+pub use scroll::apply_copy_rects_in_place_parallel;
+pub use scroll::detect_copy_rects;
+pub use scroll::detect_copy_rects_with_hints;
 pub use tile_cache::ClientTileCache;
 pub use tile_cache::ServerTileCache;
 use zstd::bulk::Decompressor;
@@ -761,6 +771,7 @@ use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::CompressedTiles;
 use crate::serialization::framing::CompressionMode;
+use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
@@ -771,7 +782,6 @@ use crate::serialization::framing::RawBufferHeader;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::SUBTILE_H;
 use crate::serialization::framing::SUBTILE_W;
-use crate::serialization::framing::ScrollRect;
 use crate::serialization::framing::StreamingCompressedTiles;
 use crate::serialization::framing::SubTile;
 use crate::serialization::framing::TILE_H;
@@ -779,6 +789,7 @@ use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TILE_W;
 use crate::serialization::framing::TilePayload;
 use crate::serialization::framing::TileRect;
+use crate::serialization::framing::validate_copy_rects;
 use crate::serialization::framing::validate_split_rects;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferFormat;
@@ -1153,13 +1164,13 @@ pub(crate) trait RowKernel: Copy {
     /// `row_ptr` must be valid for `tw` `Vec4u8` reads (`tw >= 2`).
     unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize);
 
-    /// Runs Phase-1b scroll ruler sampling out-of-line from Tier 0 so unchanged
-    /// frames never allocate the 4 KiB hash table or trigger stack probes.
+    /// Runs multi-stage 2D copy-rect detection out-of-line from Tier 0 so
+    /// unchanged frames never allocate hash tables or trigger stack probes.
     ///
     /// # Safety
-    /// Caller must uphold [`scroll::detect_scroll_phase1b_with`] invariants.
+    /// Caller must uphold [`scroll::detect_copy_rects_after_tier0_with`] invariants.
     #[inline(never)]
-    unsafe fn detect_scroll_phase1b<const HAS_ALPHA: bool>(
+    unsafe fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
         self,
         aos: BufferPointer<Vec4u8>,
         prev: &[Vec4u8],
@@ -1167,54 +1178,15 @@ pub(crate) trait RowKernel: Copy {
         stride_px: usize,
         band_y0: usize,
         band_y1: usize,
-        n_strips: usize,
-        tier0_step_y: usize,
-        changed_rows: &[u16; scroll::MAX_STRIPS],
-        changed_non_uniform: &[u16; scroll::MAX_STRIPS],
-        min_y: &[u32; scroll::MAX_STRIPS],
-        max_y: &[u32; scroll::MAX_STRIPS],
-    ) -> Option<(ScrollRect, u64)> {
+        grid: &scroll::Tier0Grid,
+        hints: &scroll::FrameHints,
+        out: &mut Vec<CopyRect>,
+    ) {
         // SAFETY: Caller upholds band and buffer bounds invariants.
         unsafe {
-            scroll::detect_scroll_phase1b_with::<Self, HAS_ALPHA>(
-                self,
-                aos,
-                prev,
-                width,
-                stride_px,
-                band_y0,
-                band_y1,
-                n_strips,
-                tier0_step_y,
-                changed_rows,
-                changed_non_uniform,
-                min_y,
-                max_y,
-            )
-        }
-    }
-
-    /// Runs Phase-2 scroll candidate extent expansion and verification.
-    ///
-    /// # Safety
-    /// Caller must uphold [`scroll::expand_and_verify_candidate_with`] invariants.
-    #[inline(never)]
-    unsafe fn expand_and_verify_scroll_candidate<const HAS_ALPHA: bool>(
-        self,
-        aos: BufferPointer<Vec4u8>,
-        prev: &[Vec4u8],
-        width: usize,
-        stride_px: usize,
-        band_y0: usize,
-        band_y1: usize,
-        seed_sx: usize,
-        dy: i32,
-    ) -> Option<(ScrollRect, u64)> {
-        // SAFETY: Caller upholds band and buffer bounds invariants.
-        unsafe {
-            scroll::expand_and_verify_candidate_with::<Self, HAS_ALPHA>(
-                self, aos, prev, width, stride_px, band_y0, band_y1, seed_sx, dy,
-            )
+            scroll::detect_copy_rects_after_tier0_with::<Self, HAS_ALPHA>(
+                self, aos, prev, width, stride_px, band_y0, band_y1, grid, hints, out,
+            );
         }
     }
 
@@ -4287,6 +4259,7 @@ impl Default for ShadowStorage {
 pub struct ShadowBuffer {
     storage: ShadowStorage,
     quad_hashes: ShadowQuadHashes,
+    last_copy_rects: scroll::LastCopyRects,
     incompressible: bool,
 }
 
@@ -4301,6 +4274,7 @@ impl ShadowBuffer {
         Self {
             storage: ShadowStorage::Raw(pixels),
             quad_hashes: ShadowQuadHashes::default(),
+            last_copy_rects: scroll::LastCopyRects::default(),
             incompressible: false,
         }
     }
@@ -4339,6 +4313,7 @@ impl ShadowBuffer {
     #[inline]
     pub fn pixels_mut(&mut self) -> &mut [u8] {
         self.quad_hashes.invalidate_all();
+        self.last_copy_rects.clear();
         self.incompressible = false;
         match &mut self.storage {
             ShadowStorage::Raw(pixels) => pixels,
@@ -4399,6 +4374,7 @@ impl ShadowBuffer {
             ShadowStorage::Compressed(_) => self.storage = ShadowStorage::Raw(Vec::new()),
         }
         self.quad_hashes.invalidate_all();
+        self.last_copy_rects.clear();
         self.incompressible = false;
     }
 
@@ -4412,6 +4388,7 @@ impl ShadowBuffer {
             _ => self.storage.clone_from(&other.storage),
         }
         self.quad_hashes.clone_from(&other.quad_hashes);
+        self.last_copy_rects = other.last_copy_rects;
         self.incompressible = other.incompressible;
     }
 
@@ -4524,6 +4501,7 @@ impl ShadowBuffer {
     /// compressed payload without decompressing it.
     fn prepare_raw_for_full(&mut self, byte_len: usize) {
         self.quad_hashes.invalidate_all();
+        self.last_copy_rects.clear();
         self.incompressible = false;
         match &mut self.storage {
             ShadowStorage::Raw(pixels) => {
@@ -6154,14 +6132,15 @@ unsafe fn diff_and_update_scroll_band_with<K: RowKernel, const HAS_ALPHA: bool>(
 }
 
 /// Scans a single `SUBTILE_W`-wide vertical column stripe `qx` across all
-/// `RowBand2D`s overlapping `scroll_rect`, fusing overlap-safe in-place shadow
-/// scrolling with SIMD sub-tile tight dirty bounding-box tracking and shadow
-/// update in a single parallel pass.
+/// `RowBand2D`s overlapping pure-vertical [`CopyRect`] `sr`, fusing
+/// overlap-safe in-place shadow scrolling with SIMD sub-tile tight dirty
+/// bounding-box tracking and shadow update in a single parallel pass.
 ///
 /// # Safety
-/// Every entry in `scroll_bands` must be [`ScanSubBand::RowBand2D`] in
-/// ascending `y` order covering `[sr.y, sr.y + sr.height)`, and column stripe
-/// `qx` must be exclusively owned by this worker across `scroll_bands`.
+/// `sr` must satisfy `sr.is_pure_vertical()`, every entry in `scroll_bands`
+/// must be [`ScanSubBand::RowBand2D`] in ascending `y` order covering
+/// `sr.footprint()`, and column stripe `qx` must be exclusively owned by this
+/// worker across `scroll_bands`.
 #[inline(always)]
 unsafe fn diff_and_update_scroll_column_with<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
@@ -6172,31 +6151,27 @@ unsafe fn diff_and_update_scroll_column_with<K: RowKernel, const HAS_ALPHA: bool
     stride: usize,
     stride_px: usize,
     scroll_bands: &[ScanSubBand],
-    sr: ScrollRect,
+    sr: CopyRect,
     qx: usize,
     dirty_slots: &[AtomicU32],
     slot_scans: Option<&SlotScans>,
     cache_non_empty: bool,
 ) {
+    debug_assert!(sr.is_pure_vertical());
     let cx0 = qx * SUBTILE_W;
     let cx1 = (cx0 + SUBTILE_W).min(width);
     let cw = cx1 - cx0;
-    let sr_x0 = sr.x as usize;
-    let sr_x1 = (sr.x + sr.width) as usize;
+    let sr_x0 = sr.dst_x as usize;
+    let sr_x1 = (sr.dst_x + sr.w) as usize;
     let ov_start = cx0.max(sr_x0).min(cx1);
     let ov_end = cx1.min(sr_x1).max(ov_start);
     let ov_bytes = (ov_end - ov_start) * 4;
     let ov_x_bytes = ov_start * 4;
 
-    let shift = sr.dy.unsigned_abs() as usize;
-    let copy_h = sr.height as usize - shift;
-    let (sr_dst_y0, sr_dst_y1) = if sr.dy < 0 {
-        (sr.y as usize, sr.y as usize + copy_h)
-    } else {
-        (sr.y as usize + shift, sr.y as usize + sr.height as usize)
-    };
-    let move_up = sr.dy < 0;
-    let sr_dy = sr.dy as isize;
+    let sr_dst_y0 = sr.dst_y as usize;
+    let sr_dst_y1 = (sr.dst_y + sr.h) as usize;
+    let move_up = sr.dst_y < sr.src_y;
+    let sr_dy = sr.dy() as isize;
 
     if move_up {
         for band in scroll_bands {
@@ -6256,24 +6231,32 @@ unsafe fn diff_and_update_scroll_column_with<K: RowKernel, const HAS_ALPHA: bool
 }
 
 /// Finds the contiguous `sub_bands` index range `[sb_start, sb_end)` that
-/// overlaps `[sr.y, sr.y + sr.height)`.
-fn scroll_sub_band_range(sub_bands: &[ScanSubBand], sr: ScrollRect) -> (usize, usize) {
-    let sr_y0 = sr.y;
-    let sr_y1 = sr.y + sr.height;
+/// overlaps `sr.footprint()`, returning `None` if empty or if any overlapping
+/// sub-band is not a [`ScanSubBand::RowBand2D`].
+fn scroll_sub_band_range_if_2d(sub_bands: &[ScanSubBand], sr: CopyRect) -> Option<(usize, usize)> {
+    let fp = sr.footprint();
+    let sr_y0 = fp.y;
+    let sr_y1 = fp.y + fp.h;
     let mut start = sub_bands.len();
     let mut end = 0usize;
     for (idx, sb) in sub_bands.iter().enumerate() {
-        let (y0, y1) = match *sb {
-            ScanSubBand::RowBand2D { y0, y1, .. } => (y0, y1),
-            ScanSubBand::Strip1D { rect, .. } => (rect.y, rect.y + rect.h),
+        let (y0, y1, is_2d) = match *sb {
+            ScanSubBand::RowBand2D { y0, y1, .. } => (y0, y1, true),
+            ScanSubBand::Strip1D { rect, .. } => (rect.y, rect.y + rect.h, false),
         };
         if y1 > sr_y0 && y0 < sr_y1 {
-            debug_assert!(matches!(sb, ScanSubBand::RowBand2D { .. }));
+            if !is_2d {
+                return None;
+            }
             start = start.min(idx);
             end = idx + 1;
         }
     }
-    if start > end { (0, 0) } else { (start, end) }
+    if start < end {
+        Some((start, end))
+    } else {
+        None
+    }
 }
 
 /// Maximum worker count eligible for stack-allocated per-worker Phase A -> B
@@ -6569,13 +6552,13 @@ unsafe fn diff_and_update_scroll_worker_with<K: RowKernel, const HAS_ALPHA: bool
     stride_px: usize,
     n_qx: usize,
     sub_bands: &[ScanSubBand],
-    sr: ScrollRect,
+    sr: CopyRect,
     dirty_slots: &[AtomicU32],
     slot_scans: Option<&SlotScans>,
     cache_non_empty: bool,
     next_sub: &AtomicUsize,
 ) {
-    let (sb_start, sb_end) = scroll_sub_band_range(sub_bands, sr);
+    let (sb_start, sb_end) = scroll_sub_band_range_if_2d(sub_bands, sr).unwrap_or((0, 0));
     let scroll_bands = &sub_bands[sb_start..sb_end];
     let n_before = sb_start;
     let n_after = sub_bands.len() - sb_end;
@@ -6778,7 +6761,7 @@ fn filter_and_compress_full_streaming_with_tier(
                 surface,
                 metadata,
                 incremental: false,
-                scroll_rect: None,
+                copy_rects: Vec::new(),
                 reset_tile_cache,
                 evict_slots: Vec::new(),
                 tile_rects,
@@ -7296,7 +7279,7 @@ fn filter_and_compress_full_streaming_with_tier(
             surface,
             metadata,
             incremental: false,
-            scroll_rect: None,
+            copy_rects: Vec::new(),
             reset_tile_cache: plan.reset_tile_cache,
             evict_slots: plan.evict_slots,
             tile_rects: plan.tile_rects.clone(),
@@ -7447,7 +7430,7 @@ fn filter_and_compress_full_streaming_with_tier(
         surface,
         metadata,
         incremental: false,
-        scroll_rect: None,
+        copy_rects: Vec::new(),
         reset_tile_cache: false,
         evict_slots: Vec::new(),
         tile_rects,
@@ -7578,19 +7561,20 @@ pub fn filter_and_compress_full_streaming(
     );
 }
 
-/// Outcome of an incremental shadow diff, optional vertical scroll blit, and
+/// Outcome of an incremental shadow diff, optional 2D copy-rect blits, and
 /// dirty-tile encode.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct IncrementalFrameResult {
-    pub scroll_rect: Option<ScrollRect>,
+    pub copy_rects: Vec<CopyRect>,
     pub dirty_tiles: Vec<TileRect>,
 }
 
 impl IncrementalFrameResult {
-    /// Returns `true` when neither a scroll blit nor any dirty tile was emitted.
+    /// Returns `true` when neither copy-rect blits nor any dirty tile were
+    /// emitted.
     #[inline]
     pub fn is_unchanged(&self) -> bool {
-        self.scroll_rect.is_none() && self.dirty_tiles.is_empty()
+        self.copy_rects.is_empty() && self.dirty_tiles.is_empty()
     }
 }
 
@@ -7874,6 +7858,7 @@ fn filter_and_compress_incremental_streaming_impl(
     shadow: &mut ShadowBuffer,
     mut tile_cache: Option<&mut ServerTileCache>,
     compressor: &mut ShardingCompressor,
+    hints: FrameHints,
     enable_screening: bool,
     on_stream_ready: impl FnOnce(StreamingCompressedTiles),
 ) -> IncrementalFrameResult {
@@ -7891,7 +7876,7 @@ fn filter_and_compress_incremental_streaming_impl(
         plan_incremental_scan(&metadata, bands).expect("server generated invalid row bands");
     if sub_bands.is_empty() {
         return IncrementalFrameResult {
-            scroll_rect: None,
+            copy_rects: Vec::new(),
             dirty_tiles: Vec::new(),
         };
     }
@@ -7908,7 +7893,7 @@ fn filter_and_compress_incremental_streaming_impl(
             )
         {
             return IncrementalFrameResult {
-                scroll_rect: None,
+                copy_rects: Vec::new(),
                 dirty_tiles: Vec::new(),
             };
         }
@@ -7934,30 +7919,39 @@ fn filter_and_compress_incremental_streaming_impl(
     // SAFETY: Vec4u8 is a repr(C, packed) wrapper around [u8; 4].
     let aos = unsafe { data.cast::<Vec4u8>() };
 
-    // Detect vertical scroll blit (plus coarse Tier-0 dense-dirty band mask
-    // with zero extra memory reads) and fuse overlap-safe parallel
-    // column-stripe shadow scrolling into Phase A when present, leaving the
-    // non-scroll Phase A worker loop untouched for zero codegen overhead on
+    // Detect 2D copy-rect blits (plus coarse Tier-0 dense-dirty band mask with
+    // zero extra memory reads). Single pure-vertical scrolls fuse overlap-safe
+    // parallel column-stripe shadow scrolling into Phase A; general 2D or
+    // multi-pane blits replay in place on the shadow before Phase A, leaving
+    // the non-scroll Phase A worker loop untouched for zero codegen overhead on
     // non-scroll frames.
-    let scroll_outcome = scroll::detect_scroll_and_activity_with_tier(
+    let copy_outcome = scroll::detect_copy_rects_and_activity_with_tier(
         data,
         shadow.raw_pixels(),
         metadata,
         bands,
+        Some(&shadow.last_copy_rects),
+        hints,
         tier,
     );
-    let scroll_rect = scroll_outcome.scroll_rect;
+    let copy_rects = copy_outcome.copy_rects;
+    let single_vertical_fused = if copy_rects.len() == 1 && copy_rects[0].is_pure_vertical() {
+        scroll_sub_band_range_if_2d(&sub_bands, copy_rects[0]).map(|range| (copy_rects[0], range))
+    } else {
+        None
+    };
 
     // Phase A: parallel dirty scan + tight bbox tracking + shadow update (+
     // dirty quadrant hashing and pixel-property scan when `tile_cache` is
-    // enabled, with optional fused scroll). On non-scroll multi-worker frames,
-    // each worker scans a deterministic contiguous spatial slice of horizontal
-    // sub-bands (keeping the `wl_shm` + `shadow` working set resident in its
-    // local L2/CCX L3 across consecutive frames) and records which worker
-    // scanned each sub-band so Phase B can route dirty tiles back to the same
-    // worker. Scroll frames keep dynamic column stealing unchanged.
+    // enabled, with optional fused vertical scroll). On non-fused multi-worker
+    // frames, each worker scans a deterministic contiguous spatial slice of
+    // horizontal sub-bands (keeping the `wl_shm` + `shadow` working set
+    // resident in its local L2/CCX L3 across consecutive frames) and records
+    // which worker scanned each sub-band so Phase B can route dirty tiles back
+    // to the same worker. Fused pure-vertical scroll frames keep dynamic column
+    // stealing unchanged.
     let p = compressor.pool.parallelism();
-    let use_affinity = scroll_rect.is_none() && p > 1 && p <= MAX_AFFINITY_WORKERS;
+    let use_affinity = single_vertical_fused.is_none() && p > 1 && p <= MAX_AFFINITY_WORKERS;
     let stack_owners = [const { AtomicU8::new(0) }; MAX_STACK_OWNERS];
     let heap_owners;
     let phase_a_owners: Option<&[AtomicU8]> = if use_affinity {
@@ -7971,17 +7965,16 @@ fn filter_and_compress_incremental_streaming_impl(
         None
     };
     {
-        if let Some(sr) = scroll_rect {
+        if let Some((sr, (sb_start, sb_end))) = single_vertical_fused {
             let shadow_rows = ShadowRows {
                 base: shadow.raw_pixels_mut().as_mut_ptr(),
                 stride,
             };
-            let (sb_start, sb_end) = scroll_sub_band_range(&sub_bands, sr);
             let total_tasks = (n_sub - (sb_end - sb_start)) + n_qx;
             let next_task = AtomicUsize::new(0);
             compressor.pool.execute(total_tasks, |_state| {
                 // SAFETY: `sub_bands` cover disjoint regions in `shadow`, and
-                // `sr` lies inside a contiguous `RowBand2D` slice.
+                // `sr` is pure-vertical inside a contiguous `RowBand2D` slice.
                 unsafe {
                     tier.diff_and_update_scroll_worker(
                         has_alpha,
@@ -8047,15 +8040,31 @@ fn filter_and_compress_incremental_streaming_impl(
                 shadow.quad_hashes.invalidate_all();
             }
         } else {
+            if !copy_rects.is_empty() {
+                scroll::apply_copy_rects_in_place_pool(
+                    shadow.raw_pixels_mut(),
+                    stride,
+                    &copy_rects,
+                    &mut compressor.pool,
+                    tier,
+                    false,
+                );
+            }
             let phase_a_qh = if enable_screening
                 && let Some(cache) = tile_cache.as_deref()
                 && shadow
                     .quad_hashes
                     .matches(width, height, stride, has_alpha, cache.hash_key())
             {
-                // Invalidate any grid band overlapping a non-grid-aligned
-                // sub-band before launching workers so workers touch strictly
-                // disjoint grid-aligned `qy` bands.
+                // Invalidate any grid band touched by an in-place 2D CopyRect
+                // or overlapping a non-grid-aligned sub-band before launching
+                // workers so untouched bands stay valid while touched bands
+                // fall back to full pixel diffing.
+                for cr in &copy_rects {
+                    shadow
+                        .quad_hashes
+                        .invalidate_y_range(cr.dst_y as usize, (cr.dst_y + cr.h) as usize);
+                }
                 for sb in &sub_bands {
                     match *sb {
                         ScanSubBand::Strip1D { rect, .. } => {
@@ -8075,7 +8084,7 @@ fn filter_and_compress_incremental_streaming_impl(
                 Some(PhaseAQuadHashes {
                     sync: shadow.quad_hashes.sync_view(),
                     height,
-                    dense_dirty_bands: scroll_outcome.dense_dirty_bands,
+                    dense_dirty_bands: copy_outcome.dense_dirty_bands,
                 })
             } else {
                 shadow.quad_hashes.invalidate_all();
@@ -8122,9 +8131,16 @@ fn filter_and_compress_incremental_streaming_impl(
     let any_dirty = dirty_slots
         .iter()
         .any(|f| f.load(Ordering::Relaxed) != SlotDirty::CLEAN_RAW);
-    if scroll_rect.is_none() && !any_dirty {
+    if !copy_rects.is_empty() {
+        shadow
+            .last_copy_rects
+            .set(&copy_rects, metadata.width as u32, metadata.height as u32);
+    } else if any_dirty {
+        shadow.last_copy_rects.clear();
+    }
+    if copy_rects.is_empty() && !any_dirty {
         return IncrementalFrameResult {
-            scroll_rect: None,
+            copy_rects: Vec::new(),
             dirty_tiles: Vec::new(),
         };
     }
@@ -8228,7 +8244,7 @@ fn filter_and_compress_incremental_streaming_impl(
         surface,
         metadata,
         incremental: true,
-        scroll_rect,
+        copy_rects: copy_rects.clone(),
         reset_tile_cache,
         evict_slots,
         tile_rects: dirty_tiles.clone(),
@@ -8331,7 +8347,7 @@ fn filter_and_compress_incremental_streaming_impl(
     }
 
     IncrementalFrameResult {
-        scroll_rect,
+        copy_rects,
         dirty_tiles,
     }
 }
@@ -8347,6 +8363,7 @@ fn filter_and_compress_incremental_streaming_with_tier(
     shadow: &mut ShadowBuffer,
     tile_cache: Option<&mut ServerTileCache>,
     compressor: &mut ShardingCompressor,
+    hints: FrameHints,
     on_stream_ready: impl FnOnce(StreamingCompressedTiles),
 ) -> IncrementalFrameResult {
     let frame_bytes = (metadata.height as usize).saturating_mul(metadata.stride as usize);
@@ -8363,17 +8380,57 @@ fn filter_and_compress_incremental_streaming_with_tier(
         shadow,
         tile_cache,
         compressor,
+        hints,
         enable_screening,
         on_stream_ready,
     )
 }
 
 /// Diffs `data` against `shadow` across `bands` (or the full frame when `bands`
-/// is `None`), optionally detects and applies a vertical [`ScrollRect`], updates
+/// is `None`), optionally detects and applies 2D [`CopyRect`] blits using
+/// optional advisory pixel-space `hints`, updates `shadow` for every changed
+/// `128x128` quadrant or `< 8`-row 1D strip, and streams only the dirty tiles
+/// (`incremental = true`) from `shadow`.
+///
+/// Returns the emitted [`CopyRect`]s and transmitted dirty [`TileRect`]s in
+/// deterministic raster order. When no pixels changed, returns an unchanged
+/// result without invoking `on_stream_ready`.
+#[instrument(skip_all, level = "debug")]
+pub fn filter_and_compress_incremental_streaming_with_hints(
+    data: BufferPointer<u8>,
+    client: ClientId,
+    surface: WlSurfaceId,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    bands: Option<&[RowBand]>,
+    shadow: &mut ShadowBuffer,
+    tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    hints: FrameHints,
+    on_stream_ready: impl FnOnce(StreamingCompressedTiles),
+) -> IncrementalFrameResult {
+    filter_and_compress_incremental_streaming_with_tier(
+        arch::Tier::detect(),
+        data,
+        client,
+        surface,
+        metadata,
+        mode,
+        bands,
+        shadow,
+        tile_cache,
+        compressor,
+        hints,
+        on_stream_ready,
+    )
+}
+
+/// Diffs `data` against `shadow` across `bands` (or the full frame when `bands`
+/// is `None`), optionally detects and applies 2D [`CopyRect`] blits, updates
 /// `shadow` for every changed `128x128` quadrant or `< 8`-row 1D strip, and
 /// streams only the dirty tiles (`incremental = true`) from `shadow`.
 ///
-/// Returns the optional [`ScrollRect`] and transmitted dirty [`TileRect`]s in
+/// Returns the emitted [`CopyRect`]s and transmitted dirty [`TileRect`]s in
 /// deterministic raster order. When no pixels changed, returns an unchanged
 /// result without invoking `on_stream_ready`.
 #[instrument(skip_all, level = "debug")]
@@ -8389,8 +8446,7 @@ pub fn filter_and_compress_incremental_streaming(
     compressor: &mut ShardingCompressor,
     on_stream_ready: impl FnOnce(StreamingCompressedTiles),
 ) -> IncrementalFrameResult {
-    filter_and_compress_incremental_streaming_with_tier(
-        arch::Tier::detect(),
+    filter_and_compress_incremental_streaming_with_hints(
         data,
         client,
         surface,
@@ -8400,6 +8456,7 @@ pub fn filter_and_compress_incremental_streaming(
         shadow,
         tile_cache,
         compressor,
+        FrameHints::default(),
         on_stream_ready,
     )
 }
@@ -8721,11 +8778,11 @@ impl ValidatedTileStream {
                 seen[idx] = true;
             }
         }
-        if let Some(sr) = header.scroll_rect {
+        if !header.copy_rects.is_empty() {
             if !header.incremental {
-                bail!("non-incremental frame cannot carry ScrollRect");
+                bail!("non-incremental frame cannot carry CopyRects");
             }
-            sr.validate_in_bounds(width, height).location(loc!())?;
+            validate_copy_rects(&header.copy_rects, width, height).location(loc!())?;
         }
         let covered_pixels =
             validate_tile_rects(&header.tile_rects, width, height).location(loc!())?;
@@ -8741,8 +8798,8 @@ impl ValidatedTileStream {
         self.stream.header.metadata
     }
 
-    pub fn scroll_rect(&self) -> Option<ScrollRect> {
-        self.stream.header.scroll_rect
+    pub fn copy_rects(&self) -> &[CopyRect] {
+        &self.stream.header.copy_rects
     }
 
     pub fn incremental_tile_rects(&self) -> Option<&[TileRect]> {
@@ -11299,12 +11356,15 @@ mod tests {
         ];
         let total_s_slots = 2 * s_n_qx;
         for &dy in &[-16i32, 16i32] {
-            let sr = ScrollRect {
-                x: 0,
-                y: 0,
-                width: sw as u32,
-                height: sh as u32,
-                dy,
+            let shift = dy.unsigned_abs();
+            let (src_y, dst_y) = if dy < 0 { (shift, 0) } else { (0, shift) };
+            let sr = CopyRect {
+                src_x: 0,
+                src_y,
+                dst_x: 0,
+                dst_y,
+                w: sw as u32,
+                h: sh as u32 - shift,
             };
             for has_alpha in [false, true] {
                 let base = fill_frame(sw, sh, s_stride, 21, !has_alpha);
@@ -11775,6 +11835,7 @@ mod tests {
                     &mut shadow,
                     None,
                     compressor,
+                    FrameHints::default(),
                     |s| streaming = Some(s),
                 )
                 .dirty_tiles;
@@ -12711,7 +12772,7 @@ mod tests {
                             assert!(diff.is_unchanged());
                             assert!(streaming.is_none());
                         } else {
-                            assert_eq!(diff.scroll_rect, None);
+                            assert!(diff.copy_rects.is_empty());
                             assert_eq!(diff.dirty_tiles, vec![tr(10, 20, 1, 1)]);
                             apply_stream(streaming.unwrap(), decompressor, &mut client_canvas);
                         }
@@ -12740,7 +12801,7 @@ mod tests {
                             compressor,
                             |s| streaming = Some(s),
                         );
-                        assert_eq!(diff.scroll_rect, None);
+                        assert!(diff.copy_rects.is_empty());
                         assert_eq!(
                             diff.dirty_tiles,
                             vec![
@@ -12784,7 +12845,7 @@ mod tests {
                             compressor,
                             |s| streaming = Some(s),
                         );
-                        assert_eq!(diff.scroll_rect, None);
+                        assert!(diff.copy_rects.is_empty());
                         assert_eq!(
                             diff.dirty_tiles,
                             vec![tr(0, 0, 256, 256), tr(256, 256, 144, 104)]
@@ -12830,7 +12891,7 @@ mod tests {
                             compressor,
                             |s| streaming = Some(s),
                         );
-                        assert_eq!(diff.scroll_rect, None);
+                        assert!(diff.copy_rects.is_empty());
                         assert_eq!(diff.dirty_tiles, vec![tr(0, 40, 400, 3)]);
                         apply_stream(streaming.unwrap(), decompressor, &mut client_canvas);
                     }
@@ -13161,7 +13222,7 @@ mod tests {
                     surface: WlSurfaceId(1),
                     metadata: meta_2,
                     incremental: false,
-                    scroll_rect: None,
+                    copy_rects: Vec::new(),
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: two_tiles.tile_rects.clone(),
@@ -13181,8 +13242,8 @@ mod tests {
 
             // Upfront `ValidatedTileStream::new` rejections:
             // - non-incremental incomplete coverage (missing pixels / empty)
-            // - non-incremental with ScrollRect
-            // - invalid ScrollRect bounds (`dy == 0`, out-of-bounds)
+            // - non-incremental with CopyRect
+            // - invalid CopyRect bounds (zero displacement, out-of-bounds, overlapping footprints)
             // - overlapping rects
             // - out-of-bounds rect
             // - zero-dim rect
@@ -13195,25 +13256,26 @@ mod tests {
                     surface: WlSurfaceId(1),
                     metadata: meta,
                     incremental: false,
-                    scroll_rect: None,
+                    copy_rects: Vec::new(),
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![],
                 },
-                // Non-incremental with ScrollRect.
+                // Non-incremental with CopyRect.
                 RawBufferHeader {
                     frame_seq: 0,
                     client: ClientId(1),
                     surface: WlSurfaceId(1),
                     metadata: meta,
                     incremental: false,
-                    scroll_rect: Some(ScrollRect {
-                        x: 0,
-                        y: 0,
-                        width: 64,
-                        height: 64,
-                        dy: -4,
-                    }),
+                    copy_rects: vec![CopyRect {
+                        src_x: 0,
+                        src_y: 4,
+                        dst_x: 0,
+                        dst_y: 0,
+                        w: 64,
+                        h: 60,
+                    }],
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![TileRect {
@@ -13223,38 +13285,69 @@ mod tests {
                         h: 64,
                     }],
                 },
-                // Incremental with invalid ScrollRect (`dy == 0`).
+                // Incremental with invalid CopyRect (`dx == 0 && dy == 0`).
                 RawBufferHeader {
                     frame_seq: 0,
                     client: ClientId(1),
                     surface: WlSurfaceId(1),
                     metadata: meta,
                     incremental: true,
-                    scroll_rect: Some(ScrollRect {
-                        x: 0,
-                        y: 0,
-                        width: 64,
-                        height: 64,
-                        dy: 0,
-                    }),
+                    copy_rects: vec![CopyRect {
+                        src_x: 0,
+                        src_y: 0,
+                        dst_x: 0,
+                        dst_y: 0,
+                        w: 64,
+                        h: 64,
+                    }],
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![],
                 },
-                // Incremental with out-of-bounds ScrollRect.
+                // Incremental with out-of-bounds CopyRect.
                 RawBufferHeader {
                     frame_seq: 0,
                     client: ClientId(1),
                     surface: WlSurfaceId(1),
                     metadata: meta,
                     incremental: true,
-                    scroll_rect: Some(ScrollRect {
-                        x: 32,
-                        y: 0,
-                        width: 33,
-                        height: 64,
-                        dy: -4,
-                    }),
+                    copy_rects: vec![CopyRect {
+                        src_x: 32,
+                        src_y: 4,
+                        dst_x: 32,
+                        dst_y: 0,
+                        w: 33,
+                        h: 60,
+                    }],
+                    reset_tile_cache: false,
+                    evict_slots: Vec::new(),
+                    tile_rects: vec![],
+                },
+                // Incremental with overlapping CopyRect footprints.
+                RawBufferHeader {
+                    frame_seq: 0,
+                    client: ClientId(1),
+                    surface: WlSurfaceId(1),
+                    metadata: meta,
+                    incremental: true,
+                    copy_rects: vec![
+                        CopyRect {
+                            src_x: 0,
+                            src_y: 4,
+                            dst_x: 0,
+                            dst_y: 0,
+                            w: 40,
+                            h: 32,
+                        },
+                        CopyRect {
+                            src_x: 30,
+                            src_y: 4,
+                            dst_x: 30,
+                            dst_y: 0,
+                            w: 30,
+                            h: 32,
+                        },
+                    ],
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![],
@@ -13266,7 +13359,7 @@ mod tests {
                     surface: WlSurfaceId(1),
                     metadata: meta,
                     incremental: false,
-                    scroll_rect: None,
+                    copy_rects: Vec::new(),
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![TileRect {
@@ -13283,7 +13376,7 @@ mod tests {
                     surface: WlSurfaceId(1),
                     metadata: meta,
                     incremental: true,
-                    scroll_rect: None,
+                    copy_rects: Vec::new(),
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![
@@ -13308,7 +13401,7 @@ mod tests {
                     surface: WlSurfaceId(1),
                     metadata: meta,
                     incremental: true,
-                    scroll_rect: None,
+                    copy_rects: Vec::new(),
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![TileRect {
@@ -13325,7 +13418,7 @@ mod tests {
                     surface: WlSurfaceId(1),
                     metadata: meta,
                     incremental: true,
-                    scroll_rect: None,
+                    copy_rects: Vec::new(),
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![TileRect {
@@ -13347,7 +13440,7 @@ mod tests {
                         format: BufferFormat::Xrgb8888,
                     },
                     incremental: true,
-                    scroll_rect: None,
+                    copy_rects: Vec::new(),
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![
@@ -13813,7 +13906,7 @@ mod tests {
                     compressor,
                     |s| streaming = Some(s),
                 );
-                assert_eq!(diff.scroll_rect, None);
+                assert!(diff.copy_rects.is_empty());
                 assert_eq!(diff.dirty_tiles, vec![tr(0, 0, 128, 128)]);
                 let mut wire = Vec::new();
                 streaming.unwrap().framed_write(&mut wire).unwrap();
@@ -14205,10 +14298,18 @@ mod tests {
                         compressor,
                         |s| streaming = Some(s),
                     );
-                    let sr = diff
-                        .scroll_rect
-                        .expect("expected ScrollRect to be detected");
-                    assert_eq!(sr.dy, expected_dy, "format={format:?} pad={pad}");
+                    assert_eq!(
+                        diff.copy_rects.len(),
+                        1,
+                        "expected 1 CopyRect to be detected"
+                    );
+                    let sr = diff.copy_rects[0];
+                    assert_eq!(sr.dx(), 0, "format={format:?} pad={pad}");
+                    assert_eq!(
+                        sr.dy(),
+                        i64::from(expected_dy),
+                        "format={format:?} pad={pad}"
+                    );
 
                     let mut wire = Vec::new();
                     streaming.unwrap().framed_write(&mut wire).unwrap();
@@ -14228,9 +14329,9 @@ mod tests {
                     .unwrap();
                     assert!(rdr.is_empty());
                     let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
-                    let wire_sr = validated.scroll_rect().unwrap();
-                    assert_eq!(wire_sr, sr);
-                    apply_scroll_rect_in_place(&mut canvas, stride, wire_sr);
+                    let wire_crs = validated.copy_rects().to_vec();
+                    assert_eq!(wire_crs, vec![sr]);
+                    apply_copy_rects_in_place(&mut canvas, stride, &wire_crs);
                     decompress_and_unfilter_streaming(validated, decompressor, &mut canvas, None)
                         .unwrap();
                     assert_canvas_matches_frame(&canvas, &frame, meta, 0xCC);
@@ -14358,15 +14459,20 @@ mod tests {
                     compressor,
                     |s| streaming = Some(s),
                 );
-                let sr = diff
-                    .scroll_rect
-                    .expect("expected split-pane ScrollRect to be detected");
-                assert_eq!(sr.dy, expected_dy);
+                assert_eq!(
+                    diff.copy_rects.len(),
+                    1,
+                    "expected split-pane CopyRect to be detected"
+                );
+                let sr = diff.copy_rects[0];
+                assert_eq!(sr.dx(), 0);
+                assert_eq!(sr.dy(), i64::from(expected_dy));
+                let fp = sr.footprint();
                 // Must stay strictly outside fixed sidebar and header/footer.
-                assert!(sr.x >= sidebar_w as u32);
-                assert!(sr.x + sr.width <= (width - scrollbar_w) as u32);
-                assert!(sr.y >= header_h as u32);
-                assert!(sr.y + sr.height <= (height - footer_h) as u32);
+                assert!(fp.x >= sidebar_w as u32);
+                assert!(fp.x + fp.w <= (width - scrollbar_w) as u32);
+                assert!(fp.y >= header_h as u32);
+                assert!(fp.y + fp.h <= (height - footer_h) as u32);
 
                 let mut wire = Vec::new();
                 streaming.unwrap().framed_write(&mut wire).unwrap();
@@ -14377,7 +14483,7 @@ mod tests {
                 })
                 .unwrap();
                 let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
-                apply_scroll_rect_in_place(&mut canvas, stride, validated.scroll_rect().unwrap());
+                apply_copy_rects_in_place(&mut canvas, stride, validated.copy_rects());
                 decompress_and_unfilter_streaming(validated, decompressor, &mut canvas, None)
                     .unwrap();
                 assert_canvas_matches_frame(&canvas, &next, meta, 0xEE);
@@ -14478,8 +14584,10 @@ mod tests {
                     compressor,
                     |s| streaming = Some(s),
                 );
-                let sr = diff.scroll_rect.expect("expected Hybrid ScrollRect");
-                assert_eq!(sr.dy, -64);
+                assert_eq!(diff.copy_rects.len(), 1, "expected Hybrid CopyRect");
+                let sr = diff.copy_rects[0];
+                assert_eq!(sr.dx(), 0);
+                assert_eq!(sr.dy(), -64);
 
                 let mut wire = Vec::new();
                 streaming.unwrap().framed_write(&mut wire).unwrap();
@@ -14490,7 +14598,7 @@ mod tests {
                 })
                 .unwrap();
                 let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
-                apply_scroll_rect_in_place(&mut canvas, stride, validated.scroll_rect().unwrap());
+                apply_copy_rects_in_place(&mut canvas, stride, validated.copy_rects());
                 decompress_and_unfilter_streaming(validated, decompressor, &mut canvas, None)
                     .unwrap();
             }
@@ -14555,25 +14663,25 @@ mod tests {
                 format: BufferFormat::Xrgb8888,
             };
 
-            // 1. Solid color fill (unchanged and solid red -> solid blue) -> None.
+            // 1. Solid color fill (unchanged and solid red -> solid blue) -> empty.
             let solid_a: Vec<u8> = [10u8, 20, 30, 0xFF].repeat(width * height);
             let solid_b: Vec<u8> = [40u8, 50, 60, 0xFF].repeat(width * height);
             for (prev, curr) in [(&solid_a, &solid_a), (&solid_a, &solid_b)] {
                 let ptr = curr.as_ptr();
                 let bp = unsafe { BufferPointer::new(&ptr, len) };
-                assert_eq!(detect_scroll_rect(bp, prev, meta, None), None);
+                assert!(detect_copy_rects(bp, prev, meta, None).is_empty());
             }
 
-            // 2. Static textured frame -> None.
+            // 2. Static textured frame -> empty.
             let doc = make_textured_document(width, height + 200, stride, BufferFormat::Xrgb8888);
             let f0 = doc[..len].to_vec();
             {
                 let ptr = f0.as_ptr();
                 let bp = unsafe { BufferPointer::new(&ptr, len) };
-                assert_eq!(detect_scroll_rect(bp, &f0, meta, None), None);
+                assert!(detect_copy_rects(bp, &f0, meta, None).is_empty());
             }
 
-            // 3. Random noise (unrelated full-frame repaint) -> None.
+            // 3. Random noise (unrelated full-frame repaint) -> empty.
             let mut noise = vec![0u8; len];
             let mut prng = 0x9E37_79B9_7F4A_7C15u64;
             for chunk in noise.as_chunks_mut::<8>().0 {
@@ -14587,10 +14695,10 @@ mod tests {
             {
                 let ptr = noise.as_ptr();
                 let bp = unsafe { BufferPointer::new(&ptr, len) };
-                assert_eq!(detect_scroll_rect(bp, &f0, meta, None), None);
+                assert!(detect_copy_rects(bp, &f0, meta, None).is_empty());
             }
 
-            // 4. Small typing update (200x24 box) -> None.
+            // 4. Small typing update (200x24 box) -> empty.
             let mut typed = f0.clone();
             for y in 100..124 {
                 for x in 80..280 {
@@ -14602,24 +14710,24 @@ mod tests {
             {
                 let ptr = typed.as_ptr();
                 let bp = unsafe { BufferPointer::new(&ptr, len) };
-                assert_eq!(detect_scroll_rect(bp, &f0, meta, None), None);
+                assert!(detect_copy_rects(bp, &f0, meta, None).is_empty());
             }
 
-            // 5. Partial RowBand shorter than 256 rows -> None even if buffer scrolled.
+            // 5. Partial RowBand shorter than 256 rows -> empty even if buffer scrolled.
             let f_scrolled = doc[32 * stride..32 * stride + len].to_vec();
             {
                 let ptr = f_scrolled.as_ptr();
                 let bp = unsafe { BufferPointer::new(&ptr, len) };
                 let short_band = [RowBand { y0: 100, y1: 300 }];
-                assert_eq!(detect_scroll_rect(bp, &f0, meta, Some(&short_band)), None);
-                // Small dimensions `< 256` -> None.
+                assert!(detect_copy_rects(bp, &f0, meta, Some(&short_band)).is_empty());
+                // Small dimensions `< 256` -> empty.
                 let small_meta = BufferMetadata {
                     width: 240,
                     height: 512,
                     stride: 240 * 4,
                     format: BufferFormat::Xrgb8888,
                 };
-                assert_eq!(detect_scroll_rect(bp, &f0, small_meta, None), None);
+                assert!(detect_copy_rects(bp, &f0, small_meta, None).is_empty());
             }
 
             // 6. Zero-dirty-tile scroll: newly exposed bottom rows match the old
@@ -14679,8 +14787,9 @@ mod tests {
                 |s| streaming = Some(s),
             );
             assert!(!diff.is_unchanged());
-            let sr = diff.scroll_rect.expect("expected ScrollRect");
-            assert_eq!(sr.dy, -32);
+            assert_eq!(diff.copy_rects.len(), 1, "expected 1 CopyRect");
+            assert_eq!(diff.copy_rects[0].dx(), 0);
+            assert_eq!(diff.copy_rects[0].dy(), -32);
             let mut wire = Vec::new();
             streaming.unwrap().framed_write(&mut wire).unwrap();
             let mut rx = None;
@@ -14690,7 +14799,7 @@ mod tests {
             })
             .unwrap();
             let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
-            apply_scroll_rect_in_place(&mut canvas, stride, validated.scroll_rect().unwrap());
+            apply_copy_rects_in_place(&mut canvas, stride, validated.copy_rects());
             decompress_and_unfilter_streaming(validated, decompressor, &mut canvas, None).unwrap();
             assert_canvas_matches_frame(&canvas, &z_curr, meta, 0xFF);
         });
@@ -14708,41 +14817,88 @@ mod tests {
             let height = 768usize;
             let stride = width * 4 + 32;
             let base = make_textured_document(width, height, stride, BufferFormat::Argb8888);
-            for sr in [
-                ScrollRect {
-                    x: 0,
-                    y: 0,
-                    width: width as u32,
-                    height: height as u32,
-                    dy: -73,
+            for cr in [
+                CopyRect {
+                    src_x: 0,
+                    src_y: 73,
+                    dst_x: 0,
+                    dst_y: 0,
+                    w: width as u32,
+                    h: height as u32 - 73,
                 },
-                ScrollRect {
-                    x: 0,
-                    y: 0,
-                    width: width as u32,
-                    height: height as u32,
-                    dy: 91,
+                CopyRect {
+                    src_x: 0,
+                    src_y: 0,
+                    dst_x: 0,
+                    dst_y: 91,
+                    w: width as u32,
+                    h: height as u32 - 91,
                 },
-                ScrollRect {
-                    x: 137,
-                    y: 48,
-                    width: 811,
-                    height: 680,
-                    dy: -45,
+                CopyRect {
+                    src_x: 137,
+                    src_y: 48 + 45,
+                    dst_x: 137,
+                    dst_y: 48,
+                    w: 811,
+                    h: 680 - 45,
                 },
-                ScrollRect {
-                    x: 137,
-                    y: 48,
-                    width: 811,
-                    height: 680,
-                    dy: 61,
+                CopyRect {
+                    src_x: 137,
+                    src_y: 48,
+                    dst_x: 137,
+                    dst_y: 48 + 61,
+                    w: 811,
+                    h: 680 - 61,
+                },
+                // Pure horizontal same-row overlapping (left and right).
+                CopyRect {
+                    src_x: 120,
+                    src_y: 40,
+                    dst_x: 40,
+                    dst_y: 40,
+                    w: 800,
+                    h: 680,
+                },
+                CopyRect {
+                    src_x: 40,
+                    src_y: 40,
+                    dst_x: 140,
+                    dst_y: 40,
+                    w: 800,
+                    h: 680,
+                },
+                // 2D diagonal overlapping (all 4 sign combinations).
+                CopyRect {
+                    src_x: 96,
+                    src_y: 64,
+                    dst_x: 32,
+                    dst_y: 16,
+                    w: 800,
+                    h: 640,
+                },
+                CopyRect {
+                    src_x: 32,
+                    src_y: 16,
+                    dst_x: 96,
+                    dst_y: 64,
+                    w: 800,
+                    h: 640,
+                },
+                // Disjoint floating panel drag.
+                CopyRect {
+                    src_x: 20,
+                    src_y: 20,
+                    dst_x: 520,
+                    dst_y: 360,
+                    w: 440,
+                    h: 340,
                 },
             ] {
                 let mut serial = base.clone();
                 let mut parallel = base.clone();
-                apply_scroll_rect_in_place(&mut serial, stride, sr);
-                apply_scroll_rect_in_place_parallel(&mut parallel, stride, sr, decompressor);
-                assert_eq!(parallel, serial, "parallel mismatch for {sr:?}");
+                apply_copy_rect_in_place(&mut serial, stride, cr);
+                apply_copy_rect_in_place_parallel(&mut parallel, stride, cr, decompressor);
+                assert_eq!(parallel, serial, "parallel mismatch for {cr:?}");
             }
 
             // 2. Partial RowBands combining a `< 8`-row `Strip1D` top band and
@@ -14824,11 +14980,16 @@ mod tests {
                     compressor,
                     |s| streaming = Some(s),
                 );
-                let sr = diff
-                    .scroll_rect
-                    .expect("expected ScrollRect inside partial RowBand");
-                assert_eq!(sr.dy, expected_dy);
-                assert!(sr.y >= 64 && sr.y + sr.height <= 640);
+                assert_eq!(
+                    diff.copy_rects.len(),
+                    1,
+                    "expected CopyRect inside partial RowBand"
+                );
+                let sr = diff.copy_rects[0];
+                assert_eq!(sr.dx(), 0);
+                assert_eq!(sr.dy(), i64::from(expected_dy));
+                let fp = sr.footprint();
+                assert!(fp.y >= 64 && fp.y + fp.h <= 640);
                 let mut wire = Vec::new();
                 streaming.unwrap().framed_write(&mut wire).unwrap();
                 let mut rx = None;
@@ -14838,10 +14999,10 @@ mod tests {
                 })
                 .unwrap();
                 let validated = ValidatedTileStream::new(rx.unwrap()).unwrap();
-                apply_scroll_rect_in_place_parallel(
+                apply_copy_rects_in_place_parallel(
                     &mut canvas,
                     stride0,
-                    validated.scroll_rect().unwrap(),
+                    validated.copy_rects(),
                     decompressor,
                 );
                 decompress_and_unfilter_streaming(validated, decompressor, &mut canvas, None)
@@ -15941,7 +16102,7 @@ mod tests {
                                 decomp: &mut ShardingDecompressor,
                                 canvas: &mut [u8],
                                 cli: &mut ClientTileCache|
-             -> (Option<ScrollRect>, Vec<CompressedTile>) {
+             -> (Vec<CopyRect>, Vec<CompressedTile>) {
                 let mut wire = Vec::new();
                 streaming.framed_write(&mut wire).unwrap();
                 let mut rx_opt = None;
@@ -15964,12 +16125,12 @@ mod tests {
                 drop(tx);
                 let validated =
                     ValidatedTileStream::new(CompressedTileStream { header, tiles: rx }).unwrap();
-                let sr = validated.scroll_rect();
-                if let Some(sr) = sr {
-                    apply_scroll_rect_in_place(canvas, stride, sr);
+                let crs = validated.copy_rects().to_vec();
+                if !crs.is_empty() {
+                    apply_copy_rects_in_place(canvas, stride, &crs);
                 }
                 decompress_and_unfilter_streaming(validated, decomp, canvas, Some(cli)).unwrap();
-                (sr, tiles)
+                (crs, tiles)
             };
 
             {
@@ -16006,8 +16167,9 @@ mod tests {
                     compressor,
                     |st| s = Some(st),
                 );
-                let (sr, _) = apply_scroll(s.unwrap(), decompressor, &mut canvas, &mut cli);
-                assert_eq!(sr.unwrap().dy, -128);
+                let (crs, _) = apply_scroll(s.unwrap(), decompressor, &mut canvas, &mut cli);
+                assert_eq!(crs.len(), 1);
+                assert_eq!(crs[0].dy(), -128);
                 assert_canvas_matches_frame(&canvas, &f_down, meta, 0);
             }
             let mut f_back = f_top;
@@ -16028,8 +16190,9 @@ mod tests {
                     compressor,
                     |st| s = Some(st),
                 );
-                let (sr, tiles) = apply_scroll(s.unwrap(), decompressor, &mut canvas, &mut cli);
-                assert_eq!(sr.unwrap().dy, 128);
+                let (crs, tiles) = apply_scroll(s.unwrap(), decompressor, &mut canvas, &mut cli);
+                assert_eq!(crs.len(), 1);
+                assert_eq!(crs[0].dy(), 128);
                 let hits = tiles
                     .iter()
                     .filter(|t| matches!(t.payload, TilePayload::CacheHit(_)))
@@ -16065,7 +16228,7 @@ mod tests {
                 surface: WlSurfaceId(1),
                 metadata: meta,
                 incremental: true,
-                scroll_rect: None,
+                copy_rects: Vec::new(),
                 reset_tile_cache: reset,
                 evict_slots: evict,
                 tile_rects: rects,
@@ -16500,6 +16663,7 @@ mod tests {
                             &mut shadow,
                             None,
                             compressor,
+                            FrameHints::default(),
                             |s| st = Some(s),
                         );
                         assert_eq!(
@@ -16900,41 +17064,47 @@ mod tests {
                 let mut canvas = AlignedVec::<64>::with_capacity(len);
                 canvas.resize(len, 0xCC);
 
-                let apply = |st: StreamingCompressedTiles,
-                             decomp: &mut ShardingDecompressor,
-                             canvas: &mut [u8],
-                             cli: &mut ClientTileCache|
-                 -> (Option<ScrollRect>, Vec<TileRect>, Vec<CompressedTile>) {
-                    let mut wire = Vec::new();
-                    st.framed_write(&mut wire).unwrap();
-                    let mut rx = None;
-                    CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
-                        rx = Some(s);
-                        Ok(())
-                    })
-                    .unwrap();
-                    let stream = rx.unwrap();
-                    let sr = stream.header.scroll_rect;
-                    let rects = stream.header.tile_rects.clone();
-                    let tiles: Vec<CompressedTile> =
-                        stream.tiles.into_iter().map(Result::unwrap).collect();
-                    let (tx, ch_rx) = crossbeam_channel::unbounded();
-                    for t in &tiles {
-                        tx.send(Ok(t.clone())).unwrap();
-                    }
-                    drop(tx);
-                    let validated = ValidatedTileStream::new(CompressedTileStream {
-                        header: stream.header,
-                        tiles: ch_rx,
-                    })
-                    .unwrap();
-                    if let Some(scroll_rect) = validated.scroll_rect() {
-                        apply_scroll_rect_in_place_parallel(canvas, stride, scroll_rect, decomp);
-                    }
-                    decompress_and_unfilter_streaming(validated, decomp, canvas, Some(cli))
+                let apply =
+                    |st: StreamingCompressedTiles,
+                     decomp: &mut ShardingDecompressor,
+                     canvas: &mut [u8],
+                     cli: &mut ClientTileCache|
+                     -> (Vec<CopyRect>, Vec<TileRect>, Vec<CompressedTile>) {
+                        let mut wire = Vec::new();
+                        st.framed_write(&mut wire).unwrap();
+                        let mut rx = None;
+                        CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+                            rx = Some(s);
+                            Ok(())
+                        })
                         .unwrap();
-                    (sr, rects, tiles)
-                };
+                        let stream = rx.unwrap();
+                        let crs = stream.header.copy_rects.clone();
+                        let rects = stream.header.tile_rects.clone();
+                        let tiles: Vec<CompressedTile> =
+                            stream.tiles.into_iter().map(Result::unwrap).collect();
+                        let (tx, ch_rx) = crossbeam_channel::unbounded();
+                        for t in &tiles {
+                            tx.send(Ok(t.clone())).unwrap();
+                        }
+                        drop(tx);
+                        let validated = ValidatedTileStream::new(CompressedTileStream {
+                            header: stream.header,
+                            tiles: ch_rx,
+                        })
+                        .unwrap();
+                        if !validated.copy_rects().is_empty() {
+                            apply_copy_rects_in_place_parallel(
+                                canvas,
+                                stride,
+                                validated.copy_rects(),
+                                decomp,
+                            );
+                        }
+                        decompress_and_unfilter_streaming(validated, decomp, canvas, Some(cli))
+                            .unwrap();
+                        (crs, rects, tiles)
+                    };
 
                 {
                     let p = f0.as_ptr();
@@ -16975,9 +17145,10 @@ mod tests {
                         compressor,
                         |s| st = Some(s),
                     );
-                    let (sr, rects, tiles) =
+                    let (crs, rects, tiles) =
                         apply(st.unwrap(), decompressor, &mut canvas, &mut cli);
-                    assert_eq!(sr.expect("expected dy=-24 scroll").dy, -24);
+                    assert_eq!(crs.len(), 1, "expected dy=-24 scroll");
+                    assert_eq!(crs[0].dy(), -24);
                     assert!(
                         rects.contains(&tr(0, 488, 256, 24)),
                         "expected merged 256x24 bottom strip in {rects:?}"
@@ -17013,8 +17184,9 @@ mod tests {
                         compressor,
                         |s| st = Some(s),
                     );
-                    let (sr, rects, _) = apply(st.unwrap(), decompressor, &mut canvas, &mut cli);
-                    assert_eq!(sr.expect("expected dy=+24 scroll").dy, 24);
+                    let (crs, rects, _) = apply(st.unwrap(), decompressor, &mut canvas, &mut cli);
+                    assert_eq!(crs.len(), 1, "expected dy=+24 scroll");
+                    assert_eq!(crs[0].dy(), 24);
                     validate_tile_rects(&rects, width as u32, height as u32).unwrap();
                     assert_canvas_matches_frame(&canvas, &f2, meta, 0xCC);
                 }
@@ -17553,7 +17725,7 @@ mod tests {
                         surface: WlSurfaceId(2),
                         metadata: m64,
                         incremental: true,
-                        scroll_rect: None,
+                        copy_rects: Vec::new(),
                         reset_tile_cache: false,
                         evict_slots: Vec::new(),
                         tile_rects: vec![r64],
@@ -17861,8 +18033,8 @@ mod tests {
                 drop(tx);
                 let validated =
                     ValidatedTileStream::new(CompressedTileStream { header, tiles: rx }).unwrap();
-                if let Some(sr) = validated.scroll_rect() {
-                    apply_scroll_rect_in_place(canvas, meta.stride as usize, sr);
+                if !validated.copy_rects().is_empty() {
+                    apply_copy_rects_in_place(canvas, meta.stride as usize, validated.copy_rects());
                 }
                 decompress_and_unfilter_streaming(validated, decomp, canvas, cli).unwrap();
                 tiles
@@ -19923,22 +20095,42 @@ mod tests {
             for (name, curr_bytes, expected_dy) in cases {
                 let p = curr_bytes.as_ptr();
                 let bp = unsafe { BufferPointer::new(&p, curr_bytes.len()) };
-                let baseline =
-                    scroll::detect_scroll_rect_with_tier(bp, &prev, meta, None, tiers[0]);
+                let baseline = scroll::detect_copy_rects_with_tier(
+                    bp,
+                    &prev,
+                    meta,
+                    None,
+                    FrameHints::default(),
+                    tiers[0],
+                );
                 match expected_dy {
                     Some(dy) => {
-                        let sr = baseline.unwrap_or_else(|| {
-                            panic!("expected scroll dy={dy} on {name} ({format:?})")
-                        });
-                        assert_eq!(sr.dy, dy, "unexpected dy on {name} ({format:?})");
+                        assert_eq!(
+                            baseline.len(),
+                            1,
+                            "expected 1 copy_rect dy={dy} on {name} ({format:?})"
+                        );
+                        assert_eq!(baseline[0].dx(), 0, "unexpected dx on {name} ({format:?})");
+                        assert_eq!(
+                            baseline[0].dy(),
+                            i64::from(dy),
+                            "unexpected dy on {name} ({format:?})"
+                        );
                     },
-                    None => assert_eq!(
-                        baseline, None,
-                        "false positive scroll on {name} ({format:?})"
+                    None => assert!(
+                        baseline.is_empty(),
+                        "false positive copy_rects on {name} ({format:?}): {baseline:?}"
                     ),
                 }
                 for &tier in &tiers[1..] {
-                    let got = scroll::detect_scroll_rect_with_tier(bp, &prev, meta, None, tier);
+                    let got = scroll::detect_copy_rects_with_tier(
+                        bp,
+                        &prev,
+                        meta,
+                        None,
+                        FrameHints::default(),
+                        tier,
+                    );
                     assert_eq!(
                         got, baseline,
                         "tier={tier:?} vs {:?} mismatch on {name} ({format:?})",
@@ -20035,21 +20227,22 @@ mod tests {
                         &[-1, 1, -12, 18, -25, 35]
                     };
                     for &dy in active_dys {
-                        let sr = ScrollRect {
-                            x: rx,
-                            y: 2,
-                            width: rw,
-                            height: scroll_h,
-                            dy,
+                        let shift = dy.unsigned_abs();
+                        let move_up = dy < 0;
+                        let src_y0 = if move_up { 2 + shift as usize } else { 2 };
+                        let dst_y0 = if move_up { 2 } else { 2 + shift as usize };
+                        let copy_h = scroll_h as usize - shift as usize;
+                        let cr = CopyRect {
+                            src_x: rx,
+                            src_y: src_y0 as u32,
+                            dst_x: rx,
+                            dst_y: dst_y0 as u32,
+                            w: rw,
+                            h: copy_h as u32,
                         };
                         let mut expected = base.clone();
-                        apply_scroll_rect_in_place(&mut expected, st, sr);
-                        let shift = dy.unsigned_abs() as usize;
-                        let copy_h = scroll_h as usize - shift;
-                        let move_up = dy < 0;
-                        let src_y0 = if move_up { 2 + shift } else { 2 };
-                        let dst_y0 = if move_up { 2 } else { 2 + shift };
-                        let disjoint = shift >= copy_h;
+                        apply_copy_rect_in_place(&mut expected, st, cr);
+                        let disjoint = shift as usize >= copy_h;
                         for &tier in &tiers {
                             for stream in [false, true] {
                                 let mut buf = base.clone();
@@ -20058,6 +20251,7 @@ mod tests {
                                         tier.apply_scroll_rows_stream(
                                             buf.as_mut_ptr(),
                                             st,
+                                            rx as usize * 4,
                                             rx as usize * 4,
                                             rw as usize * 4,
                                             src_y0,
@@ -20071,6 +20265,7 @@ mod tests {
                                             buf.as_mut_ptr(),
                                             st,
                                             rx as usize * 4,
+                                            rx as usize * 4,
                                             rw as usize * 4,
                                             src_y0,
                                             dst_y0,
@@ -20082,7 +20277,7 @@ mod tests {
                                 }
                                 assert_eq!(
                                     buf, expected,
-                                    "apply_scroll_rows mismatch tier={tier:?} stream={stream} sr={sr:?} pad={stride_pad}"
+                                    "apply_scroll_rows mismatch tier={tier:?} stream={stream} cr={cr:?} pad={stride_pad}"
                                 );
                             }
                         }
@@ -20153,29 +20348,36 @@ mod tests {
                     h - 1,
                 ];
                 for dy in dys {
-                    let sr = ScrollRect {
-                        x: rx,
-                        y: ry,
-                        width: rw,
-                        height: rh,
-                        dy,
+                    let shift = dy.unsigned_abs();
+                    let (src_y, dst_y) = if dy < 0 {
+                        (ry + shift, ry)
+                    } else {
+                        (ry, ry + shift)
+                    };
+                    let cr = CopyRect {
+                        src_x: rx,
+                        src_y,
+                        dst_x: rx,
+                        dst_y,
+                        w: rw,
+                        h: rh - shift,
                     };
                     let mut expected = base.clone();
-                    apply_scroll_rect_in_place(&mut expected, stride, sr);
+                    apply_copy_rect_in_place(&mut expected, stride, cr);
                     for &tier in &tiers {
                         for stream in [false, true] {
                             let mut got = base.clone();
-                            scroll::apply_scroll_rect_in_place_parallel_with(
+                            scroll::apply_copy_rect_in_place_parallel_with(
                                 &mut got,
                                 stride,
-                                sr,
+                                cr,
                                 &mut decomp,
                                 tier,
                                 stream,
                             );
                             assert_eq!(
                                 got, expected,
-                                "parallel scroll mismatch tier={tier:?} stream={stream} sr={sr:?} stride={stride}"
+                                "parallel copy mismatch tier={tier:?} stream={stream} cr={cr:?} stride={stride}"
                             );
                         }
                     }
@@ -20991,8 +21193,8 @@ mod tests {
                     })
                     .unwrap();
                     let val = ValidatedTileStream::new(rx.unwrap()).unwrap();
-                    if let Some(sr) = val.scroll_rect() {
-                        apply_scroll_rect_in_place(out, stride, sr);
+                    if !val.copy_rects().is_empty() {
+                        apply_copy_rects_in_place(out, stride, val.copy_rects());
                     }
                     decompress_and_unfilter_streaming(val, decomp, out, Some(cli)).unwrap();
                 };
@@ -21016,6 +21218,7 @@ mod tests {
                         &mut sh_screen,
                         Some(&mut srv_screen),
                         comp,
+                        FrameHints::default(),
                         true,
                         |s| st_scr = Some(s),
                     );
@@ -21030,6 +21233,7 @@ mod tests {
                         &mut sh_plain,
                         Some(&mut srv_plain),
                         comp,
+                        FrameHints::default(),
                         false,
                         |s| st_pln = Some(s),
                     );
@@ -21740,8 +21944,8 @@ mod tests {
                     |s| st1 = Some(s),
                 );
                 assert!(
-                    diff1.scroll_rect.is_some(),
-                    "expected scroll rect for {w}x{h}"
+                    !diff1.copy_rects.is_empty(),
+                    "expected copy rect for {w}x{h}"
                 );
                 st1.unwrap().framed_write(&mut wire1).unwrap();
                 let mut rdr1 = wire1.as_slice();
@@ -21752,8 +21956,13 @@ mod tests {
                 })
                 .unwrap();
                 let val1 = ValidatedTileStream::new(parsed1.unwrap()).unwrap();
-                if let Some(sr) = val1.scroll_rect() {
-                    apply_scroll_rect_in_place_parallel(canvas, local_stride, sr, &mut decomp);
+                if !val1.copy_rects().is_empty() {
+                    apply_copy_rects_in_place_parallel(
+                        canvas,
+                        local_stride,
+                        val1.copy_rects(),
+                        &mut decomp,
+                    );
                 }
                 decompress_and_unfilter_streaming_with_stride(
                     val1,
@@ -21791,8 +22000,13 @@ mod tests {
                 })
                 .unwrap();
                 let val2 = ValidatedTileStream::new(parsed2.unwrap()).unwrap();
-                if let Some(sr) = val2.scroll_rect() {
-                    apply_scroll_rect_in_place_parallel(canvas, local_stride, sr, &mut decomp);
+                if !val2.copy_rects().is_empty() {
+                    apply_copy_rects_in_place_parallel(
+                        canvas,
+                        local_stride,
+                        val2.copy_rects(),
+                        &mut decomp,
+                    );
                 }
                 decompress_and_unfilter_streaming_with_stride(
                     val2,
@@ -22070,5 +22284,1242 @@ mod tests {
         let mut out = vec![0u8; frame.len()];
         decompress_and_unfilter_streaming(validated, &mut decomp, &mut out, None).unwrap();
         assert_eq!(out, frame);
+    }
+
+    fn make_textured_doc(doc_w: usize, doc_h: usize, seed: u64, has_alpha: bool) -> Vec<u8> {
+        let mut d = vec![0u8; doc_w * doc_h * 4];
+        for y in 0..doc_h {
+            for x in 0..doc_w {
+                let off = (y * doc_w + x) * 4;
+                let mut z = (x as u64)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add((y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    .wrapping_add(seed);
+                z = (z ^ (z >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 27;
+                if ((z >> 40) & 3) == 0 {
+                    d[off] = (z & 0xFF) as u8;
+                    d[off + 1] = ((z >> 8) & 0xFF) as u8;
+                    d[off + 2] = ((z >> 16) & 0xFF) as u8;
+                } else {
+                    d[off] = (232u8).wrapping_sub(((x / 40 + y / 24) & 31) as u8);
+                    d[off + 1] = (236u8).wrapping_sub(((x / 24 + y / 32) & 31) as u8);
+                    d[off + 2] = 242;
+                }
+                d[off + 3] = if has_alpha {
+                    0x80 | ((z >> 24) as u8 & 0x7F)
+                } else {
+                    0xFF
+                };
+            }
+        }
+        d
+    }
+
+    fn blit_doc_sub(
+        dst: &mut [u8],
+        stride: usize,
+        doc: &[u8],
+        doc_w: usize,
+        dst_xy: (usize, usize),
+        wh: (usize, usize),
+        src_xy: (usize, usize),
+    ) {
+        for y in 0..wh.1 {
+            let src_off = ((src_xy.1 + y) * doc_w + src_xy.0) * 4;
+            let dst_off = (dst_xy.1 + y) * stride + dst_xy.0 * 4;
+            dst[dst_off..dst_off + wh.0 * 4].copy_from_slice(&doc[src_off..src_off + wh.0 * 4]);
+        }
+    }
+
+    fn roundtrip_tile_stream(st: StreamingCompressedTiles) -> ValidatedTileStream {
+        let mut wire = Vec::new();
+        st.framed_write(&mut wire).unwrap();
+        let mut parsed = None;
+        CompressedTileStream::read_from_stream(&mut wire.as_slice(), |s| {
+            parsed = Some(s);
+            Ok(())
+        })
+        .unwrap();
+        ValidatedTileStream::new(parsed.unwrap()).unwrap()
+    }
+
+    fn focus_only_hint(x: u32, y: u32) -> FrameHints {
+        FrameHints {
+            translation: Some(TranslationHint {
+                focus_px: Some((x, y)),
+                delta_px: None,
+            }),
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_copy_rects_2d_horizontal_diagonal_sidebar_multipane_drag_and_quad_hash_coherence() {
+        let mut comp = ShardingCompressor::new(NonZeroUsize::new(4).unwrap(), 1).unwrap();
+        let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(4).unwrap()).unwrap();
+
+        let (width, height, pad) = (1280usize, 768usize, 16usize);
+        let stride = width * 4 + pad;
+        let byte_len = height * stride;
+        let (doc_w, doc_h) = (width + 400, height + 400);
+
+        for format in [BufferFormat::Xrgb8888, BufferFormat::Argb8888] {
+            let has_alpha = format == BufferFormat::Argb8888;
+            let meta = BufferMetadata {
+                width: width as i32,
+                height: height as i32,
+                stride: stride as i32,
+                format,
+            };
+            let doc_a = make_textured_doc(doc_w, doc_h, 0x1111_2222, has_alpha);
+            let doc_b = make_textured_doc(doc_w, doc_h, 0x5555_6666, has_alpha);
+            let doc_panel = make_textured_doc(doc_w, doc_h, 0xAAAA_BBBB, has_alpha);
+
+            let decode_and_verify =
+                |label: &str,
+                 prev_frame: &[u8],
+                 curr_frame: &[u8],
+                 hints: FrameHints,
+                 expected_deltas: &[(i64, i64)],
+                 comp: &mut ShardingCompressor,
+                 decomp: &mut ShardingDecompressor| {
+                    let (mut srv_scr, mut cli_scr, mut sh_scr) = (
+                        ServerTileCache::new(),
+                        ClientTileCache::new(),
+                        ShadowBuffer::new(),
+                    );
+                    let (mut srv_pln, mut sh_pln) = (ServerTileCache::new(), ShadowBuffer::new());
+                    let mut canvas = vec![0xCDu8; byte_len];
+
+                    let mut apply_wire = |st: StreamingCompressedTiles,
+                                          canvas: &mut [u8],
+                                          cli: &mut ClientTileCache|
+                     -> Vec<CopyRect> {
+                        let val = roundtrip_tile_stream(st);
+                        let crs = val.copy_rects().to_vec();
+                        if !crs.is_empty() {
+                            apply_copy_rects_in_place_parallel(canvas, stride, &crs, decomp);
+                        }
+                        decompress_and_unfilter_streaming(val, decomp, canvas, Some(cli)).unwrap();
+                        crs
+                    };
+
+                    // Frame 0: full frame (seeds `ShadowQuadHashes`).
+                    let p0 = prev_frame.as_ptr();
+                    let bp0 = unsafe { BufferPointer::new(&p0, byte_len) };
+                    let mut st0 = None;
+                    filter_and_compress_full_streaming(
+                        bp0,
+                        ClientId(1),
+                        WlSurfaceId(1),
+                        meta,
+                        CompressionMode::Lossless,
+                        Some(&mut sh_scr),
+                        Some(&mut srv_scr),
+                        comp,
+                        |s| st0 = Some(s),
+                    );
+                    filter_and_compress_full_streaming(
+                        bp0,
+                        ClientId(1),
+                        WlSurfaceId(1),
+                        meta,
+                        CompressionMode::Lossless,
+                        Some(&mut sh_pln),
+                        Some(&mut srv_pln),
+                        comp,
+                        |_| {},
+                    );
+                    apply_wire(st0.unwrap(), &mut canvas, &mut cli_scr);
+                    assert_canvas_matches_frame(&canvas, prev_frame, meta, 0xCD);
+
+                    // Frame 1: 2D / multi-pane CopyRect commit.
+                    let p1 = curr_frame.as_ptr();
+                    let bp1 = unsafe { BufferPointer::new(&p1, byte_len) };
+                    let mut st1 = None;
+                    let res_scr = filter_and_compress_incremental_streaming_impl(
+                        arch::Tier::detect(),
+                        bp1,
+                        ClientId(1),
+                        WlSurfaceId(1),
+                        meta,
+                        CompressionMode::Lossless,
+                        None,
+                        &mut sh_scr,
+                        Some(&mut srv_scr),
+                        comp,
+                        hints,
+                        true,
+                        |s| st1 = Some(s),
+                    );
+                    let res_pln = filter_and_compress_incremental_streaming_impl(
+                        arch::Tier::detect(),
+                        bp1,
+                        ClientId(1),
+                        WlSurfaceId(1),
+                        meta,
+                        CompressionMode::Lossless,
+                        None,
+                        &mut sh_pln,
+                        Some(&mut srv_pln),
+                        comp,
+                        hints,
+                        false,
+                        |_| {},
+                    );
+                    assert_eq!(res_scr, res_pln, "{label} ({format:?}): screening mismatch");
+                    let crs = apply_wire(st1.unwrap(), &mut canvas, &mut cli_scr);
+                    assert_eq!(
+                        crs, res_scr.copy_rects,
+                        "{label} ({format:?}): wire mismatch"
+                    );
+                    for &(edx, edy) in expected_deltas {
+                        assert!(
+                            crs.iter().any(|cr| cr.dx() == edx && cr.dy() == edy),
+                            "{label} ({format:?}): missing expected delta ({edx},{edy}) in {crs:?}"
+                        );
+                    }
+                    assert_canvas_matches_frame(&canvas, curr_frame, meta, 0xCD);
+
+                    // Frame 2: unchanged frame MUST emit 0 wire bytes & `is_unchanged()`.
+                    let res_unch = filter_and_compress_incremental_streaming_impl(
+                        arch::Tier::detect(),
+                        bp1,
+                        ClientId(1),
+                        WlSurfaceId(1),
+                        meta,
+                        CompressionMode::Lossless,
+                        None,
+                        &mut sh_scr,
+                        Some(&mut srv_scr),
+                        comp,
+                        FrameHints::default(),
+                        true,
+                        |_| panic!("{label} ({format:?}): unchanged frame emitted stream"),
+                    );
+                    assert!(
+                        res_unch.is_unchanged(),
+                        "{label} ({format:?}): expected unchanged"
+                    );
+
+                    // Frame 3: 1-px edit inside dst & outside dst proves `ShadowQuadHashes` coherence.
+                    let mut edited = curr_frame.to_vec();
+                    let first_cr = crs[0];
+                    let in_x = (first_cr.dst_x + first_cr.w / 2) as usize;
+                    let in_y = (first_cr.dst_y + first_cr.h / 2) as usize;
+                    edited[in_y * stride + in_x * 4] ^= 0x5A;
+                    edited[3 * stride + 5 * 4 + 1] ^= 0x3C;
+                    let p3 = edited.as_ptr();
+                    let bp3 = unsafe { BufferPointer::new(&p3, byte_len) };
+                    let mut st3 = None;
+                    let res3_scr = filter_and_compress_incremental_streaming_impl(
+                        arch::Tier::detect(),
+                        bp3,
+                        ClientId(1),
+                        WlSurfaceId(1),
+                        meta,
+                        CompressionMode::Lossless,
+                        None,
+                        &mut sh_scr,
+                        Some(&mut srv_scr),
+                        comp,
+                        FrameHints::default(),
+                        true,
+                        |s| st3 = Some(s),
+                    );
+                    let res3_pln = filter_and_compress_incremental_streaming_impl(
+                        arch::Tier::detect(),
+                        bp3,
+                        ClientId(1),
+                        WlSurfaceId(1),
+                        meta,
+                        CompressionMode::Lossless,
+                        None,
+                        &mut sh_pln,
+                        Some(&mut srv_pln),
+                        comp,
+                        FrameHints::default(),
+                        false,
+                        |_| {},
+                    );
+                    assert_eq!(
+                        res3_scr, res3_pln,
+                        "{label} ({format:?}): post-CopyRect edit screening mismatch"
+                    );
+                    apply_wire(st3.unwrap(), &mut canvas, &mut cli_scr);
+                    assert_canvas_matches_frame(&canvas, &edited, meta, 0xCD);
+                };
+
+            let no_hint = FrameHints::default();
+
+            // 1. Pure horizontal scroll left (`dx = -96`) & right (`dx = +64`), 100% stateless.
+            let mut f_prev = vec![0xCDu8; byte_len];
+            let mut f_hleft = vec![0xCDu8; byte_len];
+            let mut f_hright = vec![0xCDu8; byte_len];
+            blit_doc_sub(
+                &mut f_prev,
+                stride,
+                &doc_a,
+                doc_w,
+                (0, 0),
+                (width, height),
+                (150, 100),
+            );
+            blit_doc_sub(
+                &mut f_hleft,
+                stride,
+                &doc_a,
+                doc_w,
+                (0, 0),
+                (width, height),
+                (246, 100),
+            );
+            blit_doc_sub(
+                &mut f_hright,
+                stride,
+                &doc_a,
+                doc_w,
+                (0, 0),
+                (width, height),
+                (86, 100),
+            );
+            decode_and_verify(
+                "horiz_left",
+                &f_prev,
+                &f_hleft,
+                no_hint,
+                &[(-96, 0)],
+                &mut comp,
+                &mut decomp,
+            );
+            decode_and_verify(
+                "horiz_right",
+                &f_prev,
+                &f_hright,
+                no_hint,
+                &[(64, 0)],
+                &mut comp,
+                &mut decomp,
+            );
+
+            // 2. Sidebar open (`dx = +280`) & close (`dx = -280`), 100% stateless.
+            let mut f_sidebar = vec![0xCDu8; byte_len];
+            blit_doc_sub(
+                &mut f_sidebar,
+                stride,
+                &doc_b,
+                doc_w,
+                (0, 0),
+                (280, height),
+                (0, 0),
+            );
+            blit_doc_sub(
+                &mut f_sidebar,
+                stride,
+                &doc_a,
+                doc_w,
+                (280, 0),
+                (width - 280, height),
+                (150, 100),
+            );
+            decode_and_verify(
+                "sidebar_open",
+                &f_prev,
+                &f_sidebar,
+                no_hint,
+                &[(280, 0)],
+                &mut comp,
+                &mut decomp,
+            );
+            decode_and_verify(
+                "sidebar_close",
+                &f_sidebar,
+                &f_prev,
+                no_hint,
+                &[(-280, 0)],
+                &mut comp,
+                &mut decomp,
+            );
+
+            // 3. 2D diagonal pan (`dx = -80, dy = -48` and `dx = +64, dy = +40`) with focus-only hint (no delta).
+            let mut f_diag_ul = vec![0xCDu8; byte_len];
+            let mut f_diag_dr = vec![0xCDu8; byte_len];
+            blit_doc_sub(
+                &mut f_diag_ul,
+                stride,
+                &doc_a,
+                doc_w,
+                (0, 0),
+                (width, height),
+                (230, 148),
+            );
+            blit_doc_sub(
+                &mut f_diag_dr,
+                stride,
+                &doc_a,
+                doc_w,
+                (0, 0),
+                (width, height),
+                (86, 60),
+            );
+            let center_hint = focus_only_hint((width / 2) as u32, (height / 2) as u32);
+            decode_and_verify(
+                "diag_ul",
+                &f_prev,
+                &f_diag_ul,
+                center_hint,
+                &[(-80, -48)],
+                &mut comp,
+                &mut decomp,
+            );
+            decode_and_verify(
+                "diag_dr",
+                &f_prev,
+                &f_diag_dr,
+                center_hint,
+                &[(64, 40)],
+                &mut comp,
+                &mut decomp,
+            );
+
+            // 4a. 2-pane split simultaneous vertical scroll, 100% stateless.
+            let mut f_split_lr_prev = vec![0xCDu8; byte_len];
+            let mut f_split_lr_curr = vec![0xCDu8; byte_len];
+            blit_doc_sub(
+                &mut f_split_lr_prev,
+                stride,
+                &doc_a,
+                doc_w,
+                (0, 0),
+                (620, height),
+                (50, 100),
+            );
+            blit_doc_sub(
+                &mut f_split_lr_prev,
+                stride,
+                &doc_b,
+                doc_w,
+                (660, 0),
+                (620, height),
+                (50, 100),
+            );
+            blit_doc_sub(
+                &mut f_split_lr_curr,
+                stride,
+                &doc_a,
+                doc_w,
+                (0, 0),
+                (620, height),
+                (50, 148),
+            );
+            blit_doc_sub(
+                &mut f_split_lr_curr,
+                stride,
+                &doc_b,
+                doc_w,
+                (660, 0),
+                (620, height),
+                (50, 64),
+            );
+            decode_and_verify(
+                "split_lr_vert",
+                &f_split_lr_prev,
+                &f_split_lr_curr,
+                no_hint,
+                &[(0, -48), (0, 36)],
+                &mut comp,
+                &mut decomp,
+            );
+
+            // 4b. 2-pane split top+bottom simultaneous vertical scroll, 100% stateless.
+            let mut f_split_tb_prev = vec![0xCDu8; byte_len];
+            let mut f_split_tb_curr = vec![0xCDu8; byte_len];
+            blit_doc_sub(
+                &mut f_split_tb_prev,
+                stride,
+                &doc_a,
+                doc_w,
+                (0, 0),
+                (width, 360),
+                (50, 100),
+            );
+            blit_doc_sub(
+                &mut f_split_tb_prev,
+                stride,
+                &doc_b,
+                doc_w,
+                (0, 400),
+                (width, 368),
+                (50, 100),
+            );
+            blit_doc_sub(
+                &mut f_split_tb_curr,
+                stride,
+                &doc_a,
+                doc_w,
+                (0, 0),
+                (width, 360),
+                (50, 136),
+            );
+            blit_doc_sub(
+                &mut f_split_tb_curr,
+                stride,
+                &doc_b,
+                doc_w,
+                (0, 400),
+                (width, 368),
+                (50, 52),
+            );
+            decode_and_verify(
+                "split_tb_vert",
+                &f_split_tb_prev,
+                &f_split_tb_curr,
+                no_hint,
+                &[(0, -36), (0, 48)],
+                &mut comp,
+                &mut decomp,
+            );
+
+            // 4c. 2-pane mixed: left vertical + right horizontal, 100% stateless.
+            let mut f_split_vh_curr = f_split_lr_prev.clone();
+            blit_doc_sub(
+                &mut f_split_vh_curr,
+                stride,
+                &doc_a,
+                doc_w,
+                (0, 0),
+                (620, height),
+                (50, 148),
+            );
+            blit_doc_sub(
+                &mut f_split_vh_curr,
+                stride,
+                &doc_b,
+                doc_w,
+                (660, 0),
+                (620, height),
+                (130, 100),
+            );
+            decode_and_verify(
+                "split_vh_mixed",
+                &f_split_lr_prev,
+                &f_split_vh_curr,
+                no_hint,
+                &[(0, -48), (-80, 0)],
+                &mut comp,
+                &mut decomp,
+            );
+
+            // 5. Dragged floating panel (`420x320`): overlapping & disjoint with focus-only pointer hint.
+            let mut f_drag_prev = f_prev.clone();
+            blit_doc_sub(
+                &mut f_drag_prev,
+                stride,
+                &doc_panel,
+                doc_w,
+                (80, 80),
+                (420, 320),
+                (0, 0),
+            );
+            let mut f_drag_ov = f_prev.clone();
+            blit_doc_sub(
+                &mut f_drag_ov,
+                stride,
+                &doc_panel,
+                doc_w,
+                (190, 160),
+                (420, 320),
+                (0, 0),
+            );
+            let mut f_drag_disj = f_prev.clone();
+            blit_doc_sub(
+                &mut f_drag_disj,
+                stride,
+                &doc_panel,
+                doc_w,
+                (680, 380),
+                (420, 320),
+                (0, 0),
+            );
+            decode_and_verify(
+                "drag_overlap",
+                &f_drag_prev,
+                &f_drag_ov,
+                focus_only_hint(400, 320),
+                &[(110, 80)],
+                &mut comp,
+                &mut decomp,
+            );
+            decode_and_verify(
+                "drag_disjoint",
+                &f_drag_prev,
+                &f_drag_disj,
+                focus_only_hint(890, 540),
+                &[(600, 300)],
+                &mut comp,
+                &mut decomp,
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_copy_rects_last_memory_smooth_and_advisory_translation_hint() {
+        with_test_codec(|comp, decomp| {
+            let (width, height) = (1024usize, 768usize);
+            let stride = width * 4;
+            let byte_len = height * stride;
+            let meta = BufferMetadata {
+                width: width as i32,
+                height: height as i32,
+                stride: stride as i32,
+                format: BufferFormat::Xrgb8888,
+            };
+
+            let (doc_w, doc_h) = (width + 400, height + 400);
+            let doc = make_textured_doc(doc_w, doc_h, 0x2468_ACE0, false);
+            let crop = |ox: usize, oy: usize| -> Vec<u8> {
+                let mut out = vec![0u8; byte_len];
+                blit_doc_sub(
+                    &mut out,
+                    stride,
+                    &doc,
+                    doc_w,
+                    (0, 0),
+                    (width, height),
+                    (ox, oy),
+                );
+                out
+            };
+
+            let mut shadow = ShadowBuffer::new();
+            let mut canvas = vec![0u8; byte_len];
+            let (mut ox, mut oy) = (200usize, 200usize);
+            let f0 = crop(ox, oy);
+            {
+                let p = f0.as_ptr();
+                let bp = unsafe { BufferPointer::new(&p, byte_len) };
+                let mut st = None;
+                filter_and_compress_full_streaming(
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    CompressionMode::Lossless,
+                    Some(&mut shadow),
+                    None,
+                    comp,
+                    |s| st = Some(s),
+                );
+                decompress_and_unfilter_streaming(
+                    roundtrip_tile_stream(st.unwrap()),
+                    decomp,
+                    &mut canvas,
+                    None,
+                )
+                .unwrap();
+            }
+
+            // 1. Multi-frame smooth vertical & horizontal scroll, hinted diagonal pan,
+            //    unhinted frame-2 diagonal inertia via `last_copy_rects`, and bogus-delta recovery.
+            for &(dx, dy, hint) in &[
+                (0i32, -24i32, FrameHints::default()),
+                (0, -24, FrameHints::default()), // exact `last_copy_rects` hit
+                (0, -30, FrameHints::default()), // smooth ±32px vertical probe hit
+                (0, -18, FrameHints::default()), // smooth ±32px vertical probe hit
+                (-24, 0, FrameHints::default()), // switches to horizontal
+                (-24, 0, FrameHints::default()), // exact horizontal `last_copy_rects` hit
+                (-16, 0, FrameHints::default()), // smooth ±32px horizontal probe hit
+                (
+                    -36,
+                    -24,
+                    FrameHints {
+                        translation: Some(TranslationHint {
+                            focus_px: Some((512, 384)),
+                            delta_px: Some((-36, -24)),
+                        }),
+                    },
+                ),
+                // Unhinted frame-2 diagonal inertia: tracked statelessly via `last_copy_rects`!
+                (-36, -24, FrameHints::default()),
+                // Bogus/wrong-sign TranslationHint MUST still detect actual (28, 20) via Stage 3!
+                (
+                    28,
+                    20,
+                    FrameHints {
+                        translation: Some(TranslationHint {
+                            focus_px: Some((99999, 99999)),
+                            delta_px: Some((-17, 93)),
+                        }),
+                    },
+                ),
+            ] {
+                ox = (ox as isize - dx as isize) as usize;
+                oy = (oy as isize - dy as isize) as usize;
+                let next = crop(ox, oy);
+                let p = next.as_ptr();
+                let bp = unsafe { BufferPointer::new(&p, byte_len) };
+                let mut st = None;
+                let diff = filter_and_compress_incremental_streaming_with_hints(
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    CompressionMode::Lossless,
+                    None,
+                    &mut shadow,
+                    None,
+                    comp,
+                    hint,
+                    |s| st = Some(s),
+                );
+                assert_eq!(diff.copy_rects.len(), 1, "delta=({dx},{dy})");
+                assert_eq!(
+                    (diff.copy_rects[0].dx(), diff.copy_rects[0].dy()),
+                    (i64::from(dx), i64::from(dy)),
+                    "delta=({dx},{dy})"
+                );
+                let val = roundtrip_tile_stream(st.unwrap());
+                apply_copy_rects_in_place_parallel(&mut canvas, stride, val.copy_rects(), decomp);
+                decompress_and_unfilter_streaming(val, decomp, &mut canvas, None).unwrap();
+                assert_eq!(canvas, next, "pixel mismatch on delta=({dx},{dy})");
+            }
+
+            // 2. Bogus TranslationHint on static & typing frames MUST emit 0 CopyRects!
+            let cur_frame = crop(ox, oy);
+            let bogus = FrameHints {
+                translation: Some(TranslationHint {
+                    focus_px: Some((400, 300)),
+                    delta_px: Some((-64, -32)),
+                }),
+            };
+            {
+                let p = cur_frame.as_ptr();
+                let bp = unsafe { BufferPointer::new(&p, byte_len) };
+                assert!(detect_copy_rects_with_hints(bp, &cur_frame, meta, None, bogus).is_empty());
+            }
+            let mut typed = cur_frame;
+            for y in 200..220 {
+                for x in 200..360 {
+                    typed[y * stride + x * 4] ^= 0x5A;
+                }
+            }
+            {
+                let p = typed.as_ptr();
+                let bp = unsafe { BufferPointer::new(&p, byte_len) };
+                let mut st = None;
+                let diff = filter_and_compress_incremental_streaming_with_hints(
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    CompressionMode::Lossless,
+                    None,
+                    &mut shadow,
+                    None,
+                    comp,
+                    bogus,
+                    |s| st = Some(s),
+                );
+                assert!(diff.copy_rects.is_empty(), "bogus hint caused FP on typing");
+                decompress_and_unfilter_streaming(
+                    roundtrip_tile_stream(st.unwrap()),
+                    decomp,
+                    &mut canvas,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(canvas, typed);
+            }
+
+            // 3. Multi-frame floating-panel drag: frame 1 focus-only hint, frames 2..5
+            //    unhinted MUST advance `(dst_x, dst_y)` every frame (never stick to prior pos).
+            let bg = crop(100, 100);
+            let panel = make_textured_doc(320, 260, 0x7777_8888, false);
+            let make_drag = |px: usize, py: usize| -> Vec<u8> {
+                let mut f = bg.clone();
+                blit_doc_sub(&mut f, stride, &panel, 320, (px, py), (320, 260), (0, 0));
+                f
+            };
+            let drag0 = make_drag(80, 60);
+            {
+                let p = drag0.as_ptr();
+                let bp = unsafe { BufferPointer::new(&p, byte_len) };
+                let mut st = None;
+                filter_and_compress_full_streaming(
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    CompressionMode::Lossless,
+                    Some(&mut shadow),
+                    None,
+                    comp,
+                    |s| st = Some(s),
+                );
+                decompress_and_unfilter_streaming(
+                    roundtrip_tile_stream(st.unwrap()),
+                    decomp,
+                    &mut canvas,
+                    None,
+                )
+                .unwrap();
+            }
+            for k in 1..=5usize {
+                let (px, py) = (80 + k * 48, 60 + k * 32);
+                let next = make_drag(px, py);
+                let p = next.as_ptr();
+                let bp = unsafe { BufferPointer::new(&p, byte_len) };
+                let hint = if k == 1 {
+                    focus_only_hint((px + 160) as u32, (py + 130) as u32)
+                } else {
+                    FrameHints::default()
+                };
+                let mut st = None;
+                let diff = filter_and_compress_incremental_streaming_with_hints(
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    CompressionMode::Lossless,
+                    None,
+                    &mut shadow,
+                    None,
+                    comp,
+                    hint,
+                    |s| st = Some(s),
+                );
+                assert_eq!(diff.copy_rects.len(), 1, "drag step k={k}");
+                let cr = diff.copy_rects[0];
+                assert_eq!((cr.dx(), cr.dy()), (48, 32), "drag delta k={k}");
+                assert!(
+                    cr.dst_x.abs_diff(px as u32) <= 4 && cr.dst_y.abs_diff(py as u32) <= 4,
+                    "drag k={k}: stuck at stale dst ({},{}) instead of ({px},{py})",
+                    cr.dst_x,
+                    cr.dst_y
+                );
+                let val = roundtrip_tile_stream(st.unwrap());
+                apply_copy_rects_in_place_parallel(&mut canvas, stride, val.copy_rects(), decomp);
+                decompress_and_unfilter_streaming(val, decomp, &mut canvas, None).unwrap();
+                assert_eq!(canvas, next, "drag pixel mismatch k={k}");
+            }
+        });
+    }
+
+    #[test]
+    fn test_copy_rects_2d_zero_false_positives_and_miri_safe_blits() {
+        // 1. Miri-safe in-place 2D CopyRect blit tests (horizontal same-row
+        //    overlapping both signs, diagonal overlapping all 4 quadrants,
+        //    disjoint drag, multi-pane list, padded stride).
+        let w = if cfg!(miri) { 64usize } else { 256usize };
+        let h = if cfg!(miri) { 48usize } else { 192usize };
+        let stride = w * 4 + 12;
+        let base: Vec<u8> = (0..h * stride)
+            .map(|i| ((i * 29 + (i >> 5) * 13 + 7) & 0xFF) as u8)
+            .collect();
+        let ref_apply = |buf: &mut [u8], cr: CopyRect| {
+            let snap = buf.to_vec();
+            for r in 0..cr.h as usize {
+                let s = (cr.src_y as usize + r) * stride + cr.src_x as usize * 4;
+                let d = (cr.dst_y as usize + r) * stride + cr.dst_x as usize * 4;
+                let n = cr.w as usize * 4;
+                buf[d..d + n].copy_from_slice(&snap[s..s + n]);
+            }
+        };
+        let cases = [
+            CopyRect {
+                src_x: 12,
+                src_y: 4,
+                dst_x: 4,
+                dst_y: 4,
+                w: 36,
+                h: 24,
+            },
+            CopyRect {
+                src_x: 4,
+                src_y: 4,
+                dst_x: 15,
+                dst_y: 4,
+                w: 36,
+                h: 24,
+            },
+            CopyRect {
+                src_x: 10,
+                src_y: 12,
+                dst_x: 3,
+                dst_y: 5,
+                w: 32,
+                h: 24,
+            },
+            CopyRect {
+                src_x: 3,
+                src_y: 5,
+                dst_x: 11,
+                dst_y: 13,
+                w: 32,
+                h: 24,
+            },
+            CopyRect {
+                src_x: 12,
+                src_y: 4,
+                dst_x: 4,
+                dst_y: 12,
+                w: 32,
+                h: 24,
+            },
+            CopyRect {
+                src_x: 4,
+                src_y: 12,
+                dst_x: 12,
+                dst_y: 4,
+                w: 32,
+                h: 24,
+            },
+            CopyRect {
+                src_x: 2,
+                src_y: 2,
+                dst_x: 34,
+                dst_y: 22,
+                w: 20,
+                h: 18,
+            },
+        ];
+        for cr in cases {
+            let mut got = base.clone();
+            let mut exp = base.clone();
+            apply_copy_rect_in_place(&mut got, stride, cr);
+            ref_apply(&mut exp, cr);
+            assert_eq!(got, exp, "in-place 2D CopyRect mismatch for {cr:?}");
+        }
+
+        #[cfg(not(miri))]
+        {
+            // 2. Zero false positives (both stateless and with focus-only hint) on
+            //    solid popup, checkerboard flip, stripe recolor, and unrelated photo switch.
+            let (width, height) = (768usize, 512usize);
+            let st = width * 4;
+            let len = height * st;
+            let meta = BufferMetadata {
+                width: width as i32,
+                height: height as i32,
+                stride: st as i32,
+                format: BufferFormat::Xrgb8888,
+            };
+            let solid_a = [20u8, 30, 40, 0xFF].repeat(width * height);
+            let mut solid_popup = solid_a.clone();
+            for y in 60..420 {
+                for x in 100..640 {
+                    solid_popup[y * st + x * 4..y * st + x * 4 + 4]
+                        .copy_from_slice(&[200, 180, 160, 0xFF]);
+                }
+            }
+            let (mut checker_a, mut checker_b) = (vec![0u8; len], vec![0u8; len]);
+            for y in 0..height {
+                for x in 0..width {
+                    let o = y * st + x * 4;
+                    let even = ((x / 8) ^ (y / 8)) & 1 == 0;
+                    let (a, b) = if even { (240, 20) } else { (20, 240) };
+                    checker_a[o..o + 4].copy_from_slice(&[a, a, a, 0xFF]);
+                    checker_b[o..o + 4].copy_from_slice(&[b, b, b, 0xFF]);
+                }
+            }
+            let (mut stripes_a, mut stripes_b) = (vec![0u8; len], vec![0u8; len]);
+            for y in 0..height {
+                let ca = if (y / 4) & 1 == 0 {
+                    [250, 250, 250, 0xFF]
+                } else {
+                    [30, 30, 30, 0xFF]
+                };
+                let cb = if (y / 4) & 1 == 0 {
+                    [40, 60, 220, 0xFF]
+                } else {
+                    [220, 180, 40, 0xFF]
+                };
+                for x in 0..width {
+                    let o = y * st + x * 4;
+                    stripes_a[o..o + 4].copy_from_slice(&ca);
+                    stripes_b[o..o + 4].copy_from_slice(&cb);
+                }
+            }
+            let (mut photo_a, mut photo_b) = (vec![0u8; len], vec![0u8; len]);
+            fill_smooth_photo(
+                &mut photo_a,
+                width,
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    w: width as u32,
+                    h: height as u32,
+                },
+                0xFF,
+            );
+            for y in 0..height {
+                for x in 0..width {
+                    let o = y * st + x * 4;
+                    photo_b[o] = ((x * 3 + y * 5) & 0xFF) as u8;
+                    photo_b[o + 1] = ((x * 7 + y * 2 + 120) & 0xFF) as u8;
+                    photo_b[o + 2] = (255 - ((x + y) & 0xFF)) as u8;
+                    photo_b[o + 3] = 0xFF;
+                }
+            }
+            let hint_mid = focus_only_hint(384, 256);
+            for (name, prev, curr) in [
+                ("solid_popup", &solid_a, &solid_popup),
+                ("checker_flip", &checker_a, &checker_b),
+                ("stripes_recolor", &stripes_a, &stripes_b),
+                ("photo_switch", &photo_a, &photo_b),
+            ] {
+                let p = curr.as_ptr();
+                let bp = unsafe { BufferPointer::new(&p, len) };
+                for hints in [FrameHints::default(), hint_mid] {
+                    let got = detect_copy_rects_with_hints(bp, prev, meta, None, hints);
+                    assert!(
+                        got.is_empty(),
+                        "FP CopyRect on {name} (hints={hints:?}): {got:?}"
+                    );
+                }
+            }
+
+            // 3. Cross-tier SIMD parity on stateless horizontal & focus-hinted diagonal detection.
+            let tiers = arch::Tier::supported_tiers();
+            let doc = make_textured_doc(width + 200, height + 200, 0xCAFE_1234, false);
+            let crop = |ox: usize, oy: usize| -> Vec<u8> {
+                let mut out = vec![0u8; len];
+                blit_doc_sub(
+                    &mut out,
+                    st,
+                    &doc,
+                    width + 200,
+                    (0, 0),
+                    (width, height),
+                    (ox, oy),
+                );
+                out
+            };
+            let (f0, f_h, f_d) = (crop(80, 80), crop(160, 80), crop(140, 128));
+            for (name, curr, hints, expected) in [
+                ("horiz", &f_h, FrameHints::default(), (-80, 0)),
+                ("diag", &f_d, hint_mid, (-60, -48)),
+            ] {
+                let p = curr.as_ptr();
+                let bp = unsafe { BufferPointer::new(&p, len) };
+                let base_res =
+                    scroll::detect_copy_rects_with_tier(bp, &f0, meta, None, hints, tiers[0]);
+                assert_eq!(base_res.len(), 1, "{name}: expected 1 CopyRect");
+                assert_eq!((base_res[0].dx(), base_res[0].dy()), expected, "{name}");
+                for &tier in &tiers[1..] {
+                    let got = scroll::detect_copy_rects_with_tier(bp, &f0, meta, None, hints, tier);
+                    assert_eq!(got, base_res, "tier={tier:?} mismatch on {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn smooth_scroll_sparse_page_rejects_stale_delta() {
+        // Mostly-white document (~85% solid background, narrow text column)
+        // scrolling with varying smooth deltas (-8, -10, -12, -8): Fast-path 0a
+        // must never accept the prior frame's stale delta when actual dy changes.
+        let (width, height, tall_h) = (1024usize, 512usize, 700usize);
+        let stride = width * 4;
+        let meta = BufferMetadata {
+            width: width as i32,
+            height: height as i32,
+            stride: stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let mut tall = vec![0xFFu8; tall_h * stride];
+        for y in 0..tall_h {
+            if (y % 18) < 6 {
+                for x in 180..500 {
+                    let h = (x as u64)
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add((y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                    let m = h ^ (h >> 29);
+                    if (m & 7) < 3 {
+                        let o = y * stride + x * 4;
+                        let shade = 0x18u8.wrapping_add(((m >> 8) & 0x3F) as u8);
+                        tall[o] = shade;
+                        tall[o + 1] = shade.wrapping_add(((m >> 16) & 0x0F) as u8);
+                        tall[o + 2] = shade.wrapping_add(((m >> 20) & 0x0F) as u8);
+                        tall[o + 3] = 0xFF;
+                    }
+                }
+            }
+        }
+        let crop = |y0: usize| -> Vec<u8> { tall[y0 * stride..(y0 + height) * stride].to_vec() };
+        let f0 = crop(0);
+        let mut comp = ShardingCompressor::new(NonZeroUsize::new(2).unwrap(), 1).unwrap();
+        let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
+        let (mut shadow, mut srv, mut cli) = (
+            ShadowBuffer::new(),
+            ServerTileCache::new(),
+            ClientTileCache::new(),
+        );
+        let mut canvas = vec![0u8; height * stride];
+
+        let p0 = f0.as_ptr();
+        let bp0 = unsafe { BufferPointer::new(&p0, f0.len()) };
+        let mut s0 = None;
+        filter_and_compress_full_streaming(
+            bp0,
+            ClientId(1),
+            WlSurfaceId(1),
+            meta,
+            CompressionMode::Lossless,
+            Some(&mut shadow),
+            Some(&mut srv),
+            &mut comp,
+            |s| s0 = Some(s),
+        );
+        decompress_and_unfilter_streaming(
+            roundtrip_tile_stream(s0.unwrap()),
+            &mut decomp,
+            &mut canvas,
+            Some(&mut cli),
+        )
+        .unwrap();
+        assert_eq!(canvas, f0);
+
+        let mut cur_y = 0usize;
+        for (step_idx, delta) in [8usize, 10, 12, 8].into_iter().enumerate() {
+            cur_y += delta;
+            let f = crop(cur_y);
+            let p = f.as_ptr();
+            let bp = unsafe { BufferPointer::new(&p, f.len()) };
+            let mut st = None;
+            let res = filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                CompressionMode::Lossless,
+                None,
+                &mut shadow,
+                Some(&mut srv),
+                &mut comp,
+                |s| st = Some(s),
+            );
+            assert_eq!(res.copy_rects.len(), 1, "step={step_idx} delta={delta}");
+            assert_eq!(
+                res.copy_rects[0].dy(),
+                -(delta as i64),
+                "delta={delta}: accepted stale dy {:?}",
+                res.copy_rects[0]
+            );
+            assert!(
+                res.dirty_tiles.len() <= 8,
+                "delta={delta}: too many dirty tiles"
+            );
+            let val = roundtrip_tile_stream(st.unwrap());
+            apply_copy_rects_in_place_parallel(&mut canvas, stride, val.copy_rects(), &mut decomp);
+            decompress_and_unfilter_streaming(val, &mut decomp, &mut canvas, Some(&mut cli))
+                .unwrap();
+            assert_eq!(canvas, f, "delta={delta}: decoded mismatch");
+            assert_eq!(
+                shadow.as_slice(),
+                f.as_slice(),
+                "delta={delta}: shadow mismatch"
+            );
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn apply_copy_rect_parallel_diagonal_overlap_parity() {
+        // Exercises seam-saved parallel diagonal overlap across all 4 sign
+        // quadrants (dx < 0 / > 0) x (dy < 0 / > 0) and both temporal & NT-stream
+        // modes (> PARALLEL_SCROLL_MIN_BYTES = 512 KiB).
+        let width = 768usize;
+        let height = 384usize;
+        let stride = width * 4;
+        let len = height * stride;
+        let mut init = vec![0u8; len];
+        for y in 0..height {
+            for x in 0..width {
+                let o = y * stride + x * 4;
+                init[o] = ((x.wrapping_mul(37) ^ y.wrapping_mul(13)) & 0xFF) as u8;
+                init[o + 1] = ((x.wrapping_add(y.wrapping_mul(7))) & 0xFF) as u8;
+                init[o + 2] = ((x.wrapping_mul(11).wrapping_add(y.wrapping_mul(29))) & 0xFF) as u8;
+                init[o + 3] = 0xFF;
+            }
+        }
+        let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(4).unwrap()).unwrap();
+        let tiers = arch::Tier::supported_tiers();
+        let cases = [
+            // (src_x, src_y, dst_x, dst_y, w, h) covering all 4 diagonal directions.
+            CopyRect {
+                src_x: 48,
+                src_y: 28,
+                dst_x: 16,
+                dst_y: 8,
+                w: 688,
+                h: 332,
+            },
+            CopyRect {
+                src_x: 16,
+                src_y: 28,
+                dst_x: 52,
+                dst_y: 8,
+                w: 688,
+                h: 332,
+            },
+            CopyRect {
+                src_x: 48,
+                src_y: 8,
+                dst_x: 16,
+                dst_y: 32,
+                w: 688,
+                h: 332,
+            },
+            CopyRect {
+                src_x: 16,
+                src_y: 8,
+                dst_x: 52,
+                dst_y: 32,
+                w: 688,
+                h: 332,
+            },
+            // Small shift_y (8 bands) and larger shift_y (2-3 bands).
+            CopyRect {
+                src_x: 24,
+                src_y: 12,
+                dst_x: 8,
+                dst_y: 4,
+                w: 720,
+                h: 360,
+            },
+            CopyRect {
+                src_x: 8,
+                src_y: 4,
+                dst_x: 24,
+                dst_y: 12,
+                w: 720,
+                h: 360,
+            },
+        ];
+        for cr in cases {
+            let mut expected = init.clone();
+            apply_copy_rect_in_place(&mut expected, stride, cr);
+            for &tier in &tiers {
+                for use_stream in [false, true] {
+                    let mut got = init.clone();
+                    scroll::apply_copy_rect_in_place_parallel_with(
+                        &mut got,
+                        stride,
+                        cr,
+                        &mut decomp,
+                        tier,
+                        use_stream,
+                    );
+                    assert_eq!(
+                        got, expected,
+                        "parallel diagonal mismatch cr={cr:?} tier={tier:?} stream={use_stream}"
+                    );
+                }
+            }
+        }
     }
 }

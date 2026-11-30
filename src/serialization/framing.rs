@@ -591,71 +591,129 @@ impl TileRect {
     }
 }
 
-/// Vertical scroll-blit region replayed before decoding incremental tiles.
+/// Maximum number of disjoint 2D [`CopyRect`] blits carried by a single
+/// incremental frame.
+pub const MAX_COPY_RECTS: usize = 4;
+
+/// 2D pixel-copy blit region replayed before decoding incremental tiles.
 ///
-/// Shifts pixels within `[x, x + width) x [y, y + height)` vertically by `dy`
-/// rows:
-/// - `dy < 0` (content moves up): copies rows `[y + |dy|, y + height)` to
-///   `[y, y + height - |dy|)`.
-/// - `dy > 0` (content moves down): copies rows `[y, y + height - dy)` to
-///   `[y + dy, y + height)`.
+/// Copies the `w x h` rectangle at `(src_x, src_y)` to `(dst_x, dst_y)` within
+/// the surface buffer. Pure vertical scrolling is the special case
+/// `src_x == dst_x` (`dx == 0, dy != 0`).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct ScrollRect {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-    pub dy: i32,
+pub struct CopyRect {
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub w: u32,
+    pub h: u32,
 }
 
-const SCROLL_RECT_LEN: usize = 20;
+const COPY_RECT_LEN: usize = 24;
 
-impl ScrollRect {
-    /// Validates that `self` is non-empty, strictly inside
-    /// `[0, buf_width) x [0, buf_height)` without integer overflow, and shifts
-    /// by a non-zero `dy` with `|dy| < height`.
+impl CopyRect {
+    /// Validates that `self` is non-empty, has non-zero displacement, and has
+    /// both source and destination rectangles strictly inside
+    /// `[0, buf_width) x [0, buf_height)` without integer overflow.
     #[inline]
     pub fn validate_in_bounds(self, buf_width: u32, buf_height: u32) -> Result<()> {
-        if self.width == 0 || self.height == 0 {
-            bail!("empty ScrollRect: {self:?}");
+        if self.w == 0 || self.h == 0 {
+            bail!("empty CopyRect: {self:?}");
         }
-        let x1 = self
-            .x
-            .checked_add(self.width)
-            .context(loc!(), "ScrollRect x + width overflow")?;
-        let y1 = self
-            .y
-            .checked_add(self.height)
-            .context(loc!(), "ScrollRect y + height overflow")?;
-        if x1 > buf_width || y1 > buf_height {
-            bail!("ScrollRect {self:?} out of bounds for {buf_width}x{buf_height}");
+        if self.src_x == self.dst_x && self.src_y == self.dst_y {
+            bail!("zero displacement in CopyRect: {self:?}");
         }
-        if self.dy == 0 {
-            bail!("zero dy in ScrollRect: {self:?}");
-        }
-        if self.dy.unsigned_abs() >= self.height {
-            bail!(
-                "ScrollRect dy={} shift magnitude >= height {} ({self:?})",
-                self.dy,
-                self.height
-            );
+        let src_x1 = self
+            .src_x
+            .checked_add(self.w)
+            .context(loc!(), "CopyRect src_x + w overflow")?;
+        let src_y1 = self
+            .src_y
+            .checked_add(self.h)
+            .context(loc!(), "CopyRect src_y + h overflow")?;
+        let dst_x1 = self
+            .dst_x
+            .checked_add(self.w)
+            .context(loc!(), "CopyRect dst_x + w overflow")?;
+        let dst_y1 = self
+            .dst_y
+            .checked_add(self.h)
+            .context(loc!(), "CopyRect dst_y + h overflow")?;
+        if src_x1 > buf_width || src_y1 > buf_height || dst_x1 > buf_width || dst_y1 > buf_height {
+            bail!("CopyRect {self:?} out of bounds for {buf_width}x{buf_height}");
         }
         Ok(())
     }
 
-    /// Returns the destination rectangle overwritten by this scroll blit as a
-    /// 2D pixel rectangle (`w * h` may exceed [`TILE_PIXELS`]).
+    /// Returns `true` when this blit is a pure vertical scroll (`dx == 0, dy != 0`).
+    #[inline]
+    pub const fn is_pure_vertical(self) -> bool {
+        self.src_x == self.dst_x && self.src_y != self.dst_y
+    }
+
+    /// Returns `true` when this blit is a pure horizontal scroll (`dx != 0, dy == 0`).
+    #[inline]
+    pub const fn is_pure_horizontal(self) -> bool {
+        self.src_x != self.dst_x && self.src_y == self.dst_y
+    }
+
+    /// Returns the horizontal displacement `dst_x - src_x`.
+    #[inline]
+    pub const fn dx(self) -> i64 {
+        self.dst_x as i64 - self.src_x as i64
+    }
+
+    /// Returns the vertical displacement `dst_y - src_y`.
+    #[inline]
+    pub const fn dy(self) -> i64 {
+        self.dst_y as i64 - self.src_y as i64
+    }
+
+    /// Returns the copied pixel area `w * h`.
+    #[inline]
+    pub const fn area(self) -> u64 {
+        self.w as u64 * self.h as u64
+    }
+
+    /// Returns the source rectangle read by this blit as a 2D pixel rectangle
+    /// (`w * h` may exceed [`TILE_PIXELS`]).
+    #[inline]
+    pub const fn src_rect(self) -> TileRect {
+        TileRect {
+            x: self.src_x,
+            y: self.src_y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    /// Returns the destination rectangle overwritten by this blit as a 2D pixel
+    /// rectangle (`w * h` may exceed [`TILE_PIXELS`]).
+    #[inline]
+    pub const fn dst_rect(self) -> TileRect {
+        TileRect {
+            x: self.dst_x,
+            y: self.dst_y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    /// Returns the bounding box enclosing `src_rect U dst_rect`.
     ///
     /// Caller must have validated `self` via [`Self::validate_in_bounds`].
     #[inline]
-    pub fn dst_rect(self) -> TileRect {
-        let shift = self.dy.unsigned_abs();
-        let dst_y = if self.dy < 0 { self.y } else { self.y + shift };
+    pub fn footprint(self) -> TileRect {
+        let x0 = self.src_x.min(self.dst_x);
+        let y0 = self.src_y.min(self.dst_y);
+        let x1 = (self.src_x + self.w).max(self.dst_x + self.w);
+        let y1 = (self.src_y + self.h).max(self.dst_y + self.h);
         TileRect {
-            x: self.x,
-            y: dst_y,
-            w: self.width,
-            h: self.height - shift,
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
         }
     }
 
@@ -664,31 +722,72 @@ impl ScrollRect {
     /// Caller must have validated `self` against a valid [`BufferMetadata`].
     #[inline]
     pub fn dst_damage_rect(self) -> Rectangle<i32> {
-        let dst = self.dst_rect();
-        Rectangle::new(dst.x as i32, dst.y as i32, dst.w as i32, dst.h as i32)
+        Rectangle::new(
+            self.dst_x as i32,
+            self.dst_y as i32,
+            self.w as i32,
+            self.h as i32,
+        )
     }
 
     fn write_framed<W: Write>(self, stream: &mut W) -> Result<()> {
-        let mut buf = [0u8; SCROLL_RECT_LEN];
-        buf[0..4].copy_from_slice(&self.x.to_be_bytes());
-        buf[4..8].copy_from_slice(&self.y.to_be_bytes());
-        buf[8..12].copy_from_slice(&self.width.to_be_bytes());
-        buf[12..16].copy_from_slice(&self.height.to_be_bytes());
-        buf[16..20].copy_from_slice(&self.dy.to_be_bytes());
+        let mut buf = [0u8; COPY_RECT_LEN];
+        buf[0..4].copy_from_slice(&self.src_x.to_be_bytes());
+        buf[4..8].copy_from_slice(&self.src_y.to_be_bytes());
+        buf[8..12].copy_from_slice(&self.dst_x.to_be_bytes());
+        buf[12..16].copy_from_slice(&self.dst_y.to_be_bytes());
+        buf[16..20].copy_from_slice(&self.w.to_be_bytes());
+        buf[20..24].copy_from_slice(&self.h.to_be_bytes());
         stream.write_all(&buf).location(loc!())
     }
 
     fn read_framed<R: Read>(stream: &mut R) -> Result<Self> {
-        let mut buf = [0u8; SCROLL_RECT_LEN];
+        let mut buf = [0u8; COPY_RECT_LEN];
         stream.read_exact(&mut buf).location(loc!())?;
         Ok(Self {
-            x: u32::from_be_bytes(buf[0..4].try_into().unwrap()),
-            y: u32::from_be_bytes(buf[4..8].try_into().unwrap()),
-            width: u32::from_be_bytes(buf[8..12].try_into().unwrap()),
-            height: u32::from_be_bytes(buf[12..16].try_into().unwrap()),
-            dy: i32::from_be_bytes(buf[16..20].try_into().unwrap()),
+            src_x: u32::from_be_bytes(buf[0..4].try_into().unwrap()),
+            src_y: u32::from_be_bytes(buf[4..8].try_into().unwrap()),
+            dst_x: u32::from_be_bytes(buf[8..12].try_into().unwrap()),
+            dst_y: u32::from_be_bytes(buf[12..16].try_into().unwrap()),
+            w: u32::from_be_bytes(buf[16..20].try_into().unwrap()),
+            h: u32::from_be_bytes(buf[20..24].try_into().unwrap()),
         })
     }
+}
+
+/// Validates a frame's [`CopyRect`] list: at most [`MAX_COPY_RECTS`] entries,
+/// every entry valid and in-bounds for `buf_width x buf_height`, and pairwise
+/// disjoint `(src_i U dst_i)` bounding-box footprints so multi-pane blits are
+/// order-independent and parallel-safe.
+pub fn validate_copy_rects(copy_rects: &[CopyRect], buf_width: u32, buf_height: u32) -> Result<()> {
+    if copy_rects.len() > MAX_COPY_RECTS {
+        bail!(
+            "copy_rects len {} exceeds MAX_COPY_RECTS ({MAX_COPY_RECTS})",
+            copy_rects.len()
+        );
+    }
+    let mut footprints = [TileRect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    }; MAX_COPY_RECTS];
+    for (i, &cr) in copy_rects.iter().enumerate() {
+        cr.validate_in_bounds(buf_width, buf_height)
+            .location(loc!())?;
+        let fp = cr.footprint();
+        for (j, &prev_fp) in footprints[..i].iter().enumerate() {
+            if fp.overlaps(prev_fp) {
+                bail!(
+                    "overlapping CopyRect footprints at indices {j} and {i}: {:?} vs {:?}",
+                    copy_rects[j],
+                    cr
+                );
+            }
+        }
+        footprints[i] = fp;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -698,7 +797,7 @@ pub struct RawBufferHeader {
     pub surface: WlSurfaceId,
     pub metadata: BufferMetadata,
     pub incremental: bool,
-    pub scroll_rect: Option<ScrollRect>,
+    pub copy_rects: Vec<CopyRect>,
     /// When `true`, `wprsc` clears its connection-wide tile cache before
     /// decoding any tiles in this frame.
     pub reset_tile_cache: bool,
@@ -711,25 +810,25 @@ pub struct RawBufferHeader {
 
 const RAW_BUFFER_HEADER_LEN: usize = 42;
 const HEADER_FLAG_INCREMENTAL: u8 = 0x01;
-const HEADER_FLAG_SCROLL_RECT: u8 = 0x02;
+const HEADER_FLAG_COPY_RECTS: u8 = 0x02;
 const HEADER_FLAG_RESET_TILE_CACHE: u8 = 0x04;
 const HEADER_FLAG_EVICT_SLOTS: u8 = 0x08;
 const HEADER_FLAGS_VALID: u8 = HEADER_FLAG_INCREMENTAL
-    | HEADER_FLAG_SCROLL_RECT
+    | HEADER_FLAG_COPY_RECTS
     | HEADER_FLAG_RESET_TILE_CACHE
     | HEADER_FLAG_EVICT_SLOTS;
 
 impl Framed for RawBufferHeader {
     fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
-        if let Some(sr) = self.scroll_rect {
+        if !self.copy_rects.is_empty() {
             if !self.incremental {
-                bail!("non-incremental RawBufferHeader cannot carry ScrollRect");
+                bail!("non-incremental RawBufferHeader cannot carry CopyRects");
             }
             let width = u32::try_from(self.metadata.width)
                 .context(loc!(), "negative BufferMetadata width")?;
             let height = u32::try_from(self.metadata.height)
                 .context(loc!(), "negative BufferMetadata height")?;
-            sr.validate_in_bounds(width, height).location(loc!())?;
+            validate_copy_rects(&self.copy_rects, width, height).location(loc!())?;
         }
         if self.reset_tile_cache && !self.evict_slots.is_empty() {
             bail!("RawBufferHeader cannot set both reset_tile_cache and evict_slots");
@@ -759,8 +858,8 @@ impl Framed for RawBufferHeader {
         if self.incremental {
             flags |= HEADER_FLAG_INCREMENTAL;
         }
-        if self.scroll_rect.is_some() {
-            flags |= HEADER_FLAG_SCROLL_RECT;
+        if !self.copy_rects.is_empty() {
+            flags |= HEADER_FLAG_COPY_RECTS;
         }
         if self.reset_tile_cache {
             flags |= HEADER_FLAG_RESET_TILE_CACHE;
@@ -782,8 +881,12 @@ impl Framed for RawBufferHeader {
         buf[37] = flags;
         buf[38..42].copy_from_slice(&n_tiles.to_be_bytes());
         stream.write_all(&buf).location(loc!())?;
-        if let Some(sr) = self.scroll_rect {
-            sr.write_framed(stream).location(loc!())?;
+        if !self.copy_rects.is_empty() {
+            let count = self.copy_rects.len() as u8;
+            stream.write_all(&[count]).location(loc!())?;
+            for &cr in &self.copy_rects {
+                cr.write_framed(stream).location(loc!())?;
+            }
         }
         if !self.evict_slots.is_empty() {
             (self.evict_slots.len() as u16)
@@ -818,11 +921,11 @@ impl Framed for RawBufferHeader {
             bail!("invalid RawBufferHeader flags: {flags}");
         }
         let incremental = (flags & HEADER_FLAG_INCREMENTAL) != 0;
-        let has_scroll_rect = (flags & HEADER_FLAG_SCROLL_RECT) != 0;
+        let has_copy_rects = (flags & HEADER_FLAG_COPY_RECTS) != 0;
         let reset_tile_cache = (flags & HEADER_FLAG_RESET_TILE_CACHE) != 0;
         let has_evict_slots = (flags & HEADER_FLAG_EVICT_SLOTS) != 0;
-        if has_scroll_rect && !incremental {
-            bail!("invalid RawBufferHeader flags: {flags} (ScrollRect requires incremental)");
+        if has_copy_rects && !incremental {
+            bail!("invalid RawBufferHeader flags: {flags} (CopyRects require incremental)");
         }
         if reset_tile_cache && has_evict_slots {
             bail!("invalid RawBufferHeader flags: {flags} (reset_tile_cache and evict_slots)");
@@ -841,13 +944,21 @@ impl Framed for RawBufferHeader {
         if n_tiles as u64 > max_tiles {
             bail!("tile count {n_tiles} exceeds maximum {max_tiles} for {width}x{height}");
         }
-        let scroll_rect = if has_scroll_rect {
-            let sr = ScrollRect::read_framed(stream).location(loc!())?;
-            sr.validate_in_bounds(width_u32, height_u32)
-                .location(loc!())?;
-            Some(sr)
+        let copy_rects = if has_copy_rects {
+            let mut count_buf = [0u8; 1];
+            stream.read_exact(&mut count_buf).location(loc!())?;
+            let count = count_buf[0] as usize;
+            if count == 0 || count > MAX_COPY_RECTS {
+                bail!("invalid copy_rects count {count}: expected 1..={MAX_COPY_RECTS}");
+            }
+            let mut rects = Vec::with_capacity(count);
+            for _ in 0..count {
+                rects.push(CopyRect::read_framed(stream).location(loc!())?);
+            }
+            validate_copy_rects(&rects, width_u32, height_u32).location(loc!())?;
+            rects
         } else {
-            None
+            Vec::new()
         };
         let evict_slots = if has_evict_slots {
             let n_evict = u16::framed_read(stream).location(loc!())? as usize;
@@ -885,7 +996,7 @@ impl Framed for RawBufferHeader {
             surface,
             metadata,
             incremental,
-            scroll_rect,
+            copy_rects,
             reset_tile_cache,
             evict_slots,
             tile_rects,
@@ -1912,7 +2023,7 @@ mod tests {
                         format,
                     },
                     incremental,
-                    scroll_rect: None,
+                    copy_rects: Vec::new(),
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects,
@@ -2238,7 +2349,7 @@ mod tests {
                 format: BufferFormat::Xrgb8888,
             },
             incremental: true,
-            scroll_rect: None,
+            copy_rects: Vec::new(),
             reset_tile_cache: false,
             evict_slots: Vec::new(),
             tile_rects: vec![rect0, rect1],
@@ -2427,7 +2538,7 @@ mod tests {
                 format: BufferFormat::Xrgb8888,
             },
             incremental: false,
-            scroll_rect: None,
+            copy_rects: Vec::new(),
             reset_tile_cache: false,
             evict_slots: Vec::new(),
             tile_rects: large_rects.to_vec(),
@@ -2901,7 +3012,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scroll_rect_framing_and_malformed_bounds() {
+    fn test_copy_rects_framing_and_malformed_bounds() {
         let meta = BufferMetadata {
             width: 1920,
             height: 1080,
@@ -2909,22 +3020,91 @@ mod tests {
             format: BufferFormat::Xrgb8888,
         };
 
-        // Roundtrip both scroll directions (`dy < 0` and `dy > 0`), with and without tiles.
-        for (sr, expected_dst, tiles) in [
+        // Roundtrip vertical, horizontal, 2D diagonal, and multi-pane (up to MAX_COPY_RECTS)
+        // CopyRects, both with and without dirty tiles.
+        let vertical_up = CopyRect {
+            src_x: 0,
+            src_y: 116,
+            dst_x: 0,
+            dst_y: 80,
+            w: 1920,
+            h: 964,
+        };
+        let vertical_down = CopyRect {
+            src_x: 300,
+            src_y: 60,
+            dst_x: 300,
+            dst_y: 180,
+            w: 1608,
+            h: 880,
+        };
+        let horiz_left = CopyRect {
+            src_x: 128,
+            src_y: 40,
+            dst_x: 0,
+            dst_y: 40,
+            w: 1792,
+            h: 1000,
+        };
+        let diagonal = CopyRect {
+            src_x: 200,
+            src_y: 150,
+            dst_x: 104,
+            dst_y: 86,
+            w: 1200,
+            h: 700,
+        };
+        let four_panes = vec![
+            CopyRect {
+                src_x: 0,
+                src_y: 64,
+                dst_x: 0,
+                dst_y: 0,
+                w: 900,
+                h: 400,
+            },
+            CopyRect {
+                src_x: 960,
+                src_y: 0,
+                dst_x: 960,
+                dst_y: 64,
+                w: 900,
+                h: 400,
+            },
+            CopyRect {
+                src_x: 80,
+                src_y: 540,
+                dst_x: 0,
+                dst_y: 540,
+                w: 820,
+                h: 500,
+            },
+            CopyRect {
+                src_x: 1000,
+                src_y: 600,
+                dst_x: 1100,
+                dst_y: 650,
+                w: 700,
+                h: 400,
+            },
+        ];
+
+        assert!(vertical_up.is_pure_vertical());
+        assert!(!vertical_up.is_pure_horizontal());
+        assert_eq!(vertical_up.dx(), 0);
+        assert_eq!(vertical_up.dy(), -36);
+        assert!(horiz_left.is_pure_horizontal());
+        assert!(!horiz_left.is_pure_vertical());
+        assert_eq!(horiz_left.dx(), -128);
+        assert_eq!(horiz_left.dy(), 0);
+        assert!(!diagonal.is_pure_vertical());
+        assert!(!diagonal.is_pure_horizontal());
+        assert_eq!(diagonal.dx(), -96);
+        assert_eq!(diagonal.dy(), -64);
+
+        for (rects, tiles) in [
             (
-                ScrollRect {
-                    x: 0,
-                    y: 80,
-                    width: 1920,
-                    height: 1000,
-                    dy: -36,
-                },
-                TileRect {
-                    x: 0,
-                    y: 80,
-                    w: 1920,
-                    h: 964,
-                },
+                vec![vertical_up],
                 vec![TileRect {
                     x: 0,
                     y: 1024,
@@ -2932,41 +3112,26 @@ mod tests {
                     h: 56,
                 }],
             ),
-            (
-                ScrollRect {
-                    x: 300,
-                    y: 60,
-                    width: 1608,
-                    height: 1000,
-                    dy: 120,
-                },
-                TileRect {
-                    x: 300,
-                    y: 180,
-                    w: 1608,
-                    h: 880,
-                },
-                vec![],
-            ),
+            (vec![vertical_down], vec![]),
+            (vec![horiz_left], vec![]),
+            (vec![diagonal], vec![]),
+            (four_panes.clone(), vec![]),
         ] {
-            sr.validate_in_bounds(1920, 1080).unwrap();
-            assert_eq!(sr.dst_rect(), expected_dst);
-            assert_eq!(
-                sr.dst_damage_rect(),
-                Rectangle::new(
-                    expected_dst.x as i32,
-                    expected_dst.y as i32,
-                    expected_dst.w as i32,
-                    expected_dst.h as i32,
-                )
-            );
+            validate_copy_rects(&rects, 1920, 1080).unwrap();
+            for &cr in &rects {
+                let dst = cr.dst_rect();
+                assert_eq!(
+                    cr.dst_damage_rect(),
+                    Rectangle::new(dst.x as i32, dst.y as i32, dst.w as i32, dst.h as i32)
+                );
+            }
             let hdr = RawBufferHeader {
                 frame_seq: 77,
                 client: ClientId(5),
                 surface: WlSurfaceId(9),
                 metadata: meta,
                 incremental: true,
-                scroll_rect: Some(sr),
+                copy_rects: rects.clone(),
                 reset_tile_cache: false,
                 evict_slots: Vec::new(),
                 tile_rects: tiles.clone(),
@@ -2975,21 +3140,24 @@ mod tests {
             hdr.framed_write(&mut wire).unwrap();
             assert_eq!(
                 wire.len(),
-                RAW_BUFFER_HEADER_LEN + SCROLL_RECT_LEN + tiles.len() * TILE_RECT_LEN
+                RAW_BUFFER_HEADER_LEN
+                    + 1
+                    + rects.len() * COPY_RECT_LEN
+                    + tiles.len() * TILE_RECT_LEN
             );
-            assert_eq!(wire[37], HEADER_FLAG_INCREMENTAL | HEADER_FLAG_SCROLL_RECT);
+            assert_eq!(wire[37], HEADER_FLAG_INCREMENTAL | HEADER_FLAG_COPY_RECTS);
             let decoded = RawBufferHeader::framed_read(&mut wire.as_slice()).unwrap();
             assert_eq!(decoded, hdr);
         }
 
-        // Non-scroll header adds zero wire bytes (still 42 B fixed prefix).
+        // Non-copy header adds zero wire bytes (still 42 B fixed prefix).
         let plain_hdr = RawBufferHeader {
             frame_seq: 78,
             client: ClientId(5),
             surface: WlSurfaceId(9),
             metadata: meta,
             incremental: true,
-            scroll_rect: None,
+            copy_rects: Vec::new(),
             reset_tile_cache: false,
             evict_slots: Vec::new(),
             tile_rects: vec![],
@@ -2998,13 +3166,14 @@ mod tests {
         plain_hdr.framed_write(&mut plain_wire).unwrap();
         assert_eq!(plain_wire.len(), RAW_BUFFER_HEADER_LEN);
 
-        // Non-incremental header with `scroll_rect: Some(_)` must fail on write AND read.
-        let valid_sr = ScrollRect {
-            x: 0,
-            y: 0,
-            width: 640,
-            height: 480,
-            dy: -16,
+        // Non-incremental header with `copy_rects` must fail on write AND read.
+        let valid_cr = CopyRect {
+            src_x: 0,
+            src_y: 16,
+            dst_x: 0,
+            dst_y: 0,
+            w: 640,
+            h: 464,
         };
         let bad_non_inc = RawBufferHeader {
             frame_seq: 1,
@@ -3012,134 +3181,251 @@ mod tests {
             surface: WlSurfaceId(1),
             metadata: meta,
             incremental: false,
-            scroll_rect: Some(valid_sr),
+            copy_rects: vec![valid_cr],
             reset_tile_cache: false,
             evict_slots: Vec::new(),
             tile_rects: vec![],
         };
         assert!(bad_non_inc.framed_write(&mut Vec::new()).is_err());
 
-        // Malformed ScrollRect bounds: `dy == 0`, `|dy| >= height`, `i32::MIN`,
-        // `width == 0`, `height == 0`, out-of-bounds, and u32::MAX overflow.
-        let bad_scrolls = [
-            ScrollRect {
-                x: 0,
-                y: 0,
-                width: 640,
-                height: 480,
-                dy: 0,
+        // Malformed CopyRect bounds: zero displacement, zero w/h, out-of-bounds src/dst,
+        // and u32::MAX arithmetic overflows.
+        let bad_rects = [
+            CopyRect {
+                src_x: 10,
+                src_y: 20,
+                dst_x: 10,
+                dst_y: 20,
+                w: 640,
+                h: 480,
             },
-            ScrollRect {
-                x: 0,
-                y: 0,
-                width: 640,
-                height: 480,
-                dy: 480,
+            CopyRect {
+                src_x: 0,
+                src_y: 10,
+                dst_x: 0,
+                dst_y: 0,
+                w: 0,
+                h: 480,
             },
-            ScrollRect {
-                x: 0,
-                y: 0,
-                width: 640,
-                height: 480,
-                dy: -480,
+            CopyRect {
+                src_x: 0,
+                src_y: 10,
+                dst_x: 0,
+                dst_y: 0,
+                w: 640,
+                h: 0,
             },
-            ScrollRect {
-                x: 0,
-                y: 0,
-                width: 640,
-                height: 480,
-                dy: -481,
+            CopyRect {
+                src_x: 1900,
+                src_y: 0,
+                dst_x: 0,
+                dst_y: 0,
+                w: 21,
+                h: 480,
             },
-            ScrollRect {
-                x: 0,
-                y: 0,
-                width: 640,
-                height: 480,
-                dy: i32::MIN,
+            CopyRect {
+                src_x: 0,
+                src_y: 0,
+                dst_x: 1900,
+                dst_y: 0,
+                w: 21,
+                h: 480,
             },
-            ScrollRect {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 480,
-                dy: -10,
+            CopyRect {
+                src_x: 0,
+                src_y: 1000,
+                dst_x: 0,
+                dst_y: 0,
+                w: 640,
+                h: 81,
             },
-            ScrollRect {
-                x: 0,
-                y: 0,
-                width: 640,
-                height: 0,
-                dy: -10,
+            CopyRect {
+                src_x: 0,
+                src_y: 0,
+                dst_x: 0,
+                dst_y: 1000,
+                w: 640,
+                h: 81,
             },
-            ScrollRect {
-                x: 1900,
-                y: 0,
-                width: 21,
-                height: 480,
-                dy: -10,
+            CopyRect {
+                src_x: u32::MAX,
+                src_y: 0,
+                dst_x: 0,
+                dst_y: 0,
+                w: 1,
+                h: 480,
             },
-            ScrollRect {
-                x: 0,
-                y: 1000,
-                width: 640,
-                height: 81,
-                dy: -10,
+            CopyRect {
+                src_x: 0,
+                src_y: u32::MAX,
+                dst_x: 0,
+                dst_y: 0,
+                w: 640,
+                h: 1,
             },
-            ScrollRect {
-                x: u32::MAX,
-                y: 0,
-                width: 1,
-                height: 480,
-                dy: -10,
+            CopyRect {
+                src_x: 0,
+                src_y: 0,
+                dst_x: u32::MAX,
+                dst_y: 0,
+                w: 1,
+                h: 480,
             },
-            ScrollRect {
-                x: 0,
-                y: u32::MAX,
-                width: 640,
-                height: 1,
-                dy: -1,
+            CopyRect {
+                src_x: 0,
+                src_y: 0,
+                dst_x: 0,
+                dst_y: u32::MAX,
+                w: 640,
+                h: 1,
             },
         ];
 
-        for bad_sr in bad_scrolls {
-            assert!(bad_sr.validate_in_bounds(1920, 1080).is_err());
+        let make_raw_prefix = |w: i32, h: i32, flags: u8| {
             let mut wire = [0u8; RAW_BUFFER_HEADER_LEN].to_vec();
-            wire[24..28].copy_from_slice(&1920i32.to_be_bytes());
-            wire[28..32].copy_from_slice(&1080i32.to_be_bytes());
-            wire[32..36].copy_from_slice(&(1920i32 * 4).to_be_bytes());
+            wire[24..28].copy_from_slice(&w.to_be_bytes());
+            wire[28..32].copy_from_slice(&h.to_be_bytes());
+            wire[32..36].copy_from_slice(&(w * 4).to_be_bytes());
             wire[36] = 1; // Xrgb8888
-            wire[37] = HEADER_FLAG_INCREMENTAL | HEADER_FLAG_SCROLL_RECT;
+            wire[37] = flags;
             wire[38..42].copy_from_slice(&0u32.to_be_bytes());
-            bad_sr.write_framed(&mut wire).unwrap();
+            wire
+        };
+
+        for bad_cr in bad_rects {
+            assert!(bad_cr.validate_in_bounds(1920, 1080).is_err());
+            let mut wire =
+                make_raw_prefix(1920, 1080, HEADER_FLAG_INCREMENTAL | HEADER_FLAG_COPY_RECTS);
+            wire.push(1);
+            bad_cr.write_framed(&mut wire).unwrap();
             assert!(
                 RawBufferHeader::framed_read(&mut wire.as_slice()).is_err(),
-                "expected error for malformed ScrollRect {bad_sr:?}"
+                "expected error for malformed CopyRect {bad_cr:?}"
             );
         }
 
-        // Invalid flags (`0x02` = non-incremental + scroll, `0x10` = reserved bit,
-        // `reset_tile_cache | evict_slots`) and truncated ScrollRect payload must fail cleanly.
+        // Overlapping dst rects, dst/src aliasing, and overlapping footprints must fail
+        // on both write and read!
+        let bad_pairs = [
+            // Direct dst overlap
+            vec![
+                CopyRect {
+                    src_x: 0,
+                    src_y: 64,
+                    dst_x: 0,
+                    dst_y: 0,
+                    w: 500,
+                    h: 400,
+                },
+                CopyRect {
+                    src_x: 400,
+                    src_y: 64,
+                    dst_x: 400,
+                    dst_y: 0,
+                    w: 500,
+                    h: 400,
+                },
+            ],
+            // Disjoint dsts, but cr0.dst overlaps cr1.src (aliasing!)
+            vec![
+                CopyRect {
+                    src_x: 0,
+                    src_y: 0,
+                    dst_x: 400,
+                    dst_y: 0,
+                    w: 300,
+                    h: 300,
+                },
+                CopyRect {
+                    src_x: 400,
+                    src_y: 0,
+                    dst_x: 800,
+                    dst_y: 0,
+                    w: 300,
+                    h: 300,
+                },
+            ],
+            // Disjoint src/dst rects, but bounding-box footprints overlap
+            vec![
+                CopyRect {
+                    src_x: 0,
+                    src_y: 0,
+                    dst_x: 600,
+                    dst_y: 600,
+                    w: 200,
+                    h: 200,
+                },
+                CopyRect {
+                    src_x: 600,
+                    src_y: 0,
+                    dst_x: 0,
+                    dst_y: 600,
+                    w: 200,
+                    h: 200,
+                },
+            ],
+        ];
+        for pair in bad_pairs {
+            assert!(validate_copy_rects(&pair, 1920, 1080).is_err());
+            let bad_hdr = RawBufferHeader {
+                frame_seq: 2,
+                client: ClientId(1),
+                surface: WlSurfaceId(1),
+                metadata: meta,
+                incremental: true,
+                copy_rects: pair.clone(),
+                reset_tile_cache: false,
+                evict_slots: Vec::new(),
+                tile_rects: vec![],
+            };
+            assert!(bad_hdr.framed_write(&mut Vec::new()).is_err());
+            let mut wire =
+                make_raw_prefix(1920, 1080, HEADER_FLAG_INCREMENTAL | HEADER_FLAG_COPY_RECTS);
+            wire.push(pair.len() as u8);
+            for cr in pair {
+                cr.write_framed(&mut wire).unwrap();
+            }
+            assert!(RawBufferHeader::framed_read(&mut wire.as_slice()).is_err());
+        }
+
+        // Count == 0 and count > MAX_COPY_RECTS must fail on write (count > MAX) and read.
+        let mut five_panes = four_panes;
+        five_panes.push(CopyRect {
+            src_x: 1870,
+            src_y: 0,
+            dst_x: 1870,
+            dst_y: 10,
+            w: 50,
+            h: 50,
+        });
+        assert!(validate_copy_rects(&five_panes, 1920, 1080).is_err());
+        for bad_count in [0u8, (MAX_COPY_RECTS + 1) as u8, 255u8] {
+            let mut wire =
+                make_raw_prefix(1920, 1080, HEADER_FLAG_INCREMENTAL | HEADER_FLAG_COPY_RECTS);
+            wire.push(bad_count);
+            for _ in 0..bad_count.min(6) {
+                valid_cr.write_framed(&mut wire).unwrap();
+            }
+            assert!(RawBufferHeader::framed_read(&mut wire.as_slice()).is_err());
+        }
+
+        // Invalid flags (`0x02` = non-incremental + copy_rects, `0x10` = reserved bit,
+        // `reset_tile_cache | evict_slots`) and truncated payload must fail cleanly.
         for bad_flag in [
-            HEADER_FLAG_SCROLL_RECT,
+            HEADER_FLAG_COPY_RECTS,
             HEADER_FLAG_RESET_TILE_CACHE | HEADER_FLAG_EVICT_SLOTS,
             0x10,
             0xFF,
         ] {
-            let mut wire = [0u8; RAW_BUFFER_HEADER_LEN].to_vec();
-            wire[24..28].copy_from_slice(&640i32.to_be_bytes());
-            wire[28..32].copy_from_slice(&480i32.to_be_bytes());
-            wire[32..36].copy_from_slice(&(640i32 * 4).to_be_bytes());
-            wire[36] = 1;
-            wire[37] = bad_flag;
-            valid_sr.write_framed(&mut wire).unwrap();
+            let mut wire = make_raw_prefix(640, 480, bad_flag);
+            wire.push(1);
+            valid_cr.write_framed(&mut wire).unwrap();
             assert!(RawBufferHeader::framed_read(&mut wire.as_slice()).is_err());
         }
-        let mut truncated = [0u8; RAW_BUFFER_HEADER_LEN + 10];
-        truncated[24..28].copy_from_slice(&640i32.to_be_bytes());
-        truncated[28..32].copy_from_slice(&480i32.to_be_bytes());
-        truncated[32..36].copy_from_slice(&(640i32 * 4).to_be_bytes());
-        truncated[36] = 1;
-        truncated[37] = HEADER_FLAG_INCREMENTAL | HEADER_FLAG_SCROLL_RECT;
+        let mut truncated =
+            make_raw_prefix(640, 480, HEADER_FLAG_INCREMENTAL | HEADER_FLAG_COPY_RECTS);
+        truncated.push(1);
+        truncated.extend_from_slice(&[0u8; 10]);
         assert!(RawBufferHeader::framed_read(&mut truncated.as_slice()).is_err());
     }
 
@@ -3171,7 +3457,7 @@ mod tests {
             surface: WlSurfaceId(3),
             metadata: meta,
             incremental: false,
-            scroll_rect: None,
+            copy_rects: Vec::new(),
             reset_tile_cache: true,
             evict_slots: Vec::new(),
             tile_rects: vec![rect_256],
@@ -3191,7 +3477,7 @@ mod tests {
             surface: WlSurfaceId(3),
             metadata: meta,
             incremental: true,
-            scroll_rect: None,
+            copy_rects: Vec::new(),
             reset_tile_cache: false,
             evict_slots: vec![0, 511, (MAX_TILE_CACHE_SLOTS - 1) as u16],
             tile_rects: vec![rect_128],

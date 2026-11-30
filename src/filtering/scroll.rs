@@ -12,118 +12,399 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fast vertical scroll-blit detection and in-place scroll replay.
+//! Fast 2D copy-rect blit detection (`dx, dy`, multi-pane) and in-place replay.
 //!
-//! Detects full-window and split-pane vertical scrolling (both smooth small-`dy`
-//! scrolls and coarse wheel/page scrolls) on incremental same-size commits
-//! before 2D sub-tile diffing:
-//! - **Tier 0 activity screen**: zero-hash 16-pixel (`64 B`) SIMD probe grid
-//!   (`step_x = 240`, `step_y <= 97`) that early-exits static and small-edit
-//!   frames with minimal cache traffic and bounds active vertical ranges.
-//! - **Phase 1b ruler sampling**: inserts up to 18 bursts of 7 consecutive
-//!   `curr` rows into an L1d-resident 256-slot hash table and scans every 7th
-//!   `prev` row so any integer shift `dy` (even `|dy| = 1`) hits every active
-//!   burst while scanning `7x` fewer `prev` rows and avoiding aliasing with
-//!   even UI line heights.
-//! - **Phase 2 extent expansion**: row-major 16-pixel horizontal block scan,
-//!   1D Kadane maximum-subarray selection, single-pixel X/Y edge refinement,
-//!   and a 16x16 verification & profitability gate.
+//! Detects vertical scrolls, horizontal scrolls, sidebar shifts, 2D diagonal
+//! pans, dragged floating panels, and up to [`MAX_COPY_RECTS`] pairwise-disjoint
+//! pane translations before 2D sub-tile diffing:
+//! - **Fast-path 0**: verifies per-surface `last_copy_rects` (exact, drag
+//!   continuation, nearby 1D smooth-scroll deltas) or pixel-space
+//!   [`TranslationHint`]s in sub-microsecond time.
+//! - **Tier 0**: stack-probe-free 16-pixel (`64 B`) SIMD activity screen
+//!   (`272 B` bitmask summary) with instant exit on clean frames.
+//! - **Stage 1 (vertical)** & **Stage 2 (horizontal)**: stateless SIMD / 1 KiB
+//!   single-row rulers with dominant-pane early exit (`>= 65%` band footprint).
+//! - **Stage 3 (2D diagonal / dragged panels)**: hint-gated 8 KiB L1d-resident
+//!   2D ruler paired with unified 2D Kadane + 1 px refinement + 16x16 verify.
 
+use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use tracing::instrument;
+
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
+use crate::serialization::framing::CopyRect;
+use crate::serialization::framing::MAX_COPY_RECTS;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::SUBTILE_H;
-use crate::serialization::framing::ScrollRect;
+use crate::serialization::framing::TileRect;
+#[cfg(debug_assertions)]
+use crate::serialization::framing::validate_copy_rects;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::sharding_compression::ShardingDecompressor;
+use crate::sharding_compression::WorkerPool;
 use crate::vec4u8::Vec4u8;
 
-/// Minimum scrolling region width and height (pixels) required to attempt or
-/// emit a [`ScrollRect`].
-const MIN_SCROLL_DIM: u32 = 256;
+const MIN_COPY_DIM: u32 = 256;
+const MIN_COPY_EXTENT: u32 = 64;
+const MIN_COPY_AREA: u64 = 256 * 256;
 
-/// Minimum copied height (`height - |dy|`) for an accepted [`ScrollRect`].
-const MIN_SCROLL_COPY_H: u32 = 64;
-
-/// Minimum copied pixel area (`width * (height - |dy|)`) for an accepted
-/// [`ScrollRect`].
-const MIN_SCROLL_COPY_AREA: u64 = 256 * 256;
-
-/// Width in pixels of each cache-line-aligned horizontal probe strip
-/// (`16 * 4 = 64 B`, one cache line).
+/// Width in pixels of each cache-line-aligned horizontal probe strip (`64 B`).
 pub(crate) const STRIP_W: usize = 16;
-
-/// Horizontal pixel offset of the first probe strip (clears left borders and
-/// guarantees `MIN_SCROLL_DIM >= STRIP_START_X + STRIP_W`).
 const STRIP_START_X: usize = 112;
-
-/// Spacing in pixels between horizontal probe strips (`240 + 16 = 256`,
-/// guaranteeing every `>= 256`px pane fully contains at least one strip).
 const STRIP_STEP_X: usize = 240;
 
-/// Maximum number of horizontal probe strips placed across a frame (covers up
-/// to `32 * 240 = 7680`px 8K width).
+/// Maximum number of horizontal probe strips across a frame (covers up to 8K).
 pub(crate) const MAX_STRIPS: usize = 32;
 
-/// Maximum vertical stride in Tier 0 (prime `97` avoids phase-locking with
-/// common 16/18/20/24px UI line heights, and `256 > 2 * 97` guarantees every
-/// `>= 256`px tall pane intersects at least two Tier-0 rows).
+/// Prime vertical stride in Tier 0 (`256 > 2 * 97` hits every `>= 256`px pane twice).
 const TIER0_MAX_STEP_Y: usize = 97;
 
-/// Prime row stride for the Phase 1b `prev` scan (coprime to common even UI
-/// line heights); each `curr` anchor inserts `PREV_STEP` consecutive rows so
-/// every integer `dy` matches once per anchor.
+/// Maximum Tier-0 sample rows recorded per band (`32 * 97 = 3104`px height at
+/// `step_y = 97`, covering 1080p/1440p/4K/5K identically; taller bands grow
+/// `step_y` so [`Tier0Grid`] fits in `272 B` with zero stack probes).
+pub(crate) const MAX_TIER0_ROWS: usize = 32;
+
 const PREV_STEP: usize = 7;
-
-/// Maximum number of `PREV_STEP`-row bursts inserted per strip (`18 * 7 = 126`
-/// rows, keeping the 256-slot L1d hash table load factor `<= 0.50`).
 const MAX_ANCHORS: usize = 18;
-
-/// Open-addressed L1d-resident hash table capacity (`256 * 16 B = 4 KiB`).
-const HASH_SLOTS: usize = 256;
-const HASH_MASK: usize = HASH_SLOTS - 1;
-
-/// Minimum unique non-uniform row hash votes required to promote a `dy`
-/// candidate into Phase 2 extent expansion.
 const MIN_VOTES: u16 = 3;
-
-/// Maximum tracked candidate `dy` buckets during Phase 1b `prev` voting.
-const VOTE_SLOTS: usize = 64;
-
-/// Coarse column-block width (pixels) for horizontal extent expansion.
 const X_BLOCK_W: usize = 16;
-
-/// Stack buffer capacity for coarse X/Y Kadane scores (`512 * 16 = 8192`px
-/// without heap allocation).
 const STACK_SCORE_CAP: usize = 512;
 
-/// Minimum byte payload before [`apply_scroll_rect_in_place_parallel`] wakes
-/// background worker threads.
 const PARALLEL_SCROLL_MIN_BYTES: usize = 512 * 1024;
-
-/// Minimum byte payload before [`apply_scroll_rect_in_place_parallel`] and
-/// swapchain scroll blits emit non-temporal streaming stores into the
-/// destination buffer (keeps smaller L2/L3-resident buffers warm in cache while
-/// bypassing destination RFO traffic on large 4K frames).
 pub(crate) const STREAM_SCROLL_MIN_BYTES: usize = 12 * 1024 * 1024;
-
-/// Minimum per-worker byte reuse distance (`|dy| * stripe_bytes`) before
-/// non-temporal streaming stores are enabled on overlapping (`|dy| < copy_h`)
-/// in-place scrolls. Below private L2 capacity (`~512 KiB`), every destination
-/// cache line was just fetched into L1D/L2 by the `src` read `|dy|` rows
-/// earlier, so regular stores pay zero RFO traffic whereas `vmovntdq` triggers
-/// expensive cache-hit evictions and write-combining flushes.
 const STREAM_OVERLAP_MIN_REUSE_BYTES: usize = 512 * 1024;
-
-/// Minimum vertical column stripe width (bytes) when partitioning overlapping
-/// (`|dy| < copy_h`) parallel scroll blits across workers.
 const MIN_VERTICAL_STRIPE_BYTES: usize = 512;
+
+/// Pure-pixel-space advisory translation hint for incremental copy-rect
+/// detection. All fields are strictly advisory and always verified against
+/// actual pixels before any [`CopyRect`] is emitted.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub struct TranslationHint {
+    /// Optional pointer/focus location in buffer pixel coordinates.
+    pub focus_px: Option<(u32, u32)>,
+    /// Optional suggested content translation `(dx, dy)` in buffer pixels where
+    /// `dst = src + (dx, dy)`.
+    pub delta_px: Option<(i32, i32)>,
+}
+
+/// Pure-pixel-space advisory hints passed into incremental frame compression.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub struct FrameHints {
+    pub translation: Option<TranslationHint>,
+}
+
+/// Inline per-surface memory of the last applied [`CopyRect`] list so
+/// consecutive scrolling, panning, or window-drag frames can verify remembered
+/// regions in sub-microsecond time without heap allocation.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct LastCopyRects {
+    rects: [CopyRect; MAX_COPY_RECTS],
+    len: u8,
+    width: u32,
+    height: u32,
+}
+
+impl Default for LastCopyRects {
+    #[inline]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl LastCopyRects {
+    pub(crate) const EMPTY: Self = Self {
+        rects: [CopyRect {
+            src_x: 0,
+            src_y: 0,
+            dst_x: 0,
+            dst_y: 0,
+            w: 0,
+            h: 0,
+        }; MAX_COPY_RECTS],
+        len: 0,
+        width: 0,
+        height: 0,
+    };
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, copy_rects: &[CopyRect], width: u32, height: u32) {
+        let n = copy_rects.len().min(MAX_COPY_RECTS);
+        self.rects[..n].copy_from_slice(&copy_rects[..n]);
+        self.len = n as u8;
+        self.width = width;
+        self.height = height;
+    }
+
+    #[inline]
+    fn as_slice_for(&self, width: u32, height: u32) -> &[CopyRect] {
+        if self.len > 0 && self.width == width && self.height == height {
+            &self.rects[..self.len as usize]
+        } else {
+            &[]
+        }
+    }
+}
+
+/// Compact `272 B` Tier-0 activity summary passed from the stack-probe-free
+/// Tier-0 SIMD loop into the out-of-line multi-stage detector.
+pub(crate) struct Tier0Grid {
+    n_strips: u32,
+    n_rows: u32,
+    step_y: u32,
+    band_y0: u32,
+    row_changed_mask: [u32; MAX_TIER0_ROWS],
+    row_nu_mask: [u32; MAX_TIER0_ROWS],
+}
+
+impl Tier0Grid {
+    #[inline(always)]
+    const fn row_y(&self, ri: usize) -> usize {
+        self.band_y0 as usize + (self.step_y as usize) / 2 + ri * (self.step_y as usize)
+    }
+
+    #[inline(always)]
+    fn for_each_active(
+        &self,
+        nu_only: bool,
+        excluded: &ExcludedRects,
+        mut f: impl FnMut(usize, usize, usize, bool),
+    ) {
+        for ri in 0..self.n_rows as usize {
+            let mut bits = if nu_only {
+                self.row_nu_mask[ri]
+            } else {
+                self.row_changed_mask[ri]
+            };
+            if bits == 0 {
+                continue;
+            }
+            let (ry, nm) = (self.row_y(ri), self.row_nu_mask[ri]);
+            while bits != 0 {
+                let si = bits.trailing_zeros() as usize;
+                let bit = 1u32 << si;
+                bits ^= bit;
+                if !excluded.contains_pt(strip_x(si), ry) {
+                    f(ri, ry, si, (nm & bit) != 0);
+                }
+            }
+        }
+    }
+}
+
+/// Immutable frame geometry and runtime alpha mask shared by all non-SIMD
+/// detection helpers without `const HAS_ALPHA: bool` monomorphization.
+#[derive(Copy, Clone)]
+struct FrameView<'a> {
+    aos: BufferPointer<'a, Vec4u8>,
+    prev: &'a [Vec4u8],
+    width: usize,
+    stride_px: usize,
+    alpha_mask: u32,
+}
+
+impl<'a> FrameView<'a> {
+    #[inline(always)]
+    fn new(
+        aos: BufferPointer<'a, Vec4u8>,
+        prev: &'a [Vec4u8],
+        width: usize,
+        stride_px: usize,
+        has_alpha: bool,
+    ) -> Self {
+        Self {
+            aos,
+            prev,
+            width,
+            stride_px,
+            alpha_mask: if has_alpha { u32::MAX } else { 0x00FF_FFFF },
+        }
+    }
+
+    #[inline(always)]
+    fn mask64(&self) -> u64 {
+        let m = u64::from(self.alpha_mask);
+        m | (m << 32)
+    }
+
+    #[inline(always)]
+    fn key(&self, px: Vec4u8) -> u32 {
+        u32::from_le_bytes([px.0, px.1, px.2, px.3]) & self.alpha_mask
+    }
+
+    /// # Safety
+    /// `y * self.stride_px + x < self.aos.len()`.
+    #[inline(always)]
+    unsafe fn curr_px(&self, y: usize, x: usize) -> u32 {
+        // SAFETY: Caller guarantees `(y, x)` is in-bounds of `self.aos`.
+        self.key(unsafe { self.aos.ptr().add(y * self.stride_px + x).read() })
+    }
+
+    #[inline(always)]
+    fn prev_px(&self, y: usize, x: usize) -> u32 {
+        self.key(self.prev[y * self.stride_px + x])
+    }
+
+    /// # Safety
+    /// `y * self.stride_px + x < self.prev.len()`.
+    #[inline(always)]
+    unsafe fn prev_px_unchecked(&self, y: usize, x: usize) -> u32 {
+        // SAFETY: Caller guarantees `(y, x)` is in-bounds of `self.prev`.
+        self.key(unsafe { *self.prev.as_ptr().add(y * self.stride_px + x) })
+    }
+
+    /// Returns `(curr[dst_y], prev[src_y], prev[dst_y])` row pointers.
+    ///
+    /// # Safety
+    /// Both `dst_y` and `src_y` must be `< height`.
+    #[inline(always)]
+    unsafe fn row_ptrs(
+        &self,
+        dst_y: usize,
+        src_y: usize,
+    ) -> (*const Vec4u8, *const Vec4u8, *const Vec4u8) {
+        // SAFETY: Caller guarantees `dst_y` and `src_y` are `< height`.
+        unsafe {
+            (
+                self.aos.ptr().add(dst_y * self.stride_px),
+                self.prev.as_ptr().add(src_y * self.stride_px),
+                self.prev.as_ptr().add(dst_y * self.stride_px),
+            )
+        }
+    }
+
+    /// Compares `curr[dst]` against `prev[src]` and `prev[dst]` using raw row
+    /// pointers, updating `(moved, bad)` counters in place.
+    ///
+    /// # Safety
+    /// `crow + dst_x`, `prow_s + src_x`, and `prow_d + dst_x` must be valid reads.
+    #[inline(always)]
+    unsafe fn tally_row_px(
+        &self,
+        crow: *const Vec4u8,
+        prow_s: *const Vec4u8,
+        prow_d: *const Vec4u8,
+        dst_x: usize,
+        src_x: usize,
+        moved: &mut usize,
+        bad: &mut usize,
+    ) {
+        // SAFETY: Caller guarantees all three pointer offsets are in-bounds.
+        let c = self.key(unsafe { crow.add(dst_x).read() });
+        if c == self.key(unsafe { *prow_s.add(src_x) }) {
+            if c != self.key(unsafe { *prow_d.add(dst_x) }) {
+                *moved += 1;
+            }
+        } else {
+            *bad += 1;
+        }
+    }
+
+    /// Scores a slice of destination `x` coordinates on row `dst_y` against
+    /// `(dst_y - dy, x - dx)`. Returns `(-5, false)` if any pair is excluded.
+    ///
+    /// # Safety
+    /// `dst_y`, `dst_y - dy` must be `< height`, and all `xs` / `xs - dx` `< width`.
+    #[inline(always)]
+    unsafe fn score_row_xs(
+        &self,
+        dst_y: usize,
+        xs: &[usize],
+        dx: i32,
+        dy: i32,
+        excluded: &ExcludedRects,
+        has_excl: bool,
+    ) -> (i32, bool) {
+        let src_y = (dst_y as isize - dy as isize) as usize;
+        // SAFETY: Caller guarantees `dst_y`, `src_y < height`.
+        let (crow, prow_s, prow_d) = unsafe { self.row_ptrs(dst_y, src_y) };
+        let (mut m, mut b) = (0usize, 0usize);
+        for &dst_x in xs {
+            let src_x = (dst_x as isize - dx as isize) as usize;
+            if excluded.contains_pair(has_excl, dst_x, dst_y, src_x, src_y) {
+                return (-5, false);
+            }
+            // SAFETY: Caller guarantees `dst_x`, `src_x < width`.
+            unsafe { self.tally_row_px(crow, prow_s, prow_d, dst_x, src_x, &mut m, &mut b) };
+        }
+        (shift_score(m, b, xs.len(), 4), m > 0 && b * 8 <= xs.len())
+    }
+}
+
+/// Stack-allocated set of already-claimed [`CopyRect`] footprints.
+#[derive(Copy, Clone)]
+struct ExcludedRects {
+    rects: [TileRect; MAX_COPY_RECTS],
+    len: usize,
+}
+
+impl ExcludedRects {
+    #[inline(always)]
+    fn from_copy_rects(crs: &[CopyRect]) -> Self {
+        let mut s = Self {
+            rects: [TileRect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            }; MAX_COPY_RECTS],
+            len: 0,
+        };
+        for &cr in crs.iter().take(MAX_COPY_RECTS) {
+            s.push(cr.footprint());
+        }
+        s
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[TileRect] {
+        &self.rects[..self.len]
+    }
+
+    #[inline(always)]
+    fn push(&mut self, r: TileRect) {
+        if self.len < MAX_COPY_RECTS {
+            self.rects[self.len] = r;
+            self.len += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn contains_pt(&self, x: usize, y: usize) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let (x, y) = (x as u32, y as u32);
+        self.rects[..self.len]
+            .iter()
+            .any(|&r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+    }
+
+    #[inline(always)]
+    fn contains_pair(&self, has_excl: bool, x0: usize, y0: usize, x1: usize, y1: usize) -> bool {
+        has_excl && (self.contains_pt(x0, y0) || self.contains_pt(x1, y1))
+    }
+
+    #[inline(always)]
+    fn overlaps(&self, r: TileRect) -> bool {
+        self.rects[..self.len].iter().any(|&e| r.overlaps(e))
+    }
+}
 
 /// 16 distinct odd 32-bit lane multipliers (MSB set) for 16-pixel (`64 B`)
 /// strip hashing across scalar and SIMD tiers.
@@ -162,7 +443,6 @@ pub(crate) const STRIP_HASH_MULS: [u32; STRIP_W] = [
     0xF135_7AEB,
 ];
 
-/// Multiplicative 64-bit mixing constants for strip row hash finalization.
 const HASH_MUL1: u64 = 0x517c_c1b7_2722_0a95;
 const HASH_MUL2: u64 = 0x9e37_79b9_7f4a_7c15;
 
@@ -174,73 +454,58 @@ pub(crate) fn finalize_strip_hash(x0: u64, x1: u64) -> u64 {
     h ^ (h >> 32)
 }
 
-/// Applies a validated [`ScrollRect`] in place on a pixel buffer of `stride`
-/// bytes per row (`buf.len() >= (scroll.y + scroll.height) * stride`).
-pub fn apply_scroll_rect_in_place(buf: &mut [u8], stride: usize, scroll: ScrollRect) {
-    let x_bytes = scroll.x as usize * 4;
-    let row_bytes = scroll.width as usize * 4;
-    let shift = scroll.dy.unsigned_abs() as usize;
-    let copy_h = scroll.height as usize - shift;
-    let y0 = scroll.y as usize;
-    if shift == 0 || copy_h == 0 || row_bytes == 0 {
+/// Applies a validated [`CopyRect`] in place on a pixel buffer of `stride`
+/// bytes per row.
+pub fn apply_copy_rect_in_place(buf: &mut [u8], stride: usize, cr: CopyRect) {
+    let (src_x, dst_x, row_bytes) = (
+        cr.src_x as usize * 4,
+        cr.dst_x as usize * 4,
+        cr.w as usize * 4,
+    );
+    let (src_y0, dst_y0, copy_h) = (cr.src_y as usize, cr.dst_y as usize, cr.h as usize);
+    if copy_h == 0 || row_bytes == 0 || (cr.src_x == cr.dst_x && cr.src_y == cr.dst_y) {
         return;
     }
-
-    if scroll.dy < 0 {
-        // Content moves up: copy top-to-bottom (`dst_y < src_y`).
-        if row_bytes == stride && x_bytes == 0 {
-            let src_start = (y0 + shift) * stride;
-            let src_end = (y0 + scroll.height as usize) * stride;
-            let dst_start = y0 * stride;
-            buf.copy_within(src_start..src_end, dst_start);
-        } else {
-            for ry in 0..copy_h {
-                let src_off = (y0 + shift + ry) * stride + x_bytes;
-                let dst_off = (y0 + ry) * stride + x_bytes;
-                buf.copy_within(src_off..src_off + row_bytes, dst_off);
-            }
+    if src_y0 != dst_y0 && src_x == 0 && dst_x == 0 && row_bytes == stride {
+        buf.copy_within(src_y0 * stride..(src_y0 + copy_h) * stride, dst_y0 * stride);
+    } else if dst_y0 <= src_y0 {
+        for ry in 0..copy_h {
+            let s = (src_y0 + ry) * stride + src_x;
+            buf.copy_within(s..s + row_bytes, (dst_y0 + ry) * stride + dst_x);
         }
     } else {
-        // Content moves down: copy bottom-to-top (`dst_y > src_y`).
-        if row_bytes == stride && x_bytes == 0 {
-            let src_start = y0 * stride;
-            let src_end = (y0 + copy_h) * stride;
-            let dst_start = (y0 + shift) * stride;
-            buf.copy_within(src_start..src_end, dst_start);
-        } else {
-            for ry in (0..copy_h).rev() {
-                let src_off = (y0 + ry) * stride + x_bytes;
-                let dst_off = (y0 + shift + ry) * stride + x_bytes;
-                buf.copy_within(src_off..src_off + row_bytes, dst_off);
-            }
+        for ry in (0..copy_h).rev() {
+            let s = (src_y0 + ry) * stride + src_x;
+            buf.copy_within(s..s + row_bytes, (dst_y0 + ry) * stride + dst_x);
         }
     }
 }
 
-struct SyncMutBuf {
-    base: *mut u8,
-}
-
-impl SyncMutBuf {
-    #[inline(always)]
-    fn base(&self) -> *mut u8 {
-        self.base
+/// Applies validated pairwise-footprint-disjoint [`CopyRect`]s in place on `buf`.
+pub fn apply_copy_rects_in_place(buf: &mut [u8], stride: usize, copy_rects: &[CopyRect]) {
+    for &cr in copy_rects {
+        apply_copy_rect_in_place(buf, stride, cr);
     }
 }
 
-// SAFETY: `apply_scroll_rect_in_place_parallel_with` partitions work into
-// pairwise disjoint horizontal row bands (when `shift >= copy_h`) or pairwise
-// disjoint vertical column stripes (when `shift < copy_h`), and each task is
-// claimed at most once via `AtomicUsize`.
+#[derive(Copy, Clone)]
+struct SyncMutBuf(*mut u8);
+// SAFETY: Callers partition work into strictly disjoint horizontal bands or
+// vertical stripes, each claimed at most once via `AtomicUsize`.
 unsafe impl Send for SyncMutBuf {}
 unsafe impl Sync for SyncMutBuf {}
 
-/// Computes the unified `(rows, row_len, first_src_row, first_dst_row, step)`
-/// traversal parameters for a scroll blit stripe or band.
+#[derive(Copy, Clone)]
+struct SyncConstBuf(*const u8);
+// SAFETY: Used only for strictly read-only parallel access while buffer lives.
+unsafe impl Send for SyncConstBuf {}
+unsafe impl Sync for SyncConstBuf {}
+
 #[inline(always)]
-fn scroll_row_plan(
+fn copy_row_plan(
     stride: usize,
-    sx: usize,
+    src_x: usize,
+    dst_x: usize,
     len: usize,
     src_y0: usize,
     dst_y0: usize,
@@ -248,8 +513,8 @@ fn scroll_row_plan(
     rev: bool,
     disjoint: bool,
 ) -> (usize, usize, usize, usize, isize) {
-    if disjoint && sx == 0 && len == stride {
-        (1usize, copy_h * stride, src_y0, dst_y0, 0isize)
+    if disjoint && src_x == 0 && dst_x == 0 && len == stride {
+        (1, copy_h * stride, src_y0, dst_y0, 0)
     } else if !rev {
         (copy_h, len, src_y0, dst_y0, stride as isize)
     } else {
@@ -263,29 +528,26 @@ fn scroll_row_plan(
     }
 }
 
-/// Returns `true` when each scroll row stripe jumps across at least one 4 KiB
-/// page boundary (breaking hardware stride prefetching) while remaining small
-/// enough to prefetch 2 rows ahead into L1d without evicting the active row.
+/// Returns `true` when each copy row stripe jumps across at least one 4 KiB
+/// page boundary while remaining small enough to prefetch 2 rows ahead.
 #[inline(always)]
 pub(super) fn should_prefetch_scroll_stripe(stride: usize, row_len: usize) -> bool {
     stride.saturating_sub(row_len) >= super::prefetch::MIN_PAGE_STRIDE_BYTES
         && row_len <= super::prefetch::MIN_PAGE_STRIDE_BYTES
 }
 
-/// Copies `copy_h` rows of `len` bytes at horizontal byte offset `sx` within
-/// `base` (`stride` bytes/row) from `src_y0` to `dst_y0` using regular temporal
-/// `memcpy` (`ptr::copy_nonoverlapping`).
+/// Copies `copy_h` rows of `len` bytes using temporal `memcpy`.
 ///
 /// # Safety
-/// Every accessed row `[y * stride + sx .. y * stride + sx + len)` must lie
-/// within `base`'s allocation, writes must be exclusively owned by this worker,
-/// `src_y0 != dst_y0` must hold, and when `disjoint` is `true`, the full `src`
-/// and `dst` row ranges must not overlap.
+/// Every accessed row must lie within `base`'s allocation, writes must be
+/// exclusively owned by this worker, each row copy must not overlap, and when
+/// `disjoint` is `true`, full `src` and `dst` rects must not overlap.
 #[inline]
 pub(super) unsafe fn apply_scroll_rows_temporal(
     base: *mut u8,
     stride: usize,
-    sx: usize,
+    src_x: usize,
+    dst_x: usize,
     len: usize,
     src_y0: usize,
     dst_y0: usize,
@@ -296,14 +558,13 @@ pub(super) unsafe fn apply_scroll_rows_temporal(
     if copy_h == 0 || len == 0 {
         return;
     }
-    let (rows, row_len, first_src_row, first_dst_row, step) =
-        scroll_row_plan(stride, sx, len, src_y0, dst_y0, copy_h, rev, disjoint);
-    // SAFETY: Caller guarantees every `[y * stride + sx .. y * stride + sx + len)`
-    // is in-bounds and non-overlapping per row (and across all rows when `disjoint`).
-    // `wrapping_offset` keeps the final post-loop pointer step UB-free.
+    let (rows, row_len, first_src_row, first_dst_row, step) = copy_row_plan(
+        stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
+    );
+    // SAFETY: Caller guarantees bounds and non-overlapping per-row copies.
     unsafe {
-        let mut s = base.add(first_src_row * stride + sx).cast_const();
-        let mut d = base.add(first_dst_row * stride + sx);
+        let mut s = base.add(first_src_row * stride + src_x).cast_const();
+        let mut d = base.add(first_dst_row * stride + dst_x);
         if should_prefetch_scroll_stripe(stride, row_len) {
             let pf_step = step * super::prefetch::SCROLL_DECODE_ROW_LOOKAHEAD as isize;
             for i in 0..rows {
@@ -324,12 +585,8 @@ pub(super) unsafe fn apply_scroll_rows_temporal(
     }
 }
 
-/// Copies `copy_h` rows of `len` bytes at horizontal byte offset `sx` within
-/// `base` (`stride` bytes/row) from `src_y0` to `dst_y0` using cache-line-aligned
-/// non-temporal streaming stores and a single trailing [`RowKernel::fence_stream`].
-///
-/// Specialized on `PREFETCH_SRC` so the non-prefetching full-width path stays
-/// single-loop and keeps `K::copy_bytes_stream` inlined in both variants.
+/// Copies `copy_h` rows of `len` bytes using non-temporal streaming stores and
+/// a single trailing [`RowKernel::fence_stream`].
 ///
 /// # Safety
 /// Caller must uphold [`apply_scroll_rows_temporal`] invariants.
@@ -339,7 +596,8 @@ pub(super) unsafe fn apply_scroll_rows_stream_with<K: RowKernel, const PREFETCH_
     kernel: K,
     base: *mut u8,
     stride: usize,
-    sx: usize,
+    src_x: usize,
+    dst_x: usize,
     len: usize,
     src_y0: usize,
     dst_y0: usize,
@@ -350,19 +608,17 @@ pub(super) unsafe fn apply_scroll_rows_stream_with<K: RowKernel, const PREFETCH_
     if copy_h == 0 || len == 0 {
         return;
     }
-    let (rows, row_len, first_src_row, first_dst_row, step) =
-        scroll_row_plan(stride, sx, len, src_y0, dst_y0, copy_h, rev, disjoint);
-    // SAFETY: Caller guarantees every `[y * stride + sx .. y * stride + sx + len)`
-    // is in-bounds and non-overlapping per row (and across all rows when `disjoint`).
-    // `wrapping_offset` keeps the final post-loop pointer step UB-free.
+    let (rows, row_len, first_src_row, first_dst_row, step) = copy_row_plan(
+        stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
+    );
+    // SAFETY: Caller guarantees bounds and non-overlapping per-row copies.
     unsafe {
-        let mut s = base.add(first_src_row * stride + sx).cast_const();
-        let mut d = base.add(first_dst_row * stride + sx);
+        let mut s = base.add(first_src_row * stride + src_x).cast_const();
+        let mut d = base.add(first_dst_row * stride + dst_x);
         if PREFETCH_SRC {
             let pf_step = step * super::prefetch::SCROLL_DECODE_ROW_LOOKAHEAD as isize;
             for i in 0..rows {
                 if i + super::prefetch::SCROLL_DECODE_ROW_LOOKAHEAD < rows {
-                    // Never prefetch `d` on NT streaming stores; only prefetch strided `s`.
                     super::prefetch::row_t0(s.offset(pf_step), row_len);
                 }
                 kernel.copy_bytes_stream(s, d, row_len);
@@ -380,9 +636,7 @@ pub(super) unsafe fn apply_scroll_rows_stream_with<K: RowKernel, const PREFETCH_
     kernel.fence_stream();
 }
 
-/// Copies `rows` tightly-packed rows of `row_bytes` from `src_packed` into
-/// `dst` at `(x_bytes, dst_y0)` (`dst_stride` bytes/row) using cache-line-aligned
-/// non-temporal streaming stores and a single trailing [`RowKernel::fence_stream`].
+/// Copies `rows` tightly-packed rows into `dst` using streaming stores.
 #[inline(always)]
 pub(super) fn copy_packed_rows_stream_with<K: RowKernel>(
     kernel: K,
@@ -411,12 +665,11 @@ pub(super) fn copy_packed_rows_stream_with<K: RowKernel>(
         }
     } else {
         for i in 0..rows {
-            let dst_off = (dst_y0 + i) * dst_stride + x_bytes;
             // SAFETY: Bounds asserted above; `src_packed` and `dst` are distinct slices.
             unsafe {
                 kernel.copy_bytes_stream(
                     src_packed.as_ptr().add(i * row_bytes),
-                    dst.as_mut_ptr().add(dst_off),
+                    dst.as_mut_ptr().add((dst_y0 + i) * dst_stride + x_bytes),
                     row_bytes,
                 );
             }
@@ -425,9 +678,8 @@ pub(super) fn copy_packed_rows_stream_with<K: RowKernel>(
     kernel.fence_stream();
 }
 
-/// Copies `rows` tightly-packed rows of `row_bytes` from `src_packed` into
-/// `dst` (typically a `wl_shm` swapchain slot) using non-temporal streaming
-/// stores on the highest host SIMD tier, issuing one `sfence` per batch.
+/// Copies `rows` tightly-packed rows into `dst` using streaming stores on the
+/// highest host SIMD tier, issuing one `sfence` per batch.
 pub(crate) fn copy_packed_rows_stream(
     src_packed: &[u8],
     dst: &mut [u8],
@@ -442,477 +694,592 @@ pub(crate) fn copy_packed_rows_stream(
     );
 }
 
-/// Applies a validated [`ScrollRect`] in place using the supplied SIMD `tier`
-/// and streaming-store mode, partitioning disjoint (`|dy| >= copy_h`) blits
-/// into horizontal row bands and overlapping (`|dy| < copy_h`) blits into
-/// cache-line-aligned vertical column stripes.
-pub(super) fn apply_scroll_rect_in_place_parallel_with(
-    buf: &mut [u8],
+#[derive(Copy, Clone)]
+struct BlitSpec {
+    buf: SyncMutBuf,
     stride: usize,
-    scroll: ScrollRect,
-    decompressor: &mut ShardingDecompressor,
+    src_x: usize,
+    dst_x: usize,
+    row_bytes: usize,
+    src_y0: usize,
+    dst_y0: usize,
+    copy_h: usize,
     tier: arch::Tier,
-    stream: bool,
-) {
-    let x_bytes = scroll.x as usize * 4;
-    let row_bytes = scroll.width as usize * 4;
-    let shift = scroll.dy.unsigned_abs() as usize;
-    let copy_h = scroll.height as usize - shift;
-    let y0 = scroll.y as usize;
-    assert!(x_bytes + row_bytes <= stride);
-    assert!(buf.len() >= (y0 + scroll.height as usize) * stride);
-    if shift == 0 || copy_h == 0 || row_bytes == 0 {
-        return;
-    }
+    use_stream: bool,
+}
 
-    let move_up = scroll.dy < 0;
-    let src_y0 = if move_up { y0 + shift } else { y0 };
-    let dst_y0 = if move_up { y0 } else { y0 + shift };
-    let disjoint = shift >= copy_h;
-    let copy_bytes = copy_h.saturating_mul(row_bytes);
-    let n_threads = decompressor.pool.parallelism();
-    let use_stream = stream && tier.stream_align() > 1;
-
-    if n_threads <= 1 || copy_bytes < PARALLEL_SCROLL_MIN_BYTES {
-        // SAFETY: Bounds asserted above, single-threaded exclusive `buf`, `shift >= 1`.
+impl BlitSpec {
+    /// # Safety
+    /// Caller must uphold [`apply_scroll_rows_temporal`] invariants.
+    #[inline(never)]
+    unsafe fn dispatch(
+        &self,
+        x_off: usize,
+        len: usize,
+        r0: usize,
+        rows: usize,
+        rev: bool,
+        disjoint: bool,
+    ) {
+        let (sx, dx, sy, dy) = (
+            self.src_x + x_off,
+            self.dst_x + x_off,
+            self.src_y0 + r0,
+            self.dst_y0 + r0,
+        );
+        // SAFETY: Caller upholds disjoint-stripe and buffer bounds invariants.
         unsafe {
-            if use_stream {
-                tier.apply_scroll_rows_stream(
-                    buf.as_mut_ptr(),
-                    stride,
-                    x_bytes,
-                    row_bytes,
-                    src_y0,
-                    dst_y0,
-                    copy_h,
-                    !move_up,
+            if self.use_stream {
+                self.tier.apply_scroll_rows_stream(
+                    self.buf.0,
+                    self.stride,
+                    sx,
+                    dx,
+                    len,
+                    sy,
+                    dy,
+                    rows,
+                    rev,
                     disjoint,
                 );
             } else {
                 apply_scroll_rows_temporal(
-                    buf.as_mut_ptr(),
-                    stride,
-                    x_bytes,
-                    row_bytes,
-                    src_y0,
-                    dst_y0,
-                    copy_h,
-                    !move_up,
+                    self.buf.0,
+                    self.stride,
+                    sx,
+                    dx,
+                    len,
+                    sy,
+                    dy,
+                    rows,
+                    rev,
                     disjoint,
                 );
             }
         }
-        return;
     }
+}
 
-    if disjoint {
-        let n_bands = n_threads.min(copy_h);
-        if n_bands <= 1 {
-            // SAFETY: Bounds asserted above, single band, `shift >= copy_h`.
-            unsafe {
-                if use_stream {
-                    tier.apply_scroll_rows_stream(
-                        buf.as_mut_ptr(),
-                        stride,
-                        x_bytes,
-                        row_bytes,
-                        src_y0,
-                        dst_y0,
-                        copy_h,
-                        false,
-                        true,
-                    );
+#[derive(Copy, Clone)]
+struct DiagPlan {
+    shift_y: usize,
+    seam_bytes: usize,
+    n_bands: usize,
+    move_up: bool,
+}
+
+/// Unified non-generic parallel blit task descriptor so [`WorkerPool::execute`]
+/// instantiates only one tiny trampoline closure per worker-state type.
+enum BlitWork {
+    DisjointBands(usize),
+    HorizBands(usize),
+    DiagSaveSeams(SyncConstBuf, SyncMutBuf, DiagPlan),
+    DiagReplayBands(SyncConstBuf, DiagPlan),
+    VertStripes(usize, bool, usize),
+}
+
+#[inline(always)]
+fn claim_next(next: &AtomicUsize, limit: usize) -> Option<usize> {
+    let idx = next.fetch_add(1, Ordering::Relaxed);
+    (idx < limit).then_some(idx)
+}
+
+#[inline(never)]
+fn run_blit_worker(spec: &BlitSpec, work: &BlitWork, next: &AtomicUsize) {
+    let band_rows = |idx: usize, n: usize| ((idx * spec.copy_h) / n, ((idx + 1) * spec.copy_h) / n);
+    let copy_seam = |src: *const u8, ss: usize, dst: *mut u8, ds: usize, rows: usize| {
+        for k in 0..rows {
+            // SAFETY: Caller guarantees non-overlapping, in-bounds seam slices.
+            unsafe { ptr::copy_nonoverlapping(src.add(k * ss), dst.add(k * ds), spec.row_bytes) };
+        }
+    };
+    match *work {
+        BlitWork::DisjointBands(n_bands) | BlitWork::HorizBands(n_bands) => {
+            let is_horiz = matches!(work, BlitWork::HorizBands(_));
+            while let Some(idx) = claim_next(next, n_bands) {
+                let (r0, r1) = band_rows(idx, n_bands);
+                if is_horiz {
+                    for ry in r0..r1 {
+                        let rb = (spec.dst_y0 + ry) * spec.stride;
+                        // SAFETY: Disjoint rows; `ptr::copy` handles intra-row overlap.
+                        unsafe {
+                            ptr::copy(
+                                spec.buf.0.add(rb + spec.src_x),
+                                spec.buf.0.add(rb + spec.dst_x),
+                                spec.row_bytes,
+                            );
+                        }
+                    }
                 } else {
-                    apply_scroll_rows_temporal(
-                        buf.as_mut_ptr(),
-                        stride,
-                        x_bytes,
-                        row_bytes,
-                        src_y0,
-                        dst_y0,
-                        copy_h,
-                        false,
-                        true,
+                    // SAFETY: Disjoint `src`/`dst`, disjoint `[r0, r1)` bands.
+                    unsafe { spec.dispatch(0, spec.row_bytes, r0, r1 - r0, false, true) };
+                }
+            }
+        },
+        BlitWork::DiagSaveSeams(src_ro, seam_w, plan) => {
+            while let Some(s) = claim_next(next, plan.n_bands - 1) {
+                let split_r = ((s + 1) * spec.copy_h) / plan.n_bands;
+                let sy0 = spec.src_y0
+                    + if plan.move_up {
+                        split_r - plan.shift_y
+                    } else {
+                        split_r
+                    };
+                // SAFETY: `buf` is read-only during Step A; disjoint seam output.
+                copy_seam(
+                    unsafe { src_ro.0.add(sy0 * spec.stride + spec.src_x) },
+                    spec.stride,
+                    unsafe { seam_w.0.add(s * plan.seam_bytes) },
+                    spec.row_bytes,
+                    plan.shift_y,
+                );
+            }
+        },
+        BlitWork::DiagReplayBands(seam_r, plan) => {
+            while let Some(b) = claim_next(next, plan.n_bands) {
+                let (r0, r1) = band_rows(b, plan.n_bands);
+                let (int_start, int_h, seam_slot, seam_dst_y0) = if plan.move_up {
+                    let has_seam = b + 1 < plan.n_bands;
+                    let end = if has_seam { r1 - plan.shift_y } else { r1 };
+                    (r0, end - r0, has_seam.then_some(b), r1 - plan.shift_y)
+                } else {
+                    let start = if b > 0 { r0 + plan.shift_y } else { r0 };
+                    (start, r1 - start, (b > 0).then(|| b - 1), r0)
+                };
+                // SAFETY: Band `b` owns writes to `[dst_y0 + r0, dst_y0 + r1)`.
+                unsafe { spec.dispatch(0, spec.row_bytes, int_start, int_h, !plan.move_up, false) };
+                if let Some(slot) = seam_slot {
+                    // SAFETY: `seam_buf` is initialized and read-only; dst rows belong to band `b`.
+                    copy_seam(
+                        unsafe { seam_r.0.add(slot * plan.seam_bytes) },
+                        spec.row_bytes,
+                        unsafe {
+                            spec.buf
+                                .0
+                                .add((spec.dst_y0 + seam_dst_y0) * spec.stride + spec.dst_x)
+                        },
+                        spec.stride,
+                        plan.shift_y,
                     );
                 }
             }
-            return;
-        }
-        let sync_buf = SyncMutBuf {
-            base: buf.as_mut_ptr(),
-        };
-        let next_band = AtomicUsize::new(0);
-        decompressor.pool.execute(n_bands, |_| {
-            loop {
-                let idx = next_band.fetch_add(1, Ordering::Relaxed);
-                if idx >= n_bands {
-                    break;
-                }
-                let r0 = (idx * copy_h) / n_bands;
-                let r1 = ((idx + 1) * copy_h) / n_bands;
-                let band_h = r1 - r0;
-                // SAFETY: `disjoint` guarantees `[src_y0, src_y0 + copy_h)` and
-                // `[dst_y0, dst_y0 + copy_h)` are completely disjoint, and
-                // horizontal bands `[r0, r1)` partition `0..copy_h` without overlap.
-                unsafe {
-                    if use_stream {
-                        tier.apply_scroll_rows_stream(
-                            sync_buf.base(),
-                            stride,
-                            x_bytes,
-                            row_bytes,
-                            src_y0 + r0,
-                            dst_y0 + r0,
-                            band_h,
-                            false,
-                            true,
-                        );
-                    } else {
-                        apply_scroll_rows_temporal(
-                            sync_buf.base(),
-                            stride,
-                            x_bytes,
-                            row_bytes,
-                            src_y0 + r0,
-                            dst_y0 + r0,
-                            band_h,
-                            false,
-                            true,
-                        );
+        },
+        BlitWork::VertStripes(n_stripes, move_up, first_row_addr) => {
+            let end_addr = first_row_addr + spec.row_bytes;
+            let align = |off: usize| {
+                ((first_row_addr + off + 32) & !63).clamp(first_row_addr, end_addr) - first_row_addr
+            };
+            while let Some(idx) = claim_next(next, n_stripes) {
+                let start = if idx == 0 {
+                    0
+                } else {
+                    align((idx * spec.row_bytes) / n_stripes)
+                };
+                let end = if idx + 1 == n_stripes {
+                    spec.row_bytes
+                } else {
+                    align(((idx + 1) * spec.row_bytes) / n_stripes)
+                };
+                if end > start {
+                    // SAFETY: Disjoint 64 B-aligned stripes, `src_y0 != dst_y0`, overlap-safe order.
+                    unsafe {
+                        spec.dispatch(start, end - start, 0, spec.copy_h, !move_up, false);
                     }
                 }
             }
-        });
-        return;
+        },
     }
-
-    if row_bytes < MIN_VERTICAL_STRIPE_BYTES * 2 {
-        // SAFETY: Bounds asserted above, single-threaded exclusive `buf`, `shift >= 1`.
-        unsafe {
-            if use_stream {
-                tier.apply_scroll_rows_stream(
-                    buf.as_mut_ptr(),
-                    stride,
-                    x_bytes,
-                    row_bytes,
-                    src_y0,
-                    dst_y0,
-                    copy_h,
-                    !move_up,
-                    false,
-                );
-            } else {
-                apply_scroll_rows_temporal(
-                    buf.as_mut_ptr(),
-                    stride,
-                    x_bytes,
-                    row_bytes,
-                    src_y0,
-                    dst_y0,
-                    copy_h,
-                    !move_up,
-                    false,
-                );
-            }
-        }
-        return;
-    }
-
-    let n_stripes = n_threads.min(row_bytes / MIN_VERTICAL_STRIPE_BYTES).max(1);
-    if n_stripes <= 1 {
-        // SAFETY: Bounds asserted above, single-threaded exclusive `buf`, `shift >= 1`.
-        unsafe {
-            if use_stream {
-                tier.apply_scroll_rows_stream(
-                    buf.as_mut_ptr(),
-                    stride,
-                    x_bytes,
-                    row_bytes,
-                    src_y0,
-                    dst_y0,
-                    copy_h,
-                    !move_up,
-                    false,
-                );
-            } else {
-                apply_scroll_rows_temporal(
-                    buf.as_mut_ptr(),
-                    stride,
-                    x_bytes,
-                    row_bytes,
-                    src_y0,
-                    dst_y0,
-                    copy_h,
-                    !move_up,
-                    false,
-                );
-            }
-        }
-        return;
-    }
-
-    // Snap interior vertical stripe boundaries to actual 64 B cache-line
-    // addresses of the first row so middle stripes have zero false sharing and
-    // zero unaligned head/tail bytes whenever `stride % 64 == 0`.
-    let first_row_addr = buf.as_ptr() as usize + y0 * stride + x_bytes;
-    let end_addr = first_row_addr + row_bytes;
-    let align_interior = |off: usize| -> usize {
-        let aligned = (first_row_addr + off + 32) & !63;
-        aligned.clamp(first_row_addr, end_addr) - first_row_addr
-    };
-
-    let sync_buf = SyncMutBuf {
-        base: buf.as_mut_ptr(),
-    };
-    let next_stripe = AtomicUsize::new(0);
-    decompressor.pool.execute(n_stripes, |_| {
-        loop {
-            let idx = next_stripe.fetch_add(1, Ordering::Relaxed);
-            if idx >= n_stripes {
-                break;
-            }
-            let start = if idx == 0 {
-                0
-            } else {
-                align_interior((idx * row_bytes) / n_stripes)
-            };
-            let end = if idx + 1 == n_stripes {
-                row_bytes
-            } else {
-                align_interior(((idx + 1) * row_bytes) / n_stripes)
-            };
-            let len = end - start;
-            if len == 0 {
-                continue;
-            }
-            let sx = x_bytes + start;
-            // SAFETY: Stripes `[start, end)` form an exact monotone partition
-            // of `[0, row_bytes)` (adjacent stripes share the identical
-            // `align_interior` split point), `shift >= 1` ensures `src` and
-            // `dst` lie on distinct rows, and `!move_up` sets overlap-safe order.
-            unsafe {
-                if use_stream {
-                    tier.apply_scroll_rows_stream(
-                        sync_buf.base(),
-                        stride,
-                        sx,
-                        len,
-                        src_y0,
-                        dst_y0,
-                        copy_h,
-                        !move_up,
-                        false,
-                    );
-                } else {
-                    apply_scroll_rows_temporal(
-                        sync_buf.base(),
-                        stride,
-                        sx,
-                        len,
-                        src_y0,
-                        dst_y0,
-                        copy_h,
-                        !move_up,
-                        false,
-                    );
-                }
-            }
-        }
-    });
 }
 
-/// Applies a validated [`ScrollRect`] in place, parallelizing large blits
-/// across `decompressor`'s worker pool via horizontal row bands (when
-/// `|dy| >= copy_h`) or cache-line-aligned vertical column stripes (when
-/// `|dy| < copy_h`), using non-temporal streaming stores on large `wl_shm`
-/// payloads to avoid destination RFO traffic.
-pub fn apply_scroll_rect_in_place_parallel(
+/// Applies a validated [`CopyRect`] in place using `pool`, `tier`, and optional
+/// non-temporal streaming stores via a single shared non-generic worker body.
+pub(super) fn apply_copy_rect_in_place_pool_with<S: Send + 'static>(
     buf: &mut [u8],
     stride: usize,
-    scroll: ScrollRect,
-    decompressor: &mut ShardingDecompressor,
+    cr: CopyRect,
+    pool: &mut WorkerPool<S>,
+    tier: arch::Tier,
+    stream: bool,
 ) {
-    let row_bytes = scroll.width as usize * 4;
-    let shift = scroll.dy.unsigned_abs() as usize;
-    let copy_h = (scroll.height as usize).saturating_sub(shift);
+    let (src_x, dst_x, row_bytes) = (
+        cr.src_x as usize * 4,
+        cr.dst_x as usize * 4,
+        cr.w as usize * 4,
+    );
+    let (src_y0, dst_y0, copy_h) = (cr.src_y as usize, cr.dst_y as usize, cr.h as usize);
+    assert!(src_x + row_bytes <= stride && dst_x + row_bytes <= stride);
+    assert!(buf.len() >= (src_y0.max(dst_y0) + copy_h) * stride);
+    if copy_h == 0 || row_bytes == 0 || (cr.src_x == cr.dst_x && cr.src_y == cr.dst_y) {
+        return;
+    }
+
     let copy_bytes = copy_h.saturating_mul(row_bytes);
-    let disjoint = shift >= copy_h;
-    let n_threads = decompressor.pool.parallelism();
-    let n_stripes = if n_threads <= 1
+    let n_threads = pool.parallelism();
+    let disjoint = !cr.src_rect().overlaps(cr.dst_rect());
+    let spec = BlitSpec {
+        buf: SyncMutBuf(buf.as_mut_ptr()),
+        stride,
+        src_x,
+        dst_x,
+        row_bytes,
+        src_y0,
+        dst_y0,
+        copy_h,
+        tier,
+        use_stream: stream && tier.stream_align() > 1,
+    };
+    let parallel_ok = n_threads > 1 && copy_bytes >= PARALLEL_SCROLL_MIN_BYTES && copy_h > 1;
+    let run = |pool: &mut WorkerPool<S>, n_tasks: usize, work: BlitWork| {
+        let next = AtomicUsize::new(0);
+        pool.execute(n_tasks, |_| run_blit_worker(&spec, &work, &next));
+    };
+
+    if disjoint && parallel_ok {
+        let n_bands = n_threads.min(copy_h);
+        run(pool, n_bands, BlitWork::DisjointBands(n_bands));
+        return;
+    }
+    if src_y0 == dst_y0 {
+        if parallel_ok {
+            let n_bands = n_threads.min(copy_h);
+            run(pool, n_bands, BlitWork::HorizBands(n_bands));
+        } else {
+            apply_copy_rect_in_place(buf, stride, cr);
+        }
+        return;
+    }
+
+    let move_up = dst_y0 < src_y0;
+    if !disjoint && src_x != dst_x && parallel_ok {
+        const MAX_DIAG_SEAM_BYTES: usize = 4 * 1024 * 1024;
+        let shift_y = src_y0.abs_diff(dst_y0);
+        let seam_bytes = shift_y.saturating_mul(row_bytes);
+        let max_by_mem = MAX_DIAG_SEAM_BYTES
+            .checked_div(seam_bytes)
+            .map_or(1, |n| n + 1);
+        let n_bands = n_threads
+            .min(copy_h.checked_div(2 * shift_y).unwrap_or(1))
+            .min(max_by_mem)
+            .min(8);
+        if n_bands >= 2 {
+            let plan = DiagPlan {
+                shift_y,
+                seam_bytes,
+                n_bands,
+                move_up,
+            };
+            let n_seams = n_bands - 1;
+            let total_seam_bytes = n_seams * seam_bytes;
+            let mut seam_buf: Vec<MaybeUninit<u8>> = Vec::with_capacity(total_seam_bytes);
+            // SAFETY: `MaybeUninit<u8>` needs no init; Step A writes every byte before Step B reads.
+            unsafe { seam_buf.set_len(total_seam_bytes) };
+            run(
+                pool,
+                n_seams,
+                BlitWork::DiagSaveSeams(
+                    SyncConstBuf(buf.as_ptr()),
+                    SyncMutBuf(seam_buf.as_mut_ptr().cast::<u8>()),
+                    plan,
+                ),
+            );
+            run(
+                pool,
+                n_bands,
+                BlitWork::DiagReplayBands(SyncConstBuf(seam_buf.as_ptr().cast::<u8>()), plan),
+            );
+            return;
+        }
+    }
+
+    if !disjoint && src_x == dst_x && parallel_ok && row_bytes >= MIN_VERTICAL_STRIPE_BYTES * 2 {
+        let n_stripes = n_threads.min(row_bytes / MIN_VERTICAL_STRIPE_BYTES).max(1);
+        if n_stripes > 1 {
+            let first = buf.as_ptr() as usize + src_y0.min(dst_y0) * stride + src_x;
+            run(
+                pool,
+                n_stripes,
+                BlitWork::VertStripes(n_stripes, move_up, first),
+            );
+            return;
+        }
+    }
+
+    // SAFETY: Bounds asserted above, exclusive `buf`, and either `disjoint` or `src_y0 != dst_y0`.
+    unsafe {
+        spec.dispatch(
+            0,
+            spec.row_bytes,
+            0,
+            copy_h,
+            !disjoint && !move_up,
+            disjoint,
+        )
+    };
+}
+
+#[inline]
+fn should_stream_copy_rect(cr: CopyRect, n_threads: usize) -> bool {
+    let (row_bytes, copy_h) = (cr.w as usize * 4, cr.h as usize);
+    let copy_bytes = copy_h.saturating_mul(row_bytes);
+    if copy_bytes < STREAM_SCROLL_MIN_BYTES {
+        return false;
+    }
+    if !cr.src_rect().overlaps(cr.dst_rect()) {
+        return true;
+    }
+    if cr.src_y == cr.dst_y {
+        return false;
+    }
+    let shift_y = cr.dst_y.abs_diff(cr.src_y) as usize;
+    let stripe_bytes = if cr.src_x != cr.dst_x
+        || n_threads <= 1
         || copy_bytes < PARALLEL_SCROLL_MIN_BYTES
         || row_bytes < MIN_VERTICAL_STRIPE_BYTES * 2
     {
-        1
+        row_bytes
     } else {
-        n_threads.min(row_bytes / MIN_VERTICAL_STRIPE_BYTES).max(1)
+        row_bytes / n_threads.min(row_bytes / MIN_VERTICAL_STRIPE_BYTES).max(1)
     };
-    let stripe_bytes = row_bytes / n_stripes;
-    let stream = copy_bytes >= STREAM_SCROLL_MIN_BYTES
-        && (disjoint || shift.saturating_mul(stripe_bytes) >= STREAM_OVERLAP_MIN_REUSE_BYTES);
-    apply_scroll_rect_in_place_parallel_with(
+    shift_y.saturating_mul(stripe_bytes) >= STREAM_OVERLAP_MIN_REUSE_BYTES
+}
+
+#[inline(never)]
+pub(super) fn apply_copy_rects_in_place_pool<S: Send + 'static>(
+    buf: &mut [u8],
+    stride: usize,
+    copy_rects: &[CopyRect],
+    pool: &mut WorkerPool<S>,
+    tier: arch::Tier,
+    allow_stream: bool,
+) {
+    let n_threads = pool.parallelism();
+    for &cr in copy_rects {
+        let stream = allow_stream && should_stream_copy_rect(cr, n_threads);
+        apply_copy_rect_in_place_pool_with(buf, stride, cr, pool, tier, stream);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn apply_copy_rect_in_place_parallel_with(
+    buf: &mut [u8],
+    stride: usize,
+    cr: CopyRect,
+    decompressor: &mut ShardingDecompressor,
+    tier: arch::Tier,
+    use_stream: bool,
+) {
+    apply_copy_rect_in_place_pool_with(buf, stride, cr, &mut decompressor.pool, tier, use_stream);
+}
+
+/// Applies a single validated [`CopyRect`] in place using `decompressor`'s
+/// worker pool and adaptive non-temporal streaming stores.
+pub fn apply_copy_rect_in_place_parallel(
+    buf: &mut [u8],
+    stride: usize,
+    cr: CopyRect,
+    decompressor: &mut ShardingDecompressor,
+) {
+    apply_copy_rects_in_place_parallel(buf, stride, &[cr], decompressor);
+}
+
+/// Applies validated pairwise-footprint-disjoint [`CopyRect`]s in place,
+/// parallelizing large blits across `decompressor`'s worker pool with gated
+/// non-temporal streaming stores on large `wl_shm` payloads.
+#[instrument(skip_all, level = "debug")]
+pub fn apply_copy_rects_in_place_parallel(
+    buf: &mut [u8],
+    stride: usize,
+    copy_rects: &[CopyRect],
+    decompressor: &mut ShardingDecompressor,
+) {
+    apply_copy_rects_in_place_pool(
         buf,
         stride,
-        scroll,
-        decompressor,
+        copy_rects,
+        &mut decompressor.pool,
         arch::Tier::detect(),
-        stream,
+        true,
     );
 }
 
 #[inline(always)]
-fn pixel_key<const HAS_ALPHA: bool>(px: Vec4u8) -> u32 {
-    let raw = u32::from_le_bytes([px.0, px.1, px.2, px.3]);
-    if HAS_ALPHA { raw } else { raw & 0x00FF_FFFF }
+fn prefetch_read_t0(ptr: *const Vec4u8) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: `_mm_prefetch` is a non-faulting hint instruction valid for any address.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    let _ = ptr;
 }
 
-/// Reads a single pixel from `aos` at `(y, x)` without forming a Rust slice
-/// over potentially shared memory.
+/// Fast 8-pixel (`32 B`) non-uniform word hash under `mask64`, returning `None`
+/// when all 8 pixels are identical.
 ///
 /// # Safety
-/// `y * stride_px + x < aos.len()`.
+/// Caller must ensure at least 8 `Vec4u8` pixels are readable at `ptr`.
 #[inline(always)]
-unsafe fn read_curr_px<const HAS_ALPHA: bool>(
-    aos: BufferPointer<Vec4u8>,
-    stride_px: usize,
-    y: usize,
-    x: usize,
-) -> u32 {
-    // SAFETY: Caller guarantees `y * stride_px + x < aos.len()`.
-    let px = unsafe { aos.ptr().add(y * stride_px + x).read() };
-    pixel_key::<HAS_ALPHA>(px)
-}
-
-#[inline(always)]
-fn read_prev_px<const HAS_ALPHA: bool>(
-    prev: &[Vec4u8],
-    stride_px: usize,
-    y: usize,
-    x: usize,
-) -> u32 {
-    pixel_key::<HAS_ALPHA>(prev[y * stride_px + x])
-}
-
-#[derive(Copy, Clone)]
-struct RowHashSlot {
-    hash: u64,
-    y: u32,
-    /// `0` = empty, `1` = unique row in sampled `curr`, `2` = duplicate (ignored).
-    count: u8,
-}
-
-impl RowHashSlot {
-    const EMPTY: Self = Self {
-        hash: 0,
-        y: 0,
-        count: 0,
+unsafe fn hash_8px_ptr(ptr: *const Vec4u8, mask64: u64) -> Option<u64> {
+    // SAFETY: `Vec4u8` is `repr(C, packed)` with size 4; caller guarantees 32 readable bytes.
+    let load2 = |off: usize| unsafe {
+        u64::from_le_bytes(ptr.add(off).cast::<[u8; 8]>().read_unaligned()) & mask64
     };
+    let (a, b, c, d) = (load2(0), load2(2), load2(4), load2(6));
+    let p0 = u64::from(a as u32);
+    let rep = p0 | (p0 << 32);
+    if ((a ^ rep) | (b ^ rep) | (c ^ rep) | (d ^ rep)) == 0 {
+        return None;
+    }
+    let h0 = a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0x517c_c1b7_2722_0a95);
+    let h1 = c.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ d.wrapping_mul(0x94D0_49BB_1331_11EB);
+    let h = h0 ^ h1.rotate_left(29);
+    Some(h ^ (h >> 32))
 }
 
-struct RowHashTable {
-    slots: [RowHashSlot; HASH_SLOTS],
+/// Compact 4-byte-per-slot L1d-resident open-addressed hash table backed by a
+/// caller-owned power-of-two slice (zero `const N` monomorphization):
+/// low 16 bits = payload (`0xFFFF` = empty, `0xFFFE` = duplicate), high 16 bits = tag.
+const SLOT_EMPTY: u32 = 0xFFFF;
+const SLOT_DUP: u32 = 0xFFFE;
+
+struct SlotTable<'a> {
+    slots: &'a mut [u32],
+    mask: usize,
     unique_count: usize,
 }
 
-impl RowHashTable {
-    fn new() -> Self {
+impl<'a> SlotTable<'a> {
+    #[inline(always)]
+    fn new(slots: &'a mut [u32]) -> Self {
+        assert!(slots.len().is_power_of_two());
+        slots.fill(SLOT_EMPTY);
+        let mask = slots.len() - 1;
         Self {
-            slots: [RowHashSlot::EMPTY; HASH_SLOTS],
+            slots,
+            mask,
             unique_count: 0,
         }
     }
 
     #[inline]
-    fn insert(&mut self, hash: u64, y: u32) {
-        let mut idx = (hash as usize) & HASH_MASK;
-        for _ in 0..HASH_SLOTS {
-            let slot = &mut self.slots[idx];
-            if slot.count == 0 {
-                slot.hash = hash;
-                slot.y = y;
-                slot.count = 1;
+    fn insert(&mut self, hash: u64, val: u16) {
+        debug_assert!(u32::from(val) < SLOT_DUP);
+        let tag_hi = ((hash >> 32) as u32) & 0xFFFF_0000;
+        let mut idx = (hash as usize) & self.mask;
+        for _ in 0..32 {
+            // SAFETY: `self.mask == self.slots.len() - 1` with power-of-two length,
+            // asserted in `SlotTable::new`, so `idx < self.slots.len()`.
+            let slot = unsafe { self.slots.get_unchecked_mut(idx) };
+            let s = *slot;
+            let cur_val = s & 0xFFFF;
+            if cur_val == SLOT_EMPTY {
+                *slot = tag_hi | u32::from(val);
                 self.unique_count += 1;
                 return;
             }
-            if slot.hash == hash {
-                if slot.count == 1 {
-                    slot.count = 2;
+            if (s & 0xFFFF_0000) == tag_hi {
+                if cur_val != SLOT_DUP {
+                    *slot = tag_hi | SLOT_DUP;
                     self.unique_count -= 1;
                 }
                 return;
             }
-            idx = (idx + 1) & HASH_MASK;
+            idx = (idx + 1) & self.mask;
         }
     }
 
     #[inline]
-    fn lookup_unique(&self, hash: u64) -> Option<u32> {
-        let mut idx = (hash as usize) & HASH_MASK;
-        for _ in 0..HASH_SLOTS {
-            let slot = self.slots[idx];
-            if slot.count == 0 {
+    fn lookup_status(&self, hash: u64) -> Option<Option<u16>> {
+        let tag_hi = ((hash >> 32) as u32) & 0xFFFF_0000;
+        let mut idx = (hash as usize) & self.mask;
+        for _ in 0..32 {
+            // SAFETY: `self.mask == self.slots.len() - 1` with power-of-two length,
+            // asserted in `SlotTable::new`, so `idx < self.slots.len()`.
+            let s = unsafe { *self.slots.get_unchecked(idx) };
+            let cur_val = s & 0xFFFF;
+            if cur_val == SLOT_EMPTY {
                 return None;
             }
-            if slot.hash == hash {
-                return (slot.count == 1).then_some(slot.y);
+            if (s & 0xFFFF_0000) == tag_hi {
+                return Some((cur_val != SLOT_DUP).then_some(cur_val as u16));
             }
-            idx = (idx + 1) & HASH_MASK;
+            idx = (idx + 1) & self.mask;
         }
         None
     }
+
+    #[inline(always)]
+    fn lookup_unique(&self, hash: u64) -> Option<u16> {
+        self.lookup_status(hash).flatten()
+    }
 }
 
-#[derive(Copy, Clone)]
-struct VoteEntry {
+/// Unified 1D/2D `(dx, dy)` candidate vote table shared by Stages 1, 2, and 3.
+#[derive(Copy, Clone, Default)]
+struct DeltaVote {
+    dx: i32,
     dy: i32,
+    seed_x: u32,
+    seed_y: u32,
     votes: u16,
 }
 
-struct VoteTable {
-    entries: [VoteEntry; VOTE_SLOTS],
+struct DeltaVotes {
+    entries: [DeltaVote; 32],
     len: usize,
 }
 
-impl VoteTable {
+impl DeltaVotes {
+    #[inline]
     fn new() -> Self {
         Self {
-            entries: [VoteEntry { dy: 0, votes: 0 }; VOTE_SLOTS],
+            entries: [DeltaVote::default(); 32],
             len: 0,
         }
     }
 
     #[inline]
-    fn record(&mut self, dy: i32) {
-        for entry in &mut self.entries[..self.len] {
-            if entry.dy == dy {
-                entry.votes = entry.votes.saturating_add(1);
+    fn record(&mut self, dx: i32, dy: i32, seed_x: u32, seed_y: u32) {
+        for e in &mut self.entries[..self.len] {
+            if e.dx == dx && e.dy == dy {
+                e.votes = e.votes.saturating_add(1);
+                if (seed_y, seed_x) < (e.seed_y, e.seed_x) {
+                    e.seed_x = seed_x;
+                    e.seed_y = seed_y;
+                }
                 return;
             }
         }
-        if self.len < VOTE_SLOTS {
-            self.entries[self.len] = VoteEntry { dy, votes: 1 };
+        let item = DeltaVote {
+            dx,
+            dy,
+            seed_x,
+            seed_y,
+            votes: 1,
+        };
+        if self.len < self.entries.len() {
+            self.entries[self.len] = item;
             self.len += 1;
         } else {
-            let mut min_idx = 0;
-            for i in 1..VOTE_SLOTS {
-                if self.entries[i].votes < self.entries[min_idx].votes {
-                    min_idx = i;
-                }
-            }
+            let min_idx = (0..self.entries.len())
+                .min_by_key(|&i| self.entries[i].votes)
+                .unwrap_or(0);
             if self.entries[min_idx].votes <= 1 {
-                self.entries[min_idx] = VoteEntry { dy, votes: 1 };
+                self.entries[min_idx] = item;
             } else {
-                for entry in &mut self.entries {
-                    entry.votes = entry.votes.saturating_sub(1);
+                for e in &mut self.entries {
+                    e.votes = e.votes.saturating_sub(1);
                 }
             }
         }
     }
 
-    fn top_two(&self) -> ([VoteEntry; 2], usize) {
-        let mut best = [VoteEntry { dy: 0, votes: 0 }; 2];
-        let mut n = 0;
+    #[inline(never)]
+    fn top_two(&self, min_votes: u16) -> ([DeltaVote; 2], usize) {
+        let mut best = [DeltaVote::default(); 2];
+        let mut n = 0usize;
         for &e in &self.entries[..self.len] {
-            if e.votes < MIN_VOTES {
+            if e.votes < min_votes {
                 continue;
             }
             if e.votes > best[0].votes {
@@ -928,16 +1295,9 @@ impl VoteTable {
     }
 }
 
-/// Runs 1D Kadane's algorithm over `scores`, returning the half-open index
-/// range `[start, end)` achieving the maximum strictly positive sum (or `None`
-/// if no positive subarray exists).
 fn kadane_best_range(scores: &[i32]) -> Option<(usize, usize)> {
-    let mut best_sum = 0i32;
-    let mut best_start = 0usize;
-    let mut best_end = 0usize;
-    let mut cur_sum = 0i32;
-    let mut cur_start = 0usize;
-
+    let (mut best_sum, mut best_start, mut best_end) = (0i32, 0usize, 0usize);
+    let (mut cur_sum, mut cur_start) = (0i32, 0usize);
     for (i, &score) in scores.iter().enumerate() {
         if cur_sum <= 0 {
             cur_sum = score;
@@ -951,533 +1311,1205 @@ fn kadane_best_range(scores: &[i32]) -> Option<(usize, usize)> {
             best_end = i + 1;
         }
     }
-
     (best_sum > 0).then_some((best_start, best_end))
 }
 
-/// Returns the number of cache-line-aligned 16px horizontal probe strips placed
-/// across `0..width` spaced by `STRIP_STEP_X` (`240` px) starting at
-/// `STRIP_START_X` (`112` px).
 #[inline(always)]
-fn strip_count(width: usize) -> usize {
-    if width < MIN_SCROLL_DIM as usize {
-        return 0;
+fn walk_span_edge(
+    init: usize,
+    offset: usize,
+    max_gap: usize,
+    positions: impl Iterator<Item = usize>,
+    classify: &impl Fn(usize) -> (bool, bool),
+) -> usize {
+    let (mut best, mut gap) = (init, 0usize);
+    for pos in positions {
+        let (bad, clean) = classify(pos);
+        if bad {
+            break;
+        }
+        if clean {
+            best = pos + offset;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap >= max_gap {
+                break;
+            }
+        }
     }
-    (((width - STRIP_START_X - STRIP_W) / STRIP_STEP_X) + 1).min(MAX_STRIPS)
+    best
 }
 
-/// Returns the horizontal pixel offset of probe strip `si`.
+/// Refines a coarse Kadane span `[start, end)` to 1-pixel accuracy within
+/// `[valid_start, valid_end)`, trimming bad edges up to `trim_step` and
+/// expanding across up to `max_gap` neutral positions.
+#[inline(always)]
+fn refine_span_edges(
+    mut start: usize,
+    mut end: usize,
+    valid_start: usize,
+    valid_end: usize,
+    trim_step: usize,
+    max_gap: usize,
+    classify: impl Fn(usize) -> (bool, bool),
+) -> (usize, usize) {
+    if start >= end {
+        return (start, end);
+    }
+    if classify(start).0 {
+        let lim = (start + trim_step).min(end);
+        while start < lim && classify(start).0 {
+            start += 1;
+        }
+    } else {
+        start = walk_span_edge(start, 0, max_gap, (valid_start..start).rev(), &classify);
+    }
+    if end > start {
+        if classify(end - 1).0 {
+            let lim = end.saturating_sub(trim_step).max(start);
+            while end > lim && classify(end - 1).0 {
+                end -= 1;
+            }
+        } else {
+            end = walk_span_edge(end, 1, max_gap, end..valid_end, &classify);
+        }
+    }
+    (start, end)
+}
+
+#[inline(always)]
+fn strip_count(width: usize) -> usize {
+    if width < MIN_COPY_DIM as usize {
+        0
+    } else {
+        (((width - STRIP_START_X - STRIP_W) / STRIP_STEP_X) + 1).min(MAX_STRIPS)
+    }
+}
+
 #[inline(always)]
 const fn strip_x(si: usize) -> usize {
     STRIP_START_X + si * STRIP_STEP_X
 }
 
-/// Evaluates whether a single pixel column `x` across `sample_rows` matches
-/// the shift `dy`, returning `(moved, bad)`.
+/// Returns `true` when `fp` already covers `>= 65%` of the band so no second
+/// large pane can remain and further detection stages can exit early.
+#[inline(always)]
+fn is_dominant_footprint(fp: TileRect, width: usize, band_h: usize) -> bool {
+    u64::from(fp.w) * u64::from(fp.h) * 100 >= (width as u64 * band_h as u64) * 65
+}
+
+#[inline(always)]
+fn scratch_slice<'a, T: Copy>(
+    stack: &'a mut [T],
+    heap: &'a mut Vec<T>,
+    len: usize,
+    fill: T,
+) -> &'a mut [T] {
+    if len <= stack.len() {
+        &mut stack[..len]
+    } else {
+        heap.resize(len, fill);
+        heap.as_mut_slice()
+    }
+}
+
+/// Evaluates an `n x n` 2D verification grid over `cr`, returning
+/// `(n_match, n_changed, n_strict_win, n_regression, has_two_colors)`.
 ///
 /// # Safety
-/// All `sample_rows` and their shifted `src_y` counterparts must be in-bounds,
-/// and `x < width`.
+/// `cr` must lie strictly inside `[0, view.width) x [0, height)` of `view`.
+#[inline(never)]
+unsafe fn eval_verify_grid(
+    view: FrameView<'_>,
+    cr: CopyRect,
+    n: usize,
+) -> (usize, usize, usize, usize, bool) {
+    let (mut matched, mut ch, mut win, mut reg) = (0, 0, 0, 0);
+    let (mut first, mut two) = (None, false);
+    let (cw, ch_h) = (cr.w as usize, cr.h as usize);
+    for gy in 0..n {
+        let dy_off = ((gy * 2 + 1) * ch_h) / (n * 2);
+        let (dst_y, src_y) = (cr.dst_y as usize + dy_off, cr.src_y as usize + dy_off);
+        // SAFETY: Caller verified `cr` is in-bounds of `view`.
+        let (crow, prow_s, prow_d) = unsafe { view.row_ptrs(dst_y, src_y) };
+        for gx in 0..n {
+            let dx_off = ((gx * 2 + 1) * cw) / (n * 2);
+            let (dst_x, src_x) = (cr.dst_x as usize + dx_off, cr.src_x as usize + dx_off);
+            // SAFETY: Caller verified `cr` is in-bounds of `view`.
+            let c = view.key(unsafe { crow.add(dst_x).read() });
+            let ps = view.key(unsafe { *prow_s.add(src_x) });
+            let p0 = view.key(unsafe { *prow_d.add(dst_x) });
+            let is_ch = c != p0;
+            ch += usize::from(is_ch);
+            if c == ps {
+                matched += 1;
+                two |= *first.get_or_insert(c) != c;
+                win += usize::from(is_ch);
+            } else if !is_ch {
+                reg += 1;
+            }
+        }
+    }
+    (matched, ch, win, reg, two)
+}
+
+/// Evaluates a 16x16 2D verification grid over `cr`, returning `Some(n_match)`
+/// when profitability and match thresholds pass.
+///
+/// # Safety
+/// `cr` must lie strictly inside `[0, view.width) x [0, height)` of `view`.
 #[inline]
-unsafe fn eval_column<const HAS_ALPHA: bool>(
-    aos: BufferPointer<Vec4u8>,
-    prev: &[Vec4u8],
-    stride_px: usize,
-    sample_rows: &[usize],
+unsafe fn score_copy_rect_16x16(
+    view: FrameView<'_>,
+    cr: CopyRect,
+    min_match_pct: usize,
+    min_changed_match_pct: usize,
+) -> Option<usize> {
+    // SAFETY: Caller verified `cr` is in-bounds.
+    let (n_match, n_changed, n_strict_win, n_regression, has_two_colors) =
+        unsafe { eval_verify_grid(view, cr, 16) };
+    (n_match * 100 >= 256 * min_match_pct
+        && has_two_colors
+        && n_strict_win >= 2
+        && n_strict_win > n_regression * 2
+        && n_strict_win * 100 >= n_changed * min_changed_match_pct)
+        .then_some(n_match)
+}
+
+/// Fast sub-microsecond verification of a remembered [`CopyRect`]: 4x4 pre-check
+/// (`~50 ns`) followed by strict 16x16 scoring (`>= 80%` match, `>= 85%`
+/// changed-pixel match).
+///
+/// # Safety
+/// `cr` must lie strictly inside `[0, view.width) x [0, height)` of `view`.
+#[inline]
+unsafe fn score_remembered_copy_rect(view: FrameView<'_>, cr: CopyRect) -> Option<usize> {
+    // SAFETY: Caller verified `cr` is in-bounds.
+    let (match4, changed4, win4, _, _) = unsafe { eval_verify_grid(view, cr, 4) };
+    if match4 < 13 || (changed4 > 0 && win4 * 4 < changed4 * 3) {
+        return None;
+    }
+    // SAFETY: Caller verified `cr` is in-bounds.
+    unsafe { score_copy_rect_16x16(view, cr, 80, 85) }
+}
+
+/// Wide spatial confirmation around `(xc, yc)` within `[0, width) x [band_y0, band_y1)`,
+/// rejecting stray local matches and sub-threshold (`<= 128x128`) blocks in ~20 ns.
+///
+/// # Safety
+/// `(xc, yc)` and `(xp, yp)` must lie inside `[0, view.width) x [band_y0, band_y1)`.
+#[inline(never)]
+unsafe fn wide_confirm_2d(
+    view: FrameView<'_>,
+    band_y0: usize,
+    band_y1: usize,
+    xc: usize,
+    yc: usize,
+    xp: usize,
+    yp: usize,
+) -> bool {
+    let mut local_changed = false;
+    for k in 0..4usize.min(view.width - xc).min(view.width - xp) {
+        // SAFETY: `k` bounded by remaining width on both coordinates.
+        let c = unsafe { view.curr_px(yc, xc + k) };
+        if c != view.prev_px(yp, xp + k) {
+            return false;
+        }
+        local_changed |= c != view.prev_px(yc, xc + k);
+    }
+    let (y0_i, y1_i, w_i) = (band_y0 as isize, band_y1 as isize, view.width as isize);
+    let in_band = |ox: isize, oy: isize, mx: isize| {
+        let (cx, cy, px, py) = (
+            xc as isize + ox,
+            yc as isize + oy,
+            xp as isize + ox,
+            yp as isize + oy,
+        );
+        let ok = |x: isize, y: isize| x >= 0 && x + mx < w_i && y >= y0_i && y < y1_i;
+        (ok(cx, cy) && ok(px, py)).then_some((cx as usize, cy as usize, px as usize, py as usize))
+    };
+    // At least one axial `±128` px neighbor pair must match (since `w * h >= 256^2`).
+    if ![(-128, 0), (128, 0), (0, -128), (0, 128)]
+        .into_iter()
+        .any(|(ox, oy)| {
+            in_band(ox, oy, 4).is_some_and(|(cx, cy, px, py)| unsafe {
+                view.curr_px(cy, cx) == view.prev_px(py, px)
+                    && view.curr_px(cy, cx + 4) == view.prev_px(py, px + 4)
+            })
+        })
+    {
+        return false;
+    }
+
+    let (mut tested, mut matched, mut changed) = (0usize, 0usize, usize::from(local_changed));
+    for (ox, oy) in [
+        (-24, 0),
+        (24, 0),
+        (0, -24),
+        (0, 24),
+        (-64, -48),
+        (64, 48),
+        (-48, 64),
+        (48, -64),
+    ] {
+        if let Some((cx, cy, px, py)) = in_band(ox, oy, 0) {
+            tested += 1;
+            // SAFETY: `in_band` checked bounds.
+            let c = unsafe { view.curr_px(cy, cx) };
+            if c == view.prev_px(py, px) {
+                matched += 1;
+                changed += usize::from(c != view.prev_px(cy, cx));
+            }
+        }
+    }
+    tested >= 4 && matched * 4 >= tested * 3 && changed >= 1
+}
+
+#[inline(always)]
+fn shift_score(moved: usize, bad: usize, total: usize, bad_mul: usize) -> i32 {
+    if bad.saturating_mul(bad_mul) > total {
+        -5
+    } else if moved > 0 {
+        3
+    } else {
+        0
+    }
+}
+
+/// Expands a seed index outward across non-negative scores (allowing small
+/// neutral gaps), falling back to Kadane when the local seed span is too short.
+fn expand_seed_scores(scores: &[i32], seed_i: usize, min_steps: usize) -> Option<(usize, usize)> {
+    if seed_i >= scores.len() || scores[seed_i] < 0 {
+        return kadane_best_range(scores);
+    }
+    let walk = |mut i: usize, step: isize, lim: usize| {
+        let mut gap = 0usize;
+        while i != lim {
+            let next = (i as isize + step) as usize;
+            let s = scores[if step < 0 { next } else { i }];
+            if s < 0 {
+                break;
+            }
+            gap = if s > 0 { 0 } else { gap + 1 };
+            if gap > 6 {
+                break;
+            }
+            i = next;
+        }
+        i
+    };
+    let (l, r) = (walk(seed_i, -1, 0), walk(seed_i + 1, 1, scores.len()));
+    if r - l < min_steps {
+        kadane_best_range(scores).or(Some((l, r)))
+    } else {
+        Some((l, r))
+    }
+}
+
+/// Unified 1D/2D extent expansion, 1-pixel edge refinement, footprint-exclusion
+/// enforcement, and 16x16 verification for arbitrary `(dx, dy) != (0, 0)`
+/// within `[0, view.width) x [band_y0, band_y1)`.
+///
+/// # Safety
+/// `view` must cover `band_y1 * view.stride_px` pixels with `view.width <= view.stride_px`.
+#[inline(never)]
+unsafe fn expand_and_verify_copy_rect(
+    view: FrameView<'_>,
+    band_y0: usize,
+    band_y1: usize,
+    seed_dst_x: usize,
+    seed_dst_y: usize,
+    dx: i32,
     dy: i32,
-    x: usize,
-) -> (usize, usize) {
-    let mut moved = 0usize;
-    let mut bad = 0usize;
+    excluded: &ExcludedRects,
+    precomputed_seed_y: Option<(usize, usize)>,
+) -> Option<CopyRect> {
+    if dx == 0 && dy == 0 {
+        return None;
+    }
+    let (sx_abs, sy_abs) = (dx.unsigned_abs() as usize, dy.unsigned_abs() as usize);
+    if sx_abs >= view.width || sy_abs >= band_y1 - band_y0 {
+        return None;
+    }
+    let (valid_x0, valid_x1) = if dx < 0 {
+        (0, view.width - sx_abs)
+    } else {
+        (sx_abs, view.width)
+    };
+    let (valid_y0, valid_y1) = if dy < 0 {
+        (band_y0, band_y1 - sy_abs)
+    } else {
+        (band_y0 + sy_abs, band_y1)
+    };
+    let (valid_w, valid_h) = (valid_x1 - valid_x0, valid_y1 - valid_y0);
+    if valid_w < MIN_COPY_EXTENT as usize || valid_h < MIN_COPY_EXTENT as usize {
+        return None;
+    }
+
+    let has_excl = !excluded.is_empty();
+    let y_step = if valid_h < 256 { 5 } else { 13 };
+    let (n_y, n_blocks) = (valid_h.div_ceil(y_step), valid_w.div_ceil(X_BLOCK_W));
+    let mut stack_scores = [0i32; STACK_SCORE_CAP];
+    let mut heap_scores = Vec::new();
+
+    // Step 2a: coarse vertical seed range `[seed_y0, seed_y1)`.
+    let (seed_y0, seed_y1) = if let Some(pair) = precomputed_seed_y {
+        pair
+    } else {
+        let y_scores = scratch_slice(&mut stack_scores, &mut heap_scores, n_y, 0);
+        let probe_x = seed_dst_x.clamp(valid_x0, valid_x1 - 1);
+        let probe_w = (valid_x1 - probe_x).min(8);
+        let probe_xs: [usize; 8] = std::array::from_fn(|k| probe_x + k);
+        let probe_xs = &probe_xs[..probe_w];
+        for (i, slot) in y_scores.iter_mut().enumerate() {
+            // SAFETY: `valid_y0 + i * y_step` and `probe_xs` lie inside valid shifted bounds.
+            *slot = unsafe {
+                view.score_row_xs(valid_y0 + i * y_step, probe_xs, dx, dy, excluded, has_excl)
+                    .0
+            };
+        }
+        let seed_i = seed_dst_y.saturating_sub(valid_y0) / y_step;
+        let (sy0, sy1) = expand_seed_scores(
+            y_scores,
+            seed_i,
+            (MIN_COPY_EXTENT as usize / (2 * y_step)).max(2),
+        )?;
+        (
+            valid_y0 + sy0 * y_step,
+            (valid_y0 + sy1 * y_step).min(valid_y1),
+        )
+    };
+    if seed_y1.saturating_sub(seed_y0) < MIN_COPY_EXTENT as usize / 2 {
+        return None;
+    }
+
+    // Step 2b: horizontal extent over up to 17 evenly spaced rows in `[seed_y0, seed_y1)`.
+    const MAX_X_ROWS: usize = 17;
+    const MAX_EDGE_GAP: usize = 48;
+    let fill_even = |start: usize, span: usize, out: &mut [usize]| {
+        let n = out.len();
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = start + ((i * 2 + 1) * span) / (n * 2);
+        }
+    };
+    let n_rows = (seed_y1 - seed_y0).min(MAX_X_ROWS);
+    let mut sample_rows = [0usize; MAX_X_ROWS];
+    fill_even(seed_y0, seed_y1 - seed_y0, &mut sample_rows[..n_rows]);
+    let sample_rows = &sample_rows[..n_rows];
+
+    let mut stack_mb = [(0u16, 0u16); STACK_SCORE_CAP];
+    let mut heap_mb = Vec::new();
+    let b_mb = scratch_slice(&mut stack_mb, &mut heap_mb, n_blocks, (0, 0));
     for &dst_y in sample_rows {
         let src_y = (dst_y as isize - dy as isize) as usize;
-        // SAFETY: Caller guarantees `(dst_y, x)` is in-bounds.
-        let c = unsafe { read_curr_px::<HAS_ALPHA>(aos, stride_px, dst_y, x) };
-        let ps = read_prev_px::<HAS_ALPHA>(prev, stride_px, src_y, x);
-        if c == ps {
-            let p0 = read_prev_px::<HAS_ALPHA>(prev, stride_px, dst_y, x);
-            if c != p0 {
-                moved += 1;
+        // SAFETY: `dst_y`, `src_y` lie in `[band_y0, band_y1) <= height`.
+        let (crow, prow_s, prow_d) = unsafe { view.row_ptrs(dst_y, src_y) };
+        for (bx, mb) in b_mb.iter_mut().enumerate() {
+            if mb.1 == u16::MAX {
+                continue;
             }
+            let bx_start = valid_x0 + bx * X_BLOCK_W;
+            let bw = (valid_x1 - bx_start).min(X_BLOCK_W);
+            let (mut m, mut b, mut excl) = (0usize, 0usize, false);
+            for dst_x in [bx_start + bw / 4, bx_start + (3 * bw) / 4] {
+                let src_x = (dst_x as isize - dx as isize) as usize;
+                if excluded.contains_pair(has_excl, dst_x, dst_y, src_x, src_y) {
+                    excl = true;
+                    break;
+                }
+                // SAFETY: `dst_x`, `src_x` lie in `[0, view.width)`.
+                unsafe { view.tally_row_px(crow, prow_s, prow_d, dst_x, src_x, &mut m, &mut b) };
+            }
+            if excl {
+                mb.1 = u16::MAX;
+            } else {
+                mb.0 += m as u16;
+                mb.1 += b as u16;
+            }
+        }
+    }
+    let block_scores = scratch_slice(&mut stack_scores, &mut heap_scores, n_blocks, 0);
+    for (score, &(m, b)) in block_scores.iter_mut().zip(b_mb.iter()) {
+        *score = if b == u16::MAX {
+            -5
         } else {
-            bad += 1;
-        }
+            shift_score(m as usize, b as usize, n_rows * 2, 5)
+        };
     }
-    (moved, bad)
+
+    let (bx0, bx1) = kadane_best_range(block_scores)?;
+    let (dst_x0, dst_x1) = refine_span_edges(
+        valid_x0 + bx0 * X_BLOCK_W,
+        (valid_x0 + bx1 * X_BLOCK_W).min(valid_x1),
+        valid_x0,
+        valid_x1,
+        X_BLOCK_W,
+        MAX_EDGE_GAP,
+        |dst_x| {
+            let src_x = (dst_x as isize - dx as isize) as usize;
+            let (mut m, mut b) = (0usize, 0usize);
+            for &dst_y in sample_rows {
+                let src_y = (dst_y as isize - dy as isize) as usize;
+                if excluded.contains_pair(has_excl, dst_x, dst_y, src_x, src_y) {
+                    return (true, false);
+                }
+                // SAFETY: `(dst_x, dst_y)` and `(src_x, src_y)` are in-bounds.
+                unsafe {
+                    let (crow, prow_s, prow_d) = view.row_ptrs(dst_y, src_y);
+                    view.tally_row_px(crow, prow_s, prow_d, dst_x, src_x, &mut m, &mut b);
+                }
+            }
+            (b * 4 > n_rows, m > 0 && b * 8 <= n_rows)
+        },
+    );
+    if dst_x1 <= dst_x0 || (dst_x1 - dst_x0) < MIN_COPY_EXTENT as usize {
+        return None;
+    }
+
+    // Step 2c: vertical extent across 8 columns inside `[dst_x0, dst_x1)`.
+    const Y_COLS: usize = 8;
+    let mut sample_cols = [0usize; Y_COLS];
+    fill_even(dst_x0, dst_x1 - dst_x0, &mut sample_cols);
+    let y_scores = scratch_slice(&mut stack_scores, &mut heap_scores, n_y, 0);
+    for (i, slot) in y_scores.iter_mut().enumerate() {
+        // SAFETY: `valid_y0 + i * y_step` and `sample_cols` lie inside valid shifted bounds.
+        *slot = unsafe {
+            view.score_row_xs(
+                valid_y0 + i * y_step,
+                &sample_cols,
+                dx,
+                dy,
+                excluded,
+                has_excl,
+            )
+            .0
+        };
+    }
+    let (yi0, yi1) = kadane_best_range(y_scores)?;
+    let (dst_y0, dst_y1) = refine_span_edges(
+        valid_y0 + yi0 * y_step,
+        (valid_y0 + yi1 * y_step).min(valid_y1),
+        valid_y0,
+        valid_y1,
+        y_step,
+        MAX_EDGE_GAP,
+        |cy| {
+            // SAFETY: `cy` lies in `[valid_y0, valid_y1)` and `sample_cols` in `[valid_x0, valid_x1)`.
+            let (s, strong) =
+                unsafe { view.score_row_xs(cy, &sample_cols, dx, dy, excluded, has_excl) };
+            (s < 0, strong)
+        },
+    );
+    if dst_y1 <= dst_y0 {
+        return None;
+    }
+
+    let (cw, ch) = (dst_x1 - dst_x0, dst_y1 - dst_y0);
+    if cw < MIN_COPY_EXTENT as usize
+        || ch < MIN_COPY_EXTENT as usize
+        || (cw as u64 * ch as u64) < MIN_COPY_AREA
+        || cw + sx_abs < MIN_COPY_DIM as usize
+        || ch + sy_abs < MIN_COPY_DIM as usize
+    {
+        return None;
+    }
+    let cr = CopyRect {
+        src_x: (dst_x0 as isize - dx as isize) as u32,
+        src_y: (dst_y0 as isize - dy as isize) as u32,
+        dst_x: dst_x0 as u32,
+        dst_y: dst_y0 as u32,
+        w: cw as u32,
+        h: ch as u32,
+    };
+    if excluded.overlaps(cr.footprint()) {
+        return None;
+    }
+    // SAFETY: `cr` lies strictly inside `[0, view.width) x [band_y0, band_y1)`.
+    unsafe { score_copy_rect_16x16(view, cr, 75, 70) }.map(|_| cr)
 }
 
-/// Evaluates a single row `dst_y` across `sample_cols`, returning `(moved, ok)`.
+/// Expands up to two top-voted `(dx, dy)` candidates (with optional wide
+/// confirmation) and returns the largest verified [`CopyRect`].
 ///
 /// # Safety
-/// `dst_y`, `src_y`, and all `sample_cols` must be in-bounds.
-#[inline(always)]
-unsafe fn eval_row_cols<const HAS_ALPHA: bool>(
-    aos: BufferPointer<Vec4u8>,
-    prev: &[Vec4u8],
-    stride_px: usize,
-    dst_y: usize,
-    src_y: usize,
-    sample_cols: &[usize],
-) -> (usize, usize) {
-    let mut moved = 0usize;
-    let mut ok = 0usize;
-    for &x in sample_cols {
-        // SAFETY: Caller guarantees `(dst_y, x)` is in-bounds.
-        let c = unsafe { read_curr_px::<HAS_ALPHA>(aos, stride_px, dst_y, x) };
-        let ps = read_prev_px::<HAS_ALPHA>(prev, stride_px, src_y, x);
-        if c == ps {
-            ok += 1;
-            let p0 = read_prev_px::<HAS_ALPHA>(prev, stride_px, dst_y, x);
-            if c != p0 {
-                moved += 1;
+/// `view` must cover `band_y1 * view.stride_px` pixels with `view.width <= view.stride_px`.
+#[inline(never)]
+unsafe fn expand_best_votes(
+    view: FrameView<'_>,
+    band_y0: usize,
+    band_y1: usize,
+    cands: &[DeltaVote],
+    require_confirm: bool,
+    excluded: &ExcludedRects,
+) -> Option<CopyRect> {
+    let mut best: Option<CopyRect> = None;
+    for c in cands {
+        let (sx, sy) = (c.seed_x as usize, c.seed_y as usize);
+        if require_confirm {
+            let (px, py) = (sx as isize - c.dx as isize, sy as isize - c.dy as isize);
+            if px < 0
+                || (px as usize) >= view.width
+                || py < band_y0 as isize
+                || (py as usize) >= band_y1
+                // SAFETY: `(sx, sy)` and `(px, py)` lie inside band bounds.
+                || !unsafe {
+                    wide_confirm_2d(view, band_y0, band_y1, sx, sy, px as usize, py as usize)
+                }
+            {
+                continue;
             }
         }
+        // SAFETY: Band bounds verified by caller.
+        if let Some(cr) = unsafe {
+            expand_and_verify_copy_rect(view, band_y0, band_y1, sx, sy, c.dx, c.dy, excluded, None)
+        } && best.is_none_or(|b| cr.area() > b.area())
+        {
+            best = Some(cr);
+        }
     }
-    (moved, ok)
+    best
 }
 
-/// Scores a single candidate row `dst_y` across `sample_cols`.
-///
-/// # Safety
-/// `dst_y`, `(dst_y - dy)`, and all `sample_cols` must be in-bounds.
-#[inline(always)]
-unsafe fn score_candidate_row<const HAS_ALPHA: bool>(
-    aos: BufferPointer<Vec4u8>,
-    prev: &[Vec4u8],
-    stride_px: usize,
-    sample_cols: &[usize],
-    dy: i32,
-    dst_y: usize,
-) -> (i32, bool) {
-    let src_y = (dst_y as isize - dy as isize) as usize;
-    // SAFETY: Caller guarantees `dst_y`, `src_y`, and `sample_cols` are in-bounds.
-    let (moved, ok) =
-        unsafe { eval_row_cols::<HAS_ALPHA>(aos, prev, stride_px, dst_y, src_y, sample_cols) };
-    if ok * 4 >= sample_cols.len() * 3 {
-        if moved > 0 { (3, true) } else { (0, false) }
-    } else {
-        (-5, false)
-    }
+#[inline]
+fn count_remaining_nu(grid: &Tier0Grid, excluded: &ExcludedRects) -> usize {
+    let mut count = 0usize;
+    grid.for_each_active(true, excluded, |_, _, _, _| count += 1);
+    count
 }
 
-/// Phase 2: given candidate vertical shift `dy` detected on strip `seed_sx`,
-/// expands and refines exact `(x, y, width, height)` bounds inside
-/// `[band_y0, band_y1)` and applies the profitability & match-ratio gate.
+fn pick_two_strips(
+    s_rows: &[u16; MAX_STRIPS],
+    s_nu: &[u16; MAX_STRIPS],
+    n_strips: usize,
+    min_rows: u16,
+    require_nu: bool,
+) -> Option<(usize, Option<usize>)> {
+    let best = |pred: &dyn Fn(usize) -> bool| -> Option<usize> {
+        (0..n_strips)
+            .filter(|&si| s_rows[si] >= min_rows && (!require_nu || s_nu[si] > 0) && pred(si))
+            .max_by_key(|&si| (s_nu[si], s_rows[si]))
+    };
+    let first = best(&|_| true)?;
+    let second = best(&|si| si.abs_diff(first) >= 2).or_else(|| best(&|si| si != first));
+    Some((first, second))
+}
+
+/// SIMD coarse vertical seed on strip `seed_sx` for Stage 1 round 0.
 ///
 /// # Safety
-/// `aos` and `prev` must be valid for `height * stride_px` pixels,
-/// `band_y1 <= height`, `width <= stride_px`, and `seed_sx + STRIP_W <= width`.
+/// `band_y1 * stride_px <= aos.len()`, `prev.len()`, and `seed_sx + STRIP_W <= stride_px`.
 #[inline(always)]
-pub(super) unsafe fn expand_and_verify_candidate_with<K: RowKernel, const HAS_ALPHA: bool>(
+unsafe fn simd_vertical_seed<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     aos: BufferPointer<Vec4u8>,
     prev: &[Vec4u8],
-    width: usize,
     stride_px: usize,
     band_y0: usize,
     band_y1: usize,
     seed_sx: usize,
     dy: i32,
-) -> Option<(ScrollRect, u64)> {
-    let shift = dy.unsigned_abs() as usize;
-    let band_h = band_y1 - band_y0;
-    if shift == 0 || shift >= band_h || band_h - shift < MIN_SCROLL_COPY_H as usize {
+) -> Option<(usize, usize)> {
+    let (shift, band_h) = (dy.unsigned_abs() as usize, band_y1 - band_y0);
+    if shift == 0 || shift >= band_h || band_h - shift < MIN_COPY_EXTENT as usize {
         return None;
     }
-
-    let (valid_y_start, valid_y_end) = if dy < 0 {
+    let (valid_y0, valid_y1) = if dy < 0 {
         (band_y0, band_y1 - shift)
     } else {
         (band_y0 + shift, band_y1)
     };
-    let valid_h = valid_y_end - valid_y_start;
-    if valid_h < MIN_SCROLL_COPY_H as usize {
-        return None;
-    }
-
-    // Step 2a: coarse seed vertical range on `seed_sx` using a prime step
-    // (`13` on large frames, `5` on short spans) to avoid aliasing with common
-    // 16/18/20/24px UI line heights.
-    let y_coarse_step = if valid_h < 256 { 5 } else { 13 };
-    let n_seed_steps = valid_h.div_ceil(y_coarse_step);
+    let valid_h = valid_y1 - valid_y0;
+    let y_step = if valid_h < 256 { 5 } else { 13 };
     let mut stack_scores = [0i32; STACK_SCORE_CAP];
     let mut heap_scores = Vec::new();
-    let seed_scores: &mut [i32] = if n_seed_steps <= STACK_SCORE_CAP {
-        &mut stack_scores[..n_seed_steps]
-    } else {
-        heap_scores.resize(n_seed_steps, 0);
-        &mut heap_scores
-    };
-    let curr_base = aos.ptr();
-    let prev_base = prev.as_ptr();
-    for (i, slot) in seed_scores.iter_mut().enumerate() {
-        let dst_y = valid_y_start + i * y_coarse_step;
+    let scores = scratch_slice(
+        &mut stack_scores,
+        &mut heap_scores,
+        valid_h.div_ceil(y_step),
+        0,
+    );
+    for (i, slot) in scores.iter_mut().enumerate() {
+        let dst_y = valid_y0 + i * y_step;
         let src_y = (dst_y as isize - dy as isize) as usize;
-        // SAFETY: `dst_y` and `src_y` lie in `[band_y0, band_y1) <= height`,
-        // and `seed_sx + STRIP_W <= width <= stride_px`.
+        // SAFETY: `dst_y`, `src_y` in `[band_y0, band_y1)`, `seed_sx + STRIP_W <= width`.
         *slot = unsafe {
             kernel.score_strip_row::<HAS_ALPHA>(
-                curr_base.add(dst_y * stride_px + seed_sx),
-                prev_base.add(src_y * stride_px + seed_sx),
-                prev_base.add(dst_y * stride_px + seed_sx),
+                aos.ptr().add(dst_y * stride_px + seed_sx),
+                prev.as_ptr().add(src_y * stride_px + seed_sx),
+                prev.as_ptr().add(dst_y * stride_px + seed_sx),
             )
         };
     }
-    let (seed_i0, seed_i1) = kadane_best_range(seed_scores)?;
-    let seed_y0 = valid_y_start + seed_i0 * y_coarse_step;
-    let seed_y1 = (valid_y_start + seed_i1 * y_coarse_step).min(valid_y_end);
-    if seed_y1 - seed_y0 < MIN_SCROLL_COPY_H as usize / 2 {
-        return None;
-    }
-
-    // Step 2b: row-major horizontal extent discovery over up to 17 evenly
-    // spaced rows inside `[seed_y0, seed_y1)`, followed by single-pixel X edge
-    // refinement.
-    const MAX_X_SAMPLE_ROWS: usize = 17;
-    let seed_h = seed_y1 - seed_y0;
-    let n_sample_rows = seed_h.min(MAX_X_SAMPLE_ROWS);
-    let mut sample_rows = [0usize; MAX_X_SAMPLE_ROWS];
-    for (i, slot) in sample_rows[..n_sample_rows].iter_mut().enumerate() {
-        *slot = seed_y0 + ((i * 2 + 1) * seed_h) / (n_sample_rows * 2);
-    }
-    let sample_rows = &sample_rows[..n_sample_rows];
-
-    let n_blocks = width.div_ceil(X_BLOCK_W);
-    let mut stack_moved = [0u16; STACK_SCORE_CAP];
-    let mut stack_bad = [0u16; STACK_SCORE_CAP];
-    let mut heap_moved = Vec::new();
-    let mut heap_bad = Vec::new();
-    let (block_moved, block_bad): (&mut [u16], &mut [u16]) = if n_blocks <= STACK_SCORE_CAP {
-        (&mut stack_moved[..n_blocks], &mut stack_bad[..n_blocks])
-    } else {
-        heap_moved.resize(n_blocks, 0);
-        heap_bad.resize(n_blocks, 0);
-        (&mut heap_moved, &mut heap_bad)
-    };
-
-    // Sweep sequentially along each sampled row so hardware prefetching keeps
-    // `curr` and `prev` linear instead of striding vertically per column.
-    for &dst_y in sample_rows {
-        let src_y = (dst_y as isize - dy as isize) as usize;
-        for bx in 0..n_blocks {
-            let bx_start = bx * X_BLOCK_W;
-            let bw = (width - bx_start).min(X_BLOCK_W);
-            let xs = [bx_start + bw / 4, bx_start + (3 * bw) / 4];
-            let mut m = 0u16;
-            let mut b = 0u16;
-            for x in xs {
-                // SAFETY: `(dst_y, x)` and `(src_y, x)` are in-bounds.
-                let c = unsafe { read_curr_px::<HAS_ALPHA>(aos, stride_px, dst_y, x) };
-                let ps = read_prev_px::<HAS_ALPHA>(prev, stride_px, src_y, x);
-                if c == ps {
-                    let p0 = read_prev_px::<HAS_ALPHA>(prev, stride_px, dst_y, x);
-                    if c != p0 {
-                        m += 1;
-                    }
-                } else {
-                    b += 1;
-                }
-            }
-            block_moved[bx] += m;
-            block_bad[bx] += b;
-        }
-    }
-
-    let total_per_block = (n_sample_rows * 2) as u16;
-    let mut block_scores_stack = [0i32; STACK_SCORE_CAP];
-    let mut block_scores_heap = Vec::new();
-    let block_scores: &mut [i32] = if n_blocks <= STACK_SCORE_CAP {
-        &mut block_scores_stack[..n_blocks]
-    } else {
-        block_scores_heap.resize(n_blocks, 0);
-        &mut block_scores_heap
-    };
-    for bx in 0..n_blocks {
-        block_scores[bx] = if block_bad[bx] * 5 <= total_per_block {
-            if block_moved[bx] > 0 { 3 } else { 0 }
-        } else {
-            -5
-        };
-    }
-
-    let (bx0, bx1) = kadane_best_range(block_scores)?;
-    let mut x0 = bx0 * X_BLOCK_W;
-    let mut x1 = (bx1 * X_BLOCK_W).min(width);
-
-    // Single-pixel horizontal edge refinement around `x0` and `x1`, stepping
-    // across matching neutral margins (up to `MAX_EDGE_GAP` columns) so
-    // scrolling background margins are included without crossing into fixed
-    // sidebars or scrollbars.
-    const MAX_EDGE_GAP: usize = 48;
-    let is_clean_scroll_col = |moved: usize, bad: usize| moved > 0 && bad * 8 <= n_sample_rows;
-    let is_bad_col = |bad: usize| bad * 4 > n_sample_rows;
-
-    // Refine left edge `x0`.
-    {
-        // SAFETY: `x0 < width` and `sample_rows` are in-bounds.
-        let (_, b0) =
-            unsafe { eval_column::<HAS_ALPHA>(aos, prev, stride_px, sample_rows, dy, x0) };
-        if is_bad_col(b0) {
-            let limit = (x0 + X_BLOCK_W).min(x1);
-            while x0 < limit {
-                // SAFETY: `x0 < limit <= x1 <= width`.
-                let (_, b) =
-                    unsafe { eval_column::<HAS_ALPHA>(aos, prev, stride_px, sample_rows, dy, x0) };
-                if !is_bad_col(b) {
-                    break;
-                }
-                x0 += 1;
-            }
-        } else {
-            let mut best_x0 = x0;
-            let mut gap = 0usize;
-            for cx in (0..x0).rev() {
-                // SAFETY: `cx < width`.
-                let (m, b) =
-                    unsafe { eval_column::<HAS_ALPHA>(aos, prev, stride_px, sample_rows, dy, cx) };
-                if is_bad_col(b) {
-                    break;
-                }
-                if is_clean_scroll_col(m, b) {
-                    best_x0 = cx;
-                    gap = 0;
-                } else {
-                    gap += 1;
-                    if gap >= MAX_EDGE_GAP {
-                        break;
-                    }
-                }
-            }
-            x0 = best_x0;
-        }
-    }
-
-    // Refine right edge `x1`.
-    if x1 > x0 {
-        // SAFETY: `x1 - 1 < width`.
-        let (_, b_last) =
-            unsafe { eval_column::<HAS_ALPHA>(aos, prev, stride_px, sample_rows, dy, x1 - 1) };
-        if is_bad_col(b_last) {
-            let limit = x1.saturating_sub(X_BLOCK_W).max(x0);
-            while x1 > limit {
-                // SAFETY: `x1 - 1 < width`.
-                let (_, b) = unsafe {
-                    eval_column::<HAS_ALPHA>(aos, prev, stride_px, sample_rows, dy, x1 - 1)
-                };
-                if !is_bad_col(b) {
-                    break;
-                }
-                x1 -= 1;
-            }
-        } else {
-            let mut best_x1 = x1;
-            let mut gap = 0usize;
-            for cx in x1..width {
-                // SAFETY: `cx < width`.
-                let (m, b) =
-                    unsafe { eval_column::<HAS_ALPHA>(aos, prev, stride_px, sample_rows, dy, cx) };
-                if is_bad_col(b) {
-                    break;
-                }
-                if is_clean_scroll_col(m, b) {
-                    best_x1 = cx + 1;
-                    gap = 0;
-                } else {
-                    gap += 1;
-                    if gap >= MAX_EDGE_GAP {
-                        break;
-                    }
-                }
-            }
-            x1 = best_x1;
-        }
-    }
-
-    if x1 <= x0 || (x1 - x0) < MIN_SCROLL_DIM as usize {
-        return None;
-    }
-
-    // Step 2c: vertical extent `[dst_y0, dst_y1)` across 8 evenly spaced
-    // columns inside `[x0, x1)`, with single-row refinement at both edges.
-    const Y_SAMPLE_COLS: usize = 8;
-    let span_w = x1 - x0;
-    let mut sample_cols = [0usize; Y_SAMPLE_COLS];
-    for (i, col) in sample_cols.iter_mut().enumerate() {
-        *col = x0 + ((i * 2 + 1) * span_w) / (Y_SAMPLE_COLS * 2);
-    }
-
-    for (i, slot) in seed_scores.iter_mut().enumerate() {
-        let dst_y = valid_y_start + i * y_coarse_step;
-        // SAFETY: `dst_y`, `dst_y - dy`, and `sample_cols` are in-bounds.
-        *slot = unsafe {
-            score_candidate_row::<HAS_ALPHA>(aos, prev, stride_px, &sample_cols, dy, dst_y).0
-        };
-    }
-    let (yi0, yi1) = kadane_best_range(seed_scores)?;
-    let mut dst_y0 = valid_y_start + yi0 * y_coarse_step;
-    let mut dst_y1 = (valid_y_start + yi1 * y_coarse_step).min(valid_y_end);
-
-    // Refine top edge `dst_y0` row-by-row, bridging matching blank line-spacing
-    // gaps (up to `MAX_EDGE_GAP` rows) until a mismatch or `valid_y_start`.
-    {
-        // SAFETY: `dst_y0`, `dst_y0 - dy`, and `sample_cols` are in-bounds.
-        let (s0, _) = unsafe {
-            score_candidate_row::<HAS_ALPHA>(aos, prev, stride_px, &sample_cols, dy, dst_y0)
-        };
-        if s0 < 0 {
-            let limit = (dst_y0 + y_coarse_step).min(dst_y1);
-            while dst_y0 < limit
-                && unsafe {
-                    score_candidate_row::<HAS_ALPHA>(aos, prev, stride_px, &sample_cols, dy, dst_y0)
-                        .0
-                } < 0
-            {
-                dst_y0 += 1;
-            }
-        } else {
-            let mut best_y0 = dst_y0;
-            let mut gap = 0usize;
-            for cy in (valid_y_start..dst_y0).rev() {
-                // SAFETY: `cy`, `cy - dy`, and `sample_cols` are in-bounds.
-                let (s, strong) = unsafe {
-                    score_candidate_row::<HAS_ALPHA>(aos, prev, stride_px, &sample_cols, dy, cy)
-                };
-                if s < 0 {
-                    break;
-                }
-                if strong {
-                    best_y0 = cy;
-                    gap = 0;
-                } else {
-                    gap += 1;
-                    if gap >= MAX_EDGE_GAP {
-                        break;
-                    }
-                }
-            }
-            dst_y0 = best_y0;
-        }
-    }
-
-    // Refine bottom edge `dst_y1` row-by-row.
-    if dst_y1 > dst_y0 {
-        // SAFETY: `dst_y1 - 1`, `dst_y1 - 1 - dy`, and `sample_cols` are in-bounds.
-        let (s_last, _) = unsafe {
-            score_candidate_row::<HAS_ALPHA>(aos, prev, stride_px, &sample_cols, dy, dst_y1 - 1)
-        };
-        if s_last < 0 {
-            let limit = dst_y1.saturating_sub(y_coarse_step).max(dst_y0);
-            while dst_y1 > limit
-                && unsafe {
-                    score_candidate_row::<HAS_ALPHA>(
-                        aos,
-                        prev,
-                        stride_px,
-                        &sample_cols,
-                        dy,
-                        dst_y1 - 1,
-                    )
-                    .0
-                } < 0
-            {
-                dst_y1 -= 1;
-            }
-        } else {
-            let mut best_y1 = dst_y1;
-            let mut gap = 0usize;
-            for cy in dst_y1..valid_y_end {
-                // SAFETY: `cy`, `cy - dy`, and `sample_cols` are in-bounds.
-                let (s, strong) = unsafe {
-                    score_candidate_row::<HAS_ALPHA>(aos, prev, stride_px, &sample_cols, dy, cy)
-                };
-                if s < 0 {
-                    break;
-                }
-                if strong {
-                    best_y1 = cy + 1;
-                    gap = 0;
-                } else {
-                    gap += 1;
-                    if gap >= MAX_EDGE_GAP {
-                        break;
-                    }
-                }
-            }
-            dst_y1 = best_y1;
-        }
-    }
-
-    if dst_y1 <= dst_y0 {
-        return None;
-    }
-    let copy_h = dst_y1 - dst_y0;
-    let scroll_h = copy_h + shift;
-    let scroll_w = x1 - x0;
-    let copy_area = scroll_w as u64 * copy_h as u64;
-    if copy_h < MIN_SCROLL_COPY_H as usize
-        || scroll_h < MIN_SCROLL_DIM as usize
-        || copy_area < MIN_SCROLL_COPY_AREA
-    {
-        return None;
-    }
-
-    // Step 2d: 16x16 2D grid verification and profitability gate.
-    const VERIFY_N: usize = 16;
-    let mut n_match_scroll = 0usize;
-    let mut n_strict_win = 0usize;
-    let mut n_regression = 0usize;
-    let total_verify = VERIFY_N * VERIFY_N;
-    for gy in 0..VERIFY_N {
-        let dst_y = dst_y0 + ((gy * 2 + 1) * copy_h) / (VERIFY_N * 2);
-        let src_y = (dst_y as isize - dy as isize) as usize;
-        for gx in 0..VERIFY_N {
-            let x = x0 + ((gx * 2 + 1) * scroll_w) / (VERIFY_N * 2);
-            // SAFETY: `(dst_y, x)` and `(src_y, x)` are in-bounds.
-            let c = unsafe { read_curr_px::<HAS_ALPHA>(aos, stride_px, dst_y, x) };
-            let ps = read_prev_px::<HAS_ALPHA>(prev, stride_px, src_y, x);
-            let p0 = read_prev_px::<HAS_ALPHA>(prev, stride_px, dst_y, x);
-            let eq_scroll = c == ps;
-            let eq_static = c == p0;
-            if eq_scroll {
-                n_match_scroll += 1;
-                if !eq_static {
-                    n_strict_win += 1;
-                }
-            } else if eq_static {
-                n_regression += 1;
-            }
-        }
-    }
-
-    // Require >= 75% scroll match across the destination rect and strictly more
-    // than 2x as many fixed changed pixels as regressions.
-    if n_match_scroll * 100 < total_verify * 75 {
-        return None;
-    }
-    if n_strict_win < 2 || n_strict_win <= n_regression * 2 {
-        return None;
-    }
-
-    let sr_y = if dy < 0 { dst_y0 } else { dst_y0 - shift };
-    let sr = ScrollRect {
-        x: x0 as u32,
-        y: sr_y as u32,
-        width: scroll_w as u32,
-        height: scroll_h as u32,
-        dy,
-    };
-    Some((sr, copy_area))
+    let (i0, i1) = kadane_best_range(scores)?;
+    Some((
+        valid_y0 + i0 * y_step,
+        (valid_y0 + i1 * y_step).min(valid_y1),
+    ))
 }
 
-/// Phase 1b: 7-row burst ruler sampling on `curr` against every 7th `prev` row,
-/// split out of Tier 0 so unchanged frames never allocate the 4 KiB
-/// [`RowHashTable`] / [`VoteTable`] stack frame or execute stack probes.
+/// Unified Stage 1 (vertical `dx == 0, dy != 0`): stateless SIMD 7-row burst
+/// ruler for both round 0 and disjoint multi-pane vertical follow-up rounds.
+/// Returns `true` on dominant vertical scroll (`>= 65%` band footprint).
+///
+/// # Safety
+/// Same invariants as [`detect_copy_rects_after_tier0_with`].
+#[inline(always)]
+unsafe fn stage1_vertical<K: RowKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    view: FrameView<'_>,
+    band_y0: usize,
+    band_y1: usize,
+    grid: &Tier0Grid,
+    out: &mut Vec<CopyRect>,
+    excluded: &mut ExcludedRects,
+) -> bool {
+    let (curr_base, prev_base) = (view.aos.ptr(), view.prev.as_ptr());
+    let (band_h, n_strips, step_y) = (
+        band_y1 - band_y0,
+        grid.n_strips as usize,
+        grid.step_y as usize,
+    );
+    let mut slot_buf = [0u32; 256];
+
+    while out.len() < MAX_COPY_RECTS {
+        let is_round0 = excluded.is_empty();
+        let (mut s_rows, mut s_nu) = ([0u16; MAX_STRIPS], [0u16; MAX_STRIPS]);
+        let (mut s_min_y, mut s_max_y) = ([usize::MAX; MAX_STRIPS], [0usize; MAX_STRIPS]);
+        grid.for_each_active(false, excluded, |_, ry, si, is_nu| {
+            s_rows[si] += 1;
+            s_nu[si] += u16::from(is_nu);
+            s_min_y[si] = s_min_y[si].min(ry);
+            s_max_y[si] = s_max_y[si].max(ry);
+        });
+        let Some((first_si, second_si)) = pick_two_strips(
+            &s_rows,
+            &s_nu,
+            n_strips,
+            if is_round0 { 1 } else { 2 },
+            !is_round0,
+        ) else {
+            break;
+        };
+
+        let mut found: Option<CopyRect> = None;
+        for (attempt, si_opt) in [Some(first_si), second_si].into_iter().enumerate() {
+            let Some(si) = si_opt else {
+                break;
+            };
+            let sx = strip_x(si);
+            let mut win_y0 = s_min_y[si].saturating_sub(step_y).max(band_y0);
+            let mut win_y1 = (s_max_y[si] + step_y + 1).min(band_y1);
+            if win_y1 - win_y0 < MIN_COPY_DIM as usize {
+                let def = MIN_COPY_DIM as usize - (win_y1 - win_y0);
+                win_y0 = win_y0.saturating_sub(def / 2).max(band_y0);
+                win_y1 = (win_y0 + MIN_COPY_DIM as usize).min(band_y1);
+                win_y0 = win_y1.saturating_sub(MIN_COPY_DIM as usize).max(band_y0);
+            }
+
+            let anchor_step = ((win_y1 - win_y0) / MAX_ANCHORS).max(PREV_STEP);
+            let mut table = SlotTable::new(&mut slot_buf);
+            let (mut curr_min_y, mut curr_max_y, mut ay, mut n_anc) =
+                (usize::MAX, 0usize, win_y0, 0usize);
+            while ay + PREV_STEP <= win_y1 && n_anc < MAX_ANCHORS {
+                for ry in ay..ay + PREV_STEP {
+                    if !is_round0 && excluded.contains_pt(sx, ry) {
+                        continue;
+                    }
+                    let off = ry * view.stride_px + sx;
+                    // SAFETY: `ry < band_y1 <= height` and `sx + STRIP_W <= width`.
+                    let (changed, hash_opt) = unsafe {
+                        kernel.probe_curr_strip_hash::<HAS_ALPHA>(
+                            curr_base.add(off),
+                            prev_base.add(off),
+                        )
+                    };
+                    if changed {
+                        curr_min_y = curr_min_y.min(ry);
+                        curr_max_y = curr_max_y.max(ry);
+                        if let Some(h) = hash_opt
+                            && ry - band_y0 < SLOT_DUP as usize
+                        {
+                            table.insert(h, (ry - band_y0) as u16);
+                        }
+                    }
+                }
+                ay += anchor_step;
+                n_anc += 1;
+            }
+            if table.unique_count < MIN_VOTES as usize
+                || (is_round0
+                    && curr_max_y.saturating_sub(curr_min_y) + 1 < MIN_COPY_EXTENT as usize)
+            {
+                continue;
+            }
+
+            let mut votes = DeltaVotes::new();
+            let mut yp = band_y0;
+            while yp < band_y1 {
+                if is_round0 || !excluded.contains_pt(sx, yp) {
+                    // SAFETY: `yp < band_y1 <= height` and `sx + STRIP_W <= width`.
+                    if let Some(h) = unsafe {
+                        kernel.hash_prev_strip_non_uniform::<HAS_ALPHA>(
+                            prev_base.add(yp * view.stride_px + sx),
+                        )
+                    } && let Some(y_off) = table.lookup_unique(h)
+                    {
+                        let yc = band_y0 + usize::from(y_off);
+                        let dy = yc as i32 - yp as i32;
+                        if dy != 0 {
+                            votes.record(0, dy, sx as u32, yc as u32);
+                        }
+                    }
+                }
+                yp += PREV_STEP;
+            }
+
+            let (top, n_top) = votes.top_two(MIN_VOTES);
+            if is_round0 {
+                for cand in &top[..n_top] {
+                    // SAFETY: Band bounds and `sx + STRIP_W <= width` verified above.
+                    if let Some(seed) = unsafe {
+                        simd_vertical_seed::<K, HAS_ALPHA>(
+                            kernel,
+                            view.aos,
+                            view.prev,
+                            view.stride_px,
+                            band_y0,
+                            band_y1,
+                            sx,
+                            cand.dy,
+                        )
+                    } && let Some(cr) = unsafe {
+                        expand_and_verify_copy_rect(
+                            view,
+                            band_y0,
+                            band_y1,
+                            sx,
+                            cand.seed_y as usize,
+                            0,
+                            cand.dy,
+                            excluded,
+                            Some(seed),
+                        )
+                    } && found.is_none_or(|b| cr.area() > b.area())
+                    {
+                        found = Some(cr);
+                    }
+                }
+            } else if let Some(cr) =
+                // SAFETY: Band bounds verified by caller.
+                unsafe {
+                    expand_best_votes(view, band_y0, band_y1, &top[..n_top], false, excluded)
+                }
+                && found.is_none_or(|b| cr.area() > b.area())
+            {
+                found = Some(cr);
+            }
+            if found.is_some() || (attempt == 0 && n_top > 0 && top[0].votes >= MIN_VOTES * 2) {
+                break;
+            }
+        }
+
+        if let Some(cr) = found {
+            let fp = cr.footprint();
+            excluded.push(fp);
+            out.push(cr);
+            if is_dominant_footprint(fp, view.width, band_h) {
+                return true;
+            }
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Lean stateless Stage 2: single-row 1D horizontal ruler (`256`-entry `1 KiB`
+/// L1-hot table, `<= 4` centered anchors, `<= 2 us` on misses) confirming on
+/// other rows (`wide_confirm_2d` + expand) only when a candidate `dx` hits.
+///
+/// # Safety
+/// `view` must cover `band_y1 * view.stride_px` pixels with `view.width <= view.stride_px`.
+#[inline(never)]
+unsafe fn stage2_horizontal(
+    view: FrameView<'_>,
+    band_y0: usize,
+    band_y1: usize,
+    grid: &Tier0Grid,
+    out: &mut Vec<CopyRect>,
+    excluded: &mut ExcludedRects,
+) -> bool {
+    const H_W: usize = 8;
+    const MAX_H_ANCHORS: usize = 4;
+
+    let (curr_base, prev_base, mask64) = (view.aos.ptr(), view.prev.as_ptr(), view.mask64());
+    let (band_h, n_strips) = (band_y1 - band_y0, grid.n_strips as usize);
+    let mut slot_buf = [0u32; 256];
+
+    while out.len() < MAX_COPY_RECTS {
+        let mut row_counts = [0u32; MAX_TIER0_ROWS];
+        let (mut min_si, mut max_si) = (n_strips, 0usize);
+        grid.for_each_active(true, excluded, |ri, _, si, _| {
+            row_counts[ri] += 1;
+            min_si = min_si.min(si);
+            max_si = max_si.max(si);
+        });
+        let counts = &row_counts[..grid.n_rows as usize];
+        if counts.iter().filter(|&&c| c > 0).count() < 2 {
+            break;
+        }
+        let act_x0 = strip_x(min_si).saturating_sub(STRIP_STEP_X);
+        let act_x1 = (strip_x(max_si) + STRIP_W + STRIP_STEP_X).min(view.width);
+        let span_x = act_x1.saturating_sub(act_x0);
+        // `h_step = 23` (coprime to 16) keeps `<= 92` anchor inserts at 4K (`<= 192` at 8K) in 256 slots.
+        let h_step = 23usize.max(span_x / 180).min(48);
+        let aspan = h_step + H_W - 1;
+        if span_x < (MIN_COPY_DIM as usize).max(aspan) {
+            break;
+        }
+
+        // Richest active row, tie-broken toward vertical midpoint (avoids top navbars).
+        let mid_ri = counts.len() / 2;
+        let ry = counts
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c > 0)
+            .max_by_key(|&(ri, &c)| (c, usize::MAX - ri.abs_diff(mid_ri)))
+            .map_or(grid.row_y(mid_ri), |(ri, _)| grid.row_y(ri));
+
+        let row_off = ry * view.stride_px;
+        // SAFETY: `ry < band_y1 <= height`.
+        let (crow, prow) = unsafe { (curr_base.add(row_off), prev_base.add(row_off)) };
+
+        // Index `<= 4` changed `curr` anchors (`<= 92` inserts in 256 slots, `<= 8` cache
+        // lines) before scanning `prev` at `h_step` so unchanged anchors exit early without
+        // touching the full `prev` row and table load factor stays `<= 36%`.
+        let mut table = SlotTable::new(&mut slot_buf);
+        let avail = span_x - aspan;
+        let has_excl = !excluded.is_empty();
+        for ai in 0..MAX_H_ANCHORS {
+            let ax = act_x0 + ((ai * 2 + 1) * avail) / (MAX_H_ANCHORS * 2);
+            if (has_excl && excluded.contains_pt(ax, ry))
+                || !(0..aspan)
+                    .step_by(4)
+                    // SAFETY: `ax + k < act_x1 <= view.width`.
+                    .any(|k| unsafe {
+                        view.curr_px(ry, ax + k) != view.prev_px_unchecked(ry, ax + k)
+                    })
+            {
+                continue;
+            }
+            for s in 0..h_step {
+                let xc = ax + s;
+                if xc - act_x0 < SLOT_DUP as usize
+                    && (!has_excl || !excluded.contains_pt(xc, ry))
+                    // SAFETY: `xc + H_W <= act_x1 <= view.width`.
+                    && let Some(hv) = unsafe { hash_8px_ptr(crow.add(xc), mask64) }
+                {
+                    table.insert(hv, (xc - act_x0) as u16);
+                }
+            }
+        }
+        if table.unique_count < 2 {
+            break;
+        }
+
+        let mut votes = DeltaVotes::new();
+        let mut xp = act_x0;
+        while xp + H_W <= act_x1 {
+            if xp + 8 * h_step + H_W <= act_x1 {
+                // SAFETY: Hint-only prefetch within the same row.
+                prefetch_read_t0(unsafe { prow.add(xp + 8 * h_step) });
+            }
+            if (!has_excl || !excluded.contains_pt(xp, ry))
+                // SAFETY: `xp + H_W <= view.width`.
+                && let Some(hv) = unsafe { hash_8px_ptr(prow.add(xp), mask64) }
+                && let Some(xc_off) = table.lookup_unique(hv)
+            {
+                let xc = act_x0 + usize::from(xc_off);
+                let dx = xc as i32 - xp as i32;
+                if dx != 0 {
+                    votes.record(dx, 0, xc as u32, ry as u32);
+                }
+            }
+            xp += h_step;
+        }
+
+        let (top, n_top) = votes.top_two(2);
+        // SAFETY: Band bounds verified by caller.
+        if let Some(cr) =
+            unsafe { expand_best_votes(view, band_y0, band_y1, &top[..n_top], true, excluded) }
+        {
+            let fp = cr.footprint();
+            excluded.push(fp);
+            out.push(cr);
+            if is_dominant_footprint(fp, view.width, band_h) {
+                return true;
+            }
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Hint-gated Stage 3: compact single-table L1d-resident 2D ruler (`2048`-slot
+/// `8 KiB` table) for diagonal pans and dragged floating panels (`dx != 0, dy != 0`)
+/// when an advisory pointer/axis [`TranslationHint`] is present.
+///
+/// # Safety
+/// `view` must cover `band_y1 * view.stride_px` pixels with `view.width <= view.stride_px`.
+#[inline(never)]
+unsafe fn stage3_2d(
+    view: FrameView<'_>,
+    band_y0: usize,
+    band_y1: usize,
+    grid: &Tier0Grid,
+    hint: TranslationHint,
+    out: &mut Vec<CopyRect>,
+    excluded: &mut ExcludedRects,
+) {
+    const H_W: usize = 8;
+    const FALLBACK_DY: usize = 9;
+    const SEARCH_RX: usize = 512;
+    const SEARCH_RY: usize = 384;
+
+    let (n_rows, n_strips) = (grid.n_rows as usize, grid.n_strips as usize);
+    if out.len() >= MAX_COPY_RECTS || n_rows == 0 {
+        return;
+    }
+
+    let mut nu_cells = [(0u32, 0u32); 128];
+    let (mut n_nu, mut rem_changed) = (0usize, 0usize);
+    let (mut min_si, mut max_si, mut min_ri, mut max_ri) = (n_strips, 0usize, n_rows, 0usize);
+    grid.for_each_active(false, excluded, |ri, ry, si, is_nu| {
+        rem_changed += 1;
+        min_si = min_si.min(si);
+        max_si = max_si.max(si);
+        min_ri = min_ri.min(ri);
+        max_ri = max_ri.max(ri);
+        if is_nu && n_nu < nu_cells.len() {
+            nu_cells[n_nu] = (strip_x(si) as u32, ry as u32);
+            n_nu += 1;
+        }
+    });
+    if n_nu < 2 {
+        return;
+    }
+
+    let bbox_x0 = strip_x(min_si).saturating_sub(STRIP_STEP_X);
+    let bbox_x1 = (strip_x(max_si) + STRIP_W + STRIP_STEP_X).min(view.width);
+    let bbox_y0 = grid
+        .row_y(min_ri)
+        .saturating_sub(grid.step_y as usize)
+        .max(band_y0);
+    let bbox_y1 = (grid.row_y(max_ri) + grid.step_y as usize).min(band_y1);
+    let (bbox_w, bbox_h) = (
+        bbox_x1.saturating_sub(bbox_x0),
+        bbox_y1.saturating_sub(bbox_y0),
+    );
+    if bbox_w < MIN_COPY_DIM as usize || bbox_h < MIN_COPY_DIM as usize {
+        return;
+    }
+
+    let mid_changed =
+        (grid.row_changed_mask[(min_ri + max_ri) / 2] & (1u32 << ((min_si + max_si) / 2))) != 0;
+    let is_compact = rem_changed * 100 >= (n_rows * n_strips).max(1) * 50 || mid_changed;
+    let (sx, sy, n_want) = if is_compact {
+        (36usize, 36usize, 1usize)
+    } else {
+        (28, 24, 2)
+    };
+
+    let dist = |a: (usize, usize), b: (usize, usize)| a.0.abs_diff(b.0) + a.1.abs_diff(b.1);
+    let target = hint
+        .focus_px
+        .filter(|&(x, y)| {
+            (x as usize) < view.width && (y as usize) >= band_y0 && (y as usize) < band_y1
+        })
+        .map_or((bbox_x0 + bbox_w / 2, bbox_y0 + bbox_h / 2), |(x, y)| {
+            (x as usize, y as usize)
+        });
+    let mut best_p0 = (nu_cells[0].0 as usize, nu_cells[0].1 as usize);
+    let mut best_key = (0usize, 0usize);
+    for &(cxu, cyu) in &nu_cells[..n_nu] {
+        let (cx, cy) = (cxu as usize, cyu as usize);
+        if is_compact
+            && n_nu >= 6
+            && (cx < bbox_x0 + bbox_w / 5
+                || cx > bbox_x1 - bbox_w / 5
+                || cy < bbox_y0 + bbox_h / 5
+                || cy > bbox_y1 - bbox_h / 5)
+        {
+            continue;
+        }
+        let (x0, x1) = (cx.saturating_sub(24), (cx + 24).min(view.width - 1));
+        // SAFETY: `cy` in `[band_y0, band_y1)` and `x0 <= x1 < view.width`.
+        let mut prev_p = unsafe { view.curr_px(cy, x0) };
+        let transitions = (x0 + 4..=x1).step_by(4).fold(0usize, |acc, x| {
+            let p = unsafe { view.curr_px(cy, x) };
+            acc + usize::from(std::mem::replace(&mut prev_p, p) != p)
+        });
+        let key = (transitions.min(4), usize::MAX - dist((cx, cy), target));
+        if key > best_key {
+            best_key = key;
+            best_p0 = (cx, cy);
+        }
+    }
+    let mut picked = [best_p0, best_p0];
+    let mut n_picked = 1usize;
+    if n_want == 2
+        && let Some(&(fx, fy)) = nu_cells[..n_nu]
+            .iter()
+            .max_by_key(|&&(cx, cy)| dist((cx as usize, cy as usize), best_p0))
+        && dist((fx as usize, fy as usize), best_p0) >= sx + sy
+    {
+        picked[1] = (fx as usize, fy as usize);
+        n_picked = 2;
+    }
+
+    let mut slot_buf = [0u32; 2048];
+    let mut table = SlotTable::new(&mut slot_buf);
+    let (patch_stride, mask64) = (sx * sy, view.mask64());
+    let mut patch_origins = [(0usize, 0usize); 2];
+    let (curr_base, prev_base) = (view.aos.ptr(), view.prev.as_ptr());
+    for (pi, &(cx, cy)) in picked[..n_picked].iter().enumerate() {
+        let ax = cx
+            .saturating_sub(sx / 2)
+            .min(view.width.saturating_sub(sx + H_W));
+        let ay = cy
+            .saturating_sub(sy / 2)
+            .max(band_y0)
+            .min(band_y1.saturating_sub(sy));
+        patch_origins[pi] = (ax, ay);
+        if ax + sx + H_W > view.width || ay + sy > band_y1 {
+            continue;
+        }
+        for ly in 0..sy {
+            // SAFETY: `ay + ly < band_y1 <= height` and `ax + sx + H_W <= view.width`.
+            let crow = unsafe { curr_base.add((ay + ly) * view.stride_px + ax) };
+            let row_id = pi * patch_stride + ly * sx;
+            for lx in 0..sx {
+                // SAFETY: `ax + lx + H_W <= view.width`.
+                if let Some(hv) = unsafe { hash_8px_ptr(crow.add(lx), mask64) } {
+                    table.insert(hv, (row_id + lx) as u16);
+                }
+            }
+        }
+    }
+    if table.unique_count < 8 {
+        return;
+    }
+
+    let (scan_x0, scan_x1, scan_y0, scan_y1) = if is_compact {
+        (
+            bbox_x0.max(best_p0.0.saturating_sub(SEARCH_RX)),
+            bbox_x1.min(best_p0.0 + SEARCH_RX),
+            bbox_y0.max(best_p0.1.saturating_sub(SEARCH_RY)),
+            bbox_y1.min(best_p0.1 + SEARCH_RY),
+        )
+    } else {
+        (bbox_x0, bbox_x1, bbox_y0, bbox_y1)
+    };
+
+    let mut votes = DeltaVotes::new();
+    let mut yp = scan_y0;
+    while yp < scan_y1 {
+        // SAFETY: `yp < scan_y1 <= band_y1 <= height`.
+        let prow = unsafe { prev_base.add(yp * view.stride_px) };
+        let fb_y = yp + FALLBACK_DY;
+        let prow_fb = (fb_y < scan_y1).then(|| unsafe { prev_base.add(fb_y * view.stride_px) });
+        let mut xp = scan_x0;
+        while xp + H_W <= scan_x1 {
+            if xp + 8 * sx + H_W <= scan_x1 {
+                // SAFETY: Hint-only prefetch within the same row.
+                prefetch_read_t0(unsafe { prow.add(xp + 8 * sx) });
+            }
+            // SAFETY: `xp + H_W <= scan_x1 <= view.width`.
+            let hit = match unsafe { hash_8px_ptr(prow.add(xp), mask64) }
+                .map(|h| table.lookup_status(h))
+            {
+                Some(Some(Some(id))) => Some((id, yp)),
+                Some(None) => None,
+                Some(Some(None)) | None => prow_fb.and_then(|fb| {
+                    unsafe { hash_8px_ptr(fb.add(xp), mask64) }
+                        .and_then(|h| table.lookup_unique(h))
+                        .map(|id| (id, fb_y))
+                }),
+            };
+            if let Some((id, probe_y)) = hit {
+                let (pi, rem) = (
+                    usize::from(id) / patch_stride,
+                    usize::from(id) % patch_stride,
+                );
+                let (xc, yc) = (
+                    patch_origins[pi].0 + rem % sx,
+                    patch_origins[pi].1 + rem / sx,
+                );
+                let (dx, dy) = (xc as i32 - xp as i32, yc as i32 - probe_y as i32);
+                // SAFETY: `(xc, yc)` and `(xp, probe_y)` lie inside band bounds.
+                if (dx != 0 || dy != 0)
+                    && unsafe { wide_confirm_2d(view, band_y0, band_y1, xc, yc, xp, probe_y) }
+                {
+                    votes.record(dx, dy, xc as u32, yc as u32);
+                }
+            }
+            xp += sx;
+        }
+        yp += sy;
+    }
+
+    let (top, n_top) = votes.top_two(1);
+    // SAFETY: Band bounds verified by caller.
+    if let Some(cr) =
+        unsafe { expand_best_votes(view, band_y0, band_y1, &top[..n_top], false, excluded) }
+    {
+        excluded.push(cr.footprint());
+        out.push(cr);
+    }
+}
+
+/// Non-generic Stages 2 + 3 handoff invoked after Stage 1 (emitted once in
+/// `.text` across all SIMD tiers and alpha modes).
+///
+/// # Safety
+/// `view` must cover `band_y1 * view.stride_px` pixels with `view.width <= view.stride_px`.
+#[inline(never)]
+unsafe fn detect_stages_2_and_3(
+    view: FrameView<'_>,
+    band_y0: usize,
+    band_y1: usize,
+    grid: &Tier0Grid,
+    hints: &FrameHints,
+    out: &mut Vec<CopyRect>,
+    excluded: &mut ExcludedRects,
+) {
+    if out.len() >= MAX_COPY_RECTS || count_remaining_nu(grid, excluded) < 2 {
+        return;
+    }
+    // Stage 2: lean stateless horizontal / sidebar detector (`<= 2 us` miss).
+    // SAFETY: Band bounds verified by caller.
+    let dominant = unsafe { stage2_horizontal(view, band_y0, band_y1, grid, out, excluded) };
+    if dominant || out.len() >= MAX_COPY_RECTS || count_remaining_nu(grid, excluded) < 2 {
+        return;
+    }
+    // Stage 3: 2D diagonal pans & dragged floating panels, gated on an advisory
+    // pointer/axis hint (`LastCopyRects` tracks frames 2..N statelessly).
+    if let Some(hint) = hints.translation {
+        // SAFETY: Band bounds verified by caller.
+        unsafe { stage3_2d(view, band_y0, band_y1, grid, hint, out, excluded) };
+    }
+}
+
+/// Out-of-line multi-stage detector invoked ONLY after Tier 0 detects at least
+/// one changed probe strip in `[band_y0, band_y1)`.
 ///
 /// # Safety
 /// `aos` and `prev` must be valid for `height * stride_px` pixels,
-/// `band_y1 <= height`, `width <= stride_px`, and `n_strips == strip_count(width)`.
+/// `band_y1 <= height`, `width <= stride_px`, and `grid.n_strips == strip_count(width)`.
 #[inline(always)]
-pub(super) unsafe fn detect_scroll_phase1b_with<K: RowKernel, const HAS_ALPHA: bool>(
+pub(super) unsafe fn detect_copy_rects_after_tier0_with<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     aos: BufferPointer<Vec4u8>,
     prev: &[Vec4u8],
@@ -1485,175 +2517,41 @@ pub(super) unsafe fn detect_scroll_phase1b_with<K: RowKernel, const HAS_ALPHA: b
     stride_px: usize,
     band_y0: usize,
     band_y1: usize,
-    n_strips: usize,
-    tier0_step_y: usize,
-    changed_rows: &[u16; MAX_STRIPS],
-    changed_non_uniform: &[u16; MAX_STRIPS],
-    min_y: &[u32; MAX_STRIPS],
-    max_y: &[u32; MAX_STRIPS],
-) -> Option<(ScrollRect, u64)> {
-    // Pick up to 2 best active strips, preferring horizontal separation >= 2
-    // strips for the second probe so a local overlay/animation doesn't hide a
-    // scrolling pane.
-    let strip_rank = |si: usize, rows: u16| -> (u16, u16) { (changed_non_uniform[si], rows) };
-    let mut best_si = None;
-    let mut best_rank = (0u16, 0u16);
-    for (si, &rows) in changed_rows[..n_strips].iter().enumerate() {
-        if rows == 0 {
-            continue;
-        }
-        let rank = strip_rank(si, rows);
-        if rank > best_rank {
-            best_rank = rank;
-            best_si = Some(si);
-        }
+    grid: &Tier0Grid,
+    hints: &FrameHints,
+    out: &mut Vec<CopyRect>,
+) {
+    let view = FrameView::new(aos, prev, width, stride_px, HAS_ALPHA);
+    let mut excluded = ExcludedRects::from_copy_rects(out);
+    // SAFETY: Band bounds and strip count verified by caller.
+    let dominant = unsafe {
+        stage1_vertical::<K, HAS_ALPHA>(kernel, view, band_y0, band_y1, grid, out, &mut excluded)
+    };
+    if !dominant {
+        // SAFETY: Band bounds verified by caller.
+        unsafe { detect_stages_2_and_3(view, band_y0, band_y1, grid, hints, out, &mut excluded) };
     }
-    let first_si = best_si?;
-
-    let mut second_si = None;
-    let mut second_rank = (0u16, 0u16);
-    for (si, &rows) in changed_rows[..n_strips].iter().enumerate() {
-        if rows == 0 || si.abs_diff(first_si) < 2 {
-            continue;
-        }
-        let rank = strip_rank(si, rows);
-        if rank > second_rank {
-            second_rank = rank;
-            second_si = Some(si);
-        }
-    }
-    if second_si.is_none() {
-        for (si, &rows) in changed_rows[..n_strips].iter().enumerate() {
-            if rows == 0 || si == first_si {
-                continue;
-            }
-            let rank = strip_rank(si, rows);
-            if rank > second_rank {
-                second_rank = rank;
-                second_si = Some(si);
-            }
-        }
-    }
-
-    let curr_base = aos.ptr();
-    let prev_base = prev.as_ptr();
-    let mut best_result: Option<(ScrollRect, u64)> = None;
-    let probe_order = [Some(first_si), second_si];
-    for (attempt, si_opt) in probe_order.into_iter().enumerate() {
-        let Some(si) = si_opt else {
-            break;
-        };
-        let sx = strip_x(si);
-
-        // Bound anchor placement to the strip's active vertical window (at
-        // least `MIN_SCROLL_DIM` tall) so small scrolling panes on large
-        // monitors still get dense anchor coverage.
-        let mut win_y0 = (min_y[si] as usize)
-            .saturating_sub(tier0_step_y)
-            .max(band_y0);
-        let mut win_y1 = ((max_y[si] as usize) + tier0_step_y + 1).min(band_y1);
-        if win_y1 - win_y0 < MIN_SCROLL_DIM as usize {
-            let deficit = MIN_SCROLL_DIM as usize - (win_y1 - win_y0);
-            let grow_up = deficit / 2;
-            win_y0 = win_y0.saturating_sub(grow_up).max(band_y0);
-            win_y1 = (win_y0 + MIN_SCROLL_DIM as usize).min(band_y1);
-            win_y0 = win_y1.saturating_sub(MIN_SCROLL_DIM as usize).max(band_y0);
-        }
-
-        let win_h = win_y1 - win_y0;
-        let anchor_step = (win_h / MAX_ANCHORS).max(PREV_STEP);
-        let mut table = RowHashTable::new();
-        let mut curr_min_y = usize::MAX;
-        let mut curr_max_y = 0usize;
-        let mut anchor_y = win_y0;
-        let mut n_anchors = 0usize;
-        while anchor_y + PREV_STEP <= win_y1 && n_anchors < MAX_ANCHORS {
-            for ry in anchor_y..anchor_y + PREV_STEP {
-                let off = ry * stride_px + sx;
-                // SAFETY: `ry < win_y1 <= band_y1 <= height` and `sx + STRIP_W <= width <= stride_px`.
-                let (changed, hash_opt) = unsafe {
-                    kernel
-                        .probe_curr_strip_hash::<HAS_ALPHA>(curr_base.add(off), prev_base.add(off))
-                };
-                if changed {
-                    curr_min_y = curr_min_y.min(ry);
-                    curr_max_y = curr_max_y.max(ry);
-                    if let Some(h) = hash_opt {
-                        table.insert(h, ry as u32);
-                    }
-                }
-            }
-            anchor_y += anchor_step;
-            n_anchors += 1;
-        }
-        if table.unique_count < MIN_VOTES as usize
-            || curr_max_y.saturating_sub(curr_min_y) + 1 < MIN_SCROLL_COPY_H as usize
-        {
-            continue;
-        }
-
-        let mut votes = VoteTable::new();
-        let mut yp = band_y0;
-        while yp < band_y1 {
-            // SAFETY: `yp < band_y1 <= height` and `sx + STRIP_W <= width <= stride_px`.
-            if let Some(h) = unsafe {
-                kernel.hash_prev_strip_non_uniform::<HAS_ALPHA>(prev_base.add(yp * stride_px + sx))
-            } && let Some(yc) = table.lookup_unique(h)
-            {
-                let dy = yc as i32 - yp as i32;
-                if dy != 0 {
-                    votes.record(dy);
-                }
-            }
-            yp += PREV_STEP;
-        }
-
-        let (top, n_top) = votes.top_two();
-        for cand in &top[..n_top] {
-            // SAFETY: Band bounds and `sx + STRIP_W <= width` were verified above.
-            if let Some((sr, area)) = unsafe {
-                kernel.expand_and_verify_scroll_candidate::<HAS_ALPHA>(
-                    aos, prev, width, stride_px, band_y0, band_y1, sx, cand.dy,
-                )
-            } && best_result.is_none_or(|(_, best_area)| area > best_area)
-            {
-                best_result = Some((sr, area));
-            }
-        }
-
-        if best_result.is_some() || (attempt == 0 && n_top > 0 && top[0].votes >= MIN_VOTES * 2) {
-            break;
-        }
-    }
-
-    best_result
 }
 
-/// Combined outcome of vertical scroll detection and Tier-0 coarse dirty-band
-/// activity probing (zero extra memory reads).
-#[derive(Debug, Copy, Clone, Default)]
-pub(super) struct ScrollDetectOutcome {
-    pub(super) scroll_rect: Option<ScrollRect>,
+/// Combined outcome of 2D copy-rect detection and Tier-0 coarse dirty-band
+/// activity probing.
+#[derive(Debug, Clone, Default)]
+pub(super) struct CopyRectDetectOutcome {
+    pub(super) copy_rects: Vec<CopyRect>,
     /// Bit `qy` (`0..64`) is set when at least `2` Tier-0 probe strips on a
-    /// probed row inside `128`-row grid band `qy` changed relative to
-    /// `prev_shadow`. Because `STRIP_STEP_X = 240 > SUBTILE_W = 128`, two
-    /// changed strips span `>= 256` px across distinct quadrants, signaling
-    /// Phase A to skip hash-screening on band `qy` and run `diff_and_update`
-    /// directly without affecting local `< 240` px edits (typing, cursors).
+    /// probed row inside `128`-row grid band `qy` changed relative to `prev_shadow`.
     pub(super) dense_dirty_bands: u64,
 }
 
-/// Detects the dominant vertical [`ScrollRect`] within a single contiguous
-/// band `[band_y0, band_y1)`, keeping the Tier-0 clean-frame fast path tiny and
-/// stack-probe-free before handing off to [`RowKernel::detect_scroll_phase1b`].
-/// Also returns a `u64` bitmask of `128`-row grid bands where Tier-0 already
-/// observed dense horizontal changes.
+/// Detects profitable 2D [`CopyRect`]s within `[band_y0, band_y1)`, keeping the
+/// Tier-0 clean-frame fast path compact (`272 B` grid, zero stack probes) before
+/// handing off to [`RowKernel::detect_copy_rects_after_tier0`].
 ///
 /// # Safety
 /// `aos` and `prev` must be valid for `height * stride_px` pixels,
 /// `band_y1 <= height`, and `width <= stride_px`.
 #[inline(always)]
-pub(super) unsafe fn detect_scroll_in_band_with<K: RowKernel, const HAS_ALPHA: bool>(
+pub(super) unsafe fn detect_copy_rects_in_band_with<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     aos: BufferPointer<Vec4u8>,
     prev: &[Vec4u8],
@@ -1661,189 +2559,524 @@ pub(super) unsafe fn detect_scroll_in_band_with<K: RowKernel, const HAS_ALPHA: b
     stride_px: usize,
     band_y0: usize,
     band_y1: usize,
-) -> (Option<(ScrollRect, u64)>, u64) {
+    hints: &FrameHints,
+    out: &mut Vec<CopyRect>,
+) -> u64 {
     let band_h = band_y1.saturating_sub(band_y0);
-    if width < MIN_SCROLL_DIM as usize || band_h < MIN_SCROLL_DIM as usize {
-        return (None, 0);
-    }
-
     let n_strips = strip_count(width);
-    if n_strips == 0 {
-        return (None, 0);
+    if band_h < MIN_COPY_DIM as usize || n_strips == 0 {
+        return 0;
     }
 
-    // Tier 0: zero-hash coarse SIMD activity grid (72 probes on 1080p, 352 on 4K).
-    let tier0_step_y = (band_h / 4).clamp(32, TIER0_MAX_STEP_Y);
-    const DENSE_STRIP_THRESHOLD: usize = 2;
-    let mut changed_rows = [0u16; MAX_STRIPS];
-    let mut changed_non_uniform = [0u16; MAX_STRIPS];
-    let mut min_y = [0u32; MAX_STRIPS];
-    let mut max_y = [0u32; MAX_STRIPS];
-    let mut any_changed = false;
-    let mut dense_dirty_bands = 0u64;
+    let tier0_step_y = (band_h / 4)
+        .clamp(32, TIER0_MAX_STEP_Y)
+        .max(band_h.div_ceil(MAX_TIER0_ROWS));
+    const DENSE_STRIP_THRESHOLD: u32 = 2;
+    let mut grid = Tier0Grid {
+        n_strips: n_strips as u32,
+        n_rows: 0,
+        step_y: tier0_step_y as u32,
+        band_y0: band_y0 as u32,
+        row_changed_mask: [0; MAX_TIER0_ROWS],
+        row_nu_mask: [0; MAX_TIER0_ROWS],
+    };
+    let (mut any_changed, mut dense_dirty_bands) = (false, 0u64);
+    let (curr_base, prev_base) = (aos.ptr(), prev.as_ptr());
 
-    let curr_base = aos.ptr();
-    let prev_base = prev.as_ptr();
     let mut ry = band_y0 + tier0_step_y / 2;
     while ry < band_y1 {
         let row_start = ry * stride_px + STRIP_START_X;
-        let ry_u32 = ry as u32;
-        // SAFETY: `ry < band_y1 <= height` and `strip_x(n_strips - 1) + STRIP_W <= width <= stride_px`.
-        let row_curr = unsafe { curr_base.add(row_start) };
-        let row_prev = unsafe { prev_base.add(row_start) };
-        let mut row_dirty = 0usize;
+        // SAFETY: `ry < band_y1 <= height` and `strip_x(n_strips - 1) + STRIP_W <= width`.
+        let (row_curr, row_prev) = unsafe { (curr_base.add(row_start), prev_base.add(row_start)) };
+        let (mut row_cm, mut row_nm) = (0u32, 0u32);
         for si in 0..n_strips {
             let off_x = si * STRIP_STEP_X;
-            // SAFETY: `STRIP_START_X + off_x + STRIP_W <= width <= stride_px`, so both
-            // offset pointers and their 16-pixel windows are strictly in-bounds on row `ry`.
+            // SAFETY: `STRIP_START_X + off_x + STRIP_W <= width <= stride_px`.
             if let Some(non_uniform) = unsafe {
                 kernel.probe_strip_activity::<HAS_ALPHA>(row_curr.add(off_x), row_prev.add(off_x))
             } {
-                any_changed = true;
-                row_dirty += 1;
-                let prev_rows = changed_rows[si];
-                changed_rows[si] = prev_rows + 1;
+                let bit = 1u32 << si;
+                row_cm |= bit;
                 if non_uniform {
-                    changed_non_uniform[si] += 1;
+                    row_nm |= bit;
                 }
-                if prev_rows == 0 {
-                    min_y[si] = ry_u32;
-                }
-                max_y[si] = ry_u32;
             }
         }
-        if row_dirty >= DENSE_STRIP_THRESHOLD {
-            let qy = ry / SUBTILE_H;
-            if qy < 64 {
-                dense_dirty_bands |= 1u64 << qy;
+        let ri = grid.n_rows as usize;
+        if ri < MAX_TIER0_ROWS {
+            grid.row_changed_mask[ri] = row_cm;
+            grid.row_nu_mask[ri] = row_nm;
+            grid.n_rows = (ri + 1) as u32;
+        }
+        if row_cm != 0 {
+            any_changed = true;
+            if row_cm.count_ones() >= DENSE_STRIP_THRESHOLD {
+                let qy = ry / SUBTILE_H;
+                if qy < 64 {
+                    dense_dirty_bands |= 1u64 << qy;
+                }
             }
         }
         ry += tier0_step_y;
     }
     if !any_changed {
-        return (None, 0);
+        return 0;
     }
 
     // SAFETY: Band bounds and `n_strips == strip_count(width)` were verified above.
-    let cand = unsafe {
-        kernel.detect_scroll_phase1b::<HAS_ALPHA>(
-            aos,
-            prev,
-            width,
-            stride_px,
-            band_y0,
-            band_y1,
-            n_strips,
-            tier0_step_y,
-            &changed_rows,
-            &changed_non_uniform,
-            &min_y,
-            &max_y,
-        )
-    };
-    (cand, dense_dirty_bands)
+    unsafe {
+        kernel.detect_copy_rects_after_tier0::<HAS_ALPHA>(
+            aos, prev, width, stride_px, band_y0, band_y1, &grid, hints, out,
+        );
+    }
+    dense_dirty_bands
 }
 
-/// Detects a profitable vertical scroll blit and coarse dense-dirty band mask
-/// using an explicit SIMD `tier`.
-pub(super) fn detect_scroll_and_activity_with_tier(
+#[inline]
+fn containing_band(active_bands: &[RowBand], y0: u32, y1: u32) -> Option<(usize, usize)> {
+    active_bands
+        .iter()
+        .find(|b| y0 >= b.y0 && y1 <= b.y1)
+        .map(|b| (b.y0 as usize, b.y1 as usize))
+}
+
+/// Returns `true` when `footprints` already explain the frame (covering
+/// `>= 65%` of frame area or leaving `< 2` changed points on a sparse 4x4 grid
+/// outside `footprints`), allowing Fast-path 0 to skip general search.
+///
+/// # Safety
+/// `active_bands` must lie strictly inside `0..height` of `view`.
+#[inline]
+unsafe fn footprints_explain_frame(
+    view: FrameView<'_>,
+    height: usize,
+    active_bands: &[RowBand],
+    footprints: &ExcludedRects,
+) -> bool {
+    let covered: u64 = footprints
+        .as_slice()
+        .iter()
+        .map(|r| u64::from(r.w) * u64::from(r.h))
+        .sum();
+    if covered * 100 >= (view.width as u64 * height as u64) * 65 {
+        return true;
+    }
+    let mut changed = 0usize;
+    for b in active_bands {
+        let bh = (b.y1 - b.y0) as usize;
+        if bh < 32 {
+            continue;
+        }
+        for gy in 0..4usize {
+            let y = b.y0 as usize + ((gy * 2 + 1) * bh) / 8;
+            for gx in 0..4usize {
+                let x = ((gx * 2 + 1) * view.width) / 8;
+                // SAFETY: `(y, x)` lies strictly inside `active_bands` and `0..view.width`.
+                if !footprints.contains_pt(x, y)
+                    && unsafe { view.curr_px(y, x) } != view.prev_px(y, x)
+                {
+                    changed += 1;
+                    if changed >= 2 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Probes nearby `±1..=32` px 1D deltas around a remembered pure-vertical or
+/// pure-horizontal [`CopyRect`] within its pane footprint `fp`.
+///
+/// # Safety
+/// `fp` must lie strictly inside `[0, view.width) x [by0, by1)`.
+#[inline(never)]
+unsafe fn probe_nearby_1d_copy_rect(
+    view: FrameView<'_>,
+    by0: usize,
+    by1: usize,
+    cr: CopyRect,
+    fp: TileRect,
+) -> Option<CopyRect> {
+    let is_vert = cr.is_pure_vertical();
+    let (px0, px1) = (fp.x as usize, (fp.x + fp.w) as usize);
+    // Snap remembered vertical pane bounds within 16 px of band edges so
+    // previously blank margin rows do not leak dirty edge strips.
+    let (fy0, fy1) = (fp.y as usize, (fp.y + fp.h) as usize);
+    let py0 = if is_vert && fy0.saturating_sub(by0) <= 16 {
+        by0
+    } else {
+        fy0
+    };
+    let py1 = if is_vert && by1.saturating_sub(fy1) <= 16 {
+        by1
+    } else {
+        fy1
+    };
+    if px1 - px0 < 4 || py1 <= py0 {
+        return None;
+    }
+    let (sx_mid, sy_mid) = ((px0 + px1) / 2, (py0 + py1) / 2);
+    let (x_lo, x_hi) = (px0 as isize, (px1 - 4) as isize);
+    let (y_lo, y_hi) = (py0.max(by0) as isize, (py1.min(by1) - 1) as isize);
+
+    let mut seed = None;
+    'find_nu: for oy in [0isize, -24, 24, -64, 64, -128, 128] {
+        let yy = (sy_mid as isize + oy).clamp(y_lo, y_hi) as usize;
+        for ox in [0isize, -64, 64, -160, 160, -320, 320] {
+            let xx = (sx_mid as isize + ox).clamp(x_lo, x_hi) as usize;
+            // SAFETY: `(yy, xx..xx+4)` lies strictly inside `[0, view.width) x [by0, by1)`.
+            let px = unsafe { std::array::from_fn::<_, 4, _>(|k| view.curr_px(yy, xx + k)) };
+            if ((px[1] ^ px[0]) | (px[2] ^ px[0]) | (px[3] ^ px[0])) != 0
+                && (px[0] != view.prev_px(yy, xx) || px[2] != view.prev_px(yy, xx + 2))
+            {
+                seed = Some((xx, yy, px));
+                break 'find_nu;
+            }
+        }
+    }
+    let (probe_x, probe_y, cpx) = seed?;
+    let (orig_delta, pane_span) = if is_vert {
+        (cr.dy() as i32, py1 - py0)
+    } else {
+        (cr.dx() as i32, px1 - px0)
+    };
+
+    for step in 1i32..=32 {
+        for cand_d in [orig_delta + step, orig_delta - step] {
+            let shift = cand_d.unsigned_abs() as usize;
+            if shift == 0 || shift >= pane_span || pane_span - shift < MIN_COPY_EXTENT as usize {
+                continue;
+            }
+            let (s0, d0) = if cand_d < 0 { (shift, 0) } else { (0, shift) };
+            let ext = (pane_span - shift) as u32;
+            let (sx, sy, cand_cr) = if is_vert {
+                let sy = probe_y as isize - cand_d as isize;
+                if sy < by0 as isize || sy >= by1 as isize {
+                    continue;
+                }
+                (
+                    probe_x,
+                    sy as usize,
+                    CopyRect {
+                        src_x: cr.dst_x,
+                        src_y: (py0 + s0) as u32,
+                        dst_x: cr.dst_x,
+                        dst_y: (py0 + d0) as u32,
+                        w: cr.w,
+                        h: ext,
+                    },
+                )
+            } else {
+                let sx = probe_x as isize - cand_d as isize;
+                if sx < 0 || (sx as usize) + 4 > view.width {
+                    continue;
+                }
+                (
+                    sx as usize,
+                    probe_y,
+                    CopyRect {
+                        src_x: (px0 + s0) as u32,
+                        src_y: cr.dst_y,
+                        dst_x: (px0 + d0) as u32,
+                        dst_y: cr.dst_y,
+                        w: ext,
+                        h: cr.h,
+                    },
+                )
+            };
+            // SAFETY: `cand_cr` stays strictly inside `fp <= [0, view.width) x [by0, by1)`.
+            if cand_cr.area() >= MIN_COPY_AREA
+                && (0..4).all(|k| view.prev_px(sy, sx + k) == cpx[k])
+                && unsafe { score_remembered_copy_rect(view, cand_cr) }.is_some()
+            {
+                return Some(cand_cr);
+            }
+        }
+    }
+    None
+}
+
+/// Fast-path 0a: verifies remembered `last_copy_rects` (exact, drag continuation,
+/// and nearby ±32 px 1D smooth-scroll deltas) in ~300-800 ns.
+///
+/// # Safety
+/// `view` must cover `height * view.stride_px` pixels, and `active_bands` must
+/// lie strictly inside `0..height`.
+#[inline(never)]
+unsafe fn try_last_copy_rects(
+    view: FrameView<'_>,
+    height: usize,
+    active_bands: &[RowBand],
+    last_rects: &[CopyRect],
+    out: &mut Vec<CopyRect>,
+) -> bool {
+    let mut footprints = ExcludedRects::from_copy_rects(&[]);
+    for &cr in last_rects {
+        let fp = cr.footprint();
+        let Some((by0, by1)) = containing_band(active_bands, fp.y, fp.y + fp.h) else {
+            continue;
+        };
+        if footprints.overlaps(fp) {
+            continue;
+        }
+        // SAFETY: `fp` lies inside `active_bands` and `cr` was validated for `width x height`.
+        let exact = unsafe { score_remembered_copy_rect(view, cr) };
+        let chosen = if exact.is_some_and(|s| s >= 248 || last_rects.len() > 1) {
+            Some(cr)
+        } else if last_rects.len() == 1 {
+            // Compare drag continuation (`src = cr.dst, dst = cr.dst + delta`) against
+            // a partial `< 97%` exact match so dragged floating panels track cleanly
+            // instead of sticking to an overlapping prior position.
+            let dragged = u32::try_from(i64::from(cr.dst_x) + cr.dx())
+                .ok()
+                .zip(u32::try_from(i64::from(cr.dst_y) + cr.dy()).ok())
+                .filter(|&(nx, ny)| {
+                    u64::from(nx) + u64::from(cr.w) <= view.width as u64
+                        && u64::from(ny) + u64::from(cr.h) <= height as u64
+                })
+                .map(|(nx, ny)| CopyRect {
+                    src_x: cr.dst_x,
+                    src_y: cr.dst_y,
+                    dst_x: nx,
+                    dst_y: ny,
+                    w: cr.w,
+                    h: cr.h,
+                })
+                .filter(|d| {
+                    let dfp = d.footprint();
+                    containing_band(active_bands, dfp.y, dfp.y + dfp.h).is_some()
+                        && !footprints.overlaps(dfp)
+                });
+            if let Some(d) = dragged
+                // SAFETY: `d.footprint()` lies strictly inside `active_bands` and frame bounds.
+                && let Some(ds) = unsafe { score_remembered_copy_rect(view, d) }
+                && ds > exact.unwrap_or(0)
+            {
+                Some(d)
+            } else if exact.is_some() {
+                Some(cr)
+            } else if cr.is_pure_vertical() || cr.is_pure_horizontal() {
+                // SAFETY: `fp` lies strictly inside `[0, view.width) x [by0, by1)`.
+                unsafe { probe_nearby_1d_copy_rect(view, by0, by1, cr, fp) }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(c) = chosen {
+            footprints.push(c.footprint());
+            out.push(c);
+        }
+    }
+    // SAFETY: `active_bands` validated by caller.
+    !out.is_empty() && unsafe { footprints_explain_frame(view, height, active_bands, &footprints) }
+}
+
+/// Fast-path 0b: verifies an advisory pixel-space [`TranslationHint`] against
+/// live pixels before falling back to general detection.
+///
+/// # Safety
+/// `view` must cover `height * view.stride_px` pixels, and `active_bands` must
+/// lie strictly inside `0..height`.
+#[inline(never)]
+unsafe fn try_translation_hint(
+    view: FrameView<'_>,
+    height: usize,
+    active_bands: &[RowBand],
+    hint: TranslationHint,
+    out: &mut Vec<CopyRect>,
+) -> bool {
+    let Some((dx, dy)) = hint.delta_px.filter(|&(dx, dy)| dx != 0 || dy != 0) else {
+        return false;
+    };
+    let (fx, fy) = hint
+        .focus_px
+        .filter(|&(x, y)| (x as usize) < view.width && (y as usize) < height)
+        .map_or((view.width / 2, height / 2), |(x, y)| {
+            (x as usize, y as usize)
+        });
+    let Some((by0, by1)) = active_bands
+        .iter()
+        .find(|b| fy >= b.y0 as usize && fy < b.y1 as usize)
+        .map(|b| (b.y0 as usize, b.y1 as usize))
+        .filter(|&(y0, y1)| y1.saturating_sub(y0) >= MIN_COPY_DIM as usize)
+    else {
+        return false;
+    };
+
+    let mut excluded = ExcludedRects::from_copy_rects(out);
+    for (cx, cy) in [
+        (fx, fy),
+        (
+            (fx + 128).min(view.width.saturating_sub(8)),
+            (fy + 128).min(by1.saturating_sub(1)),
+        ),
+        (fx.saturating_sub(128), fy.saturating_sub(128).max(by0)),
+    ] {
+        let (px, py) = (cx as isize - dx as isize, cy as isize - dy as isize);
+        if px < 0 || (px as usize) >= view.width || py < by0 as isize || (py as usize) >= by1 {
+            continue;
+        }
+        // SAFETY: `(cx, cy)` and `(px, py)` lie strictly inside `[0, width) x [by0, by1)`.
+        if unsafe { wide_confirm_2d(view, by0, by1, cx, cy, px as usize, py as usize) }
+            && let Some(cr) = unsafe {
+                expand_and_verify_copy_rect(view, by0, by1, cx, cy, dx, dy, &excluded, None)
+            }
+        {
+            excluded.push(cr.footprint());
+            out.push(cr);
+            // SAFETY: `active_bands` validated by caller.
+            return unsafe { footprints_explain_frame(view, height, active_bands, &excluded) };
+        }
+    }
+    false
+}
+
+/// Detects profitable 2D copy-rect blits and coarse dense-dirty band mask using
+/// an explicit SIMD `tier`, optional per-surface `last_copy_rects`, and
+/// advisory `hints`.
+#[inline(never)]
+pub(super) fn detect_copy_rects_and_activity_with_tier(
     curr: BufferPointer<u8>,
     prev_shadow: &[u8],
     metadata: BufferMetadata,
     bands: Option<&[RowBand]>,
+    last_copy_rects: Option<&LastCopyRects>,
+    hints: FrameHints,
     tier: arch::Tier,
-) -> ScrollDetectOutcome {
-    let Ok(total_pixels) = metadata.validate() else {
-        return ScrollDetectOutcome::default();
+) -> CopyRectDetectOutcome {
+    let Some(byte_len) = metadata.validate().ok().and_then(|p| p.checked_mul(4)) else {
+        return CopyRectDetectOutcome::default();
     };
-    let Some(byte_len) = total_pixels.checked_mul(4) else {
-        return ScrollDetectOutcome::default();
-    };
-    if curr.len() < byte_len || prev_shadow.len() < byte_len {
-        return ScrollDetectOutcome::default();
-    }
-    let width = metadata.width as usize;
-    let height = metadata.height as usize;
-    if width < MIN_SCROLL_DIM as usize || height < MIN_SCROLL_DIM as usize {
-        return ScrollDetectOutcome::default();
+    let (width, height) = (metadata.width as usize, metadata.height as usize);
+    if curr.len() < byte_len
+        || prev_shadow.len() < byte_len
+        || width < MIN_COPY_DIM as usize
+        || height < MIN_COPY_DIM as usize
+    {
+        return CopyRectDetectOutcome::default();
     }
     let stride_px = (metadata.stride as usize) / 4;
     let has_alpha = metadata.format == BufferFormat::Argb8888;
     // SAFETY: `Vec4u8` is `repr(C, packed)` with size 4 and align 1, and
-    // `curr.len() >= byte_len` is a multiple of 4 from `BufferMetadata::validate`
-    // (`curr` is sliced to `byte_len` before casting).
+    // `curr.len() >= byte_len` is a multiple of 4 from `BufferMetadata::validate`.
     let aos = unsafe { curr.split_at(byte_len).0.cast::<Vec4u8>() };
     let prev: &[Vec4u8] = bytemuck::cast_slice(&prev_shadow[..byte_len]);
+    let view = FrameView::new(aos, prev, width, stride_px, has_alpha);
 
     let full_band = [RowBand {
         y0: 0,
         y1: height as u32,
     }];
     let active_bands = bands.unwrap_or(&full_band);
-
-    let mut best: Option<(ScrollRect, u64)> = None;
+    let mut copy_rects = Vec::new();
     let mut dense_dirty_bands = 0u64;
-    for band in active_bands {
-        let y0 = band.y0 as usize;
-        let y1 = band.y1 as usize;
-        if y0 >= y1 || y1 > height || y1 - y0 < MIN_SCROLL_DIM as usize {
-            continue;
-        }
-        // SAFETY: `aos` and `prev` both cover `total_pixels = height * stride_px`,
-        // `y1 <= height`, and `width <= stride_px`.
-        let (cand, band_dense) = unsafe {
-            if has_alpha {
-                tier.detect_scroll_in_band::<true>(aos, prev, width, stride_px, y0, y1)
-            } else {
-                tier.detect_scroll_in_band::<false>(aos, prev, width, stride_px, y0, y1)
+
+    // Fast-path 0: zero cost on non-scroll sessions (single predictable branch).
+    let remembered = last_copy_rects
+        .map(|l| l.as_slice_for(metadata.width as u32, metadata.height as u32))
+        .unwrap_or(&[]);
+    let fast_done = (!remembered.is_empty()
+        // SAFETY: `view` and `active_bands` validated above.
+        && unsafe { try_last_copy_rects(view, height, active_bands, remembered, &mut copy_rects) })
+        || hints.translation.is_some_and(|h| {
+            copy_rects.len() < MAX_COPY_RECTS
+                // SAFETY: `view` and `active_bands` validated above.
+                && unsafe { try_translation_hint(view, height, active_bands, h, &mut copy_rects) }
+        });
+
+    if !fast_done {
+        for band in active_bands {
+            let (y0, y1) = (band.y0 as usize, band.y1 as usize);
+            if y0 >= y1 || y1 > height || y1 - y0 < MIN_COPY_DIM as usize {
+                continue;
             }
-        };
-        dense_dirty_bands |= band_dense;
-        if let Some((sr, area)) = cand
-            && best.is_none_or(|(_, best_area)| area > best_area)
-        {
-            best = Some((sr, area));
+            // SAFETY: `aos` and `prev` both cover `total_pixels = height * stride_px`.
+            let detect_band = if has_alpha {
+                arch::Tier::detect_copy_rects_in_band::<true>
+            } else {
+                arch::Tier::detect_copy_rects_in_band::<false>
+            };
+            dense_dirty_bands |= unsafe {
+                detect_band(
+                    tier,
+                    aos,
+                    prev,
+                    width,
+                    stride_px,
+                    y0,
+                    y1,
+                    &hints,
+                    &mut copy_rects,
+                )
+            };
+            if copy_rects.len() >= MAX_COPY_RECTS {
+                break;
+            }
         }
     }
 
-    let scroll_rect = best.map(|(sr, _)| {
-        debug_assert!(
-            sr.validate_in_bounds(metadata.width as u32, metadata.height as u32)
-                .is_ok()
-        );
-        sr
-    });
-    ScrollDetectOutcome {
-        scroll_rect,
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        validate_copy_rects(&copy_rects, metadata.width as u32, metadata.height as u32).is_ok()
+    );
+    CopyRectDetectOutcome {
+        copy_rects,
         dense_dirty_bands,
     }
 }
 
-/// Detects a profitable vertical scroll blit using an explicit SIMD `tier`.
 #[cfg(test)]
-pub(super) fn detect_scroll_rect_with_tier(
+pub(super) fn detect_copy_rects_with_tier(
     curr: BufferPointer<u8>,
     prev_shadow: &[u8],
     metadata: BufferMetadata,
     bands: Option<&[RowBand]>,
+    hints: FrameHints,
     tier: arch::Tier,
-) -> Option<ScrollRect> {
-    detect_scroll_and_activity_with_tier(curr, prev_shadow, metadata, bands, tier).scroll_rect
+) -> Vec<CopyRect> {
+    detect_copy_rects_and_activity_with_tier(curr, prev_shadow, metadata, bands, None, hints, tier)
+        .copy_rects
 }
 
-/// Detects a profitable vertical scroll blit between `prev_shadow` and `curr`
+/// Detects profitable 2D copy-rect blits between `prev_shadow` and `curr`
+/// within `bands` (or the full frame when `bands` is `None`), using optional
+/// advisory pixel-space `hints`.
+#[instrument(skip_all, level = "debug")]
+#[inline(never)]
+pub fn detect_copy_rects_with_hints(
+    curr: BufferPointer<u8>,
+    prev_shadow: &[u8],
+    metadata: BufferMetadata,
+    bands: Option<&[RowBand]>,
+    hints: FrameHints,
+) -> Vec<CopyRect> {
+    detect_copy_rects_and_activity_with_tier(
+        curr,
+        prev_shadow,
+        metadata,
+        bands,
+        None,
+        hints,
+        arch::Tier::detect(),
+    )
+    .copy_rects
+}
+
+/// Detects profitable 2D copy-rect blits between `prev_shadow` and `curr`
 /// within `bands` (or the full frame when `bands` is `None`).
 ///
 /// Reads `curr` exclusively through [`BufferPointer`] within the caller's
 /// fault-probed `bands` so shared-memory aliasing and `SIGBUS` boundaries are
-/// preserved. Returns `None` when no profitable scroll is found.
-#[inline(never)]
-pub fn detect_scroll_rect(
+/// preserved.
+pub fn detect_copy_rects(
     curr: BufferPointer<u8>,
     prev_shadow: &[u8],
     metadata: BufferMetadata,
     bands: Option<&[RowBand]>,
-) -> Option<ScrollRect> {
-    detect_scroll_and_activity_with_tier(curr, prev_shadow, metadata, bands, arch::Tier::detect())
-        .scroll_rect
+) -> Vec<CopyRect> {
+    detect_copy_rects_with_hints(curr, prev_shadow, metadata, bands, FrameHints::default())
 }

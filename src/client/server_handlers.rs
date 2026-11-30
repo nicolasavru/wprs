@@ -143,8 +143,8 @@ impl WprsClientState {
             remote_surface
                 .frame_damage
                 .merge_commit(surface_state.damage.take(), had_new_buffer);
-            if let Some(scroll_damage) = remote_surface.pending_scroll_damage.take() {
-                remote_surface.frame_damage.ensure_covered(scroll_damage);
+            for copy_damage in remote_surface.pending_copy_damage.drain(..) {
+                remote_surface.frame_damage.ensure_covered(copy_damage);
             }
             remote_surface.add_buffer_delta(surface_state.buffer_delta.take());
 
@@ -738,7 +738,7 @@ impl WprsClientState {
             let (canvas, canvas_stride) = match remote_surface.prepare_buffer_canvas(
                 metadata,
                 validated.incremental_tile_rects(),
-                validated.scroll_rect(),
+                validated.copy_rects(),
                 &mut self.pool,
                 &mut self.slot_copy_scratch,
                 &mut self.decompressor,
@@ -2891,7 +2891,7 @@ mod tests {
                     surface: sid_corrupt,
                     metadata: meta,
                     incremental: false,
-                    scroll_rect: None,
+                    copy_rects: Vec::new(),
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![TileRect {
@@ -3087,8 +3087,8 @@ mod tests {
         use std::num::NonZeroUsize;
 
         use crate::buffer_pointer::BufferPointer;
+        use crate::serialization::framing::CopyRect;
         use crate::serialization::framing::RawBufferHeader;
-        use crate::serialization::framing::ScrollRect;
         use crate::serialization::geometry::Rectangle;
         use crate::serialization::wayland::BufferFormat;
         use crate::serialization::wayland::BufferMetadata;
@@ -3247,10 +3247,14 @@ mod tests {
                 &mut compressor,
                 |s| streaming = Some(s),
             );
-            let sr = diff
-                .scroll_rect
-                .expect("expected ScrollRect on smooth scroll frame");
-            assert_eq!(sr.dy, expected_dy, "step {step_idx}");
+            assert_eq!(
+                diff.copy_rects.len(),
+                1,
+                "expected 1 CopyRect on smooth scroll frame"
+            );
+            let sr = diff.copy_rects[0];
+            assert_eq!(sr.dx(), 0, "step {step_idx}");
+            assert_eq!(sr.dy(), i64::from(expected_dy), "step {step_idx}");
 
             let seq = next_seq;
             next_seq += 1;
@@ -3332,13 +3336,14 @@ mod tests {
                     surface: unknown_sid,
                     metadata: meta,
                     incremental: true,
-                    scroll_rect: Some(ScrollRect {
-                        x: 0,
-                        y: 0,
-                        width: width as u32,
-                        height: height as u32,
-                        dy: -16,
-                    }),
+                    copy_rects: vec![CopyRect {
+                        src_x: 0,
+                        src_y: 16,
+                        dst_x: 0,
+                        dst_y: 0,
+                        w: width as u32,
+                        h: height as u32 - 16,
+                    }],
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![],
@@ -3632,7 +3637,7 @@ mod tests {
                     surface: sid_missing,
                     metadata: meta,
                     incremental: true,
-                    scroll_rect: None,
+                    copy_rects: Vec::new(),
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![put_rect],
@@ -3673,7 +3678,7 @@ mod tests {
                     surface: sid_b,
                     metadata: meta,
                     incremental: false,
-                    scroll_rect: None,
+                    copy_rects: Vec::new(),
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![
@@ -3734,7 +3739,7 @@ mod tests {
                     surface: sid_a,
                     metadata: meta,
                     incremental: true,
-                    scroll_rect: None,
+                    copy_rects: Vec::new(),
                     reset_tile_cache: false,
                     evict_slots: Vec::new(),
                     tile_rects: vec![TileRect {
@@ -3776,7 +3781,7 @@ mod tests {
                     surface: sid_b,
                     metadata: meta,
                     incremental: true,
-                    scroll_rect: None,
+                    copy_rects: Vec::new(),
                     reset_tile_cache: true,
                     evict_slots: Vec::new(),
                     tile_rects: vec![TileRect {
@@ -4000,8 +4005,10 @@ mod tests {
                 &mut compressor,
                 |s| st = Some(s),
             );
-            let sr = diff.scroll_rect.expect("expected ScrollRect");
-            assert_eq!(sr.dy, expected_dy, "scroll step {idx}");
+            assert_eq!(diff.copy_rects.len(), 1, "expected 1 CopyRect");
+            let sr = diff.copy_rects[0];
+            assert_eq!(sr.dx(), 0, "scroll step {idx}");
+            assert_eq!(sr.dy(), i64::from(expected_dy), "scroll step {idx}");
             assert!(
                 diff.dirty_tiles
                     .iter()
@@ -4088,7 +4095,7 @@ mod tests {
                 &mut compressor,
                 |s| st = Some(s),
             );
-            assert_eq!(diff.scroll_rect, None);
+            assert!(diff.copy_rects.is_empty());
             assert_eq!(diff.dirty_tiles, vec![expected_rect], "{label}");
             let seq = next_seq;
             next_seq += 1;

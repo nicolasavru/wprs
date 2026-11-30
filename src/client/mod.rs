@@ -67,9 +67,8 @@ use crate::client_utils::SeatObject;
 use crate::client_utils::SwapchainStep;
 use crate::client_utils::advance_two_slot_swapchain;
 use crate::client_utils::combine_rect_history;
-use crate::client_utils::rect_complement;
-use crate::client_utils::rect_contains;
 use crate::client_utils::rect_covered_by;
+use crate::client_utils::rects_complement;
 use crate::client_utils::snapshot_rect_history;
 use crate::constants;
 use crate::filtering;
@@ -81,7 +80,7 @@ use crate::serialization::Event;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
-use crate::serialization::framing::ScrollRect;
+use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Point;
@@ -435,7 +434,7 @@ const SLOT_COPY_CHUNK: usize = TILE_PIXELS * 4;
 enum SlotCopyRegion<'a> {
     Full,
     Rects(&'a [TileRect]),
-    Scroll(ScrollRect),
+    CopyRects(&'a [CopyRect]),
 }
 
 fn copy_slot_region_with<P, S>(
@@ -499,72 +498,67 @@ fn copy_slot_region_with<P, S>(
                 }
             }
         },
-        SlotCopyRegion::Scroll(sr) => {
-            let x_bytes = sr.x as usize * 4;
-            let row_bytes = sr.width as usize * 4;
-            let shift = sr.dy.unsigned_abs() as usize;
-            let copy_h = sr.height as usize - shift;
-            let src_y0 = if sr.dy < 0 {
-                sr.y as usize + shift
-            } else {
-                sr.y as usize
-            };
-            let dst_y0 = if sr.dy < 0 {
-                sr.y as usize
-            } else {
-                sr.y as usize + shift
-            };
-            let rows_per_batch = (SLOT_COPY_CHUNK / row_bytes).max(1);
-            let use_stream =
-                copy_h.saturating_mul(row_bytes) >= filtering::scroll::STREAM_SCROLL_MIN_BYTES;
-            let flat = x_bytes == 0 && row_bytes == stride;
-            let mut ry = 0;
-            while ry < copy_h {
-                let batch_rows = (copy_h - ry).min(rows_per_batch);
-                let batch_bytes = batch_rows * row_bytes;
-                if scratch.len() < batch_bytes {
-                    scratch.resize(batch_bytes.max(SLOT_COPY_CHUNK), 0);
-                }
-                {
-                    let src = slot_data(pool, src_slot);
-                    if flat {
-                        let src_off = (src_y0 + ry) * stride;
-                        scratch[..batch_bytes]
-                            .copy_from_slice(&src[src_off..src_off + batch_bytes]);
-                    } else {
-                        for i in 0..batch_rows {
-                            let src_off = (src_y0 + ry + i) * stride + x_bytes;
-                            scratch[i * row_bytes..(i + 1) * row_bytes]
-                                .copy_from_slice(&src[src_off..src_off + row_bytes]);
+        SlotCopyRegion::CopyRects(copy_rects) => {
+            for &cr in copy_rects {
+                let src_x_bytes = cr.src_x as usize * 4;
+                let dst_x_bytes = cr.dst_x as usize * 4;
+                let row_bytes = cr.w as usize * 4;
+                let copy_h = cr.h as usize;
+                let src_y0 = cr.src_y as usize;
+                let dst_y0 = cr.dst_y as usize;
+                let rows_per_batch = (SLOT_COPY_CHUNK / row_bytes).max(1);
+                let use_stream =
+                    copy_h.saturating_mul(row_bytes) >= filtering::scroll::STREAM_SCROLL_MIN_BYTES;
+                let flat_src = src_x_bytes == 0 && row_bytes == stride;
+                let flat_dst = dst_x_bytes == 0 && row_bytes == stride;
+                let mut ry = 0;
+                while ry < copy_h {
+                    let batch_rows = (copy_h - ry).min(rows_per_batch);
+                    let batch_bytes = batch_rows * row_bytes;
+                    if scratch.len() < batch_bytes {
+                        scratch.resize(batch_bytes.max(SLOT_COPY_CHUNK), 0);
+                    }
+                    {
+                        let src = slot_data(pool, src_slot);
+                        if flat_src {
+                            let src_off = (src_y0 + ry) * stride;
+                            scratch[..batch_bytes]
+                                .copy_from_slice(&src[src_off..src_off + batch_bytes]);
+                        } else {
+                            for i in 0..batch_rows {
+                                let src_off = (src_y0 + ry + i) * stride + src_x_bytes;
+                                scratch[i * row_bytes..(i + 1) * row_bytes]
+                                    .copy_from_slice(&src[src_off..src_off + row_bytes]);
+                            }
                         }
                     }
-                }
-                {
-                    let dst = slot_data(pool, dst_slot);
-                    if use_stream {
-                        filtering::scroll::copy_packed_rows_stream(
-                            &scratch[..batch_bytes],
-                            dst,
-                            stride,
-                            x_bytes,
-                            dst_y0 + ry,
-                            row_bytes,
-                            batch_rows,
-                        );
-                    } else if flat {
-                        let dst_off = (dst_y0 + ry) * stride;
-                        dst[dst_off..dst_off + batch_bytes]
-                            .copy_from_slice(&scratch[..batch_bytes]);
-                    } else {
-                        for i in 0..batch_rows {
-                            let dst_off = (dst_y0 + ry + i) * stride + x_bytes;
-                            dst[dst_off..dst_off + row_bytes]
-                                .copy_from_slice(&scratch[i * row_bytes..(i + 1) * row_bytes]);
+                    {
+                        let dst = slot_data(pool, dst_slot);
+                        if use_stream {
+                            filtering::scroll::copy_packed_rows_stream(
+                                &scratch[..batch_bytes],
+                                dst,
+                                stride,
+                                dst_x_bytes,
+                                dst_y0 + ry,
+                                row_bytes,
+                                batch_rows,
+                            );
+                        } else if flat_dst {
+                            let dst_off = (dst_y0 + ry) * stride;
+                            dst[dst_off..dst_off + batch_bytes]
+                                .copy_from_slice(&scratch[..batch_bytes]);
+                        } else {
+                            for i in 0..batch_rows {
+                                let dst_off = (dst_y0 + ry + i) * stride + dst_x_bytes;
+                                dst[dst_off..dst_off + row_bytes]
+                                    .copy_from_slice(&scratch[i * row_bytes..(i + 1) * row_bytes]);
+                            }
                         }
                     }
+                    bytes_copied += batch_bytes;
+                    ry += batch_rows;
                 }
-                bytes_copied += batch_bytes;
-                ry += batch_rows;
             }
         },
     }
@@ -593,10 +587,10 @@ fn copy_slot_region(
 }
 
 /// Advances the 2-slot swapchain and synchronizes stale regions (and any
-/// cross-slot [`ScrollRect`] copy) from the previous active slot.
+/// cross-slot [`CopyRect`] blits) from the previous active slot.
 ///
 /// Returns `Ok(true)` when `active_buffer` was reused in place and the caller
-/// must apply `scroll_rect` in place on the active canvas.
+/// must apply `copy_rects` in place on the active canvas.
 fn prepare_remote_swapchain<P, B>(
     pool: &mut P,
     active_buffer: &mut B,
@@ -604,24 +598,35 @@ fn prepare_remote_swapchain<P, B>(
     width: u32,
     height: u32,
     cur_rects: Option<&[TileRect]>,
-    scroll_rect: Option<ScrollRect>,
+    copy_rects: &[CopyRect],
     is_released: impl FnMut(&mut P, &B) -> bool,
     alloc_buffer: impl FnOnce(&mut P, bool) -> Result<B>,
     mut copy_region: impl FnMut(&mut P, &B, &B, SlotCopyRegion<'_>),
 ) -> Result<bool> {
-    // Include `scroll_rect`'s destination rectangle in the dirty history
+    // Include every `CopyRect`'s destination rectangle in the dirty history
     // recorded on `back_buffer` so a future swap back sees every shifted pixel
     // as stale relative to `active_buffer`.
-    let scroll_history_buf: Vec<TileRect>;
-    let cur_history: Option<&[TileRect]> = match (cur_rects, scroll_rect) {
-        (Some(tiles), Some(sr)) => {
-            let sr_dst = sr.dst_rect();
-            scroll_history_buf = std::iter::once(sr_dst)
-                .chain(tiles.iter().copied().filter(|&r| !rect_contains(sr_dst, r)))
+    let copy_dsts: Vec<TileRect> = if copy_rects.is_empty() {
+        Vec::new()
+    } else {
+        copy_rects.iter().map(|cr| cr.dst_rect()).collect()
+    };
+    let copy_history_buf: Vec<TileRect>;
+    let cur_history: Option<&[TileRect]> = match cur_rects {
+        Some(tiles) if !copy_dsts.is_empty() => {
+            copy_history_buf = copy_dsts
+                .iter()
+                .copied()
+                .chain(
+                    tiles
+                        .iter()
+                        .copied()
+                        .filter(|&r| !rect_covered_by(r, &copy_dsts)),
+                )
                 .collect();
-            Some(scroll_history_buf.as_slice())
+            Some(copy_history_buf.as_slice())
         },
-        (rects, _) => rects,
+        rects => rects,
     };
 
     let step = advance_two_slot_swapchain(
@@ -641,13 +646,12 @@ fn prepare_remote_swapchain<P, B>(
             SwapchainStep::Allocated => None,
         };
         let old_active = &back_buffer.as_ref().unwrap().0;
-        if let Some(sr) = scroll_rect {
-            let sr_dst = sr.dst_rect();
+        if !copy_rects.is_empty() {
             match prev_rects {
                 Some(prev) => {
                     let to_copy: Vec<TileRect> = prev
                         .into_iter()
-                        .filter(|&r| !rect_covered_by(r, cur) && !rect_contains(sr_dst, r))
+                        .filter(|&r| !rect_covered_by(r, cur) && !rect_covered_by(r, &copy_dsts))
                         .collect();
                     if !to_copy.is_empty() {
                         copy_region(
@@ -659,10 +663,9 @@ fn prepare_remote_swapchain<P, B>(
                     }
                 },
                 None => {
-                    let (comp, n_comp) = rect_complement(width, height, sr_dst);
-                    let to_copy: Vec<TileRect> = comp[..n_comp]
-                        .iter()
-                        .copied()
+                    let comp = rects_complement(width, height, &copy_dsts);
+                    let to_copy: Vec<TileRect> = comp
+                        .into_iter()
                         .filter(|&r| !rect_covered_by(r, cur))
                         .collect();
                     if !to_copy.is_empty() {
@@ -675,7 +678,12 @@ fn prepare_remote_swapchain<P, B>(
                     }
                 },
             }
-            copy_region(pool, old_active, active_buffer, SlotCopyRegion::Scroll(sr));
+            copy_region(
+                pool,
+                old_active,
+                active_buffer,
+                SlotCopyRegion::CopyRects(copy_rects),
+            );
         } else {
             match prev_rects {
                 Some(prev) => {
@@ -744,7 +752,7 @@ impl RemoteBuffer {
     fn canvas<'a>(
         &mut self,
         incremental_rects: Option<&[TileRect]>,
-        scroll_rect: Option<ScrollRect>,
+        copy_rects: &[CopyRect],
         pool: &'a mut SlotPool,
         copy_scratch: &mut Vec<u8>,
         decompressor: &mut ShardingDecompressor,
@@ -760,13 +768,13 @@ impl RemoteBuffer {
             metadata.width as u32,
             metadata.height as u32,
             incremental_rects,
-            scroll_rect,
+            copy_rects,
             |pool, buf| pool.canvas(buf).is_some(),
             |pool, back_buffer_held| {
                 debug!(
                     back_buffer_held,
                     incremental = incremental_rects.is_some(),
-                    scroll = scroll_rect.is_some(),
+                    copy_rects = copy_rects.len(),
                     tiles = incremental_rects.map_or(0, <[_]>::len),
                     width = metadata.width,
                     height = metadata.height,
@@ -796,8 +804,8 @@ impl RemoteBuffer {
             },
         )?;
         let canvas = pool.canvas(&self.active_buffer).location(loc!())?;
-        if reused_active && let Some(sr) = scroll_rect {
-            filtering::apply_scroll_rect_in_place_parallel(canvas, stride, sr, decompressor);
+        if reused_active && !copy_rects.is_empty() {
+            filtering::apply_copy_rects_in_place_parallel(canvas, stride, copy_rects, decompressor);
         }
         Ok((canvas, stride))
     }
@@ -970,7 +978,7 @@ pub struct RemoteSurface {
     pub z_ordered_children: Vec<SubsurfacePosition>,
     pub frame_callback_completed: bool,
     pub frame_damage: FrameDamage,
-    pub pending_scroll_damage: Option<Rectangle<i32>>,
+    pub pending_copy_damage: Vec<Rectangle<i32>>,
     pub pending_buffer_delta: Option<Point<i32>>,
     pub viewport: Option<WpViewport>,
     pub current_viewport_state: Option<ViewportState>,
@@ -1005,7 +1013,7 @@ impl RemoteSurface {
             }],
             frame_callback_completed: true,
             frame_damage: FrameDamage::Empty,
-            pending_scroll_damage: None,
+            pending_copy_damage: Vec::new(),
             pending_buffer_delta: None,
             viewport: None,
             current_viewport_state: None,
@@ -1028,7 +1036,7 @@ impl RemoteSurface {
         &mut self,
         metadata: BufferMetadata,
         incremental_rects: Option<&[TileRect]>,
-        scroll_rect: Option<ScrollRect>,
+        copy_rects: &[CopyRect],
         pool: &'a mut SlotPool,
         copy_scratch: &mut Vec<u8>,
         decompressor: &mut ShardingDecompressor,
@@ -1039,7 +1047,7 @@ impl RemoteSurface {
             buffer.state = RemoteBufferState::Prepared;
             buffer
         } else {
-            if incremental_rects.is_some() || scroll_rect.is_some() {
+            if incremental_rects.is_some() || !copy_rects.is_empty() {
                 bail!(
                     "received incremental tile update without a matching buffer ({:?} -> {metadata:?})",
                     self.buffer.as_ref().map(|b| b.metadata)
@@ -1052,20 +1060,22 @@ impl RemoteSurface {
         let (canvas, stride) = buffer
             .canvas(
                 incremental_rects,
-                scroll_rect,
+                copy_rects,
                 pool,
                 copy_scratch,
                 decompressor,
             )
             .location(loc!())?;
-        self.pending_scroll_damage = scroll_rect.map(ScrollRect::dst_damage_rect);
+        self.pending_copy_damage.clear();
+        self.pending_copy_damage
+            .extend(copy_rects.iter().map(|cr| cr.dst_damage_rect()));
         Ok((canvas, stride))
     }
 
     pub(crate) fn drop_buffer(&mut self) {
         self.buffer = None;
         self.frame_damage = FrameDamage::Empty;
-        self.pending_scroll_damage = None;
+        self.pending_copy_damage.clear();
         self.pending_buffer_delta = None;
     }
 
@@ -1431,7 +1441,7 @@ mod tests {
         released: &[bool],
         frame: &[u8],
         incremental_rects: Option<&[TileRect]>,
-        scroll_rect: Option<ScrollRect>,
+        copy_rects: &[CopyRect],
         width: usize,
         height: usize,
         stride: usize,
@@ -1447,7 +1457,7 @@ mod tests {
             width as u32,
             height as u32,
             incremental_rects,
-            scroll_rect,
+            copy_rects,
             |_, &idx| released[idx],
             |slots, back_buffer_held| {
                 alloc_back_held = Some(back_buffer_held);
@@ -1471,11 +1481,11 @@ mod tests {
         )
         .unwrap();
 
-        // Simulate `apply_scroll_rect_in_place` + `decompress_and_unfilter_streaming`
+        // Simulate `apply_copy_rects_in_place` + `decompress_and_unfilter_streaming`
         // writing only `incremental_rects` (or the full frame when `None`).
         let canvas = &mut slots[*active];
-        if reused_active && let Some(sr) = scroll_rect {
-            filtering::apply_scroll_rect_in_place(canvas, stride, sr);
+        if reused_active && !copy_rects.is_empty() {
+            filtering::apply_copy_rects_in_place(canvas, stride, copy_rects);
         }
         match incremental_rects {
             Some(rects) => {
@@ -1585,7 +1595,7 @@ mod tests {
             &[true],
             &frame,
             Some(&[q_left]),
-            None,
+            &[],
             width,
             height,
             stride,
@@ -1606,7 +1616,7 @@ mod tests {
             &[false],
             &frame,
             Some(&[q_left]),
-            None,
+            &[],
             width,
             height,
             stride,
@@ -1631,7 +1641,7 @@ mod tests {
             &[true, false],
             &frame,
             Some(&[q_right_same_band]),
-            None,
+            &[],
             width,
             height,
             stride,
@@ -1653,7 +1663,7 @@ mod tests {
             &[false, true],
             &frame,
             Some(&[q_right_same_band]),
-            None,
+            &[],
             width,
             height,
             stride,
@@ -1673,7 +1683,7 @@ mod tests {
             &[false, true],
             &frame,
             Some(&[q_left]),
-            None,
+            &[],
             width,
             height,
             stride,
@@ -1691,7 +1701,7 @@ mod tests {
             &[true, false],
             &frame,
             Some(&[q_parent_left]),
-            None,
+            &[],
             width,
             height,
             stride,
@@ -1714,7 +1724,7 @@ mod tests {
             &[true, false],
             &frame,
             None,
-            None,
+            &[],
             width,
             height,
             stride,
@@ -1732,7 +1742,7 @@ mod tests {
             &[false, true],
             &frame,
             Some(&[q_bottom]),
-            None,
+            &[],
             width,
             height,
             stride,
@@ -1751,7 +1761,7 @@ mod tests {
             &[true, false],
             &frame,
             None,
-            None,
+            &[],
             width,
             height,
             stride,
@@ -1771,7 +1781,7 @@ mod tests {
             &[false, false],
             &frame,
             Some(&[q_left]),
-            None,
+            &[],
             width,
             height,
             stride,
@@ -1793,7 +1803,7 @@ mod tests {
             &[false, false, false],
             &frame,
             None,
-            None,
+            &[],
             width,
             height,
             stride,
@@ -1877,15 +1887,21 @@ mod tests {
                 sidebar_seed = 99;
             }
             frame = render_frame(scroll_y, sidebar_seed);
-            let sr = ScrollRect {
-                x: pane_x as u32,
-                y: pane_y as u32,
-                width: pane_w as u32,
-                height: pane_h as u32,
-                dy,
+            let shift = dy.unsigned_abs();
+            let (src_y, dst_y) = if dy < 0 {
+                (pane_y as u32 + shift, pane_y as u32)
+            } else {
+                (pane_y as u32, pane_y as u32 + shift)
+            };
+            let cr = CopyRect {
+                src_x: pane_x as u32,
+                src_y,
+                dst_x: pane_x as u32,
+                dst_y,
+                w: pane_w as u32,
+                h: pane_h as u32 - shift,
             };
             // Newly exposed strip + optional sidebar tile.
-            let shift = dy.unsigned_abs();
             let exposed_y = if dy < 0 {
                 pane_y as u32 + pane_h as u32 - shift
             } else {
@@ -1905,7 +1921,7 @@ mod tests {
                 rel,
                 &frame,
                 Some(&tiles),
-                Some(sr),
+                &[cr],
                 width,
                 height,
                 stride,
@@ -2188,7 +2204,7 @@ mod tests {
             .unwrap();
             let val = ValidatedTileStream::new(parsed.unwrap()).unwrap();
             let inc_rects = val.incremental_tile_rects().map(<[TileRect]>::to_vec);
-            let sr = val.scroll_rect();
+            let copy_rects = val.copy_rects().to_vec();
             let reused_active = prepare_remote_swapchain(
                 &mut slots,
                 &mut active,
@@ -2196,7 +2212,7 @@ mod tests {
                 w as u32,
                 h as u32,
                 inc_rects.as_deref(),
-                sr,
+                &copy_rects,
                 |_, &idx| released[idx],
                 |slots, _| {
                     let idx = slots.len();
@@ -2218,11 +2234,11 @@ mod tests {
             )
             .unwrap();
             let canvas = &mut slots[active];
-            if reused_active && let Some(sr) = sr {
-                filtering::apply_scroll_rect_in_place_parallel(
+            if reused_active && !copy_rects.is_empty() {
+                filtering::apply_copy_rects_in_place_parallel(
                     canvas,
                     local_stride,
-                    sr,
+                    &copy_rects,
                     &mut decomp,
                 );
             }
@@ -2263,5 +2279,159 @@ mod tests {
         // Frame 4: return to f0 -> tile-cache hits blitted onto padded swapchain slot.
         let w4 = encode_inc(&f0, &mut shadow, &mut srv, &mut comp);
         assert_eq!(apply_wire(&w4, &[false, true], &f0), (1, 2));
+    }
+
+    #[test]
+    fn test_remote_buffer_swapchain_2d_copy_rects_and_multipane() {
+        let width = 800usize;
+        let height = 512usize;
+        let stride = width * 4 + 24; // padded stride
+        let byte_len = height * stride;
+
+        let make_frame = |seed: usize| -> Vec<u8> {
+            let mut f = vec![0u8; byte_len];
+            for y in 0..height {
+                for x in 0..width {
+                    let off = y * stride + x * 4;
+                    f[off] = ((x * 5 + y * 3 + seed * 17) & 0xFF) as u8;
+                    f[off + 1] = ((x * 11 + y * 7 + seed * 29) & 0xFF) as u8;
+                    f[off + 2] = ((x * 13 + y * 19 + seed * 43) & 0xFF) as u8;
+                    f[off + 3] = 0xFF;
+                }
+            }
+            f
+        };
+
+        let mut frame = make_frame(1);
+        let mut slots = vec![frame.clone()];
+        let mut active = 0usize;
+        let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
+        let mut scratch = Vec::new();
+
+        // Sequence exercising in-place reuse, cross-slot swap, and triple-buffer
+        // allocation across horizontal overlap (both signs), 2D diagonal,
+        // 2-pane simultaneous vertical + horizontal blits, and disjoint drag.
+        let steps: Vec<(Vec<CopyRect>, Vec<TileRect>, Vec<bool>)> = vec![
+            // 1. Horizontal shift left (same-row overlapping), in-place reuse on slot 0.
+            (
+                vec![CopyRect {
+                    src_x: 112,
+                    src_y: 48,
+                    dst_x: 32,
+                    dst_y: 48,
+                    w: 640,
+                    h: 400,
+                }],
+                vec![tr(672, 48, 80, 400)],
+                vec![true],
+            ),
+            // 2. Horizontal shift right (same-row overlapping), swap allocates slot 1.
+            (
+                vec![CopyRect {
+                    src_x: 32,
+                    src_y: 48,
+                    dst_x: 96,
+                    dst_y: 48,
+                    w: 656,
+                    h: 400,
+                }],
+                vec![tr(32, 48, 64, 400)],
+                vec![false],
+            ),
+            // 3. 2D diagonal pan (`dx = -48, dy = -32`), ping-pong back to slot 0.
+            (
+                vec![CopyRect {
+                    src_x: 80,
+                    src_y: 64,
+                    dst_x: 32,
+                    dst_y: 32,
+                    w: 680,
+                    h: 416,
+                }],
+                vec![tr(712, 32, 48, 448), tr(32, 448, 680, 32)],
+                vec![true, false],
+            ),
+            // 4. Simultaneous 2-pane: left pane vertical + right pane horizontal, ping-pong to slot 1.
+            (
+                vec![
+                    CopyRect {
+                        src_x: 16,
+                        src_y: 64,
+                        dst_x: 16,
+                        dst_y: 32,
+                        w: 320,
+                        h: 400,
+                    },
+                    CopyRect {
+                        src_x: 416,
+                        src_y: 32,
+                        dst_x: 368,
+                        dst_y: 32,
+                        w: 320,
+                        h: 400,
+                    },
+                ],
+                vec![tr(16, 432, 320, 32), tr(688, 32, 48, 400)],
+                vec![false, true],
+            ),
+            // 5. Same 2-pane in-place on slot 1 + disjoint floating panel drag on triple-buffer slot 2.
+            (
+                vec![CopyRect {
+                    src_x: 20,
+                    src_y: 20,
+                    dst_x: 420,
+                    dst_y: 220,
+                    w: 320,
+                    h: 260,
+                }],
+                vec![tr(20, 20, 320, 260)],
+                vec![false, false],
+            ),
+            // 6. Disjoint drag in-place on slot 2.
+            (
+                vec![CopyRect {
+                    src_x: 420,
+                    src_y: 220,
+                    dst_x: 40,
+                    dst_y: 30,
+                    w: 320,
+                    h: 260,
+                }],
+                vec![tr(420, 220, 320, 260)],
+                vec![false, false, true],
+            ),
+        ];
+
+        for (idx, (crs, exposed_tiles, rel)) in steps.into_iter().enumerate() {
+            // Compute exact reference frame by applying `crs` in place then writing fresh
+            // exposed tile pixels.
+            filtering::apply_copy_rects_in_place(&mut frame, stride, &crs);
+            for &tile in &exposed_tiles {
+                for y in tile.y as usize..(tile.y + tile.h) as usize {
+                    for x in tile.x as usize..(tile.x + tile.w) as usize {
+                        let off = y * stride + x * 4;
+                        frame[off] = ((x * 7 + y * 13 + idx * 37 + 5) & 0xFF) as u8;
+                        frame[off + 1] = ((x * 3 + y * 23 + idx * 53 + 9) & 0xFF) as u8;
+                        frame[off + 2] = ((x * 17 + y * 11 + idx * 61 + 13) & 0xFF) as u8;
+                        frame[off + 3] = 0xFF;
+                    }
+                }
+            }
+
+            apply_remote_frame(
+                &mut active,
+                &mut back,
+                &mut slots,
+                &mut scratch,
+                &rel,
+                &frame,
+                Some(&exposed_tiles),
+                &crs,
+                width,
+                height,
+                stride,
+            );
+            assert_visible_eq(&slots[active], &frame, width, height, stride);
+        }
     }
 }
