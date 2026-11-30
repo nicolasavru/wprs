@@ -1778,6 +1778,10 @@ impl ServerTileCache {
     /// Resolves an inter-frame miss via intra-frame dedup (`self.frame_dedup`),
     /// checks `self.ghost` for `admit_main`, and allocates a fresh headroom
     /// `slot_id` without touching any live slot or `self.index`.
+    ///
+    /// When `allow_admit` is `false` (motion/churn admission bypass), misses
+    /// emit uncached tiles directly without touching `self.frame_dedup`,
+    /// `self.ghost`, or slot allocation.
     #[inline]
     fn plan_miss(
         &mut self,
@@ -1789,7 +1793,12 @@ impl ServerTileCache {
         has_alpha: bool,
         has_ghost: bool,
         max_frame_puts: usize,
+        allow_admit: bool,
     ) {
+        if !allow_admit {
+            plan.push_uncached(rect, meta);
+            return;
+        }
         let seed = self.hash_seed;
         let fh = hash_frame_dedup_key(seed, hash, rect.w, rect.h);
         if !self.frame_dedup.is_empty()
@@ -1897,7 +1906,6 @@ impl ServerTileCache {
     /// MUST invoke [`Self::commit_frame`] (or [`Self::reset_for_peer`] on
     /// disconnect) once Phase B finishes encoding and reports exact compressed
     /// `l2_bytes`.
-    #[instrument(skip_all, level = "debug")]
     pub(crate) fn plan_frame(
         &mut self,
         base_entries: &[BaseScanEntry],
@@ -1905,6 +1913,23 @@ impl ServerTileCache {
         slot_scans: &[TileHashResult],
         has_alpha: bool,
         mode: CompressionMode,
+    ) -> FrameCachePlan {
+        self.plan_frame_with_admission(base_entries, dirty_slots, slot_scans, has_alpha, mode, true)
+    }
+
+    /// Like [`Self::plan_frame`], with explicit control over whether cache
+    /// misses admit new `CachePut` slots into L2 (`allow_admit = false` keeps
+    /// all inter-frame `CacheHit` lookups and `Solid` fast paths active while
+    /// emitting misses uncached to stop sustained full-motion churn).
+    #[instrument(skip_all, level = "debug")]
+    pub(crate) fn plan_frame_with_admission(
+        &mut self,
+        base_entries: &[BaseScanEntry],
+        dirty_slots: Option<&[AtomicU32]>,
+        slot_scans: &[TileHashResult],
+        has_alpha: bool,
+        mode: CompressionMode,
+        allow_admit: bool,
     ) -> FrameCachePlan {
         debug_assert!(self.is_enabled());
         debug_assert!(self.frame_dedup.is_empty());
@@ -1922,7 +1947,7 @@ impl ServerTileCache {
             planned_puts: Vec::new(),
         };
         let max_frame_puts = self.config.max_frame_puts();
-        let has_ghost = !self.ghost.is_empty();
+        let has_ghost = allow_admit && !self.ghost.is_empty();
 
         for entry in base_entries {
             match *entry {
@@ -1950,6 +1975,7 @@ impl ServerTileCache {
                             has_alpha,
                             has_ghost,
                             max_frame_puts,
+                            allow_admit,
                         );
                     }
                 },
@@ -2000,6 +2026,7 @@ impl ServerTileCache {
                                     has_alpha,
                                     has_ghost,
                                     max_frame_puts,
+                                    allow_admit,
                                 );
                             }
                             continue;
@@ -2081,6 +2108,7 @@ impl ServerTileCache {
                                         has_alpha,
                                         has_ghost,
                                         max_frame_puts,
+                                        allow_admit,
                                     );
                                 }
                             }
@@ -2101,6 +2129,7 @@ impl ServerTileCache {
                                 has_alpha,
                                 has_ghost,
                                 max_frame_puts,
+                                allow_admit,
                             );
                         }
                     } else {
@@ -2236,6 +2265,7 @@ impl ServerTileCache {
                                             has_alpha,
                                             has_ghost,
                                             max_frame_puts,
+                                            allow_admit,
                                         );
                                     },
                                 }
@@ -4945,5 +4975,165 @@ mod tests {
         assert_eq!(srv_10k.metadata_bytes(), 0);
         assert_eq!(srv_10k.index_len(), 0);
         assert_eq!(srv_10k.occupied_slots(), 0);
+    }
+
+    #[test]
+    fn test_plan_frame_admission_bypass_preserves_hits_and_blocks_churn() {
+        let cfg = TileCacheConfig::new(4096, 8).unwrap();
+        let mut srv = ServerTileCache::with_config(cfg);
+        let mut cli = ClientTileCache::with_budgets(0, cfg);
+
+        // Seed 2 cached tiles (one 256x256 splittable, one 128x128 non-splittable)
+        // in `Small` (`freq = 0`).
+        let r0 = TileRect {
+            x: 0,
+            y: 0,
+            w: 256,
+            h: 256,
+        };
+        let r1 = TileRect {
+            x: 256,
+            y: 0,
+            w: 128,
+            h: 128,
+        };
+        let (seed_acts, _) = drive_tile2d_frame(
+            &mut srv,
+            &mut cli,
+            &[
+                (r0, [10, 11, 12, 13], [None; 4], 0),
+                (r1, [20, 0, 0, 0], [None; 4], 0),
+            ],
+            512,
+            false,
+            CompressionMode::Lossless,
+        );
+        assert!(matches!(seed_acts[0], TileCacheAction::Put(_)));
+        assert!(matches!(seed_acts[1], TileCacheAction::Put(_)));
+        let occ_before = srv.occupied_slots();
+        let bytes_before = srv.used_bytes();
+        let ghost_before = srv.ghost_len();
+
+        // Plan a mixed frame with `allow_admit = false`:
+        // - tile 0: inter-frame parent Hit (r0)
+        // - tile 1: inter-frame sub-quadrant Hit (quad 1 of r0)
+        // - tile 2: Solid tile
+        // - tile 3: Miss (must emit Uncached, not Put!)
+        // - tile 4: Duplicate of tile 3 (must ALSO emit Uncached, not intra-frame Hit!)
+        let mut entries = Vec::new();
+        let mut scans = Vec::new();
+        // Tile 0: r0 parent hit
+        for q in 0..4usize {
+            scans.push(TileHashResult {
+                hash: make_hash(10 + q as u64),
+                meta: RectScanMeta::UNKNOWN,
+            });
+        }
+        entries.push(BaseScanEntry::Tile2D {
+            rect: r0,
+            quad_slots: [0, 1, 2, 3],
+            n_quads: 4,
+        });
+        // Tile 1: quad 1 of r0 (`128x128` sub-quadrant hit)
+        scans.push(TileHashResult {
+            hash: make_hash(11),
+            meta: RectScanMeta::UNKNOWN,
+        });
+        entries.push(BaseScanEntry::Tile2D {
+            rect: r1,
+            quad_slots: [4, 0, 0, 0],
+            n_quads: 1,
+        });
+        // Tile 2: solid 128x128
+        scans.push(TileHashResult {
+            hash: [0u8; 16],
+            meta: RectScanMeta {
+                solid_px: Some([1, 2, 3, 255]),
+                all_opaque: true,
+            },
+        });
+        entries.push(BaseScanEntry::Tile2D {
+            rect: TileRect {
+                x: 384,
+                y: 0,
+                w: 128,
+                h: 128,
+            },
+            quad_slots: [5, 0, 0, 0],
+            n_quads: 1,
+        });
+        // Tile 3 & Tile 4: identical uncached misses (256x256)
+        for t in 0..2u32 {
+            let base = scans.len();
+            for q in 0..4usize {
+                scans.push(TileHashResult {
+                    hash: make_hash(900 + q as u64),
+                    meta: RectScanMeta::UNKNOWN,
+                });
+            }
+            entries.push(BaseScanEntry::Tile2D {
+                rect: TileRect {
+                    x: 0,
+                    y: (t + 1) * 256,
+                    w: 256,
+                    h: 256,
+                },
+                quad_slots: [base, base + 1, base + 2, base + 3],
+                n_quads: 4,
+            });
+        }
+
+        let plan = srv.plan_frame_with_admission(
+            &entries,
+            None,
+            &scans,
+            false,
+            CompressionMode::Lossless,
+            false,
+        );
+        assert!(plan.planned_puts.is_empty());
+        assert_eq!(plan.actions.len(), 5);
+        assert!(matches!(
+            plan.actions[0],
+            TileCacheAction::Hit(CacheHitRef {
+                region: CacheHitRegion::Full,
+                ..
+            })
+        ));
+        assert!(matches!(
+            plan.actions[1],
+            TileCacheAction::Hit(CacheHitRef {
+                region: CacheHitRegion::TopRight,
+                ..
+            })
+        ));
+        assert_eq!(plan.actions[2], TileCacheAction::Solid([1, 2, 3, 255]));
+        assert_eq!(plan.actions[3], TileCacheAction::Uncached);
+        assert_eq!(plan.actions[4], TileCacheAction::Uncached);
+
+        // Commit both sides in lockstep: inter-frame hits still bump `freq`
+        // while occupied slots, bytes, and ghost entries stay completely flat.
+        srv.commit_frame(&plan, &[], false, CompressionMode::Lossless);
+        let hit_refs: Vec<AtomicU32> = plan
+            .actions
+            .iter()
+            .map(|a| match *a {
+                TileCacheAction::Hit(hr) => AtomicU32::new(hr.to_u24().unwrap() + 1),
+                _ => AtomicU32::new(0),
+            })
+            .collect();
+        cli.commit_frame_s3fifo(&hit_refs, Vec::new(), false)
+            .unwrap();
+
+        assert_eq!(srv.occupied_slots(), occ_before);
+        assert_eq!(srv.used_bytes(), bytes_before);
+        assert_eq!(srv.ghost_len(), ghost_before);
+        assert_eq!(srv.l2_slot_states(), cli.l2_slot_states());
+        let slot0_bytes = cli.l2_slot_state(0).unwrap().1;
+        let slot1_bytes = cli.l2_slot_state(1).unwrap().1;
+        // Slot 0 received 2 inter-frame hits (parent + TopRight quad) -> freq == 2.
+        assert_eq!(cli.l2_slot_state(0), Some((2, slot0_bytes, false)));
+        // Slot 1 untouched -> freq == 0.
+        assert_eq!(cli.l2_slot_state(1), Some((0, slot1_bytes, false)));
     }
 }
