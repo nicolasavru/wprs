@@ -740,7 +740,6 @@ impl WprsClientState {
                 validated.incremental_tile_rects(),
                 validated.copy_rects(),
                 &mut self.pool,
-                &mut self.slot_copy_scratch,
                 &mut self.decompressor,
             ) {
                 Ok(canvas) => canvas,
@@ -3299,24 +3298,25 @@ mod tests {
                 "step {step_idx}: duplicate damage rects emitted: {got_damage:?}"
             );
 
-            // Verify bit-exact pixels in `wprsc`'s active `SlotPool` buffer!
-            let active_slot = h
+            // Verify bit-exact pixels in `wprsc`'s active `ShmSlotPool` buffer!
+            let active_buf = &h
                 .client
                 .remote_display
-                .client(&client_id)
+                .clients
+                .get(&client_id)
+                .unwrap()
                 .surfaces
                 .get(&sid)
                 .unwrap()
                 .buffer
                 .as_ref()
                 .unwrap()
-                .active_buffer
-                .slot();
-            let slot_bytes = h.client.pool.raw_data_mut(&active_slot);
+                .active_buffer;
+            let slot_bytes = h.client.pool.raw_data(active_buf).unwrap();
             assert_eq!(
                 &slot_bytes[..len],
                 &frame[..],
-                "pixel mismatch in SlotPool on smooth scroll step {step_idx} (dy={expected_dy})"
+                "pixel mismatch in ShmSlotPool on smooth scroll step {step_idx} (dy={expected_dy})"
             );
         }
 
@@ -3547,22 +3547,23 @@ mod tests {
                     );
                 }
             }
-            let active_slot = h
+            let active_buf = &h
                 .client
                 .remote_display
-                .client(&client_id)
+                .clients
+                .get(&client_id)
+                .unwrap()
                 .surfaces
                 .get(&sid_a)
                 .unwrap()
                 .buffer
                 .as_ref()
                 .unwrap()
-                .active_buffer
-                .slot();
+                .active_buffer;
             assert_eq!(
-                &h.client.pool.raw_data_mut(&active_slot)[..len],
+                &h.client.pool.raw_data(active_buf).unwrap()[..len],
                 frame.as_slice(),
-                "SlotPool pixel mismatch on step {step}"
+                "ShmSlotPool pixel mismatch on step {step}"
             );
         }
         assert!(h.client.tile_cache.occupied_slots() >= 4);
@@ -3689,19 +3690,20 @@ mod tests {
                 tiles: rx,
             }));
         assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 902 }]);
-        let b_slot = h
+        let b_buf = &h
             .client
             .remote_display
-            .client(&client_id)
+            .clients
+            .get(&client_id)
+            .unwrap()
             .surfaces
             .get(&sid_b)
             .unwrap()
             .buffer
             .as_ref()
             .unwrap()
-            .active_buffer
-            .slot();
-        let b_bytes = h.client.pool.raw_data_mut(&b_slot);
+            .active_buffer;
+        let b_bytes = h.client.pool.raw_data(b_buf).unwrap();
         // Spot-check all 4 quadrants of the Split tile decoded via `puts_only` and blitted via `CacheHit`.
         assert_eq!(&b_bytes[0..4], &[0x11, 0x22, 0x33, 0xFF]);
         assert_eq!(&b_bytes[128 * 4..128 * 4 + 4], &[0x44, 0x55, 0x66, 0xFF]);
@@ -3924,20 +3926,21 @@ mod tests {
         };
 
         let assert_active_slot_eq = |h: &mut ClientDndHarness, expected: &[u8], label: &str| {
-            let slot = h
+            let buf = &h
                 .client
                 .remote_display
-                .client(&client_id)
+                .clients
+                .get(&client_id)
+                .unwrap()
                 .surfaces
                 .get(&sid)
                 .unwrap()
                 .buffer
                 .as_ref()
                 .unwrap()
-                .active_buffer
-                .slot();
-            let bytes = h.client.pool.raw_data_mut(&slot);
-            assert_eq!(&bytes[..len], expected, "SlotPool mismatch on {label}");
+                .active_buffer;
+            let bytes = h.client.pool.raw_data(buf).unwrap();
+            assert_eq!(&bytes[..len], expected, "ShmSlotPool mismatch on {label}");
         };
 
         // Step 0: Initial full sync seeds both swapchain and tile cache.

@@ -58,9 +58,6 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::XdgSurface;
 use smithay_client_toolkit::shm::Shm;
-use smithay_client_toolkit::shm::slot::Buffer as SlotBuffer;
-use smithay_client_toolkit::shm::slot::Slot;
-use smithay_client_toolkit::shm::slot::SlotPool;
 
 use crate::client_utils::FrameDamage;
 use crate::client_utils::SeatObject;
@@ -72,6 +69,7 @@ use crate::client_utils::rects_complement;
 use crate::client_utils::snapshot_rect_history;
 use crate::constants;
 use crate::filtering;
+use crate::filtering::SlotCopyRegion;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
@@ -83,7 +81,6 @@ use crate::serialization::Serializer;
 use crate::serialization::TileCacheConfig;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_BYTES;
-use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
@@ -97,10 +94,13 @@ use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
 
 pub mod server_handlers;
+pub mod shm_pool;
 pub mod smithay_handlers;
 mod subsurface;
 mod xdg_shell;
 
+use shm_pool::ShmBuffer;
+use shm_pool::ShmSlotPool;
 use smithay_handlers::SubCompositorData;
 use subsurface::RemoteSubSurface;
 use xdg_shell::RemoteXdgPopup;
@@ -245,7 +245,7 @@ pub struct WprsClientState {
     data_device_manager_state: DataDeviceManagerState,
     primary_selection_manager_state: Option<PrimarySelectionManagerState>,
 
-    pool: SlotPool,
+    pool: ShmSlotPool,
 
     seat_objects: Vec<SeatObject<ThemedPointer>>,
     selection_source: Option<CopyPasteSource>,
@@ -279,7 +279,6 @@ pub struct WprsClientState {
 
     decompressor: ShardingDecompressor,
     pub(crate) tile_cache: filtering::ClientTileCache,
-    slot_copy_scratch: Vec<u8>,
 }
 
 impl WprsClientState {
@@ -297,7 +296,7 @@ impl WprsClientState {
         // size doesn't really matter, the pool will be automatically grown as
         // necessary.
         let pool =
-            SlotPool::new(3840 * 2160, &shm_state).context(loc!(), "failed to create pool")?;
+            ShmSlotPool::new(3840 * 2160, &shm_state).context(loc!(), "failed to create pool")?;
 
         let decompressor =
             ShardingDecompressor::new(NonZeroUsize::new(8).unwrap()).location(loc!())?;
@@ -364,7 +363,6 @@ impl WprsClientState {
                 options.tile_cache_l1_bytes,
                 options.tile_cache_l2,
             ),
-            slot_copy_scratch: Vec::new(),
         };
         state
             .serializer
@@ -454,161 +452,19 @@ impl WprsClientState {
     }
 }
 
-const SLOT_COPY_CHUNK: usize = TILE_PIXELS * 4;
-
-enum SlotCopyRegion<'a> {
-    Full,
-    Rects(&'a [TileRect]),
-    CopyRects(&'a [CopyRect]),
-}
-
-fn copy_slot_region_with<P, S>(
-    pool: &mut P,
-    src_slot: &S,
-    dst_slot: &S,
-    byte_len: usize,
-    stride: usize,
-    region: SlotCopyRegion<'_>,
-    scratch: &mut Vec<u8>,
-    mut slot_data: impl for<'a> FnMut(&'a mut P, &S) -> &'a mut [u8],
-) -> usize {
-    let mut bytes_copied = 0;
-    match region {
-        SlotCopyRegion::Full => {
-            let mut offset = 0;
-            while offset < byte_len {
-                let chunk = (byte_len - offset).min(SLOT_COPY_CHUNK);
-                if scratch.len() < chunk {
-                    scratch.resize(SLOT_COPY_CHUNK, 0);
-                }
-                scratch[..chunk]
-                    .copy_from_slice(&slot_data(pool, src_slot)[offset..offset + chunk]);
-                slot_data(pool, dst_slot)[offset..offset + chunk]
-                    .copy_from_slice(&scratch[..chunk]);
-                bytes_copied += chunk;
-                offset += chunk;
-            }
-        },
-        SlotCopyRegion::Rects(rects) => {
-            for &rect in rects {
-                let x_bytes = rect.x as usize * 4;
-                let row_bytes = rect.w as usize * 4;
-                let rows_per_batch = (SLOT_COPY_CHUNK / row_bytes).max(1);
-                let h = rect.h as usize;
-                let mut ry = 0;
-                while ry < h {
-                    let batch_rows = (h - ry).min(rows_per_batch);
-                    let batch_bytes = batch_rows * row_bytes;
-                    if scratch.len() < batch_bytes {
-                        scratch.resize(batch_bytes.max(SLOT_COPY_CHUNK), 0);
-                    }
-                    {
-                        let src = slot_data(pool, src_slot);
-                        for i in 0..batch_rows {
-                            let src_off = (rect.y as usize + ry + i) * stride + x_bytes;
-                            scratch[i * row_bytes..(i + 1) * row_bytes]
-                                .copy_from_slice(&src[src_off..src_off + row_bytes]);
-                        }
-                    }
-                    {
-                        let dst = slot_data(pool, dst_slot);
-                        for i in 0..batch_rows {
-                            let dst_off = (rect.y as usize + ry + i) * stride + x_bytes;
-                            dst[dst_off..dst_off + row_bytes]
-                                .copy_from_slice(&scratch[i * row_bytes..(i + 1) * row_bytes]);
-                        }
-                    }
-                    bytes_copied += batch_bytes;
-                    ry += batch_rows;
-                }
-            }
-        },
-        SlotCopyRegion::CopyRects(copy_rects) => {
-            for &cr in copy_rects {
-                let src_x_bytes = cr.src_x as usize * 4;
-                let dst_x_bytes = cr.dst_x as usize * 4;
-                let row_bytes = cr.w as usize * 4;
-                let copy_h = cr.h as usize;
-                let src_y0 = cr.src_y as usize;
-                let dst_y0 = cr.dst_y as usize;
-                let rows_per_batch = (SLOT_COPY_CHUNK / row_bytes).max(1);
-                let use_stream =
-                    copy_h.saturating_mul(row_bytes) >= filtering::scroll::STREAM_SCROLL_MIN_BYTES;
-                let flat_src = src_x_bytes == 0 && row_bytes == stride;
-                let flat_dst = dst_x_bytes == 0 && row_bytes == stride;
-                let mut ry = 0;
-                while ry < copy_h {
-                    let batch_rows = (copy_h - ry).min(rows_per_batch);
-                    let batch_bytes = batch_rows * row_bytes;
-                    if scratch.len() < batch_bytes {
-                        scratch.resize(batch_bytes.max(SLOT_COPY_CHUNK), 0);
-                    }
-                    {
-                        let src = slot_data(pool, src_slot);
-                        if flat_src {
-                            let src_off = (src_y0 + ry) * stride;
-                            scratch[..batch_bytes]
-                                .copy_from_slice(&src[src_off..src_off + batch_bytes]);
-                        } else {
-                            for i in 0..batch_rows {
-                                let src_off = (src_y0 + ry + i) * stride + src_x_bytes;
-                                scratch[i * row_bytes..(i + 1) * row_bytes]
-                                    .copy_from_slice(&src[src_off..src_off + row_bytes]);
-                            }
-                        }
-                    }
-                    {
-                        let dst = slot_data(pool, dst_slot);
-                        if use_stream {
-                            filtering::scroll::copy_packed_rows_stream(
-                                &scratch[..batch_bytes],
-                                dst,
-                                stride,
-                                dst_x_bytes,
-                                dst_y0 + ry,
-                                row_bytes,
-                                batch_rows,
-                            );
-                        } else if flat_dst {
-                            let dst_off = (dst_y0 + ry) * stride;
-                            dst[dst_off..dst_off + batch_bytes]
-                                .copy_from_slice(&scratch[..batch_bytes]);
-                        } else {
-                            for i in 0..batch_rows {
-                                let dst_off = (dst_y0 + ry + i) * stride + dst_x_bytes;
-                                dst[dst_off..dst_off + row_bytes]
-                                    .copy_from_slice(&scratch[i * row_bytes..(i + 1) * row_bytes]);
-                            }
-                        }
-                    }
-                    bytes_copied += batch_bytes;
-                    ry += batch_rows;
-                }
-            }
-        },
-    }
-    bytes_copied
-}
-
 fn copy_slot_region(
-    pool: &mut SlotPool,
-    src_slot: &Slot,
-    dst_slot: &Slot,
+    pool: &mut ShmSlotPool,
+    src_buf: &ShmBuffer,
+    dst_buf: &ShmBuffer,
     byte_len: usize,
     stride: usize,
     region: SlotCopyRegion<'_>,
-    scratch: &mut Vec<u8>,
+    decompressor: &mut ShardingDecompressor,
 ) {
-    copy_slot_region_with(
-        pool,
-        src_slot,
-        dst_slot,
-        byte_len,
-        stride,
-        region,
-        scratch,
-        |pool, slot| pool.raw_data_mut(slot),
-    );
+    let (src, dst) = pool
+        .disjoint_buffer_slices(src_buf, dst_buf)
+        .expect("swapchain buffers must be disjoint slots in the same pool with released dst");
+    filtering::copy_frame_region_parallel(src, dst, byte_len, stride, region, decompressor);
 }
 
 /// Advances the 2-slot swapchain and synchronizes stale regions (and any
@@ -745,16 +601,16 @@ pub enum RemoteBufferState {
 #[derive(Debug)]
 pub struct RemoteBuffer {
     pub metadata: BufferMetadata,
-    pub active_buffer: SlotBuffer,
+    pub active_buffer: ShmBuffer,
     /// Previous swapchain slot and the 2D tile rects written to `active_buffer`
     /// since this slot was last current (`None` requires a full copy from
     /// `active_buffer` on next incremental reuse).
-    back_buffer: Option<(SlotBuffer, Option<Vec<TileRect>>)>,
+    back_buffer: Option<(ShmBuffer, Option<Vec<TileRect>>)>,
     pub state: RemoteBufferState,
 }
 
 impl RemoteBuffer {
-    pub fn new(metadata: BufferMetadata, pool: &mut SlotPool) -> Result<Self> {
+    pub fn new(metadata: BufferMetadata, pool: &mut ShmSlotPool) -> Result<Self> {
         let local_stride = filtering::padded_shm_stride(metadata);
         let active_buffer = pool
             .create_buffer(
@@ -763,8 +619,7 @@ impl RemoteBuffer {
                 local_stride,
                 metadata.format.into(),
             )
-            .location(loc!())?
-            .0;
+            .location(loc!())?;
 
         Ok(Self {
             metadata,
@@ -778,8 +633,7 @@ impl RemoteBuffer {
         &mut self,
         incremental_rects: Option<&[TileRect]>,
         copy_rects: &[CopyRect],
-        pool: &'a mut SlotPool,
-        copy_scratch: &mut Vec<u8>,
+        pool: &'a mut ShmSlotPool,
         decompressor: &mut ShardingDecompressor,
     ) -> Result<(&'a mut [u8], usize)> {
         let metadata = self.metadata;
@@ -794,7 +648,7 @@ impl RemoteBuffer {
             metadata.height as u32,
             incremental_rects,
             copy_rects,
-            |pool, buf| pool.canvas(buf).is_some(),
+            |pool, buf| pool.is_released(buf),
             |pool, back_buffer_held| {
                 debug!(
                     back_buffer_held,
@@ -806,25 +660,23 @@ impl RemoteBuffer {
                     local_stride,
                     "creating new buffer",
                 );
-                Ok(pool
-                    .create_buffer(
-                        metadata.width,
-                        metadata.height,
-                        local_stride,
-                        metadata.format.into(),
-                    )
-                    .location(loc!())?
-                    .0)
+                pool.create_buffer(
+                    metadata.width,
+                    metadata.height,
+                    local_stride,
+                    metadata.format.into(),
+                )
+                .location(loc!())
             },
             |pool, src_buf, dst_buf, region| {
                 copy_slot_region(
                     pool,
-                    &src_buf.slot(),
-                    &dst_buf.slot(),
+                    src_buf,
+                    dst_buf,
                     byte_len,
                     stride,
                     region,
-                    copy_scratch,
+                    decompressor,
                 );
             },
         )?;
@@ -1056,14 +908,13 @@ impl RemoteSurface {
         )
     }
 
-    #[instrument(skip(self, pool, copy_scratch, decompressor), level = "debug")]
+    #[instrument(skip(self, pool, decompressor), level = "debug")]
     pub(crate) fn prepare_buffer_canvas<'a>(
         &mut self,
         metadata: BufferMetadata,
         incremental_rects: Option<&[TileRect]>,
         copy_rects: &[CopyRect],
-        pool: &'a mut SlotPool,
-        copy_scratch: &mut Vec<u8>,
+        pool: &'a mut ShmSlotPool,
         decompressor: &mut ShardingDecompressor,
     ) -> Result<(&'a mut [u8], usize)> {
         let buffer = if let Some(buffer) = &mut self.buffer
@@ -1083,13 +934,7 @@ impl RemoteSurface {
                 .insert(RemoteBuffer::new(metadata, pool).location(loc!())?)
         };
         let (canvas, stride) = buffer
-            .canvas(
-                incremental_rects,
-                copy_rects,
-                pool,
-                copy_scratch,
-                decompressor,
-            )
+            .canvas(incremental_rects, copy_rects, pool, decompressor)
             .location(loc!())?;
         self.pending_copy_damage.clear();
         self.pending_copy_damage
@@ -1458,11 +1303,26 @@ mod tests {
         }
     }
 
+    fn disjoint_slot_pair(
+        slots: &mut [Vec<u8>],
+        src_idx: usize,
+        dst_idx: usize,
+    ) -> (&[u8], &mut [u8]) {
+        assert_ne!(src_idx, dst_idx);
+        if src_idx < dst_idx {
+            let (left, right) = slots.split_at_mut(dst_idx);
+            (&left[src_idx], &mut right[0])
+        } else {
+            let (left, right) = slots.split_at_mut(src_idx);
+            (&right[0], &mut left[dst_idx])
+        }
+    }
+
     fn apply_remote_frame(
         active: &mut usize,
         back: &mut Option<(usize, Option<Vec<TileRect>>)>,
         slots: &mut Vec<Vec<u8>>,
-        scratch: &mut Vec<u8>,
+        decomp: &mut ShardingDecompressor,
         released: &[bool],
         frame: &[u8],
         incremental_rects: Option<&[TileRect]>,
@@ -1492,15 +1352,9 @@ mod tests {
                 Ok(idx)
             },
             |slots, &src_idx, &dst_idx, region| {
-                bytes_copied += copy_slot_region_with(
-                    slots,
-                    &src_idx,
-                    &dst_idx,
-                    byte_len,
-                    stride,
-                    region,
-                    scratch,
-                    |slots, &idx| &mut slots[idx],
+                let (src, dst) = disjoint_slot_pair(slots, src_idx, dst_idx);
+                bytes_copied += filtering::copy_frame_region_parallel(
+                    src, dst, byte_len, stride, region, decomp,
                 );
             },
         )
@@ -1526,26 +1380,27 @@ mod tests {
 
     #[test]
     fn test_copy_slot_region_multi_chunk_full_and_rect() {
-        // Multi-chunk full copy (`> SLOT_COPY_CHUNK`) + single-rect copy with padded stride.
+        // Multi-chunk full copy + single-rect copy with padded stride.
         let width = 300usize;
         let height = 260usize;
         let stride = width * 4 + 16;
         let byte_len = height * stride;
         let src: Vec<u8> = (0..byte_len).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
         let mut slots = vec![src.clone(), vec![0xCCu8; byte_len]];
-        let mut scratch = Vec::new();
+        let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
 
         let rect = tr(16, 10, 256, 200);
-        let copied = copy_slot_region_with(
-            &mut slots,
-            &0,
-            &1,
-            byte_len,
-            stride,
-            SlotCopyRegion::Rects(&[rect]),
-            &mut scratch,
-            |s, &idx| &mut s[idx],
-        );
+        let copied = {
+            let (s, d) = disjoint_slot_pair(&mut slots, 0, 1);
+            filtering::copy_frame_region_parallel(
+                s,
+                d,
+                byte_len,
+                stride,
+                SlotCopyRegion::Rects(&[rect]),
+                &mut decomp,
+            )
+        };
         assert_eq!(copied, 256 * 200 * 4);
         for y in 0..height {
             for x in 0..width {
@@ -1566,16 +1421,17 @@ mod tests {
         }
 
         slots[1].fill(0x55);
-        let full_copied = copy_slot_region_with(
-            &mut slots,
-            &0,
-            &1,
-            byte_len,
-            stride,
-            SlotCopyRegion::Full,
-            &mut scratch,
-            |s, &idx| &mut s[idx],
-        );
+        let full_copied = {
+            let (s, d) = disjoint_slot_pair(&mut slots, 0, 1);
+            filtering::copy_frame_region_parallel(
+                s,
+                d,
+                byte_len,
+                stride,
+                SlotCopyRegion::Full,
+                &mut decomp,
+            )
+        };
         assert_eq!(full_copied, byte_len);
         assert_eq!(slots[1], src);
     }
@@ -1606,7 +1462,7 @@ mod tests {
 
         let mut frame = make_frame(1);
         let mut slots = vec![frame.clone()];
-        let mut scratch = Vec::new();
+        let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
         let mut active = 0usize;
         let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
 
@@ -1616,7 +1472,7 @@ mod tests {
             &mut active,
             &mut back,
             &mut slots,
-            &mut scratch,
+            &mut decomp,
             &[true],
             &frame,
             Some(&[q_left]),
@@ -1637,7 +1493,7 @@ mod tests {
             &mut active,
             &mut back,
             &mut slots,
-            &mut scratch,
+            &mut decomp,
             &[false],
             &frame,
             Some(&[q_left]),
@@ -1662,7 +1518,7 @@ mod tests {
             &mut active,
             &mut back,
             &mut slots,
-            &mut scratch,
+            &mut decomp,
             &[true, false],
             &frame,
             Some(&[q_right_same_band]),
@@ -1684,7 +1540,7 @@ mod tests {
             &mut active,
             &mut back,
             &mut slots,
-            &mut scratch,
+            &mut decomp,
             &[false, true],
             &frame,
             Some(&[q_right_same_band]),
@@ -1704,7 +1560,7 @@ mod tests {
             &mut active,
             &mut back,
             &mut slots,
-            &mut scratch,
+            &mut decomp,
             &[false, true],
             &frame,
             Some(&[q_left]),
@@ -1722,7 +1578,7 @@ mod tests {
             &mut active,
             &mut back,
             &mut slots,
-            &mut scratch,
+            &mut decomp,
             &[true, false],
             &frame,
             Some(&[q_parent_left]),
@@ -1745,7 +1601,7 @@ mod tests {
             &mut active,
             &mut back,
             &mut slots,
-            &mut scratch,
+            &mut decomp,
             &[true, false],
             &frame,
             None,
@@ -1763,7 +1619,7 @@ mod tests {
             &mut active,
             &mut back,
             &mut slots,
-            &mut scratch,
+            &mut decomp,
             &[false, true],
             &frame,
             Some(&[q_bottom]),
@@ -1782,7 +1638,7 @@ mod tests {
             &mut active,
             &mut back,
             &mut slots,
-            &mut scratch,
+            &mut decomp,
             &[true, false],
             &frame,
             None,
@@ -1802,7 +1658,7 @@ mod tests {
             &mut active,
             &mut back,
             &mut slots,
-            &mut scratch,
+            &mut decomp,
             &[false, false],
             &frame,
             Some(&[q_left]),
@@ -1824,7 +1680,7 @@ mod tests {
             &mut active,
             &mut back,
             &mut slots,
-            &mut scratch,
+            &mut decomp,
             &[false, false, false],
             &frame,
             None,
@@ -1886,7 +1742,7 @@ mod tests {
         let mut scroll_y = 120usize;
         let mut frame = render_frame(scroll_y, 1);
         let mut slots = vec![frame.clone()];
-        let mut scratch = Vec::new();
+        let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
         let mut active = 0usize;
         let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
 
@@ -1942,7 +1798,7 @@ mod tests {
                 &mut active,
                 &mut back,
                 &mut slots,
-                &mut scratch,
+                &mut decomp,
                 rel,
                 &frame,
                 Some(&tiles),
@@ -2217,7 +2073,6 @@ mod tests {
         let mut slots: Vec<Vec<u8>> = vec![vec![0x5Au8; byte_len]];
         let mut active = 0usize;
         let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
-        let mut scratch = Vec::new();
 
         let mut apply_wire = |wire: &[u8], released: &[bool], expected: &[u8]| -> (usize, usize) {
             let mut rdr = wire;
@@ -2245,15 +2100,14 @@ mod tests {
                     Ok(idx)
                 },
                 |slots, &src_idx, &dst_idx, region| {
-                    copy_slot_region_with(
-                        slots,
-                        &src_idx,
-                        &dst_idx,
+                    let (src, dst) = disjoint_slot_pair(slots, src_idx, dst_idx);
+                    filtering::copy_frame_region_parallel(
+                        src,
+                        dst,
                         byte_len,
                         local_stride,
                         region,
-                        &mut scratch,
-                        |slots, &idx| &mut slots[idx],
+                        &mut decomp,
                     );
                 },
             )
@@ -2331,7 +2185,7 @@ mod tests {
         let mut slots = vec![frame.clone()];
         let mut active = 0usize;
         let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
-        let mut scratch = Vec::new();
+        let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
 
         // Sequence exercising in-place reuse, cross-slot swap, and triple-buffer
         // allocation across horizontal overlap (both signs), 2D diagonal,
@@ -2447,7 +2301,7 @@ mod tests {
                 &mut active,
                 &mut back,
                 &mut slots,
-                &mut scratch,
+                &mut decomp,
                 &rel,
                 &frame,
                 Some(&exposed_tiles),

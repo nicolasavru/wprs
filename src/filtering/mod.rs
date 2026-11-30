@@ -598,50 +598,21 @@ mod arch {
         }
 
         /// # Safety
-        /// Caller must uphold [`super::scroll::apply_scroll_rows_stream_with`] invariants.
+        /// Caller must uphold [`super::scroll::copy_strided_rows_stream_with`] invariants.
         #[inline(always)]
-        pub(super) unsafe fn apply_scroll_rows_stream(
+        pub(super) unsafe fn copy_strided_rows_stream(
             self,
-            base: *mut u8,
-            stride: usize,
-            src_x: usize,
-            dst_x: usize,
-            len: usize,
-            src_y0: usize,
-            dst_y0: usize,
-            copy_h: usize,
-            rev: bool,
-            disjoint: bool,
-        ) {
-            // SAFETY: Caller upholds disjoint-stripe and buffer bounds invariants.
-            unsafe {
-                super::scroll::apply_scroll_rows_temporal(
-                    base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
-                );
-            }
-        }
-
-        #[inline(always)]
-        pub(super) fn copy_packed_rows_stream(
-            self,
-            src_packed: &[u8],
-            dst: &mut [u8],
-            dst_stride: usize,
-            x_bytes: usize,
-            dst_y0: usize,
-            row_bytes: usize,
+            src: *const u8,
+            dst: *mut u8,
             rows: usize,
+            row_len: usize,
+            step: isize,
+            pf_src: bool,
         ) {
-            super::scroll::copy_packed_rows_stream_with(
-                ScalarKernel,
-                src_packed,
-                dst,
-                dst_stride,
-                x_bytes,
-                dst_y0,
-                row_bytes,
-                rows,
-            );
+            // SAFETY: Caller upholds disjoint-row and buffer bounds invariants.
+            unsafe {
+                super::scroll::copy_strided_rows_temporal(src, dst, rows, row_len, step, pf_src);
+            }
         }
 
         #[cfg(test)]
@@ -730,11 +701,9 @@ pub(crate) mod prefetch {
     /// `ptr` must be valid for reads of `len_bytes` bytes.
     #[inline(always)]
     pub(crate) unsafe fn row_t0(ptr: *const u8, len_bytes: usize) {
-        let mut off = 0usize;
-        while off < len_bytes {
-            // SAFETY: `off < len_bytes`, caller guarantees `ptr` is valid for `len_bytes`.
-            read_t0(unsafe { ptr.add(off) });
-            off += CACHE_LINE_BYTES;
+        for cl in 0..len_bytes.div_ceil(CACHE_LINE_BYTES) {
+            // SAFETY: `cl * CACHE_LINE_BYTES < len_bytes`, caller guarantees `ptr` is valid for `len_bytes`.
+            read_t0(unsafe { ptr.add(cl * CACHE_LINE_BYTES) });
         }
     }
 
@@ -745,11 +714,9 @@ pub(crate) mod prefetch {
     /// `ptr` must be valid for reads of `len_bytes` bytes.
     #[inline(always)]
     pub(crate) unsafe fn row_nta(ptr: *const u8, len_bytes: usize) {
-        let mut off = 0usize;
-        while off < len_bytes {
-            // SAFETY: `off < len_bytes`, caller guarantees `ptr` is valid for `len_bytes`.
-            read_nta(unsafe { ptr.add(off) });
-            off += CACHE_LINE_BYTES;
+        for cl in 0..len_bytes.div_ceil(CACHE_LINE_BYTES) {
+            // SAFETY: `cl * CACHE_LINE_BYTES < len_bytes`, caller guarantees `ptr` is valid for `len_bytes`.
+            read_nta(unsafe { ptr.add(cl * CACHE_LINE_BYTES) });
         }
     }
 }
@@ -771,11 +738,13 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 pub use scroll::FrameHints;
+pub use scroll::SlotCopyRegion;
 pub use scroll::TranslationHint;
 pub use scroll::apply_copy_rect_in_place;
 pub use scroll::apply_copy_rect_in_place_parallel;
 pub use scroll::apply_copy_rects_in_place;
 pub use scroll::apply_copy_rects_in_place_parallel;
+pub use scroll::copy_frame_region_parallel;
 pub use scroll::detect_copy_rects;
 pub use scroll::detect_copy_rects_with_hints;
 pub use tile_cache::ClientTileCache;
@@ -9164,7 +9133,7 @@ pub fn filter_and_compress(
 
 /// Returns a 64-byte-aligned row stride (in bytes) for `width_px` 4-byte
 /// pixels so odd window widths (e.g., `1366`/`1921`/`3839` px) satisfy
-/// non-temporal `vmovntdq` row alignment on `wprsc` `SlotPool` canvases.
+/// non-temporal `vmovntdq` row alignment on `wprsc` `wl_shm` canvases.
 ///
 /// Widths whose packed row width is already a multiple of 64 bytes (such as
 /// `1024`, `1920`, `2048`, `2560`, `3072`, `3840`, and `4096` px) return their
@@ -20889,10 +20858,10 @@ mod tests {
             }
         }
 
-        // 2. Direct `tier.apply_scroll_rows_stream` / `apply_scroll_rows_temporal`
-        //    and `tier.copy_packed_rows_stream` parity across all supported tiers,
-        //    odd widths, aligned/unaligned `rect.x`, padded strides, and every
-        //    `dy` overlap/disjoint boundary.
+        // 2. Direct `scroll::copy_rect_rows` (both disjoint cross-slot and
+        //    in-place scroll, streaming and temporal) parity across all
+        //    supported tiers, odd widths, aligned/unaligned `rect.x`, padded
+        //    strides, and every `dy` overlap/disjoint boundary.
         let rect_xs: &[u32] = if cfg!(miri) {
             &[0, 1, 7, 16, 17]
         } else {
@@ -20922,32 +20891,42 @@ mod tests {
                         .map(|i| ((i * 29 + rw as usize * 7 + rx as usize) & 0xFF) as u8)
                         .collect();
 
-                    // Test `copy_packed_rows_stream` per tier.
-                    let packed: Vec<u8> = (0..7 * rw as usize * 4)
-                        .map(|i| ((i * 41 + 9) & 0xFF) as u8)
+                    // Test disjoint cross-slot `copy_rect_rows` per tier (streaming + temporal).
+                    let src_other: Vec<u8> = (0..frame_h * st)
+                        .map(|i| ((i * 41 + 9 + rx as usize) & 0xFF) as u8)
                         .collect();
                     let mut ref_dst = base.clone();
                     for r in 0..7usize {
+                        let s = (1 + r) * st + rx as usize * 4;
                         let d = (2 + r) * st + rx as usize * 4;
-                        ref_dst[d..d + rw as usize * 4].copy_from_slice(
-                            &packed[r * rw as usize * 4..(r + 1) * rw as usize * 4],
-                        );
+                        ref_dst[d..d + rw as usize * 4]
+                            .copy_from_slice(&src_other[s..s + rw as usize * 4]);
                     }
                     for &tier in &tiers {
-                        let mut dst = base.clone();
-                        tier.copy_packed_rows_stream(
-                            &packed,
-                            &mut dst,
-                            st,
-                            rx as usize * 4,
-                            2,
-                            rw as usize * 4,
-                            7,
-                        );
-                        assert_eq!(
-                            dst, ref_dst,
-                            "copy_packed_rows_stream mismatch tier={tier:?} rx={rx} rw={rw} pad={stride_pad}"
-                        );
+                        for use_stream in [false, true] {
+                            let mut dst = base.clone();
+                            unsafe {
+                                scroll::copy_rect_rows(
+                                    src_other.as_ptr(),
+                                    dst.as_mut_ptr(),
+                                    st,
+                                    rx as usize * 4,
+                                    rx as usize * 4,
+                                    rw as usize * 4,
+                                    1,
+                                    2,
+                                    7,
+                                    false,
+                                    true,
+                                    tier,
+                                    use_stream,
+                                );
+                            }
+                            assert_eq!(
+                                dst, ref_dst,
+                                "disjoint copy_rect_rows mismatch tier={tier:?} stream={use_stream} rx={rx} rw={rw} pad={stride_pad}"
+                            );
+                        }
                     }
 
                     // Test streaming and temporal scroll-row blits.
@@ -20995,38 +20974,27 @@ mod tests {
                         for &tier in &tiers {
                             for stream in [false, true] {
                                 let mut buf = base.clone();
+                                let p = buf.as_mut_ptr();
                                 unsafe {
-                                    if stream {
-                                        tier.apply_scroll_rows_stream(
-                                            buf.as_mut_ptr(),
-                                            st,
-                                            rx as usize * 4,
-                                            rx as usize * 4,
-                                            rw as usize * 4,
-                                            src_y0,
-                                            dst_y0,
-                                            copy_h,
-                                            !move_up,
-                                            disjoint,
-                                        );
-                                    } else {
-                                        scroll::apply_scroll_rows_temporal(
-                                            buf.as_mut_ptr(),
-                                            st,
-                                            rx as usize * 4,
-                                            rx as usize * 4,
-                                            rw as usize * 4,
-                                            src_y0,
-                                            dst_y0,
-                                            copy_h,
-                                            !move_up,
-                                            disjoint,
-                                        );
-                                    }
+                                    scroll::copy_rect_rows(
+                                        p.cast_const(),
+                                        p,
+                                        st,
+                                        rx as usize * 4,
+                                        rx as usize * 4,
+                                        rw as usize * 4,
+                                        src_y0,
+                                        dst_y0,
+                                        copy_h,
+                                        !move_up,
+                                        disjoint,
+                                        tier,
+                                        stream,
+                                    );
                                 }
                                 assert_eq!(
                                     buf, expected,
-                                    "apply_scroll_rows mismatch tier={tier:?} stream={stream} cr={cr:?} pad={stride_pad}"
+                                    "copy_rect_rows mismatch tier={tier:?} stream={stream} cr={cr:?} pad={stride_pad}"
                                 );
                             }
                         }
@@ -21132,6 +21100,264 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_copy_frame_region_parallel_cross_tier_parity() {
+        let tiers = arch::Tier::supported_tiers();
+        let mut decomp_mt = ShardingDecompressor::new(NonZeroUsize::new(4).unwrap()).unwrap();
+        let mut decomp_1t = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+
+        // Exercise tiny (< 512 KiB serial), medium (>= 512 KiB parallel temporal),
+        // and large (>= 12 MiB parallel NT streaming) across `Full`, `Rects`
+        // (including overlapping, duplicate, empty, and skewed vertical layouts),
+        // and `CopyRects` (1D, 2D diagonal, multi-pane, and odd padded stride).
+        let w = 1029usize; // odd width -> padded stride 4160 (64B aligned, 44B pad)
+        let h = 360usize;
+        let stride = padded_stride_bytes(w).unwrap();
+        assert_eq!(stride, 4160);
+        let byte_len = h * stride; // ~1.43 MiB (> 512 KiB parallel threshold)
+        let src: Vec<u8> = (0..byte_len)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+
+        // 1. `Full`: tiny (below threshold) + parallel (> 512 KiB) + odd byte_len.
+        for &len in &[0usize, 13, 64, 4096, byte_len - 19, byte_len] {
+            for &tier in &tiers {
+                for allow_stream in [false, true] {
+                    for decomp in [&mut decomp_1t, &mut decomp_mt] {
+                        let mut dst = vec![0xA5u8; byte_len];
+                        let copied = scroll::copy_frame_region_pool_with(
+                            &src,
+                            &mut dst,
+                            len,
+                            stride,
+                            SlotCopyRegion::Full,
+                            &mut decomp.pool,
+                            tier,
+                            allow_stream,
+                        );
+                        assert_eq!(copied, len);
+                        assert_eq!(&dst[..len], &src[..len]);
+                        assert!(dst[len..].iter().all(|&b| b == 0xA5));
+                    }
+                }
+            }
+        }
+
+        // 2. `Rects`: tiny, overlapping/duplicate, skewed (1 tiny top + large bottom),
+        //    and empty rects mixed in.
+        let rect_sets: &[&[TileRect]] = &[
+            &[],
+            &[TileRect {
+                x: 91,
+                y: 17,
+                w: 13,
+                h: 19,
+            }],
+            &[
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 0,
+                    h: 50,
+                },
+                TileRect {
+                    x: 7,
+                    y: 5,
+                    w: 500,
+                    h: 220,
+                },
+                TileRect {
+                    x: 200,
+                    y: 80,
+                    w: 500,
+                    h: 220,
+                }, // partial 2D overlap with previous rect!
+                TileRect {
+                    x: 7,
+                    y: 5,
+                    w: 500,
+                    h: 220,
+                }, // exact duplicate!
+            ],
+            &[
+                TileRect {
+                    x: 3,
+                    y: 1,
+                    w: 16,
+                    h: 16,
+                },
+                TileRect {
+                    x: 0,
+                    y: 160,
+                    w: 1029,
+                    h: 200,
+                }, // skewed heavy bottom band
+            ],
+        ];
+        for &rects in rect_sets {
+            let mut expected = vec![0x5Au8; byte_len];
+            let mut exp_bytes = 0usize;
+            for &r in rects {
+                if r.w == 0 || r.h == 0 {
+                    continue;
+                }
+                let xb = r.x as usize * 4;
+                let rb = r.w as usize * 4;
+                for dy in 0..r.h as usize {
+                    let off = (r.y as usize + dy) * stride + xb;
+                    expected[off..off + rb].copy_from_slice(&src[off..off + rb]);
+                }
+                exp_bytes += r.h as usize * rb;
+            }
+            for &tier in &tiers {
+                for allow_stream in [false, true] {
+                    for decomp in [&mut decomp_1t, &mut decomp_mt] {
+                        let mut dst = vec![0x5Au8; byte_len];
+                        let copied = scroll::copy_frame_region_pool_with(
+                            &src,
+                            &mut dst,
+                            byte_len,
+                            stride,
+                            SlotCopyRegion::Rects(rects),
+                            &mut decomp.pool,
+                            tier,
+                            allow_stream,
+                        );
+                        assert_eq!(copied, exp_bytes);
+                        assert_eq!(
+                            dst, expected,
+                            "Rects mismatch tier={tier:?} stream={allow_stream}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. `CopyRects`: 1D vertical, 1D horizontal, 2D diagonal, and 2-pane split.
+        let copy_sets: &[&[CopyRect]] = &[
+            &[CopyRect {
+                src_x: 0,
+                src_y: 48,
+                dst_x: 0,
+                dst_y: 0,
+                w: 1029,
+                h: 312,
+            }],
+            &[CopyRect {
+                src_x: 73,
+                src_y: 40,
+                dst_x: 11,
+                dst_y: 8,
+                w: 940,
+                h: 300,
+            }],
+            &[
+                CopyRect {
+                    src_x: 0,
+                    src_y: 32,
+                    dst_x: 0,
+                    dst_y: 0,
+                    w: 480,
+                    h: 320,
+                },
+                CopyRect {
+                    src_x: 540,
+                    src_y: 16,
+                    dst_x: 500,
+                    dst_y: 16,
+                    w: 480,
+                    h: 320,
+                },
+            ],
+        ];
+        for &crs in copy_sets {
+            let mut expected = vec![0x3Cu8; byte_len];
+            let mut exp_bytes = 0usize;
+            for &cr in crs {
+                let sx = cr.src_x as usize * 4;
+                let dx = cr.dst_x as usize * 4;
+                let rb = cr.w as usize * 4;
+                for dy in 0..cr.h as usize {
+                    let s = (cr.src_y as usize + dy) * stride + sx;
+                    let d = (cr.dst_y as usize + dy) * stride + dx;
+                    expected[d..d + rb].copy_from_slice(&src[s..s + rb]);
+                }
+                exp_bytes += cr.h as usize * rb;
+            }
+            for &tier in &tiers {
+                for allow_stream in [false, true] {
+                    for decomp in [&mut decomp_1t, &mut decomp_mt] {
+                        let mut dst = vec![0x3Cu8; byte_len];
+                        let copied = scroll::copy_frame_region_pool_with(
+                            &src,
+                            &mut dst,
+                            byte_len,
+                            stride,
+                            SlotCopyRegion::CopyRects(crs),
+                            &mut decomp.pool,
+                            tier,
+                            allow_stream,
+                        );
+                        assert_eq!(copied, exp_bytes);
+                        assert_eq!(
+                            dst, expected,
+                            "CopyRects mismatch tier={tier:?} stream={allow_stream}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Streaming threshold (`>= 12 MiB`) full + copy_rects + rects parity.
+        let big_w = 2048usize;
+        let big_h = 1600usize;
+        let big_stride = big_w * 4;
+        let big_len = big_h * big_stride; // 12.5 MiB > STREAM_SCROLL_MIN_BYTES
+        let big_src: Vec<u8> = (0..big_len)
+            .map(|i| ((i.wrapping_mul(17) ^ (i >> 9)) & 0xFF) as u8)
+            .collect();
+        for &tier in &tiers {
+            let mut big_dst = vec![0xEEu8; big_len];
+            assert_eq!(
+                scroll::copy_frame_region_pool_with(
+                    &big_src,
+                    &mut big_dst,
+                    big_len,
+                    big_stride,
+                    SlotCopyRegion::Full,
+                    &mut decomp_mt.pool,
+                    tier,
+                    true,
+                ),
+                big_len
+            );
+            assert_eq!(big_dst, big_src, "big Full stream mismatch tier={tier:?}");
+
+            big_dst.fill(0x11);
+            let big_rect = TileRect {
+                x: 0,
+                y: 0,
+                w: big_w as u32,
+                h: big_h as u32,
+            };
+            assert_eq!(
+                scroll::copy_frame_region_pool_with(
+                    &big_src,
+                    &mut big_dst,
+                    big_len,
+                    big_stride,
+                    SlotCopyRegion::Rects(&[big_rect]),
+                    &mut decomp_mt.pool,
+                    tier,
+                    true,
+                ),
+                big_len
+            );
+            assert_eq!(big_dst, big_src, "big Rects stream mismatch tier={tier:?}");
         }
     }
 

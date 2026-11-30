@@ -2071,43 +2071,21 @@ impl Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::scroll::apply_scroll_rows_stream_with`] invariants.
+    /// Caller must uphold [`super::scroll::copy_strided_rows_stream_with`] invariants.
     #[inline(always)]
-    pub(super) unsafe fn apply_scroll_rows_stream(
+    pub(super) unsafe fn copy_strided_rows_stream(
         self,
-        base: *mut u8,
-        stride: usize,
-        src_x: usize,
-        dst_x: usize,
-        len: usize,
-        src_y0: usize,
-        dst_y0: usize,
-        copy_h: usize,
-        rev: bool,
-        disjoint: bool,
-    ) {
-        // SAFETY: Caller upholds disjoint-stripe and buffer bounds invariants.
-        unsafe {
-            super::scroll::apply_scroll_rows_temporal(
-                base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
-            );
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn copy_packed_rows_stream(
-        self,
-        src_packed: &[u8],
-        dst: &mut [u8],
-        dst_stride: usize,
-        x_bytes: usize,
-        dst_y0: usize,
-        row_bytes: usize,
+        src: *const u8,
+        dst: *mut u8,
         rows: usize,
+        row_len: usize,
+        step: isize,
+        pf_src: bool,
     ) {
-        super::scroll::copy_packed_rows_stream_with(
-            Kernel, src_packed, dst, dst_stride, x_bytes, dst_y0, row_bytes, rows,
-        );
+        // SAFETY: Caller upholds disjoint-row and buffer bounds invariants.
+        unsafe {
+            super::scroll::copy_strided_rows_temporal(src, dst, rows, row_len, step, pf_src);
+        }
     }
 
     #[cfg(test)]

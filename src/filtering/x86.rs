@@ -9414,47 +9414,21 @@ macro_rules! define_tier_wrappers {
 
             #[target_feature(enable = $feat)]
             #[inline(never)]
-            pub(super) unsafe fn apply_scroll_rows_stream<const PREFETCH_SRC: bool>(
-                base: *mut u8,
-                stride: usize,
-                src_x: usize,
-                dst_x: usize,
-                len: usize,
-                src_y0: usize,
-                dst_y0: usize,
-                copy_h: usize,
-                rev: bool,
-                disjoint: bool,
+            pub(super) unsafe fn copy_strided_rows_stream<const PREFETCH_SRC: bool>(
+                src: *const u8,
+                dst: *mut u8,
+                rows: usize,
+                row_len: usize,
+                step: isize,
             ) {
-                // SAFETY: Caller verified CPU feature support and disjoint-stripe bounds.
+                // SAFETY: Caller verified CPU feature support and disjoint-row bounds.
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::scroll::apply_scroll_rows_stream_with::<
+                    crate::filtering::scroll::copy_strided_rows_stream_with::<
                         super::$tier_mod::Kernel,
                         PREFETCH_SRC,
-                    >(
-                        kernel, base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev,
-                        disjoint,
-                    );
+                    >(kernel, src, dst, rows, row_len, step);
                 }
-            }
-
-            #[target_feature(enable = $feat)]
-            #[inline(never)]
-            pub(super) unsafe fn copy_packed_rows_stream(
-                src_packed: &[u8],
-                dst: &mut [u8],
-                dst_stride: usize,
-                x_bytes: usize,
-                dst_y0: usize,
-                row_bytes: usize,
-                rows: usize,
-            ) {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`.
-                let kernel = unsafe { super::$tier_mod::Kernel::new_unchecked() };
-                crate::filtering::scroll::copy_packed_rows_stream_with(
-                    kernel, src_packed, dst, dst_stride, x_bytes, dst_y0, row_bytes, rows,
-                );
             }
 
             #[cfg(test)]
@@ -10972,24 +10946,19 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::scroll::apply_scroll_rows_stream_with`] invariants.
+    /// Caller must uphold [`super::scroll::copy_strided_rows_stream_with`] invariants.
     #[inline(always)]
-    pub(super) unsafe fn apply_scroll_rows_stream(
+    pub(super) unsafe fn copy_strided_rows_stream(
         self,
-        base: *mut u8,
-        stride: usize,
-        src_x: usize,
-        dst_x: usize,
-        len: usize,
-        src_y0: usize,
-        dst_y0: usize,
-        copy_h: usize,
-        rev: bool,
-        disjoint: bool,
+        src: *const u8,
+        dst: *mut u8,
+        rows: usize,
+        row_len: usize,
+        step: isize,
+        pf_src: bool,
     ) {
-        let pf_src = super::scroll::should_prefetch_scroll_stripe(stride, len);
         // SAFETY: Each arm's tier witness verifies required CPU features, and
-        // caller upholds disjoint-stripe and buffer bounds invariants.
+        // caller upholds disjoint-row and buffer bounds invariants.
         unsafe {
             match self {
                 #[cfg(all(
@@ -11001,9 +10970,9 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Scalar => super::scroll::apply_scroll_rows_temporal(
-                    base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
-                ),
+                Self::Scalar => {
+                    super::scroll::copy_strided_rows_temporal(src, dst, rows, row_len, step, pf_src)
+                },
                 #[cfg(all(
                     not(target_feature = "avx2"),
                     not(all(
@@ -11014,12 +10983,12 @@ impl X86Tier {
                 ))]
                 Self::Ssse3 => {
                     if pf_src {
-                        dispatch_ssse3::apply_scroll_rows_stream::<true>(
-                            base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                        dispatch_ssse3::copy_strided_rows_stream::<true>(
+                            src, dst, rows, row_len, step,
                         );
                     } else {
-                        dispatch_ssse3::apply_scroll_rows_stream::<false>(
-                            base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                        dispatch_ssse3::copy_strided_rows_stream::<false>(
+                            src, dst, rows, row_len, step,
                         );
                     }
                 },
@@ -11030,93 +10999,27 @@ impl X86Tier {
                 )))]
                 Self::Avx2 => {
                     if pf_src {
-                        dispatch_avx2::apply_scroll_rows_stream::<true>(
-                            base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                        dispatch_avx2::copy_strided_rows_stream::<true>(
+                            src, dst, rows, row_len, step,
                         );
                     } else {
-                        dispatch_avx2::apply_scroll_rows_stream::<false>(
-                            base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                        dispatch_avx2::copy_strided_rows_stream::<false>(
+                            src, dst, rows, row_len, step,
                         );
                     }
                 },
                 Self::Avx512 => {
                     if pf_src {
-                        dispatch_avx512::apply_scroll_rows_stream::<true>(
-                            base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                        dispatch_avx512::copy_strided_rows_stream::<true>(
+                            src, dst, rows, row_len, step,
                         );
                     } else {
-                        dispatch_avx512::apply_scroll_rows_stream::<false>(
-                            base, stride, src_x, dst_x, len, src_y0, dst_y0, copy_h, rev, disjoint,
+                        dispatch_avx512::copy_strided_rows_stream::<false>(
+                            src, dst, rows, row_len, step,
                         );
                     }
                 },
             }
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn copy_packed_rows_stream(
-        self,
-        src_packed: &[u8],
-        dst: &mut [u8],
-        dst_stride: usize,
-        x_bytes: usize,
-        dst_y0: usize,
-        row_bytes: usize,
-        rows: usize,
-    ) {
-        match self {
-            #[cfg(all(
-                not(target_feature = "ssse3"),
-                not(target_feature = "avx2"),
-                not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )),
-            ))]
-            Self::Scalar => super::scroll::copy_packed_rows_stream_with(
-                ScalarKernel,
-                src_packed,
-                dst,
-                dst_stride,
-                x_bytes,
-                dst_y0,
-                row_bytes,
-                rows,
-            ),
-            #[cfg(all(
-                not(target_feature = "avx2"),
-                not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )),
-            ))]
-            // SAFETY: `X86Tier::Ssse3` is produced only after verifying `ssse3`.
-            Self::Ssse3 => unsafe {
-                dispatch_ssse3::copy_packed_rows_stream(
-                    src_packed, dst, dst_stride, x_bytes, dst_y0, row_bytes, rows,
-                );
-            },
-            #[cfg(not(all(
-                target_feature = "avx512bw",
-                target_feature = "avx512vl",
-                target_feature = "avx512vbmi",
-            )))]
-            // SAFETY: `X86Tier::Avx2` is produced only after verifying `avx2`.
-            Self::Avx2 => unsafe {
-                dispatch_avx2::copy_packed_rows_stream(
-                    src_packed, dst, dst_stride, x_bytes, dst_y0, row_bytes, rows,
-                );
-            },
-            // SAFETY: `X86Tier::Avx512` is produced only after verifying
-            // `avx512bw + avx512vl + avx512vbmi`.
-            Self::Avx512 => unsafe {
-                dispatch_avx512::copy_packed_rows_stream(
-                    src_packed, dst, dst_stride, x_bytes, dst_y0, row_bytes, rows,
-                );
-            },
         }
     }
 
