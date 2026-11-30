@@ -4859,9 +4859,39 @@ mod tests {
             h.roundtrip();
         };
 
-        // 1. Frame A -> first emitted header after connect sets `reset_tile_cache = true`.
-        commit_frame(&mut h, &frame_a);
+        // 0. Before `Event::SetTileCacheConfig`, `wprsd` starts with the tile
+        //    cache disabled (`reset_tile_cache = Some(DISABLED)`) so initial
+        //    sync frames never exceed a client's configured budget.
+        commit_frame(&mut h, &frame_b);
         let sid = h.server_surface_id(&surface);
+        let mut got_pre = None;
+        for msg in h.drain_messages() {
+            if let SendType::RawBuffer(rb) = msg {
+                let (hdr, hits) = decode_rb(rb, &mut canvas, &mut client_cache);
+                h.ack_frame(hdr.frame_seq);
+                got_pre = Some((hdr, hits));
+            }
+        }
+        let (hdr_pre, hits_pre) = got_pre.expect("expected pre-negotiation RawBuffer");
+        assert_eq!(
+            hdr_pre.reset_tile_cache,
+            Some(crate::serialization::TileCacheConfig::DISABLED)
+        );
+        assert_eq!(hits_pre, 0);
+        assert_eq!(h.state.tile_cache.occupied_slots(), 0);
+        assert_eq!(canvas, frame_b);
+
+        // 1. Client negotiates `DEFAULT` -> Frame A emits `reset_tile_cache = Some(DEFAULT)`.
+        let conn_id = h.state.active_conn_id.unwrap();
+        h.state.handle_event(
+            conn_id,
+            crate::serialization::RecvType::Object(
+                crate::serialization::Event::SetTileCacheConfig(
+                    crate::serialization::TileCacheConfig::DEFAULT,
+                ),
+            ),
+        );
+        commit_frame(&mut h, &frame_a);
         let mut got_a1 = None;
         for msg in h.drain_messages() {
             if let SendType::RawBuffer(rb) = msg {
@@ -4871,7 +4901,10 @@ mod tests {
             }
         }
         let (hdr_a1, hits_a1) = got_a1.expect("expected RawBuffer for frame A1");
-        assert!(hdr_a1.reset_tile_cache);
+        assert_eq!(
+            hdr_a1.reset_tile_cache,
+            Some(crate::serialization::TileCacheConfig::DEFAULT)
+        );
         assert_eq!(hits_a1, 0);
         assert_eq!(canvas, frame_a);
 
@@ -4880,7 +4913,7 @@ mod tests {
         for msg in h.drain_messages() {
             if let SendType::RawBuffer(rb) = msg {
                 let (hdr, _) = decode_rb(rb, &mut canvas, &mut client_cache);
-                assert!(!hdr.reset_tile_cache);
+                assert!(hdr.reset_tile_cache.is_none());
                 h.ack_frame(hdr.frame_seq);
             }
         }
@@ -4896,12 +4929,13 @@ mod tests {
             }
         }
         let (hdr_a2, hits_a2) = got_a2.expect("expected RawBuffer for frame A2");
-        assert!(!hdr_a2.reset_tile_cache);
+        assert!(hdr_a2.reset_tile_cache.is_none());
         assert_eq!(hits_a2, hdr_a2.tile_rects.len());
         assert_eq!(canvas, frame_a);
 
-        // 3. `BufferResyncRequested` resets server tile cache and sets `reset_tile_cache = true`
-        //    on the next emitted full frame (self-healing, 0 CacheHits).
+        // 3. `BufferResyncRequested` resets server tile cache and sets
+        //    `reset_tile_cache = Some(DEFAULT)` on the next emitted full frame
+        //    (self-healing, 0 CacheHits).
         let conn_id = h.state.active_conn_id.unwrap();
         h.state.handle_event(
             conn_id,
@@ -4923,21 +4957,80 @@ mod tests {
             }
         }
         let (hdr_resync, hits_resync) = got_resync.expect("expected RawBuffer after resync");
-        assert!(hdr_resync.reset_tile_cache);
+        assert_eq!(
+            hdr_resync.reset_tile_cache,
+            Some(crate::serialization::TileCacheConfig::DEFAULT)
+        );
         assert!(!hdr_resync.incremental);
         assert_eq!(hits_resync, 0);
         assert_eq!(canvas, frame_b);
 
-        // 4. Disconnect clears server tile cache; reconnect starts fresh with `reset_tile_cache = true`.
-        assert!(h.state.tile_cache.occupied_slots() > 0);
+        // 4. `Event::SetTileCacheConfig(DISABLED)` emits an in-band disable reset
+        //    and bypasses tile caching cleanly.
+        h.state.handle_event(
+            conn_id,
+            crate::serialization::RecvType::Object(
+                crate::serialization::Event::SetTileCacheConfig(
+                    crate::serialization::TileCacheConfig::DISABLED,
+                ),
+            ),
+        );
+        commit_frame(&mut h, &frame_a);
+        let mut got_disabled = None;
+        for msg in h.drain_messages() {
+            if let SendType::RawBuffer(rb) = msg {
+                let (hdr, hits) = decode_rb(rb, &mut canvas, &mut client_cache);
+                h.ack_frame(hdr.frame_seq);
+                got_disabled = Some((hdr, hits));
+            }
+        }
+        let (hdr_dis, hits_dis) = got_disabled.expect("expected RawBuffer after disable");
+        assert_eq!(
+            hdr_dis.reset_tile_cache,
+            Some(crate::serialization::TileCacheConfig::DISABLED)
+        );
+        assert_eq!(hits_dis, 0);
+        assert_eq!(h.state.tile_cache.occupied_slots(), 0);
+        assert_eq!(client_cache.occupied_slots(), 0);
+        assert_eq!(canvas, frame_a);
+
+        // 5. Disconnect clears server tile cache; reconnect starts conservative
+        //    (`reset_tile_cache = Some(DISABLED)`) until the new client
+        //    negotiates `SetTileCacheConfig`.
         h.disconnect_wprsc();
         assert_eq!(h.state.tile_cache.occupied_slots(), 0);
         assert_eq!(h.state.tile_cache.used_bytes(), 0);
 
         h.connect_wprsc();
         client_cache.clear();
-        let _ = h.drain_messages();
         commit_frame(&mut h, &frame_a);
+        let mut got_reconn_sync = None;
+        for msg in h.drain_messages() {
+            if let SendType::RawBuffer(rb) = msg {
+                let (hdr, hits) = decode_rb(rb, &mut canvas, &mut client_cache);
+                h.ack_frame(hdr.frame_seq);
+                got_reconn_sync = Some((hdr, hits));
+            }
+        }
+        let (hdr_reconn_sync, hits_reconn_sync) =
+            got_reconn_sync.expect("expected initial sync RawBuffer on reconnect");
+        assert_eq!(
+            hdr_reconn_sync.reset_tile_cache,
+            Some(crate::serialization::TileCacheConfig::DISABLED)
+        );
+        assert_eq!(hits_reconn_sync, 0);
+        assert_eq!(canvas, frame_a);
+
+        let conn_id2 = h.state.active_conn_id.unwrap();
+        h.state.handle_event(
+            conn_id2,
+            crate::serialization::RecvType::Object(
+                crate::serialization::Event::SetTileCacheConfig(
+                    crate::serialization::TileCacheConfig::DEFAULT,
+                ),
+            ),
+        );
+        commit_frame(&mut h, &frame_b);
         let mut got_reconn = None;
         for msg in h.drain_messages() {
             if let SendType::RawBuffer(rb) = msg {
@@ -4947,9 +5040,12 @@ mod tests {
             }
         }
         let (hdr_reconn, hits_reconn) = got_reconn.expect("expected RawBuffer after reconnect");
-        assert!(hdr_reconn.reset_tile_cache);
+        assert_eq!(
+            hdr_reconn.reset_tile_cache,
+            Some(crate::serialization::TileCacheConfig::DEFAULT)
+        );
         assert_eq!(hits_reconn, 0);
-        assert_eq!(canvas, frame_a);
+        assert_eq!(canvas, frame_b);
     }
 
     #[test]

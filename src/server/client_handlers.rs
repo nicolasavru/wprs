@@ -64,6 +64,7 @@ use crate::serialization::Event;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
+use crate::serialization::TileCacheConfig;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::CursorImage;
@@ -1289,13 +1290,14 @@ impl WprsServerState {
         for (_, (_, global_id)) in old_outputs {
             self.dh.remove_global::<Self>(global_id);
         }
-        // Reset compression mode to Lossless on each new connection so a
-        // lossless client never inherits a prior hybrid client's setting.
+        // Start conservative (`Lossless`, tile cache disabled) on every new
+        // connection so initial sync frames never exceed a reconnecting
+        // client's configured budget before `Event::SetTileCacheConfig` arrives.
         self.compression_mode = CompressionMode::Lossless;
         self.synced_buffers.clear();
         self.pending_pointer_hints.clear();
         self.last_pointer_pos = None;
-        self.tile_cache.reset_for_peer();
+        self.tile_cache.reconfigure(TileCacheConfig::DISABLED);
         self.dirty_sync_surfaces.clear();
         self.committed_surfaces.clear();
 
@@ -1572,6 +1574,19 @@ impl WprsServerState {
     }
 
     #[instrument(skip(self), level = "debug")]
+    fn handle_set_tile_cache_config(&mut self, config: TileCacheConfig) -> Result<()> {
+        let clamped = config.clamped();
+        if clamped != config {
+            warn!("clamping client tile cache config {config:?} -> {clamped:?}");
+        }
+        if clamped != self.tile_cache.config() {
+            info!("client set tile cache config: {clamped:?}");
+            self.tile_cache.reconfigure(clamped);
+        }
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, conn_id: u64, event: RecvType<Event>) {
         match event {
             RecvType::Connected => {
@@ -1611,6 +1626,9 @@ impl WprsServerState {
             },
             RecvType::Object(Event::SetCompressionMode(mode)) => {
                 self.handle_set_compression_mode(mode)
+            },
+            RecvType::Object(Event::SetTileCacheConfig(config)) => {
+                self.handle_set_tile_cache_config(config)
             },
             RecvType::Object(Event::FrameAck { seq }) => self.handle_frame_ack(seq),
             RecvType::Object(Event::Heartbeat { seq }) => self.handle_heartbeat(seq),
@@ -2377,12 +2395,39 @@ mod tests {
         );
         assert_eq!(state.compression_mode, CompressionMode::Lossless);
 
-        // Client 1 connects -> activates session -> sets Hybrid mode.
+        // Client 1 connects -> activates session -> sets Hybrid mode and custom tile cache config.
         let client1 = UnixStream::connect(&sock_path).unwrap();
         let (conn1, msg1) = reader.recv().unwrap();
         assert_matches!(msg1, RecvType::Connected);
         state.handle_event(conn1, msg1);
         assert_eq!(state.compression_mode, CompressionMode::Lossless);
+        assert_eq!(state.tile_cache.config(), TileCacheConfig::DISABLED);
+
+        let custom_tc = TileCacheConfig::new(64 * 1024 * 1024, 32_768).unwrap();
+        state.handle_event(
+            conn1,
+            RecvType::Object(Event::SetTileCacheConfig(custom_tc)),
+        );
+        assert_eq!(state.tile_cache.config(), custom_tc);
+
+        // Oversized untrusted client tile cache values are clamped safely.
+        let oversized_tc = TileCacheConfig {
+            l2_budget_bytes: u32::MAX,
+            max_slots: u32::MAX,
+        };
+        state.handle_event(
+            conn1,
+            RecvType::Object(Event::SetTileCacheConfig(oversized_tc)),
+        );
+        assert_eq!(state.tile_cache.config(), oversized_tc.clamped());
+
+        // Zero budget disables tile cache cleanly.
+        state.handle_event(
+            conn1,
+            RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DISABLED)),
+        );
+        assert!(!state.tile_cache.is_enabled());
+        assert_eq!(state.tile_cache.config(), TileCacheConfig::DISABLED);
 
         let hybrid = CompressionMode::Hybrid {
             quality: 85,
@@ -2402,7 +2447,9 @@ mod tests {
             assert_eq!(state.compression_mode, hybrid);
         }
 
-        // Client 1 disconnects and Client 2 connects -> `handle_connect` resets to Lossless.
+        // Client 1 disconnects and Client 2 connects -> `handle_connect` resets
+        // both compression mode (`Lossless`) and tile cache (`DISABLED`) until
+        // Client 2 negotiates its own config.
         drop(client1);
         let (disc1, disc_msg1) = reader.recv().unwrap();
         assert_eq!(disc1, conn1);
@@ -2413,10 +2460,16 @@ mod tests {
         assert_matches!(msg2, RecvType::Connected);
         state.handle_event(conn2, msg2);
         assert_eq!(state.compression_mode, CompressionMode::Lossless);
+        assert_eq!(state.tile_cache.config(), TileCacheConfig::DISABLED);
 
-        // Stale event from Client 1 is ignored.
+        // Stale events from Client 1 are ignored.
         state.handle_event(conn1, RecvType::Object(Event::SetCompressionMode(hybrid)));
+        state.handle_event(
+            conn1,
+            RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DEFAULT)),
+        );
         assert_eq!(state.compression_mode, CompressionMode::Lossless);
+        assert_eq!(state.tile_cache.config(), TileCacheConfig::DISABLED);
 
         drop(client2);
         _ = std::fs::remove_file(&sock_path);

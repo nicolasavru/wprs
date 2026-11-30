@@ -500,7 +500,9 @@ impl WprsServerState {
             // TODO: try tuning this based on the number of cpus the machine has.
             compressor: ShardingCompressor::new(NonZeroUsize::new(16).unwrap(), 1).unwrap(),
             compression_mode: CompressionMode::Lossless,
-            tile_cache: ServerTileCache::new(),
+            tile_cache: ServerTileCache::with_config(
+                crate::serialization::TileCacheConfig::DISABLED,
+            ),
             object_map: HashMap::new(),
             synced_buffers: HashMap::new(),
             pending_pointer_hints: HashMap::new(),

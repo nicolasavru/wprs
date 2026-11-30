@@ -75,6 +75,7 @@ pub use framing::JpegSubsamp;
 use framing::ObjectCompressor;
 use framing::ObjectDecompressor;
 use framing::StreamingCompressedTiles;
+pub use framing::TileCacheConfig;
 
 #[derive(Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq)]
 pub struct ClientId(pub u64);
@@ -126,6 +127,7 @@ pub enum Event {
     Data(wayland::DataEvent),
     Surface(wayland::SurfaceEvent),
     SetCompressionMode(CompressionMode),
+    SetTileCacheConfig(TileCacheConfig),
     FrameAck { seq: u64 },
     Heartbeat { seq: u64 },
 }
@@ -947,6 +949,9 @@ mod tests {
         assert_eq!(decoded_reqs, requests);
 
         let events = vec![
+            Event::SetTileCacheConfig(TileCacheConfig::DEFAULT),
+            Event::SetTileCacheConfig(TileCacheConfig::DISABLED),
+            Event::SetTileCacheConfig(TileCacheConfig::new(64 * 1024 * 1024, 32_768).unwrap()),
             Event::FrameAck { seq: 1 },
             Event::FrameAck { seq: 999_999 },
             Event::Heartbeat { seq: 1 },

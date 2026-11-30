@@ -80,7 +80,9 @@ use crate::serialization::Event;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
+use crate::serialization::TileCacheConfig;
 use crate::serialization::framing::CopyRect;
+use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_BYTES;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Point;
@@ -109,6 +111,19 @@ type ObjectBimap = BiMap<(ClientId, WlSurfaceId), SctkObjectId>;
 pub struct ClientOptions {
     pub title_prefix: String,
     pub compression_mode: CompressionMode,
+    pub tile_cache_l1_bytes: usize,
+    pub tile_cache_l2: TileCacheConfig,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            title_prefix: String::new(),
+            compression_mode: CompressionMode::default(),
+            tile_cache_l1_bytes: DEFAULT_TILE_CACHE_L1_BYTES,
+            tile_cache_l2: TileCacheConfig::DEFAULT,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -276,6 +291,7 @@ impl WprsClientState {
         options: ClientOptions,
     ) -> Result<Self> {
         options.compression_mode.validate().location(loc!())?;
+        options.tile_cache_l2.validate().location(loc!())?;
         let shm_state = Shm::bind(&globals, &qh).context(loc!(), "wl_shm is not available")?;
 
         // size doesn't really matter, the pool will be automatically grown as
@@ -344,7 +360,10 @@ impl WprsClientState {
             timed_out: false,
             title_prefix: options.title_prefix,
             decompressor,
-            tile_cache: filtering::ClientTileCache::new(),
+            tile_cache: filtering::ClientTileCache::with_budgets(
+                options.tile_cache_l1_bytes,
+                options.tile_cache_l2,
+            ),
             slot_copy_scratch: Vec::new(),
         };
         state
@@ -352,6 +371,12 @@ impl WprsClientState {
             .writer()
             .send(SendType::Object(Event::SetCompressionMode(
                 options.compression_mode,
+            )));
+        state
+            .serializer
+            .writer()
+            .send(SendType::Object(Event::SetTileCacheConfig(
+                options.tile_cache_l2,
             )));
         Ok(state)
     }

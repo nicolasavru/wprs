@@ -115,7 +115,6 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 
 use crate::buffer_pointer::BufferPointer;
-use crate::filtering::ClientTileCache;
 use crate::filtering::DecodeCacheCtx;
 use crate::filtering::FrameRows;
 use crate::filtering::PhaseAQuadHashes;
@@ -123,6 +122,7 @@ use crate::filtering::PhaseASchedule;
 use crate::filtering::RowKernel;
 use crate::filtering::ScanSubBand;
 use crate::filtering::ShadowRows;
+use crate::filtering::Step2HitCtx;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
@@ -135,6 +135,7 @@ use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::palette::validate_palette_indices_scalar;
 use crate::filtering::tile_cache::SlotScans;
+use crate::filtering::tile_cache::SyncL1Slots;
 use crate::filtering::tile_cache::ValidatedCacheHit;
 use crate::filtering::tile_hash::RectScanMeta;
 use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
@@ -1709,7 +1710,7 @@ impl Tier {
     #[inline(always)]
     pub(super) unsafe fn blit_hits_worker(
         self,
-        cache: &ClientTileCache,
+        l1_slots: &SyncL1Slots,
         hits: &[ValidatedCacheHit],
         tile_rects: &[TileRect],
         frame: &FrameRows,
@@ -1717,7 +1718,34 @@ impl Tier {
     ) {
         // SAFETY: Caller upholds validated-hit and disjoint-tile invariants.
         unsafe {
-            super::blit_hits_worker_with(Kernel, cache, hits, tile_rects, frame, next_hit);
+            super::blit_hits_worker_with(Kernel, l1_slots, hits, tile_rects, frame, next_hit);
+        }
+    }
+
+    /// # Safety
+    /// Caller must uphold [`super::resolve_hits_worker_with`] invariants.
+    #[inline(always)]
+    pub(super) unsafe fn resolve_hits_worker(
+        self,
+        has_alpha: bool,
+        ctx: &Step2HitCtx<'_>,
+        tile_rects: &[TileRect],
+        frame: &FrameRows,
+        next_job: &AtomicUsize,
+        first_err: &Mutex<Option<anyhow::Error>>,
+        state: &mut DecompressorWorkerState,
+    ) {
+        // SAFETY: Caller upholds Step-2 disjoint-slot and disjoint-tile invariants.
+        unsafe {
+            if has_alpha {
+                super::resolve_hits_worker_with::<Kernel, true>(
+                    Kernel, self, ctx, tile_rects, frame, next_job, first_err, state,
+                );
+            } else {
+                super::resolve_hits_worker_with::<Kernel, false>(
+                    Kernel, self, ctx, tile_rects, frame, next_job, first_err, state,
+                );
+            }
         }
     }
 

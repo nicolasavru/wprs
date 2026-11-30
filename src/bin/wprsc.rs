@@ -36,6 +36,8 @@ use wprs::args::Config;
 use wprs::args::JpegQuality;
 use wprs::args::OptionalConfig;
 use wprs::args::SerializableLevel;
+use wprs::args::TileCacheL1MiB;
+use wprs::args::TileCacheL2MiB;
 use wprs::client::ClientOptions;
 use wprs::client::HeartbeatTickAction;
 use wprs::client::WprsClientState;
@@ -45,6 +47,7 @@ use wprs::prelude::*;
 use wprs::serialization::CompressionMode;
 use wprs::serialization::JpegSubsamp;
 use wprs::serialization::Serializer;
+use wprs::serialization::TileCacheConfig;
 use wprs::utils;
 
 #[optional_struct]
@@ -68,6 +71,8 @@ pub struct WprscConfig {
     pub compression_mode: CompressionKind,
     pub jpeg_quality: JpegQuality,
     pub jpeg_subsamp: JpegSubsamp,
+    pub tile_cache_l1_mib: TileCacheL1MiB,
+    pub tile_cache_l2_mib: TileCacheL2MiB,
 }
 
 impl WprscConfig {
@@ -79,6 +84,10 @@ impl WprscConfig {
                 subsamp: self.jpeg_subsamp,
             },
         }
+    }
+
+    pub fn resolved_tile_cache_l2(&self) -> TileCacheConfig {
+        TileCacheConfig::from_l2_bytes(self.tile_cache_l2_mib.bytes())
     }
 }
 
@@ -97,6 +106,8 @@ impl Default for WprscConfig {
             compression_mode: CompressionKind::default(),
             jpeg_quality: JpegQuality::default(),
             jpeg_subsamp: JpegSubsamp::default(),
+            tile_cache_l1_mib: TileCacheL1MiB::default(),
+            tile_cache_l2_mib: TileCacheL2MiB::default(),
         }
     }
 }
@@ -121,6 +132,8 @@ impl OptionalWprscConfig {
         let compression_mode = args::compression_mode();
         let jpeg_quality = args::jpeg_quality();
         let jpeg_subsamp = args::jpeg_subsamp();
+        let tile_cache_l1_mib = args::tile_cache_l1_mib();
+        let tile_cache_l2_mib = args::tile_cache_l2_mib();
         bpaf::construct!(Self {
             print_default_config_and_exit,
             config_file,
@@ -134,6 +147,8 @@ impl OptionalWprscConfig {
             compression_mode,
             jpeg_quality,
             jpeg_subsamp,
+            tile_cache_l1_mib,
+            tile_cache_l2_mib,
         })
     }
 }
@@ -155,6 +170,8 @@ impl OptionalConfig<WprscConfig> for OptionalWprscConfig {
 fn main() -> Result<()> {
     let config = args::init_config::<WprscConfig, OptionalWprscConfig>();
     let compression_mode = config.resolved_compression_mode();
+    let tile_cache_l1_bytes = config.tile_cache_l1_mib.bytes();
+    let tile_cache_l2 = config.resolved_tile_cache_l2();
     args::set_log_priv_data(config.log_priv_data);
     utils::configure_tracing(
         config.stderr_log_level.0,
@@ -186,6 +203,8 @@ fn main() -> Result<()> {
     let options = ClientOptions {
         title_prefix: config.title_prefix,
         compression_mode,
+        tile_cache_l1_bytes,
+        tile_cache_l2,
     };
     let mut state = WprsClientState::new(
         event_queue.handle(),
@@ -274,6 +293,14 @@ mod tests {
             default_cfg.resolved_compression_mode(),
             CompressionMode::Lossless
         );
+        assert_eq!(
+            default_cfg.resolved_tile_cache_l2(),
+            TileCacheConfig::DEFAULT
+        );
+        assert_eq!(
+            default_cfg.tile_cache_l1_mib.bytes(),
+            wprs::serialization::framing::DEFAULT_TILE_CACHE_L1_BYTES
+        );
 
         // `--print-default-config-and-exit` output must roundtrip through `OptionalWprscConfig`.
         let printed =
@@ -344,6 +371,47 @@ mod tests {
             OptionalWprscConfig::args_parser()
                 .to_options()
                 .run_inner(&["--jpeg-quality", "101"][..])
+                .is_err()
+        );
+
+        // Tile cache RON and CLI overrides (`0` disables tier, out-of-range fails).
+        let tc_ron = "(tile_cache_l1_mib: 0, tile_cache_l2_mib: 128)";
+        let tc_opt: OptionalWprscConfig = Options::default()
+            .with_default_extension(Extensions::IMPLICIT_SOME)
+            .from_str(tc_ron)
+            .unwrap();
+        let mut tc_cfg = WprscConfig::default();
+        tc_opt.apply_to(&mut tc_cfg);
+        assert_eq!(tc_cfg.tile_cache_l1_mib.bytes(), 0);
+        assert_eq!(
+            tc_cfg.resolved_tile_cache_l2(),
+            TileCacheConfig::from_l2_bytes(128 * 1024 * 1024)
+        );
+
+        let tc_cli = OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--tile-cache-l1-mib", "512", "--tile-cache-l2-mib", "0"][..])
+            .unwrap();
+        let mut tc_cli_cfg = WprscConfig::default();
+        tc_cli.apply_to(&mut tc_cli_cfg);
+        assert_eq!(tc_cli_cfg.tile_cache_l1_mib.bytes(), 512 * 1024 * 1024);
+        assert_eq!(
+            tc_cli_cfg.resolved_tile_cache_l2(),
+            TileCacheConfig::DISABLED
+        );
+
+        for bad_ron in ["(tile_cache_l1_mib: 4097)", "(tile_cache_l2_mib: 1025)"] {
+            assert!(
+                Options::default()
+                    .with_default_extension(Extensions::IMPLICIT_SOME)
+                    .from_str::<OptionalWprscConfig>(bad_ron)
+                    .is_err()
+            );
+        }
+        assert!(
+            OptionalWprscConfig::args_parser()
+                .to_options()
+                .run_inner(&["--tile-cache-l2-mib", "1025"][..])
                 .is_err()
         );
     }

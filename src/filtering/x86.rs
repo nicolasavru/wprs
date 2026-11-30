@@ -44,7 +44,6 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 
 use crate::buffer_pointer::BufferPointer;
-use crate::filtering::ClientTileCache;
 use crate::filtering::DecodeCacheCtx;
 use crate::filtering::FrameRows;
 use crate::filtering::PhaseAQuadHashes;
@@ -71,7 +70,9 @@ use crate::filtering::RowKernel;
 use crate::filtering::ScalarKernel;
 use crate::filtering::ScanSubBand;
 use crate::filtering::ShadowRows;
+use crate::filtering::Step2HitCtx;
 use crate::filtering::tile_cache::SlotScans;
+use crate::filtering::tile_cache::SyncL1Slots;
 use crate::filtering::tile_cache::ValidatedCacheHit;
 use crate::filtering::tile_hash::RectScanMeta;
 use crate::prelude::*;
@@ -8949,7 +8950,6 @@ macro_rules! define_tier_wrappers {
 
             use super::X86Tier;
             use crate::buffer_pointer::BufferPointer;
-            use crate::filtering::ClientTileCache;
             use crate::filtering::DecodeCacheCtx;
             use crate::filtering::FrameRows;
             use crate::filtering::PhaseAQuadHashes;
@@ -8957,7 +8957,9 @@ macro_rules! define_tier_wrappers {
             use crate::filtering::RowKernel;
             use crate::filtering::ScanSubBand;
             use crate::filtering::ShadowRows;
+            use crate::filtering::Step2HitCtx;
             use crate::filtering::tile_cache::SlotScans;
+            use crate::filtering::tile_cache::SyncL1Slots;
             use crate::filtering::tile_cache::ValidatedCacheHit;
             use crate::filtering::tile_hash::RectScanMeta;
             use crate::prelude::*;
@@ -9061,7 +9063,7 @@ macro_rules! define_tier_wrappers {
             #[target_feature(enable = $feat)]
             #[inline]
             pub(super) unsafe fn blit_hits_worker(
-                cache: &ClientTileCache,
+                l1_slots: &SyncL1Slots,
                 hits: &[ValidatedCacheHit],
                 tile_rects: &[TileRect],
                 frame: &FrameRows,
@@ -9072,7 +9074,34 @@ macro_rules! define_tier_wrappers {
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
                     crate::filtering::blit_hits_worker_with(
-                        kernel, cache, hits, tile_rects, frame, next_hit,
+                        kernel, l1_slots, hits, tile_rects, frame, next_hit,
+                    );
+                }
+            }
+
+            #[target_feature(enable = $feat)]
+            #[inline]
+            pub(super) unsafe fn resolve_hits_worker<const HAS_ALPHA: bool>(
+                ctx: &Step2HitCtx<'_>,
+                tile_rects: &[TileRect],
+                frame: &FrameRows,
+                next_job: &AtomicUsize,
+                first_err: &Mutex<Option<anyhow::Error>>,
+                state: &mut DecompressorWorkerState,
+            ) {
+                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`
+                // and upheld Step-2 disjoint-slot and disjoint-tile invariants.
+                unsafe {
+                    let kernel = super::$tier_mod::Kernel::new_unchecked();
+                    crate::filtering::resolve_hits_worker_with::<super::$tier_mod::Kernel, HAS_ALPHA>(
+                        kernel,
+                        $tier_variant,
+                        ctx,
+                        tile_rects,
+                        frame,
+                        next_job,
+                        first_err,
+                        state,
                     );
                 }
             }
@@ -9795,7 +9824,7 @@ impl X86Tier {
     #[inline(always)]
     pub(super) unsafe fn blit_hits_worker(
         self,
-        cache: &ClientTileCache,
+        l1_slots: &SyncL1Slots,
         hits: &[ValidatedCacheHit],
         tile_rects: &[TileRect],
         frame: &FrameRows,
@@ -9816,7 +9845,7 @@ impl X86Tier {
                 ))]
                 Self::Scalar => super::blit_hits_worker_with(
                     ScalarKernel,
-                    cache,
+                    l1_slots,
                     hits,
                     tile_rects,
                     frame,
@@ -9831,7 +9860,7 @@ impl X86Tier {
                     )),
                 ))]
                 Self::Ssse3 => {
-                    dispatch_ssse3::blit_hits_worker(cache, hits, tile_rects, frame, next_hit);
+                    dispatch_ssse3::blit_hits_worker(l1_slots, hits, tile_rects, frame, next_hit);
                 },
                 #[cfg(not(all(
                     target_feature = "avx512bw",
@@ -9839,10 +9868,111 @@ impl X86Tier {
                     target_feature = "avx512vbmi",
                 )))]
                 Self::Avx2 => {
-                    dispatch_avx2::blit_hits_worker(cache, hits, tile_rects, frame, next_hit);
+                    dispatch_avx2::blit_hits_worker(l1_slots, hits, tile_rects, frame, next_hit);
                 },
                 Self::Avx512 => {
-                    dispatch_avx512::blit_hits_worker(cache, hits, tile_rects, frame, next_hit);
+                    dispatch_avx512::blit_hits_worker(l1_slots, hits, tile_rects, frame, next_hit);
+                },
+            }
+        }
+    }
+
+    /// # Safety
+    /// Caller must uphold [`super::resolve_hits_worker_with`] invariants.
+    #[inline(always)]
+    pub(super) unsafe fn resolve_hits_worker(
+        self,
+        has_alpha: bool,
+        ctx: &Step2HitCtx<'_>,
+        tile_rects: &[TileRect],
+        frame: &FrameRows,
+        next_job: &AtomicUsize,
+        first_err: &Mutex<Option<anyhow::Error>>,
+        state: &mut DecompressorWorkerState,
+    ) {
+        // SAFETY: Each arm's tier witness verifies required CPU features, and
+        // caller upholds Step-2 disjoint-slot and disjoint-tile invariants.
+        unsafe {
+            match self {
+                #[cfg(all(
+                    not(target_feature = "ssse3"),
+                    not(target_feature = "avx2"),
+                    not(all(
+                        target_feature = "avx512bw",
+                        target_feature = "avx512vl",
+                        target_feature = "avx512vbmi",
+                    )),
+                ))]
+                Self::Scalar => {
+                    if has_alpha {
+                        super::resolve_hits_worker_with::<ScalarKernel, true>(
+                            ScalarKernel,
+                            self,
+                            ctx,
+                            tile_rects,
+                            frame,
+                            next_job,
+                            first_err,
+                            state,
+                        );
+                    } else {
+                        super::resolve_hits_worker_with::<ScalarKernel, false>(
+                            ScalarKernel,
+                            self,
+                            ctx,
+                            tile_rects,
+                            frame,
+                            next_job,
+                            first_err,
+                            state,
+                        );
+                    }
+                },
+                #[cfg(all(
+                    not(target_feature = "avx2"),
+                    not(all(
+                        target_feature = "avx512bw",
+                        target_feature = "avx512vl",
+                        target_feature = "avx512vbmi",
+                    )),
+                ))]
+                Self::Ssse3 => {
+                    if has_alpha {
+                        dispatch_ssse3::resolve_hits_worker::<true>(
+                            ctx, tile_rects, frame, next_job, first_err, state,
+                        );
+                    } else {
+                        dispatch_ssse3::resolve_hits_worker::<false>(
+                            ctx, tile_rects, frame, next_job, first_err, state,
+                        );
+                    }
+                },
+                #[cfg(not(all(
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl",
+                    target_feature = "avx512vbmi",
+                )))]
+                Self::Avx2 => {
+                    if has_alpha {
+                        dispatch_avx2::resolve_hits_worker::<true>(
+                            ctx, tile_rects, frame, next_job, first_err, state,
+                        );
+                    } else {
+                        dispatch_avx2::resolve_hits_worker::<false>(
+                            ctx, tile_rects, frame, next_job, first_err, state,
+                        );
+                    }
+                },
+                Self::Avx512 => {
+                    if has_alpha {
+                        dispatch_avx512::resolve_hits_worker::<true>(
+                            ctx, tile_rects, frame, next_job, first_err, state,
+                        );
+                    } else {
+                        dispatch_avx512::resolve_hits_worker::<false>(
+                            ctx, tile_rects, frame, next_job, first_err, state,
+                        );
+                    }
                 },
             }
         }

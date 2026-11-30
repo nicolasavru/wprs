@@ -703,7 +703,7 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn handle_capabilities(&mut self, caps: Capabilities) -> Result<()> {
-        self.tile_cache.clear();
+        self.tile_cache.clear_and_trim();
         self.capabilities.set(caps).location(loc!())
     }
 
@@ -712,11 +712,11 @@ impl WprsClientState {
         let client_id = buffer_stream.header.client;
         let surface_id = buffer_stream.header.surface;
         let frame_seq = buffer_stream.header.frame_seq;
-        if buffer_stream.header.reset_tile_cache {
-            self.tile_cache.reset_in_band();
-        }
 
         let decode_res = (|| -> Result<()> {
+            if let Some(cfg) = buffer_stream.header.reset_tile_cache {
+                self.tile_cache.reset_in_band(cfg).location(loc!())?;
+            }
             let validated = ValidatedTileStream::new(buffer_stream).location(loc!())?;
             let metadata = validated.metadata();
 
@@ -1688,10 +1688,7 @@ mod tests {
                 globals,
                 conn.clone(),
                 serializer,
-                ClientOptions {
-                    title_prefix: String::new(),
-                    compression_mode: CompressionMode::Lossless,
-                },
+                ClientOptions::default(),
             )
             .unwrap();
 
@@ -2892,8 +2889,7 @@ mod tests {
                     metadata: meta,
                     incremental: false,
                     copy_rects: Vec::new(),
-                    reset_tile_cache: false,
-                    evict_slots: Vec::new(),
+                    reset_tile_cache: None,
                     tile_rects: vec![TileRect {
                         x: 0,
                         y: 0,
@@ -3344,8 +3340,7 @@ mod tests {
                         w: width as u32,
                         h: height as u32 - 16,
                     }],
-                    reset_tile_cache: false,
-                    evict_slots: Vec::new(),
+                    reset_tile_cache: None,
                     tile_rects: vec![],
                 },
                 tiles: rx,
@@ -3369,8 +3364,10 @@ mod tests {
 
         use crate::buffer_pointer::BufferPointer;
         use crate::filtering::ServerTileCache;
+        use crate::serialization::TileCacheConfig;
         use crate::serialization::framing::CacheHitRef;
         use crate::serialization::framing::CacheHitRegion;
+        use crate::serialization::framing::CachePut;
         use crate::serialization::framing::CompressedTile;
         use crate::serialization::framing::LeafPayload;
         use crate::serialization::framing::RawBufferHeader;
@@ -3577,7 +3574,7 @@ mod tests {
         //    `decompress_cache_puts_only` so an already-pipelined frame for `sid_b`
         //    referencing that slot via `CacheHit` succeeds bit-exact!
         let sid_missing = WlSurfaceId(499);
-        let put_slot = 500u16;
+        let put_slot = 5000u32;
         let put_rect = TileRect {
             x: 256,
             y: 0,
@@ -3586,7 +3583,7 @@ mod tests {
         };
         let split_tile = CompressedTile {
             tile_idx: 0,
-            cache_put: Some(put_slot),
+            cache_put: Some(CachePut::small(put_slot)),
             payload: TilePayload::Split(vec![
                 SubTile {
                     rect: TileRect {
@@ -3638,8 +3635,7 @@ mod tests {
                     metadata: meta,
                     incremental: true,
                     copy_rects: Vec::new(),
-                    reset_tile_cache: false,
-                    evict_slots: Vec::new(),
+                    reset_tile_cache: None,
                     tile_rects: vec![put_rect],
                 },
                 tiles: rx,
@@ -3679,8 +3675,7 @@ mod tests {
                     metadata: meta,
                     incremental: false,
                     copy_rects: Vec::new(),
-                    reset_tile_cache: false,
-                    evict_slots: Vec::new(),
+                    reset_tile_cache: None,
                     tile_rects: vec![
                         TileRect {
                             x: 0,
@@ -3740,8 +3735,7 @@ mod tests {
                     metadata: meta,
                     incremental: true,
                     copy_rects: Vec::new(),
-                    reset_tile_cache: false,
-                    evict_slots: Vec::new(),
+                    reset_tile_cache: None,
                     tile_rects: vec![TileRect {
                         x: 0,
                         y: 0,
@@ -3768,7 +3762,7 @@ mod tests {
         let (tx, rx) = crossbeam_channel::unbounded();
         tx.send(Ok(CompressedTile {
             tile_idx: 0,
-            cache_put: Some(0),
+            cache_put: Some(CachePut::small(0)),
             payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0xFF])),
         }))
         .unwrap();
@@ -3782,8 +3776,7 @@ mod tests {
                     metadata: meta,
                     incremental: true,
                     copy_rects: Vec::new(),
-                    reset_tile_cache: true,
-                    evict_slots: Vec::new(),
+                    reset_tile_cache: Some(TileCacheConfig::DEFAULT),
                     tile_rects: vec![TileRect {
                         x: 0,
                         y: 0,

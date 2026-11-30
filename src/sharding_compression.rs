@@ -50,6 +50,7 @@ use crate::serialization::framing::MAX_JPEG_QUALITY;
 use crate::serialization::framing::MIN_JPEG_QUALITY;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TILE_W;
+use crate::vec4u8::Vec4u8;
 
 // Packed `job_state` layout (`u64`):
 //   bits  0..32 : low 32 bits of the published `epoch`
@@ -1552,6 +1553,7 @@ pub(crate) struct DecompressorWorkerState {
     pub(crate) alpha_row_b: Vec<u8>,
     jpeg_decompressor: Option<RawJpegDecompressor>,
     pub(crate) jpeg_pixels: Vec<u8>,
+    pub(crate) quad_scratch_pixels: Vec<Vec4u8>,
 }
 
 impl DecompressorWorkerState {
@@ -1567,6 +1569,7 @@ impl DecompressorWorkerState {
             alpha_row_b: Vec::new(),
             jpeg_decompressor: None,
             jpeg_pixels: Vec::new(),
+            quad_scratch_pixels: Vec::new(),
         })
     }
 
