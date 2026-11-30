@@ -2435,6 +2435,7 @@ dependencies = [
  "criterion",
  "crossbeam-channel",
  "enum-as-inner 0.7.0",
+ "hashbrown",
  "home",
  "itertools 0.15.0",
  "merkle_hash",

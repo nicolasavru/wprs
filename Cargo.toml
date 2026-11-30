@@ -33,6 +33,7 @@ bytemuck = "1.25.2"
 calloop = { version = "0.14.5", features = ["signals"] }
 crossbeam-channel = "0.5.17"
 enum-as-inner = "0.7.0"
+hashbrown = { version = "0.17.1", default-features = false }
 home = "0.5.12"
 itertools = "0.15.0"
 nix = { version = "0.31.3", features = ["fs", "socket", "user"] }
