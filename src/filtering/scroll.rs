@@ -3323,8 +3323,7 @@ pub fn detect_copy_rects_with_hints(
 /// within `bands` (or the full frame when `bands` is `None`).
 ///
 /// Reads `curr` exclusively through [`BufferPointer`] within the caller's
-/// fault-probed `bands` so shared-memory aliasing and `SIGBUS` boundaries are
-/// preserved.
+/// `bands` so shared-memory aliasing and `SIGBUS` boundaries are preserved.
 pub fn detect_copy_rects(
     curr: BufferPointer<u8>,
     prev_shadow: &[u8],

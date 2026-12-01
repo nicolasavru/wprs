@@ -200,11 +200,6 @@ impl WprsServerState {
                                 metadata.height,
                             ),
                         };
-                        compositor_utils::fault_probe_buffer(
-                            data,
-                            metadata.stride as usize,
-                            scan_bands.as_deref(),
-                        );
                         let frame_hints = filtering::FrameHints {
                             translation: pending_hint.and_then(|hint| {
                                 compositor_utils::surface_translation_hint_to_buffer(
@@ -262,7 +257,6 @@ impl WprsServerState {
                     other => {
                         let mut shadow =
                             other.map_or_else(filtering::ShadowBuffer::new, |old| old.shadow);
-                        compositor_utils::fault_probe_buffer(data, metadata.stride as usize, None);
                         filtering::filter_and_compress_full_streaming(
                             data,
                             surface_state.client,
@@ -307,8 +301,9 @@ impl WprsServerState {
             },
             Ok(Err(err)) => EncodeBufferOutcome::Failed(err),
             Err(err) => {
-                // Smithay reports SIGBUS as `Err(BadMap)` after the closure
-                // returns, so `raw_buffer_sent` may already be `true`.
+                // `with_buffer_contents` reports SIGBUS as `Err(BadMap)` after
+                // the closure returns, so `raw_buffer_sent` may already be
+                // `true`.
                 if raw_buffer_sent {
                     warn!(
                         "shm buffer faulted during commit ({err:?}); detaching remote surface buffer"
@@ -5491,5 +5486,110 @@ mod tests {
         assert_eq!(got_crs2.len(), 1);
         assert_eq!((got_crs2[0].dx(), got_crs2[0].dy()), (48, 32));
         assert_eq!(canvas, f2);
+    }
+
+    #[test]
+    #[cfg(all(unix, not(miri)))]
+    fn test_wprsd_commit_truncated_shm_worker_sigbus_detaches_without_crash() {
+        use std::io::Write;
+
+        let mut h = WaylandTestHarness::new(true);
+        let compositor = h.client_data.compositor.clone().unwrap();
+        let shm = h.client_data.shm.clone().unwrap();
+
+        let width = 512usize;
+        let height = 512usize;
+        let stride = width * 4;
+        let byte_len = height * stride;
+        let pixels: Vec<u8> = (0..byte_len).map(|i| ((i * 19) ^ (i >> 5)) as u8).collect();
+
+        let path = std::env::temp_dir().join(format!(
+            "wprs_sigbus_commit_test_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&pixels).unwrap();
+        _ = std::fs::remove_file(&path);
+
+        let pool = shm.create_pool(file.as_fd(), byte_len as i32, &h.qh, ());
+        let buf = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            stride as i32,
+            wl_shm::Format::Xrgb8888,
+            &h.qh,
+            (),
+        );
+        let surface = compositor.create_surface(&h.qh, ());
+
+        // 1. Valid initial commit succeeds and populates `synced_buffers`.
+        surface.attach(Some(&buf), 0, 0);
+        surface.commit();
+        h.roundtrip();
+        let mut frame_seq = None;
+        for msg in h.drain_messages() {
+            if let SendType::RawBuffer(rb) = msg {
+                frame_seq = Some(rb.header.frame_seq);
+            }
+        }
+        h.ack_frame(frame_seq.expect("initial valid frame sent"));
+        assert_eq!(h.state.synced_buffers.len(), 1);
+
+        // 2. Truncate the backing shm file before an incremental commit so
+        //    `WorkerPool` threads fault with `SIGBUS` during Phase A.
+        file.set_len(4096).unwrap();
+        surface.attach(Some(&buf), 0, 0);
+        surface.damage_buffer(0, 0, width as i32, height as i32);
+        surface.commit();
+        let _ = h.conn.flush();
+        let _ = h.display.dispatch_clients(&mut h.state);
+        let _ = h.display.flush_clients();
+        if let Some(guard) = h.conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = h.event_queue.dispatch_pending(&mut h.client_data);
+
+        // Server stays alive, drops the corrupted shadow, detaches remote
+        // buffer if already streamed, and posts `wl_shm::Error::InvalidFd`.
+        assert!(
+            h.state.synced_buffers.is_empty(),
+            "faulted commit must not retain a corrupted shadow buffer"
+        );
+        let err = h
+            .conn
+            .protocol_error()
+            .expect("client must receive InvalidFd protocol error");
+        assert_eq!(
+            err.code,
+            smithay::reexports::wayland_server::protocol::wl_shm::Error::InvalidFd as u32
+        );
+        let msgs = h.drain_messages();
+        assert!(
+            msgs.iter().any(|m| matches!(m, SendType::RawBuffer(_))),
+            "non-zero -> zeroed truncated commit must trigger FaultedAfterSend"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                SendType::Object(Request::Surface(SurfaceRequest {
+                    payload: SurfaceRequestPayload::Commit(SurfaceState {
+                        buffer: Some(BufferAssignment::Removed),
+                        ..
+                    }),
+                    ..
+                }))
+            )),
+            "FaultedAfterSend must detach remote surface buffer"
+        );
     }
 }
