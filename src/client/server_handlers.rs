@@ -20,6 +20,7 @@ use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
 use smithay_client_toolkit::shell::WaylandSurface;
 
+use crate::client::DecodeResult;
 use crate::client::RemoteSurface;
 use crate::client::RemoteXdgPopup;
 use crate::client::RemoteXdgToplevel;
@@ -27,9 +28,8 @@ use crate::client::Role;
 use crate::client::WprsClientState;
 use crate::client::subsurface;
 use crate::client::subsurface::RemoteSubSurface;
+use crate::client_utils::FrameDamage;
 use crate::fallible_entry::FallibleEntryExt;
-use crate::filtering;
-use crate::filtering::ValidatedTileStream;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
@@ -704,89 +704,148 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn handle_capabilities(&mut self, caps: Capabilities) -> Result<()> {
-        self.tile_cache.clear_and_trim();
+        self.decode_pipeline.clear_tile_cache().location(loc!())?;
         self.capabilities.set(caps).location(loc!())
     }
 
-    #[instrument(skip_all, level = "debug")]
-    fn handle_buffer(&mut self, buffer_stream: CompressedTileStream) -> Result<()> {
+    #[instrument(
+        skip_all,
+        fields(
+            client = buffer_stream.header.client.0,
+            surface = buffer_stream.header.surface.0,
+            frame_seq = buffer_stream.header.frame_seq,
+        ),
+        level = "debug"
+    )]
+    fn dispatch_raw_buffer(&mut self, buffer_stream: CompressedTileStream) -> Result<()> {
         let client_id = buffer_stream.header.client;
         let surface_id = buffer_stream.header.surface;
         let frame_seq = buffer_stream.header.frame_seq;
 
-        let decode_res = (|| -> Result<()> {
-            if let Some(cfg) = buffer_stream.header.reset_tile_cache {
-                self.tile_cache.reset_in_band(cfg).location(loc!())?;
+        let prev_buffer = if let Some(client) = self.remote_display.clients.get_mut(&client_id)
+            && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
+        {
+            remote_surface.decoding = true;
+            remote_surface.buffer.take()
+        } else {
+            None
+        };
+
+        if let Err(err) = self.decode_pipeline.decode_frame(
+            client_id,
+            surface_id,
+            frame_seq,
+            buffer_stream,
+            prev_buffer,
+        ) {
+            if let Some(client) = self.remote_display.clients.get_mut(&client_id)
+                && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
+            {
+                remote_surface.decoding = false;
             }
-            let validated = ValidatedTileStream::new(buffer_stream).location(loc!())?;
-            let metadata = validated.metadata();
-
-            let client = self.remote_display.client(&client_id);
-            let remote_surface = client
-                .surfaces
-                .entry(surface_id)
-                .or_insert_with_result(|| {
-                    RemoteSurface::new(
-                        client.id,
-                        surface_id,
-                        &self.compositor_state,
-                        &self.qh,
-                        &mut self.object_bimap,
-                    )
-                })
-                .location(loc!())?;
-
-            let (canvas, canvas_stride) = match remote_surface.prepare_buffer_canvas(
-                metadata,
-                validated.incremental_tile_rects(),
-                validated.copy_rects(),
-                &mut self.pool,
-                &mut self.decompressor,
-            ) {
-                Ok(canvas) => canvas,
-                Err(err) => {
-                    // Apply connection-wide tile cache updates (`reset`, `evict`,
-                    // and `CachePut` tiles) even when this surface cannot apply
-                    // the frame so other surfaces and already-pipelined frames
-                    // stay in exact lockstep with `wprsd`.
-                    filtering::decompress_cache_puts_only(
-                        validated,
-                        &mut self.decompressor,
-                        &mut self.tile_cache,
-                    )
-                    .log_and_ignore(loc!());
-                    return Err(err).location(loc!());
-                },
-            };
-            filtering::decompress_and_unfilter_streaming_with_stride(
-                validated,
-                &mut self.decompressor,
-                canvas,
-                canvas_stride,
-                Some(&mut self.tile_cache),
-            )
-            .location(loc!())
-        })();
-
-        if let Err(err) = decode_res {
-            // Request resync before acknowledging the credit so any deferred
-            // flush triggered by `FrameAck` sends a full frame instead of an
-            // incremental delta against corrupt state.
             self.request_buffer_resync(client_id, surface_id);
             self.serializer
                 .writer()
                 .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
-            return Err(err);
+            return Err(err).location(loc!());
+        }
+        self.decode_in_flight = true;
+        Ok(())
+    }
+
+    #[instrument(
+        skip_all,
+        fields(
+            client = result.client_id.0,
+            surface = result.surface_id.0,
+            frame_seq = result.frame_seq,
+        ),
+        level = "debug"
+    )]
+    pub fn handle_decode_result(&mut self, result: DecodeResult) {
+        self.decode_in_flight = false;
+        let DecodeResult {
+            client_id,
+            surface_id,
+            frame_seq,
+            outcome,
+        } = result;
+
+        let apply_res: Result<()> = match outcome {
+            Ok(decoded) => (|| -> Result<()> {
+                let client = self.remote_display.client(&client_id);
+                let remote_surface = client
+                    .surfaces
+                    .entry(surface_id)
+                    .or_insert_with_result(|| {
+                        RemoteSurface::new(
+                            client.id,
+                            surface_id,
+                            &self.compositor_state,
+                            &self.qh,
+                            &mut self.object_bimap,
+                        )
+                    })
+                    .location(loc!())?;
+                remote_surface.decoding = false;
+                if decoded.full_damage {
+                    remote_surface.frame_damage = FrameDamage::Full;
+                }
+                remote_surface.pending_copy_damage = decoded.copy_damage;
+                remote_surface.buffer = Some(decoded.buffer);
+                Ok(())
+            })(),
+            Err(err) => {
+                if let Some(client) = self.remote_display.clients.get_mut(&client_id)
+                    && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
+                {
+                    remote_surface.decoding = false;
+                }
+                Err(err)
+            },
+        };
+
+        if let Err(err) = apply_res {
+            Err::<(), _>(err).log_and_ignore(loc!());
+            // Request resync before acknowledging the credit so any deferred
+            // flush triggered by `FrameAck` sends a full frame instead of an
+            // incremental delta against corrupt state.
+            self.request_buffer_resync(client_id, surface_id);
         }
         self.serializer
             .writer()
             .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
-        Ok(())
+
+        self.drain_pending_ordered_requests();
     }
 
-    #[instrument(skip(self), level = "debug")]
-    pub fn handle_request(&mut self, request: RecvType<Request>) {
-        self.record_server_activity();
+    fn is_immediate_request(request: &RecvType<Request>) -> bool {
+        matches!(
+            request,
+            RecvType::Object(
+                Request::HeartbeatAck { .. }
+                    | Request::CursorImage(CursorImage {
+                        status: CursorImageStatus::Hidden | CursorImageStatus::Named(_),
+                        ..
+                    })
+                    | Request::Data(DataRequest::TransferData(..))
+            )
+        )
+    }
+
+    fn dispatch_immediate_request(&mut self, request: RecvType<Request>) -> Result<()> {
+        match request {
+            RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
+            RecvType::Object(Request::CursorImage(cursor_image)) => {
+                self.handle_cursor_image(cursor_image)
+            },
+            RecvType::Object(Request::Data(data)) => self.handle_data(data),
+            other => unreachable!("non-immediate request routed to immediate handler: {other:?}"),
+        }
+    }
+
+    fn dispatch_ordered_request(&mut self, request: RecvType<Request>) -> Result<()> {
+        debug_assert!(!self.decode_in_flight);
         match request {
             RecvType::Connected => unreachable!("client never receives RecvType::Connected"),
             RecvType::Disconnected => unreachable!("client never receives RecvType::Disconnected"),
@@ -802,10 +861,46 @@ impl WprsClientState {
             },
             RecvType::Object(Request::Capabilities(caps)) => self.handle_capabilities(caps),
             RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
-            RecvType::RawBuffer(buffer) => self.handle_buffer(buffer),
+            RecvType::RawBuffer(buffer) => self.dispatch_raw_buffer(buffer),
         }
-        .log_and_ignore(loc!())
+    }
+
+    fn drain_pending_ordered_requests(&mut self) {
+        while !self.decode_in_flight
+            && let Some(request) = self.pending_ordered_requests.pop_front()
+        {
+            self.dispatch_ordered_request(request)
+                .log_and_ignore(loc!());
+        }
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub fn handle_request(&mut self, request: RecvType<Request>) {
+        self.record_server_activity();
+        if Self::is_immediate_request(&request) {
+            self.dispatch_immediate_request(request)
+                .log_and_ignore(loc!());
+            return;
+        }
+        if self.decode_in_flight {
+            self.pending_ordered_requests.push_back(request);
+            return;
+        }
+        debug_assert!(self.pending_ordered_requests.is_empty());
+        self.dispatch_ordered_request(request)
+            .log_and_ignore(loc!());
         // TODO: maybe send errors back to the server.
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_pending_decode(&mut self) {
+        while self.decode_in_flight {
+            let result = self
+                .decode_pipeline
+                .recv_result_for_test()
+                .expect("decode result channel must remain available for drain_pending_decode");
+            self.handle_decode_result(result);
+        }
     }
 }
 
@@ -885,6 +980,7 @@ mod tests {
 
     use super::*;
     use crate::client::ClientOptions;
+    use crate::filtering;
     use crate::serialization::CompressionMode;
     use crate::serialization::PriorityReceiver;
     use crate::serialization::Serializer;
@@ -973,8 +1069,11 @@ mod tests {
     #[derive(Default)]
     struct MockHostState {
         client: Option<ServerClient>,
+        xdg_wm_base: Option<ServerXdgWmBase>,
+        pongs: Vec<u32>,
         keyboard: Option<ServerWlKeyboard>,
         pointer: Option<ServerWlPointer>,
+        cursor_set_has_surface: Vec<bool>,
         data_device: Option<ServerWlDataDevice>,
         surfaces: Vec<ServerWlSurface>,
         pending_buffers: HashMap<u32, ServerWlBuffer>,
@@ -1316,20 +1415,20 @@ mod tests {
 
     impl GlobalDispatch<ServerXdgWmBase, ()> for MockHostState {
         fn bind(
-            _state: &mut Self,
+            state: &mut Self,
             _dh: &DisplayHandle,
             _client: &ServerClient,
             resource: New<ServerXdgWmBase>,
             _global_data: &(),
             data_init: &mut DataInit<'_, Self>,
         ) {
-            data_init.init(resource, ());
+            state.xdg_wm_base = Some(data_init.init(resource, ()));
         }
     }
 
     impl ServerDispatch<ServerXdgWmBase, ()> for MockHostState {
         fn request(
-            _state: &mut Self,
+            state: &mut Self,
             _client: &ServerClient,
             _resource: &ServerXdgWmBase,
             request: xdg_wm_base::Request,
@@ -1343,6 +1442,9 @@ mod tests {
                 },
                 xdg_wm_base::Request::GetXdgSurface { id, surface } => {
                     data_init.init(id, surface.id().protocol_id());
+                },
+                xdg_wm_base::Request::Pong { serial } => {
+                    state.pongs.push(serial);
                 },
                 _ => {},
             }
@@ -1491,14 +1593,17 @@ mod tests {
 
     impl ServerDispatch<ServerWlPointer, ()> for MockHostState {
         fn request(
-            _state: &mut Self,
+            state: &mut Self,
             _client: &ServerClient,
             _resource: &ServerWlPointer,
-            _request: server_pointer::Request,
+            request: server_pointer::Request,
             _data: &(),
             _dh: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
+            if let server_pointer::Request::SetCursor { surface, .. } = request {
+                state.cursor_set_has_surface.push(surface.is_some());
+            }
         }
     }
 
@@ -2551,6 +2656,7 @@ mod tests {
                         header: stream.header,
                         tiles: rx,
                     }));
+                h.client.drain_pending_decode();
             }
             let mut st = make_client_surface_state(client_id, surface_id, None);
             st.buffer = Some(BufferAssignment::New(meta));
@@ -2870,6 +2976,7 @@ mod tests {
                 header: stream.header,
                 tiles: rx,
             }));
+        h.client.drain_pending_decode();
         assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 11 }]);
 
         // 2. Corrupted/invalid RawBuffer emits `BufferResyncRequested` BEFORE
@@ -2902,6 +3009,7 @@ mod tests {
                 },
                 tiles: rx,
             }));
+        h.client.drain_pending_decode();
         assert_eq!(
             h.drain_events(),
             vec![
@@ -3155,6 +3263,7 @@ mod tests {
                 });
                 let stream = rx.recv().unwrap();
                 h.client.handle_request(RecvType::RawBuffer(stream));
+                h.client.drain_pending_decode();
                 reader.join().unwrap();
             };
 
@@ -3303,20 +3412,10 @@ mod tests {
             );
 
             // Verify bit-exact pixels in `wprsc`'s active `ShmSlotPool` buffer!
-            let active_buf = &h
+            let slot_bytes = h
                 .client
-                .remote_display
-                .clients
-                .get(&client_id)
-                .unwrap()
-                .surfaces
-                .get(&sid)
-                .unwrap()
-                .buffer
-                .as_ref()
-                .unwrap()
-                .active_buffer;
-            let slot_bytes = h.client.pool.raw_data(active_buf).unwrap();
+                .copy_active_buffer_bytes_for_test(client_id, sid)
+                .unwrap();
             assert_eq!(
                 &slot_bytes[..len],
                 &frame[..],
@@ -3349,6 +3448,7 @@ mod tests {
                 },
                 tiles: rx,
             }));
+        h.client.drain_pending_decode();
         assert_eq!(
             h.drain_events(),
             vec![
@@ -3443,6 +3543,7 @@ mod tests {
                 });
                 let stream = rx.recv().unwrap();
                 h.client.handle_request(RecvType::RawBuffer(stream));
+                h.client.drain_pending_decode();
                 reader.join().unwrap();
             };
 
@@ -3551,26 +3652,17 @@ mod tests {
                     );
                 }
             }
-            let active_buf = &h
+            let slot_bytes = h
                 .client
-                .remote_display
-                .clients
-                .get(&client_id)
-                .unwrap()
-                .surfaces
-                .get(&sid_a)
-                .unwrap()
-                .buffer
-                .as_ref()
-                .unwrap()
-                .active_buffer;
+                .copy_active_buffer_bytes_for_test(client_id, sid_a)
+                .unwrap();
             assert_eq!(
-                &h.client.pool.raw_data(active_buf).unwrap()[..len],
+                &slot_bytes[..len],
                 frame.as_slice(),
                 "ShmSlotPool pixel mismatch on step {step}"
             );
         }
-        assert!(h.client.tile_cache.occupied_slots() >= 4);
+        assert!(h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()) >= 4);
 
         // 2. `BufferResyncRequested` lockstep test: an incremental frame for an
         //    unknown surface `sid_missing` triggers `prepare_buffer_canvas` failure,
@@ -3645,6 +3737,7 @@ mod tests {
                 },
                 tiles: rx,
             }));
+        h.client.drain_pending_decode();
         assert_eq!(
             h.drain_events(),
             vec![
@@ -3693,21 +3786,12 @@ mod tests {
                 },
                 tiles: rx,
             }));
+        h.client.drain_pending_decode();
         assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 902 }]);
-        let b_buf = &h
+        let b_bytes = h
             .client
-            .remote_display
-            .clients
-            .get(&client_id)
-            .unwrap()
-            .surfaces
-            .get(&sid_b)
-            .unwrap()
-            .buffer
-            .as_ref()
-            .unwrap()
-            .active_buffer;
-        let b_bytes = h.client.pool.raw_data(b_buf).unwrap();
+            .copy_active_buffer_bytes_for_test(client_id, sid_b)
+            .unwrap();
         // Spot-check all 4 quadrants of the Split tile decoded via `puts_only` and blitted via `CacheHit`.
         assert_eq!(&b_bytes[0..4], &[0x11, 0x22, 0x33, 0xFF]);
         assert_eq!(&b_bytes[128 * 4..128 * 4 + 4], &[0x44, 0x55, 0x66, 0xFF]);
@@ -3751,6 +3835,7 @@ mod tests {
                 },
                 tiles: rx,
             }));
+        h.client.drain_pending_decode();
         assert_eq!(
             h.drain_events(),
             vec![
@@ -3764,7 +3849,7 @@ mod tests {
 
         // 4. `header.reset_tile_cache` clears `wprsc.tile_cache` in-band, and
         //    `Request::Capabilities` clears `wprsc.tile_cache` on reconnect.
-        assert!(h.client.tile_cache.occupied_slots() > 0);
+        assert!(h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()) > 0);
         let (tx, rx) = crossbeam_channel::unbounded();
         tx.send(Ok(CompressedTile {
             tile_idx: 0,
@@ -3792,15 +3877,22 @@ mod tests {
                 },
                 tiles: rx,
             }));
+        h.client.drain_pending_decode();
         assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 904 }]);
-        assert_eq!(h.client.tile_cache.occupied_slots(), 1);
+        assert_eq!(
+            h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
+            1
+        );
 
         h.client
             .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
                 xwayland: false,
             })));
-        assert_eq!(h.client.tile_cache.occupied_slots(), 0);
-        assert_eq!(h.client.tile_cache.used_bytes(), 0);
+        assert_eq!(
+            h.client
+                .with_tile_cache_for_test(|tc| (tc.occupied_slots(), tc.used_bytes())),
+            (0, 0)
+        );
     }
 
     #[test]
@@ -3896,6 +3988,7 @@ mod tests {
                 });
                 let stream = rx.recv().unwrap();
                 h.client.handle_request(RecvType::RawBuffer(stream));
+                h.client.drain_pending_decode();
                 reader.join().unwrap();
             };
 
@@ -3930,20 +4023,10 @@ mod tests {
         };
 
         let assert_active_slot_eq = |h: &mut ClientDndHarness, expected: &[u8], label: &str| {
-            let buf = &h
+            let bytes = h
                 .client
-                .remote_display
-                .clients
-                .get(&client_id)
-                .unwrap()
-                .surfaces
-                .get(&sid)
-                .unwrap()
-                .buffer
-                .as_ref()
-                .unwrap()
-                .active_buffer;
-            let bytes = h.client.pool.raw_data(buf).unwrap();
+                .copy_active_buffer_bytes_for_test(client_id, sid)
+                .unwrap();
             assert_eq!(&bytes[..len], expected, "ShmSlotPool mismatch on {label}");
         };
 
@@ -3981,7 +4064,7 @@ mod tests {
             .wl_surface()
             .id()
             .protocol_id();
-        let initial_cache_slots = h.client.tile_cache.occupied_slots();
+        let initial_cache_slots = h.client.with_tile_cache_for_test(|tc| tc.occupied_slots());
 
         // Steps 1..=3: Smooth scrolls (`dy = -12, -12, +12`) with moving 12px
         // overlay scrollbar across 2-slot `SlotPool` ping-pong.
@@ -4041,7 +4124,10 @@ mod tests {
                     "step {idx}: missing damage_buffer {rect:?} in {got_damage:?}"
                 );
             }
-            assert_eq!(h.client.tile_cache.occupied_slots(), initial_cache_slots);
+            assert_eq!(
+                h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
+                initial_cache_slots
+            );
             assert_active_slot_eq(&mut h, &frame, &format!("scroll step {idx}"));
             last_frame = frame;
         }
@@ -4116,7 +4202,10 @@ mod tests {
                 .map(|&(_, x, y, w, hh)| Rectangle::new(x, y, w, hh))
                 .collect();
             assert_eq!(got_damage, vec![dmg_rect], "{label} damage_buffer");
-            assert_eq!(h.client.tile_cache.occupied_slots(), initial_cache_slots);
+            assert_eq!(
+                h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
+                initial_cache_slots
+            );
             assert_active_slot_eq(&mut h, frame, label);
         }
     }
@@ -4373,5 +4462,1432 @@ mod tests {
                 newer_surface_cursor.clone(),
             )));
         assert_eq!(h.client.current_cursor_image, Some(newer_surface_cursor));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    #[allow(clippy::verbose_file_reads)]
+    fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
+        use std::time::Instant;
+
+        use smithay::reexports::calloop::EventLoop;
+        use smithay::reexports::calloop::channel as calloop_channel;
+        use smithay::reexports::calloop::timer::TimeoutAction;
+        use smithay::reexports::calloop::timer::Timer;
+        use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+
+        use crate::client::HeartbeatTickAction;
+        use crate::serialization::framing::CompressedTile;
+        use crate::serialization::framing::LeafPayload;
+        use crate::serialization::framing::RawBufferHeader;
+        use crate::serialization::framing::TilePayload;
+        use crate::serialization::framing::TileRect;
+        use crate::serialization::wayland::BufferFormat;
+        use crate::serialization::wayland::BufferMetadata;
+        use crate::serialization::wayland::KeyInner;
+        use crate::serialization::wayland::KeyState;
+        use crate::serialization::wayland::KeyboardEvent;
+        use crate::serialization::wayland::PointerEventKind;
+
+        let ClientDndHarness {
+            mut display,
+            mut host,
+            conn,
+            event_queue,
+            mut client,
+            rx: events_rx,
+        } = ClientDndHarness::new();
+        host.hold_committed_buffers = true;
+
+        let drain_events = || -> Vec<Event> {
+            let mut out = Vec::new();
+            while let Ok(msg) = events_rx.try_recv() {
+                if let SendType::Object(ev) = msg {
+                    out.push(ev);
+                }
+            }
+            out
+        };
+
+        let mut event_loop: EventLoop<WprsClientState> = EventLoop::try_new().unwrap();
+        let (reader_tx, reader_rx) = calloop_channel::sync_channel::<(u64, RecvType<Request>)>(64);
+        event_loop
+            .handle()
+            .insert_source(reader_rx, |event, _, state: &mut WprsClientState| {
+                if let calloop_channel::Event::Msg((_, msg)) = event {
+                    state.handle_request(msg);
+                }
+            })
+            .unwrap();
+        let decode_results = client.take_decode_result_channel().unwrap();
+        event_loop
+            .handle()
+            .insert_source(decode_results, |event, _, state: &mut WprsClientState| {
+                if let calloop_channel::Event::Msg(result) = event {
+                    state.handle_decode_result(result);
+                }
+            })
+            .unwrap();
+        event_loop
+            .handle()
+            .insert_source(
+                Timer::from_duration(Duration::from_millis(15)),
+                |_, _, state: &mut WprsClientState| match state
+                    .handle_heartbeat_tick(Instant::now())
+                {
+                    HeartbeatTickAction::Continue => {
+                        TimeoutAction::ToDuration(Duration::from_millis(15))
+                    },
+                    HeartbeatTickAction::TimedOut => TimeoutAction::Drop,
+                },
+            )
+            .unwrap();
+        WaylandSource::new(conn, event_queue)
+            .insert(event_loop.handle())
+            .unwrap();
+
+        let pump = |event_loop: &mut EventLoop<WprsClientState>,
+                    client: &mut WprsClientState,
+                    display: &mut Display<MockHostState>,
+                    host: &mut MockHostState,
+                    wait: Duration| {
+            event_loop.dispatch(Some(wait), client).unwrap();
+            display.dispatch_clients(host).unwrap();
+            display.flush_clients().unwrap();
+            event_loop.dispatch(Some(Duration::ZERO), client).unwrap();
+            display.dispatch_clients(host).unwrap();
+            display.flush_clients().unwrap();
+        };
+
+        let client_id = ClientId(1);
+        let sid = WlSurfaceId(901);
+        let sid_rel = WlSurfaceId(902);
+        let meta = BufferMetadata {
+            width: 8,
+            height: 8,
+            stride: 32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let make_solid_stream = |surface: WlSurfaceId, seq: u64, px: [u8; 4]| {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let stream = CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: seq,
+                    client: client_id,
+                    surface,
+                    metadata: meta,
+                    incremental: false,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![TileRect {
+                        x: 0,
+                        y: 0,
+                        w: 8,
+                        h: 8,
+                    }],
+                },
+                tiles: rx,
+            };
+            let tile = CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::Leaf(LeafPayload::Solid(px)),
+            };
+            (stream, tx, tile)
+        };
+        let make_commit = |surface: WlSurfaceId| {
+            let mut st = make_client_surface_state(client_id, surface, None);
+            st.buffer = Some(BufferAssignment::New(meta));
+            RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }))
+        };
+
+        // 1. Commit initial frames on `sid` and `sid_rel` so we have mapped
+        //    surfaces, held `wl_buffer`s (one on `sid_rel` to observe live
+        //    `wl_buffer.release` during `sid`'s decode), a pending frame
+        //    callback, pointer/keyboard focus, and a clipboard send pipe.
+        let (stream0, tx0, tile0) = make_solid_stream(sid_rel, 100, [0x44, 0x55, 0x66, 0xFF]);
+        tx0.send(Ok(tile0)).unwrap();
+        drop(tx0);
+        reader_tx.send((1, RecvType::RawBuffer(stream0))).unwrap();
+        reader_tx.send((1, make_commit(sid_rel))).unwrap();
+
+        let (stream1, tx1, tile1) = make_solid_stream(sid, 1, [0x11, 0x22, 0x33, 0xFF]);
+        tx1.send(Ok(tile1)).unwrap();
+        drop(tx1);
+        reader_tx.send((1, RecvType::RawBuffer(stream1))).unwrap();
+        reader_tx.send((1, make_commit(sid))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host.held_buffers.is_empty() || host.pending_frame_callbacks.len() < 2 {
+            assert!(Instant::now() < deadline, "initial frames did not commit");
+            pump(
+                &mut event_loop,
+                &mut client,
+                &mut display,
+                &mut host,
+                Duration::from_millis(2),
+            );
+        }
+        assert!(drain_events().contains(&Event::FrameAck { seq: 1 }));
+        assert!(
+            !client
+                .remote_display
+                .clients
+                .get(&client_id)
+                .unwrap()
+                .surfaces
+                .get(&sid_rel)
+                .unwrap()
+                .buffer
+                .as_ref()
+                .unwrap()
+                .active_buffer
+                .is_released()
+                || !host.held_buffers.is_empty(),
+            "host must hold at least one committed buffer"
+        );
+
+        let host_surf = host.surfaces.last().unwrap().clone();
+        let host_surf_id = host_surf.id().protocol_id();
+        let host_ptr = host.pointer.clone().unwrap();
+        let host_kbd = host.keyboard.clone().unwrap();
+        let host_wm_base = host.xdg_wm_base.clone().unwrap();
+
+        // Enter pointer & keyboard (with a real XKB keymap so SCTK forwards key
+        // events) on `host_surf`, and establish a clipboard selection transfer.
+        let xkb_ctx = smithay::input::keyboard::xkb::Context::new(
+            smithay::input::keyboard::xkb::CONTEXT_NO_FLAGS,
+        );
+        let keymap = smithay::input::keyboard::xkb::Keymap::new_from_names(
+            &xkb_ctx,
+            "",
+            "",
+            "us",
+            "",
+            None,
+            smithay::input::keyboard::xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("compile us keymap");
+        let mut keymap_bytes = keymap
+            .get_as_string(smithay::input::keyboard::xkb::KEYMAP_FORMAT_TEXT_V1)
+            .into_bytes();
+        keymap_bytes.push(0);
+        let keymap_fd = nix::sys::memfd::memfd_create(
+            c"wprs-test-keymap",
+            nix::sys::memfd::MFdFlags::MFD_CLOEXEC,
+        )
+        .unwrap();
+        let mut keymap_file = File::from(keymap_fd);
+        keymap_file.write_all(&keymap_bytes).unwrap();
+        host_kbd.keymap(
+            server_keyboard::KeymapFormat::XkbV1,
+            keymap_file.as_fd(),
+            keymap_bytes.len() as u32,
+        );
+        host_ptr.enter(10, &host_surf, 4.0, 4.0);
+        host_ptr.frame();
+        host_kbd.enter(11, &host_surf, Vec::new());
+        client.last_implicit_grab_serial = Some(12);
+        reader_tx
+            .send((
+                1,
+                RecvType::Object(Request::Data(DataRequest::SourceRequest(
+                    DataSourceRequest::SetSelection(
+                        DataSource::Selection,
+                        SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
+                    ),
+                ))),
+            ))
+            .unwrap();
+        for _ in 0..4 {
+            pump(
+                &mut event_loop,
+                &mut client,
+                &mut display,
+                &mut host,
+                Duration::from_millis(1),
+            );
+        }
+        let host_source = host.last_source.clone().unwrap();
+        let (clip_r, clip_w) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+        host_source.send("text/plain".to_string(), clip_w.as_fd());
+        drop(clip_w);
+        let mut transfer_id = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while transfer_id.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "did not observe send request transfer_id"
+            );
+            pump(
+                &mut event_loop,
+                &mut client,
+                &mut display,
+                &mut host,
+                Duration::from_millis(2),
+            );
+            for ev in drain_events() {
+                if let Event::Data(DataEvent::SourceEvent(
+                    DataSourceEvent::MimeTypeSendRequestedByDestination {
+                        transfer_id: tid, ..
+                    },
+                )) = ev
+                {
+                    transfer_id = Some(tid);
+                }
+            }
+        }
+        let transfer_id = transfer_id.unwrap();
+        host.xdg_reqs.clear();
+        host.pongs.clear();
+        host.cursor_set_has_surface.clear();
+        let _ = drain_events();
+
+        // 2. Dispatch Frame 2 whose tile channel stays held open for 100 ms on a
+        //    background thread (simulating slow WAN tile delivery), followed by Commit(2).
+        //    First re-commit `sid_rel` so its buffer is the one currently held by `host`
+        //    (`MockHostState` holds the last committed buffer) and we can directly assert
+        //    `is_released()` flips `false -> true` during `sid`'s decode.
+        let (stream_rel2, tx_rel2, tile_rel2) =
+            make_solid_stream(sid_rel, 101, [0x77, 0x88, 0x99, 0xFF]);
+        tx_rel2.send(Ok(tile_rel2)).unwrap();
+        drop(tx_rel2);
+        for cb in host.pending_frame_callbacks.drain(..) {
+            cb.done(50);
+        }
+        display.flush_clients().unwrap();
+        reader_tx
+            .send((1, RecvType::RawBuffer(stream_rel2)))
+            .unwrap();
+        reader_tx.send((1, make_commit(sid_rel))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client
+            .remote_display
+            .clients
+            .get(&client_id)
+            .unwrap()
+            .surfaces
+            .get(&sid_rel)
+            .unwrap()
+            .buffer
+            .as_ref()
+            .is_none_or(|b| b.active_buffer.is_released())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "sid_rel buffer did not become active"
+            );
+            pump(
+                &mut event_loop,
+                &mut client,
+                &mut display,
+                &mut host,
+                Duration::from_millis(2),
+            );
+        }
+        // Re-commit `sid` with a pending frame callback too while keeping `sid_rel`'s
+        // held buffer releaseable directly via `host.held_buffers`.
+        let held_rel_buf = host.held_buffers.pop().unwrap();
+        let (stream1b, tx1b, tile1b) = make_solid_stream(sid, 102, [0x11, 0x22, 0x33, 0xFF]);
+        tx1b.send(Ok(tile1b)).unwrap();
+        drop(tx1b);
+        reader_tx.send((1, RecvType::RawBuffer(stream1b))).unwrap();
+        reader_tx.send((1, make_commit(sid))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host.pending_frame_callbacks.len() < 2 {
+            assert!(Instant::now() < deadline, "sid frame callback did not arm");
+            pump(
+                &mut event_loop,
+                &mut client,
+                &mut display,
+                &mut host,
+                Duration::from_millis(2),
+            );
+        }
+        host.held_buffers.push(held_rel_buf);
+        host.xdg_reqs.clear();
+        let _ = drain_events();
+
+        let (stream2, tx2, tile2) = make_solid_stream(sid, 2, [0xAA, 0xBB, 0xCC, 0xFF]);
+        let slow_start = Instant::now();
+        let hold_duration = Duration::from_millis(100);
+        let slow_sender = thread::spawn(move || {
+            thread::sleep(hold_duration);
+            tx2.send(Ok(tile2)).unwrap();
+        });
+
+        reader_tx.send((1, RecvType::RawBuffer(stream2))).unwrap();
+        reader_tx.send((1, make_commit(sid))).unwrap();
+        pump(
+            &mut event_loop,
+            &mut client,
+            &mut display,
+            &mut host,
+            Duration::from_millis(2),
+        );
+        assert!(
+            client.decode_in_flight,
+            "Frame 2 must be decoding off the main thread"
+        );
+        assert!(
+            client
+                .remote_display
+                .clients
+                .get(&client_id)
+                .unwrap()
+                .surfaces
+                .get(&sid)
+                .unwrap()
+                .decoding
+        );
+
+        // 3. While Frame 2 is blocked waiting for tiles, fire ALL non-blocked sources:
+        //    (a) Host Wayland: xdg_wm_base.ping, wl_pointer.motion, wl_keyboard.key,
+        //        wl_buffer.release, wl_surface.frame callback;
+        //    (b) Heartbeat Timer tick;
+        //    (c) Interleaved HeartbeatAck & CursorImage(Hidden);
+        //    (d) Chunked DataRequest::TransferData!
+        host_wm_base.ping(0xCAFE);
+        host_ptr.motion(100, 12.0, 24.0);
+        host_ptr.frame();
+        host_kbd.key(101, 100, 30, server_keyboard::KeyState::Pressed);
+        for old_buf in host.held_buffers.drain(..) {
+            old_buf.release();
+        }
+        for cb in host.pending_frame_callbacks.drain(..) {
+            cb.done(100);
+        }
+        display.flush_clients().unwrap();
+
+        let clip_reader = thread::spawn(move || {
+            let mut got = Vec::new();
+            File::from(clip_r).read_to_end(&mut got).unwrap();
+            got
+        });
+        reader_tx
+            .send((
+                1,
+                RecvType::Object(Request::CursorImage(CursorImage {
+                    serial: 0,
+                    seq: 10,
+                    status: CursorImageStatus::Hidden,
+                })),
+            ))
+            .unwrap();
+        let named_cursor_during = CursorImage {
+            serial: 0,
+            seq: 11,
+            status: CursorImageStatus::Named("default".to_string()),
+        };
+        reader_tx
+            .send((
+                1,
+                RecvType::Object(Request::CursorImage(named_cursor_during.clone())),
+            ))
+            .unwrap();
+        reader_tx
+            .send((
+                1,
+                RecvType::Object(Request::Data(DataRequest::TransferData(
+                    transfer_id,
+                    DataToTransfer::chunk(b"hello-".to_vec(), false),
+                ))),
+            ))
+            .unwrap();
+        reader_tx
+            .send((
+                1,
+                RecvType::Object(Request::Data(DataRequest::TransferData(
+                    transfer_id,
+                    DataToTransfer::final_chunk(b"during-decode".to_vec()),
+                ))),
+            ))
+            .unwrap();
+
+        let mut saw_pointer_motion = false;
+        let mut saw_key_press = false;
+        let mut saw_heartbeat = false;
+        let mut sent_hb_ack = false;
+        let mut saw_frame2_ack = false;
+
+        let check_deadline = slow_start + Duration::from_millis(80);
+        while Instant::now() < check_deadline {
+            pump(
+                &mut event_loop,
+                &mut client,
+                &mut display,
+                &mut host,
+                Duration::from_millis(5),
+            );
+            for ev in drain_events() {
+                match ev {
+                    Event::PointerFrame(frames)
+                        if frames
+                            .iter()
+                            .any(|p| matches!(p.kind, PointerEventKind::Motion)) =>
+                    {
+                        saw_pointer_motion = true;
+                    },
+                    Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+                        raw_code: 30,
+                        state: KeyState::Pressed,
+                        ..
+                    })) => {
+                        saw_key_press = true;
+                    },
+                    Event::Heartbeat { seq } => {
+                        saw_heartbeat = true;
+                        if !sent_hb_ack {
+                            sent_hb_ack = true;
+                            reader_tx
+                                .send((1, RecvType::Object(Request::HeartbeatAck { seq })))
+                                .unwrap();
+                        }
+                    },
+                    Event::FrameAck { seq: 2 } => {
+                        saw_frame2_ack = true;
+                    },
+                    _ => {},
+                }
+            }
+            if !host.pongs.is_empty()
+                && saw_pointer_motion
+                && saw_key_press
+                && saw_heartbeat
+                && sent_hb_ack
+                && client.heartbeat.oldest_unacked_sent_at.is_none()
+                && !host.cursor_set_has_surface.is_empty()
+                && client.current_cursor_image.as_ref() == Some(&named_cursor_during)
+                && client.pending_send_pipes.is_empty()
+                && client
+                    .remote_display
+                    .clients
+                    .get(&client_id)
+                    .unwrap()
+                    .surfaces
+                    .get(&sid_rel)
+                    .unwrap()
+                    .buffer
+                    .as_ref()
+                    .unwrap()
+                    .active_buffer
+                    .is_released()
+            {
+                break;
+            }
+        }
+
+        // Everything above MUST have dispatched while Frame 2 was STILL in flight!
+        assert!(
+            client.decode_in_flight,
+            "all responsive checks must complete before slow WAN tiles finish"
+        );
+        assert!(
+            client
+                .remote_display
+                .clients
+                .get(&client_id)
+                .unwrap()
+                .surfaces
+                .get(&sid_rel)
+                .unwrap()
+                .buffer
+                .as_ref()
+                .unwrap()
+                .active_buffer
+                .is_released(),
+            "wl_buffer.release must transition active buffer to released during decode"
+        );
+        assert!(!saw_frame2_ack, "Frame 2 cannot ack before tiles arrive");
+        assert_eq!(
+            host.pongs,
+            vec![0xCAFE],
+            "xdg_wm_base.ping must receive pong during decode"
+        );
+        assert!(
+            saw_pointer_motion,
+            "wl_pointer motion must forward during decode"
+        );
+        assert!(saw_key_press, "wl_keyboard key must forward during decode");
+        assert!(saw_heartbeat, "Heartbeat timer must tick during decode");
+        assert!(
+            client.heartbeat.oldest_unacked_sent_at.is_none(),
+            "HeartbeatAck must clear pending heartbeat during decode"
+        );
+        assert!(
+            host.cursor_set_has_surface.first() == Some(&false),
+            "CursorImage(Hidden) must send set_cursor(None) during decode: {:?}",
+            host.cursor_set_has_surface
+        );
+        assert_eq!(
+            client.current_cursor_image,
+            Some(named_cursor_during),
+            "CursorImage(Named) must apply during decode"
+        );
+        assert_eq!(
+            clip_reader.join().unwrap(),
+            b"hello-during-decode",
+            "chunked TransferData must complete during decode"
+        );
+        let surf_during = client
+            .remote_display
+            .clients
+            .get(&client_id)
+            .unwrap()
+            .surfaces
+            .get(&sid)
+            .unwrap();
+        assert!(
+            surf_during.frame_callback_completed,
+            "wl_surface.frame must mark frame_callback_completed during decode"
+        );
+        assert!(
+            !host.xdg_reqs.iter().any(|r| matches!(
+                r,
+                HostXdgReq::SurfaceCommit { surface_id } if *surface_id == host_surf_id
+            )),
+            "wl_surface.frame must NOT emit a spurious bare commit while decoding: {:?}",
+            host.xdg_reqs
+        );
+
+        // 4. Wait for the slow tile thread to release Frame 2 -> decode finishes,
+        //    FrameAck(2) fires, queued Commit(2) attaches & commits bit-exact pixels!
+        slow_sender.join().unwrap();
+        let finish_deadline = Instant::now() + Duration::from_secs(2);
+        while client.decode_in_flight || host.held_buffers.is_empty() {
+            assert!(
+                Instant::now() < finish_deadline,
+                "Frame 2 did not finish and commit"
+            );
+            pump(
+                &mut event_loop,
+                &mut client,
+                &mut display,
+                &mut host,
+                Duration::from_millis(2),
+            );
+            for ev in drain_events() {
+                if ev == (Event::FrameAck { seq: 2 }) {
+                    saw_frame2_ack = true;
+                }
+            }
+        }
+        assert!(saw_frame2_ack, "Frame 2 must emit FrameAck once decoded");
+        assert!(
+            host.xdg_reqs.contains(&HostXdgReq::SurfaceAttach {
+                surface_id: host_surf_id,
+                has_buffer: true,
+                x: 0,
+                y: 0,
+            }),
+            "queued Commit(2) must attach Frame 2 once decoded: {:?}",
+            host.xdg_reqs
+        );
+        assert!(
+            host.xdg_reqs.contains(&HostXdgReq::SurfaceCommit {
+                surface_id: host_surf_id,
+            }),
+            "queued Commit(2) must commit Frame 2 once decoded: {:?}",
+            host.xdg_reqs
+        );
+        let bytes = client
+            .copy_active_buffer_bytes_for_test(client_id, sid)
+            .unwrap();
+        let stride = filtering::padded_shm_stride(meta) as usize;
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let off = y * stride + x * 4;
+                assert_eq!(&bytes[off..off + 4], &[0xAA, 0xBB, 0xCC, 0xFF]);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep() {
+        use crate::serialization::framing::CacheHitRef;
+        use crate::serialization::framing::CacheHitRegion;
+        use crate::serialization::framing::CachePut;
+        use crate::serialization::framing::CompressedTile;
+        use crate::serialization::framing::LeafPayload;
+        use crate::serialization::framing::RawBufferHeader;
+        use crate::serialization::framing::TilePayload;
+        use crate::serialization::framing::TileRect;
+        use crate::serialization::wayland::BufferFormat;
+        use crate::serialization::wayland::BufferMetadata;
+
+        let mut h = ClientDndHarness::new();
+        h.host.hold_committed_buffers = true;
+        let client_id = ClientId(2);
+        let parent_id = WlSurfaceId(910);
+        let child_id = WlSurfaceId(911);
+        let meta = BufferMetadata {
+            width: 256,
+            height: 256,
+            stride: 256 * 4,
+            format: BufferFormat::Xrgb8888,
+        };
+        let full_rect = TileRect {
+            x: 0,
+            y: 0,
+            w: 256,
+            h: 256,
+        };
+        let sp = |id, x, y| wayland::SubsurfacePosition {
+            id,
+            position: (x, y).into(),
+        };
+
+        // 1. Pipelined `RawBuffer(1) -> Commit(1) -> RawBuffer(2) -> Commit(2)`
+        //    on the same surface while Frame 1 is paused on `tx1`: Frame 1 puts
+        //    slot 7 and Frame 2 hits slot 7 via `CacheHit` -> exact wire commit
+        //    order and `ClientTileCache` lockstep!
+        let (tx1, rx1) = crossbeam_channel::unbounded();
+        let (tx2, rx2) = crossbeam_channel::unbounded();
+        tx2.send(Ok(CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::CacheHit(CacheHitRef {
+                slot_id: 7,
+                region: CacheHitRegion::Full,
+            }),
+        }))
+        .unwrap();
+        drop(tx2);
+
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 1,
+                    client: client_id,
+                    surface: parent_id,
+                    metadata: meta,
+                    incremental: false,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![full_rect],
+                },
+                tiles: rx1,
+            }));
+        let mut commit1 = make_client_surface_state(client_id, parent_id, None);
+        commit1.buffer = Some(BufferAssignment::New(meta));
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: parent_id,
+                payload: SurfaceRequestPayload::Commit(commit1),
+            })));
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 2,
+                    client: client_id,
+                    surface: parent_id,
+                    metadata: meta,
+                    incremental: false,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![full_rect],
+                },
+                tiles: rx2,
+            }));
+        let mut commit2 = make_client_surface_state(client_id, parent_id, None);
+        commit2.buffer = Some(BufferAssignment::New(meta));
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: parent_id,
+                payload: SurfaceRequestPayload::Commit(commit2),
+            })));
+
+        assert!(h.client.decode_in_flight);
+        assert_eq!(h.client.pending_ordered_requests.len(), 3);
+        assert!(h.drain_events().is_empty());
+
+        // Release Frame 1 -> drains Commit(1), dispatches Frame 2 (which hits
+        // slot 7 populated by Frame 1!), then drains Commit(2).
+        tx1.send(Ok(CompressedTile {
+            tile_idx: 0,
+            cache_put: Some(CachePut::small(7)),
+            payload: TilePayload::Leaf(LeafPayload::Solid([0x12, 0x34, 0x56, 0xFF])),
+        }))
+        .unwrap();
+        drop(tx1);
+        h.client.drain_pending_decode();
+        h.sync();
+        h.fire_frame_callbacks();
+
+        assert_eq!(
+            h.drain_events(),
+            vec![Event::FrameAck { seq: 1 }, Event::FrameAck { seq: 2 }]
+        );
+        let bytes = h
+            .client
+            .copy_active_buffer_bytes_for_test(client_id, parent_id)
+            .unwrap();
+        assert_eq!(&bytes[0..4], &[0x12, 0x34, 0x56, 0xFF]);
+
+        // 2. Parent + synchronized subsurface ordering:
+        //    `RawBuffer(child, 3) -> Commit(child, sync) -> RawBuffer(parent, 4) -> Commit(parent)`
+        //    all queued while child decode is paused; once child finishes, host MUST
+        //    receive child attach+commit STRICTLY BEFORE parent attach+commit!
+        let mut init_parent = make_client_surface_state(client_id, parent_id, None);
+        init_parent.z_ordered_children = vec![sp(parent_id, 0, 0), sp(child_id, 10, 20)];
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: parent_id,
+                payload: SurfaceRequestPayload::Commit(init_parent),
+            })));
+        h.sync();
+        h.fire_frame_callbacks();
+        h.host.xdg_reqs.clear();
+        let _ = h.drain_events();
+
+        let (tx_sub, rx_sub) = crossbeam_channel::unbounded();
+        let (tx_par, rx_par) = crossbeam_channel::unbounded();
+        tx_par
+            .send(Ok(CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::Leaf(LeafPayload::Solid([0x55, 0x66, 0x77, 0xFF])),
+            }))
+            .unwrap();
+        drop(tx_par);
+
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 3,
+                    client: client_id,
+                    surface: child_id,
+                    metadata: meta,
+                    incremental: false,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![full_rect],
+                },
+                tiles: rx_sub,
+            }));
+        let mut child_commit = make_client_surface_state(
+            client_id,
+            child_id,
+            Some(wayland::Role::SubSurface(wayland::SubSurfaceState {
+                parent: parent_id,
+                location: (10, 20).into(),
+                sync: true,
+            })),
+        );
+        child_commit.buffer = Some(BufferAssignment::New(meta));
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: child_id,
+                payload: SurfaceRequestPayload::Commit(child_commit),
+            })));
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 4,
+                    client: client_id,
+                    surface: parent_id,
+                    metadata: meta,
+                    incremental: false,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![full_rect],
+                },
+                tiles: rx_par,
+            }));
+        let mut parent_commit = make_client_surface_state(client_id, parent_id, None);
+        parent_commit.z_ordered_children = vec![sp(parent_id, 0, 0), sp(child_id, 10, 20)];
+        parent_commit.buffer = Some(BufferAssignment::New(meta));
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: parent_id,
+                payload: SurfaceRequestPayload::Commit(parent_commit),
+            })));
+
+        tx_sub
+            .send(Ok(CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::Leaf(LeafPayload::Solid([0x99, 0x88, 0x77, 0xFF])),
+            }))
+            .unwrap();
+        drop(tx_sub);
+        h.client.drain_pending_decode();
+        h.sync();
+
+        assert_eq!(
+            h.drain_events(),
+            vec![Event::FrameAck { seq: 3 }, Event::FrameAck { seq: 4 }]
+        );
+        let child_proto = h
+            .client
+            .remote_display
+            .client(&client_id)
+            .surfaces
+            .get(&child_id)
+            .unwrap()
+            .wl_surface()
+            .id()
+            .protocol_id();
+        let parent_proto = h
+            .client
+            .remote_display
+            .client(&client_id)
+            .surfaces
+            .get(&parent_id)
+            .unwrap()
+            .wl_surface()
+            .id()
+            .protocol_id();
+        let child_commit_pos = h
+            .host
+            .xdg_reqs
+            .iter()
+            .position(|r| {
+                *r == HostXdgReq::SurfaceCommit {
+                    surface_id: child_proto,
+                }
+            })
+            .expect("child subsurface commit must be sent");
+        let parent_commit_pos = h
+            .host
+            .xdg_reqs
+            .iter()
+            .position(|r| {
+                *r == HostXdgReq::SurfaceCommit {
+                    surface_id: parent_proto,
+                }
+            })
+            .expect("parent commit must be sent");
+        assert!(
+            child_commit_pos < parent_commit_pos,
+            "sync subsurface commit must precede parent commit: {:?}",
+            h.host.xdg_reqs
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
+        use crate::serialization::framing::CacheHitRef;
+        use crate::serialization::framing::CacheHitRegion;
+        use crate::serialization::framing::CachePut;
+        use crate::serialization::framing::CompressedTile;
+        use crate::serialization::framing::LeafPayload;
+        use crate::serialization::framing::RawBufferHeader;
+        use crate::serialization::framing::TilePayload;
+        use crate::serialization::framing::TileRect;
+        use crate::serialization::wayland::BufferFormat;
+        use crate::serialization::wayland::BufferMetadata;
+
+        let mut h = ClientDndHarness::new();
+        let client_id = ClientId(5);
+        let sid_main = WlSurfaceId(920);
+        let sid_cursor = WlSurfaceId(921);
+        let _cursor_host = h.create_remote_surface(5, 921);
+        let meta = BufferMetadata {
+            width: 256,
+            height: 256,
+            stride: 256 * 4,
+            format: BufferFormat::Xrgb8888,
+        };
+        let full_rect = TileRect {
+            x: 0,
+            y: 0,
+            w: 256,
+            h: 256,
+        };
+
+        // 1. Cursor seq monotonicity across async queue:
+        //    `RawBuffer(1)` is in flight -> `CursorImage(Surface, seq=1)` queues
+        //    behind it -> `CursorImage(Named, seq=2)` bypasses immediately ->
+        //    when Frame 1 completes, stale `Surface(1)` must NOT clobber `Named(2)`!
+        let (tx1, rx1) = crossbeam_channel::unbounded();
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 1,
+                    client: client_id,
+                    surface: sid_main,
+                    metadata: meta,
+                    incremental: false,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![full_rect],
+                },
+                tiles: rx1,
+            }));
+        let stale_surface_cursor = CursorImage {
+            serial: 0,
+            seq: 1,
+            status: CursorImageStatus::Surface {
+                client_surface: ClientSurface {
+                    client: client_id,
+                    surface: sid_cursor,
+                },
+                hotspot: (1, 2).into(),
+            },
+        };
+        let named_cursor = CursorImage {
+            serial: 0,
+            seq: 2,
+            status: CursorImageStatus::Named("default".to_string()),
+        };
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(stale_surface_cursor)));
+        assert_eq!(h.client.current_cursor_image, None);
+
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(named_cursor.clone())));
+        assert_eq!(
+            h.client.current_cursor_image,
+            Some(named_cursor.clone()),
+            "Named cursor must bypass in-flight decode immediately"
+        );
+
+        tx1.send(Ok(CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::Solid([0x10, 0x20, 0x30, 0xFF])),
+        }))
+        .unwrap();
+        drop(tx1);
+        h.client.drain_pending_decode();
+        assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 1 }]);
+        assert_eq!(
+            h.client.current_cursor_image,
+            Some(named_cursor),
+            "queued stale Surface cursor must not clobber newer Named cursor"
+        );
+
+        // Newer Surface cursor (seq 3) queued behind a RawBuffer DOES apply once decoded.
+        let newer_surface_cursor = CursorImage {
+            serial: 0,
+            seq: 3,
+            status: CursorImageStatus::Surface {
+                client_surface: ClientSurface {
+                    client: client_id,
+                    surface: sid_cursor,
+                },
+                hotspot: (5, 6).into(),
+            },
+        };
+        let (tx1b, rx1b) = crossbeam_channel::unbounded();
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 10,
+                    client: client_id,
+                    surface: sid_main,
+                    metadata: meta,
+                    incremental: false,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![full_rect],
+                },
+                tiles: rx1b,
+            }));
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(
+                newer_surface_cursor.clone(),
+            )));
+        assert_ne!(
+            h.client.current_cursor_image,
+            Some(newer_surface_cursor.clone())
+        );
+        tx1b.send(Ok(CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::Solid([0x15, 0x25, 0x35, 0xFF])),
+        }))
+        .unwrap();
+        drop(tx1b);
+        h.client.drain_pending_decode();
+        assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 10 }]);
+        assert_eq!(
+            h.client.current_cursor_image,
+            Some(newer_surface_cursor),
+            "newer queued Surface cursor must apply once decode finishes"
+        );
+
+        // 2. `RawBuffer(err) -> Commit(1) -> RawBuffer(2) -> Commit(2)`:
+        //    incremental frame for unknown surface fails prepare, runs
+        //    `decompress_cache_puts_only` (populating slot 42), emits
+        //    `BufferResyncRequested` BEFORE `FrameAck(2)`, queued Commit(1)
+        //    handles missing buffer cleanly, and Frame 2 hits slot 42 bit-exact!
+        let sid_missing = WlSurfaceId(922);
+        let sid_ok = WlSurfaceId(923);
+        let (tx_err, rx_err) = crossbeam_channel::unbounded();
+        let (tx_ok, rx_ok) = crossbeam_channel::unbounded();
+        tx_ok
+            .send(Ok(CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::CacheHit(CacheHitRef {
+                    slot_id: 42,
+                    region: CacheHitRegion::Full,
+                }),
+            }))
+            .unwrap();
+        drop(tx_ok);
+
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 2,
+                    client: client_id,
+                    surface: sid_missing,
+                    metadata: meta,
+                    incremental: true,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![full_rect],
+                },
+                tiles: rx_err,
+            }));
+        let mut missing_commit = make_client_surface_state(client_id, sid_missing, None);
+        missing_commit.buffer = Some(BufferAssignment::New(meta));
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: sid_missing,
+                payload: SurfaceRequestPayload::Commit(missing_commit),
+            })));
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 3,
+                    client: client_id,
+                    surface: sid_ok,
+                    metadata: meta,
+                    incremental: false,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![full_rect],
+                },
+                tiles: rx_ok,
+            }));
+        let mut ok_commit = make_client_surface_state(client_id, sid_ok, None);
+        ok_commit.buffer = Some(BufferAssignment::New(meta));
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: sid_ok,
+                payload: SurfaceRequestPayload::Commit(ok_commit),
+            })));
+
+        tx_err
+            .send(Ok(CompressedTile {
+                tile_idx: 0,
+                cache_put: Some(CachePut::small(42)),
+                payload: TilePayload::Leaf(LeafPayload::Solid([0xDE, 0xAD, 0xBE, 0xFF])),
+            }))
+            .unwrap();
+        drop(tx_err);
+        h.client.drain_pending_decode();
+        h.sync();
+
+        let events = h.drain_events();
+        let resync_pos = events
+            .iter()
+            .position(|e| {
+                *e == Event::Surface(SurfaceEvent {
+                    surface_id: sid_missing,
+                    payload: SurfaceEventPayload::BufferResyncRequested,
+                })
+            })
+            .expect("failed RawBuffer must emit BufferResyncRequested");
+        let ack2_pos = events
+            .iter()
+            .position(|e| *e == Event::FrameAck { seq: 2 })
+            .expect("failed RawBuffer must emit FrameAck(2)");
+        let ack3_pos = events
+            .iter()
+            .position(|e| *e == Event::FrameAck { seq: 3 })
+            .expect("subsequent RawBuffer must emit FrameAck(3)");
+        assert!(
+            resync_pos < ack2_pos,
+            "resync must precede FrameAck(2): {events:?}"
+        );
+        assert!(
+            ack2_pos < ack3_pos,
+            "FrameAck order must be preserved: {events:?}"
+        );
+
+        let ok_bytes = h
+            .client
+            .copy_active_buffer_bytes_for_test(client_id, sid_ok)
+            .unwrap();
+        assert_eq!(&ok_bytes[0..4], &[0xDE, 0xAD, 0xBE, 0xFF]);
+
+        // 3. `RawBuffer(4) -> Capabilities`: clears tile cache strictly AFTER
+        //    Frame 4 completes (not concurrently!).
+        let (tx_cap, rx_cap) = crossbeam_channel::unbounded();
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 4,
+                    client: client_id,
+                    surface: sid_ok,
+                    metadata: meta,
+                    incremental: false,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![full_rect],
+                },
+                tiles: rx_cap,
+            }));
+        h.client
+            .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
+                xwayland: true,
+            })));
+        assert_eq!(
+            h.client.capabilities.get(Duration::ZERO),
+            None,
+            "Capabilities must queue behind in-flight decode"
+        );
+        tx_cap
+            .send(Ok(CompressedTile {
+                tile_idx: 0,
+                cache_put: Some(CachePut::small(43)),
+                payload: TilePayload::Leaf(LeafPayload::Solid([0x01, 0x02, 0x03, 0xFF])),
+            }))
+            .unwrap();
+        drop(tx_cap);
+        h.client.drain_pending_decode();
+        assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 4 }]);
+        assert_eq!(
+            h.client.capabilities.get(Duration::ZERO),
+            Some(Capabilities { xwayland: true })
+        );
+        assert_eq!(
+            h.client
+                .with_tile_cache_for_test(|tc| (tc.occupied_slots(), tc.used_bytes())),
+            (0, 0),
+            "Capabilities must clear tile cache after Frame 4 finishes"
+        );
+
+        // 4. `RawBuffer(5) -> Surface(Destroyed)` waits for Frame 5 before teardown.
+        let (tx_dest, rx_dest) = crossbeam_channel::unbounded();
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 5,
+                    client: client_id,
+                    surface: sid_ok,
+                    metadata: meta,
+                    incremental: false,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![full_rect],
+                },
+                tiles: rx_dest,
+            }));
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: sid_ok,
+                payload: SurfaceRequestPayload::Destroyed,
+            })));
+        assert!(
+            h.client
+                .remote_display
+                .clients
+                .get(&client_id)
+                .unwrap()
+                .surfaces
+                .contains_key(&sid_ok),
+            "Surface(Destroyed) must wait for in-flight decode"
+        );
+        tx_dest
+            .send(Ok(CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::Leaf(LeafPayload::Solid([0x04, 0x05, 0x06, 0xFF])),
+            }))
+            .unwrap();
+        drop(tx_dest);
+        h.client.drain_pending_decode();
+        assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 5 }]);
+        assert!(
+            !h.client
+                .remote_display
+                .clients
+                .get(&client_id)
+                .unwrap()
+                .surfaces
+                .contains_key(&sid_ok)
+        );
+        assert!(
+            h.client
+                .object_bimap
+                .get_by_left(&(client_id, sid_ok))
+                .is_none()
+        );
+
+        // 5. `RawBuffer(6) -> ClientDisconnected` waits for Frame 6 before tearing down client.
+        let (tx_disc, rx_disc) = crossbeam_channel::unbounded();
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 6,
+                    client: client_id,
+                    surface: sid_main,
+                    metadata: meta,
+                    incremental: false,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![full_rect],
+                },
+                tiles: rx_disc,
+            }));
+        h.client
+            .handle_request(RecvType::Object(Request::ClientDisconnected(client_id)));
+        assert!(
+            h.client.remote_display.clients.contains_key(&client_id),
+            "ClientDisconnected must wait for in-flight decode"
+        );
+        tx_disc
+            .send(Ok(CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::Leaf(LeafPayload::Solid([0x07, 0x08, 0x09, 0xFF])),
+            }))
+            .unwrap();
+        drop(tx_disc);
+        h.client.drain_pending_decode();
+        assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 6 }]);
+        assert!(!h.client.remote_display.clients.contains_key(&client_id));
+        assert!(
+            h.client
+                .object_bimap
+                .left_values()
+                .all(|(cid, _)| *cid != client_id)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_drop_wprs_client_state_mid_decode_unblocks_stalled_socket() {
+        let sock_path =
+            std::env::temp_dir().join(format!("wprs_drop_mid_decode_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mut server =
+            crate::serialization::Serializer::<Request, Event>::new_server(&sock_path).unwrap();
+        let server_rx = server.reader().unwrap();
+        let mut client_ser =
+            crate::serialization::Serializer::<Event, Request>::new_client(&sock_path).unwrap();
+        let client_rx = client_ser.reader().unwrap();
+
+        // Activate server connection.
+        let (conn_id, msg) = server_rx.recv().unwrap();
+        assert!(matches!(msg, RecvType::Connected));
+        assert!(server.activate_connection(conn_id));
+
+        // Build a minimal host Wayland display + WprsClientState bound to `client_ser`.
+        let mut display: Display<MockHostState> = Display::new().unwrap();
+        let mut dh = display.handle();
+        dh.create_global::<MockHostState, ServerWlShm, _>(1, ());
+        dh.create_global::<MockHostState, ServerWlCompositor, _>(5, ());
+        dh.create_global::<MockHostState, ServerWlSubcompositor, _>(1, ());
+        dh.create_global::<MockHostState, ServerXdgWmBase, _>(5, ());
+        dh.create_global::<MockHostState, ServerWlDataDeviceManager, _>(3, ());
+        dh.create_global::<MockHostState, ServerWlSeat, _>(7, ());
+
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        let server_client = dh
+            .insert_client(server_sock, Arc::new(DummyClientData))
+            .unwrap();
+        let mut host = MockHostState {
+            client: Some(server_client),
+            ..Default::default()
+        };
+        let conn = Connection::from_socket(client_sock).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let bg = thread::spawn(move || {
+            while !done_bg.load(Ordering::Acquire) {
+                display.dispatch_clients(&mut host).unwrap();
+                display.flush_clients().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            display.dispatch_clients(&mut host).unwrap();
+            display.flush_clients().unwrap();
+            (display, host)
+        });
+        let (globals, event_queue) = registry_queue_init::<WprsClientState>(&conn).unwrap();
+        done.store(true, Ordering::Release);
+        let (_display, _host) = bg.join().unwrap();
+
+        let mut client = WprsClientState::new(
+            event_queue.handle(),
+            globals,
+            conn,
+            client_ser,
+            ClientOptions::default(),
+        )
+        .unwrap();
+        let _decode_results = client.take_decode_result_channel().unwrap();
+
+        // Start streaming a 1-tile RawBuffer from the server and hold `tiles_tx`
+        // open so `read_loop` stays blocked waiting for tile 0 while
+        // `"wprsc-decode"` is blocked on `tiles_rx.recv()`.
+        let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+        server.writer().send(SendType::RawBuffer(
+            crate::serialization::framing::StreamingCompressedTiles {
+                header: crate::serialization::framing::RawBufferHeader {
+                    frame_seq: 1,
+                    client: ClientId(7),
+                    surface: WlSurfaceId(70),
+                    metadata: wayland::BufferMetadata {
+                        width: 16,
+                        height: 16,
+                        stride: 64,
+                        format: wayland::BufferFormat::Xrgb8888,
+                    },
+                    incremental: false,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: vec![crate::serialization::framing::TileRect {
+                        x: 0,
+                        y: 0,
+                        w: 16,
+                        h: 16,
+                    }],
+                },
+                tiles: tiles_rx,
+            },
+        ));
+
+        let (_, raw_msg) = client_rx.recv().unwrap();
+        assert!(matches!(raw_msg, RecvType::RawBuffer(_)));
+        client.handle_request(raw_msg);
+        assert!(client.decode_in_flight);
+
+        // Dropping `client` while `tiles_tx` and `server` remain alive must
+        // shut down the active UnixStream and join `"wprsc-decode"` promptly
+        // rather than hanging forever.
+        let (dropped_tx, dropped_rx) = crossbeam_channel::bounded(1);
+        let drop_thread = thread::spawn(move || {
+            drop(client);
+            let _ = dropped_tx.send(());
+        });
+        dropped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("WprsClientState::drop hung while RawBuffer decode was stalled on open socket");
+        drop_thread.join().unwrap();
+
+        drop(tiles_tx);
+        drop(server);
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

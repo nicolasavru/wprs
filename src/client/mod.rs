@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Condvar;
@@ -23,6 +24,7 @@ use std::time::Instant;
 
 use bimap::BiMap;
 use enum_as_inner::EnumAsInner;
+use smithay::reexports::calloop::channel::Channel;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use smithay_client_toolkit::compositor::CompositorState;
@@ -74,6 +76,7 @@ use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
+use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
@@ -93,12 +96,15 @@ use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
 use crate::utils::PendingDataTransfers;
 
+mod decode_worker;
 pub mod server_handlers;
 pub mod shm_pool;
 pub mod smithay_handlers;
 mod subsurface;
 mod xdg_shell;
 
+use decode_worker::DecodePipeline;
+pub use decode_worker::DecodeResult;
 use shm_pool::ShmBuffer;
 use shm_pool::ShmSlotPool;
 use smithay_handlers::SubCompositorData;
@@ -245,8 +251,6 @@ pub struct WprsClientState {
     data_device_manager_state: DataDeviceManagerState,
     primary_selection_manager_state: Option<PrimarySelectionManagerState>,
 
-    pool: ShmSlotPool,
-
     seat_objects: Vec<SeatObject<ThemedPointer>>,
     selection_source: Option<CopyPasteSource>,
     selection_offer: Option<SelectionOffer>,
@@ -278,8 +282,11 @@ pub struct WprsClientState {
 
     title_prefix: String,
 
-    decompressor: ShardingDecompressor,
-    pub(crate) tile_cache: filtering::ClientTileCache,
+    decode_in_flight: bool,
+    pending_ordered_requests: VecDeque<RecvType<Request>>,
+    // Declared after `remote_display` and `pending_ordered_requests` so all
+    // `ShmBuffer`s and queued tile channels drop before joining `"wprsc-decode"`.
+    decode_pipeline: DecodePipeline,
 }
 
 impl WprsClientState {
@@ -301,6 +308,13 @@ impl WprsClientState {
 
         let decompressor =
             ShardingDecompressor::new(NonZeroUsize::new(8).unwrap()).location(loc!())?;
+        let tile_cache = filtering::ClientTileCache::with_budgets(
+            options.tile_cache_l1_bytes,
+            options.tile_cache_l2,
+        );
+        let decode_pipeline =
+            DecodePipeline::new(pool, decompressor, tile_cache).location(loc!())?;
+
         let state = Self {
             qh: qh.clone(),
             conn,
@@ -326,8 +340,6 @@ impl WprsClientState {
                 .context(loc!(), "primary selection manager is not available")
                 .warn(loc!())
                 .ok(),
-
-            pool,
 
             seat_objects: Vec::new(),
             selection_source: None,
@@ -360,11 +372,9 @@ impl WprsClientState {
             ),
             timed_out: false,
             title_prefix: options.title_prefix,
-            decompressor,
-            tile_cache: filtering::ClientTileCache::with_budgets(
-                options.tile_cache_l1_bytes,
-                options.tile_cache_l2,
-            ),
+            decode_in_flight: false,
+            pending_ordered_requests: VecDeque::new(),
+            decode_pipeline,
         };
         state
             .serializer
@@ -379,6 +389,54 @@ impl WprsClientState {
                 options.tile_cache_l2,
             )));
         Ok(state)
+    }
+
+    pub fn take_decode_result_channel(&mut self) -> Option<Channel<DecodeResult>> {
+        self.decode_pipeline.take_result_channel()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_pool_for_test<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut ShmSlotPool) -> R + Send + 'static,
+    ) -> R {
+        self.decode_pipeline.with_pool_for_test(f)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tile_cache_for_test<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut filtering::ClientTileCache) -> R + Send + 'static,
+    ) -> R {
+        self.decode_pipeline.with_tile_cache_for_test(f)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copy_active_buffer_bytes_for_test(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) -> Option<Vec<u8>> {
+        let remote_buffer = self
+            .remote_display
+            .clients
+            .get_mut(&client_id)?
+            .surfaces
+            .get_mut(&surface_id)?
+            .buffer
+            .take()?;
+        let (remote_buffer, bytes) = self.with_pool_for_test(move |pool| {
+            let bytes = pool
+                .raw_data(&remote_buffer.active_buffer)
+                .map(<[u8]>::to_vec);
+            (remote_buffer, bytes)
+        });
+        if let Some(client) = self.remote_display.clients.get_mut(&client_id)
+            && let Some(surface) = client.surfaces.get_mut(&surface_id)
+        {
+            surface.buffer = Some(remote_buffer);
+        }
+        bytes
     }
 
     pub(crate) fn record_server_activity(&mut self) {
@@ -451,6 +509,15 @@ impl WprsClientState {
         self.dropped_dnd_offers
             .iter()
             .find_map(|(&id, dropped)| (dropped.inner() == offer.inner()).then_some(id))
+    }
+}
+
+impl Drop for WprsClientState {
+    fn drop(&mut self) {
+        // Shut down any active socket before `decode_pipeline` drops and joins
+        // `"wprsc-decode"` so `read_loop` exits and closes any in-flight
+        // `CompressedTileStream` tile channel instead of hanging shutdown.
+        self.serializer.disconnect_active_connection();
     }
 }
 
@@ -631,7 +698,7 @@ impl RemoteBuffer {
         })
     }
 
-    fn canvas<'a>(
+    pub(crate) fn canvas<'a>(
         &mut self,
         incremental_rects: Option<&[TileRect]>,
         copy_rects: &[CopyRect],
@@ -849,6 +916,9 @@ pub struct RemoteSurface {
     pub client: ClientId,
     pub id: WlSurfaceId,
     pub buffer: Option<RemoteBuffer>,
+    /// True while this surface's `RemoteBuffer` is checked out to the
+    /// `"wprsc-decode"` worker thread for an in-flight `RawBuffer`.
+    pub(crate) decoding: bool,
     // None when the surface is owned by a role object (e.g., a Window).
     pub local_surface: Option<Surface>,
     pub role: Option<Role>,
@@ -882,6 +952,7 @@ impl RemoteSurface {
             client: client_id,
             id,
             buffer: None,
+            decoding: false,
             local_surface,
             role: None,
             opaque_region: None,
@@ -904,44 +975,11 @@ impl RemoteSurface {
     }
 
     fn has_in_flight_buffer(&self) -> bool {
-        matches!(
-            &self.buffer,
-            Some(buffer) if buffer.state == RemoteBufferState::Prepared
-        )
-    }
-
-    #[instrument(skip(self, pool, decompressor), level = "debug")]
-    pub(crate) fn prepare_buffer_canvas<'a>(
-        &mut self,
-        metadata: BufferMetadata,
-        incremental_rects: Option<&[TileRect]>,
-        copy_rects: &[CopyRect],
-        pool: &'a mut ShmSlotPool,
-        decompressor: &mut ShardingDecompressor,
-    ) -> Result<(&'a mut [u8], usize)> {
-        let buffer = if let Some(buffer) = &mut self.buffer
-            && buffer.metadata == metadata
-        {
-            buffer.state = RemoteBufferState::Prepared;
-            buffer
-        } else {
-            if incremental_rects.is_some() || !copy_rects.is_empty() {
-                bail!(
-                    "received incremental tile update without a matching buffer ({:?} -> {metadata:?})",
-                    self.buffer.as_ref().map(|b| b.metadata)
-                );
-            }
-            self.frame_damage = FrameDamage::Full;
-            self.buffer
-                .insert(RemoteBuffer::new(metadata, pool).location(loc!())?)
-        };
-        let (canvas, stride) = buffer
-            .canvas(incremental_rects, copy_rects, pool, decompressor)
-            .location(loc!())?;
-        self.pending_copy_damage.clear();
-        self.pending_copy_damage
-            .extend(copy_rects.iter().map(|cr| cr.dst_damage_rect()));
-        Ok((canvas, stride))
+        self.decoding
+            || matches!(
+                &self.buffer,
+                Some(buffer) if buffer.state == RemoteBufferState::Prepared
+            )
     }
 
     pub(crate) fn drop_buffer(&mut self) {

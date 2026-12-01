@@ -214,6 +214,7 @@ fn main() -> Result<()> {
         options,
     )
     .location(loc!())?;
+    let decode_results = state.take_decode_result_channel().location(loc!())?;
 
     let mut event_loop = EventLoop::try_new()?;
     let reader_loop_signal = event_loop.get_signal();
@@ -226,6 +227,21 @@ fn main() -> Result<()> {
                 Event::Msg((_, msg)) => state.handle_request(msg),
                 Event::Closed => {
                     reader_loop_signal.stop();
+                },
+            },
+        )
+        .unwrap();
+
+    let decode_loop_signal = event_loop.get_signal();
+    event_loop
+        .handle()
+        .insert_source(
+            decode_results,
+            move |event, _metadata, state: &mut WprsClientState| match event {
+                Event::Msg(result) => state.handle_decode_result(result),
+                Event::Closed => {
+                    error!("decode worker channel closed unexpectedly");
+                    decode_loop_signal.stop();
                 },
             },
         )
