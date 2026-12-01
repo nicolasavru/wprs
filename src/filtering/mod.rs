@@ -1965,7 +1965,7 @@ fn fast_match_len_7(buf: &[u8], a: usize, b: usize, limit: usize) -> usize {
 /// Samples up to 4 evenly-spaced 2-row strips (capturing both intra-row and
 /// adjacent-row vertical matches), computes 0th-order symbol entropy `H0`, and
 /// estimates each 7+ byte match's net bit gain `ml * H - seq_bits`. When
-/// signed net gain is `<= 0` and positive-only gain is `<= 2.5%` of Huffman
+/// signed net gain is `<= 0.5%` and positive-only gain is `<= 4%` of Huffman
 /// bits, LZ77 matches are predominantly false-economy short zero/near-zero runs
 /// that inflate both CPU and wire size relative to literal-only Huffman.
 #[inline(never)]
@@ -1973,7 +1973,8 @@ fn probe_literal_only_huffman(filt_bgr: &[u8], row_b: usize, th: usize) -> bool 
     const N_STRIPS: usize = 4;
     const STRIP_ROWS: usize = 2;
     const SEQ_FIXED_BITS: f32 = 14.0;
-    const MAX_POS_GAIN_FRAC: f32 = 0.025;
+    const MAX_SIGNED_GAIN_FRAC: f32 = 0.005;
+    const MAX_POS_GAIN_FRAC: f32 = 0.04;
 
     if th < STRIP_ROWS || row_b < 8 || filt_bgr.len() < row_b * th {
         return false;
@@ -2059,7 +2060,8 @@ fn probe_literal_only_huffman(filt_bgr: &[u8], row_b: usize, th: usize) -> bool 
     }
 
     let huf_bits = total_f * h_est;
-    signed_gain_bits <= 0.0 && pos_gain_bits <= MAX_POS_GAIN_FRAC * huf_bits
+    signed_gain_bits <= MAX_SIGNED_GAIN_FRAC * huf_bits
+        && pos_gain_bits <= MAX_POS_GAIN_FRAC * huf_bits
 }
 
 /// Splits a 2D base tile (`w <= TILE_W`, `h <= TILE_H`) into 1..=4 clipped
@@ -2272,7 +2274,7 @@ fn filter_aos_zstd_leaf_with<K: RowKernel, const HAS_ALPHA: bool>(
         && th >= 2
         && row_b >= 16
         && !has_near_zero_row
-        && low_sad_rows * 10 <= th
+        && low_sad_rows * 5 <= th
         && probe_literal_only_huffman(&state.filt_bgr[..total_b], row_b, th);
     let color = state.compress_aos_bgr(total_b, use_literal_only);
     let alpha = if HAS_ALPHA {
@@ -23916,6 +23918,52 @@ mod tests {
         assert!(!probe_literal_only_huffman(&peaked, row_b, 1));
         assert!(!probe_literal_only_huffman(&peaked[..16], 6, 2));
         assert!(!probe_literal_only_huffman(&peaked[..16], row_b, th));
+
+        // 5. Repeating vertical band (high-entropy intra-row period) -> rejected.
+        let vperiod = if cfg!(miri) { 12 } else { 96 };
+        let mut vband = vec![0u8; total_b];
+        for y in 0..th {
+            for x in 0..row_b {
+                vband[y * row_b + x] = peaked[y * row_b + (x % vperiod)];
+            }
+        }
+        assert!(!probe_literal_only_huffman(&vband, row_b, th));
+
+        // 6. Repeating 4-row horizontal band (inter-row vertical matches) -> rejected.
+        let mut hband = vec![0u8; total_b];
+        for y in 0..th {
+            let src_row = (y & 3) * row_b;
+            hband[y * row_b..(y + 1) * row_b].copy_from_slice(&peaked[src_row..src_row + row_b]);
+        }
+        assert!(!probe_literal_only_huffman(&hband, row_b, th));
+
+        // 7. Mixed 75% photo + 25% flat UI tail -> rejected.
+        let mut mixed = peaked.clone();
+        mixed[(th * 3 / 4) * row_b..].fill(0);
+        assert!(!probe_literal_only_huffman(&mixed, row_b, th));
+
+        // 8. Threshold boundary: a 64-byte repeating patch per sampled strip
+        // (~3.2% positive gain, <= 4% cap with negative signed gain) is accepted,
+        // whereas a 128-byte patch per strip (~7.5% positive gain) is rejected.
+        if !cfg!(miri) {
+            let mut mild = peaked.clone();
+            for s in 0..4 {
+                let s_ry0 = ((2 * s + 1) * (th - 2)) / 8;
+                let s_row = s_ry0 * row_b;
+                let blk = mild[s_row..s_row + 64].to_vec();
+                mild[s_row + 64..s_row + 128].copy_from_slice(&blk);
+            }
+            assert!(probe_literal_only_huffman(&mild, row_b, th));
+
+            let mut over_pg = peaked.clone();
+            for s in 0..4 {
+                let s_ry0 = ((2 * s + 1) * (th - 2)) / 8;
+                let s_row = s_ry0 * row_b;
+                let blk = over_pg[s_row..s_row + 128].to_vec();
+                over_pg[s_row + 128..s_row + 256].copy_from_slice(&blk);
+            }
+            assert!(!probe_literal_only_huffman(&over_pg, row_b, th));
+        }
     }
 
     #[test]
