@@ -182,7 +182,7 @@ impl WprsServerState {
         if matches!(surface_state_to_send.buffer, Some(BufferAssignment::New(_))) {
             match committed_wl_buffer(surface_data) {
                 Some(wl_buffer) => {
-                    if !self.frame_backpressure.has_credit() {
+                    if !self.can_start_encode() {
                         tracked.pending_damage.mark_full();
                         tracked.dirty = true;
                         self.frame_backpressure.defer(surface);
@@ -198,9 +198,6 @@ impl WprsServerState {
                         },
                         EncodeBufferOutcome::Unchanged => {
                             surface_state_to_send.buffer = None;
-                        },
-                        EncodeBufferOutcome::FaultedAfterSend => {
-                            surface_state_to_send.buffer = Some(BufferAssignment::Removed);
                         },
                         EncodeBufferOutcome::Failed(err) => {
                             warn!("skipping unreadable shm buffer during surface sync: {err:?}");
@@ -263,8 +260,13 @@ impl WprsServerState {
 
     pub(crate) fn sync_surface_if_unsynced(&mut self, surface: &WlSurface) {
         let surface_id = WlSurfaceId::new(surface);
+        let encoding_live = self
+            .encode_in_flight
+            .as_ref()
+            .is_some_and(|e| e.surface_id == surface_id && !e.discard_shadow);
         if self.serializer.other_end_connected()
             && !self.synced_buffers.contains_key(&surface_id)
+            && !encoding_live
             && !self.frame_backpressure.is_deferred(surface_id)
         {
             self.sync_surface_tree(surface);
@@ -341,9 +343,6 @@ impl WprsServerState {
                             damage_to_send = damage;
                         },
                         EncodeBufferOutcome::Unchanged => {},
-                        EncodeBufferOutcome::FaultedAfterSend => {
-                            buffer_to_send = Some(BufferAssignment::Removed);
-                        },
                         EncodeBufferOutcome::Failed(err) => {
                             warn!("skipping unreadable shm buffer during deferred flush: {err:?}");
                             return Err(err);
@@ -466,8 +465,8 @@ impl WprsServerState {
         }
     }
 
-    fn flush_deferred_surfaces(&mut self) {
-        while self.serializer.other_end_connected() && self.frame_backpressure.has_credit() {
+    pub(crate) fn flush_deferred_surfaces(&mut self) {
+        while self.serializer.other_end_connected() && self.can_start_encode() {
             let Some(surface_id) = self.frame_backpressure.pop_deferred() else {
                 break;
             };
@@ -500,7 +499,10 @@ impl WprsServerState {
         self.serial_map.clear();
         self.frame_backpressure.reset();
         self.deferred_sync_ancestors.clear();
-        self.tile_cache.clear();
+        if let Some(in_flight) = &mut self.encode_in_flight {
+            in_flight.discard_shadow = true;
+        }
+        self.clear_tile_cache();
         self.for_each_mapped_surface(|_, tracked| {
             tracked.pending_buffer_delta = None;
             tracked.pending_damage = PendingDamage::None;
@@ -1296,10 +1298,10 @@ impl WprsServerState {
         // connection so initial sync frames never exceed a reconnecting
         // client's configured budget before `Event::SetTileCacheConfig` arrives.
         self.compression_mode = CompressionMode::Lossless;
-        self.synced_buffers.clear();
+        self.invalidate_all_shadows();
         self.pending_pointer_hints.clear();
         self.last_pointer_pos = None;
-        self.tile_cache.reconfigure(TileCacheConfig::DISABLED);
+        self.reconfigure_tile_cache(TileCacheConfig::DISABLED);
         self.dirty_sync_surfaces.clear();
         self.committed_surfaces.clear();
 
@@ -1523,9 +1525,9 @@ impl WprsServerState {
                 // without triggering an eager retry loop if client `/dev/shm` is full.
                 // Also reset the peer tile cache in band so any client-side cache
                 // desync self-heals on the next emitted frame.
-                self.synced_buffers.remove(&surface_event.surface_id);
+                self.invalidate_surface_shadow(surface_event.surface_id);
                 self.pending_pointer_hints.remove(&surface_event.surface_id);
-                self.tile_cache.reset_for_peer();
+                self.reset_tile_cache_for_peer();
                 return Ok(());
             },
             SurfaceEventPayload::OutputsChanged(outputs) => outputs,
@@ -1580,9 +1582,9 @@ impl WprsServerState {
         if clamped != config {
             warn!("clamping client tile cache config {config:?} -> {clamped:?}");
         }
-        if clamped != self.tile_cache.config() {
+        if clamped != self.current_tile_cache_config() {
             info!("client set tile cache config: {clamped:?}");
-            self.tile_cache.reconfigure(clamped);
+            self.reconfigure_tile_cache(clamped);
         }
         Ok(())
     }
@@ -2402,14 +2404,14 @@ mod tests {
         assert_matches!(msg1, RecvType::Connected);
         state.handle_event(conn1, msg1);
         assert_eq!(state.compression_mode, CompressionMode::Lossless);
-        assert_eq!(state.tile_cache.config(), TileCacheConfig::DISABLED);
+        assert_eq!(state.current_tile_cache_config(), TileCacheConfig::DISABLED);
 
         let custom_tc = TileCacheConfig::new(64 * 1024 * 1024, 32_768).unwrap();
         state.handle_event(
             conn1,
             RecvType::Object(Event::SetTileCacheConfig(custom_tc)),
         );
-        assert_eq!(state.tile_cache.config(), custom_tc);
+        assert_eq!(state.current_tile_cache_config(), custom_tc);
 
         // Oversized untrusted client tile cache values are clamped safely.
         let oversized_tc = TileCacheConfig {
@@ -2420,15 +2422,15 @@ mod tests {
             conn1,
             RecvType::Object(Event::SetTileCacheConfig(oversized_tc)),
         );
-        assert_eq!(state.tile_cache.config(), oversized_tc.clamped());
+        assert_eq!(state.current_tile_cache_config(), oversized_tc.clamped());
 
         // Zero budget disables tile cache cleanly.
         state.handle_event(
             conn1,
             RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DISABLED)),
         );
-        assert!(!state.tile_cache.is_enabled());
-        assert_eq!(state.tile_cache.config(), TileCacheConfig::DISABLED);
+        assert!(!state.tile_cache.as_ref().unwrap().is_enabled());
+        assert_eq!(state.current_tile_cache_config(), TileCacheConfig::DISABLED);
 
         let hybrid = CompressionMode::Hybrid {
             quality: 85,
@@ -2461,7 +2463,7 @@ mod tests {
         assert_matches!(msg2, RecvType::Connected);
         state.handle_event(conn2, msg2);
         assert_eq!(state.compression_mode, CompressionMode::Lossless);
-        assert_eq!(state.tile_cache.config(), TileCacheConfig::DISABLED);
+        assert_eq!(state.current_tile_cache_config(), TileCacheConfig::DISABLED);
 
         // Stale events from Client 1 are ignored.
         state.handle_event(conn1, RecvType::Object(Event::SetCompressionMode(hybrid)));
@@ -2470,7 +2472,7 @@ mod tests {
             RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DEFAULT)),
         );
         assert_eq!(state.compression_mode, CompressionMode::Lossless);
-        assert_eq!(state.tile_cache.config(), TileCacheConfig::DISABLED);
+        assert_eq!(state.current_tile_cache_config(), TileCacheConfig::DISABLED);
 
         drop(client2);
         _ = std::fs::remove_file(&sock_path);
