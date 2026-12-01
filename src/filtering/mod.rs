@@ -3765,8 +3765,12 @@ unsafe fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
     out
 }
 
-/// Parallel Step-2 worker handling mixed warm-L1 blits, L2->L1 promotions, and
-/// direct L2 decodes in a single work-stealing pass with one trailing fence.
+/// Parallel Step-2 worker handling mixed L2->L1 promotions, direct L2 decodes,
+/// and warm-L1 blits in a single work-stealing pass with one trailing fence.
+///
+/// Schedules heavier decode work (`l1_promote_jobs`, then `direct_l2_hits`)
+/// ahead of short `l1_ready_hits` blits so direct decodes overlap with L1 blits
+/// instead of sitting on the parallel tail.
 ///
 /// # Safety
 /// Caller must guarantee `ctx.l1_ready_hits` and `ctx.l1_promote_jobs` target
@@ -3784,9 +3788,9 @@ unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: bool>(
     first_err: &Mutex<Option<anyhow::Error>>,
     state: &mut DecompressorWorkerState,
 ) {
-    let n_ready = ctx.l1_ready_hits.len();
     let n_promote = ctx.l1_promote_jobs.len();
-    let n_jobs = n_ready + n_promote + ctx.direct_l2_hits.len();
+    let n_direct = ctx.direct_l2_hits.len();
+    let n_jobs = n_promote + n_direct + ctx.l1_ready_hits.len();
     let mut streamed_any = false;
 
     loop {
@@ -3794,22 +3798,8 @@ unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: bool>(
         if i >= n_jobs {
             break;
         }
-        if i < n_ready {
-            let hit = ctx.l1_ready_hits[i];
-            // SAFETY: `hit.l1_idx` is occupied and strictly read-only in Step 2.
-            let (src, src_stride_px) = unsafe { ctx.l1_slots.hit_src(hit) };
-            // SAFETY: `hit` is validated and `tile_rects` are disjoint.
-            streamed_any |= unsafe {
-                copy_pixels_to_frame_with(
-                    kernel,
-                    src,
-                    src_stride_px,
-                    tile_rects[hit.tile_idx],
-                    frame,
-                )
-            };
-        } else if i < n_ready + n_promote {
-            let job = ctx.l1_promote_jobs[i - n_ready];
+        if i < n_promote {
+            let job = ctx.l1_promote_jobs[i];
             let L2Slot::Occupied(entry) = &ctx.l2_slots[job.l2_slot as usize] else {
                 unreachable!("validated Occupied L2 slot in L1PromoteJob");
             };
@@ -3869,8 +3859,8 @@ unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: bool>(
                     break;
                 },
             }
-        } else {
-            let direct = ctx.direct_l2_hits[i - n_ready - n_promote];
+        } else if i < n_promote + n_direct {
+            let direct = ctx.direct_l2_hits[i - n_promote];
             let payload = match direct.source {
                 L2HitSource::Occupied(slot_id) => match &ctx.l2_slots[slot_id as usize] {
                     L2Slot::Occupied(entry) => &entry.payload,
@@ -3904,6 +3894,20 @@ unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: bool>(
                     break;
                 },
             }
+        } else {
+            let hit = ctx.l1_ready_hits[i - n_promote - n_direct];
+            // SAFETY: `hit.l1_idx` is occupied and strictly read-only in Step 2.
+            let (src, src_stride_px) = unsafe { ctx.l1_slots.hit_src(hit) };
+            // SAFETY: `hit` is validated and `tile_rects` are disjoint.
+            streamed_any |= unsafe {
+                copy_pixels_to_frame_with(
+                    kernel,
+                    src,
+                    src_stride_px,
+                    tile_rects[hit.tile_idx],
+                    frame,
+                )
+            };
         }
     }
     if streamed_any {
@@ -16657,8 +16661,20 @@ mod tests {
                     for y in y0..y1 {
                         for x in x0..x1 {
                             let off = y * stride4k + x * 4;
-                            tab_a[off..off + 4].copy_from_slice(&px_a);
-                            tab_b[off..off + 4].copy_from_slice(&px_b);
+                            let grad_a = [
+                                px_a[0].wrapping_add((x & 0x1F) as u8),
+                                px_a[1].wrapping_add((y & 0x1F) as u8),
+                                px_a[2],
+                                0xFF,
+                            ];
+                            let grad_b = [
+                                px_b[0].wrapping_add((x & 0x1F) as u8),
+                                px_b[1].wrapping_add((y & 0x1F) as u8),
+                                px_b[2],
+                                0xFF,
+                            ];
+                            tab_a[off..off + 4].copy_from_slice(&grad_a);
+                            tab_b[off..off + 4].copy_from_slice(&grad_b);
                         }
                     }
                 }
@@ -18715,7 +18731,13 @@ mod tests {
             h: 6,
         };
         let px = Vec4u8(0x11, 0x22, 0x33, 0xFF);
-        let put_payload = TilePayload::Leaf(LeafPayload::Solid([0x11, 0x22, 0x33, 0xFF]));
+        let dummy_l1_payload = || {
+            TilePayload::Leaf(LeafPayload::Jpeg {
+                data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                alpha: AlphaChannel::Omitted,
+            })
+        };
+        let put_payload = dummy_l1_payload();
         let l2_bytes = put_payload.l2_cached_bytes();
         cli.commit_frame_s3fifo(
             &[],
@@ -18808,7 +18830,7 @@ mod tests {
             vec![Some(tile_cache::FramePut {
                 put: CachePut::small(3),
                 rect,
-                payload: TilePayload::Leaf(LeafPayload::Solid([0x11, 0x22, 0x33, 0xFF])),
+                payload: dummy_l1_payload(),
             })],
             false,
         )
@@ -19936,7 +19958,10 @@ mod tests {
                 vec![Some(tile_cache::FramePut {
                     put: CachePut::small(slot_id),
                     rect,
-                    payload: TilePayload::Leaf(LeafPayload::Solid(px)),
+                    payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                        data: px.to_vec(),
+                        alpha: AlphaChannel::Omitted,
+                    }),
                 })],
                 false,
             )
@@ -25452,8 +25477,18 @@ mod tests {
 
         // 2. L1 > 0: two distinct quadrant hits targeting the SAME cold-L1 slot 0
         //    in one frame exercise `l1_promote_jobs` + `deferred_same_slot_hits`
-        //    and promote slot 0 once cleanly.
+        //    and promote slot 0 once cleanly (using a pure-Rust Miri-safe raw
+        //    `AosZstd` payload so L1 admission is exercised).
         let mut cli_l1 = ClientTileCache::with_budgets(1024 * 1024, cfg);
+        let raw_bgr: Vec<u8> = [
+            px_leaf[0].wrapping_sub(px_leaf[1]),
+            px_leaf[1],
+            px_leaf[2].wrapping_sub(px_leaf[1]),
+        ]
+        .into_iter()
+        .cycle()
+        .take(256 * 256 * 3)
+        .collect();
         decode_frame(
             &mut decomp,
             &mut cli_l1,
@@ -25461,7 +25496,11 @@ mod tests {
             vec![CompressedTile {
                 tile_idx: 0,
                 cache_put: Some(CachePut::small(0)),
-                payload: TilePayload::Leaf(LeafPayload::Solid(px_leaf)),
+                payload: TilePayload::Leaf(LeafPayload::AosZstd {
+                    predictors: vec![0u8; 256 / 4],
+                    color: EncodedBytes::Uncompressed(raw_bgr),
+                    alpha: AlphaChannel::Omitted,
+                }),
             }],
             &mut out,
         );
@@ -25496,6 +25535,572 @@ mod tests {
         assert_eq!(&out[0..4], &px_leaf);
         let q3_off = (128 * 256 + 128) * 4;
         assert_eq!(&out[q3_off..q3_off + 4], &px_leaf);
+    }
+
+    #[test]
+    fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
+        use crate::serialization::framing::CacheHitRegion;
+        use crate::serialization::framing::SubTile;
+
+        // Pure-Rust Miri-safe test covering:
+        // 1. Full `Leaf(Palette)` hits (1/2/4/8-bpp raw) & `Leaf(Solid)` skip L1.
+        // 2. Quadrant `CacheHitRegion` hits on `Leaf(Palette)` still promote to L1.
+        // 3. All-`Palette`/`Solid` `Split` tiles skip L1 on both `Full` and quadrant
+        //    hits, while mixed `Split` (`Palette` + `AosZstd`) promotes to L1.
+        // 4. Under tight L1 (1 x 256 KiB slot), warm `AosZstd` stays resident in L1
+        //    while repeated `Palette` hits decode directly without evicting it.
+        let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+        let meta = BufferMetadata {
+            width: 256,
+            height: 256,
+            stride: 256 * 4,
+            format: BufferFormat::Xrgb8888,
+        };
+        let full_rect = TileRect {
+            x: 0,
+            y: 0,
+            w: 256,
+            h: 256,
+        };
+        let q0 = TileRect {
+            x: 0,
+            y: 0,
+            w: 128,
+            h: 128,
+        };
+        let q1 = TileRect {
+            x: 128,
+            y: 0,
+            w: 128,
+            h: 128,
+        };
+        let q2 = TileRect {
+            x: 0,
+            y: 128,
+            w: 128,
+            h: 128,
+        };
+        let q3 = TileRect {
+            x: 128,
+            y: 128,
+            w: 128,
+            h: 128,
+        };
+
+        let decode_frame = |decomp: &mut ShardingDecompressor,
+                            cli: &mut ClientTileCache,
+                            rects: Vec<TileRect>,
+                            tiles: Vec<CompressedTile>,
+                            out: &mut [u8]| {
+            let (tx, rx) = crossbeam_channel::bounded(tiles.len().max(1));
+            for t in tiles {
+                tx.send(Ok(t)).unwrap();
+            }
+            drop(tx);
+            let stream = CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: 0,
+                    client: ClientId(1),
+                    surface: WlSurfaceId(1),
+                    metadata: meta,
+                    incremental: true,
+                    copy_rects: Vec::new(),
+                    reset_tile_cache: None,
+                    tile_rects: rects,
+                },
+                tiles: rx,
+            };
+            let validated = ValidatedTileStream::new(stream).unwrap();
+            decompress_and_unfilter_streaming(validated, decomp, out, Some(cli)).unwrap();
+        };
+
+        // Helper: 1-bpp 2-color raw palette payload for `w x h`.
+        let make_pal1_leaf = |c0: [u8; 3], c1: [u8; 3], w: usize, h: usize, byte_pat: u8| {
+            let mut palette = Vec::with_capacity(6);
+            palette.extend_from_slice(&c0);
+            palette.extend_from_slice(&c1);
+            LeafPayload::Palette {
+                has_alpha: false,
+                palette,
+                data: EncodedBytes::Uncompressed(vec![byte_pat; (w * h).div_ceil(8)]),
+            }
+        };
+        let make_raw_aos = |c: [u8; 3], w: usize, h: usize| LeafPayload::AosZstd {
+            predictors: vec![0u8; h.div_ceil(4)],
+            color: EncodedBytes::Uncompressed(
+                [c[0].wrapping_sub(c[1]), c[1], c[2].wrapping_sub(c[1])]
+                    .into_iter()
+                    .cycle()
+                    .take(w * h * 3)
+                    .collect(),
+            ),
+            alpha: AlphaChannel::Omitted,
+        };
+
+        // Tight 256 KiB L1 budget: holds at most ONE 256x256 tile.
+        let l1_one_tile = 256 * 256 * 4;
+        let cfg = TileCacheConfig::new(8 * 1024 * 1024, 64).unwrap();
+        let mut cli = ClientTileCache::with_budgets(l1_one_tile, cfg);
+        let mut out = vec![0u8; 256 * 256 * 4];
+
+        let pal_c0 = [0x10, 0x20, 0x30];
+        let pal_c1 = [0xE0, 0xD0, 0xC0];
+        let aos_c = [0x44, 0x55, 0x66];
+        let solid_px = [0x99, 0x88, 0x77, 0xFF];
+
+        // Put slot 0 = Leaf(Palette 1-bpp, alternating 0/1 pixels via 0xAA),
+        // slot 1 = Leaf(AosZstd), slot 2 = Split(all Palette/Solid),
+        // slot 3 = Split(mixed Palette + AosZstd), slot 4 = Leaf(Solid).
+        let put_slots: [(u32, TilePayload); 5] = [
+            (
+                0,
+                TilePayload::Leaf(make_pal1_leaf(pal_c0, pal_c1, 256, 256, 0xAA)),
+            ),
+            (1, TilePayload::Leaf(make_raw_aos(aos_c, 256, 256))),
+            (
+                2,
+                TilePayload::Split(vec![
+                    SubTile {
+                        rect: q0,
+                        payload: make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0x00),
+                    },
+                    SubTile {
+                        rect: q1,
+                        payload: LeafPayload::Solid(solid_px),
+                    },
+                    SubTile {
+                        rect: q2,
+                        payload: make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0xFF),
+                    },
+                    SubTile {
+                        rect: q3,
+                        payload: LeafPayload::Solid([0x12, 0x34, 0x56, 0xFF]),
+                    },
+                ]),
+            ),
+            (
+                3,
+                TilePayload::Split(vec![
+                    SubTile {
+                        rect: q0,
+                        payload: make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0x00),
+                    },
+                    SubTile {
+                        rect: q1,
+                        payload: make_raw_aos(aos_c, 128, 128),
+                    },
+                    SubTile {
+                        rect: q2,
+                        payload: LeafPayload::Solid(solid_px),
+                    },
+                    SubTile {
+                        rect: q3,
+                        payload: make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0xFF),
+                    },
+                ]),
+            ),
+            (4, TilePayload::Leaf(LeafPayload::Solid(solid_px))),
+        ];
+        for (slot_id, payload) in put_slots {
+            decode_frame(
+                &mut decomp,
+                &mut cli,
+                vec![full_rect],
+                vec![CompressedTile {
+                    tile_idx: 0,
+                    cache_put: Some(CachePut::small(slot_id)),
+                    payload,
+                }],
+                &mut out,
+            );
+        }
+        assert_eq!(cli.occupied_slots(), 5);
+        assert_eq!(cli.l1_occupied_slots(), 0);
+        assert_eq!(cli.l1_used_bytes(), 0);
+
+        // Full hit on AosZstd (slot 1) promotes into the single 256 KiB L1 slot.
+        out.fill(0);
+        decode_frame(
+            &mut decomp,
+            &mut cli,
+            vec![full_rect],
+            vec![CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::CacheHit(CacheHitRef {
+                    slot_id: 1,
+                    region: CacheHitRegion::Full,
+                }),
+            }],
+            &mut out,
+        );
+        assert_eq!(cli.l1_occupied_slots(), 1);
+        assert_eq!(cli.l1_used_bytes(), l1_one_tile);
+        assert!(cli.l2_slot_state(1).unwrap().2);
+        assert_eq!(&out[0..4], &[0x44, 0x55, 0x66, 0xFF]);
+
+        // Full hits on Leaf(Palette) (slot 0), Split(all-Palette/Solid) (slot 2),
+        // quadrant hit on Split(all-Palette/Solid) (slot 2), and Leaf(Solid) (slot 4)
+        // must all decode bit-exactly WITHOUT touching L1 or evicting slot 1!
+        out.fill(0);
+        decode_frame(
+            &mut decomp,
+            &mut cli,
+            vec![full_rect],
+            vec![CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::CacheHit(CacheHitRef {
+                    slot_id: 0,
+                    region: CacheHitRegion::Full,
+                }),
+            }],
+            &mut out,
+        );
+        assert_eq!(cli.l1_occupied_slots(), 1);
+        assert_eq!(cli.l1_used_bytes(), l1_one_tile);
+        assert!(
+            !cli.l2_slot_state(0).unwrap().2,
+            "full Palette hit must skip L1"
+        );
+        assert!(
+            cli.l2_slot_state(1).unwrap().2,
+            "warm AosZstd L1 slot must not be evicted"
+        );
+        assert_eq!(&out[0..4], &[0x10, 0x20, 0x30, 0xFF]);
+        assert_eq!(&out[4..8], &[0xE0, 0xD0, 0xC0, 0xFF]);
+
+        // All-Palette/Solid Split (slot 2): both Full and quadrant hits skip L1.
+        out.fill(0);
+        decode_frame(
+            &mut decomp,
+            &mut cli,
+            vec![full_rect],
+            vec![CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::CacheHit(CacheHitRef {
+                    slot_id: 2,
+                    region: CacheHitRegion::Full,
+                }),
+            }],
+            &mut out,
+        );
+        assert!(
+            !cli.l2_slot_state(2).unwrap().2,
+            "all-Palette Split Full hit must skip L1"
+        );
+        assert!(cli.l2_slot_state(1).unwrap().2);
+        assert_eq!(&out[0..4], &[0x10, 0x20, 0x30, 0xFF]);
+        assert_eq!(&out[128 * 4..128 * 4 + 4], &solid_px);
+        assert_eq!(
+            &out[(128 * 256) * 4..(128 * 256) * 4 + 4],
+            &[0xE0, 0xD0, 0xC0, 0xFF]
+        );
+
+        out.fill(0);
+        decode_frame(
+            &mut decomp,
+            &mut cli,
+            vec![q2],
+            vec![CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::CacheHit(CacheHitRef {
+                    slot_id: 2,
+                    region: CacheHitRegion::BottomLeft,
+                }),
+            }],
+            &mut out,
+        );
+        assert!(
+            !cli.l2_slot_state(2).unwrap().2,
+            "all-Palette Split quadrant hit must skip L1"
+        );
+        assert!(cli.l2_slot_state(1).unwrap().2);
+        assert_eq!(
+            &out[(128 * 256) * 4..(128 * 256) * 4 + 4],
+            &[0xE0, 0xD0, 0xC0, 0xFF]
+        );
+
+        // Leaf(Solid) (slot 4): skips L1 on both Full and quadrant hits.
+        out.fill(0);
+        decode_frame(
+            &mut decomp,
+            &mut cli,
+            vec![q1],
+            vec![CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::CacheHit(CacheHitRef {
+                    slot_id: 4,
+                    region: CacheHitRegion::TopRight,
+                }),
+            }],
+            &mut out,
+        );
+        assert!(!cli.l2_slot_state(4).unwrap().2, "Solid hit must skip L1");
+        assert!(cli.l2_slot_state(1).unwrap().2);
+        assert_eq!(&out[128 * 4..128 * 4 + 4], &solid_px);
+
+        // Quadrant hit on Leaf(Palette) (slot 0) DOES promote to L1 (evicting slot 1
+        // under the 1-tile L1 budget) to avoid full-tile scratch decode.
+        out.fill(0);
+        decode_frame(
+            &mut decomp,
+            &mut cli,
+            vec![q3],
+            vec![CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::CacheHit(CacheHitRef {
+                    slot_id: 0,
+                    region: CacheHitRegion::BottomRight,
+                }),
+            }],
+            &mut out,
+        );
+        assert_eq!(cli.l1_occupied_slots(), 1);
+        assert_eq!(cli.l1_used_bytes(), l1_one_tile);
+        assert!(
+            cli.l2_slot_state(0).unwrap().2,
+            "quadrant hit on Leaf(Palette) promotes to L1"
+        );
+        assert!(!cli.l2_slot_state(1).unwrap().2);
+        let q3_off = (128 * 256 + 128) * 4;
+        assert_eq!(&out[q3_off..q3_off + 4], &[0x10, 0x20, 0x30, 0xFF]);
+        assert_eq!(&out[q3_off + 4..q3_off + 8], &[0xE0, 0xD0, 0xC0, 0xFF]);
+
+        // Mixed Split (slot 3, containing an AosZstd quadrant) promotes to L1.
+        out.fill(0);
+        decode_frame(
+            &mut decomp,
+            &mut cli,
+            vec![full_rect],
+            vec![CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::CacheHit(CacheHitRef {
+                    slot_id: 3,
+                    region: CacheHitRegion::Full,
+                }),
+            }],
+            &mut out,
+        );
+        assert_eq!(cli.l1_occupied_slots(), 1);
+        assert_eq!(cli.l1_used_bytes(), l1_one_tile);
+        assert!(
+            cli.l2_slot_state(3).unwrap().2,
+            "mixed Split must promote to L1"
+        );
+        assert_eq!(&out[128 * 4..128 * 4 + 4], &[0x44, 0x55, 0x66, 0xFF]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_client_l1_skips_encoded_palette_tiles_and_keeps_lockstep() {
+        // End-to-end test encoding real 1/2/4/8-bpp Palette + AosZstd tiles
+        // through `ServerTileCache` / `ClientTileCache` across repeated returns,
+        // verifying bit-exact roundtrip, exact L1 slot/byte accounting (only
+        // AosZstd promotes), and deterministic L2 S3-FIFO lockstep.
+        with_test_codec(|compressor, decompressor| {
+            let width = 512usize;
+            let height = 512usize;
+            let stride = width * 4;
+            let len = width * height * 4;
+            let meta = BufferMetadata {
+                width: width as i32,
+                height: height as i32,
+                stride: stride as i32,
+                format: BufferFormat::Xrgb8888,
+            };
+
+            // 4 tiles in 512x512:
+            // (0,0): 1-bpp Palette (2 colors)
+            // (1,0): 4-bpp Palette (16 colors)
+            // (0,1): 8-bpp Palette (128 colors)
+            // (1,1): AosZstd (>256 unique colors)
+            let mut frame_a = vec![0xFFu8; len];
+            for y in 0..height {
+                for x in 0..width {
+                    let off = (y * width + x) * 4;
+                    let px = match (x >= 256, y >= 256) {
+                        (false, false) => {
+                            if (x + y) & 1 == 0 {
+                                [10, 20, 30, 0xFF]
+                            } else {
+                                [220, 210, 200, 0xFF]
+                            }
+                        },
+                        (true, false) => {
+                            let c = ((x * 3 + y) & 0x0F) as u8;
+                            [c * 15, c * 11, 250 - c * 14, 0xFF]
+                        },
+                        (false, true) => {
+                            let c = ((x * 5 + y * 3) & 0x7F) as u8;
+                            [c.wrapping_mul(2), c.wrapping_mul(3), 255 - c, 0xFF]
+                        },
+                        (true, true) => [
+                            (x as u8).wrapping_mul(3).wrapping_add(y as u8),
+                            (y as u8).wrapping_mul(5).wrapping_add((x >> 1) as u8),
+                            ((x ^ y) as u8).wrapping_mul(7),
+                            0xFF,
+                        ],
+                    };
+                    frame_a[off..off + 4].copy_from_slice(&px);
+                }
+            }
+            let frame_b: Vec<u8> = frame_a
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0] ^ 0x5A, p[1] ^ 0x3C, p[2] ^ 0x69, 0xFF])
+                .collect();
+
+            let mut srv = ServerTileCache::new();
+            let mut cli = ClientTileCache::new();
+            let mut shadow = ShadowBuffer::new();
+            let mut canvas = vec![0u8; len];
+
+            let roundtrip_full = |buf: &[u8],
+                                  shadow: &mut ShadowBuffer,
+                                  srv: &mut ServerTileCache,
+                                  cli: &mut ClientTileCache,
+                                  comp: &mut ShardingCompressor,
+                                  decomp: &mut ShardingDecompressor,
+                                  canvas: &mut [u8]| {
+                let ptr = buf.as_ptr();
+                let bp = unsafe { BufferPointer::new(&ptr, buf.len()) };
+                let mut streaming = None;
+                filter_and_compress_full_streaming(
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    CompressionMode::Lossless,
+                    Some(shadow),
+                    Some(srv),
+                    comp,
+                    |s| streaming = Some(s),
+                );
+                let mut wire = Vec::new();
+                streaming.unwrap().framed_write(&mut wire).unwrap();
+                let mut cur = std::io::Cursor::new(wire);
+                let mut stream_opt = None;
+                CompressedTileStream::read_from_stream(&mut cur, |s| {
+                    stream_opt = Some(s);
+                    Ok(())
+                })
+                .unwrap();
+                let val = ValidatedTileStream::new(stream_opt.unwrap()).unwrap();
+                decompress_and_unfilter_streaming(val, decomp, canvas, Some(cli)).unwrap();
+            };
+
+            let roundtrip_inc = |buf: &[u8],
+                                 shadow: &mut ShadowBuffer,
+                                 srv: &mut ServerTileCache,
+                                 cli: &mut ClientTileCache,
+                                 comp: &mut ShardingCompressor,
+                                 decomp: &mut ShardingDecompressor,
+                                 canvas: &mut [u8]| {
+                let ptr = buf.as_ptr();
+                let bp = unsafe { BufferPointer::new(&ptr, buf.len()) };
+                let mut streaming = None;
+                filter_and_compress_incremental_streaming(
+                    bp,
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    CompressionMode::Lossless,
+                    None,
+                    shadow,
+                    Some(srv),
+                    comp,
+                    |s| streaming = Some(s),
+                );
+                let mut wire = Vec::new();
+                streaming.unwrap().framed_write(&mut wire).unwrap();
+                let mut cur = std::io::Cursor::new(wire);
+                let mut stream_opt = None;
+                CompressedTileStream::read_from_stream(&mut cur, |s| {
+                    stream_opt = Some(s);
+                    Ok(())
+                })
+                .unwrap();
+                let val = ValidatedTileStream::new(stream_opt.unwrap()).unwrap();
+                decompress_and_unfilter_streaming(val, decomp, canvas, Some(cli)).unwrap();
+            };
+
+            // Cold fills: A then B -> 8 L2 slots, 0 L1 slots.
+            roundtrip_full(
+                &frame_a,
+                &mut shadow,
+                &mut srv,
+                &mut cli,
+                compressor,
+                decompressor,
+                &mut canvas,
+            );
+            assert_eq!(canvas, frame_a);
+            roundtrip_inc(
+                &frame_b,
+                &mut shadow,
+                &mut srv,
+                &mut cli,
+                compressor,
+                decompressor,
+                &mut canvas,
+            );
+            assert_eq!(canvas, frame_b);
+            assert_eq!(cli.occupied_slots(), 8);
+            assert_eq!(cli.l1_occupied_slots(), 0);
+            assert_eq!(srv.used_bytes(), cli.used_bytes());
+
+            // 1st return to A: only the 1 AosZstd tile promotes to L1; the 3
+            // Palette tiles (1/4/8-bpp) decode directly into `canvas`.
+            roundtrip_inc(
+                &frame_a,
+                &mut shadow,
+                &mut srv,
+                &mut cli,
+                compressor,
+                decompressor,
+                &mut canvas,
+            );
+            assert_eq!(canvas, frame_a);
+            assert_eq!(cli.l1_occupied_slots(), 1);
+            assert_eq!(cli.l1_used_bytes(), 256 * 256 * 4);
+            assert_eq!(srv.used_bytes(), cli.used_bytes());
+
+            // Return to B, then 2nd (steady) return to A: total 2 L1 slots
+            // (1 AosZstd from A + 1 AosZstd from B), exact pixel parity & L2 lockstep.
+            roundtrip_inc(
+                &frame_b,
+                &mut shadow,
+                &mut srv,
+                &mut cli,
+                compressor,
+                decompressor,
+                &mut canvas,
+            );
+            assert_eq!(canvas, frame_b);
+            assert_eq!(cli.l1_occupied_slots(), 2);
+            assert_eq!(cli.l1_used_bytes(), 2 * 256 * 256 * 4);
+            roundtrip_inc(
+                &frame_a,
+                &mut shadow,
+                &mut srv,
+                &mut cli,
+                compressor,
+                decompressor,
+                &mut canvas,
+            );
+            assert_eq!(canvas, frame_a);
+            assert_eq!(cli.l1_occupied_slots(), 2);
+            assert_eq!(cli.l1_used_bytes(), 2 * 256 * 256 * 4);
+            assert_eq!(srv.occupied_slots(), cli.occupied_slots());
+            assert_eq!(srv.used_bytes(), cli.used_bytes());
+        });
     }
 
     #[test]

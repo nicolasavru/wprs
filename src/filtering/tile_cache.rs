@@ -31,8 +31,10 @@
 //!   with a single header tag bit ([`CachePut::admit_main`]).
 //! - **Optional raw L1 (`wprsc`-local)**: Populated lazily **only** on L2
 //!   cache hits (`0` disables L1), bounded by `configured_l1_bytes` via an
-//!   intrusive O(1) LRU list. Cold `CachePut` tiles decode directly into
-//!   `wl_shm` without touching L1.
+//!   intrusive O(1) LRU list. Cold `CachePut` tiles and cheap-to-decode
+//!   `Palette`/`Solid` hits decode directly into `wl_shm` without touching L1,
+//!   reserving L1 capacity and RSS for expensive `AosZstd`/`Jpeg`/`Split`
+//!   tiles.
 //! - **Lazy growth**: Both L1 and L2 start empty and grow on demand, so small
 //!   sessions and cold 4K frames allocate only a few MiB rather than the full
 //!   configured budget.
@@ -2814,11 +2816,36 @@ fn release_freed_heap_to_os() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu", not(miri))))]
 fn release_freed_heap_to_os() {}
 
+/// Returns `true` when `payload` is cheaper to decode directly from L2 into
+/// the destination buffer (using streaming writes) than to occupy a raw L1
+/// pixel slot.
+///
+/// Whole-tile `Palette` leaves, `Solid` leaves, and `Split` tiles whose
+/// sub-tiles are all `Palette`/`Solid` decode directly without scratch copies;
+/// quadrant hits (`region != CacheHitRegion::Full`) on a non-`Split` `Palette`
+/// leaf still promote to L1 to avoid decoding the entire parent tile into
+/// worker scratch.
+#[inline]
+fn should_skip_l1(payload: &TilePayload, region: CacheHitRegion) -> bool {
+    match payload {
+        TilePayload::Leaf(LeafPayload::Solid(_)) => true,
+        TilePayload::Leaf(LeafPayload::Palette { .. }) => region == CacheHitRegion::Full,
+        TilePayload::Split(subs) => subs.iter().all(|sub| {
+            matches!(
+                sub.payload,
+                LeafPayload::Solid(_) | LeafPayload::Palette { .. }
+            )
+        }),
+        TilePayload::Leaf(LeafPayload::AosZstd { .. } | LeafPayload::Jpeg { .. })
+        | TilePayload::CacheHit(_) => false,
+    }
+}
+
 /// Two-tier connection-wide tile cache owned by `wprsc`:
 /// - **L2**: compressed S3-FIFO (`Small` 10% + `Main` 90%) in lockstep with
 ///   [`ServerTileCache`], bounded by `active_l2` (`<= configured_l2`).
 /// - **L1**: strictly client-local raw decoded LRU pixel cache, populated
-///   lazily on L2 cache hits (`0` disables L1).
+///   lazily on non-`Palette` L2 cache hits (`0` disables L1).
 #[derive(Debug)]
 pub struct ClientTileCache {
     configured_l1_bytes: usize,
@@ -3635,8 +3662,10 @@ impl ClientTileCache {
                     });
                 },
                 L2HitSource::Occupied(slot_id) => {
-                    let l1_idx = match &self.l2_slots[slot_id as usize] {
-                        L2Slot::Occupied(entry) => entry.l1_idx,
+                    let (l1_idx, skip_l1) = match &self.l2_slots[slot_id as usize] {
+                        L2Slot::Occupied(entry) => {
+                            (entry.l1_idx, should_skip_l1(&entry.payload, hit_ref.region))
+                        },
                         _ => unreachable!("validated Occupied above"),
                     };
                     if l1_idx != NONE_SLOT {
@@ -3653,7 +3682,8 @@ impl ClientTileCache {
                             src_x,
                             src_y,
                         });
-                    } else if let Some(new_l1) = self.l1_alloc_for_promote(slot_id, slot_w, slot_h)
+                    } else if !skip_l1
+                        && let Some(new_l1) = self.l1_alloc_for_promote(slot_id, slot_w, slot_h)
                     {
                         promoted_this_frame.insert(slot_id, new_l1);
                         l1_promote_jobs.push(L1PromoteJob {
