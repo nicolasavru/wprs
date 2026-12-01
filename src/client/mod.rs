@@ -29,7 +29,6 @@ use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::compositor::FrameCallbackData;
 use smithay_client_toolkit::compositor::Surface;
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
-use smithay_client_toolkit::data_device_manager::WritePipe;
 use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
 use smithay_client_toolkit::data_device_manager::data_offer::SelectionOffer;
 use smithay_client_toolkit::data_device_manager::data_source::CopyPasteSource;
@@ -92,6 +91,7 @@ use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
+use crate::utils::PendingDataTransfers;
 
 pub mod server_handlers;
 pub mod shm_pool;
@@ -256,7 +256,7 @@ pub struct WprsClientState {
     active_dnd_offer: Option<(u64, DragOffer)>,
     dropped_dnd_offers: HashMap<u64, DragOffer>,
     next_transfer_id: u64,
-    pending_send_pipes: HashMap<u64, WritePipe>,
+    pending_send_pipes: PendingDataTransfers,
     primary_selection_source: Option<PrimarySelectionSource>,
     primary_selection_offer: Option<PrimarySelectionOffer>,
 
@@ -272,6 +272,7 @@ pub struct WprsClientState {
     sent_pressed_keys: HashSet<u32>,
     sent_pressed_buttons: HashSet<u32>,
     current_cursor_image: Option<CursorImage>,
+    last_cursor_seq: u64,
     pub(crate) heartbeat: ClientHeartbeatState,
     timed_out: bool,
 
@@ -337,7 +338,7 @@ impl WprsClientState {
             active_dnd_offer: None,
             dropped_dnd_offers: HashMap::new(),
             next_transfer_id: 1,
-            pending_send_pipes: HashMap::new(),
+            pending_send_pipes: PendingDataTransfers::new(),
             primary_selection_source: None,
             primary_selection_offer: None,
 
@@ -352,6 +353,7 @@ impl WprsClientState {
             sent_pressed_keys: HashSet::new(),
             sent_pressed_buttons: HashSet::new(),
             current_cursor_image: None,
+            last_cursor_seq: 0,
             heartbeat: ClientHeartbeatState::new(
                 constants::STALE_INPUT_THRESHOLD,
                 constants::STALL_TIMEOUT,

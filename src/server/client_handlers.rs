@@ -16,8 +16,6 @@
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::fs::File;
-use std::io::Read;
-use std::io::Write;
 use std::mem;
 use std::os::fd::OwnedFd;
 use std::thread;
@@ -108,6 +106,7 @@ use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::has_deferred_sync_descendant;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::smithay_handlers::take_dirty_sync_descendants;
+use crate::utils;
 
 enum UnknownSurfaceErr {
     ObjectId(WlSurfaceId),
@@ -565,10 +564,13 @@ impl WprsServerState {
 
         // TODO: expose serial to this function, then remove last_enter_serial
         // on client.
+        let seq = self.next_cursor_seq;
+        self.next_cursor_seq += 1;
         self.serializer
             .writer()
             .send(SendType::Object(Request::CursorImage(CursorImage {
                 serial: 0,
+                seq,
                 status: cursor_image_status,
             })));
     }
@@ -1355,7 +1357,6 @@ impl WprsServerState {
             )));
     }
 
-    #[allow(clippy::verbose_file_reads)]
     #[instrument(skip_all, level = "debug")]
     fn handle_data_event(&mut self, data_event: DataEvent) -> Result<()> {
         match data_event {
@@ -1371,14 +1372,20 @@ impl WprsServerState {
                 transfer_id,
             }) => {
                 let writer = self.serializer.writer();
+                let Some(conn_id) = writer.active_conn_id() else {
+                    return Ok(());
+                };
                 let pipe_res = unistd::pipe2(OFlag::O_CLOEXEC).location(loc!());
                 let (recv_fd, send_fd) = match pipe_res {
                     Ok(fds) => fds,
                     Err(err) => {
-                        writer.send(SendType::Object(Request::Data(DataRequest::TransferData(
-                            transfer_id,
-                            DataToTransfer(Vec::new()),
-                        ))));
+                        writer.send_on_connection(
+                            conn_id,
+                            SendType::Object(Request::Data(DataRequest::TransferData(
+                                transfer_id,
+                                DataToTransfer::empty_eof(),
+                            ))),
+                        );
                         return Err(err);
                     },
                 };
@@ -1398,27 +1405,33 @@ impl WprsServerState {
                         .request_client_dnd_send(source_id, mime_type, send_fd),
                 };
                 if let Err(err) = send_res {
-                    writer.send(SendType::Object(Request::Data(DataRequest::TransferData(
-                        transfer_id,
-                        DataToTransfer(Vec::new()),
-                    ))));
+                    writer.send_on_connection(
+                        conn_id,
+                        SendType::Object(Request::Data(DataRequest::TransferData(
+                            transfer_id,
+                            DataToTransfer::empty_eof(),
+                        ))),
+                    );
                     return Err(err);
                 }
 
-                let mut f = File::from(recv_fd);
+                let f = File::from(recv_fd);
                 // The data source application will write to the other end of
                 // the pipe at its convenience and then close the file
-                // descriptor, so spawn a thread to read until EOF and forward
-                // the bytes back to `wprsc`.
+                // descriptor, so spawn a thread to stream `<= 64 KiB` chunks
+                // back to `wprsc` until EOF (or disconnect).
                 thread::spawn(move || {
                     debug!("in receive read thread for transfer {transfer_id}");
-                    let mut buf = Vec::new();
-                    let bytes_read = f.read_to_end(&mut buf);
-                    debug!("read selection ({bytes_read:?} bytes): {buf:?}");
-                    writer.send(SendType::Object(Request::Data(DataRequest::TransferData(
-                        transfer_id,
-                        DataToTransfer(buf),
-                    ))));
+                    utils::stream_read_pipe_chunks(f, |chunk| {
+                        debug!("read selection chunk for transfer {transfer_id}: {chunk:?}");
+                        writer.send_on_connection(
+                            conn_id,
+                            SendType::Object(Request::Data(DataRequest::TransferData(
+                                transfer_id,
+                                chunk,
+                            ))),
+                        )
+                    });
                 });
             },
             DataEvent::SourceEvent(DataSourceEvent::DnDActionSelected { source_id, action }) => {
@@ -1492,21 +1505,9 @@ impl WprsServerState {
                 };
             },
             DataEvent::TransferData(transfer_id, data) => {
-                let fd = self
-                    .pending_receive_pipes
-                    .remove(&transfer_id)
+                self.pending_receive_pipes
+                    .handle_chunk(transfer_id, data)
                     .location(loc!())?;
-                if data.0.is_empty() {
-                    return Ok(());
-                }
-                let mut f = File::from(fd);
-                // If data is large, the write may block if the reader (the
-                // application requesting the data) isn't reading it quickly
-                // enough, so do the write in a separate thread to avoid
-                // blocking the event loop. The thread will then terminate.
-                thread::spawn(move || {
-                    f.write_all(&data.0).log_and_ignore(loc!());
-                });
             },
         }
 

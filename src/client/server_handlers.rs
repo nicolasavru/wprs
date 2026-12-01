@@ -13,10 +13,6 @@
 // limitations under the License.
 
 /// Handlers for events from the wprs server.
-use std::fs::File;
-use std::io::Read;
-use std::io::Write;
-use std::os::fd::OwnedFd;
 use std::thread;
 
 use smithay_client_toolkit::data_device_manager::data_offer;
@@ -66,6 +62,7 @@ use crate::serialization::xdg_shell::PopupRequest;
 use crate::serialization::xdg_shell::PopupRequestPayload;
 use crate::serialization::xdg_shell::ToplevelRequest;
 use crate::serialization::xdg_shell::ToplevelRequestPayload;
+use crate::utils;
 
 impl WprsClientState {
     fn request_buffer_resync(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
@@ -424,6 +421,14 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn handle_cursor_image(&mut self, cursor_image: CursorImage) -> Result<()> {
+        if cursor_image.seq < self.last_cursor_seq {
+            debug!(
+                "ignoring stale cursor image seq {} < {}",
+                cursor_image.seq, self.last_cursor_seq
+            );
+            return Ok(());
+        }
+        self.last_cursor_seq = cursor_image.seq;
         if let CursorImageStatus::Surface { client_surface, .. } = cursor_image.status {
             self.ensure_cursor_surface(client_surface)
                 .location(loc!())?;
@@ -608,29 +613,38 @@ impl WprsClientState {
                     },
                 };
                 let writer = self.serializer.writer();
-                if let Some(mut read_pipe) = read_pipe {
+                let Some(conn_id) = writer.active_conn_id() else {
+                    return Ok(());
+                };
+                if let Some(read_pipe) = read_pipe {
                     debug!("spawning receive thread for mime {mime_type} transfer {transfer_id}");
                     // The data source application will write to the other end
                     // of read_pipe at its convenience and then close the file
-                    // descriptor, so spawn off a thread to perform that read
-                    // and send the data to the server whenever the read is
-                    // completed. Always reply (even with empty bytes on error)
-                    // so `wprsd` closes the requesting client's fd.
+                    // descriptor, so spawn off a thread to stream `<= 64 KiB`
+                    // chunks to the server until EOF (or disconnect). Always
+                    // finish with `eof: true` (even empty bytes on error) so
+                    // `wprsd` closes the requesting client's fd.
                     thread::spawn(move || {
                         debug!("in receive thread for mime {mime_type} transfer {transfer_id}");
-                        let mut buf = Vec::new();
-                        let bytes_read = read_pipe.read_to_end(&mut buf);
-                        debug!("read selection ({bytes_read:?} bytes): {buf:?}");
-                        writer.send(SendType::Object(Event::Data(DataEvent::TransferData(
-                            transfer_id,
-                            DataToTransfer(buf),
-                        ))));
+                        utils::stream_read_pipe_chunks(read_pipe, |chunk| {
+                            debug!("read selection chunk for transfer {transfer_id}: {chunk:?}");
+                            writer.send_on_connection(
+                                conn_id,
+                                SendType::Object(Event::Data(DataEvent::TransferData(
+                                    transfer_id,
+                                    chunk,
+                                ))),
+                            )
+                        });
                     });
                 } else {
-                    writer.send(SendType::Object(Event::Data(DataEvent::TransferData(
-                        transfer_id,
-                        DataToTransfer(Vec::new()),
-                    ))));
+                    writer.send_on_connection(
+                        conn_id,
+                        SendType::Object(Event::Data(DataEvent::TransferData(
+                            transfer_id,
+                            DataToTransfer::empty_eof(),
+                        ))),
+                    );
                 }
             },
             DataRequest::DestinationRequest(DataDestinationRequest::DnDSetDestinationActions {
@@ -664,22 +678,9 @@ impl WprsClientState {
                 }
             },
             DataRequest::TransferData(transfer_id, data) => {
-                let write_pipe = self
-                    .pending_send_pipes
-                    .remove(&transfer_id)
+                self.pending_send_pipes
+                    .handle_chunk(transfer_id, data)
                     .location(loc!())?;
-                if data.0.is_empty() {
-                    return Ok(());
-                }
-                let fd = OwnedFd::from(write_pipe);
-                let mut f = File::from(fd);
-                // If data is large, the write may block if the reader (the
-                // application requesting the data) isn't reading it quickly
-                // enough, so do the write in a separate thread to avoid
-                // blocking the event loop. The thread will then terminate.
-                thread::spawn(move || {
-                    f.write_all(&data.0).log_and_ignore(loc!());
-                });
             },
         }
         Ok(())
@@ -811,15 +812,17 @@ impl WprsClientState {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs::File;
     use std::io::Read;
+    use std::io::Write;
     use std::os::fd::AsFd;
+    use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use crossbeam_channel::Receiver;
     use nix::fcntl::OFlag;
     use nix::unistd;
     use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup as server_xdg_popup;
@@ -883,6 +886,7 @@ mod tests {
     use super::*;
     use crate::client::ClientOptions;
     use crate::serialization::CompressionMode;
+    use crate::serialization::PriorityReceiver;
     use crate::serialization::Serializer;
     use crate::serialization::wayland::DataDestinationEvent;
     use crate::serialization::wayland::DataDestinationRequest;
@@ -1634,7 +1638,7 @@ mod tests {
         conn: Connection,
         event_queue: EventQueue<WprsClientState>,
         client: WprsClientState,
-        rx: Receiver<SendType<Event>>,
+        rx: PriorityReceiver<SendType<Event>>,
     }
 
     impl ClientDndHarness {
@@ -1915,7 +1919,7 @@ mod tests {
             h.recv_event_timeout(Duration::from_secs(2)),
             Event::Data(DataEvent::TransferData(
                 42,
-                DataToTransfer(b"post-drop-payload".to_vec()),
+                DataToTransfer::final_chunk(b"post-drop-payload".to_vec()),
             ))
         );
 
@@ -1981,7 +1985,7 @@ mod tests {
             h.drain_events(),
             vec![Event::Data(DataEvent::TransferData(
                 43,
-                DataToTransfer(Vec::new()),
+                DataToTransfer::empty_eof(),
             ))]
         );
     }
@@ -2157,7 +2161,7 @@ mod tests {
         h.client
             .handle_request(RecvType::Object(Request::Data(DataRequest::TransferData(
                 transfer_id,
-                DataToTransfer(b"remote-src-bytes".to_vec()),
+                DataToTransfer::final_chunk(b"remote-src-bytes".to_vec()),
             ))));
         let mut received = Vec::new();
         File::from(r_fd).read_to_end(&mut received).unwrap();
@@ -4115,5 +4119,259 @@ mod tests {
             assert_eq!(h.client.tile_cache.occupied_slots(), initial_cache_slots);
             assert_active_slot_eq(&mut h, frame, label);
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    #[allow(clippy::verbose_file_reads)]
+    fn test_wprsc_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
+        let mut h = ClientDndHarness::new();
+        let dd = h.host.data_device.as_ref().unwrap().clone();
+
+        // 1. Send side (`RequestDataTransfer`): empty, small, exact 64 KiB,
+        // and 256 KiB + 19 B chunked transfers over a real host selection offer.
+        let offer = h.create_host_offer();
+        offer.offer("text/plain".to_string());
+        dd.selection(Some(&offer));
+        h.sync();
+        h.drain_events();
+
+        let chunk_sz = wayland::DATA_TRANSFER_CHUNK_BYTES;
+        let cases: Vec<(u64, Vec<u8>, usize)> = vec![
+            (101, Vec::new(), 1),
+            (102, b"small-clip".to_vec(), 1),
+            (
+                103,
+                (0..chunk_sz)
+                    .map(|i| (i.wrapping_mul(7) % 251) as u8)
+                    .collect(),
+                2,
+            ),
+            (
+                104,
+                (0..(4 * chunk_sz + 19))
+                    .map(|i| (i.wrapping_mul(29) ^ (i >> 6)) as u8)
+                    .collect(),
+                5,
+            ),
+        ];
+
+        for (tid, payload, expected_chunks) in cases {
+            h.client.handle_request(RecvType::Object(Request::Data(
+                DataRequest::DestinationRequest(DataDestinationRequest::RequestDataTransfer {
+                    target: DataTransferTarget::Selection,
+                    mime_type: "text/plain".to_string(),
+                    transfer_id: tid,
+                }),
+            )));
+            h.sync();
+            let (mime, fd) = h.host.receive_fds.pop().unwrap();
+            assert_eq!(mime, "text/plain");
+            let payload_clone = payload.clone();
+            let writer_thread = thread::spawn(move || {
+                File::from(fd).write_all(&payload_clone).unwrap();
+            });
+
+            let mut reassembled = Vec::new();
+            let mut seen_chunks = 0usize;
+            loop {
+                match h.recv_event_timeout(Duration::from_secs(2)) {
+                    Event::Data(DataEvent::TransferData(got_tid, chunk)) => {
+                        assert_eq!(got_tid, tid);
+                        assert!(chunk.data.len() <= chunk_sz);
+                        seen_chunks += 1;
+                        reassembled.extend_from_slice(&chunk.data);
+                        if chunk.eof {
+                            break;
+                        }
+                    },
+                    other => panic!("expected TransferData, got {other:?}"),
+                }
+            }
+            writer_thread.join().unwrap();
+            assert_eq!(seen_chunks, expected_chunks);
+            assert_eq!(reassembled, payload);
+        }
+
+        // 2. Receive side (`DataRequest::TransferData`): 0 B, exact 64 KiB,
+        // 1 MiB multi-chunk streaming, and BrokenPipe early close.
+        h.client.last_implicit_grab_serial = Some(11);
+
+        h.client
+            .handle_request(RecvType::Object(Request::Data(DataRequest::SourceRequest(
+                DataSourceRequest::SetSelection(
+                    DataSource::Selection,
+                    SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
+                ),
+            ))));
+        h.sync();
+        let host_source = h.host.last_source.clone().unwrap();
+
+        let recv_cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0x42u8; chunk_sz],
+            (0..(16 * chunk_sz))
+                .map(|i| (i.wrapping_mul(19) ^ (i >> 7)) as u8)
+                .collect(),
+        ];
+        for expected in recv_cases {
+            let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+            host_source.send("text/plain".to_string(), w_fd.as_fd());
+            drop(w_fd);
+            h.sync();
+            let tid = h
+                .drain_events()
+                .into_iter()
+                .find_map(|e| match e {
+                    Event::Data(DataEvent::SourceEvent(
+                        DataSourceEvent::MimeTypeSendRequestedByDestination { transfer_id, .. },
+                    )) => Some(transfer_id),
+                    _ => None,
+                })
+                .expect("expected MimeTypeSendRequestedByDestination");
+
+            let reader_thread = thread::spawn(move || {
+                let mut got = Vec::new();
+                File::from(r_fd).read_to_end(&mut got).unwrap();
+                got
+            });
+            if expected.is_empty() {
+                h.client.handle_request(RecvType::Object(Request::Data(
+                    DataRequest::TransferData(tid, DataToTransfer::empty_eof()),
+                )));
+            } else {
+                for slice in expected.chunks(chunk_sz) {
+                    h.client.handle_request(RecvType::Object(Request::Data(
+                        DataRequest::TransferData(
+                            tid,
+                            DataToTransfer::chunk(slice.to_vec(), false),
+                        ),
+                    )));
+                }
+                h.client.handle_request(RecvType::Object(Request::Data(
+                    DataRequest::TransferData(tid, DataToTransfer::empty_eof()),
+                )));
+            }
+            assert_eq!(reader_thread.join().unwrap(), expected);
+            assert!(h.client.pending_send_pipes.is_empty());
+        }
+
+        // BrokenPipe: host destination drops read end immediately; multi-chunk
+        // delivery still succeeds cleanly and clears `pending_send_pipes` on EOF.
+        let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+        host_source.send("text/plain".to_string(), w_fd.as_fd());
+        drop(w_fd);
+        drop(r_fd);
+        h.sync();
+        let bp_tid = h
+            .drain_events()
+            .into_iter()
+            .find_map(|e| match e {
+                Event::Data(DataEvent::SourceEvent(
+                    DataSourceEvent::MimeTypeSendRequestedByDestination { transfer_id, .. },
+                )) => Some(transfer_id),
+                _ => None,
+            })
+            .unwrap();
+        h.client
+            .handle_request(RecvType::Object(Request::Data(DataRequest::TransferData(
+                bp_tid,
+                DataToTransfer::chunk(vec![0xAB; chunk_sz], false),
+            ))));
+        thread::sleep(Duration::from_millis(10));
+        h.client
+            .handle_request(RecvType::Object(Request::Data(DataRequest::TransferData(
+                bp_tid,
+                DataToTransfer::chunk(vec![0xCD; chunk_sz], false),
+            ))));
+        h.client
+            .handle_request(RecvType::Object(Request::Data(DataRequest::TransferData(
+                bp_tid,
+                DataToTransfer::empty_eof(),
+            ))));
+        assert!(h.client.pending_send_pipes.is_empty());
+
+        // 3. Disconnect stops an active send-side reader thread cleanly so it
+        // drops the read pipe and causes the host source write to fail with EPIPE.
+        h.client.handle_request(RecvType::Object(Request::Data(
+            DataRequest::DestinationRequest(DataDestinationRequest::RequestDataTransfer {
+                target: DataTransferTarget::Selection,
+                mime_type: "text/plain".to_string(),
+                transfer_id: 205,
+            }),
+        )));
+        h.sync();
+        let (_, fd) = h.host.receive_fds.pop().unwrap();
+        assert!(h.client.serializer.disconnect_active_connection());
+        let mut src_file = File::from(fd);
+        let big = vec![0x77u8; 4 * chunk_sz];
+        let mut hit_err = false;
+        for _ in 0..16 {
+            if src_file.write_all(&big).is_err() {
+                hit_err = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            hit_err,
+            "disconnecting serializer must stop chunked reader thread and close pipe"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_wprsc_stale_cursor_surface_cannot_revert_preempting_named_cursor() {
+        let mut h = ClientDndHarness::new();
+        let _surf = h.create_remote_surface(1, 10);
+
+        let named_cursor = CursorImage {
+            serial: 0,
+            seq: 2,
+            status: CursorImageStatus::Named("default".to_string()),
+        };
+        let stale_surface_cursor = CursorImage {
+            serial: 0,
+            seq: 1,
+            status: CursorImageStatus::Surface {
+                client_surface: ClientSurface {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(10),
+                },
+                hotspot: (3, 4).into(),
+            },
+        };
+        let newer_surface_cursor = CursorImage {
+            serial: 0,
+            seq: 3,
+            status: CursorImageStatus::Surface {
+                client_surface: ClientSurface {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(10),
+                },
+                hotspot: (5, 6).into(),
+            },
+        };
+
+        // Preempting High-priority Named cursor (seq 2) arrives before an
+        // older Normal-lane Surface cursor (seq 1).
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(named_cursor.clone())));
+        assert_eq!(h.client.current_cursor_image, Some(named_cursor.clone()));
+
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(stale_surface_cursor)));
+        assert_eq!(
+            h.client.current_cursor_image,
+            Some(named_cursor),
+            "stale Normal-lane CursorImage(Surface) must not revert newer High-priority cursor"
+        );
+
+        // Newer Surface cursor (seq 3) applies normally.
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(
+                newer_surface_cursor.clone(),
+            )));
+        assert_eq!(h.client.current_cursor_image, Some(newer_surface_cursor));
     }
 }

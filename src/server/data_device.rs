@@ -1672,7 +1672,6 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use crossbeam_channel::Receiver;
     use nix::fcntl::OFlag;
     use nix::unistd;
     use smithay::reexports::calloop::EventLoop;
@@ -1704,6 +1703,7 @@ mod tests {
 
     use super::*;
     use crate::serialization::Event;
+    use crate::serialization::PriorityReceiver;
     use crate::serialization::RecvType;
     use crate::serialization::Serializer;
     use crate::serialization::wayland::DataDestinationEvent;
@@ -2040,7 +2040,7 @@ mod tests {
         display: Display<WprsServerState>,
         _event_loop: EventLoop<'static, WprsServerState>,
         state: WprsServerState,
-        rx: Option<Receiver<SendType<Request>>>,
+        rx: Option<PriorityReceiver<SendType<Request>>>,
         conn_id: Option<u64>,
     }
 
@@ -2558,11 +2558,11 @@ mod tests {
         // Deliver out of order: tid2 first, then tid1.
         h.send_event(Event::Data(DataEvent::TransferData(
             tid2,
-            DataToTransfer(b"file:///tmp/a.txt\r\n".to_vec()),
+            DataToTransfer::final_chunk(b"file:///tmp/a.txt\r\n".to_vec()),
         )));
         h.send_event(Event::Data(DataEvent::TransferData(
             tid1,
-            DataToTransfer(b"hello dnd".to_vec()),
+            DataToTransfer::final_chunk(b"hello dnd".to_vec()),
         )));
         let mut buf1 = Vec::new();
         let mut buf2 = Vec::new();
@@ -2600,7 +2600,8 @@ mod tests {
         for _ in 0..2 {
             match h.recv_request_timeout(Duration::from_secs(2)) {
                 Request::Data(DataRequest::TransferData(tid, data)) => {
-                    got.insert(tid, data.0);
+                    assert!(data.eof);
+                    got.insert(tid, data.data);
                 },
                 other => panic!("expected TransferData, got {other:?}"),
             }
@@ -2960,7 +2961,7 @@ mod tests {
             h.drain_requests(),
             vec![Request::Data(DataRequest::TransferData(
                 88,
-                DataToTransfer(Vec::new()),
+                DataToTransfer::empty_eof(),
             ))]
         );
 
@@ -3194,11 +3195,11 @@ mod tests {
         };
         h.send_event(Event::Data(DataEvent::TransferData(
             tid1,
-            DataToTransfer(b"plain-clip".to_vec()),
+            DataToTransfer::final_chunk(b"plain-clip".to_vec()),
         )));
         h.send_event(Event::Data(DataEvent::TransferData(
             tid2,
-            DataToTransfer(b"<b>html</b>".to_vec()),
+            DataToTransfer::final_chunk(b"<b>html</b>".to_vec()),
         )));
         let mut buf1 = Vec::new();
         let mut buf2 = Vec::new();
@@ -3243,8 +3244,247 @@ mod tests {
             h.recv_request_timeout(Duration::from_secs(2)),
             Request::Data(DataRequest::TransferData(
                 900,
-                DataToTransfer(b"from-client".to_vec()),
+                DataToTransfer::final_chunk(b"from-client".to_vec()),
             ))
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    #[allow(clippy::verbose_file_reads)]
+    fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
+        let mut h = DndHarness::new(true);
+        let mut client = h.add_client();
+        let chunk_sz = crate::serialization::wayland::DATA_TRANSFER_CHUNK_BYTES;
+
+        // Focus client so it receives clipboard selection offers.
+        h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
+            serial: 1,
+            surface_id: client.surface_id,
+            keycodes: Vec::new(),
+            keysyms: Vec::new(),
+        }));
+        h.roundtrip(&mut client);
+        h.drain_requests();
+
+        // 1. Receive side (`DataEvent::TransferData` -> remote client pipe):
+        // empty, small, exact 64 KiB, 256 KiB + 11 B, and 1 MiB.
+        h.send_event(Event::Data(DataEvent::DestinationEvent(
+            DataDestinationEvent::SelectionSet(
+                DataSource::Selection,
+                SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
+            ),
+        )));
+        h.roundtrip(&mut client);
+        let offer = client.data.last_offer.clone().unwrap();
+
+        let recv_cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"tiny".to_vec(),
+            vec![0x33u8; chunk_sz],
+            (0..(4 * chunk_sz + 11))
+                .map(|i| (i.wrapping_mul(23) ^ (i >> 5)) as u8)
+                .collect(),
+            (0..(16 * chunk_sz))
+                .map(|i| (i.wrapping_mul(11) ^ (i >> 8)) as u8)
+                .collect(),
+        ];
+        for expected in recv_cases {
+            let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+            offer.receive("text/plain".to_string(), w_fd.as_fd());
+            drop(w_fd);
+            h.roundtrip(&mut client);
+            let tid = match h.drain_requests().as_slice() {
+                [
+                    Request::Data(DataRequest::DestinationRequest(
+                        DataDestinationRequest::RequestDataTransfer { transfer_id, .. },
+                    )),
+                ] => *transfer_id,
+                other => panic!("expected RequestDataTransfer, got {other:?}"),
+            };
+
+            let reader_thread = std::thread::spawn(move || {
+                let mut got = Vec::new();
+                File::from(r_fd).read_to_end(&mut got).unwrap();
+                got
+            });
+            if expected.is_empty() {
+                h.send_event(Event::Data(DataEvent::TransferData(
+                    tid,
+                    DataToTransfer::empty_eof(),
+                )));
+            } else {
+                for slice in expected.chunks(chunk_sz) {
+                    h.send_event(Event::Data(DataEvent::TransferData(
+                        tid,
+                        DataToTransfer::chunk(slice.to_vec(), false),
+                    )));
+                }
+                h.send_event(Event::Data(DataEvent::TransferData(
+                    tid,
+                    DataToTransfer::empty_eof(),
+                )));
+            }
+            assert_eq!(reader_thread.join().unwrap(), expected);
+            assert!(h.state.pending_receive_pipes.is_empty());
+        }
+
+        // BrokenPipe: remote client drops its read end early; remaining chunks
+        // are discarded cleanly and EOF clears `pending_receive_pipes`.
+        let (r_bp, w_bp) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+        offer.receive("text/plain".to_string(), w_bp.as_fd());
+        drop(w_bp);
+        drop(r_bp);
+        h.roundtrip(&mut client);
+        let bp_tid = match h.drain_requests().as_slice() {
+            [
+                Request::Data(DataRequest::DestinationRequest(
+                    DataDestinationRequest::RequestDataTransfer { transfer_id, .. },
+                )),
+            ] => *transfer_id,
+            other => panic!("expected RequestDataTransfer, got {other:?}"),
+        };
+        h.send_event(Event::Data(DataEvent::TransferData(
+            bp_tid,
+            DataToTransfer::chunk(vec![0xAA; chunk_sz], false),
+        )));
+        std::thread::sleep(Duration::from_millis(10));
+        h.send_event(Event::Data(DataEvent::TransferData(
+            bp_tid,
+            DataToTransfer::chunk(vec![0xBB; chunk_sz], false),
+        )));
+        h.send_event(Event::Data(DataEvent::TransferData(
+            bp_tid,
+            DataToTransfer::empty_eof(),
+        )));
+        assert!(h.state.pending_receive_pipes.is_empty());
+
+        // Disconnect mid-stream closes pending streaming pipe so remote client
+        // gets EOF instead of hanging.
+        let (r_disc, w_disc) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+        offer.receive("text/plain".to_string(), w_disc.as_fd());
+        drop(w_disc);
+        h.roundtrip(&mut client);
+        let disc_tid = match h.drain_requests().as_slice() {
+            [
+                Request::Data(DataRequest::DestinationRequest(
+                    DataDestinationRequest::RequestDataTransfer { transfer_id, .. },
+                )),
+            ] => *transfer_id,
+            other => panic!("expected RequestDataTransfer, got {other:?}"),
+        };
+        h.send_event(Event::Data(DataEvent::TransferData(
+            disc_tid,
+            DataToTransfer::chunk(b"partial-before-disc".to_vec(), false),
+        )));
+        h.connect_wprsc();
+        h.drain_requests();
+        let mut got_disc = Vec::new();
+        File::from(r_disc).read_to_end(&mut got_disc).unwrap();
+        assert_eq!(got_disc, b"partial-before-disc");
+        assert!(h.state.pending_receive_pipes.is_empty());
+
+        // 2. Send side (`MimeTypeSendRequestedByDestination` -> remote client
+        // writes pipe -> wprsd streams `<= 64 KiB` `DataRequest::TransferData`):
+        h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
+            serial: 2,
+            surface_id: client.surface_id,
+            keycodes: Vec::new(),
+            keysyms: Vec::new(),
+        }));
+        h.roundtrip(&mut client);
+        h.drain_requests();
+        let source = client
+            .data
+            .data_device_manager
+            .as_ref()
+            .unwrap()
+            .create_data_source(&client.qh, ());
+        source.offer("text/plain".to_string());
+        client.data_device.set_selection(Some(&source), 1);
+        h.roundtrip(&mut client);
+        h.drain_requests();
+
+        let send_cases: Vec<(u64, Vec<u8>, usize)> = vec![
+            (910, Vec::new(), 1),
+            (911, b"short".to_vec(), 1),
+            (912, vec![0x55u8; chunk_sz], 2),
+            (
+                913,
+                (0..(4 * chunk_sz + 7))
+                    .map(|i| (i.wrapping_mul(37) % 256) as u8)
+                    .collect(),
+                5,
+            ),
+        ];
+        for (tid, payload, expected_chunks) in send_cases {
+            h.send_event(Event::Data(DataEvent::SourceEvent(
+                DataSourceEvent::MimeTypeSendRequestedByDestination {
+                    target: DataTransferTarget::Selection,
+                    mime_type: "text/plain".to_string(),
+                    transfer_id: tid,
+                },
+            )));
+            h.roundtrip(&mut client);
+            let (_, fd) = client.data.send_fds.pop().unwrap();
+            let payload_clone = payload.clone();
+            let writer_thread = std::thread::spawn(move || {
+                File::from(fd).write_all(&payload_clone).unwrap();
+            });
+
+            let mut reassembled = Vec::new();
+            let mut seen = 0usize;
+            loop {
+                match h.recv_request_timeout(Duration::from_secs(2)) {
+                    Request::Data(DataRequest::TransferData(got_tid, chunk)) => {
+                        assert_eq!(got_tid, tid);
+                        assert!(chunk.data.len() <= chunk_sz);
+                        seen += 1;
+                        reassembled.extend_from_slice(&chunk.data);
+                        if chunk.eof {
+                            break;
+                        }
+                    },
+                    other => panic!("expected TransferData, got {other:?}"),
+                }
+            }
+            writer_thread.join().unwrap();
+            assert_eq!(seen, expected_chunks);
+            assert_eq!(reassembled, payload);
+        }
+
+        // Reconnect while an old-session reader thread is still reading must
+        // drop the pipe and NEVER leak old chunks into the new session!
+        h.send_event(Event::Data(DataEvent::SourceEvent(
+            DataSourceEvent::MimeTypeSendRequestedByDestination {
+                target: DataTransferTarget::Selection,
+                mime_type: "text/plain".to_string(),
+                transfer_id: 999,
+            },
+        )));
+        h.roundtrip(&mut client);
+        let (_, fd) = client.data.send_fds.pop().unwrap();
+        h.connect_wprsc();
+        h.drain_requests();
+        let mut src_file = File::from(fd);
+        let big = vec![0x99u8; 4 * chunk_sz];
+        let mut hit_err = false;
+        for _ in 0..16 {
+            if src_file.write_all(&big).is_err() {
+                hit_err = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            hit_err,
+            "reconnecting must stop old-session clipboard reader thread"
+        );
+        assert!(
+            h.drain_requests()
+                .into_iter()
+                .all(|r| !matches!(r, Request::Data(DataRequest::TransferData(999, _)))),
+            "old-session clipboard chunks must not leak into new connection"
         );
     }
 }

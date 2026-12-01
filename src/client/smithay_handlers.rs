@@ -13,6 +13,7 @@
 // limitations under the License.
 
 /// Handlers for events from smithay client toolkit.
+use std::os::fd::OwnedFd;
 use std::time::Instant;
 
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1;
@@ -959,7 +960,8 @@ impl DataSourceHandler for WprsClientState {
             },
         };
         let transfer_id = self.allocate_transfer_id();
-        self.pending_send_pipes.insert(transfer_id, write_pipe);
+        self.pending_send_pipes
+            .insert(transfer_id, OwnedFd::from(write_pipe));
         self.serializer
             .writer()
             .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
@@ -1109,7 +1111,8 @@ impl PrimarySelectionSourceHandler for WprsClientState {
             .is_some_and(|s| s.inner() == source)
         {
             let transfer_id = self.allocate_transfer_id();
-            self.pending_send_pipes.insert(transfer_id, write_pipe);
+            self.pending_send_pipes
+                .insert(transfer_id, OwnedFd::from(write_pipe));
             self.serializer
                 .writer()
                 .send(SendType::Object(Event::Data(DataEvent::SourceEvent(

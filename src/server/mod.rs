@@ -18,7 +18,6 @@ use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::mem;
 use std::num::NonZeroUsize;
-use std::os::fd::OwnedFd;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
@@ -64,6 +63,7 @@ use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingCompressor;
+use crate::utils::PendingDataTransfers;
 use crate::utils::SerialMap;
 
 pub mod client_handlers;
@@ -435,13 +435,14 @@ pub struct WprsServerState {
     pub(crate) deferred_sync_ancestors: HashSet<WlSurfaceId>,
     pub(crate) heartbeat: ServerHeartbeatState,
     pub cursor_status: Option<SmithayCursorImageStatus>,
+    next_cursor_seq: u64,
     pub outputs: HashMap<u32, (Output, GlobalId)>,
     serial_map: SerialMap,
     pressed_keys: HashSet<u32>,
     pressed_buttons: HashSet<u32>,
 
     next_transfer_id: u64,
-    pending_receive_pipes: HashMap<u64, OwnedFd>,
+    pending_receive_pipes: PendingDataTransfers,
 }
 
 impl WprsServerState {
@@ -515,12 +516,13 @@ impl WprsServerState {
             deferred_sync_ancestors: HashSet::new(),
             heartbeat: ServerHeartbeatState::new(constants::STALL_TIMEOUT),
             cursor_status: None,
+            next_cursor_seq: 1,
             outputs: HashMap::new(),
             serial_map: SerialMap::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             next_transfer_id: 1,
-            pending_receive_pipes: HashMap::new(),
+            pending_receive_pipes: PendingDataTransfers::new(),
         }
     }
 

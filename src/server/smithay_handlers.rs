@@ -340,7 +340,7 @@ impl WprsServerState {
                 client: serialization::ClientId::new(&client),
                 surface: surface_id,
                 payload,
-            })))
+            })));
     }
 
     pub fn update_state_and_send_toplevel_request<F>(
@@ -1589,7 +1589,6 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use crossbeam_channel::Receiver;
     use smithay::reexports::calloop::EventLoop;
     use smithay::reexports::wayland_server::Display;
     use smithay_client_toolkit::reexports::client::Connection;
@@ -1622,6 +1621,7 @@ mod tests {
     use super::*;
     use crate::serialization::ClientId as WireClientId;
     use crate::serialization::Event;
+    use crate::serialization::PriorityReceiver;
     use crate::serialization::RecvType;
     use crate::serialization::Serializer;
     use crate::serialization::xdg_shell::ToplevelConfigure;
@@ -2155,7 +2155,7 @@ mod tests {
         event_queue: EventQueue<WireClientData>,
         qh: QueueHandle<WireClientData>,
         client_data: WireClientData,
-        rx: Option<Receiver<SendType<Request>>>,
+        rx: Option<PriorityReceiver<SendType<Request>>>,
         conn_id: Option<u64>,
     }
 

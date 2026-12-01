@@ -212,6 +212,7 @@ pub enum CursorImageStatus {
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct CursorImage {
     pub serial: u32,
+    pub seq: u64,
     pub status: CursorImageStatus,
 }
 
@@ -894,20 +895,47 @@ pub struct DragEnter {
     pub mime_types: Vec<String>,
 }
 
+/// Maximum payload bytes per `DataToTransfer` chunk so large clipboard and DnD
+/// transfers yield to higher-priority input, control, and frame traffic at
+/// `<= 64 KiB` boundaries.
+pub const DATA_TRANSFER_CHUNK_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
-pub struct DataToTransfer(pub Vec<u8>);
+pub struct DataToTransfer {
+    pub data: Vec<u8>,
+    pub eof: bool,
+}
+
+impl DataToTransfer {
+    pub fn chunk(data: Vec<u8>, eof: bool) -> Self {
+        Self { data, eof }
+    }
+
+    pub fn final_chunk(data: Vec<u8>) -> Self {
+        Self { data, eof: true }
+    }
+
+    pub fn empty_eof() -> Self {
+        Self {
+            data: Vec::new(),
+            eof: true,
+        }
+    }
+}
 
 impl fmt::Debug for DataToTransfer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DataToTransfer")
             .field(
-                "0",
+                "data",
                 if args::get_log_priv_data() {
-                    &self.0
+                    &self.data
                 } else {
                     &"<redacted>"
                 },
             )
+            .field("len", &self.data.len())
+            .field("eof", &self.eof)
             .finish()
     }
 }
@@ -1254,7 +1282,9 @@ mod tests {
             }),
             DataRequest::DestinationRequest(DataDestinationRequest::DnDFinish { offer_id: 9 }),
             DataRequest::DestinationRequest(DataDestinationRequest::DnDCancel { offer_id: 9 }),
-            DataRequest::TransferData(11, DataToTransfer(b"hello".to_vec())),
+            DataRequest::TransferData(11, DataToTransfer::chunk(b"hel".to_vec(), false)),
+            DataRequest::TransferData(11, DataToTransfer::final_chunk(b"lo".to_vec())),
+            DataRequest::TransferData(11, DataToTransfer::empty_eof()),
         ];
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&requests).unwrap();
         let decoded = rkyv::from_bytes::<Vec<DataRequest>, rkyv::rancor::Error>(&bytes).unwrap();
@@ -1304,7 +1334,9 @@ mod tests {
                 DataSource::Primary,
                 SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
             )),
-            DataEvent::TransferData(12, DataToTransfer(b"world".to_vec())),
+            DataEvent::TransferData(12, DataToTransfer::chunk(b"wor".to_vec(), false)),
+            DataEvent::TransferData(12, DataToTransfer::final_chunk(b"ld".to_vec())),
+            DataEvent::TransferData(12, DataToTransfer::empty_eof()),
         ];
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&events).unwrap();
         let decoded = rkyv::from_bytes::<Vec<DataEvent>, rkyv::rancor::Error>(&bytes).unwrap();
@@ -1376,5 +1408,15 @@ mod tests {
                 layout_index: 2,
             }
         );
+    }
+
+    #[test]
+    fn test_data_to_transfer_debug_redacts_by_default() {
+        let chunk = DataToTransfer::chunk(b"secret-clipboard".to_vec(), false);
+        let formatted = format!("{chunk:?}");
+        assert!(formatted.contains("<redacted>"), "{formatted}");
+        assert!(formatted.contains("len: 16"), "{formatted}");
+        assert!(formatted.contains("eof: false"), "{formatted}");
+        assert!(!formatted.contains("115"), "{formatted}");
     }
 }
