@@ -76,7 +76,6 @@ use crate::filtering::tile_cache::SyncL1Slots;
 use crate::filtering::tile_cache::ValidatedCacheHit;
 use crate::filtering::tile_hash::RectScanMeta;
 use crate::prelude::*;
-use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::LeafPayload;
@@ -8972,7 +8971,6 @@ macro_rules! define_tier_wrappers {
             use crate::filtering::tile_cache::ValidatedCacheHit;
             use crate::filtering::tile_hash::RectScanMeta;
             use crate::prelude::*;
-            use crate::serialization::framing::AlphaChannel;
             use crate::serialization::framing::CompressedTile;
             use crate::serialization::framing::CopyRect;
             use crate::serialization::framing::LeafPayload;
@@ -9008,16 +9006,29 @@ macro_rules! define_tier_wrappers {
                 )
             }
 
+            /// # Safety
+            /// Caller must have verified `$feat` CPU support via
+            /// `X86Tier::detect()` and uphold
+            /// [`crate::filtering::filter_alpha_from_bgra_with`] preconditions.
             #[target_feature(enable = $feat)]
             #[inline]
-            pub(super) unsafe fn encode_alpha_plane(
-                state: &mut CompressorWorkerState,
+            pub(super) unsafe fn filter_alpha_from_bgra(
+                src: *const Vec4u8,
+                stride_px: usize,
                 tw: usize,
                 th: usize,
-            ) -> AlphaChannel {
+                alpha_rows: &mut Vec<u8>,
+                filt_alpha: &mut Vec<u8>,
+            ) -> Option<u8> {
                 // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`.
                 let kernel = unsafe { super::$tier_mod::Kernel::new_unchecked() };
-                crate::filtering::encode_alpha_plane_with(kernel, state, tw, th)
+                // SAFETY: By this function's `# Safety` contract, the caller
+                // upholds every precondition of `filter_alpha_from_bgra_with`.
+                unsafe {
+                    crate::filtering::filter_alpha_from_bgra_with(
+                        kernel, src, stride_px, tw, th, alpha_rows, filt_alpha,
+                    )
+                }
             }
 
             #[target_feature(enable = $feat)]
@@ -9603,13 +9614,18 @@ impl X86Tier {
         }
     }
 
+    /// # Safety
+    /// Caller must uphold [`super::filter_alpha_from_bgra_with`] preconditions.
     #[inline(always)]
-    pub(super) fn encode_alpha_plane(
+    pub(super) unsafe fn filter_alpha_from_bgra(
         self,
-        state: &mut CompressorWorkerState,
+        src: *const Vec4u8,
+        stride_px: usize,
         tw: usize,
         th: usize,
-    ) -> AlphaChannel {
+        alpha_rows: &mut Vec<u8>,
+        filt_alpha: &mut Vec<u8>,
+    ) -> Option<u8> {
         match self {
             #[cfg(all(
                 not(target_feature = "ssse3"),
@@ -9620,7 +9636,19 @@ impl X86Tier {
                     target_feature = "avx512vbmi",
                 )),
             ))]
-            Self::Scalar => super::encode_alpha_plane_with(ScalarKernel, state, tw, th),
+            // SAFETY: By this method's `# Safety` contract, the caller upholds
+            // every precondition of `super::filter_alpha_from_bgra_with`.
+            Self::Scalar => unsafe {
+                super::filter_alpha_from_bgra_with(
+                    ScalarKernel,
+                    src,
+                    stride_px,
+                    tw,
+                    th,
+                    alpha_rows,
+                    filt_alpha,
+                )
+            },
             #[cfg(all(
                 not(target_feature = "avx2"),
                 not(all(
@@ -9629,18 +9657,36 @@ impl X86Tier {
                     target_feature = "avx512vbmi",
                 )),
             ))]
-            // SAFETY: `X86Tier::Ssse3` is produced only after verifying `ssse3`.
-            Self::Ssse3 => unsafe { dispatch_ssse3::encode_alpha_plane(state, tw, th) },
+            // SAFETY: `X86Tier::Ssse3` is produced only after verifying `ssse3`,
+            // and this method's `# Safety` contract passes through the
+            // `filter_alpha_from_bgra_with` preconditions.
+            Self::Ssse3 => unsafe {
+                dispatch_ssse3::filter_alpha_from_bgra(
+                    src, stride_px, tw, th, alpha_rows, filt_alpha,
+                )
+            },
             #[cfg(not(all(
                 target_feature = "avx512bw",
                 target_feature = "avx512vl",
                 target_feature = "avx512vbmi",
             )))]
-            // SAFETY: `X86Tier::Avx2` is produced only after verifying `avx2`.
-            Self::Avx2 => unsafe { dispatch_avx2::encode_alpha_plane(state, tw, th) },
+            // SAFETY: `X86Tier::Avx2` is produced only after verifying `avx2`,
+            // and this method's `# Safety` contract passes through the
+            // `filter_alpha_from_bgra_with` preconditions.
+            Self::Avx2 => unsafe {
+                dispatch_avx2::filter_alpha_from_bgra(
+                    src, stride_px, tw, th, alpha_rows, filt_alpha,
+                )
+            },
             // SAFETY: `X86Tier::Avx512` is produced only after verifying
-            // `avx512bw + avx512vl + avx512vbmi`.
-            Self::Avx512 => unsafe { dispatch_avx512::encode_alpha_plane(state, tw, th) },
+            // `avx512bw + avx512vl + avx512vbmi`, and this method's `# Safety`
+            // contract passes through the `filter_alpha_from_bgra_with`
+            // preconditions.
+            Self::Avx512 => unsafe {
+                dispatch_avx512::filter_alpha_from_bgra(
+                    src, stride_px, tw, th, alpha_rows, filt_alpha,
+                )
+            },
         }
     }
 

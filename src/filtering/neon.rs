@@ -140,7 +140,6 @@ use crate::filtering::tile_cache::ValidatedCacheHit;
 use crate::filtering::tile_hash::RectScanMeta;
 use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
 use crate::prelude::*;
-use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::LeafPayload;
@@ -1652,14 +1651,25 @@ impl Tier {
         super::filter_aos_zstd_leaf_with::<Kernel, HAS_ALPHA>(Kernel, aos, stride_px, rect, state)
     }
 
+    /// # Safety
+    /// Caller must uphold [`super::filter_alpha_from_bgra_with`] preconditions.
     #[inline(always)]
-    pub(super) fn encode_alpha_plane(
+    pub(super) unsafe fn filter_alpha_from_bgra(
         self,
-        state: &mut CompressorWorkerState,
+        src: *const Vec4u8,
+        stride_px: usize,
         tw: usize,
         th: usize,
-    ) -> AlphaChannel {
-        super::encode_alpha_plane_with(Kernel, state, tw, th)
+        alpha_rows: &mut Vec<u8>,
+        filt_alpha: &mut Vec<u8>,
+    ) -> Option<u8> {
+        // SAFETY: By this method's `# Safety` contract, the caller upholds
+        // every precondition of `super::filter_alpha_from_bgra_with`.
+        unsafe {
+            super::filter_alpha_from_bgra_with(
+                Kernel, src, stride_px, tw, th, alpha_rows, filt_alpha,
+            )
+        }
     }
 
     #[inline(never)]
