@@ -16,7 +16,6 @@ use std::env;
 use std::fs;
 use std::fs::File;
 use std::io::BufReader;
-use std::num::NonZeroUsize;
 use std::path::Path;
 
 use criterion::Criterion;
@@ -33,6 +32,7 @@ use wprs::serialization::wayland::BufferFormat;
 use wprs::serialization::wayland::BufferMetadata;
 use wprs::sharding_compression::ShardingCompressor;
 use wprs::sharding_compression::ShardingDecompressor;
+use wprs::sharding_compression::default_worker_count;
 
 fn reorder_channels(data: &mut [u8]) {
     for pixel in data.chunks_mut(4) {
@@ -76,7 +76,7 @@ fn filter_compress_png(c: &mut Criterion, path: &Path) {
 
     let uncompressed_size = data.len();
 
-    let n_compressors = NonZeroUsize::new(16).unwrap();
+    let n_compressors = default_worker_count();
     let mut compressor = ShardingCompressor::new(n_compressors, 1).unwrap();
 
     let mut compressed_tiles = filtering::filter_and_compress(
@@ -99,7 +99,7 @@ fn filter_compress_png(c: &mut Criterion, path: &Path) {
 
     let compressed_size = compressed_tiles.size();
 
-    let n_decompressors = NonZeroUsize::new(8).unwrap();
+    let n_decompressors = default_worker_count();
     let mut sharding_decompressor = ShardingDecompressor::new(n_decompressors).unwrap();
     let mut output_buf = AlignedVec::<64>::with_capacity(uncompressed_size);
     output_buf.resize(uncompressed_size, 0);

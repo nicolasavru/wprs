@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -98,6 +97,7 @@ use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
+use crate::sharding_compression::default_worker_count;
 use crate::utils::PendingDataTransfers;
 
 mod decode_worker;
@@ -310,8 +310,7 @@ impl WprsClientState {
         let pool =
             ShmSlotPool::new(3840 * 2160, &shm_state).context(loc!(), "failed to create pool")?;
 
-        let decompressor =
-            ShardingDecompressor::new(NonZeroUsize::new(8).unwrap()).location(loc!())?;
+        let decompressor = ShardingDecompressor::new(default_worker_count()).location(loc!())?;
         let tile_cache = filtering::ClientTileCache::with_budgets(
             options.tile_cache_l1_bytes,
             options.tile_cache_l2,
@@ -1382,6 +1381,8 @@ impl Default for RemoteDisplay {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use super::*;
 
     fn tr(x: u32, y: u32, w: u32, h: u32) -> TileRect {
