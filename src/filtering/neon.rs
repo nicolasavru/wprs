@@ -2061,7 +2061,7 @@ impl Tier {
         band_y1: usize,
         hints: &super::scroll::FrameHints,
         out: &mut Vec<CopyRect>,
-    ) -> u64 {
+    ) -> super::scroll::BandActivityMasks {
         // SAFETY: Caller upholds band and buffer bounds invariants.
         unsafe {
             super::scroll::detect_copy_rects_in_band_with::<Kernel, HAS_ALPHA>(

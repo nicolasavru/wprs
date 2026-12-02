@@ -580,7 +580,7 @@ mod arch {
             band_y1: usize,
             hints: &super::scroll::FrameHints,
             out: &mut Vec<CopyRect>,
-        ) -> u64 {
+        ) -> super::scroll::BandActivityMasks {
             // SAFETY: Caller upholds band and buffer bounds invariants.
             unsafe {
                 super::scroll::detect_copy_rects_in_band_with::<ScalarKernel, HAS_ALPHA>(
@@ -4376,6 +4376,7 @@ pub(crate) struct PhaseAQuadHashes {
     sync: SyncQuadHashes,
     height: usize,
     dense_dirty_bands: u64,
+    full_cand_bands: u64,
 }
 
 /// Minimum shadow buffer size (bytes) eligible for dormant Zstd compression.
@@ -5816,7 +5817,7 @@ pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowKernel, const HAS_ALPH
                 // SAFETY: Every quadrant reached `bbox.full` on an earlier row
                 // and transitioned its hasher to `CopyAndAbsorb`.
                 unsafe {
-                    tile_hash::copy_and_absorb_band_rows::<HAS_ALPHA>(
+                    tile_hash::copy_and_absorb_band_rows::<HAS_ALPHA, false>(
                         scans.key(),
                         ctx.data,
                         ctx.shadow.base,
@@ -6289,6 +6290,164 @@ pub(crate) unsafe fn sync_band_quad_hashes<const HAS_ALPHA: bool>(
                 };
             },
         }
+    }
+    true
+}
+
+/// Confirms in-worker that a Tier-0 full-overwrite candidate band `[ctx.y0,
+/// ctx.y1)` has near-full vertical and horizontal replacement before bypassing
+/// old-shadow pixel diffing.
+///
+/// Probes 4 evenly spaced rows (`ch/8`, `3*ch/8`, `5*ch/8`, `7*ch/8`) across
+/// `scroll::strip_count(ctx.width)` strips and requires at least `3` of `4`
+/// rows to have `>= 80%` strips changed when `was_valid` (`100%` when
+/// `!was_valid`), early-exiting on 3 hits or 2 misses. Any contiguous vertical
+/// span hitting 3 of those 4 rows exceeds `50% > CROP_MAX_AREA_PCT (45%)` of
+/// band height, preventing crop-loss wire bloat on horizontal banners or
+/// partial overlays.
+///
+/// # Safety
+/// `ctx.y0 < ctx.y1`, `ctx.width * 4 <= ctx.stride`,
+/// `ctx.data.len() >= (ctx.y1 - 1) * ctx.stride + ctx.width * 4`, and
+/// `ctx.shadow` must be initialized and readable (with no concurrent writes)
+/// over `[ctx.y0, ctx.y1)` across `ctx.width * 4` bytes per row.
+#[inline(never)]
+unsafe fn confirm_full_overwrite_band<const HAS_ALPHA: bool>(
+    ctx: &ActiveRowBandCtx<'_>,
+    was_valid: bool,
+) -> bool {
+    let ch = ctx.y1 - ctx.y0;
+    if ch < 32 {
+        return false;
+    }
+    let n_strips = scroll::strip_count(ctx.width);
+    if n_strips < 4 {
+        return false;
+    }
+    let min_changed = if was_valid {
+        (n_strips * 4).div_ceil(5)
+    } else {
+        n_strips
+    };
+    let mask64 = if HAS_ALPHA {
+        u64::MAX
+    } else {
+        u64::from_ne_bytes([0xFF, 0xFF, 0xFF, 0, 0xFF, 0xFF, 0xFF, 0])
+    };
+    let probe_rys = [ch / 8, (3 * ch) / 8, (5 * ch) / 8, (7 * ch) / 8];
+    let mut hits = 0usize;
+    let mut misses = 0usize;
+    for &ry in &probe_rys {
+        let y = ctx.y0 + ry;
+        let row_off = y * ctx.stride + scroll::STRIP_START_X * 4;
+        // SAFETY: `ch >= 32` implies `ry < ch`, so `y < ctx.y1`;
+        // `scroll::strip_count`'s safety-usable invariant guarantees
+        // `STRIP_START_X + (n_strips - 1) * STRIP_STEP_X + STRIP_W <= ctx.width`,
+        // and caller guarantees `ctx.data` is readable through
+        // `(ctx.y1 - 1) * ctx.stride + ctx.width * 4`.
+        let row_curr = unsafe { ctx.data.ptr().add(row_off) };
+        // SAFETY: Same row bounds on initialized, exclusively owned `ctx.shadow`.
+        let row_prev = unsafe {
+            ctx.shadow
+                .row_ptr(y, scroll::STRIP_START_X * 4)
+                .cast_const()
+        };
+        let mut changed = 0usize;
+        for si in 0..n_strips {
+            let off_b = si * scroll::STRIP_STEP_X * 4;
+            let mut diff = 0u64;
+            for k in 0..(scroll::STRIP_W / 2) {
+                // SAFETY: `STRIP_W == 16` pixels (`64` bytes = `8 * 8` bytes),
+                // so `off_b + (k + 1) * 8 <= (ctx.width - STRIP_START_X) * 4`,
+                // keeping both 8-byte unaligned reads within row bounds.
+                let (c, p) = unsafe {
+                    (
+                        row_curr.add(off_b + k * 8).cast::<u64>().read_unaligned(),
+                        row_prev.add(off_b + k * 8).cast::<u64>().read_unaligned(),
+                    )
+                };
+                diff |= (c ^ p) & mask64;
+            }
+            if diff != 0 {
+                changed += 1;
+            }
+        }
+        if changed >= min_changed {
+            hits += 1;
+            if hits >= 3 {
+                return true;
+            }
+        } else {
+            misses += 1;
+            if misses >= 2 {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Attempts zero-old-shadow-read full-band overwrite for a Tier-0 candidate
+/// band `[ctx.y0, ctx.y1)`.
+///
+/// After [`confirm_full_overwrite_band`] verifies full-band replacement,
+/// streams `ctx.data -> ctx.shadow` linearly row-major with non-temporal
+/// stores (on x86_64) while hashing all quadrants into `scans`. When
+/// `was_valid`, any unchanged column (`new_hash == prev_hashes[qx]`) remains
+/// [`SlotDirty::Clean`] (`0` wire bytes); changed quadrants (and all quadrants
+/// when `!was_valid`) update `prev_hashes` and are marked [`SlotDirty::Full`],
+/// preserving or recovering `band_valid == true`.
+///
+/// # Safety
+/// `ctx.y0 < ctx.y1`, `ctx.width > 0`, `ctx.width * 4 <= ctx.stride`,
+/// `ctx.shadow` must be initialized and exclusively writable over
+/// `[ctx.y0, ctx.y1)` across `ctx.width * 4` bytes per row and disjoint from
+/// `ctx.data`, `prev_hashes.len() == ctx.dirty_slots.len() ==
+/// ctx.width.div_ceil(SUBTILE_W)`, and
+/// `ctx.slot_base..ctx.slot_base + ctx.dirty_slots.len()` in `scans` must be
+/// exclusively owned by this worker.
+#[inline(never)]
+unsafe fn try_overwrite_full_band<const HAS_ALPHA: bool>(
+    ctx: &ActiveRowBandCtx<'_>,
+    scans: &SlotScans,
+    was_valid: bool,
+    prev_hashes: &mut [tile_hash::TileHash],
+) -> bool {
+    assert!((ctx.y1 - 1) * ctx.stride + ctx.width * 4 <= ctx.data.len());
+    // SAFETY: `ctx.data` bounds asserted above; caller guarantees `ctx.y0 < ctx.y1`,
+    // `ctx.width * 4 <= ctx.stride`, and initialized readable `ctx.shadow`.
+    if !unsafe { confirm_full_overwrite_band::<HAS_ALPHA>(ctx, was_valid) } {
+        return false;
+    }
+    // SAFETY: Caller upholds exclusive `ctx.shadow` and `scans` slot ownership
+    // for `[ctx.y0, ctx.y1)` and disjointness from `ctx.data`.
+    unsafe {
+        tile_hash::overwrite_and_hash_band_row_major::<HAS_ALPHA>(
+            scans.key(),
+            ctx.data,
+            ctx.shadow.base,
+            ctx.stride,
+            ctx.width,
+            ctx.y0,
+            ctx.y1,
+            ctx.slot_base,
+            scans,
+        );
+    }
+    for (qx, (slot, prev_hash)) in ctx
+        .dirty_slots
+        .iter()
+        .zip(prev_hashes.iter_mut())
+        .enumerate()
+    {
+        // SAFETY: `overwrite_and_hash_band_row_major` populated
+        // `scans[ctx.slot_base + qx]`, which is exclusively owned by this worker.
+        let h = unsafe { scans.read(ctx.slot_base + qx).hash };
+        if was_valid && h == *prev_hash {
+            continue;
+        }
+        *prev_hash = h;
+        slot.store(SlotDirty::FULL_RAW, Ordering::Relaxed);
     }
     true
 }
@@ -7004,7 +7163,8 @@ unsafe fn diff_and_update_worker_with<K: RowKernel, const HAS_ALPHA: bool>(
                     let (was_valid, band_hashes) =
                         unsafe { (qh.sync.band_valid(qy), qh.sync.band_hashes_mut(qy)) };
                     let dense_hint = qy < 64 && ((qh.dense_dirty_bands >> qy) & 1) != 0;
-                    let now_valid = if was_valid && !dense_hint {
+                    let full_cand = qy < 64 && ((qh.full_cand_bands >> qy) & 1) != 0;
+                    let now_valid = if was_valid && !(dense_hint || full_cand) {
                         // SAFETY: Disjoint band `qy` is exclusively owned by this worker.
                         unsafe {
                             kernel.screen_and_diff_row_band_2d::<HAS_ALPHA>(
@@ -7013,6 +7173,14 @@ unsafe fn diff_and_update_worker_with<K: RowKernel, const HAS_ALPHA: bool>(
                                 band_hashes,
                             )
                         }
+                    } else if full_cand
+                        // SAFETY: Disjoint band `qy` (`y0 < y1`, `width > 0`) and its
+                        // `scans` slots are exclusively owned by this worker.
+                        && unsafe {
+                            try_overwrite_full_band::<HAS_ALPHA>(&ctx, scans, was_valid, band_hashes)
+                        }
+                    {
+                        true
                     } else {
                         // SAFETY: Disjoint band `qy` is exclusively owned by this worker.
                         unsafe {
@@ -8877,6 +9045,11 @@ fn snapshot_incremental_frame_impl(
                     sync: shadow.quad_hashes.sync_view(),
                     height,
                     dense_dirty_bands: copy_outcome.dense_dirty_bands,
+                    full_cand_bands: if copy_rects.is_empty() {
+                        copy_outcome.full_cand_bands
+                    } else {
+                        0
+                    },
                 })
             } else {
                 shadow.quad_hashes.invalidate_all();
@@ -23137,6 +23310,318 @@ mod tests {
         assert_eq!(res.dirty_tiles.len(), 1);
         assert_eq!(sh.valid_band_count(), 0);
         assert_eq!(sh.pixels(), f_edit.as_slice());
+    }
+
+    #[test]
+    fn test_zero_shadow_read_full_band_overwrite() {
+        let mut comp_1t = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+        let mut comp_mt = ShardingCompressor::new(
+            NonZeroUsize::new(if cfg!(miri) { 1 } else { 4 }).unwrap(),
+            1,
+        )
+        .unwrap();
+        let mut decomp =
+            ShardingDecompressor::new(NonZeroUsize::new(if cfg!(miri) { 1 } else { 2 }).unwrap())
+                .unwrap();
+
+        // Non-multiple-of-128 width (`n_strips >= 4`) and height covering 2
+        // full 128-row bands plus a trailing short bottom band (`ch = 36 >= 32`)
+        // that exercises Tier-0 trailing-band candidate propagation.
+        let w = if cfg!(miri) { 900usize } else { 1313usize };
+        let h = 2 * SUBTILE_H + 36;
+        let stride = w * 4;
+        let len = h * stride;
+        let n_qy = h.div_ceil(SUBTILE_H);
+        assert!(scroll::strip_count(w) >= 4);
+
+        let make_frame = |seed: u32, has_alpha: bool| -> Vec<u8> {
+            let mut buf = vec![0u8; len];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = y * stride + x * 4;
+                    let v = (x as u32)
+                        .wrapping_mul(2654435761)
+                        .wrapping_add((y as u32).wrapping_mul(2246822519))
+                        .wrapping_add(seed.wrapping_mul(3266489917));
+                    buf[off] = (v & 0xFF) as u8;
+                    buf[off + 1] = ((v >> 8) & 0xFF) as u8;
+                    buf[off + 2] = ((v >> 16) & 0xFF) as u8;
+                    buf[off + 3] = if has_alpha {
+                        if (x + y) % 13 == 0 { 0x80 } else { 0xFF }
+                    } else {
+                        ((v >> 24) & 0xFF) as u8
+                    };
+                }
+            }
+            buf
+        };
+
+        let decode_frame = |wire: &[u8],
+                            out: &mut [u8],
+                            cli: &mut ClientTileCache,
+                            dec: &mut ShardingDecompressor| {
+            if wire.is_empty() {
+                return;
+            }
+            let mut rx = None;
+            let mut cursor = wire;
+            CompressedTileStream::read_from_stream(&mut cursor, |s| {
+                rx = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            let val = ValidatedTileStream::new(rx.unwrap()).unwrap();
+            if !val.copy_rects().is_empty() {
+                apply_copy_rects_in_place(out, stride, val.copy_rects());
+            }
+            decompress_and_unfilter_streaming(val, dec, out, Some(cli)).unwrap();
+        };
+
+        let assert_pixels_equal = |got: &[u8], want: &[u8], has_alpha: bool, label: &str| {
+            if has_alpha {
+                assert_eq!(got, want, "{label}: Argb pixel mismatch");
+            } else {
+                for (i, (g, e)) in got
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(want.as_chunks::<4>().0.iter())
+                    .enumerate()
+                {
+                    assert_eq!(g[..3], e[..3], "{label}: Xrgb RGB mismatch at px {i}");
+                }
+            }
+        };
+
+        let tier = arch::Tier::detect();
+        let formats: &[BufferFormat] = if cfg!(miri) {
+            &[BufferFormat::Argb8888]
+        } else {
+            &[BufferFormat::Xrgb8888, BufferFormat::Argb8888]
+        };
+
+        for &format in formats {
+            let has_alpha = format == BufferFormat::Argb8888;
+            let meta = BufferMetadata {
+                width: w as i32,
+                height: h as i32,
+                stride: stride as i32,
+                format,
+            };
+
+            let f0 = make_frame(1, has_alpha);
+
+            // Step 1: full-band overwrite across `x >= SUBTILE_W` (>= 80% of
+            // strips changed) while keeping sidebar column `qx = 0` identical
+            // (with garbage byte-3 perturbation on `Xrgb8888`).
+            let mut f1 = make_frame(2, has_alpha);
+            for y in 0..h {
+                let row = y * stride;
+                f1[row..row + SUBTILE_W * 4].copy_from_slice(&f0[row..row + SUBTILE_W * 4]);
+                if !has_alpha {
+                    for x in 0..SUBTILE_W {
+                        f1[row + x * 4 + 3] ^= 0x5A;
+                    }
+                }
+            }
+
+            // Step 2: thin 32px banner over band 0's Tier-0 probe row (`y = 32..64`).
+            let mut f2 = f1.clone();
+            for y in 32..64 {
+                for x in 0..w {
+                    let off = y * stride + x * 4;
+                    f2[off] ^= 0x3C;
+                }
+            }
+
+            // Step 3: 64px full-width banner straddling band 0/1 (`y = 96..160`).
+            let mut f3 = f2.clone();
+            for y in 96..160 {
+                for x in 0..w {
+                    let off = y * stride + x * 4;
+                    f3[off + 1] ^= 0x69;
+                }
+            }
+
+            // Step 4: 96px full-width banner straddling band 0/1 (`y = 80..176`,
+            // 48px in band 0 + 48px in band 1 -> still below 45% crop cap).
+            let mut f4 = f3.clone();
+            for y in 80..176 {
+                for x in 0..w {
+                    let off = y * stride + x * 4;
+                    f4[off + 2] ^= 0xA5;
+                }
+            }
+
+            // Step 5: 100%-replaced full redraw after invalidating `band_valid`
+            // (exercises `!was_valid` 100%-strip overwrite + `band_valid` recovery).
+            let f5 = make_frame(5, has_alpha);
+
+            // Step 6: identical to Step 5 (must emit 0 dirty tiles with valid bands).
+            let f6 = f5.clone();
+
+            // Step 7: horizontal scroll (`dx = 64, dy = 0`) producing non-empty
+            // `copy_rects` on the non-vertical path, which must suppress
+            // `full_cand_bands` so scrolled interior stays clean.
+            let mut f7 = make_frame(7, has_alpha);
+            for y in 0..h {
+                let row = y * stride;
+                f7[row + 64 * 4..row + w * 4].copy_from_slice(&f6[row..row + (w - 64) * 4]);
+            }
+
+            let mut run_seq = |enable_screening: bool, comp: &mut ShardingCompressor| {
+                let mut sh = ShadowBuffer::new();
+                let mut srv = ServerTileCache::new();
+                let mut cli = ClientTileCache::new();
+                let mut out = vec![0u8; len];
+
+                // Cold-fill `f0`.
+                let p0 = f0.as_ptr();
+                // SAFETY: `p0` points to `f0.len() == len` live bytes.
+                let bp0 = unsafe { BufferPointer::new(&p0, len) };
+                let mut st0 = None;
+                filter_and_compress_full_streaming(
+                    bp0,
+                    ClientId(1),
+                    WlSurfaceId(1),
+                    meta,
+                    CompressionMode::Lossless,
+                    Some(&mut sh),
+                    Some(&mut srv),
+                    comp,
+                    |s| st0 = Some(s),
+                );
+                let mut w0 = Vec::new();
+                st0.unwrap().framed_write(&mut w0).unwrap();
+                decode_frame(&w0, &mut out, &mut cli, &mut decomp);
+                assert_pixels_equal(&out, &f0, has_alpha, "step 0 cold-fill");
+                assert_eq!(sh.valid_band_count(), n_qy);
+
+                let steps: [(&[u8], bool, &str); 7] = [
+                    (&f1, false, "step 1 sidebar full overwrite"),
+                    (&f2, false, "step 2 32px banner"),
+                    (&f3, false, "step 3 64px straddling banner"),
+                    (&f4, false, "step 4 96px straddling banner"),
+                    (&f5, true, "step 5 !was_valid full redraw"),
+                    (&f6, false, "step 6 clean post-recovery"),
+                    (&f7, false, "step 7 horizontal scroll copy_rect"),
+                ];
+                let mut results = Vec::new();
+                for (frame, invalidate_before, label) in steps {
+                    if invalidate_before {
+                        sh.quad_hashes.invalidate_y_range(0, h);
+                        assert_eq!(sh.valid_band_count(), 0);
+                    }
+                    let p = frame.as_ptr();
+                    // SAFETY: `p` points to `frame.len() == len` live bytes.
+                    let bp = unsafe { BufferPointer::new(&p, len) };
+                    let mut st = None;
+                    let res = filter_and_compress_incremental_streaming_impl(
+                        tier,
+                        bp,
+                        ClientId(1),
+                        WlSurfaceId(1),
+                        meta,
+                        CompressionMode::Lossless,
+                        None,
+                        &mut sh,
+                        Some(&mut srv),
+                        comp,
+                        FrameHints::default(),
+                        enable_screening,
+                        |s| st = Some(s),
+                    );
+                    let mut wire = Vec::new();
+                    if let Some(s) = st {
+                        s.framed_write(&mut wire).unwrap();
+                    }
+                    decode_frame(&wire, &mut out, &mut cli, &mut decomp);
+                    assert_pixels_equal(&out, frame, has_alpha, label);
+                    if has_alpha {
+                        assert_eq!(sh.pixels(), frame, "{label}: shadow mismatch");
+                    }
+                    results.push((res, wire.len(), sh.valid_band_count(), out.clone()));
+                }
+                results
+            };
+
+            let plain_mt = run_seq(false, &mut comp_mt);
+            let scr_mt = run_seq(true, &mut comp_mt);
+
+            // Step 1: unchanged sidebar column `x < SUBTILE_W` stayed Clean,
+            // and all bands preserved `band_valid == true`.
+            assert!(
+                scr_mt[0]
+                    .0
+                    .dirty_tiles
+                    .iter()
+                    .all(|r| r.x >= SUBTILE_W as u32),
+                "{format:?}: unchanged sidebar column was marked dirty: {:?}",
+                scr_mt[0].0.dirty_tiles
+            );
+            assert_eq!(scr_mt[0].2, n_qy, "{format:?}: band_valid lost on step 1");
+
+            // Steps 2-4: thin banners must stay tightly cropped to their exact
+            // vertical extent (`32`, `64`, `96` px, never escalated to `128`/`256`
+            // full tiles) and match baseline wire length exactly.
+            for (idx, max_h) in [(1usize, 32u32), (2, 64), (3, 96)] {
+                assert!(
+                    !scr_mt[idx].0.dirty_tiles.is_empty()
+                        && scr_mt[idx].0.dirty_tiles.iter().all(|r| r.h <= max_h),
+                    "{format:?}: banner step {} lost tight crop: {:?}",
+                    idx + 1,
+                    scr_mt[idx].0.dirty_tiles
+                );
+                assert_eq!(
+                    scr_mt[idx].0,
+                    plain_mt[idx].0,
+                    "{format:?}: banner step {} rects diverged from baseline",
+                    idx + 1
+                );
+                assert_eq!(
+                    scr_mt[idx].1,
+                    plain_mt[idx].1,
+                    "{format:?}: banner step {} wire bytes diverged from baseline",
+                    idx + 1
+                );
+            }
+
+            // Step 5: `!was_valid` 100%-strip redraw recovered `band_valid == n_qy`.
+            assert_eq!(
+                scr_mt[4].2, n_qy,
+                "{format:?}: !was_valid full redraw did not recover all bands"
+            );
+            // Step 6: clean follow-up emitted 0 dirty tiles with valid bands.
+            assert!(scr_mt[5].0.dirty_tiles.is_empty());
+            assert_eq!(scr_mt[5].2, n_qy);
+
+            // Step 7: horizontal scroll emitted a non-empty CopyRect and did
+            // NOT falsely full-overwrite scrolled interior columns.
+            assert!(
+                !scr_mt[6].0.copy_rects.is_empty(),
+                "{format:?}: expected horizontal CopyRect on step 7"
+            );
+            assert_eq!(
+                scr_mt[6].0, plain_mt[6].0,
+                "{format:?}: horizontal scroll dirty_tiles diverged from baseline"
+            );
+
+            // Every step must match `enable_screening = false` decoded pixels.
+            for (i, (s, p)) in scr_mt.iter().zip(plain_mt.iter()).enumerate() {
+                assert_eq!(
+                    s.3,
+                    p.3,
+                    "{format:?}: step {} decoded pixels diverged from baseline",
+                    i + 1
+                );
+            }
+
+            // 1T vs MT bit-exact parity (outside Miri where comp_mt is 1T).
+            if !cfg!(miri) {
+                let scr_1t = run_seq(true, &mut comp_1t);
+                assert_eq!(scr_mt, scr_1t, "{format:?}: 1T vs MT parity mismatch");
+            }
+        }
     }
 
     #[test]

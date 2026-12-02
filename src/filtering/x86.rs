@@ -331,7 +331,7 @@ macro_rules! impl_finish_active_row_band_aes {
                 if full_count == n_qx {
                     // SAFETY: Bounds validated above; every hasher slot is initialized.
                     unsafe {
-                        x86_aes::copy_and_absorb_band_rows::<HAS_ALPHA>(
+                        x86_aes::copy_and_absorb_band_rows::<HAS_ALPHA, false>(
                             key,
                             src_base,
                             ctx.shadow.base,
@@ -367,12 +367,15 @@ macro_rules! impl_finish_active_row_band_aes {
                     let x_bytes = x * 4;
                     if bbox.full {
                         // SAFETY: `bbox.full` guarantees `slot_h` was initialized and
-                        // transitioned to `CopyAndAbsorb` on an earlier row.
+                        // transitioned to `CopyAndAbsorb` on an earlier row; `src_row_base`
+                        // and `sh_row_base` are valid for `width * 4` bytes on row `y`.
                         let h = unsafe { slot_h.assume_init_mut() };
+                        // SAFETY: Caller verified AES-NI support and exclusive row bounds.
                         unsafe {
                             x86_aes::x86_absorb_one_hasher_row!(
                                 HAS_ALPHA,
                                 true,
+                                false,
                                 h,
                                 src_row_base.add(x_bytes),
                                 sh_row_base.add(x_bytes),
@@ -399,9 +402,11 @@ macro_rules! impl_finish_active_row_band_aes {
                             // SAFETY: Non-`Skip` guarantees `slot_h` is initialized;
                             // `sh_row_base + x_bytes` is L1d-hot from the diff above.
                             let h = unsafe { slot_h.assume_init_mut() };
+                            // SAFETY: Caller verified AES-NI support and exclusive row bounds.
                             unsafe {
                                 x86_aes::x86_absorb_one_hasher_row!(
                                     HAS_ALPHA,
+                                    false,
                                     false,
                                     h,
                                     sh_row_base.cast_const().add(x_bytes),
@@ -3445,7 +3450,7 @@ mod avx512 {
             if full_count == n_qx {
                 // SAFETY: Bounds validated above; every hasher slot is initialized.
                 unsafe {
-                    x86_vaes::copy_and_absorb_band_rows::<HAS_ALPHA>(
+                    x86_vaes::copy_and_absorb_band_rows::<HAS_ALPHA, false>(
                         key,
                         src_base,
                         ctx.shadow.base,
@@ -3482,10 +3487,12 @@ mod avx512 {
                     // SAFETY: `bbox.full` guarantees `slot_h` was initialized and
                     // transitioned to `CopyAndAbsorb` on an earlier row.
                     let h = unsafe { slot_h.assume_init_mut() };
+                    // SAFETY: Caller verified VAES support and exclusive row bounds.
                     unsafe {
                         x86_vaes::x86_vaes_absorb_one_hasher_row!(
                             HAS_ALPHA,
                             true,
+                            false,
                             h,
                             src_row_base.add(x_bytes),
                             sh_row_base.add(x_bytes),
@@ -3512,9 +3519,11 @@ mod avx512 {
                         // SAFETY: Non-`Skip` guarantees `slot_h` is initialized;
                         // `sh_row_base + x_bytes` is L1d-hot from the diff above.
                         let h = unsafe { slot_h.assume_init_mut() };
+                        // SAFETY: Caller verified VAES support and exclusive row bounds.
                         unsafe {
                             x86_vaes::x86_vaes_absorb_one_hasher_row!(
                                 HAS_ALPHA,
+                                false,
                                 false,
                                 h,
                                 sh_row_base.cast_const().add(x_bytes),
@@ -9399,7 +9408,7 @@ macro_rules! define_tier_wrappers {
                 band_y1: usize,
                 hints: &crate::filtering::scroll::FrameHints,
                 out: &mut Vec<CopyRect>,
-            ) -> u64 {
+            ) -> crate::filtering::scroll::BandActivityMasks {
                 // SAFETY: Caller verified CPU feature support and band bounds invariants.
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
@@ -10892,7 +10901,7 @@ impl X86Tier {
         band_y1: usize,
         hints: &super::scroll::FrameHints,
         out: &mut Vec<CopyRect>,
-    ) -> u64 {
+    ) -> super::scroll::BandActivityMasks {
         // SAFETY: Each arm's tier witness verifies required CPU features, and
         // caller upholds band and buffer bounds invariants.
         unsafe {
