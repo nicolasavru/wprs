@@ -1,0 +1,118 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! XDG toplevel and popup request handlers.
+
+use crate::client::Role;
+use crate::client::WprsClientState;
+use crate::prelude::*;
+use crate::serialization::xdg_shell;
+use crate::serialization::xdg_shell::PopupRequest;
+use crate::serialization::xdg_shell::PopupRequestPayload;
+use crate::serialization::xdg_shell::ToplevelRequest;
+use crate::serialization::xdg_shell::ToplevelRequestPayload;
+
+impl WprsClientState {
+    #[instrument(skip(self), level = "debug")]
+    pub(super) fn handle_toplevel(&mut self, request: ToplevelRequest) -> Result<()> {
+        if matches!(request.payload, ToplevelRequestPayload::Destroyed) {
+            // TODO(https://github.com/wayland-transpositor/wprs/pull/114):
+            // remove this workaround once sctk allows destroying `Window`
+            // without destroying its underlying `WlSurface`. Do not drop
+            // `surface.role` before `handle_surface_destroy`: child
+            // `wl_subsurface`s must be destroyed before the parent `wl_surface`.
+            self.handle_surface_destroy(request.client, request.surface);
+            return Ok(());
+        }
+
+        let primary_seat = matches!(
+            request.payload,
+            ToplevelRequestPayload::ShowWindowMenu { .. }
+        )
+        .then(|| self.primary_seat())
+        .flatten();
+
+        let Some(client) = self.remote_display.clients.get_mut(&request.client) else {
+            return Ok(());
+        };
+        // TODO: these properties aren't in the double-buffered state in
+        // smithay, but still only take affect on commit. That seems wrong. In
+        // the meantime though, we can get these before the initial commit.
+        let Ok(surface) = client.surface(&request.surface) else {
+            warn!("received request for unknown surface");
+            return Ok(());
+        };
+
+        if let Some(Role::XdgToplevel(toplevel)) = &surface.role {
+            match request.payload {
+                ToplevelRequestPayload::Destroyed => unreachable!(),
+                ToplevelRequestPayload::SetMaximized => {
+                    toplevel.local_window.set_maximized();
+                },
+                ToplevelRequestPayload::UnsetMaximized => {
+                    toplevel.local_window.unset_maximized();
+                },
+                ToplevelRequestPayload::SetFullscreen(output_id) => {
+                    let output =
+                        output_id.and_then(|id| crate::client::find_output(&self.output_state, id));
+                    toplevel.local_window.set_fullscreen(output.as_ref());
+                },
+                ToplevelRequestPayload::UnsetFullscreen => {
+                    toplevel.local_window.unset_fullscreen();
+                },
+                ToplevelRequestPayload::SetMinimized => {
+                    toplevel.local_window.set_minimized();
+                },
+                ToplevelRequestPayload::Move(xdg_shell::Move { serial }) => {
+                    toplevel
+                        .local_window
+                        .xdg_toplevel()
+                        ._move(&self.seat_state.seats().next().location(loc!())?, serial);
+                },
+                ToplevelRequestPayload::Resize(xdg_shell::Resize { serial, edge }) => {
+                    toplevel.local_window.xdg_toplevel().resize(
+                        &self.seat_state.seats().next().location(loc!())?,
+                        serial,
+                        // The error type is (). :(
+                        edge.try_into()
+                            .map_err(|_| anyhow!("invalid edge"))
+                            .location(loc!())?,
+                    );
+                },
+                ToplevelRequestPayload::ShowWindowMenu { serial, location } => {
+                    let seat = primary_seat.location(loc!())?;
+                    toplevel
+                        .local_window
+                        .show_window_menu(&seat, serial, (location.x, location.y));
+                },
+            }
+        }
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(super) fn handle_popup(&mut self, request: PopupRequest) -> Result<()> {
+        match request.payload {
+            PopupRequestPayload::Destroyed => {
+                // TODO(https://github.com/wayland-transpositor/wprs/pull/114):
+                // remove this workaround once sctk allows destroying `Popup`
+                // without destroying its underlying `WlSurface`. Do not drop
+                // `surface.role` before `handle_surface_destroy`: child
+                // `wl_subsurface`s must be destroyed before the parent `wl_surface`.
+                self.handle_surface_destroy(request.client, request.surface);
+            },
+        }
+        Ok(())
+    }
+}

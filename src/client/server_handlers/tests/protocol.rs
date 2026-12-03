@@ -1,0 +1,712 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! XDG shell, subsurface z-order, buffer delta, and cursor protocol tests.
+
+use smithay_client_toolkit::reexports::client::Proxy;
+use smithay_client_toolkit::shell::WaylandSurface;
+
+use super::ClientDndHarness;
+use super::HostXdgReq;
+use super::make_client_surface_state;
+use crate::filtering;
+use crate::serialization::ClientId;
+use crate::serialization::CompressionMode;
+use crate::serialization::Event;
+use crate::serialization::RecvType;
+use crate::serialization::Request;
+use crate::serialization::framing::CompressedTileStream;
+use crate::serialization::wayland;
+use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::CursorImage;
+use crate::serialization::wayland::CursorImageStatus;
+use crate::serialization::wayland::SurfaceRequest;
+use crate::serialization::wayland::SurfaceRequestPayload;
+use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::xdg_shell;
+use crate::serialization::xdg_shell::ToplevelRequest;
+use crate::serialization::xdg_shell::ToplevelRequestPayload;
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_popup_grab_ordering_skip_without_serial_and_done_wire() {
+    let mut h = ClientDndHarness::new();
+    let client_id = ClientId(1);
+    let parent_id = WlSurfaceId(100);
+    let popup_grab_id = WlSurfaceId(101);
+    let popup_nograb_id = WlSurfaceId(102);
+
+    // Create parent toplevel first.
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: parent_id,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                parent_id,
+                Some(wayland::Role::XdgToplevel(Default::default())),
+            )),
+        })));
+    h.sync();
+    h.host.xdg_reqs.clear();
+    h.drain_events();
+
+    let positioner = xdg_shell::XdgPositioner {
+        width: 120,
+        height: 80,
+        anchor_rect: crate::serialization::geometry::Rectangle::new(10, 10, 1, 1),
+        anchor_edges: 5, // TopLeft
+        gravity: 8,      // BottomRight
+        constraint_adjustment: 0,
+        offset: (0, 0).into(),
+        reactive: false,
+        parent_size: None,
+        parent_configure: None,
+    };
+
+    // 1. Popup with `grab_serial: Some(4242)` must issue `xdg_popup.grab`
+    //    BEFORE its initial `wl_surface.commit()`.
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: popup_grab_id,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                popup_grab_id,
+                Some(wayland::Role::XdgPopup(xdg_shell::XdgPopupState {
+                    parent_surface_id: parent_id,
+                    positioner,
+                    grab_serial: Some(4242),
+                    reposition_token: None,
+                })),
+            )),
+        })));
+    h.sync();
+
+    let grab_proto_id = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&popup_grab_id)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.xdg_reqs,
+        vec![
+            HostXdgReq::PopupGrab {
+                surface_id: grab_proto_id,
+                serial: 4242,
+            },
+            HostXdgReq::SurfaceCommit {
+                surface_id: grab_proto_id,
+            },
+        ]
+    );
+
+    // Host rejects or dismisses the grab -> `wprsc` emits `PopupEvent::Done`.
+    h.host.xdg_popups[&grab_proto_id].popup_done();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::Popup(xdg_shell::PopupEvent::Done(popup_grab_id))]
+    );
+
+    // 2. Popup with `grab_serial: None` commits without calling `grab`.
+    h.host.xdg_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: popup_nograb_id,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                popup_nograb_id,
+                Some(wayland::Role::XdgPopup(xdg_shell::XdgPopupState {
+                    parent_surface_id: parent_id,
+                    positioner,
+                    grab_serial: None,
+                    reposition_token: None,
+                })),
+            )),
+        })));
+    h.sync();
+
+    let nograb_proto_id = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&popup_nograb_id)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.xdg_reqs,
+        vec![HostXdgReq::SurfaceCommit {
+            surface_id: nograb_proto_id,
+        }]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_subsurface_z_order_above_below_parent_and_nested_wire() {
+    let mut h = ClientDndHarness::new();
+    let client_id = ClientId(1);
+    let p = WlSurfaceId(200);
+    let c1 = WlSurfaceId(201);
+    let c2 = WlSurfaceId(202);
+    let c3 = WlSurfaceId(203);
+    let gc = WlSurfaceId(204);
+    let sp = |id, x, y| wayland::SubsurfacePosition {
+        id,
+        position: (x, y).into(),
+    };
+
+    let proto_id_of = |h: &mut ClientDndHarness, sid: WlSurfaceId| {
+        h.client
+            .remote_display
+            .client(&client_id)
+            .surfaces
+            .get(&sid)
+            .unwrap()
+            .wl_surface()
+            .id()
+            .protocol_id()
+    };
+
+    // 1. Initial commit places `c2` and `c1` below `p` and `c3` above `p`:
+    //    bottom-to-top `[c2, c1, p, c3]`.
+    let mut p_state = make_client_surface_state(
+        client_id,
+        p,
+        Some(wayland::Role::XdgToplevel(Default::default())),
+    );
+    p_state.z_ordered_children = vec![sp(c2, 30, 40), sp(c1, 10, 20), sp(p, 0, 0), sp(c3, 50, 60)];
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: p,
+            payload: SurfaceRequestPayload::Commit(p_state),
+        })));
+    h.sync();
+
+    let p_proto = proto_id_of(&mut h, p);
+    let c1_proto = proto_id_of(&mut h, c1);
+    let c2_proto = proto_id_of(&mut h, c2);
+    let c3_proto = proto_id_of(&mut h, c3);
+    assert_eq!(
+        h.host.subsurface_stacks[&p_proto],
+        vec![c2_proto, c1_proto, p_proto, c3_proto]
+    );
+    assert!(h.host.xdg_reqs.contains(&HostXdgReq::SubsurfacePlaceBelow {
+        surface_id: c1_proto,
+        sibling_id: p_proto,
+    }));
+    assert!(h.host.xdg_reqs.contains(&HostXdgReq::SubsurfacePlaceBelow {
+        surface_id: c2_proto,
+        sibling_id: c1_proto,
+    }));
+    assert_eq!(h.host.subsurface_positions[&c1_proto], (10, 20));
+    assert_eq!(h.host.subsurface_positions[&c2_proto], (30, 40));
+    assert_eq!(h.host.subsurface_positions[&c3_proto], (50, 60));
+
+    // 2. Nested grandchild `gc` below `c1` updates `c1`'s stack without
+    //    altering `p`'s direct stack.
+    h.host.xdg_reqs.clear();
+    let mut c1_state = make_client_surface_state(
+        client_id,
+        c1,
+        Some(wayland::Role::SubSurface(wayland::SubSurfaceState {
+            parent: p,
+            location: (10, 20).into(),
+            sync: true,
+        })),
+    );
+    c1_state.z_ordered_children = vec![sp(gc, 7, 8), sp(c1, 0, 0)];
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: c1,
+            payload: SurfaceRequestPayload::Commit(c1_state),
+        })));
+    h.sync();
+
+    let gc_proto = proto_id_of(&mut h, gc);
+    assert_eq!(
+        h.host.subsurface_stacks[&c1_proto],
+        vec![gc_proto, c1_proto]
+    );
+    assert_eq!(
+        h.host.subsurface_stacks[&p_proto],
+        vec![c2_proto, c1_proto, p_proto, c3_proto]
+    );
+
+    // 3. Reorder `p`'s children across `p` to `[c3, p, c2, c1]`.
+    h.host.xdg_reqs.clear();
+    let mut p_state2 = make_client_surface_state(
+        client_id,
+        p,
+        Some(wayland::Role::XdgToplevel(Default::default())),
+    );
+    p_state2.z_ordered_children = vec![sp(c3, 50, 60), sp(p, 0, 0), sp(c2, 30, 40), sp(c1, 10, 20)];
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: p,
+            payload: SurfaceRequestPayload::Commit(p_state2.clone()),
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.subsurface_stacks[&p_proto],
+        vec![c3_proto, p_proto, c2_proto, c1_proto]
+    );
+
+    // 4. Re-committing unchanged order sends zero place_above/place_below requests.
+    h.host.xdg_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: p,
+            payload: SurfaceRequestPayload::Commit(p_state2),
+        })));
+    h.sync();
+    assert!(!h.host.xdg_reqs.iter().any(|r| matches!(
+        r,
+        HostXdgReq::SubsurfacePlaceAbove { .. } | HostXdgReq::SubsurfacePlaceBelow { .. }
+    )));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_toplevel_show_window_menu_wire() {
+    let mut h = ClientDndHarness::new();
+    let client_id = ClientId(1);
+    let tl_id = WlSurfaceId(300);
+
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: tl_id,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                tl_id,
+                Some(wayland::Role::XdgToplevel(Default::default())),
+            )),
+        })));
+    h.sync();
+    h.host.xdg_reqs.clear();
+
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            client: client_id,
+            surface: tl_id,
+            payload: ToplevelRequestPayload::ShowWindowMenu {
+                serial: 777,
+                location: (120, 45).into(),
+            },
+        })));
+    h.sync();
+
+    let tl_proto = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&tl_id)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.xdg_reqs,
+        vec![HostXdgReq::ToplevelShowWindowMenu {
+            surface_id: tl_proto,
+            serial: 777,
+            x: 120,
+            y: 45,
+        }]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
+    use std::num::NonZeroUsize;
+
+    use crate::buffer_pointer::BufferPointer;
+    use crate::serialization::geometry::Point;
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::wayland::BufferMetadata;
+    use crate::sharding_compression::ShardingCompressor;
+
+    let send_full_buffer = |h: &mut ClientDndHarness,
+                            client_id: ClientId,
+                            surface_id: WlSurfaceId,
+                            fill: u8,
+                            delta: Option<Point<i32>>| {
+        let meta = BufferMetadata {
+            width: 4,
+            height: 4,
+            stride: 16,
+            format: BufferFormat::Argb8888,
+        };
+        let pixels = [fill; 64];
+        let ptr = pixels.as_ptr();
+        // SAFETY: `pixels` stays alive for the duration of `filter_and_compress_full_streaming`.
+        let bp = unsafe { BufferPointer::new(&ptr, pixels.len()) };
+        let mut compressor = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+        let mut streams = Vec::new();
+        filtering::filter_and_compress_full_streaming(
+            bp,
+            client_id,
+            surface_id,
+            meta,
+            CompressionMode::Lossless,
+            None,
+            None,
+            &mut compressor,
+            |stream| streams.push(stream),
+        );
+        for stream in streams {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            for tile in stream.tiles {
+                tx.send(Ok(tile)).unwrap();
+            }
+            drop(tx);
+            h.client
+                .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                    header: stream.header,
+                    tiles: rx,
+                }));
+            h.client.drain_pending_decode();
+        }
+        let mut st = make_client_surface_state(client_id, surface_id, None);
+        st.buffer = Some(BufferAssignment::New(meta));
+        st.buffer_delta = delta;
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: surface_id,
+                payload: SurfaceRequestPayload::Commit(st),
+            })));
+        h.sync();
+    };
+
+    // 1. Host with `wl_compositor` v5 uses `attach(buf, 0, 0)` + `wl_surface.offset(dx, dy)`
+    //    and does not replay the delta on subsequent delta-less commits.
+    let (mut h5, _) = ClientDndHarness::new_with_compositor_version(5);
+    let client_id = ClientId(1);
+    let sid = WlSurfaceId(400);
+    send_full_buffer(&mut h5, client_id, sid, 0x11, Some((-12, 7).into()));
+    let proto_v5 = h5
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&sid)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h5.host.xdg_reqs,
+        vec![
+            HostXdgReq::SurfaceAttach {
+                surface_id: proto_v5,
+                has_buffer: true,
+                x: 0,
+                y: 0,
+            },
+            HostXdgReq::SurfaceOffset {
+                surface_id: proto_v5,
+                x: -12,
+                y: 7,
+            },
+            HostXdgReq::SurfaceCommit {
+                surface_id: proto_v5,
+            },
+        ]
+    );
+
+    // Delta-less next commit emits no `SurfaceOffset`.
+    h5.fire_frame_callbacks();
+    h5.host.xdg_reqs.clear();
+    send_full_buffer(&mut h5, client_id, sid, 0x22, None);
+    assert_eq!(
+        h5.host.xdg_reqs,
+        vec![
+            HostXdgReq::SurfaceAttach {
+                surface_id: proto_v5,
+                has_buffer: true,
+                x: 0,
+                y: 0,
+            },
+            HostXdgReq::SurfaceCommit {
+                surface_id: proto_v5,
+            },
+        ]
+    );
+
+    // Commits arriving while throttled accumulate relative deltas and apply
+    // them once on the next frame callback commit.
+    h5.host.xdg_reqs.clear();
+    for delta in [(-3, 2), (-5, 4)] {
+        let mut throttled = make_client_surface_state(client_id, sid, None);
+        throttled.buffer_delta = Some(delta.into());
+        h5.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: sid,
+                payload: SurfaceRequestPayload::Commit(throttled),
+            })));
+    }
+    h5.sync();
+    assert!(h5.host.xdg_reqs.is_empty());
+
+    h5.fire_frame_callbacks();
+    assert_eq!(
+        h5.host.xdg_reqs,
+        vec![
+            HostXdgReq::SurfaceOffset {
+                surface_id: proto_v5,
+                x: -8,
+                y: 6,
+            },
+            HostXdgReq::SurfaceCommit {
+                surface_id: proto_v5,
+            },
+        ]
+    );
+
+    // Bufferless offset-only commit on v5 still emits `wl_surface.offset`.
+    h5.host.xdg_reqs.clear();
+    let mut offset_only = make_client_surface_state(client_id, sid, None);
+    offset_only.buffer_delta = Some((5, -2).into());
+    h5.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid,
+            payload: SurfaceRequestPayload::Commit(offset_only),
+        })));
+    h5.sync();
+    assert_eq!(
+        h5.host.xdg_reqs,
+        vec![
+            HostXdgReq::SurfaceOffset {
+                surface_id: proto_v5,
+                x: 5,
+                y: -2,
+            },
+            HostXdgReq::SurfaceCommit {
+                surface_id: proto_v5,
+            },
+        ]
+    );
+
+    // 2. Host with `wl_compositor` v4 passes `(dx, dy)` via `wl_surface.attach`
+    //    and never sends `wl_surface.offset`.
+    let (mut h4, _) = ClientDndHarness::new_with_compositor_version(4);
+    send_full_buffer(&mut h4, client_id, sid, 0x33, Some((-8, 3).into()));
+    let proto_v4 = h4
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&sid)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h4.host.xdg_reqs,
+        vec![
+            HostXdgReq::SurfaceAttach {
+                surface_id: proto_v4,
+                has_buffer: true,
+                x: -8,
+                y: 3,
+            },
+            HostXdgReq::SurfaceCommit {
+                surface_id: proto_v4,
+            },
+        ]
+    );
+
+    h4.fire_frame_callbacks();
+    h4.host.xdg_reqs.clear();
+    send_full_buffer(&mut h4, client_id, sid, 0x44, None);
+    assert_eq!(
+        h4.host.xdg_reqs,
+        vec![
+            HostXdgReq::SurfaceAttach {
+                surface_id: proto_v4,
+                has_buffer: true,
+                x: 0,
+                y: 0,
+            },
+            HostXdgReq::SurfaceCommit {
+                surface_id: proto_v4,
+            },
+        ]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_toplevel_set_fullscreen_output_and_unset_wire() {
+    let (mut h, outputs_by_name) = ClientDndHarness::new_with_compositor_version(5);
+    let out1_id = outputs_by_name["OUT-1"];
+    let out2_id = outputs_by_name["OUT-2"];
+    let client_id = ClientId(1);
+    let tl_id = WlSurfaceId(500);
+
+    // 1. Pre-commit fullscreen on OUT-2 resolves to host output tag 2 in `set_role`.
+    let init_tl = xdg_shell::XdgToplevelState {
+        fullscreen: Some(xdg_shell::FullscreenState::Set(Some(out2_id))),
+        ..Default::default()
+    };
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: tl_id,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                tl_id,
+                Some(wayland::Role::XdgToplevel(init_tl)),
+            )),
+        })));
+    h.sync();
+
+    let tl_proto = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&tl_id)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.xdg_reqs,
+        vec![
+            HostXdgReq::ToplevelSetFullscreen {
+                surface_id: tl_proto,
+                output_tag: Some(2),
+            },
+            HostXdgReq::SurfaceCommit {
+                surface_id: tl_proto,
+            },
+        ]
+    );
+
+    // 2. Post-commit `SetFullscreen(Some(out1_id))`, `SetFullscreen(None)`,
+    //    unknown output fallback, and `UnsetFullscreen`.
+    h.host.xdg_reqs.clear();
+    for payload in [
+        ToplevelRequestPayload::SetFullscreen(Some(out1_id)),
+        ToplevelRequestPayload::SetFullscreen(None),
+        ToplevelRequestPayload::SetFullscreen(Some(999_999)),
+        ToplevelRequestPayload::UnsetFullscreen,
+    ] {
+        h.client
+            .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+                client: client_id,
+                surface: tl_id,
+                payload,
+            })));
+    }
+    h.sync();
+    assert_eq!(
+        h.host.xdg_reqs,
+        vec![
+            HostXdgReq::ToplevelSetFullscreen {
+                surface_id: tl_proto,
+                output_tag: Some(1),
+            },
+            HostXdgReq::ToplevelSetFullscreen {
+                surface_id: tl_proto,
+                output_tag: None,
+            },
+            HostXdgReq::ToplevelSetFullscreen {
+                surface_id: tl_proto,
+                output_tag: None,
+            },
+            HostXdgReq::ToplevelUnsetFullscreen {
+                surface_id: tl_proto,
+            },
+        ]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_stale_cursor_surface_cannot_revert_preempting_named_cursor() {
+    let mut h = ClientDndHarness::new();
+    let _surf = h.create_remote_surface(1, 10);
+
+    let named_cursor = CursorImage {
+        serial: 0,
+        seq: 2,
+        status: CursorImageStatus::Named("default".to_string()),
+    };
+    let stale_surface_cursor = CursorImage {
+        serial: 0,
+        seq: 1,
+        status: CursorImageStatus::Surface {
+            client_surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(10),
+            },
+            hotspot: (3, 4).into(),
+        },
+    };
+    let newer_surface_cursor = CursorImage {
+        serial: 0,
+        seq: 3,
+        status: CursorImageStatus::Surface {
+            client_surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(10),
+            },
+            hotspot: (5, 6).into(),
+        },
+    };
+
+    // Preempting High-priority Named cursor (seq 2) arrives before an
+    // older Normal-lane Surface cursor (seq 1).
+    h.client
+        .handle_request(RecvType::Object(Request::CursorImage(named_cursor.clone())));
+    assert_eq!(h.client.current_cursor_image, Some(named_cursor.clone()));
+
+    h.client
+        .handle_request(RecvType::Object(Request::CursorImage(stale_surface_cursor)));
+    assert_eq!(
+        h.client.current_cursor_image,
+        Some(named_cursor),
+        "stale Normal-lane CursorImage(Surface) must not revert newer High-priority cursor"
+    );
+
+    // Newer Surface cursor (seq 3) applies normally.
+    h.client
+        .handle_request(RecvType::Object(Request::CursorImage(
+            newer_surface_cursor.clone(),
+        )));
+    assert_eq!(h.client.current_cursor_image, Some(newer_surface_cursor));
+}
