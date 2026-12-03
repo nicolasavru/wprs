@@ -1,0 +1,360 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+
+#[test]
+fn test_buffer_metadata_validate() {
+    let min_valid = BufferMetadata {
+        width: 1,
+        height: 1,
+        stride: 4,
+        format: BufferFormat::Argb8888,
+    };
+    assert_eq!(min_valid.validate().unwrap(), 1);
+
+    let valid = BufferMetadata {
+        width: 640,
+        height: 480,
+        stride: 640 * 4 + 16,
+        format: BufferFormat::Argb8888,
+    };
+    assert_eq!(valid.validate().unwrap(), 480 * (640 + 4));
+
+    // Exact `MAX_SHM_BUFFER_BYTES` (`i32::MAX - 63 == 0x7FFF_FFC0`) boundary
+    // with tight unpadded `stride == width * 4`.
+    let max_valid = BufferMetadata {
+        width: (i32::MAX - 63) / 4,
+        height: 1,
+        stride: i32::MAX - 63,
+        format: BufferFormat::Xrgb8888,
+    };
+    assert_eq!(
+        max_valid.validate().unwrap(),
+        ((i32::MAX - 63) as usize) / 4
+    );
+
+    let invalid_cases = [
+        // Non-positive dimensions.
+        (0, 480, 640 * 4),
+        (-1, 480, 640 * 4),
+        (640, 0, 640 * 4),
+        (640, -1, 640 * 4),
+        // Unaligned stride (`stride % 4 != 0`).
+        (10, 10, 42),
+        // Stride smaller than `width * 4` (including `<= 0`) or `width * 4` overflow.
+        (640, 480, 0),
+        (640, 480, -4),
+        (10, 10, 36),
+        (i32::MAX / 2 + 1, 1, i32::MAX - 63),
+        // Exceeds `i32::MAX - 63` (`0x7FFF_FFC0`) or overflows `height * stride`.
+        (1, 1, i32::MAX - 59),
+        (16384, 65536, 65536),
+    ];
+    for (width, height, stride) in invalid_cases {
+        let meta = BufferMetadata {
+            width,
+            height,
+            stride,
+            format: BufferFormat::Argb8888,
+        };
+        assert!(
+            meta.validate().is_err(),
+            "expected validate() error for ({width}, {height}, {stride})"
+        );
+    }
+}
+
+#[test]
+fn test_axis_scroll_from_sctk() {
+    // `wl_pointer` v8+: `value120` populated, deprecated `discrete == 0`.
+    for (value120, absolute, rel_dir, expected_dir) in [
+        (
+            120,
+            15.0,
+            Some(SctkAxisRelativeDirection::Identical),
+            AxisRelativeDirection::Identical,
+        ),
+        (
+            -120,
+            -15.0,
+            Some(SctkAxisRelativeDirection::Inverted),
+            AxisRelativeDirection::Inverted,
+        ),
+        (60, 7.5, None, AxisRelativeDirection::Identical),
+    ] {
+        let converted = AxisScroll::from(SctkAxisScroll {
+            absolute,
+            discrete: 0,
+            value120,
+            relative_direction: rel_dir,
+            stop: false,
+        });
+        assert_eq!(
+            converted,
+            AxisScroll {
+                absolute,
+                v120: value120,
+                relative_direction: expected_dir,
+                stop: false,
+            }
+        );
+    }
+
+    // `wl_pointer` v5-v7: `discrete` populated, `value120 == 0`.
+    for (discrete, expected_v120) in [
+        (1, 120),
+        (-2, -240),
+        (i32::MAX, i32::MAX),
+        (i32::MIN, i32::MIN),
+    ] {
+        let converted = AxisScroll::from(SctkAxisScroll {
+            absolute: 15.0,
+            discrete,
+            value120: 0,
+            relative_direction: None,
+            stop: false,
+        });
+        assert_eq!(
+            converted,
+            AxisScroll {
+                absolute: 15.0,
+                v120: expected_v120,
+                relative_direction: AxisRelativeDirection::Identical,
+                stop: false,
+            }
+        );
+    }
+
+    // Continuous touchpad scroll: `absolute != 0.0`, `discrete == 0`, `value120 == 0`.
+    let continuous = AxisScroll::from(SctkAxisScroll {
+        absolute: 12.25,
+        discrete: 0,
+        value120: 0,
+        relative_direction: Some(SctkAxisRelativeDirection::Inverted),
+        stop: true,
+    });
+    assert_eq!(
+        continuous,
+        AxisScroll {
+            absolute: 12.25,
+            v120: 0,
+            relative_direction: AxisRelativeDirection::Inverted,
+            stop: true,
+        }
+    );
+
+    // If both `value120` and `discrete` are non-zero, `value120` takes precedence.
+    let both = AxisScroll::from(SctkAxisScroll {
+        absolute: 7.5,
+        discrete: 1,
+        value120: 60,
+        relative_direction: None,
+        stop: false,
+    });
+    assert_eq!(both.v120, 60);
+
+    // Wire round-trip via `rkyv`.
+    let event = PointerEventKind::Axis {
+        horizontal: continuous,
+        vertical: AxisScroll {
+            absolute: -15.0,
+            v120: -120,
+            relative_direction: AxisRelativeDirection::Identical,
+            stop: false,
+        },
+        source: Some(AxisSource::Wheel),
+    };
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&event).unwrap();
+    let decoded = rkyv::from_bytes::<PointerEventKind, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, event);
+}
+
+#[test]
+fn test_dnd_wire_roundtrip() {
+    let requests = vec![
+        DataRequest::SourceRequest(DataSourceRequest::StartDrag(StartDrag {
+            source_id: 7,
+            source: SourceMetadata {
+                mime_types: vec!["text/plain".to_string(), "text/uri-list".to_string()],
+                dnd_actions: 0b111,
+            },
+            origin: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2),
+            },
+            icon: Some(ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(3),
+            }),
+            serial: 42,
+        })),
+        DataRequest::SourceRequest(DataSourceRequest::CancelDrag(7)),
+        DataRequest::SourceRequest(DataSourceRequest::SetSelection(
+            DataSource::Selection,
+            SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
+        )),
+        DataRequest::DestinationRequest(DataDestinationRequest::DnDAcceptMimeType {
+            offer_id: 9,
+            mime_type: Some("text/plain".to_string()),
+        }),
+        DataRequest::DestinationRequest(DataDestinationRequest::RequestDataTransfer {
+            target: DataTransferTarget::DnD(9),
+            mime_type: "text/plain".to_string(),
+            transfer_id: 11,
+        }),
+        DataRequest::DestinationRequest(DataDestinationRequest::DnDSetDestinationActions {
+            offer_id: 9,
+            dnd_actions: 0b11,
+            preferred_action: 0b10,
+        }),
+        DataRequest::DestinationRequest(DataDestinationRequest::DnDFinish { offer_id: 9 }),
+        DataRequest::DestinationRequest(DataDestinationRequest::DnDCancel { offer_id: 9 }),
+        DataRequest::TransferData(11, DataToTransfer::chunk(b"hel".to_vec(), false)),
+        DataRequest::TransferData(11, DataToTransfer::final_chunk(b"lo".to_vec())),
+        DataRequest::TransferData(11, DataToTransfer::empty_eof()),
+    ];
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&requests).unwrap();
+    let decoded = rkyv::from_bytes::<Vec<DataRequest>, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, requests);
+
+    let events = vec![
+        DataEvent::SourceEvent(DataSourceEvent::DnDMimeTypeAcceptedByDestination {
+            source_id: 7,
+            mime_type: Some("text/plain".to_string()),
+        }),
+        DataEvent::SourceEvent(DataSourceEvent::MimeTypeSendRequestedByDestination {
+            target: DataTransferTarget::DnD(7),
+            mime_type: "text/plain".to_string(),
+            transfer_id: 12,
+        }),
+        DataEvent::SourceEvent(DataSourceEvent::DnDActionSelected {
+            source_id: 7,
+            action: 2,
+        }),
+        DataEvent::SourceEvent(DataSourceEvent::DnDDropPerformed { source_id: 7 }),
+        DataEvent::SourceEvent(DataSourceEvent::DnDFinished { source_id: 7 }),
+        DataEvent::SourceEvent(DataSourceEvent::DnDCancelled { source_id: 7 }),
+        DataEvent::DestinationEvent(DataDestinationEvent::DnDEnter(DragEnter {
+            offer_id: 9,
+            serial: 99,
+            surface: WlSurfaceId(4),
+            loc: (12.5, 34.25).into(),
+            source_actions: 0b111,
+            selected_action: 0b100,
+            mime_types: vec!["text/uri-list".to_string()],
+        })),
+        DataEvent::DestinationEvent(DataDestinationEvent::DnDMotion {
+            offer_id: 9,
+            loc: (20.0, 40.0).into(),
+        }),
+        DataEvent::DestinationEvent(DataDestinationEvent::DnDSourceActions {
+            offer_id: 9,
+            actions: 0b11,
+        }),
+        DataEvent::DestinationEvent(DataDestinationEvent::DnDActionSelected {
+            offer_id: 9,
+            action: 0b10,
+        }),
+        DataEvent::DestinationEvent(DataDestinationEvent::DnDDrop { offer_id: 9 }),
+        DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id: 9 }),
+        DataEvent::DestinationEvent(DataDestinationEvent::SelectionSet(
+            DataSource::Primary,
+            SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
+        )),
+        DataEvent::TransferData(12, DataToTransfer::chunk(b"wor".to_vec(), false)),
+        DataEvent::TransferData(12, DataToTransfer::final_chunk(b"ld".to_vec())),
+        DataEvent::TransferData(12, DataToTransfer::empty_eof()),
+    ];
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&events).unwrap();
+    let decoded = rkyv::from_bytes::<Vec<DataEvent>, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, events);
+}
+
+#[test]
+fn test_output_info_wire_roundtrip() {
+    let with_xdg = OutputInfo {
+        id: 42,
+        model: "U2720Q".to_string(),
+        make: "Dell".to_string(),
+        location: (0, 0).into(),
+        physical_size: (600, 340).into(),
+        subpixel: Subpixel::HorizontalRgb,
+        transform: Transform::Normal,
+        scale_factor: 2,
+        mode: Mode {
+            dimensions: (3840, 2160).into(),
+            refresh_rate: 60000,
+            current: true,
+            preferred: true,
+        },
+        logical_position: Some((1920, 0).into()),
+        logical_size: Some((2560, 1440).into()),
+        name: Some("DP-1".to_string()),
+        description: Some("Dell U2720Q".to_string()),
+    };
+    let without_xdg = OutputInfo {
+        id: 43,
+        logical_position: None,
+        logical_size: None,
+        ..with_xdg.clone()
+    };
+
+    let events = vec![
+        OutputEvent::New(with_xdg),
+        OutputEvent::Update(without_xdg.clone()),
+        OutputEvent::Destroy(without_xdg),
+    ];
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&events).unwrap();
+    let decoded = rkyv::from_bytes::<Vec<OutputEvent>, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, events);
+}
+
+#[test]
+fn test_keyboard_modifiers_wire_roundtrip() {
+    let raw = SctkRawModifiers {
+        depressed: 0x05,
+        latched: 0x02,
+        locked: 0x12,
+    };
+    let event = KeyboardEvent::Modifiers {
+        serial: 77,
+        raw_modifiers: raw.into(),
+        layout_index: 2,
+    };
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&event).unwrap();
+    let decoded = rkyv::from_bytes::<KeyboardEvent, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(
+        decoded,
+        KeyboardEvent::Modifiers {
+            serial: 77,
+            raw_modifiers: RawModifiers {
+                depressed: 0x05,
+                latched: 0x02,
+                locked: 0x12,
+            },
+            layout_index: 2,
+        }
+    );
+}
+
+#[test]
+fn test_data_to_transfer_debug_redacts_by_default() {
+    let chunk = DataToTransfer::chunk(b"secret-clipboard".to_vec(), false);
+    let formatted = format!("{chunk:?}");
+    assert!(formatted.contains("<redacted>"), "{formatted}");
+    assert!(formatted.contains("len: 16"), "{formatted}");
+    assert!(formatted.contains("eof: false"), "{formatted}");
+    assert!(!formatted.contains("115"), "{formatted}");
+}

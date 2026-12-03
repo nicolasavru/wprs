@@ -1,0 +1,1933 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashSet;
+use std::ptr;
+
+use super::*;
+
+#[derive(Copy, Clone)]
+enum Backend {
+    Portable,
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    X86Aes,
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    X86Vaes,
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    Aarch64Aes,
+}
+
+impl Backend {
+    fn all_supported() -> Vec<Self> {
+        #[cfg(any(
+            all(target_arch = "x86_64", not(miri)),
+            all(target_arch = "aarch64", not(miri)),
+        ))]
+        {
+            let mut v = vec![Self::Portable];
+            #[cfg(target_arch = "x86_64")]
+            if has_hw_aes() {
+                v.push(Self::X86Aes);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if has_hw_vaes() {
+                v.push(Self::X86Vaes);
+            }
+            #[cfg(target_arch = "aarch64")]
+            if has_hw_aes() {
+                v.push(Self::Aarch64Aes);
+            }
+            v
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", not(miri)),
+            all(target_arch = "aarch64", not(miri)),
+        )))]
+        {
+            vec![Self::Portable]
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Portable => "portable",
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Self::X86Aes => "x86_aes",
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Self::X86Vaes => "x86_vaes",
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            Self::Aarch64Aes => "aarch64_aes",
+        }
+    }
+
+    unsafe fn overwrite_and_hash_band<const HAS_ALPHA: bool>(
+        self,
+        key: &TileHashKey,
+        src_base: *const u8,
+        shadow_base: *mut u8,
+        stride: usize,
+        width: usize,
+        y0: usize,
+        y1: usize,
+        slot_base: usize,
+        scans: &SlotScans,
+    ) {
+        let ch = y1 - y0;
+        let n_qx = width.div_ceil(SUBTILE_W);
+        let mut qx_hashers = vec![MaybeUninit::<RowTileHasher>::uninit(); n_qx];
+        let actions = vec![BandRowAction::CopyAndAbsorb; n_qx];
+        let use_hw_aes = !matches!(self, Self::Portable);
+        // SAFETY: Caller guarantees `src_base` readable over `[y0, y1)` and
+        // `shadow_base` exclusively writable and disjoint.
+        unsafe {
+            init_full_band_hashers::<HAS_ALPHA>(
+                key,
+                src_base.add(y0 * stride),
+                width,
+                ch,
+                use_hw_aes,
+                &mut qx_hashers,
+            );
+            match self {
+                Self::Portable => {
+                    portable::copy_and_absorb_band_rows::<HAS_ALPHA>(
+                        key,
+                        src_base,
+                        shadow_base,
+                        stride,
+                        width,
+                        y0,
+                        y1,
+                        &mut qx_hashers,
+                    );
+                    portable::finish_band_hashers(key, &actions, &qx_hashers, slot_base, scans);
+                },
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                Self::X86Aes => {
+                    x86_aes::copy_and_absorb_band_rows::<HAS_ALPHA, true>(
+                        key,
+                        src_base,
+                        shadow_base,
+                        stride,
+                        width,
+                        y0,
+                        y1,
+                        &mut qx_hashers,
+                    );
+                    x86_aes::finish_band_hashers(key, &actions, &qx_hashers, slot_base, scans);
+                },
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                Self::X86Vaes => {
+                    x86_vaes::copy_and_absorb_band_rows::<HAS_ALPHA, true>(
+                        key,
+                        src_base,
+                        shadow_base,
+                        stride,
+                        width,
+                        y0,
+                        y1,
+                        &mut qx_hashers,
+                    );
+                    x86_vaes::finish_band_hashers(key, &actions, &qx_hashers, slot_base, scans);
+                },
+                #[cfg(all(target_arch = "aarch64", not(miri)))]
+                Self::Aarch64Aes => {
+                    aarch64_aes::copy_and_absorb_band_rows::<HAS_ALPHA>(
+                        key,
+                        src_base,
+                        shadow_base,
+                        stride,
+                        width,
+                        y0,
+                        y1,
+                        &mut qx_hashers,
+                    );
+                    aarch64_aes::finish_band_hashers(key, &actions, &qx_hashers, slot_base, scans);
+                },
+            }
+        }
+    }
+
+    unsafe fn hash_shadow<const HAS_ALPHA: bool>(
+        self,
+        key: &TileHashKey,
+        base: *const u8,
+        stride: usize,
+        rect: TileRect,
+    ) -> TileHashResult {
+        match self {
+            Self::Portable => unsafe {
+                portable::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect)
+            },
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Self::X86Aes => unsafe { x86_aes::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect) },
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Self::X86Vaes => unsafe {
+                x86_vaes::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect)
+            },
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            Self::Aarch64Aes => unsafe {
+                aarch64_aes::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect)
+            },
+        }
+    }
+
+    unsafe fn copy_and_hash<const HAS_ALPHA: bool>(
+        self,
+        key: &TileHashKey,
+        src: BufferPointer<u8>,
+        shadow_base: *mut u8,
+        stride: usize,
+        rect: TileRect,
+        copy_from_ry: usize,
+    ) -> TileHashResult {
+        match self {
+            Self::Portable => unsafe {
+                portable::copy_and_hash_rect_to_shadow::<HAS_ALPHA>(
+                    key,
+                    src.ptr(),
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            },
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Self::X86Aes => unsafe {
+                x86_aes::copy_and_hash_rect_to_shadow::<HAS_ALPHA>(
+                    key,
+                    src.ptr(),
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            },
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Self::X86Vaes => unsafe {
+                x86_vaes::copy_and_hash_rect_to_shadow::<HAS_ALPHA>(
+                    key,
+                    src.ptr(),
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            },
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            Self::Aarch64Aes => unsafe {
+                aarch64_aes::copy_and_hash_rect_to_shadow::<HAS_ALPHA>(
+                    key,
+                    src.ptr(),
+                    shadow_base,
+                    stride,
+                    rect,
+                    copy_from_ry,
+                )
+            },
+        }
+    }
+
+    fn combine(self, key: &TileHashKey, w: u32, h: u32, quads: &[TileHash]) -> TileHash {
+        match self {
+            Self::Portable => portable::combine_quad_hashes(key, w, h, quads),
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Self::X86Aes => unsafe { x86_aes::combine_quad_hashes(key, w, h, quads) },
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Self::X86Vaes => unsafe { x86_vaes::combine_quad_hashes(key, w, h, quads) },
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            Self::Aarch64Aes => unsafe { aarch64_aes::combine_quad_hashes(key, w, h, quads) },
+        }
+    }
+}
+
+fn fill_pseudo_random(buf: &mut [u8], mut seed: u64) {
+    for chunk in buf.chunks_mut(8) {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let b = z.to_le_bytes();
+        chunk.copy_from_slice(&b[..chunk.len()]);
+    }
+}
+
+fn hamming_distance(a: TileHash, b: TileHash) -> u32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x ^ y).count_ones())
+        .sum()
+}
+
+fn check_rect_parity_case(
+    backend: Backend,
+    key: &TileHashKey,
+    tw: usize,
+    th: usize,
+    x0: usize,
+    y0: usize,
+    pad_px: usize,
+) {
+    let full_w = x0 + tw + pad_px;
+    let full_h = y0 + th + 2;
+    let stride_px = full_w;
+    let stride = stride_px * 4;
+    let byte_len = full_h * stride;
+
+    let mut src = vec![0u8; byte_len];
+    fill_pseudo_random(
+        &mut src,
+        (tw as u64) << 16 | (th as u64) << 4 | pad_px as u64,
+    );
+
+    let mut src_garbage_x = src.clone();
+    for px in src_garbage_x.as_chunks_mut::<4>().0 {
+        px[3] = px[3].wrapping_mul(37).wrapping_add(0xA5);
+    }
+
+    let rect = TileRect {
+        x: x0 as u32,
+        y: y0 as u32,
+        w: tw as u32,
+        h: th as u32,
+    };
+    let src_ptr = src.as_ptr();
+    let src_bp = unsafe { BufferPointer::new(&src_ptr, byte_len) };
+    let aos_bp = unsafe { src_bp.cast::<Vec4u8>() };
+
+    let x_ptr = src_garbage_x.as_ptr();
+    let x_bp = unsafe { BufferPointer::new(&x_ptr, byte_len) };
+    let x_aos_bp = unsafe { x_bp.cast::<Vec4u8>() };
+
+    // Xrgb8888 (`HAS_ALPHA = false`)
+    let h_shadow_xrgb = unsafe { backend.hash_shadow::<false>(key, src.as_ptr(), stride, rect) };
+    let h_ptr_xrgb =
+        unsafe { backend.hash_shadow::<false>(key, aos_bp.ptr().cast::<u8>(), stride, rect) };
+    let h_garbage_xrgb =
+        unsafe { backend.hash_shadow::<false>(key, x_aos_bp.ptr().cast::<u8>(), stride, rect) };
+    assert_eq!(
+        h_shadow_xrgb,
+        h_ptr_xrgb,
+        "{}: Xrgb shadow vs ptr mismatch on {tw}x{th}",
+        backend.name()
+    );
+    assert_eq!(
+        h_shadow_xrgb,
+        h_garbage_xrgb,
+        "{}: Xrgb garbage byte 3 changed hash on {tw}x{th}",
+        backend.name()
+    );
+
+    // Argb8888 (`HAS_ALPHA = true`)
+    let h_shadow_argb = unsafe { backend.hash_shadow::<true>(key, src.as_ptr(), stride, rect) };
+    let h_ptr_argb =
+        unsafe { backend.hash_shadow::<true>(key, aos_bp.ptr().cast::<u8>(), stride, rect) };
+    assert_eq!(
+        h_shadow_argb,
+        h_ptr_argb,
+        "{}: Argb shadow vs ptr mismatch on {tw}x{th}",
+        backend.name()
+    );
+
+    // Flip 1 alpha bit inside `rect`: Argb must change, Xrgb must not.
+    let mut src_alpha_flip = src.clone();
+    let mid_off = (y0 + th / 2) * stride + (x0 + tw / 2) * 4 + 3;
+    src_alpha_flip[mid_off] ^= 0x01;
+    let h_flip_xrgb =
+        unsafe { backend.hash_shadow::<false>(key, src_alpha_flip.as_ptr(), stride, rect) };
+    let h_flip_argb =
+        unsafe { backend.hash_shadow::<true>(key, src_alpha_flip.as_ptr(), stride, rect) };
+    assert_eq!(h_flip_xrgb, h_shadow_xrgb);
+    assert_ne!(
+        h_flip_argb.hash,
+        h_shadow_argb.hash,
+        "{}: Argb missed 1-bit alpha flip on {tw}x{th}",
+        backend.name()
+    );
+
+    // `copy_and_hash_rect_to_shadow` across `copy_from_ry = 0, th / 2, th`,
+    // writing into genuinely uninitialized spare capacity for rows `copy_from_ry..th`
+    // and verifying raw pixels are preserved verbatim in `shadow`.
+    for copy_from_ry in [0usize, th / 2, th] {
+        for (has_alpha, expected) in [(false, h_shadow_xrgb), (true, h_shadow_argb)] {
+            let mut shadow: Vec<u8> = Vec::with_capacity(byte_len);
+            let sh_ptr = shadow.as_mut_ptr();
+            // Initialize rows `0..copy_from_ry` of `rect` inside `shadow`.
+            for ry in 0..copy_from_ry {
+                let row_off = (y0 + ry) * stride + x0 * 4;
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        src.as_ptr().add(row_off),
+                        sh_ptr.add(row_off),
+                        tw * 4,
+                    );
+                }
+            }
+            let got = if has_alpha {
+                unsafe {
+                    backend.copy_and_hash::<true>(key, src_bp, sh_ptr, stride, rect, copy_from_ry)
+                }
+            } else {
+                unsafe {
+                    backend.copy_and_hash::<false>(key, x_bp, sh_ptr, stride, rect, copy_from_ry)
+                }
+            };
+            assert_eq!(
+                got,
+                expected,
+                "{}: copy_and_hash mismatch (has_alpha={has_alpha}, copy_from_ry={copy_from_ry}) on {tw}x{th}",
+                backend.name()
+            );
+
+            // Verify every copied row in `shadow` received exact raw bytes
+            // (including raw X bytes on `Xrgb8888`, never overwritten with `0xFF`).
+            let expected_raw_src = if has_alpha { &src } else { &src_garbage_x };
+            for ry in copy_from_ry..th {
+                let row_off = (y0 + ry) * stride + x0 * 4;
+                let mut actual_row = vec![0u8; tw * 4];
+                unsafe {
+                    ptr::copy_nonoverlapping(sh_ptr.add(row_off), actual_row.as_mut_ptr(), tw * 4);
+                }
+                assert_eq!(
+                    actual_row.as_slice(),
+                    &expected_raw_src[row_off..row_off + tw * 4],
+                    "{}: raw shadow bytes corrupted at ry={ry} on {tw}x{th}",
+                    backend.name()
+                );
+            }
+        }
+    }
+}
+
+fn check_solid_and_opaque_case(
+    backend: Backend,
+    key: &TileHashKey,
+    tw: usize,
+    th: usize,
+    x0: usize,
+    y0: usize,
+    pad_px: usize,
+) {
+    let full_w = x0 + tw + pad_px;
+    let full_h = y0 + th + 2;
+    let stride = full_w * 4;
+    let byte_len = full_h * stride;
+    let rect = TileRect {
+        x: x0 as u32,
+        y: y0 as u32,
+        w: tw as u32,
+        h: th as u32,
+    };
+    let verify_both = |buf: &[u8], has_alpha: bool, expected: RectScanMeta, label: &str| {
+        let bp_ptr = buf.as_ptr();
+        let bp = unsafe { BufferPointer::new(&bp_ptr, byte_len) };
+        let r_sh = if has_alpha {
+            unsafe { backend.hash_shadow::<true>(key, buf.as_ptr(), stride, rect) }
+        } else {
+            unsafe { backend.hash_shadow::<false>(key, buf.as_ptr(), stride, rect) }
+        };
+        assert_eq!(
+            r_sh.meta,
+            expected,
+            "{}: shadow meta mismatch ({label}) on {tw}x{th}",
+            backend.name()
+        );
+        for copy_from_ry in [0usize, th / 2, th] {
+            let mut shadow: Vec<u8> = Vec::with_capacity(byte_len);
+            let sh_ptr = shadow.as_mut_ptr();
+            for ry in 0..copy_from_ry {
+                let row_off = (y0 + ry) * stride + x0 * 4;
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        buf.as_ptr().add(row_off),
+                        sh_ptr.add(row_off),
+                        tw * 4,
+                    );
+                }
+            }
+            let r_cp = if has_alpha {
+                unsafe {
+                    backend.copy_and_hash::<true>(key, bp, sh_ptr, stride, rect, copy_from_ry)
+                }
+            } else {
+                unsafe {
+                    backend.copy_and_hash::<false>(key, bp, sh_ptr, stride, rect, copy_from_ry)
+                }
+            };
+            assert_eq!(
+                r_cp,
+                r_sh,
+                "{}: copy_and_hash mismatch ({label}, copy_from_ry={copy_from_ry}) on {tw}x{th}",
+                backend.name()
+            );
+        }
+    };
+
+    // 1. Solid Xrgb8888 with varying garbage byte 3 on every pixel ->
+    //    canonical Solid([b, g, r, 0xFF]), all_opaque = true.
+    let base_rgb = [0x24u8, 0x7A, 0xD1, 0xFF];
+    let mut buf = vec![0x99u8; byte_len];
+    for ry in 0..th {
+        for rx in 0..tw {
+            let off = (y0 + ry) * stride + (x0 + rx) * 4;
+            buf[off] = base_rgb[0];
+            buf[off + 1] = base_rgb[1];
+            buf[off + 2] = base_rgb[2];
+            buf[off + 3] = ((ry * 31 + rx * 17 + 5) & 0xFF) as u8;
+        }
+    }
+    verify_both(
+        &buf,
+        false,
+        RectScanMeta {
+            solid_px: Some(base_rgb),
+            all_opaque: true,
+        },
+        "xrgb_solid_garbage_x",
+    );
+
+    // 2. Solid opaque Argb8888 (`alpha = 0xFF`).
+    for ry in 0..th {
+        for rx in 0..tw {
+            let off = (y0 + ry) * stride + (x0 + rx) * 4;
+            buf[off..off + 4].copy_from_slice(&base_rgb);
+        }
+    }
+    verify_both(
+        &buf,
+        true,
+        RectScanMeta {
+            solid_px: Some(base_rgb),
+            all_opaque: true,
+        },
+        "argb_solid_opaque",
+    );
+
+    // 3. Solid translucent Argb8888 (`alpha = 0x80`): solid_px = Some, all_opaque = false.
+    let translucent = [0x24u8, 0x7A, 0xD1, 0x80];
+    for ry in 0..th {
+        for rx in 0..tw {
+            let off = (y0 + ry) * stride + (x0 + rx) * 4;
+            buf[off..off + 4].copy_from_slice(&translucent);
+        }
+    }
+    verify_both(
+        &buf,
+        true,
+        RectScanMeta {
+            solid_px: Some(translucent),
+            all_opaque: false,
+        },
+        "argb_solid_translucent",
+    );
+
+    // 4. Single-pixel perturbations at the 3 pre-probe coordinates PLUS
+    //    non-probe 4th pixels (verifying that matching `(0,0)`, `(tw/2,th/2)`,
+    //    and `(tw-1,th-1)` still detects a differing 4th pixel as non-solid /
+    //    non-opaque across both `copy_from_ry == 0` and overlap paths).
+    let mut positions = vec![(0, 0), (tw / 2, th / 2), (tw - 1, th - 1)];
+    for cand in [
+        (tw - 1, 0),
+        (0, th - 1),
+        (1.min(tw - 1), 0),
+        (0, 1.min(th - 1)),
+    ] {
+        if !positions.contains(&cand) {
+            positions.push(cand);
+        }
+    }
+    let is_single_px = tw == 1 && th == 1;
+    for (px_x, px_y) in positions {
+        // Reset to solid opaque.
+        for ry in 0..th {
+            for rx in 0..tw {
+                let off = (y0 + ry) * stride + (x0 + rx) * 4;
+                buf[off..off + 4].copy_from_slice(&base_rgb);
+            }
+        }
+        let diff_off = (y0 + px_y) * stride + (x0 + px_x) * 4;
+
+        // (a) Single-pixel RGB diff: non-solid (when >1 px), still all_opaque.
+        buf[diff_off + 1] ^= 0x01;
+        let expected_rgb_diff = RectScanMeta {
+            solid_px: is_single_px.then(|| [base_rgb[0], base_rgb[1] ^ 0x01, base_rgb[2], 0xFF]),
+            all_opaque: true,
+        };
+        verify_both(&buf, false, expected_rgb_diff, "xrgb_single_rgb_diff");
+        verify_both(&buf, true, expected_rgb_diff, "argb_single_rgb_diff");
+        buf[diff_off + 1] ^= 0x01;
+
+        // (b) Single-pixel alpha = 0xFE with identical RGB:
+        //     Xrgb still solid + opaque; Argb non-opaque (and non-solid when >1 px).
+        buf[diff_off + 3] = 0xFE;
+        verify_both(
+            &buf,
+            false,
+            RectScanMeta {
+                solid_px: Some(base_rgb),
+                all_opaque: true,
+            },
+            "xrgb_single_alpha_fe",
+        );
+        verify_both(
+            &buf,
+            true,
+            RectScanMeta {
+                solid_px: is_single_px.then(|| [base_rgb[0], base_rgb[1], base_rgb[2], 0xFE]),
+                all_opaque: false,
+            },
+            "argb_single_alpha_fe",
+        );
+        buf[diff_off + 3] = 0xFF;
+
+        // (c) Non-solid opaque probe points (`still_solid = false, still_opaque = true`)
+        //     with a single non-probe translucent pixel (`alpha = 0xFE`):
+        //     verifies the `!still_solid && still_opaque` fast loop catches `0xFE`.
+        if !is_single_px && (px_x, px_y) != (0, 0) {
+            let first_off = y0 * stride + x0 * 4;
+            buf[first_off] ^= 0x10;
+            buf[diff_off + 3] = 0xFE;
+            verify_both(
+                &buf,
+                true,
+                RectScanMeta {
+                    solid_px: None,
+                    all_opaque: false,
+                },
+                "argb_nonsolid_single_alpha_fe",
+            );
+            buf[first_off] ^= 0x10;
+            buf[diff_off + 3] = 0xFF;
+        }
+
+        // (d) Solid translucent probe points (`still_solid = true, still_opaque = false`)
+        //     with a single differing RGB pixel -> non-solid + non-opaque.
+        if !is_single_px {
+            for ry in 0..th {
+                for rx in 0..tw {
+                    let off = (y0 + ry) * stride + (x0 + rx) * 4;
+                    buf[off..off + 4].copy_from_slice(&translucent);
+                }
+            }
+            buf[diff_off + 2] ^= 0x01;
+            verify_both(
+                &buf,
+                true,
+                RectScanMeta {
+                    solid_px: None,
+                    all_opaque: false,
+                },
+                "argb_translucent_single_rgb_diff",
+            );
+        }
+    }
+}
+
+/// Miri-safe parity and uninitialized-shadow soundness test (runs under both
+/// standard test execution and Miri).
+#[test]
+fn test_tile_hash_miri_uninit_and_edge_widths() {
+    let key = TileHashKey::from_seed(0xC0FF_EE42);
+    for backend in Backend::all_supported() {
+        // Empty rect metadata check.
+        let empty_buf = [0u8; 16];
+        for r in [
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 4,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 0,
+            },
+        ] {
+            let res_x = unsafe { backend.hash_shadow::<false>(&key, empty_buf.as_ptr(), 16, r) };
+            let res_a = unsafe { backend.hash_shadow::<true>(&key, empty_buf.as_ptr(), 16, r) };
+            assert_eq!(res_x.meta, RectScanMeta::EMPTY);
+            assert_eq!(res_a.meta, RectScanMeta::EMPTY);
+        }
+
+        for &tw in &[1usize, 2, 3, 4, 5, 15, 16, 17, 33] {
+            for &th in &[1usize, 3] {
+                check_rect_parity_case(backend, &key, tw, th, 0, 0, 0);
+                check_rect_parity_case(backend, &key, tw, th, 3, 1, 7);
+                check_solid_and_opaque_case(backend, &key, tw, th, 0, 0, 0);
+                check_solid_and_opaque_case(backend, &key, tw, th, 2, 1, 5);
+            }
+        }
+    }
+
+    // `RectScanMeta::combine` algebraic invariants.
+    let s1 = RectScanMeta {
+        solid_px: Some([1, 2, 3, 0xFF]),
+        all_opaque: true,
+    };
+    let s2 = RectScanMeta {
+        solid_px: Some([4, 5, 6, 0xFF]),
+        all_opaque: true,
+    };
+    let st = RectScanMeta {
+        solid_px: Some([1, 2, 3, 0x80]),
+        all_opaque: false,
+    };
+    let opq = RectScanMeta {
+        solid_px: None,
+        all_opaque: true,
+    };
+    assert_eq!(RectScanMeta::combine(&[s1, s1, s1, s1]), s1);
+    assert_eq!(RectScanMeta::combine(&[s1, s2]), opq);
+    assert_eq!(RectScanMeta::combine(&[s1, opq]), opq);
+    assert_eq!(RectScanMeta::combine(&[st, st]), st);
+    assert_eq!(RectScanMeta::combine(&[s1, st]), RectScanMeta::UNKNOWN);
+    assert_eq!(
+        RectScanMeta::combine(&[opq, RectScanMeta::UNKNOWN]),
+        RectScanMeta::UNKNOWN
+    );
+
+    // Verify public dispatch wrappers end-to-end against uninitialized shadow.
+    let tw = 19usize;
+    let th = 5usize;
+    let stride = (tw + 3) * 4;
+    let byte_len = th * stride;
+    let mut src = vec![0u8; byte_len];
+    fill_pseudo_random(&mut src, 0x1234_5678);
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: tw as u32,
+        h: th as u32,
+    };
+    let ptr = src.as_ptr();
+    let bp = unsafe { BufferPointer::new(&ptr, byte_len) };
+    let aos = unsafe { bp.cast::<Vec4u8>() };
+
+    let h_ptr = hash_rect_from_ptr::<false>(&key, aos, tw + 3, rect);
+    let h_sh = unsafe { hash_rect_from_shadow::<false>(&key, src.as_ptr(), stride, rect) };
+    let mut shadow: Vec<u8> = Vec::with_capacity(byte_len);
+    let h_copy = unsafe {
+        copy_and_hash_rect_to_shadow::<false>(&key, bp, shadow.as_mut_ptr(), stride, rect, 0)
+    };
+    assert_eq!(h_ptr, h_sh);
+    assert_eq!(h_ptr, h_copy);
+}
+
+/// Full solid-color and `all_opaque` detection sweep across all widths,
+/// heights, strides, formats, and backends.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_tile_hash_solid_and_all_opaque_detection() {
+    let key = TileHashKey::new_random();
+    let widths = [
+        1usize, 2, 3, 4, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 256,
+    ];
+    let heights = [1usize, 3, 16, 128];
+
+    for backend in Backend::all_supported() {
+        for &tw in &widths {
+            for &th in &heights {
+                check_solid_and_opaque_case(backend, &key, tw, th, 0, 0, 0);
+                check_solid_and_opaque_case(backend, &key, tw, th, 5, 2, 11);
+            }
+        }
+    }
+}
+
+/// Full parity sweep across all required widths/heights, packed & padded
+/// strides, both `Xrgb8888` and `Argb8888`, on both hardware AES and portable.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_tile_hash_full_width_height_parity() {
+    let key = TileHashKey::new_random();
+    let widths = [
+        1usize, 2, 3, 4, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 256,
+    ];
+    let heights = [1usize, 3, 16, 128];
+
+    for backend in Backend::all_supported() {
+        for &tw in &widths {
+            for &th in &heights {
+                check_rect_parity_case(backend, &key, tw, th, 0, 0, 0);
+                check_rect_parity_case(backend, &key, tw, th, 5, 2, 11);
+            }
+        }
+    }
+
+    // Exact end-of-allocation boundary check (no over-read past the last byte).
+    for &tw in &widths {
+        let th = 3usize;
+        let stride = tw * 4;
+        let mut src = vec![0u8; th * stride];
+        fill_pseudo_random(&mut src, tw as u64);
+        let rect = TileRect {
+            x: 0,
+            y: 0,
+            w: tw as u32,
+            h: th as u32,
+        };
+        let ptr = src.as_ptr();
+        let bp = unsafe { BufferPointer::new(&ptr, src.len()) };
+        let aos = unsafe { bp.cast::<Vec4u8>() };
+        let mut shadow = Vec::with_capacity(src.len());
+        let h1 = hash_rect_from_ptr::<true>(&key, aos, tw, rect);
+        let h2 = unsafe { hash_rect_from_shadow::<true>(&key, src.as_ptr(), stride, rect) };
+        let h3 = unsafe {
+            copy_and_hash_rect_to_shadow::<true>(&key, bp, shadow.as_mut_ptr(), stride, rect, 0)
+        };
+        assert_eq!(h1, h2);
+        assert_eq!(h1, h3);
+    }
+}
+
+/// Strict Avalanche Criterion (SAC), zero stuck bits, and zero collisions
+/// across pixels, dimensions, and `combine_quad_hashes` on every backend.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_tile_hash_avalanche_and_collision_resistance() {
+    let key = TileHashKey::from_seed(0xDEAD_BEEF_CAFE_BABE);
+
+    for backend in Backend::all_supported() {
+        // 1. Pixel single-bit flips across a 37x19 tile (exercises full
+        //    64B lanes, 16B remainder lanes, and 4B tail lane).
+        let tw = 37usize;
+        let th = 19usize;
+        let stride = tw * 4;
+        let mut base = vec![0u8; th * stride];
+        fill_pseudo_random(&mut base, 0x55AA_1122);
+        let rect = TileRect {
+            x: 0,
+            y: 0,
+            w: tw as u32,
+            h: th as u32,
+        };
+        let base_hash =
+            unsafe { backend.hash_shadow::<true>(&key, base.as_ptr(), stride, rect) }.hash;
+
+        let mut total_flips = 0u64;
+        let mut n_trials = 0u64;
+        let mut or_diff = [0u8; 16];
+        let byte_positions = [
+            0,
+            1,
+            2,
+            3,
+            15,
+            16,
+            31,
+            47,
+            63,
+            64,
+            127,
+            128,
+            144,
+            147,
+            stride * (th / 2) + 5,
+            stride * (th - 1),
+            stride * (th - 1) + 64,
+            stride * (th - 1) + 128,
+            stride * (th - 1) + 144,
+            stride * th - 1,
+        ];
+        for &pos in &byte_positions {
+            for bit in 0..8u8 {
+                base[pos] ^= 1u8 << bit;
+                let h =
+                    unsafe { backend.hash_shadow::<true>(&key, base.as_ptr(), stride, rect) }.hash;
+                base[pos] ^= 1u8 << bit;
+                let dist = hamming_distance(base_hash, h);
+                assert!(
+                    dist >= 34,
+                    "{}: weak avalanche ({dist}/128 bits) flipping byte {pos} bit {bit}",
+                    backend.name()
+                );
+                for i in 0..16 {
+                    or_diff[i] |= base_hash[i] ^ h[i];
+                }
+                total_flips += u64::from(dist);
+                n_trials += 1;
+            }
+        }
+        let mean_flips = total_flips as f64 / n_trials as f64;
+        assert!(
+            (58.0..=70.0).contains(&mean_flips),
+            "{}: pixel SAC mean {mean_flips:.2} outside [58, 70]",
+            backend.name()
+        );
+        assert_eq!(
+            or_diff,
+            [0xFF; 16],
+            "{}: stuck output bit(s) in pixel SAC",
+            backend.name()
+        );
+
+        // 2. `combine_quad_hashes` single-bit flips across all 4 quadrants.
+        let mut quads = [[0u8; 16]; 4];
+        for (q, slot) in quads.iter_mut().enumerate() {
+            fill_pseudo_random(slot, 0x9000 + q as u64);
+        }
+        let base_parent = backend.combine(&key, 256, 256, &quads);
+        let mut parent_flips = 0u64;
+        let mut parent_trials = 0u64;
+        let mut parent_or = [0u8; 16];
+        for q in 0..4 {
+            for byte in 0..16 {
+                for bit in [0u8, 3, 7] {
+                    quads[q][byte] ^= 1u8 << bit;
+                    let h = backend.combine(&key, 256, 256, &quads);
+                    quads[q][byte] ^= 1u8 << bit;
+                    let dist = hamming_distance(base_parent, h);
+                    assert!(
+                        dist >= 32,
+                        "{}: weak parent avalanche ({dist}/128) at quad {q} byte {byte} bit {bit}",
+                        backend.name()
+                    );
+                    for i in 0..16 {
+                        parent_or[i] |= base_parent[i] ^ h[i];
+                    }
+                    parent_flips += u64::from(dist);
+                    parent_trials += 1;
+                }
+            }
+        }
+        let parent_mean = parent_flips as f64 / parent_trials as f64;
+        assert!(
+            (58.0..=70.0).contains(&parent_mean),
+            "{}: parent SAC mean {parent_mean:.2} outside [58, 70]",
+            backend.name()
+        );
+        assert_eq!(
+            parent_or,
+            [0xFF; 16],
+            "{}: stuck output bit(s) in parent SAC",
+            backend.name()
+        );
+
+        // 2b. Dimension `(w, h)` single-bit flips (across both leaf hashing
+        //     and `combine_quad_hashes` metadata words).
+        let mut dim_flips = 0u64;
+        let mut dim_trials = 0u64;
+        let mut dim_or = [0u8; 16];
+        for bit in 0..32u32 {
+            let hw = backend.combine(&key, 256 ^ (1u32 << bit), 256, &quads);
+            let hh = backend.combine(&key, 256, 256 ^ (1u32 << bit), &quads);
+            for h in [hw, hh] {
+                let dist = hamming_distance(base_parent, h);
+                assert!(
+                    dist >= 32,
+                    "{}: weak dim avalanche ({dist}/128) at bit {bit}",
+                    backend.name()
+                );
+                for i in 0..16 {
+                    dim_or[i] |= base_parent[i] ^ h[i];
+                }
+                dim_flips += u64::from(dist);
+                dim_trials += 1;
+            }
+        }
+        let dim_mean = dim_flips as f64 / dim_trials as f64;
+        assert!(
+            (56.0..=72.0).contains(&dim_mean),
+            "{}: dimension SAC mean {dim_mean:.2} outside [56, 72]",
+            backend.name()
+        );
+        assert_eq!(
+            dim_or,
+            [0xFF; 16],
+            "{}: stuck output bit(s) in dimension SAC",
+            backend.name()
+        );
+
+        // 3. Zero collisions across 4,096 distinct tiles (near-identical
+        //    1-bit-diff neighbors, solid tiles, and all-zero varying dims).
+        let mut seen: HashSet<TileHash> = HashSet::with_capacity(5000);
+        let mut tile = vec![0u8; 16 * 16 * 4];
+        let r16 = TileRect {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 16,
+        };
+        // 2,048 single-bit neighbors of an all-zero 16x16 tile.
+        assert!(
+            seen.insert(unsafe { backend.hash_shadow::<true>(&key, tile.as_ptr(), 64, r16) }.hash)
+        );
+        for bit_idx in 0..2048usize {
+            tile[bit_idx / 8] ^= 1u8 << (bit_idx % 8);
+            let h = unsafe { backend.hash_shadow::<true>(&key, tile.as_ptr(), 64, r16) }.hash;
+            assert!(
+                seen.insert(h),
+                "{}: collision on 1-bit neighbor {bit_idx}",
+                backend.name()
+            );
+            tile[bit_idx / 8] ^= 1u8 << (bit_idx % 8);
+        }
+        // 1,024 distinct solid-color 16x16 tiles.
+        for c in 1..=1024u32 {
+            let px = [
+                (c & 0xFF) as u8,
+                ((c >> 8) & 0xFF) as u8,
+                (c.wrapping_mul(37) & 0xFF) as u8,
+                0xFF,
+            ];
+            for dst in tile.as_chunks_mut::<4>().0 {
+                dst.copy_from_slice(&px);
+            }
+            let h = unsafe { backend.hash_shadow::<true>(&key, tile.as_ptr(), 64, r16) }.hash;
+            assert!(
+                seen.insert(h),
+                "{}: collision on solid tile {c}",
+                backend.name()
+            );
+        }
+        // 1,024 distinct all-zero dimensions `w in 1..=32, h in 1..=32`.
+        let zeros = vec![0u8; 32 * 32 * 4];
+        for w in 1..=32u32 {
+            for h in 1..=32u32 {
+                if w == 16 && h == 16 {
+                    continue;
+                }
+                let r = TileRect { x: 0, y: 0, w, h };
+                let digest =
+                    unsafe { backend.hash_shadow::<true>(&key, zeros.as_ptr(), w as usize * 4, r) }
+                        .hash;
+                assert!(
+                    seen.insert(digest),
+                    "{}: collision on zero tile {w}x{h}",
+                    backend.name()
+                );
+            }
+        }
+    }
+}
+
+/// Domain separation (dimensions, leaf vs parent, quadrant order/count) and
+/// independent random keying across both backends.
+#[test]
+fn test_tile_hash_domain_separation_and_keying() {
+    let key_a = TileHashKey::new_random();
+    let key_b = TileHashKey::new_random();
+
+    let mut buf = vec![0u8; 128 * 64 * 4];
+    fill_pseudo_random(&mut buf, 0xFACE_B00C);
+
+    for backend in Backend::all_supported() {
+        // Same exact byte stream at 128x64 vs 64x128 must hash differently.
+        let h_128x64 = unsafe {
+            backend.hash_shadow::<true>(
+                &key_a,
+                buf.as_ptr(),
+                128 * 4,
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 128,
+                    h: 64,
+                },
+            )
+        }
+        .hash;
+        let h_64x128 = unsafe {
+            backend.hash_shadow::<true>(
+                &key_a,
+                buf.as_ptr(),
+                64 * 4,
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 128,
+                },
+            )
+        }
+        .hash;
+        assert_ne!(
+            h_128x64,
+            h_64x128,
+            "{}: 128x64 collided with 64x128",
+            backend.name()
+        );
+
+        // Different random keys must produce different digests for identical input.
+        let h_key_b = unsafe {
+            backend.hash_shadow::<true>(
+                &key_b,
+                buf.as_ptr(),
+                128 * 4,
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 128,
+                    h: 64,
+                },
+            )
+        }
+        .hash;
+        assert_ne!(
+            h_128x64,
+            h_key_b,
+            "{}: distinct random keys produced identical digest",
+            backend.name()
+        );
+
+        // Leaf vs `combine_quad_hashes` domain separation even when raw bytes match.
+        let q0 = [0x11u8; 16];
+        let q1 = [0x22u8; 16];
+        let q2 = [0x33u8; 16];
+        let q3 = [0x44u8; 16];
+        let mut quad_as_pixels = [0u8; 64];
+        quad_as_pixels[0..16].copy_from_slice(&q0);
+        quad_as_pixels[16..32].copy_from_slice(&q1);
+        quad_as_pixels[32..48].copy_from_slice(&q2);
+        quad_as_pixels[48..64].copy_from_slice(&q3);
+
+        let leaf_16x1 = unsafe {
+            backend.hash_shadow::<true>(
+                &key_a,
+                quad_as_pixels.as_ptr(),
+                64,
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 16,
+                    h: 1,
+                },
+            )
+        }
+        .hash;
+        let parent_16x1 = backend.combine(&key_a, 16, 1, &[q0, q1, q2, q3]);
+        assert_ne!(
+            leaf_16x1,
+            parent_16x1,
+            "{}: leaf collided with combine_quad_hashes",
+            backend.name()
+        );
+
+        // Quadrant order, count, dimensions, and key all separate parent hashes.
+        let p_ab = backend.combine(&key_a, 256, 128, &[q0, q1]);
+        let p_ba = backend.combine(&key_a, 256, 128, &[q1, q0]);
+        let p_abc = backend.combine(&key_a, 256, 128, &[q0, q1, q2]);
+        let p_dim = backend.combine(&key_a, 128, 256, &[q0, q1]);
+        let p_key_b = backend.combine(&key_b, 256, 128, &[q0, q1]);
+        assert_ne!(p_ab, p_ba);
+        assert_ne!(p_ab, p_abc);
+        assert_ne!(p_ab, p_dim);
+        assert_ne!(p_ab, p_key_b);
+    }
+}
+
+/// Verifies that incremental row-major [`RowTileHasher`] streaming
+/// (`process_band_row`, `copy_and_absorb_band_rows`, and
+/// `finish_band_hashers`) produces bit-identical 128-bit digests,
+/// [`RectScanMeta`], and raw shadow bytes to [`hash_rect_from_shadow`]
+/// across every supported backend (`Portable`, `X86Aes`, `Aarch64Aes`) and
+/// Miri.
+#[test]
+fn test_row_tile_hasher_streaming_parity() {
+    let key = TileHashKey::from_seed(0x9876_5432_10FE_DCBA);
+
+    #[cfg(not(miri))]
+    let shapes = [
+        (1usize, 1usize),
+        (7, 8),
+        (63, 19),
+        (128, 128),
+        (129, 17),
+        (300, 32),
+    ];
+    #[cfg(miri)]
+    let shapes = [(7usize, 4usize), (129, 6)];
+
+    for backend in Backend::all_supported() {
+        for &(width, ch) in &shapes {
+            let stride = (width + 3) * 4;
+            let y0 = 2usize;
+            let total_h = y0 + ch + 1;
+            let n_qx = width.div_ceil(SUBTILE_W);
+
+            for has_alpha in [false, true] {
+                // Build a mixed source frame: Q0 non-solid, Q1 solid opaque,
+                // Q2 solid translucent (or garbage-X when `!has_alpha`).
+                let mut src = vec![0xAAu8; total_h * stride];
+                fill_pseudo_random(&mut src, (width as u64) * 97 + ch as u64);
+                if n_qx >= 2 {
+                    let cw1 = (width - SUBTILE_W).min(SUBTILE_W);
+                    for ry in 0..ch {
+                        for rx in 0..cw1 {
+                            let off = (y0 + ry) * stride + (SUBTILE_W + rx) * 4;
+                            src[off..off + 4].copy_from_slice(&[0x12, 0x34, 0x56, 0xFF]);
+                        }
+                    }
+                }
+                if n_qx >= 3 {
+                    let cw2 = (width - 2 * SUBTILE_W).min(SUBTILE_W);
+                    for ry in 0..ch {
+                        for rx in 0..cw2 {
+                            let off = (y0 + ry) * stride + (2 * SUBTILE_W + rx) * 4;
+                            src[off] = 0x77;
+                            src[off + 1] = 0x88;
+                            src[off + 2] = 0x99;
+                            src[off + 3] = if has_alpha {
+                                0x80
+                            } else {
+                                ((ry * 13 + rx * 7) & 0xFF) as u8
+                            };
+                        }
+                    }
+                }
+
+                // Reference hashes over `src` directly.
+                let mut expected = Vec::with_capacity(n_qx);
+                for qx in 0..n_qx {
+                    let x0 = qx * SUBTILE_W;
+                    let cw = (width - x0).min(SUBTILE_W);
+                    let qrect = TileRect {
+                        x: x0 as u32,
+                        y: y0 as u32,
+                        w: cw as u32,
+                        h: ch as u32,
+                    };
+                    let res = if has_alpha {
+                        unsafe { backend.hash_shadow::<true>(&key, src.as_ptr(), stride, qrect) }
+                    } else {
+                        unsafe { backend.hash_shadow::<false>(&key, src.as_ptr(), stride, qrect) }
+                    };
+                    expected.push(res);
+                }
+
+                // Test transitions: start at row 0, mid-band, or last row,
+                // escalating to `CopyAndAbsorb` at `start_ry`, mid, or never.
+                let start_rows = [0usize, ch / 2, ch - 1];
+                for &start_ry in &start_rows {
+                    for &escalate_full in &[false, true] {
+                        let full_ry = if escalate_full {
+                            (start_ry + 1).min(ch - 1)
+                        } else {
+                            ch
+                        };
+                        let mut shadow = vec![0x55u8; total_h * stride];
+                        // Pre-populate rows `0..=start_ry` in shadow.
+                        for ry in 0..=start_ry {
+                            let off = (y0 + ry) * stride;
+                            shadow[off..off + width * 4]
+                                .copy_from_slice(&src[off..off + width * 4]);
+                        }
+                        let mut actions = vec![
+                            if escalate_full && start_ry == full_ry {
+                                BandRowAction::StartFull
+                            } else {
+                                BandRowAction::StartAbsorb
+                            };
+                            n_qx
+                        ];
+                        let mut hashers = vec![MaybeUninit::<RowTileHasher>::uninit(); n_qx];
+
+                        let run_row = |y: usize,
+                                       acts: &mut [BandRowAction],
+                                       hs: &mut [MaybeUninit<RowTileHasher>],
+                                       sh: &mut [u8]| {
+                            match backend {
+                                Backend::Portable => unsafe {
+                                    if has_alpha {
+                                        portable::process_band_row::<true>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    } else {
+                                        portable::process_band_row::<false>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    }
+                                },
+                                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                                Backend::X86Aes => unsafe {
+                                    if has_alpha {
+                                        x86_aes::process_band_row::<true>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    } else {
+                                        x86_aes::process_band_row::<false>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    }
+                                },
+                                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                                Backend::X86Vaes => unsafe {
+                                    if has_alpha {
+                                        x86_vaes::process_band_row::<true>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    } else {
+                                        x86_vaes::process_band_row::<false>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    }
+                                },
+                                #[cfg(all(target_arch = "aarch64", not(miri)))]
+                                Backend::Aarch64Aes => unsafe {
+                                    if has_alpha {
+                                        aarch64_aes::process_band_row::<true>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    } else {
+                                        aarch64_aes::process_band_row::<false>(
+                                            &key,
+                                            src.as_ptr(),
+                                            sh.as_mut_ptr(),
+                                            stride,
+                                            width,
+                                            y0,
+                                            ch,
+                                            y,
+                                            acts,
+                                            hs,
+                                        );
+                                    }
+                                },
+                            }
+                        };
+
+                        run_row(y0 + start_ry, &mut actions, &mut hashers, &mut shadow);
+
+                        let mut ry = start_ry + 1;
+                        while ry < ch {
+                            if escalate_full && ry > full_ry {
+                                // Exercise `copy_and_absorb_band_rows` for the remaining tail.
+                                match backend {
+                                    Backend::Portable => unsafe {
+                                        if has_alpha {
+                                            portable::copy_and_absorb_band_rows::<true>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        } else {
+                                            portable::copy_and_absorb_band_rows::<false>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        }
+                                    },
+                                    #[cfg(all(target_arch = "x86_64", not(miri)))]
+                                    Backend::X86Aes => unsafe {
+                                        if has_alpha {
+                                            x86_aes::copy_and_absorb_band_rows::<true, false>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        } else {
+                                            x86_aes::copy_and_absorb_band_rows::<false, false>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        }
+                                    },
+                                    #[cfg(all(target_arch = "x86_64", not(miri)))]
+                                    Backend::X86Vaes => unsafe {
+                                        if has_alpha {
+                                            x86_vaes::copy_and_absorb_band_rows::<true, false>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        } else {
+                                            x86_vaes::copy_and_absorb_band_rows::<false, false>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        }
+                                    },
+                                    #[cfg(all(target_arch = "aarch64", not(miri)))]
+                                    Backend::Aarch64Aes => unsafe {
+                                        if has_alpha {
+                                            aarch64_aes::copy_and_absorb_band_rows::<true>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        } else {
+                                            aarch64_aes::copy_and_absorb_band_rows::<false>(
+                                                &key,
+                                                src.as_ptr(),
+                                                shadow.as_mut_ptr(),
+                                                stride,
+                                                width,
+                                                y0 + ry,
+                                                y0 + ch,
+                                                &mut hashers,
+                                            );
+                                        }
+                                    },
+                                }
+                                break;
+                            }
+                            if ry <= full_ry {
+                                let off = (y0 + ry) * stride;
+                                shadow[off..off + width * 4]
+                                    .copy_from_slice(&src[off..off + width * 4]);
+                                if escalate_full && ry == full_ry {
+                                    actions.fill(BandRowAction::AbsorbShadowThenFull);
+                                }
+                            }
+                            run_row(y0 + ry, &mut actions, &mut hashers, &mut shadow);
+                            ry += 1;
+                        }
+
+                        let mut scans = SlotScans::new(n_qx, key);
+                        match backend {
+                            Backend::Portable => unsafe {
+                                portable::finish_band_hashers(&key, &actions, &hashers, 0, &scans);
+                            },
+                            #[cfg(all(target_arch = "x86_64", not(miri)))]
+                            Backend::X86Aes => unsafe {
+                                x86_aes::finish_band_hashers(&key, &actions, &hashers, 0, &scans);
+                            },
+                            #[cfg(all(target_arch = "x86_64", not(miri)))]
+                            Backend::X86Vaes => unsafe {
+                                x86_vaes::finish_band_hashers(&key, &actions, &hashers, 0, &scans);
+                            },
+                            #[cfg(all(target_arch = "aarch64", not(miri)))]
+                            Backend::Aarch64Aes => unsafe {
+                                aarch64_aes::finish_band_hashers(
+                                    &key, &actions, &hashers, 0, &scans,
+                                );
+                            },
+                        }
+
+                        let scans_slice = scans.as_slice();
+                        for (qx, &exp) in expected.iter().enumerate() {
+                            let got = scans_slice[qx];
+                            assert_eq!(
+                                got,
+                                exp,
+                                "{}: RowTileHasher mismatch {width}x{ch} qx={qx} has_alpha={has_alpha} start_ry={start_ry} full={escalate_full}",
+                                backend.name()
+                            );
+                        }
+                        for r in 0..ch {
+                            let off = (y0 + r) * stride;
+                            assert_eq!(
+                                &shadow[off..off + width * 4],
+                                &src[off..off + width * 4],
+                                "{}: shadow copy mismatch {width}x{ch} ry={r}",
+                                backend.name()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Verifies cached x86 feature detection consistency and, on hosts with
+/// `avx512f + avx512bw + avx512vl + vaes + aes`, exhaustive bit-exact
+/// parity between `x86_vaes` and `x86_aes` across every width `1..=256`,
+/// heights `1..=128`, `HAS_ALPHA = false/true`, `hash_rect_only_raw`,
+/// `copy_and_hash_rect_to_shadow`, `RowTileHasher`, and
+/// `combine_quad_hashes`.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[test]
+fn test_tile_hash_x86_vaes_matches_x86_aes() {
+    let expected_vaes = std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+        && std::arch::is_x86_feature_detected!("vaes")
+        && std::arch::is_x86_feature_detected!("aes");
+    assert_eq!(has_hw_vaes(), expected_vaes);
+    assert_eq!(has_hw_aes(), std::arch::is_x86_feature_detected!("aes"));
+    if !expected_vaes {
+        return;
+    }
+
+    let key = TileHashKey::from_seed(0x5120_AE50_1234_5678);
+    for tw in 1..=256usize {
+        for &th in &[1usize, 3, 16] {
+            let stride = (tw + 3) * 4;
+            let byte_len = (th + 2) * stride;
+            let mut src = vec![0u8; byte_len];
+            fill_pseudo_random(&mut src, ((tw as u64) << 12) ^ th as u64);
+            let rect = TileRect {
+                x: 1,
+                y: 1,
+                w: tw as u32,
+                h: th as u32,
+            };
+
+            let aes_x =
+                unsafe { x86_aes::hash_rect_raw::<false>(&key, src.as_ptr(), stride, rect) };
+            let vaes_x =
+                unsafe { x86_vaes::hash_rect_raw::<false>(&key, src.as_ptr(), stride, rect) };
+            assert_eq!(vaes_x, aes_x, "Xrgb hash_rect_raw mismatch on {tw}x{th}");
+
+            let aes_a = unsafe { x86_aes::hash_rect_raw::<true>(&key, src.as_ptr(), stride, rect) };
+            let vaes_a =
+                unsafe { x86_vaes::hash_rect_raw::<true>(&key, src.as_ptr(), stride, rect) };
+            assert_eq!(vaes_a, aes_a, "Argb hash_rect_raw mismatch on {tw}x{th}");
+
+            let aes_ox =
+                unsafe { x86_aes::hash_rect_only_raw::<false>(&key, src.as_ptr(), stride, rect) };
+            let vaes_ox =
+                unsafe { x86_vaes::hash_rect_only_raw::<false>(&key, src.as_ptr(), stride, rect) };
+            assert_eq!(vaes_ox, aes_ox, "Xrgb hash_rect_only mismatch on {tw}x{th}");
+            assert_eq!(vaes_ox, vaes_x.hash);
+
+            let aes_oa =
+                unsafe { x86_aes::hash_rect_only_raw::<true>(&key, src.as_ptr(), stride, rect) };
+            let vaes_oa =
+                unsafe { x86_vaes::hash_rect_only_raw::<true>(&key, src.as_ptr(), stride, rect) };
+            assert_eq!(vaes_oa, aes_oa, "Argb hash_rect_only mismatch on {tw}x{th}");
+            assert_eq!(vaes_oa, vaes_a.hash);
+
+            for copy_from_ry in [0usize, th / 2] {
+                let mut sh_aes = vec![0xA5u8; byte_len];
+                let mut sh_vaes = vec![0xA5u8; byte_len];
+                for ry in 0..copy_from_ry {
+                    let off = (1 + ry) * stride + 4;
+                    sh_aes[off..off + tw * 4].copy_from_slice(&src[off..off + tw * 4]);
+                    sh_vaes[off..off + tw * 4].copy_from_slice(&src[off..off + tw * 4]);
+                }
+                let cp_aes = unsafe {
+                    x86_aes::copy_and_hash_rect_to_shadow::<false>(
+                        &key,
+                        src.as_ptr(),
+                        sh_aes.as_mut_ptr(),
+                        stride,
+                        rect,
+                        copy_from_ry,
+                    )
+                };
+                let cp_vaes = unsafe {
+                    x86_vaes::copy_and_hash_rect_to_shadow::<false>(
+                        &key,
+                        src.as_ptr(),
+                        sh_vaes.as_mut_ptr(),
+                        stride,
+                        rect,
+                        copy_from_ry,
+                    )
+                };
+                assert_eq!(cp_vaes, cp_aes, "copy_and_hash mismatch on {tw}x{th}");
+                assert_eq!(sh_vaes, sh_aes, "shadow bytes mismatch on {tw}x{th}");
+            }
+        }
+    }
+
+    let mut quads = [[0u8; 16]; 4];
+    for (i, q) in quads.iter_mut().enumerate() {
+        fill_pseudo_random(q, 0x7000 + i as u64);
+    }
+    for n in 2..=4usize {
+        let aes_p = unsafe { x86_aes::combine_quad_hashes(&key, 256, 256, &quads[..n]) };
+        let vaes_p = unsafe { x86_vaes::combine_quad_hashes(&key, 256, 256, &quads[..n]) };
+        assert_eq!(vaes_p, aes_p, "combine_quad_hashes mismatch for n={n}");
+    }
+
+    // Verify `overwrite_and_hash_band_row_major` matches across VAES and
+    // AES-NI on 64-byte, 16-byte, and 4-byte aligned shadow pointers.
+    for &(width, ch, pad_px, align_off) in &[
+        (256usize, 8usize, 0usize, 0usize),
+        (256, 8, 0, 16),
+        (300, 17, 3, 4),
+        (1313, 5, 0, 0),
+    ] {
+        let stride = (width + pad_px) * 4;
+        let n_qx = width.div_ceil(SUBTILE_W);
+        let total_h = ch + 2;
+        let mut src = vec![0u8; total_h * stride];
+        fill_pseudo_random(&mut src, (width as u64) * 131 + ch as u64);
+        let mut sh_aes_buf = vec![0xA5u8; total_h * stride + 64];
+        let mut sh_vaes_buf = vec![0xA5u8; total_h * stride + 64];
+        let align_ptr = |buf: &mut Vec<u8>| -> usize {
+            let base = buf.as_ptr() as usize;
+            let to64 = (64 - (base & 63)) & 63;
+            to64 + align_off
+        };
+        let off_a = align_ptr(&mut sh_aes_buf);
+        let off_v = align_ptr(&mut sh_vaes_buf);
+        let mut scans_aes = SlotScans::new(n_qx, key);
+        let mut scans_vaes = SlotScans::new(n_qx, key);
+        // SAFETY: Both backends verified above; aligned offsets fit within
+        // `total_h * stride + 64` and `y0 = 1, y1 = 1 + ch <= total_h`.
+        unsafe {
+            Backend::X86Aes.overwrite_and_hash_band::<true>(
+                &key,
+                src.as_ptr(),
+                sh_aes_buf.as_mut_ptr().add(off_a),
+                stride,
+                width,
+                1,
+                1 + ch,
+                0,
+                &scans_aes,
+            );
+            Backend::X86Vaes.overwrite_and_hash_band::<true>(
+                &key,
+                src.as_ptr(),
+                sh_vaes_buf.as_mut_ptr().add(off_v),
+                stride,
+                width,
+                1,
+                1 + ch,
+                0,
+                &scans_vaes,
+            );
+        }
+        assert_eq!(
+            scans_vaes.as_slice(),
+            scans_aes.as_slice(),
+            "overwrite_and_hash_band_row_major scans mismatch on {width}x{ch} off={align_off}"
+        );
+        assert_eq!(
+            &sh_vaes_buf[off_v..off_v + total_h * stride],
+            &sh_aes_buf[off_a..off_a + total_h * stride],
+            "overwrite_and_hash_band_row_major shadow mismatch on {width}x{ch} off={align_off}"
+        );
+    }
+}
+
+/// Verifies that [`overwrite_and_hash_band_row_major`] (and every compiled
+/// backend directly) matches [`hash_rect_from_shadow`] bit-for-bit across
+/// solid, translucent, mid-band solid->non-solid, opaque->translucent,
+/// garbage-X, non-multiple-of-128 widths, alignment offsets, and genuinely
+/// uninitialized shadow memory (Miri-safe).
+#[test]
+fn test_overwrite_and_hash_band_row_major_parity() {
+    let key = TileHashKey::from_seed(0xA1B2_C3D4_E5F6_0718);
+
+    #[cfg(not(miri))]
+    let cases: &[(usize, usize, usize, usize)] = &[
+        (1, 1, 0, 0),
+        (7, 8, 3, 4),
+        (33, 17, 1, 16),
+        (128, 32, 0, 0),
+        (129, 17, 0, 16),
+        (640, 16, 0, 0),
+        (640, 16, 0, 16),
+        (640, 16, 0, 4),
+        (1313, 35, 0, 0),
+    ];
+    #[cfg(miri)]
+    let cases: &[(usize, usize, usize, usize)] = &[(7, 4, 3, 0), (129, 5, 0, 4), (513, 3, 0, 0)];
+
+    for backend in Backend::all_supported() {
+        for &(width, ch, pad_px, align_off) in cases {
+            let stride = (width + pad_px) * 4;
+            let y0 = 1usize;
+            let total_h = y0 + ch + 1;
+            let n_qx = width.div_ceil(SUBTILE_W);
+
+            for has_alpha in [false, true] {
+                let mut src = vec![0xAAu8; total_h * stride];
+                fill_pseudo_random(
+                    &mut src,
+                    (width as u64) * 199 + ch as u64 + u64::from(has_alpha),
+                );
+
+                // Q1: solid opaque.
+                if n_qx >= 2 {
+                    let cw1 = (width - SUBTILE_W).min(SUBTILE_W);
+                    for ry in 0..ch {
+                        for rx in 0..cw1 {
+                            let off = (y0 + ry) * stride + (SUBTILE_W + rx) * 4;
+                            src[off..off + 4].copy_from_slice(&[0x12, 0x34, 0x56, 0xFF]);
+                        }
+                    }
+                }
+                // Q2: solid translucent (Argb) or solid with garbage byte 3 (Xrgb).
+                if n_qx >= 3 {
+                    let cw2 = (width - 2 * SUBTILE_W).min(SUBTILE_W);
+                    for ry in 0..ch {
+                        for rx in 0..cw2 {
+                            let off = (y0 + ry) * stride + (2 * SUBTILE_W + rx) * 4;
+                            src[off] = 0x77;
+                            src[off + 1] = 0x88;
+                            src[off + 2] = 0x99;
+                            src[off + 3] = if has_alpha {
+                                0x80
+                            } else {
+                                ((ry * 19 + rx * 11 + 3) & 0xFF) as u8
+                            };
+                        }
+                    }
+                }
+                // Q3: solid through row `ch - 2`, single differing pixel on `ch - 1`.
+                if n_qx >= 4 && ch >= 2 {
+                    let cw3 = (width - 3 * SUBTILE_W).min(SUBTILE_W);
+                    for ry in 0..ch {
+                        for rx in 0..cw3 {
+                            let off = (y0 + ry) * stride + (3 * SUBTILE_W + rx) * 4;
+                            src[off..off + 4].copy_from_slice(&[0x33, 0x44, 0x55, 0xFF]);
+                        }
+                    }
+                    let diff_off = (y0 + ch - 1) * stride + (3 * SUBTILE_W + cw3 - 1) * 4;
+                    src[diff_off + 1] ^= 0x01;
+                }
+                // Q4: non-solid opaque rows `0..ch - 1`, single alpha `0xFE` on `ch - 1`.
+                if n_qx >= 5 && ch >= 2 {
+                    let cw4 = (width - 4 * SUBTILE_W).min(SUBTILE_W);
+                    for ry in 0..ch {
+                        for rx in 0..cw4 {
+                            let off = (y0 + ry) * stride + (4 * SUBTILE_W + rx) * 4;
+                            src[off + 3] = 0xFF;
+                        }
+                    }
+                    let diff_off = (y0 + ch - 1) * stride + (4 * SUBTILE_W) * 4;
+                    src[diff_off + 3] = 0xFE;
+                }
+
+                let mut expected = Vec::with_capacity(n_qx);
+                for qx in 0..n_qx {
+                    let x0 = qx * SUBTILE_W;
+                    let cw = (width - x0).min(SUBTILE_W);
+                    let qrect = TileRect {
+                        x: x0 as u32,
+                        y: y0 as u32,
+                        w: cw as u32,
+                        h: ch as u32,
+                    };
+                    // SAFETY: `qrect` lies within `src`.
+                    let res = if has_alpha {
+                        unsafe { backend.hash_shadow::<true>(&key, src.as_ptr(), stride, qrect) }
+                    } else {
+                        unsafe { backend.hash_shadow::<false>(&key, src.as_ptr(), stride, qrect) }
+                    };
+                    expected.push(res);
+                }
+
+                // Write into genuinely uninitialized spare capacity at the
+                // requested alignment offset so Miri catches any old-shadow read.
+                let alloc_len = total_h * stride + 64 + align_off;
+                let mut shadow: Vec<u8> = Vec::with_capacity(alloc_len);
+                let base_addr = shadow.as_mut_ptr() as usize;
+                let lead = ((64 - (base_addr & 63)) & 63) + align_off;
+                // SAFETY: `lead + total_h * stride <= alloc_len`.
+                let sh_ptr = unsafe { shadow.as_mut_ptr().add(lead) };
+                let mut scans = SlotScans::new(n_qx, key);
+
+                // SAFETY: `src` is readable and `sh_ptr` is exclusively
+                // writable for `total_h * stride` bytes; `scans` has `n_qx` slots.
+                unsafe {
+                    if has_alpha {
+                        backend.overwrite_and_hash_band::<true>(
+                            &key,
+                            src.as_ptr(),
+                            sh_ptr,
+                            stride,
+                            width,
+                            y0,
+                            y0 + ch,
+                            0,
+                            &scans,
+                        );
+                    } else {
+                        backend.overwrite_and_hash_band::<false>(
+                            &key,
+                            src.as_ptr(),
+                            sh_ptr,
+                            stride,
+                            width,
+                            y0,
+                            y0 + ch,
+                            0,
+                            &scans,
+                        );
+                    }
+                }
+
+                assert_eq!(
+                    scans.as_slice(),
+                    expected.as_slice(),
+                    "{}: overwrite_and_hash_band_row_major mismatch {width}x{ch} has_alpha={has_alpha} align_off={align_off}",
+                    backend.name()
+                );
+                for r in 0..ch {
+                    let off = (y0 + r) * stride;
+                    let mut got_row = vec![0u8; width * 4];
+                    // SAFETY: Row `y0 + r` was initialized for `width * 4` bytes above.
+                    unsafe {
+                        ptr::copy_nonoverlapping(sh_ptr.add(off), got_row.as_mut_ptr(), width * 4);
+                    }
+                    assert_eq!(
+                        got_row.as_slice(),
+                        &src[off..off + width * 4],
+                        "{}: raw shadow bytes mismatch {width}x{ch} ry={r} align_off={align_off}",
+                        backend.name()
+                    );
+                }
+            }
+        }
+    }
+
+    // Exercise top-level runtime dispatcher directly (including empty guard
+    // and heap-fallback width `> BAND_STACK_QX_CAP * SUBTILE_W`).
+    let top_cases: &[(usize, usize)] = if cfg!(miri) {
+        &[(140, 4)]
+    } else {
+        &[(140, 4), (4224, 2)]
+    };
+    for &(width, ch) in top_cases {
+        let stride = width * 4;
+        let n_qx = width.div_ceil(SUBTILE_W);
+        let mut src = vec![0u8; ch * stride];
+        fill_pseudo_random(&mut src, 0xFACE_0123 + width as u64);
+        let p = src.as_ptr();
+        // SAFETY: `p` points to `src.len()` live bytes for the duration of `bp`.
+        let bp = unsafe { BufferPointer::new(&p, src.len()) };
+        let mut shadow: Vec<u8> = Vec::with_capacity(src.len());
+        let mut scans = SlotScans::new(n_qx, key);
+        // SAFETY: `shadow` has capacity `src.len()`, disjoint from `bp`; `scans` has `n_qx` slots.
+        unsafe {
+            overwrite_and_hash_band_row_major::<false>(
+                &key,
+                bp,
+                shadow.as_mut_ptr(),
+                stride,
+                width,
+                0,
+                0,
+                0,
+                &scans,
+            );
+            overwrite_and_hash_band_row_major::<false>(
+                &key,
+                bp,
+                shadow.as_mut_ptr(),
+                stride,
+                width,
+                0,
+                ch,
+                0,
+                &scans,
+            );
+        }
+        for qx in 0..n_qx {
+            let x0 = qx * SUBTILE_W;
+            let cw = (width - x0).min(SUBTILE_W);
+            let qrect = TileRect {
+                x: x0 as u32,
+                y: 0,
+                w: cw as u32,
+                h: ch as u32,
+            };
+            // SAFETY: `qrect` lies within `src`.
+            let exp = unsafe { hash_rect_from_shadow::<false>(&key, src.as_ptr(), stride, qrect) };
+            assert_eq!(scans.as_slice()[qx], exp);
+        }
+    }
+}

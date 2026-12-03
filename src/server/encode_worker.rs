@@ -147,20 +147,5 @@ impl Drop for EncodePipeline {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::filtering::ShadowBuffer;
-
-    fn assert_send<T: Send>() {}
-
-    #[test]
-    fn test_encode_worker_types_are_send() {
-        assert_send::<ShadowBuffer>();
-        assert_send::<SyncedSurfaceBuffer>();
-        assert_send::<ServerTileCache>();
-        assert_send::<ShardingCompressor>();
-        assert_send::<PreparedFrame>();
-        assert_send::<EncodeJob>();
-        assert_send::<EncodeJobDone>();
-    }
-}
+#[path = "encode_worker_tests.rs"]
+mod tests;

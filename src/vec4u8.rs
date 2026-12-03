@@ -37,43 +37,5 @@ unsafe impl Zeroable for Vec4u8 {}
 unsafe impl Pod for Vec4u8 {}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::buffer_pointer::BufferPointer;
-
-    // The main value from these two tests is running the cast code through miri.
-    #[test]
-    fn test_cast_vec4u8_to_u8() {
-        let v: Vec<Vec4u8> = vec![
-            Vec4u8(0, 0, 0, 0),
-            Vec4u8(1, 1, 1, 1),
-            Vec4u8(2, 2, 2, 2),
-            Vec4u8(3, 3, 3, 3),
-        ];
-        let v_ptr = v.as_ptr();
-        let v_bufptr = unsafe { BufferPointer::new(&v_ptr, v.len()) };
-        let v_u8 = unsafe { v_bufptr.cast::<u8>() };
-        assert_eq!(
-            v_u8.into_iter().collect::<Vec<u8>>(),
-            vec![0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
-        );
-    }
-
-    #[test]
-    fn test_cast_u8_to_vec4u8() {
-        let v: Vec<u8> = vec![0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
-        let v_ptr = v.as_ptr();
-        let v_bufptr = unsafe { BufferPointer::new(&v_ptr, v.len()) };
-        let v_vec4u8 = unsafe { v_bufptr.cast::<Vec4u8>() };
-
-        assert_eq!(
-            v_vec4u8.into_iter().collect::<Vec<Vec4u8>>(),
-            vec![
-                Vec4u8(0, 0, 0, 0),
-                Vec4u8(1, 1, 1, 1),
-                Vec4u8(2, 2, 2, 2),
-                Vec4u8(3, 3, 3, 3)
-            ]
-        );
-    }
-}
+#[path = "vec4u8_tests.rs"]
+mod tests;

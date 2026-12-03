@@ -323,18 +323,5 @@ impl Drop for DecodePipeline {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn assert_send<T: Send>() {}
-
-    #[test]
-    fn test_decode_worker_types_are_send() {
-        assert_send::<ShmSlotPool>();
-        assert_send::<RemoteBuffer>();
-        assert_send::<ShardingDecompressor>();
-        assert_send::<filtering::ClientTileCache>();
-        assert_send::<DecodeCommand>();
-        assert_send::<DecodeResult>();
-    }
-}
+#[path = "decode_worker_tests.rs"]
+mod tests;

@@ -571,42 +571,5 @@ impl XwmHandler for WprsState {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_x11_resize_edge_to_xdg_all_edges() {
-        assert_eq!(
-            x11_resize_edge_to_xdg(X11ResizeEdge::Top),
-            SctkResizeEdge::Top
-        );
-        assert_eq!(
-            x11_resize_edge_to_xdg(X11ResizeEdge::Bottom),
-            SctkResizeEdge::Bottom
-        );
-        assert_eq!(
-            x11_resize_edge_to_xdg(X11ResizeEdge::Left),
-            SctkResizeEdge::Left
-        );
-        assert_eq!(
-            x11_resize_edge_to_xdg(X11ResizeEdge::Right),
-            SctkResizeEdge::Right
-        );
-        assert_eq!(
-            x11_resize_edge_to_xdg(X11ResizeEdge::TopLeft),
-            SctkResizeEdge::TopLeft
-        );
-        assert_eq!(
-            x11_resize_edge_to_xdg(X11ResizeEdge::TopRight),
-            SctkResizeEdge::TopRight
-        );
-        assert_eq!(
-            x11_resize_edge_to_xdg(X11ResizeEdge::BottomLeft),
-            SctkResizeEdge::BottomLeft
-        );
-        assert_eq!(
-            x11_resize_edge_to_xdg(X11ResizeEdge::BottomRight),
-            SctkResizeEdge::BottomRight
-        );
-    }
-}
+#[path = "xwayland_tests.rs"]
+mod tests;
