@@ -115,14 +115,10 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 
 use crate::buffer_pointer::BufferPointer;
-use crate::filtering::DecodeCacheCtx;
-use crate::filtering::FrameRows;
-use crate::filtering::PhaseAQuadHashes;
-use crate::filtering::PhaseASchedule;
 use crate::filtering::RowKernel;
-use crate::filtering::ScanSubBand;
-use crate::filtering::ShadowRows;
-use crate::filtering::Step2HitCtx;
+use crate::filtering::decode::DecodeCacheCtx;
+use crate::filtering::decode::FrameRows;
+use crate::filtering::decode::Step2HitCtx;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
@@ -134,6 +130,10 @@ use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::palette::validate_palette_indices_scalar;
+use crate::filtering::phase_a::PhaseAQuadHashes;
+use crate::filtering::phase_a::PhaseASchedule;
+use crate::filtering::phase_a::ScanSubBand;
+use crate::filtering::phase_a::ShadowRows;
 use crate::filtering::tile_cache::SlotScans;
 use crate::filtering::tile_cache::SyncL1Slots;
 use crate::filtering::tile_cache::ValidatedCacheHit;
@@ -1648,13 +1648,13 @@ impl Tier {
         rect: TileRect,
         state: &mut CompressorWorkerState,
     ) -> LeafPayload {
-        crate::filtering::filter_aos_zstd_leaf_with::<Kernel, HAS_ALPHA>(
+        crate::filtering::encode::filter_aos_zstd_leaf_with::<Kernel, HAS_ALPHA>(
             Kernel, aos, stride_px, rect, state,
         )
     }
 
     /// # Safety
-    /// Caller must uphold [`crate::filtering::filter_alpha_from_bgra_with`] preconditions.
+    /// Caller must uphold [`crate::filtering::encode::filter_alpha_from_bgra_with`] preconditions.
     #[inline(always)]
     pub(in crate::filtering) unsafe fn filter_alpha_from_bgra(
         self,
@@ -1666,9 +1666,9 @@ impl Tier {
         filt_alpha: &mut Vec<u8>,
     ) -> Option<u8> {
         // SAFETY: By this method's `# Safety` contract, the caller upholds
-        // every precondition of `crate::filtering::filter_alpha_from_bgra_with`.
+        // every precondition of `crate::filtering::encode::filter_alpha_from_bgra_with`.
         unsafe {
-            crate::filtering::filter_alpha_from_bgra_with(
+            crate::filtering::encode::filter_alpha_from_bgra_with(
                 Kernel, src, stride_px, tw, th, alpha_rows, filt_alpha,
             )
         }
@@ -1685,7 +1685,7 @@ impl Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`crate::filtering::unfilter_tiles_worker_with`] invariants.
+    /// Caller must uphold [`crate::filtering::decode::unfilter_tiles_worker_with`] invariants.
     #[inline(always)]
     pub(in crate::filtering) unsafe fn unfilter_tiles_worker<'a, F>(
         self,
@@ -1704,12 +1704,12 @@ impl Tier {
         // SAFETY: Caller upholds validated-frame and disjoint-tile invariants.
         unsafe {
             if has_alpha {
-                crate::filtering::unfilter_tiles_worker_with::<Kernel, true, F>(
+                crate::filtering::decode::unfilter_tiles_worker_with::<Kernel, true, F>(
                     Kernel, self, tile_rects, frame, claimed, completed, first_err, cache_ctx,
                     next_tile, state,
                 );
             } else {
-                crate::filtering::unfilter_tiles_worker_with::<Kernel, false, F>(
+                crate::filtering::decode::unfilter_tiles_worker_with::<Kernel, false, F>(
                     Kernel, self, tile_rects, frame, claimed, completed, first_err, cache_ctx,
                     next_tile, state,
                 );
@@ -1718,7 +1718,7 @@ impl Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`crate::filtering::blit_hits_worker_with`] invariants.
+    /// Caller must uphold [`crate::filtering::decode::blit_hits_worker_with`] invariants.
     #[inline(always)]
     pub(in crate::filtering) unsafe fn blit_hits_worker(
         self,
@@ -1730,14 +1730,14 @@ impl Tier {
     ) {
         // SAFETY: Caller upholds validated-hit and disjoint-tile invariants.
         unsafe {
-            crate::filtering::blit_hits_worker_with(
+            crate::filtering::decode::blit_hits_worker_with(
                 Kernel, l1_slots, hits, tile_rects, frame, next_hit,
             );
         }
     }
 
     /// # Safety
-    /// Caller must uphold [`crate::filtering::resolve_hits_worker_with`] invariants.
+    /// Caller must uphold [`crate::filtering::decode::resolve_hits_worker_with`] invariants.
     #[inline(always)]
     pub(in crate::filtering) unsafe fn resolve_hits_worker(
         self,
@@ -1752,11 +1752,11 @@ impl Tier {
         // SAFETY: Caller upholds Step-2 disjoint-slot and disjoint-tile invariants.
         unsafe {
             if has_alpha {
-                crate::filtering::resolve_hits_worker_with::<Kernel, true>(
+                crate::filtering::decode::resolve_hits_worker_with::<Kernel, true>(
                     Kernel, self, ctx, tile_rects, frame, next_job, first_err, state,
                 );
             } else {
-                crate::filtering::resolve_hits_worker_with::<Kernel, false>(
+                crate::filtering::decode::resolve_hits_worker_with::<Kernel, false>(
                     Kernel, self, ctx, tile_rects, frame, next_job, first_err, state,
                 );
             }
@@ -1769,7 +1769,7 @@ impl Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`crate::filtering::unfilter_aos_zstd_rows_with`] invariants.
+    /// Caller must uphold [`crate::filtering::decode::unfilter_aos_zstd_rows_with`] invariants.
     #[inline(never)]
     pub(in crate::filtering) unsafe fn unfilter_aos_zstd_rows<
         const STREAM: bool,
@@ -1793,7 +1793,7 @@ impl Tier {
         // SAFETY: Caller upholds validated-frame and disjoint-rect invariants;
         // `Kernel::STREAM_ALIGN == 1` never issues streaming stores.
         unsafe {
-            crate::filtering::unfilter_aos_zstd_rows_with::<Kernel, false, CONST_ALPHA>(
+            crate::filtering::decode::unfilter_aos_zstd_rows_with::<Kernel, false, CONST_ALPHA>(
                 Kernel,
                 predictors,
                 filt_bgr,
@@ -1813,7 +1813,7 @@ impl Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`crate::filtering::decode_jpeg_alpha_rows_with`] invariants.
+    /// Caller must uphold [`crate::filtering::decode::decode_jpeg_alpha_rows_with`] invariants.
     #[inline(never)]
     pub(in crate::filtering) unsafe fn decode_jpeg_alpha_rows<
         const STREAM: bool,
@@ -1834,7 +1834,7 @@ impl Tier {
         // SAFETY: Caller upholds validated-frame and disjoint-rect invariants;
         // `Kernel::STREAM_ALIGN == 1` never issues streaming stores.
         unsafe {
-            crate::filtering::decode_jpeg_alpha_rows_with::<Kernel, false, CONST_ALPHA>(
+            crate::filtering::decode::decode_jpeg_alpha_rows_with::<Kernel, false, CONST_ALPHA>(
                 Kernel,
                 a_filt,
                 const_alpha,
@@ -1851,7 +1851,7 @@ impl Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`crate::filtering::decode_jpeg_alpha_rows_in_place_with`] invariants.
+    /// Caller must uphold [`crate::filtering::decode::decode_jpeg_alpha_rows_in_place_with`] invariants.
     #[inline(never)]
     pub(in crate::filtering) unsafe fn decode_jpeg_alpha_rows_in_place<const CONST_ALPHA: bool>(
         self,
@@ -1867,7 +1867,7 @@ impl Tier {
     ) {
         // SAFETY: Caller upholds validated-frame, initialized-BGRX, and disjoint-rect invariants.
         unsafe {
-            crate::filtering::decode_jpeg_alpha_rows_in_place_with::<Kernel, CONST_ALPHA>(
+            crate::filtering::decode::decode_jpeg_alpha_rows_in_place_with::<Kernel, CONST_ALPHA>(
                 Kernel,
                 a_filt,
                 const_alpha,
@@ -1883,7 +1883,7 @@ impl Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`crate::filtering::copy_and_scan_rect_to_shadow_with`] invariants.
+    /// Caller must uphold [`crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with`] invariants.
     #[inline(always)]
     pub(in crate::filtering) unsafe fn copy_and_scan_rect_to_shadow<const HAS_ALPHA: bool>(
         self,
@@ -1894,14 +1894,14 @@ impl Tier {
     ) -> RectScanMeta {
         // SAFETY: Caller upholds disjoint-rect shadow invariants.
         unsafe {
-            crate::filtering::copy_and_scan_rect_to_shadow_with::<Kernel, HAS_ALPHA>(
+            crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with::<Kernel, HAS_ALPHA>(
                 Kernel, src, shadow, stride, rect,
             )
         }
     }
 
     /// # Safety
-    /// Caller must uphold [`crate::filtering::diff_and_update_worker_with`] invariants.
+    /// Caller must uphold [`crate::filtering::phase_a::diff_and_update_worker_with`] invariants.
     #[inline(always)]
     pub(in crate::filtering) unsafe fn diff_and_update_worker(
         self,
@@ -1924,7 +1924,7 @@ impl Tier {
         // SAFETY: Caller upholds disjoint-band shadow invariants.
         unsafe {
             if has_alpha {
-                crate::filtering::diff_and_update_worker_with::<Kernel, true>(
+                crate::filtering::phase_a::diff_and_update_worker_with::<Kernel, true>(
                     Kernel,
                     data,
                     aos,
@@ -1942,7 +1942,7 @@ impl Tier {
                     worker_idx,
                 );
             } else {
-                crate::filtering::diff_and_update_worker_with::<Kernel, false>(
+                crate::filtering::phase_a::diff_and_update_worker_with::<Kernel, false>(
                     Kernel,
                     data,
                     aos,
@@ -1984,7 +1984,7 @@ impl Tier {
         // SAFETY: Caller upholds disjoint-band and scroll-band shadow invariants.
         unsafe {
             if has_alpha {
-                crate::filtering::diff_and_update_scroll_worker_with::<Kernel, true>(
+                crate::filtering::phase_a::diff_and_update_scroll_worker_with::<Kernel, true>(
                     Kernel,
                     data,
                     aos,
@@ -2001,7 +2001,7 @@ impl Tier {
                     next_sub,
                 );
             } else {
-                crate::filtering::diff_and_update_scroll_worker_with::<Kernel, false>(
+                crate::filtering::phase_a::diff_and_update_scroll_worker_with::<Kernel, false>(
                     Kernel,
                     data,
                     aos,
@@ -2031,7 +2031,7 @@ impl Tier {
     ) -> bool {
         // SAFETY: Caller upholds disjoint-rect shadow invariants.
         unsafe {
-            crate::filtering::diff_and_update_strip_with::<Kernel, HAS_ALPHA>(
+            crate::filtering::phase_a::diff_and_update_strip_with::<Kernel, HAS_ALPHA>(
                 Kernel, aos, shadow, stride_px, rect,
             )
         }
@@ -2049,7 +2049,7 @@ impl Tier {
         y1: usize,
         dirty_slots: &[AtomicU32],
     ) {
-        let ctx = crate::filtering::ActiveRowBandCtx {
+        let ctx = crate::filtering::phase_a::ActiveRowBandCtx {
             data,
             aos,
             shadow,
@@ -2064,7 +2064,9 @@ impl Tier {
         };
         // SAFETY: Caller upholds disjoint-row shadow invariants.
         unsafe {
-            crate::filtering::diff_and_update_row_band_2d_with::<Kernel, HAS_ALPHA>(Kernel, &ctx);
+            crate::filtering::phase_a::diff_and_update_row_band_2d_with::<Kernel, HAS_ALPHA>(
+                Kernel, &ctx,
+            );
         }
     }
 

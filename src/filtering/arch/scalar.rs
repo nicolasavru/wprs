@@ -631,14 +631,14 @@ mod tier {
 
     use super::ScalarKernel;
     use crate::buffer_pointer::BufferPointer;
-    use crate::filtering::DecodeCacheCtx;
-    use crate::filtering::FrameRows;
-    use crate::filtering::PhaseAQuadHashes;
-    use crate::filtering::PhaseASchedule;
     use crate::filtering::RowKernel;
-    use crate::filtering::ScanSubBand;
-    use crate::filtering::ShadowRows;
-    use crate::filtering::Step2HitCtx;
+    use crate::filtering::decode::DecodeCacheCtx;
+    use crate::filtering::decode::FrameRows;
+    use crate::filtering::decode::Step2HitCtx;
+    use crate::filtering::phase_a::PhaseAQuadHashes;
+    use crate::filtering::phase_a::PhaseASchedule;
+    use crate::filtering::phase_a::ScanSubBand;
+    use crate::filtering::phase_a::ShadowRows;
     use crate::filtering::tile_cache::SlotScans;
     use crate::filtering::tile_cache::SyncL1Slots;
     use crate::filtering::tile_cache::ValidatedCacheHit;
@@ -674,7 +674,7 @@ mod tier {
             rect: TileRect,
             state: &mut CompressorWorkerState,
         ) -> LeafPayload {
-            crate::filtering::filter_aos_zstd_leaf_with::<ScalarKernel, HAS_ALPHA>(
+            crate::filtering::encode::filter_aos_zstd_leaf_with::<ScalarKernel, HAS_ALPHA>(
                 ScalarKernel,
                 aos,
                 stride_px,
@@ -684,7 +684,7 @@ mod tier {
         }
 
         /// # Safety
-        /// Caller must uphold [`crate::filtering::filter_alpha_from_bgra_with`]
+        /// Caller must uphold [`crate::filtering::encode::filter_alpha_from_bgra_with`]
         /// preconditions.
         #[inline(always)]
         pub(in crate::filtering) unsafe fn filter_alpha_from_bgra(
@@ -697,9 +697,9 @@ mod tier {
             filt_alpha: &mut Vec<u8>,
         ) -> Option<u8> {
             // SAFETY: By this method's `# Safety` contract, the caller upholds
-            // every precondition of `crate::filtering::filter_alpha_from_bgra_with`.
+            // every precondition of `crate::filtering::encode::filter_alpha_from_bgra_with`.
             unsafe {
-                crate::filtering::filter_alpha_from_bgra_with(
+                crate::filtering::encode::filter_alpha_from_bgra_with(
                     ScalarKernel,
                     src,
                     stride_px,
@@ -732,7 +732,7 @@ mod tier {
         }
 
         /// # Safety
-        /// Caller must uphold [`crate::filtering::unfilter_tiles_worker_with`] invariants.
+        /// Caller must uphold [`crate::filtering::decode::unfilter_tiles_worker_with`] invariants.
         #[inline(always)]
         pub(in crate::filtering) unsafe fn unfilter_tiles_worker<'a, F>(
             self,
@@ -751,7 +751,7 @@ mod tier {
             // SAFETY: Caller upholds validated-frame and disjoint-tile invariants.
             unsafe {
                 if has_alpha {
-                    crate::filtering::unfilter_tiles_worker_with::<ScalarKernel, true, F>(
+                    crate::filtering::decode::unfilter_tiles_worker_with::<ScalarKernel, true, F>(
                         ScalarKernel,
                         self,
                         tile_rects,
@@ -764,7 +764,7 @@ mod tier {
                         state,
                     );
                 } else {
-                    crate::filtering::unfilter_tiles_worker_with::<ScalarKernel, false, F>(
+                    crate::filtering::decode::unfilter_tiles_worker_with::<ScalarKernel, false, F>(
                         ScalarKernel,
                         self,
                         tile_rects,
@@ -781,7 +781,7 @@ mod tier {
         }
 
         /// # Safety
-        /// Caller must uphold [`crate::filtering::blit_hits_worker_with`] invariants.
+        /// Caller must uphold [`crate::filtering::decode::blit_hits_worker_with`] invariants.
         #[inline(always)]
         pub(in crate::filtering) unsafe fn blit_hits_worker(
             self,
@@ -793,7 +793,7 @@ mod tier {
         ) {
             // SAFETY: Caller upholds validated-hit and disjoint-tile invariants.
             unsafe {
-                crate::filtering::blit_hits_worker_with(
+                crate::filtering::decode::blit_hits_worker_with(
                     ScalarKernel,
                     l1_slots,
                     hits,
@@ -805,7 +805,7 @@ mod tier {
         }
 
         /// # Safety
-        /// Caller must uphold [`crate::filtering::resolve_hits_worker_with`] invariants.
+        /// Caller must uphold [`crate::filtering::decode::resolve_hits_worker_with`] invariants.
         #[inline(always)]
         pub(in crate::filtering) unsafe fn resolve_hits_worker(
             self,
@@ -820,7 +820,7 @@ mod tier {
             // SAFETY: Caller upholds Step-2 disjoint-slot and disjoint-tile invariants.
             unsafe {
                 if has_alpha {
-                    crate::filtering::resolve_hits_worker_with::<ScalarKernel, true>(
+                    crate::filtering::decode::resolve_hits_worker_with::<ScalarKernel, true>(
                         ScalarKernel,
                         self,
                         ctx,
@@ -831,7 +831,7 @@ mod tier {
                         state,
                     );
                 } else {
-                    crate::filtering::resolve_hits_worker_with::<ScalarKernel, false>(
+                    crate::filtering::decode::resolve_hits_worker_with::<ScalarKernel, false>(
                         ScalarKernel,
                         self,
                         ctx,
@@ -846,7 +846,7 @@ mod tier {
         }
 
         /// # Safety
-        /// Caller must uphold [`crate::filtering::unfilter_aos_zstd_rows_with`] invariants.
+        /// Caller must uphold [`crate::filtering::decode::unfilter_aos_zstd_rows_with`] invariants.
         #[inline(never)]
         pub(in crate::filtering) unsafe fn unfilter_aos_zstd_rows<
             const STREAM: bool,
@@ -870,7 +870,11 @@ mod tier {
             // SAFETY: Caller upholds validated-frame and disjoint-rect invariants;
             // `ScalarKernel::STREAM_ALIGN == 1` never issues streaming stores.
             unsafe {
-                crate::filtering::unfilter_aos_zstd_rows_with::<ScalarKernel, false, CONST_ALPHA>(
+                crate::filtering::decode::unfilter_aos_zstd_rows_with::<
+                    ScalarKernel,
+                    false,
+                    CONST_ALPHA,
+                >(
                     ScalarKernel,
                     predictors,
                     filt_bgr,
@@ -890,7 +894,7 @@ mod tier {
         }
 
         /// # Safety
-        /// Caller must uphold [`crate::filtering::decode_jpeg_alpha_rows_with`] invariants.
+        /// Caller must uphold [`crate::filtering::decode::decode_jpeg_alpha_rows_with`] invariants.
         #[inline(never)]
         pub(in crate::filtering) unsafe fn decode_jpeg_alpha_rows<
             const STREAM: bool,
@@ -911,7 +915,11 @@ mod tier {
             // SAFETY: Caller upholds validated-frame and disjoint-rect invariants;
             // `ScalarKernel::STREAM_ALIGN == 1` never issues streaming stores.
             unsafe {
-                crate::filtering::decode_jpeg_alpha_rows_with::<ScalarKernel, false, CONST_ALPHA>(
+                crate::filtering::decode::decode_jpeg_alpha_rows_with::<
+                    ScalarKernel,
+                    false,
+                    CONST_ALPHA,
+                >(
                     ScalarKernel,
                     a_filt,
                     const_alpha,
@@ -928,7 +936,7 @@ mod tier {
         }
 
         /// # Safety
-        /// Caller must uphold [`crate::filtering::decode_jpeg_alpha_rows_in_place_with`] invariants.
+        /// Caller must uphold [`crate::filtering::decode::decode_jpeg_alpha_rows_in_place_with`] invariants.
         #[inline(never)]
         pub(in crate::filtering) unsafe fn decode_jpeg_alpha_rows_in_place<
             const CONST_ALPHA: bool,
@@ -946,7 +954,10 @@ mod tier {
         ) {
             // SAFETY: Caller upholds validated-frame, initialized-BGRX, and disjoint-rect invariants.
             unsafe {
-                crate::filtering::decode_jpeg_alpha_rows_in_place_with::<ScalarKernel, CONST_ALPHA>(
+                crate::filtering::decode::decode_jpeg_alpha_rows_in_place_with::<
+                    ScalarKernel,
+                    CONST_ALPHA,
+                >(
                     ScalarKernel,
                     a_filt,
                     const_alpha,
@@ -962,7 +973,7 @@ mod tier {
         }
 
         /// # Safety
-        /// Caller must uphold [`crate::filtering::copy_and_scan_rect_to_shadow_with`] invariants.
+        /// Caller must uphold [`crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with`] invariants.
         #[inline(always)]
         pub(in crate::filtering) unsafe fn copy_and_scan_rect_to_shadow<const HAS_ALPHA: bool>(
             self,
@@ -973,18 +984,15 @@ mod tier {
         ) -> RectScanMeta {
             // SAFETY: Caller upholds disjoint-rect shadow invariants.
             unsafe {
-                crate::filtering::copy_and_scan_rect_to_shadow_with::<ScalarKernel, HAS_ALPHA>(
+                crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with::<
                     ScalarKernel,
-                    src,
-                    shadow,
-                    stride,
-                    rect,
-                )
+                    HAS_ALPHA,
+                >(ScalarKernel, src, shadow, stride, rect)
             }
         }
 
         /// # Safety
-        /// Caller must uphold [`crate::filtering::diff_and_update_worker_with`] invariants.
+        /// Caller must uphold [`crate::filtering::phase_a::diff_and_update_worker_with`] invariants.
         #[inline(always)]
         pub(in crate::filtering) unsafe fn diff_and_update_worker(
             self,
@@ -1007,7 +1015,7 @@ mod tier {
             // SAFETY: Caller upholds disjoint-band shadow invariants.
             unsafe {
                 if has_alpha {
-                    crate::filtering::diff_and_update_worker_with::<ScalarKernel, true>(
+                    crate::filtering::phase_a::diff_and_update_worker_with::<ScalarKernel, true>(
                         ScalarKernel,
                         data,
                         aos,
@@ -1025,7 +1033,7 @@ mod tier {
                         worker_idx,
                     );
                 } else {
-                    crate::filtering::diff_and_update_worker_with::<ScalarKernel, false>(
+                    crate::filtering::phase_a::diff_and_update_worker_with::<ScalarKernel, false>(
                         ScalarKernel,
                         data,
                         aos,
@@ -1047,7 +1055,7 @@ mod tier {
         }
 
         /// # Safety
-        /// Caller must uphold [`crate::filtering::diff_and_update_scroll_worker_with`] invariants.
+        /// Caller must uphold [`crate::filtering::phase_a::diff_and_update_scroll_worker_with`] invariants.
         #[inline(never)]
         pub(in crate::filtering) unsafe fn diff_and_update_scroll_worker(
             self,
@@ -1069,7 +1077,10 @@ mod tier {
             // SAFETY: Caller upholds disjoint-band and scroll-band invariants.
             unsafe {
                 if has_alpha {
-                    crate::filtering::diff_and_update_scroll_worker_with::<ScalarKernel, true>(
+                    crate::filtering::phase_a::diff_and_update_scroll_worker_with::<
+                        ScalarKernel,
+                        true,
+                    >(
                         ScalarKernel,
                         data,
                         aos,
@@ -1086,7 +1097,10 @@ mod tier {
                         next_sub,
                     );
                 } else {
-                    crate::filtering::diff_and_update_scroll_worker_with::<ScalarKernel, false>(
+                    crate::filtering::phase_a::diff_and_update_scroll_worker_with::<
+                        ScalarKernel,
+                        false,
+                    >(
                         ScalarKernel,
                         data,
                         aos,
@@ -1116,7 +1130,7 @@ mod tier {
         ) -> bool {
             // SAFETY: Caller upholds disjoint-rect shadow invariants.
             unsafe {
-                crate::filtering::diff_and_update_strip_with::<ScalarKernel, HAS_ALPHA>(
+                crate::filtering::phase_a::diff_and_update_strip_with::<ScalarKernel, HAS_ALPHA>(
                     ScalarKernel,
                     aos,
                     shadow,
@@ -1138,7 +1152,7 @@ mod tier {
             y1: usize,
             dirty_slots: &[AtomicU32],
         ) {
-            let ctx = crate::filtering::ActiveRowBandCtx {
+            let ctx = crate::filtering::phase_a::ActiveRowBandCtx {
                 data,
                 aos,
                 shadow,
@@ -1153,10 +1167,10 @@ mod tier {
             };
             // SAFETY: Caller upholds disjoint-row shadow invariants.
             unsafe {
-                crate::filtering::diff_and_update_row_band_2d_with::<ScalarKernel, HAS_ALPHA>(
+                crate::filtering::phase_a::diff_and_update_row_band_2d_with::<
                     ScalarKernel,
-                    &ctx,
-                );
+                    HAS_ALPHA,
+                >(ScalarKernel, &ctx);
             }
         }
 

@@ -114,8 +114,6 @@ use std::arch::x86_64::_mm256_zextsi128_si256;
 use std::mem::MaybeUninit;
 
 use crate::buffer_pointer::BufferPointer;
-use crate::filtering::ActiveRowBandCtx;
-use crate::filtering::QuadBbox;
 use crate::filtering::RowKernel;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
@@ -128,6 +126,8 @@ use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::palette::validate_palette_indices_scalar;
+use crate::filtering::phase_a::ActiveRowBandCtx;
+use crate::filtering::phase_a::QuadBbox;
 use crate::filtering::tile_hash;
 use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
 use crate::serialization::framing::packed_palette_indices_len;
@@ -2845,7 +2845,7 @@ impl RowKernel for Kernel {
     unsafe fn screen_and_diff_row_band_2d<const HAS_ALPHA: bool>(
         self,
         ctx: &ActiveRowBandCtx<'_>,
-        scans: &crate::filtering::SlotScans,
+        scans: &crate::filtering::tile_cache::SlotScans,
         prev_hashes: &mut [tile_hash::TileHash],
     ) -> bool {
         if tile_hash::has_hw_aes() {

@@ -42,14 +42,6 @@ use std::sync::atomic::AtomicUsize;
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use crate::buffer_pointer::BufferPointer;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::DecodeCacheCtx;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::FrameRows;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::PhaseAQuadHashes;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::PhaseASchedule;
 #[cfg(all(
     target_arch = "x86_64",
     not(miri),
@@ -63,11 +55,19 @@ use crate::filtering::PhaseASchedule;
 ))]
 use crate::filtering::RowKernel;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::ScanSubBand;
+use crate::filtering::decode::DecodeCacheCtx;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::ShadowRows;
+use crate::filtering::decode::FrameRows;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::Step2HitCtx;
+use crate::filtering::decode::Step2HitCtx;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use crate::filtering::phase_a::PhaseAQuadHashes;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use crate::filtering::phase_a::PhaseASchedule;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use crate::filtering::phase_a::ScanSubBand;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use crate::filtering::phase_a::ShadowRows;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use crate::filtering::tile_cache::SlotScans;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -249,11 +249,11 @@ macro_rules! impl_finish_active_row_band_aes {
         #[target_feature(enable = $base_feat)]
         unsafe fn diff_and_update_row_band_2d_impl<const HAS_ALPHA: bool>(
             kernel: Kernel,
-            ctx: &crate::filtering::ActiveRowBandCtx<'_>,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
         ) {
             // SAFETY: Caller upholds disjoint-row shadow bounds invariants.
             unsafe {
-                crate::filtering::diff_and_update_row_band_2d_with::<Kernel, HAS_ALPHA>(
+                crate::filtering::phase_a::diff_and_update_row_band_2d_with::<Kernel, HAS_ALPHA>(
                     kernel, ctx,
                 );
             }
@@ -264,14 +264,14 @@ macro_rules! impl_finish_active_row_band_aes {
         #[target_feature(enable = $base_feat)]
         unsafe fn diff_and_update_active_band_fallback<const HAS_ALPHA: bool>(
             kernel: Kernel,
-            ctx: &crate::filtering::ActiveRowBandCtx<'_>,
-            qx_bboxes: &mut [crate::filtering::QuadBbox],
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            qx_bboxes: &mut [crate::filtering::phase_a::QuadBbox],
             trigger_y: usize,
             full_count: usize,
         ) {
             // SAFETY: Caller upholds disjoint-row shadow bounds invariants.
             unsafe {
-                crate::filtering::finish_active_row_band_2d_with::<Kernel, HAS_ALPHA>(
+                crate::filtering::phase_a::finish_active_row_band_2d_with::<Kernel, HAS_ALPHA>(
                     kernel, ctx, qx_bboxes, trigger_y, full_count,
                 );
             }
@@ -280,9 +280,9 @@ macro_rules! impl_finish_active_row_band_aes {
         #[inline(never)]
         #[target_feature(enable = $aes_feat)]
         unsafe fn diff_and_update_active_band_aes<const HAS_ALPHA: bool>(
-            ctx: &crate::filtering::ActiveRowBandCtx<'_>,
-            scans: &crate::filtering::SlotScans,
-            qx_bboxes: &mut [crate::filtering::QuadBbox],
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
+            qx_bboxes: &mut [crate::filtering::phase_a::QuadBbox],
             trigger_y: usize,
             mut full_count: usize,
         ) {
@@ -292,15 +292,15 @@ macro_rules! impl_finish_active_row_band_aes {
             use std::slice;
             use std::sync::atomic::Ordering;
 
-            use crate::filtering::CROP_CACHE_LOOKUP_MIN_PIXELS;
-            use crate::filtering::CROP_MAX_AREA_PCT;
-            use crate::filtering::STACK_HASH_CAP;
-            use crate::filtering::SUBTILE_W;
-            use crate::filtering::SlotDirty;
+            use crate::filtering::phase_a::CROP_CACHE_LOOKUP_MIN_PIXELS;
+            use crate::filtering::phase_a::CROP_MAX_AREA_PCT;
+            use crate::filtering::phase_a::STACK_HASH_CAP;
+            use crate::filtering::phase_a::SlotDirty;
             use crate::filtering::tile_hash::BandRowAction;
             use crate::filtering::tile_hash::RowTileHasher;
             use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
             use crate::filtering::tile_hash::x86_aes;
+            use crate::serialization::framing::SUBTILE_W;
             use crate::vec4u8::Vec4u8;
 
             let width = ctx.width;
@@ -530,14 +530,14 @@ macro_rules! impl_finish_active_row_band_aes {
         #[target_feature(enable = $base_feat)]
         unsafe fn diff_and_update_single_quad_impl<const HAS_ALPHA: bool>(
             kernel: Kernel,
-            ctx: &crate::filtering::ActiveRowBandCtx<'_>,
-            scans: &crate::filtering::SlotScans,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
             qx: usize,
             prev_hash: &mut crate::filtering::tile_hash::TileHash,
         ) -> bool {
             // SAFETY: Caller upholds disjoint-row shadow bounds and exclusive `qx` ownership.
             unsafe {
-                crate::filtering::diff_and_update_single_quad_with::<Kernel, HAS_ALPHA>(
+                crate::filtering::phase_a::diff_and_update_single_quad_with::<Kernel, HAS_ALPHA>(
                     kernel, ctx, scans, qx, prev_hash,
                 )
             }
@@ -548,13 +548,13 @@ macro_rules! impl_finish_active_row_band_aes {
         #[target_feature(enable = $base_feat)]
         unsafe fn screen_and_diff_row_band_fallback<const HAS_ALPHA: bool>(
             kernel: Kernel,
-            ctx: &crate::filtering::ActiveRowBandCtx<'_>,
-            scans: &crate::filtering::SlotScans,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
             prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
         ) -> bool {
             // SAFETY: Caller upholds disjoint-row shadow bounds and hash-slice invariants.
             unsafe {
-                crate::filtering::screen_and_diff_row_band_2d_with::<Kernel, HAS_ALPHA>(
+                crate::filtering::phase_a::screen_and_diff_row_band_2d_with::<Kernel, HAS_ALPHA>(
                     kernel,
                     ctx,
                     scans,
@@ -568,14 +568,14 @@ macro_rules! impl_finish_active_row_band_aes {
         #[target_feature(enable = $base_feat)]
         unsafe fn finish_screen_bailout_impl<const HAS_ALPHA: bool>(
             kernel: Kernel,
-            ctx: &crate::filtering::ActiveRowBandCtx<'_>,
-            scans: &crate::filtering::SlotScans,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
             start_qx: usize,
             prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
         ) -> bool {
-            use crate::filtering::ActiveRowBandCtx;
-            use crate::filtering::SUBTILE_W;
-            use crate::filtering::ShadowRows;
+            use crate::filtering::phase_a::ActiveRowBandCtx;
+            use crate::filtering::phase_a::ShadowRows;
+            use crate::serialization::framing::SUBTILE_W;
 
             let x_start = start_qx * SUBTILE_W;
             let (_, shifted_data) = ctx.data.split_at(x_start * 4);
@@ -602,7 +602,7 @@ macro_rules! impl_finish_active_row_band_aes {
             // exclusively owned by this worker.
             unsafe {
                 diff_and_update_row_band_2d_impl::<HAS_ALPHA>(kernel, &rem_ctx);
-                crate::filtering::sync_band_quad_hashes::<HAS_ALPHA>(
+                crate::filtering::phase_a::sync_band_quad_hashes::<HAS_ALPHA>(
                     ctx,
                     scans,
                     start_qx,
@@ -617,8 +617,8 @@ macro_rules! impl_finish_active_row_band_aes {
         #[target_feature(enable = $aes_feat)]
         unsafe fn screen_and_diff_row_band_aes<const HAS_ALPHA: bool>(
             kernel: Kernel,
-            ctx: &crate::filtering::ActiveRowBandCtx<'_>,
-            scans: &crate::filtering::SlotScans,
+            ctx: &crate::filtering::phase_a::ActiveRowBandCtx<'_>,
+            scans: &crate::filtering::tile_cache::SlotScans,
             prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
         ) -> bool {
             use std::arch::x86_64::_mm_aesenc_si128;
@@ -627,11 +627,11 @@ macro_rules! impl_finish_active_row_band_aes {
             use std::arch::x86_64::_mm_set1_epi32;
             use std::arch::x86_64::_mm_xor_si128;
 
-            use crate::filtering::SCREEN_MAX_MISMATCHES;
-            use crate::filtering::SUBTILE_W;
+            use crate::filtering::phase_a::SCREEN_MAX_MISMATCHES;
             use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
             use crate::filtering::tile_hash::leaf_meta;
             use crate::filtering::tile_hash::x86_aes;
+            use crate::serialization::framing::SUBTILE_W;
             use crate::serialization::framing::TileRect;
 
             let width = ctx.width;
@@ -800,14 +800,14 @@ macro_rules! define_tier_wrappers {
 
             use super::X86Tier;
             use crate::buffer_pointer::BufferPointer;
-            use crate::filtering::DecodeCacheCtx;
-            use crate::filtering::FrameRows;
-            use crate::filtering::PhaseAQuadHashes;
-            use crate::filtering::PhaseASchedule;
             use crate::filtering::RowKernel;
-            use crate::filtering::ScanSubBand;
-            use crate::filtering::ShadowRows;
-            use crate::filtering::Step2HitCtx;
+            use crate::filtering::decode::DecodeCacheCtx;
+            use crate::filtering::decode::FrameRows;
+            use crate::filtering::decode::Step2HitCtx;
+            use crate::filtering::phase_a::PhaseAQuadHashes;
+            use crate::filtering::phase_a::PhaseASchedule;
+            use crate::filtering::phase_a::ScanSubBand;
+            use crate::filtering::phase_a::ShadowRows;
             use crate::filtering::tile_cache::SlotScans;
             use crate::filtering::tile_cache::SyncL1Slots;
             use crate::filtering::tile_cache::ValidatedCacheHit;
@@ -843,15 +843,16 @@ macro_rules! define_tier_wrappers {
             ) -> LeafPayload {
                 // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`.
                 let kernel = unsafe { super::$tier_mod::Kernel::new_unchecked() };
-                crate::filtering::filter_aos_zstd_leaf_with::<super::$tier_mod::Kernel, HAS_ALPHA>(
-                    kernel, aos, stride_px, rect, state,
-                )
+                crate::filtering::encode::filter_aos_zstd_leaf_with::<
+                    super::$tier_mod::Kernel,
+                    HAS_ALPHA,
+                >(kernel, aos, stride_px, rect, state)
             }
 
             /// # Safety
             /// Caller must have verified `$feat` CPU support via
             /// `X86Tier::detect()` and uphold
-            /// [`crate::filtering::filter_alpha_from_bgra_with`] preconditions.
+            /// [`crate::filtering::encode::filter_alpha_from_bgra_with`] preconditions.
             #[target_feature(enable = $feat)]
             #[inline]
             pub(super) unsafe fn filter_alpha_from_bgra(
@@ -867,7 +868,7 @@ macro_rules! define_tier_wrappers {
                 // SAFETY: By this function's `# Safety` contract, the caller
                 // upholds every precondition of `filter_alpha_from_bgra_with`.
                 unsafe {
-                    crate::filtering::filter_alpha_from_bgra_with(
+                    crate::filtering::encode::filter_alpha_from_bgra_with(
                         kernel, src, stride_px, tw, th, alpha_rows, filt_alpha,
                     )
                 }
@@ -903,7 +904,7 @@ macro_rules! define_tier_wrappers {
                 // and upheld validated-frame/disjoint-tile invariants.
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::unfilter_tiles_worker_with::<
+                    crate::filtering::decode::unfilter_tiles_worker_with::<
                         super::$tier_mod::Kernel,
                         HAS_ALPHA,
                         F,
@@ -935,7 +936,7 @@ macro_rules! define_tier_wrappers {
                 // and upheld validated-hit and disjoint-tile invariants.
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::blit_hits_worker_with(
+                    crate::filtering::decode::blit_hits_worker_with(
                         kernel, l1_slots, hits, tile_rects, frame, next_hit,
                     );
                 }
@@ -955,7 +956,10 @@ macro_rules! define_tier_wrappers {
                 // and upheld Step-2 disjoint-slot and disjoint-tile invariants.
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::resolve_hits_worker_with::<super::$tier_mod::Kernel, HAS_ALPHA>(
+                    crate::filtering::decode::resolve_hits_worker_with::<
+                        super::$tier_mod::Kernel,
+                        HAS_ALPHA,
+                    >(
                         kernel,
                         $tier_variant,
                         ctx,
@@ -992,7 +996,7 @@ macro_rules! define_tier_wrappers {
                 // and upheld validated-frame/disjoint-rect/alignment invariants.
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::unfilter_aos_zstd_rows_with::<
+                    crate::filtering::decode::unfilter_aos_zstd_rows_with::<
                         super::$tier_mod::Kernel,
                         STREAM,
                         CONST_ALPHA,
@@ -1036,7 +1040,7 @@ macro_rules! define_tier_wrappers {
                 // and upheld validated-frame/disjoint-rect/alignment invariants.
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::decode_jpeg_alpha_rows_with::<
+                    crate::filtering::decode::decode_jpeg_alpha_rows_with::<
                         super::$tier_mod::Kernel,
                         STREAM,
                         CONST_ALPHA,
@@ -1073,7 +1077,7 @@ macro_rules! define_tier_wrappers {
                 // and upheld validated-frame/initialized-BGRX/disjoint-rect invariants.
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::decode_jpeg_alpha_rows_in_place_with::<
+                    crate::filtering::decode::decode_jpeg_alpha_rows_in_place_with::<
                         super::$tier_mod::Kernel,
                         CONST_ALPHA,
                     >(
@@ -1103,7 +1107,7 @@ macro_rules! define_tier_wrappers {
                 // and upheld disjoint-rect shadow invariants.
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::copy_and_scan_rect_to_shadow_with::<
+                    crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with::<
                         super::$tier_mod::Kernel,
                         HAS_ALPHA,
                     >(kernel, src, shadow, stride, rect)
@@ -1132,7 +1136,7 @@ macro_rules! define_tier_wrappers {
                 // and upheld disjoint-band shadow invariants.
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::diff_and_update_worker_with::<
+                    crate::filtering::phase_a::diff_and_update_worker_with::<
                         super::$tier_mod::Kernel,
                         HAS_ALPHA,
                     >(
@@ -1176,7 +1180,7 @@ macro_rules! define_tier_wrappers {
                 // and upheld disjoint-band and scroll-band shadow invariants.
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::diff_and_update_scroll_worker_with::<
+                    crate::filtering::phase_a::diff_and_update_scroll_worker_with::<
                         super::$tier_mod::Kernel,
                         HAS_ALPHA,
                     >(
@@ -1209,7 +1213,7 @@ macro_rules! define_tier_wrappers {
                 // SAFETY: Caller verified CPU feature support and disjoint-rect invariants.
                 unsafe {
                     let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::diff_and_update_strip_with::<
+                    crate::filtering::phase_a::diff_and_update_strip_with::<
                         super::$tier_mod::Kernel,
                         HAS_ALPHA,
                     >(kernel, aos, shadow, stride_px, rect)
@@ -1228,7 +1232,7 @@ macro_rules! define_tier_wrappers {
                 y1: usize,
                 dirty_slots: &[AtomicU32],
             ) {
-                let ctx = crate::filtering::ActiveRowBandCtx {
+                let ctx = crate::filtering::phase_a::ActiveRowBandCtx {
                     data,
                     aos,
                     shadow,
@@ -1383,13 +1387,10 @@ impl X86Tier {
                     target_feature = "avx512vbmi",
                 )),
             ))]
-            Self::Scalar => super::filter_aos_zstd_leaf_with::<ScalarKernel, HAS_ALPHA>(
+            Self::Scalar => crate::filtering::encode::filter_aos_zstd_leaf_with::<
                 ScalarKernel,
-                aos,
-                stride_px,
-                rect,
-                state,
-            ),
+                HAS_ALPHA,
+            >(ScalarKernel, aos, stride_px, rect, state),
             #[cfg(all(
                 not(target_feature = "avx2"),
                 not(all(
@@ -1465,7 +1466,7 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::filter_alpha_from_bgra_with`] preconditions.
+    /// Caller must uphold [`crate::filtering::encode::filter_alpha_from_bgra_with`] preconditions.
     #[inline(always)]
     pub(super) unsafe fn filter_alpha_from_bgra(
         self,
@@ -1487,9 +1488,9 @@ impl X86Tier {
                 )),
             ))]
             // SAFETY: By this method's `# Safety` contract, the caller upholds
-            // every precondition of `super::filter_alpha_from_bgra_with`.
+            // every precondition of `crate::filtering::encode::filter_alpha_from_bgra_with`.
             Self::Scalar => unsafe {
-                super::filter_alpha_from_bgra_with(
+                crate::filtering::encode::filter_alpha_from_bgra_with(
                     ScalarKernel,
                     src,
                     stride_px,
@@ -1557,9 +1558,12 @@ impl X86Tier {
                     target_feature = "avx512vbmi",
                 )),
             ))]
-            Self::Scalar => {
-                super::palette::is_bimodal_text_safe_with(ScalarKernel, aos, stride_px, rect)
-            },
+            Self::Scalar => crate::filtering::palette::is_bimodal_text_safe_with(
+                ScalarKernel,
+                aos,
+                stride_px,
+                rect,
+            ),
             #[cfg(all(
                 not(target_feature = "avx2"),
                 not(all(
@@ -1584,7 +1588,7 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::unfilter_tiles_worker_with`] invariants.
+    /// Caller must uphold [`crate::filtering::decode::unfilter_tiles_worker_with`] invariants.
     #[inline(always)]
     pub(super) unsafe fn unfilter_tiles_worker<'a, F>(
         self,
@@ -1615,7 +1619,7 @@ impl X86Tier {
                 ))]
                 Self::Scalar => {
                     if has_alpha {
-                        super::unfilter_tiles_worker_with::<ScalarKernel, true, F>(
+                        crate::filtering::decode::unfilter_tiles_worker_with::<ScalarKernel, true, F>(
                             ScalarKernel,
                             self,
                             tile_rects,
@@ -1628,7 +1632,11 @@ impl X86Tier {
                             state,
                         );
                     } else {
-                        super::unfilter_tiles_worker_with::<ScalarKernel, false, F>(
+                        crate::filtering::decode::unfilter_tiles_worker_with::<
+                            ScalarKernel,
+                            false,
+                            F,
+                        >(
                             ScalarKernel,
                             self,
                             tile_rects,
@@ -1699,7 +1707,7 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::blit_hits_worker_with`] invariants.
+    /// Caller must uphold [`crate::filtering::decode::blit_hits_worker_with`] invariants.
     #[inline(always)]
     pub(super) unsafe fn blit_hits_worker(
         self,
@@ -1722,7 +1730,7 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Scalar => super::blit_hits_worker_with(
+                Self::Scalar => crate::filtering::decode::blit_hits_worker_with(
                     ScalarKernel,
                     l1_slots,
                     hits,
@@ -1757,7 +1765,7 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::resolve_hits_worker_with`] invariants.
+    /// Caller must uphold [`crate::filtering::decode::resolve_hits_worker_with`] invariants.
     #[inline(always)]
     pub(super) unsafe fn resolve_hits_worker(
         self,
@@ -1784,7 +1792,7 @@ impl X86Tier {
                 ))]
                 Self::Scalar => {
                     if has_alpha {
-                        super::resolve_hits_worker_with::<ScalarKernel, true>(
+                        crate::filtering::decode::resolve_hits_worker_with::<ScalarKernel, true>(
                             ScalarKernel,
                             self,
                             ctx,
@@ -1795,7 +1803,7 @@ impl X86Tier {
                             state,
                         );
                     } else {
-                        super::resolve_hits_worker_with::<ScalarKernel, false>(
+                        crate::filtering::decode::resolve_hits_worker_with::<ScalarKernel, false>(
                             ScalarKernel,
                             self,
                             ctx,
@@ -1890,7 +1898,7 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::unfilter_aos_zstd_rows_with`] invariants.
+    /// Caller must uphold [`crate::filtering::decode::unfilter_aos_zstd_rows_with`] invariants.
     #[inline(always)]
     pub(super) unsafe fn unfilter_aos_zstd_rows<const STREAM: bool, const CONST_ALPHA: bool>(
         self,
@@ -1921,24 +1929,26 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Scalar => {
-                    super::unfilter_aos_zstd_rows_with::<ScalarKernel, false, CONST_ALPHA>(
-                        ScalarKernel,
-                        predictors,
-                        filt_bgr,
-                        alpha_filt,
-                        const_alpha,
-                        frame,
-                        x0,
-                        y0,
-                        tw,
-                        th,
-                        dec_row_a,
-                        dec_row_b,
-                        alpha_row_a,
-                        alpha_row_b,
-                    )
-                },
+                Self::Scalar => crate::filtering::decode::unfilter_aos_zstd_rows_with::<
+                    ScalarKernel,
+                    false,
+                    CONST_ALPHA,
+                >(
+                    ScalarKernel,
+                    predictors,
+                    filt_bgr,
+                    alpha_filt,
+                    const_alpha,
+                    frame,
+                    x0,
+                    y0,
+                    tw,
+                    th,
+                    dec_row_a,
+                    dec_row_b,
+                    alpha_row_a,
+                    alpha_row_b,
+                ),
                 #[cfg(all(
                     not(target_feature = "avx2"),
                     not(all(
@@ -2002,7 +2012,7 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::decode_jpeg_alpha_rows_with`] invariants.
+    /// Caller must uphold [`crate::filtering::decode::decode_jpeg_alpha_rows_with`] invariants.
     #[inline(always)]
     pub(super) unsafe fn decode_jpeg_alpha_rows<const STREAM: bool, const CONST_ALPHA: bool>(
         self,
@@ -2030,21 +2040,23 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Scalar => {
-                    super::decode_jpeg_alpha_rows_with::<ScalarKernel, false, CONST_ALPHA>(
-                        ScalarKernel,
-                        a_filt,
-                        const_alpha,
-                        jpeg_rows,
-                        frame,
-                        x0,
-                        y0,
-                        tw,
-                        th,
-                        alpha_row_a,
-                        alpha_row_b,
-                    )
-                },
+                Self::Scalar => crate::filtering::decode::decode_jpeg_alpha_rows_with::<
+                    ScalarKernel,
+                    false,
+                    CONST_ALPHA,
+                >(
+                    ScalarKernel,
+                    a_filt,
+                    const_alpha,
+                    jpeg_rows,
+                    frame,
+                    x0,
+                    y0,
+                    tw,
+                    th,
+                    alpha_row_a,
+                    alpha_row_b,
+                ),
                 #[cfg(all(
                     not(target_feature = "avx2"),
                     not(all(
@@ -2099,7 +2111,7 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::decode_jpeg_alpha_rows_in_place_with`] invariants.
+    /// Caller must uphold [`crate::filtering::decode::decode_jpeg_alpha_rows_in_place_with`] invariants.
     #[inline(always)]
     pub(super) unsafe fn decode_jpeg_alpha_rows_in_place<const CONST_ALPHA: bool>(
         self,
@@ -2126,20 +2138,21 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Scalar => {
-                    super::decode_jpeg_alpha_rows_in_place_with::<ScalarKernel, CONST_ALPHA>(
-                        ScalarKernel,
-                        a_filt,
-                        const_alpha,
-                        frame,
-                        x0,
-                        y0,
-                        tw,
-                        th,
-                        alpha_row_a,
-                        alpha_row_b,
-                    )
-                },
+                Self::Scalar => crate::filtering::decode::decode_jpeg_alpha_rows_in_place_with::<
+                    ScalarKernel,
+                    CONST_ALPHA,
+                >(
+                    ScalarKernel,
+                    a_filt,
+                    const_alpha,
+                    frame,
+                    x0,
+                    y0,
+                    tw,
+                    th,
+                    alpha_row_a,
+                    alpha_row_b,
+                ),
                 #[cfg(all(
                     not(target_feature = "avx2"),
                     not(all(
@@ -2191,7 +2204,7 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::copy_and_scan_rect_to_shadow_with`] invariants.
+    /// Caller must uphold [`crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with`] invariants.
     #[inline(always)]
     pub(super) unsafe fn copy_and_scan_rect_to_shadow<const HAS_ALPHA: bool>(
         self,
@@ -2213,15 +2226,10 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Scalar => {
-                    super::copy_and_scan_rect_to_shadow_with::<ScalarKernel, HAS_ALPHA>(
-                        ScalarKernel,
-                        src,
-                        shadow,
-                        stride,
-                        rect,
-                    )
-                },
+                Self::Scalar => crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with::<
+                    ScalarKernel,
+                    HAS_ALPHA,
+                >(ScalarKernel, src, shadow, stride, rect),
                 #[cfg(all(
                     not(target_feature = "avx2"),
                     not(all(
@@ -2249,7 +2257,7 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::diff_and_update_worker_with`] invariants.
+    /// Caller must uphold [`crate::filtering::phase_a::diff_and_update_worker_with`] invariants.
     #[inline(always)]
     pub(super) unsafe fn diff_and_update_worker(
         self,
@@ -2284,7 +2292,7 @@ impl X86Tier {
                 ))]
                 Self::Scalar => {
                     if has_alpha {
-                        super::diff_and_update_worker_with::<ScalarKernel, true>(
+                        crate::filtering::phase_a::diff_and_update_worker_with::<ScalarKernel, true>(
                             ScalarKernel,
                             data,
                             aos,
@@ -2302,7 +2310,7 @@ impl X86Tier {
                             worker_idx,
                         );
                     } else {
-                        super::diff_and_update_worker_with::<ScalarKernel, false>(
+                        crate::filtering::phase_a::diff_and_update_worker_with::<ScalarKernel, false>(
                             ScalarKernel,
                             data,
                             aos,
@@ -2450,7 +2458,7 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::diff_and_update_scroll_worker_with`] invariants.
+    /// Caller must uphold [`crate::filtering::phase_a::diff_and_update_scroll_worker_with`] invariants.
     #[inline(never)]
     pub(super) unsafe fn diff_and_update_scroll_worker(
         self,
@@ -2484,7 +2492,10 @@ impl X86Tier {
                 ))]
                 Self::Scalar => {
                     if has_alpha {
-                        super::diff_and_update_scroll_worker_with::<ScalarKernel, true>(
+                        crate::filtering::phase_a::diff_and_update_scroll_worker_with::<
+                            ScalarKernel,
+                            true,
+                        >(
                             ScalarKernel,
                             data,
                             aos,
@@ -2501,7 +2512,10 @@ impl X86Tier {
                             next_sub,
                         );
                     } else {
-                        super::diff_and_update_scroll_worker_with::<ScalarKernel, false>(
+                        crate::filtering::phase_a::diff_and_update_scroll_worker_with::<
+                            ScalarKernel,
+                            false,
+                        >(
                             ScalarKernel,
                             data,
                             aos,
@@ -2661,13 +2675,10 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Scalar => super::diff_and_update_strip_with::<ScalarKernel, HAS_ALPHA>(
+                Self::Scalar => crate::filtering::phase_a::diff_and_update_strip_with::<
                     ScalarKernel,
-                    aos,
-                    shadow,
-                    stride_px,
-                    rect,
-                ),
+                    HAS_ALPHA,
+                >(ScalarKernel, aos, shadow, stride_px, rect),
                 #[cfg(all(
                     not(target_feature = "avx2"),
                     not(all(
@@ -2719,7 +2730,7 @@ impl X86Tier {
                     )),
                 ))]
                 Self::Scalar => {
-                    let ctx = super::ActiveRowBandCtx {
+                    let ctx = crate::filtering::phase_a::ActiveRowBandCtx {
                         data,
                         aos,
                         shadow,
@@ -2732,10 +2743,10 @@ impl X86Tier {
                         slot_scans: None,
                         cache_non_empty: false,
                     };
-                    super::diff_and_update_row_band_2d_with::<ScalarKernel, HAS_ALPHA>(
+                    crate::filtering::phase_a::diff_and_update_row_band_2d_with::<
                         ScalarKernel,
-                        &ctx,
-                    );
+                        HAS_ALPHA,
+                    >(ScalarKernel, &ctx);
                 },
                 #[cfg(all(
                     not(target_feature = "avx2"),
@@ -2785,7 +2796,7 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::scroll::detect_copy_rects_in_band_with`] invariants.
+    /// Caller must uphold [`crate::filtering::scroll::detect_copy_rects_in_band_with`] invariants.
     #[inline(always)]
     pub(super) unsafe fn detect_copy_rects_in_band<const HAS_ALPHA: bool>(
         self,
@@ -2795,9 +2806,9 @@ impl X86Tier {
         stride_px: usize,
         band_y0: usize,
         band_y1: usize,
-        hints: &super::scroll::FrameHints,
+        hints: &crate::filtering::scroll::FrameHints,
         out: &mut Vec<CopyRect>,
-    ) -> super::scroll::BandActivityMasks {
+    ) -> crate::filtering::scroll::BandActivityMasks {
         // SAFETY: Each arm's tier witness verifies required CPU features, and
         // caller upholds band and buffer bounds invariants.
         unsafe {
@@ -2811,19 +2822,20 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Scalar => {
-                    super::scroll::detect_copy_rects_in_band_with::<ScalarKernel, HAS_ALPHA>(
-                        ScalarKernel,
-                        aos,
-                        prev,
-                        width,
-                        stride_px,
-                        band_y0,
-                        band_y1,
-                        hints,
-                        out,
-                    )
-                },
+                Self::Scalar => crate::filtering::scroll::detect_copy_rects_in_band_with::<
+                    ScalarKernel,
+                    HAS_ALPHA,
+                >(
+                    ScalarKernel,
+                    aos,
+                    prev,
+                    width,
+                    stride_px,
+                    band_y0,
+                    band_y1,
+                    hints,
+                    out,
+                ),
                 #[cfg(all(
                     not(target_feature = "avx2"),
                     not(all(
@@ -2851,7 +2863,7 @@ impl X86Tier {
     }
 
     /// # Safety
-    /// Caller must uphold [`super::scroll::copy_strided_rows_stream_with`] invariants.
+    /// Caller must uphold [`crate::filtering::scroll::copy_strided_rows_stream_with`] invariants.
     #[inline(always)]
     pub(super) unsafe fn copy_strided_rows_stream(
         self,
@@ -2875,9 +2887,9 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Scalar => {
-                    super::scroll::copy_strided_rows_temporal(src, dst, rows, row_len, step, pf_src)
-                },
+                Self::Scalar => crate::filtering::scroll::copy_strided_rows_temporal(
+                    src, dst, rows, row_len, step, pf_src,
+                ),
                 #[cfg(all(
                     not(target_feature = "avx2"),
                     not(all(
@@ -2989,7 +3001,7 @@ pub(super) fn verify_all_supported_kernels() -> Vec<X86Tier> {
         )),
     ))]
     {
-        super::tests::verify_kernel_matches_scalar(ScalarKernel, "scalar");
+        crate::filtering::tests::verify_kernel_matches_scalar(ScalarKernel, "scalar");
         tested.push(X86Tier::Scalar);
     }
 

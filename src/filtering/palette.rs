@@ -23,8 +23,8 @@ use std::mem::MaybeUninit;
 use std::slice;
 
 use crate::buffer_pointer::BufferPointer;
-use crate::filtering::FrameRows;
 use crate::filtering::RowKernel;
+use crate::filtering::decode::FrameRows;
 use crate::prelude::*;
 use crate::serialization::framing::SUBTILE_H;
 use crate::serialization::framing::SUBTILE_W;

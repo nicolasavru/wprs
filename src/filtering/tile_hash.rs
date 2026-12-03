@@ -42,8 +42,8 @@ use std::hash::BuildHasher;
 use std::mem::MaybeUninit;
 
 use crate::buffer_pointer::BufferPointer;
-use crate::filtering::SUBTILE_W;
 use crate::filtering::tile_cache::SlotScans;
+use crate::serialization::framing::SUBTILE_W;
 use crate::serialization::framing::TileRect;
 use crate::vec4u8::Vec4u8;
 

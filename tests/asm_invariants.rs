@@ -765,7 +765,8 @@ mod tests {
 
         // `overwrite_and_hash_band_row_major` is inlined into `try_overwrite_full_band`.
         let overwrite_bands = bin.require_matching("try_overwrite_full_band", 2, |f| {
-            f.name.contains("wprs::filtering::try_overwrite_full_band")
+            f.name
+                .contains("wprs::filtering::phase_a::try_overwrite_full_band")
                 || f.name.contains("overwrite_and_hash_band_row_major")
         });
         for func in overwrite_bands {

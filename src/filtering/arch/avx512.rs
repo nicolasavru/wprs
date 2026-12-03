@@ -106,8 +106,6 @@ use std::arch::x86_64::_mm512_zextsi256_si512;
 use std::mem::MaybeUninit;
 
 use crate::buffer_pointer::BufferPointer;
-use crate::filtering::ActiveRowBandCtx;
-use crate::filtering::QuadBbox;
 use crate::filtering::RowKernel;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
@@ -120,6 +118,8 @@ use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
 use crate::filtering::palette::validate_palette_indices_scalar;
+use crate::filtering::phase_a::ActiveRowBandCtx;
+use crate::filtering::phase_a::QuadBbox;
 use crate::filtering::tile_hash;
 use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
 use crate::serialization::framing::packed_palette_indices_len;
@@ -2594,7 +2594,7 @@ impl RowKernel for Kernel {
     unsafe fn screen_and_diff_row_band_2d<const HAS_ALPHA: bool>(
         self,
         ctx: &ActiveRowBandCtx<'_>,
-        scans: &crate::filtering::SlotScans,
+        scans: &crate::filtering::tile_cache::SlotScans,
         prev_hashes: &mut [tile_hash::TileHash],
     ) -> bool {
         if tile_hash::has_hw_vaes() {
@@ -2626,7 +2626,7 @@ impl_finish_active_row_band_aes!(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,vaes")]
 unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
     ctx: &ActiveRowBandCtx<'_>,
-    scans: &crate::filtering::SlotScans,
+    scans: &crate::filtering::tile_cache::SlotScans,
     qx_bboxes: &mut [QuadBbox],
     trigger_y: usize,
     mut full_count: usize,
@@ -2635,14 +2635,14 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
     use std::slice;
     use std::sync::atomic::Ordering;
 
-    use crate::filtering::CROP_CACHE_LOOKUP_MIN_PIXELS;
-    use crate::filtering::CROP_MAX_AREA_PCT;
-    use crate::filtering::STACK_HASH_CAP;
-    use crate::filtering::SUBTILE_W;
-    use crate::filtering::SlotDirty;
+    use crate::filtering::phase_a::CROP_CACHE_LOOKUP_MIN_PIXELS;
+    use crate::filtering::phase_a::CROP_MAX_AREA_PCT;
+    use crate::filtering::phase_a::STACK_HASH_CAP;
+    use crate::filtering::phase_a::SlotDirty;
     use crate::filtering::tile_hash::BandRowAction;
     use crate::filtering::tile_hash::RowTileHasher;
     use crate::filtering::tile_hash::x86_vaes;
+    use crate::serialization::framing::SUBTILE_W;
 
     let width = ctx.width;
     let stride = ctx.stride;
@@ -2866,15 +2866,15 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
 unsafe fn screen_and_diff_row_band_vaes<const HAS_ALPHA: bool>(
     kernel: Kernel,
     ctx: &ActiveRowBandCtx<'_>,
-    scans: &crate::filtering::SlotScans,
+    scans: &crate::filtering::tile_cache::SlotScans,
     prev_hashes: &mut [tile_hash::TileHash],
 ) -> bool {
     use std::arch::x86_64::_mm512_aesenc_epi128;
 
-    use crate::filtering::SCREEN_MAX_MISMATCHES;
-    use crate::filtering::SUBTILE_W;
+    use crate::filtering::phase_a::SCREEN_MAX_MISMATCHES;
     use crate::filtering::tile_hash::leaf_meta;
     use crate::filtering::tile_hash::x86_vaes;
+    use crate::serialization::framing::SUBTILE_W;
     use crate::serialization::framing::TileRect;
 
     let width = ctx.width;
