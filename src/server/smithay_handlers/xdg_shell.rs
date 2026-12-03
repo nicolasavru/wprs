@@ -1,0 +1,663 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! XDG shell, XDG decoration, and KDE server-decoration handlers.
+
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode as KdeDecorationMode;
+use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::WEnum;
+use smithay::reexports::wayland_server::protocol::wl_output;
+use smithay::reexports::wayland_server::protocol::wl_seat;
+use smithay::reexports::wayland_server::protocol::wl_surface;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Logical;
+use smithay::utils::Point;
+use smithay::utils::Serial;
+use smithay::wayland::compositor;
+use smithay::wayland::compositor::SurfaceData;
+use smithay::wayland::shell::kde::decoration::KdeDecorationHandler;
+use smithay::wayland::shell::kde::decoration::KdeDecorationState;
+use smithay::wayland::shell::xdg::Configure;
+use smithay::wayland::shell::xdg::PopupSurface;
+use smithay::wayland::shell::xdg::PositionerState;
+use smithay::wayland::shell::xdg::SurfaceCachedState;
+use smithay::wayland::shell::xdg::ToplevelSurface;
+use smithay::wayland::shell::xdg::XdgShellHandler;
+use smithay::wayland::shell::xdg::XdgShellState;
+use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
+use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
+
+use crate::prelude::*;
+use crate::serialization;
+use crate::serialization::Request;
+use crate::serialization::SendType;
+use crate::serialization::wayland::Role;
+use crate::serialization::wayland::SurfaceRequest;
+use crate::serialization::wayland::SurfaceRequestPayload;
+use crate::serialization::wayland::SurfaceState;
+use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::xdg_shell::DecorationMode;
+use crate::serialization::xdg_shell::FullscreenState;
+use crate::serialization::xdg_shell::Move;
+use crate::serialization::xdg_shell::PopupRequest;
+use crate::serialization::xdg_shell::PopupRequestPayload;
+use crate::serialization::xdg_shell::Resize;
+use crate::serialization::xdg_shell::ToplevelRequest;
+use crate::serialization::xdg_shell::ToplevelRequestPayload;
+use crate::serialization::xdg_shell::XdgPopupState;
+use crate::serialization::xdg_shell::XdgPositioner;
+use crate::serialization::xdg_shell::XdgSurfaceState;
+use crate::serialization::xdg_shell::XdgToplevelState;
+use crate::server::LockedSurfaceState;
+use crate::server::PendingDamage;
+use crate::server::WprsServerState;
+use crate::server::smithay_handlers::surface::get_surface_z_order;
+
+#[instrument(skip_all, level = "debug")]
+pub fn set_xdg_surface_attributes(surface_data: &SurfaceData, surface_state: &mut SurfaceState) {
+    if surface_data.cached_state.has::<SurfaceCachedState>() {
+        let mut guard = surface_data.cached_state.get::<SurfaceCachedState>();
+        let surface_cached_state = guard.current();
+
+        let xdg_surface_state = XdgSurfaceState {
+            window_geometry: surface_cached_state
+                .geometry
+                .as_ref()
+                .map(|geometry| (*geometry).into()),
+            max_size: surface_cached_state.max_size.into(),
+            min_size: surface_cached_state.min_size.into(),
+        };
+        surface_state.xdg_surface_state = Some(xdg_surface_state);
+    }
+}
+
+#[instrument(skip_all, level = "debug")]
+pub fn set_xdg_toplevel_attributes(
+    surface_data: &SurfaceData,
+    toplevel_state: &mut XdgToplevelState,
+) -> Result<()> {
+    let toplevel_attributes = surface_data
+        .data_map
+        .get::<XdgToplevelSurfaceData>()
+        .location(loc!())?
+        .lock()
+        .unwrap();
+    // Be careful about not moving objects out of
+    // toplevel_attributes here.
+    toplevel_state.parent = toplevel_attributes.parent.as_ref().map(WlSurfaceId::new);
+    toplevel_state.title.clone_from(&toplevel_attributes.title);
+    toplevel_state
+        .app_id
+        .clone_from(&toplevel_attributes.app_id);
+
+    // toplevel_state.maximized = toplevel_attributes
+    //     .current
+    //     .states
+    //     .contains(xdg_toplevel::State::Maximized);
+
+    // match toplevel_attributes.current.decoration_mode {
+    //     Some(
+    // }
+
+    // dbg!("TOPLEVEL ATTRIBUTES", &toplevel_attributes);
+    Ok(())
+}
+
+impl WprsServerState {
+    fn send_toplevel_request(&self, toplevel: &ToplevelSurface, payload: ToplevelRequestPayload) {
+        let surface = toplevel.wl_surface();
+        let Some(client) = surface.client() else {
+            return;
+        };
+        let surface_id = WlSurfaceId::new(surface);
+        if !self.committed_surfaces.contains(&surface_id) {
+            return;
+        }
+        self.serializer
+            .writer()
+            .send(SendType::Object(Request::Toplevel(ToplevelRequest {
+                client: serialization::ClientId::new(&client),
+                surface: surface_id,
+                payload,
+            })));
+    }
+
+    pub(super) fn send_detached_toplevel_configure(&self, toplevel: &ToplevelSurface) {
+        let (decoration_mode, maximized, fullscreen) =
+            compositor::with_states(toplevel.wl_surface(), |surface_data| {
+                surface_data
+                    .data_map
+                    .get::<LockedSurfaceState>()
+                    .and_then(|locked| match &locked.0.lock().unwrap().state.role {
+                        Some(Role::XdgToplevel(tl)) => {
+                            Some((tl.decoration_mode, tl.maximized, tl.fullscreen))
+                        },
+                        _ => None,
+                    })
+                    .unwrap_or((None, None, None))
+            });
+        let fullscreen_output = match fullscreen {
+            Some(FullscreenState::Set(output_id)) => {
+                output_id.and_then(|id| self.client_wl_output_for_id(toplevel.wl_surface(), id))
+            },
+            _ => None,
+        };
+        toplevel.with_pending_state(|state| {
+            state.states.set(xdg_toplevel::State::Activated);
+            match maximized {
+                Some(true) => {
+                    state.states.set(xdg_toplevel::State::Maximized);
+                },
+                Some(false) => {
+                    state.states.unset(xdg_toplevel::State::Maximized);
+                },
+                None => {},
+            }
+            match fullscreen {
+                Some(FullscreenState::Set(_)) => {
+                    state.states.set(xdg_toplevel::State::Fullscreen);
+                },
+                Some(FullscreenState::Unset) => {
+                    state.states.unset(xdg_toplevel::State::Fullscreen);
+                },
+                None => {},
+            }
+            state.fullscreen_output = fullscreen_output;
+            state.decoration_mode = Some(
+                decoration_mode
+                    .map(Into::into)
+                    .unwrap_or(XdgDecorationMode::ClientSide),
+            );
+        });
+        toplevel.send_configure();
+    }
+
+    pub fn update_state_and_send_toplevel_request<F>(
+        &mut self,
+        surface: &ToplevelSurface,
+        mut toplevel_state_mutator: F,
+        payload_to_send: ToplevelRequestPayload,
+    ) where
+        F: FnMut(&mut XdgToplevelState),
+    {
+        // Changing maximized/fullscreen is not idempotent, and can be ignored by the compositor,
+        // so we must send every request we receive once the surface has been committed to `wprsc`.
+        // Before the initial commit (or while disconnected), record the state so the initial
+        // `Commit` (or reconnect sync) applies it without sending a `ToplevelRequest` for an
+        // unknown surface on `wprsc`.
+        let surface_id = WlSurfaceId::new(surface.wl_surface());
+        let is_committed =
+            self.serializer.other_end_connected() && self.committed_surfaces.contains(&surface_id);
+        compositor::with_states(surface.wl_surface(), |surface_data| {
+            let locked_state = surface_data
+                .data_map
+                .get::<LockedSurfaceState>()
+                .expect("LockedSurfaceState inserted in new_toplevel");
+            let tracked = &mut locked_state.0.lock().unwrap();
+
+            if let Some(Role::XdgToplevel(toplevel_state)) = &mut tracked.state.role {
+                toplevel_state_mutator(toplevel_state);
+                if !is_committed {
+                    tracked.dirty = true;
+                }
+            }
+
+            if is_committed {
+                self.send_toplevel_request(surface, payload_to_send);
+            }
+        });
+
+        if !self.serializer.other_end_connected() && surface.is_initial_configure_sent() {
+            self.send_detached_toplevel_configure(surface);
+        }
+    }
+
+    fn set_decoration_mode(&mut self, surface: &WlSurface, mode: Option<DecorationMode>) -> bool {
+        let surface_id = WlSurfaceId::new(surface);
+        let is_committed =
+            self.serializer.other_end_connected() && self.committed_surfaces.contains(&surface_id);
+        let surface_order = is_committed.then(|| get_surface_z_order(surface));
+        compositor::with_states(surface, |surface_data| {
+            let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
+                return false;
+            };
+            let tracked = &mut locked_state.0.lock().unwrap();
+
+            // Even though the KDE server decoration protocol can send
+            // decorations for any surface, only forward them for XdgToplevel
+            // since that's what wprs currently expects.
+            let Some(Role::XdgToplevel(toplevel_state)) = &mut tracked.state.role else {
+                return false;
+            };
+            let changed = toplevel_state.decoration_mode != mode;
+            toplevel_state.decoration_mode = mode;
+
+            if let Some(surface_order) = surface_order {
+                // `zxdg_toplevel_decoration_v1::{set_mode, unset_mode}` are not
+                // double-buffered: forward mode changes immediately so `wprsc`
+                // updates the host compositor without waiting for a commit.
+                if changed {
+                    tracked.state.z_ordered_children = surface_order;
+                    let surface_state_to_send = tracked.state.clone_without_buffer();
+                    let client = surface_state_to_send.client;
+                    let surface = surface_state_to_send.id;
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Request::Surface(SurfaceRequest {
+                            client,
+                            surface,
+                            payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                        })));
+                    if tracked.state.buffer.is_some()
+                        && !self.frame_backpressure.is_deferred(surface_id)
+                    {
+                        tracked.dirty = false;
+                    }
+                    return true;
+                }
+            } else {
+                tracked.dirty = true;
+            }
+            false
+        })
+    }
+
+    fn send_post_commit_decoration_configure(&self, toplevel: &ToplevelSurface) {
+        if !self.serializer.other_end_connected() {
+            self.send_detached_toplevel_configure(toplevel);
+        } else {
+            toplevel.send_configure();
+        }
+    }
+}
+
+impl XdgShellHandler for WprsServerState {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn new_toplevel(&mut self, toplevel: ToplevelSurface) {
+        log_and_return!(self.insert_surface(toplevel.wl_surface()));
+        let surface_id = WlSurfaceId::new(toplevel.wl_surface());
+        self.committed_surfaces.remove(&surface_id);
+        compositor::with_states(toplevel.wl_surface(), |surface_data| {
+            let tracked = &mut surface_data
+                .data_map
+                .get::<LockedSurfaceState>()
+                .unwrap()
+                .0
+                .lock()
+                .unwrap();
+            tracked.state.role = Some(Role::XdgToplevel(Default::default()));
+            tracked.has_committed = false;
+            tracked.dirty = true;
+        });
+        // Defer the initial configure until the client performs its initial
+        // commit (per `xdg-shell` and `xdg-decoration-unstable-v1`): when
+        // `wprsc` is connected, `handle_toplevel_configure` forwards the host
+        // compositor's configure; when detached, `commit` emits the fallback
+        // configure after `zxdg_toplevel_decoration_v1` has been created.
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
+        // If client() returns None, the surface was already destroyed and an
+        // appropriate message would have been sent to the client, so we don't
+        // need to worry about destroying the toplevel.
+        if toplevel.wl_surface().client().is_some() {
+            let surface_id = WlSurfaceId::new(toplevel.wl_surface());
+            self.invalidate_surface_shadow(surface_id);
+            self.pending_pointer_hints.remove(&surface_id);
+            self.dirty_sync_surfaces.remove(&surface_id);
+            self.frame_backpressure.remove_deferred(surface_id);
+            self.deferred_sync_ancestors.remove(&surface_id);
+            compositor::with_states(toplevel.wl_surface(), |surface_data| {
+                let mut tracked = surface_data
+                    .data_map
+                    .get::<LockedSurfaceState>()
+                    .expect("LockedSurfaceState inserted in new_toplevel")
+                    .0
+                    .lock()
+                    .unwrap();
+                tracked.state.role = None;
+                tracked.has_committed = false;
+                tracked.dirty = true;
+                tracked.pending_buffer_delta = None;
+                tracked.pending_damage = PendingDamage::None;
+            });
+
+            self.send_toplevel_request(&toplevel, ToplevelRequestPayload::Destroyed);
+            self.committed_surfaces.remove(&surface_id);
+            self.release_held_frame_callbacks(surface_id);
+        }
+    }
+
+    #[instrument(skip(self))]
+    fn new_popup(&mut self, popup: PopupSurface, positioner: PositionerState) {
+        log_and_return!(self.insert_surface(popup.wl_surface()));
+        let surface_id = WlSurfaceId::new(popup.wl_surface());
+        self.committed_surfaces.remove(&surface_id);
+
+        // Uses with_states internally and with_states is not reentrant.
+        let popup_state = log_and_return!(XdgPopupState::new(&popup, &positioner));
+        compositor::with_states(popup.wl_surface(), |surface_data| {
+            let tracked = &mut surface_data
+                .data_map
+                .get::<LockedSurfaceState>()
+                .unwrap()
+                .0
+                .lock()
+                .unwrap();
+            tracked.state.role = Some(Role::XdgPopup(popup_state));
+            tracked.has_committed = false;
+            tracked.dirty = true;
+        });
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn popup_destroyed(&mut self, popup: PopupSurface) {
+        // If client() returns None, the surface was already destroyed and an
+        // appropriate message would have been sent to the client, so we don't
+        // need to worry about destroying the popup.
+        if let Some(client) = popup.wl_surface().client() {
+            let surface_id = WlSurfaceId::new(popup.wl_surface());
+            self.invalidate_surface_shadow(surface_id);
+            self.pending_pointer_hints.remove(&surface_id);
+            self.dirty_sync_surfaces.remove(&surface_id);
+            self.frame_backpressure.remove_deferred(surface_id);
+            self.deferred_sync_ancestors.remove(&surface_id);
+            let was_committed = self.committed_surfaces.remove(&surface_id);
+            // Uses with_states internally and with_states is not reentrant.
+            compositor::with_states(popup.wl_surface(), |surface_data| {
+                let mut tracked = surface_data
+                    .data_map
+                    .get::<LockedSurfaceState>()
+                    .expect("LockedSurfaceState inserted in new_popup")
+                    .0
+                    .lock()
+                    .unwrap();
+                tracked.state.role = None;
+                tracked.has_committed = false;
+                tracked.dirty = true;
+                tracked.pending_buffer_delta = None;
+                tracked.pending_damage = PendingDamage::None;
+            });
+
+            if was_committed {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Request::Popup(PopupRequest {
+                        client: serialization::ClientId::new(&client),
+                        surface: surface_id,
+                        payload: PopupRequestPayload::Destroyed,
+                    })));
+            }
+            self.release_held_frame_callbacks(surface_id);
+        };
+    }
+
+    fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, serial: Serial) {
+        if !self.serializer.other_end_connected() {
+            return;
+        }
+        let surface_id = WlSurfaceId::new(surface.wl_surface());
+        if self.committed_surfaces.contains(&surface_id) {
+            warn!("Ignoring popup grab request for already-committed surface {surface_id:?}.");
+            return;
+        }
+        let Some(host_serial) = self.serial_map.get(serial) else {
+            warn!("Received popup grab request with unknown serial {serial:?}.");
+            return;
+        };
+
+        compositor::with_states(surface.wl_surface(), |surface_data| {
+            let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
+                return;
+            };
+            let mut tracked = locked_state.0.lock().unwrap();
+            if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
+                popup_state.grab_serial = Some(host_serial);
+                tracked.dirty = true;
+            }
+        });
+    }
+
+    fn ack_configure(&mut self, _surface: wl_surface::WlSurface, _configure: Configure) {}
+
+    // TODO: implement ClientId from WLSurface constructor
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        self.update_state_and_send_toplevel_request(
+            &surface,
+            |toplevel_state| toplevel_state.maximized = Some(true),
+            ToplevelRequestPayload::SetMaximized,
+        );
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        self.update_state_and_send_toplevel_request(
+            &surface,
+            |toplevel_state| toplevel_state.maximized = Some(false),
+            ToplevelRequestPayload::UnsetMaximized,
+        );
+    }
+
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        output: Option<wl_output::WlOutput>,
+    ) {
+        let output_id = output
+            .as_ref()
+            .and_then(|wl_output| self.output_id_for_wl_output(wl_output));
+        self.update_state_and_send_toplevel_request(
+            &surface,
+            |toplevel_state| toplevel_state.fullscreen = Some(FullscreenState::Set(output_id)),
+            ToplevelRequestPayload::SetFullscreen(output_id),
+        );
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.update_state_and_send_toplevel_request(
+            &surface,
+            |toplevel_state| toplevel_state.fullscreen = Some(FullscreenState::Unset),
+            ToplevelRequestPayload::UnsetFullscreen,
+        );
+    }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        self.send_toplevel_request(&surface, ToplevelRequestPayload::SetMinimized);
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, serial: Serial) {
+        let Some(client_serial) = self.serial_map.remove(serial) else {
+            warn!("Received move request with unknown serial {serial:?}.");
+            return;
+        };
+
+        self.send_toplevel_request(
+            &surface,
+            ToplevelRequestPayload::Move(Move {
+                serial: client_serial,
+            }),
+        );
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: wl_seat::WlSeat,
+        serial: Serial,
+        edges: xdg_toplevel::ResizeEdge,
+    ) {
+        let Some(client_serial) = self.serial_map.remove(serial) else {
+            warn!("Received resize request with unknown serial {serial:?}.");
+            return;
+        };
+
+        self.send_toplevel_request(
+            &surface,
+            ToplevelRequestPayload::Resize(Resize {
+                serial: client_serial,
+                edge: edges.into(),
+            }),
+        );
+    }
+
+    fn reposition_request(&mut self, popup: PopupSurface, positioner: PositionerState, token: u32) {
+        popup.with_pending_state(|state| {
+            state.positioner = positioner;
+            state.geometry = positioner.get_geometry();
+        });
+
+        let surface = popup.wl_surface();
+        let surface_id = WlSurfaceId::new(surface);
+        let is_committed =
+            self.serializer.other_end_connected() && self.committed_surfaces.contains(&surface_id);
+        let xdg_positioner = XdgPositioner::new(&positioner);
+        let surface_order = is_committed.then(|| get_surface_z_order(surface));
+        compositor::with_states(surface, |surface_data| {
+            let locked_state = surface_data
+                .data_map
+                .get::<LockedSurfaceState>()
+                .expect("LockedSurfaceState inserted in new_popup");
+            let tracked = &mut locked_state.0.lock().unwrap();
+
+            if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
+                popup_state.positioner = xdg_positioner;
+                popup_state.reposition_token = Some(token);
+            } else {
+                error!("reposition called on surface that wasn't a popup");
+                return;
+            }
+
+            if let Some(surface_order) = surface_order {
+                tracked.state.z_ordered_children = surface_order;
+                let surface_state_to_send = tracked.state.clone_without_buffer();
+                let client = surface_state_to_send.client;
+                let surface = surface_state_to_send.id;
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Request::Surface(SurfaceRequest {
+                        client,
+                        surface,
+                        payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+                    })));
+                if tracked.state.buffer.is_some()
+                    && !self.frame_backpressure.is_deferred(surface_id)
+                {
+                    tracked.dirty = false;
+                }
+            } else {
+                tracked.dirty = true;
+            }
+        });
+
+        if !is_committed {
+            popup.send_repositioned(token);
+        }
+    }
+
+    fn show_window_menu(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: wl_seat::WlSeat,
+        serial: Serial,
+        location: Point<i32, Logical>,
+    ) {
+        let Some(client_serial) = self.serial_map.get(serial) else {
+            warn!("Received show_window_menu request with unknown serial {serial:?}.");
+            return;
+        };
+
+        self.send_toplevel_request(
+            &surface,
+            ToplevelRequestPayload::ShowWindowMenu {
+                serial: client_serial,
+                location: location.into(),
+            },
+        );
+    }
+}
+
+impl XdgDecorationHandler for WprsServerState {
+    #[instrument(skip(self), level = "debug")]
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        // Wait for the initial commit before sending the initial configure.
+        // Only emit a configure here if the toplevel was already configured
+        // before creating its decoration object so the client still receives
+        // the mandatory initial `zxdg_toplevel_decoration_v1.configure`.
+        if toplevel.is_initial_configure_sent() {
+            self.send_post_commit_decoration_configure(&toplevel);
+        }
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: XdgDecorationMode) {
+        let mode: Option<DecorationMode> = mode.try_into().log(loc!()).ok();
+        if mode.is_some() {
+            let forwarded = self.set_decoration_mode(toplevel.wl_surface(), mode);
+            if !forwarded && toplevel.is_initial_configure_sent() {
+                self.send_post_commit_decoration_configure(&toplevel);
+            }
+        }
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        let forwarded = self.set_decoration_mode(toplevel.wl_surface(), None);
+        if !forwarded && toplevel.is_initial_configure_sent() {
+            self.send_post_commit_decoration_configure(&toplevel);
+        }
+    }
+}
+
+impl KdeDecorationHandler for WprsServerState {
+    fn kde_decoration_state(&self) -> &KdeDecorationState {
+        &self.kde_decoration_state
+    }
+
+    #[instrument(skip(self, _surface, _decoration), level = "debug")]
+    fn new_decoration(&mut self, _surface: &WlSurface, _decoration: &OrgKdeKwinServerDecoration) {}
+
+    #[instrument(skip(self, decoration), level = "debug")]
+    fn request_mode(
+        &mut self,
+        surface: &WlSurface,
+        decoration: &OrgKdeKwinServerDecoration,
+        mode: WEnum<KdeDecorationMode>,
+    ) {
+        let mode = mode.into_result().log(loc!()).ok();
+        if let Some(mode) = mode {
+            decoration.mode(mode);
+        }
+
+        let mode: Option<DecorationMode> = mode.and_then(|m| m.try_into().log(loc!()).ok());
+        if mode.is_some() {
+            self.set_decoration_mode(surface, mode);
+        };
+    }
+
+    #[instrument(skip(self, _decoration), level = "debug")]
+    fn release(&mut self, _decoration: &OrgKdeKwinServerDecoration, surface: &WlSurface) {
+        self.set_decoration_mode(surface, None);
+    }
+}
+
+smithay::delegate_xdg_shell!(WprsServerState);
+smithay::delegate_xdg_decoration!(WprsServerState);
+smithay::delegate_kde_decoration!(WprsServerState);

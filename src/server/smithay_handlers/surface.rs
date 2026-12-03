@@ -1,0 +1,878 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Compositor, surface commit, subsurface, and buffer-encoding handlers.
+
+use std::collections::HashSet;
+use std::mem;
+use std::time::Instant;
+
+use smithay::backend::renderer::utils::on_commit_buffer_handler;
+use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::protocol::wl_buffer;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::compositor;
+use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
+use smithay::wayland::compositor::CompositorClientState;
+use smithay::wayland::compositor::CompositorHandler;
+use smithay::wayland::compositor::CompositorState;
+use smithay::wayland::compositor::Damage;
+use smithay::wayland::compositor::SubsurfaceCachedState;
+use smithay::wayland::compositor::SurfaceAttributes;
+use smithay::wayland::compositor::SurfaceData;
+use smithay::wayland::compositor::TraversalAction;
+use smithay::wayland::viewporter::ViewportCachedState;
+
+use crate::compositor_utils;
+use crate::constants;
+use crate::filtering;
+use crate::filtering::IncrementalSnapshotOutcome;
+use crate::filtering::PreparedFrame;
+use crate::prelude::*;
+use crate::serialization::Request;
+use crate::serialization::SendType;
+use crate::serialization::framing::RawBufferHeader;
+use crate::serialization::framing::StreamingCompressedTiles;
+use crate::serialization::geometry::Rectangle;
+use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::BufferMetadata;
+use crate::serialization::wayland::Role;
+use crate::serialization::wayland::SubSurfaceState;
+use crate::serialization::wayland::SubsurfacePosition;
+use crate::serialization::wayland::SurfaceRequest;
+use crate::serialization::wayland::SurfaceRequestPayload;
+use crate::serialization::wayland::SurfaceState;
+use crate::serialization::wayland::Transform;
+use crate::serialization::wayland::WlSurfaceId;
+use crate::server::FrameBackpressure;
+use crate::server::InFlightEncode;
+use crate::server::LockedSurfaceState;
+use crate::server::PendingDamage;
+use crate::server::SyncedSurfaceBuffer;
+use crate::server::WprsServerState;
+use crate::server::encode_worker::EncodeJob;
+use crate::server::smithay_handlers::ClientState;
+use crate::server::smithay_handlers::xdg_shell::set_xdg_surface_attributes;
+use crate::server::smithay_handlers::xdg_shell::set_xdg_toplevel_attributes;
+
+pub(crate) enum ScanDamage<'a> {
+    Full,
+    Raw(&'a [Damage]),
+    BufferRects(&'a [Rectangle<i32>]),
+}
+
+pub(crate) enum EncodeBufferOutcome {
+    Sent {
+        metadata: BufferMetadata,
+        damage: Option<Vec<Rectangle<i32>>>,
+    },
+    Unchanged,
+    Failed(anyhow::Error),
+}
+
+impl WprsServerState {
+    fn dispatch_prepared_frame(
+        &mut self,
+        mut header: RawBufferHeader,
+        prepared: PreparedFrame,
+        synced: SyncedSurfaceBuffer,
+    ) {
+        let surface_id = header.surface;
+        header.frame_seq = self.frame_backpressure.allocate_seq();
+        let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+        self.serializer
+            .writer()
+            .send(SendType::RawBuffer(StreamingCompressedTiles {
+                header,
+                tiles: tiles_rx,
+            }));
+
+        self.next_encode_generation += 1;
+        let generation = self.next_encode_generation;
+        let compressor = self
+            .compressor
+            .take()
+            .expect("compressor must be owned before starting Phase B");
+        let tile_cache = self
+            .tile_cache
+            .take()
+            .expect("tile_cache must be owned before starting Phase B");
+        #[cfg(test)]
+        let test_hook = self.next_encode_hook.take();
+        self.encode_in_flight = Some(InFlightEncode {
+            surface_id,
+            generation,
+            discard_shadow: false,
+            pending_cache_op: None,
+        });
+        self.encode_pipeline
+            .enqueue(EncodeJob {
+                surface_id,
+                generation,
+                compressor,
+                tile_cache,
+                synced,
+                prepared,
+                tiles_tx,
+                #[cfg(test)]
+                test_hook,
+            })
+            .expect("wprsd-encode worker must remain alive while WprsServerState exists");
+    }
+
+    pub(crate) fn encode_and_send_buffer(
+        &mut self,
+        wl_buffer: &wl_buffer::WlBuffer,
+        surface_state: &mut SurfaceState,
+        scan_damage: ScanDamage<'_>,
+    ) -> EncodeBufferOutcome {
+        enum SnapshotOutcome {
+            Unchanged {
+                synced: SyncedSurfaceBuffer,
+                metadata: BufferMetadata,
+            },
+            Incremental {
+                synced: SyncedSurfaceBuffer,
+                metadata: BufferMetadata,
+                snapshot: filtering::IncrementalSnapshot,
+            },
+            Full {
+                synced: SyncedSurfaceBuffer,
+                metadata: BufferMetadata,
+                snapshot: filtering::FullSnapshot,
+            },
+        }
+
+        debug_assert!(self.can_start_encode());
+
+        // Remove the existing shadow buffer before reading `wl_shm` so a
+        // `BadMap` or validation failure never leaves a half-updated shadow
+        // in `synced_buffers`. Consume any pending advisory pointer hint on
+        // every commit so stale hints never leak to future frames.
+        let prev_synced = self.synced_buffers.remove(&surface_state.id);
+        let pending_hint = self.pending_pointer_hints.remove(&surface_state.id);
+        let compressor = self
+            .compressor
+            .as_mut()
+            .expect("compressor must be owned before starting Phase A");
+        let tile_cache_ref = self
+            .tile_cache
+            .as_ref()
+            .expect("tile_cache must be owned before starting Phase A");
+        let compression_mode = self.compression_mode;
+
+        // Phase A runs inside `with_buffer_contents` without mutating
+        // `tile_cache`, allocating a `frame_seq`, or sending on `writer`, so
+        // any `SIGBUS` (`Err(BadMap)`) fails cleanly before anything hits the
+        // wire.
+        let snapshot_res =
+            compositor_utils::with_buffer_contents(wl_buffer, |data, spec| -> Result<_> {
+                let metadata = BufferMetadata::from_buffer_data(&spec).location(loc!())?;
+                match prev_synced {
+                    Some(mut synced) if synced.metadata == metadata => {
+                        // Use partial row-bands when `< 75%` of height is
+                        // damaged to avoid scanning undamaged rows, while
+                        // still running full-frame incremental diffing on
+                        // `>= 75%` or undamaged commits to skip unchanged
+                        // `128x128` quadrants.
+                        let scan_bands = match scan_damage {
+                            ScanDamage::Full
+                            | ScanDamage::Raw([])
+                            | ScanDamage::BufferRects([]) => None,
+                            ScanDamage::Raw(raw) => {
+                                let damage = compositor_utils::damage_to_buffer_rects(
+                                    raw,
+                                    surface_state.buffer_scale,
+                                    surface_state
+                                        .buffer_transform
+                                        .unwrap_or(Transform::Normal)
+                                        .into(),
+                                    surface_state.viewport_state.as_ref(),
+                                    (metadata.width, metadata.height),
+                                );
+                                filtering::compute_partial_row_bands(
+                                    &damage,
+                                    metadata.width,
+                                    metadata.height,
+                                )
+                            },
+                            ScanDamage::BufferRects(rects) => filtering::compute_partial_row_bands(
+                                rects,
+                                metadata.width,
+                                metadata.height,
+                            ),
+                        };
+                        let frame_hints = filtering::FrameHints {
+                            translation: pending_hint.and_then(|hint| {
+                                compositor_utils::surface_translation_hint_to_buffer(
+                                    hint.focus_logical,
+                                    hint.delta_logical,
+                                    surface_state.buffer_scale,
+                                    surface_state
+                                        .buffer_transform
+                                        .unwrap_or(Transform::Normal)
+                                        .into(),
+                                    surface_state.viewport_state.as_ref(),
+                                    (metadata.width, metadata.height),
+                                )
+                            }),
+                        };
+                        match filtering::snapshot_incremental_frame(
+                            data,
+                            metadata,
+                            compression_mode,
+                            scan_bands.as_deref(),
+                            &mut synced.shadow,
+                            Some(tile_cache_ref),
+                            compressor,
+                            frame_hints,
+                        ) {
+                            IncrementalSnapshotOutcome::Unchanged => {
+                                Ok(SnapshotOutcome::Unchanged { synced, metadata })
+                            },
+                            IncrementalSnapshotOutcome::Changed(snapshot) => {
+                                Ok(SnapshotOutcome::Incremental {
+                                    synced,
+                                    metadata,
+                                    snapshot,
+                                })
+                            },
+                        }
+                    },
+                    other => {
+                        let mut shadow =
+                            other.map_or_else(filtering::ShadowBuffer::new, |old| old.shadow);
+                        let snapshot = filtering::snapshot_full_frame(
+                            data,
+                            metadata,
+                            compression_mode,
+                            &mut shadow,
+                            Some(tile_cache_ref),
+                            compressor,
+                        );
+                        Ok(SnapshotOutcome::Full {
+                            synced: SyncedSurfaceBuffer {
+                                metadata,
+                                shadow,
+                                last_active: Instant::now(),
+                            },
+                            metadata,
+                            snapshot,
+                        })
+                    },
+                }
+            });
+
+        match snapshot_res {
+            Ok(Ok(SnapshotOutcome::Unchanged {
+                mut synced,
+                metadata,
+            })) => {
+                surface_state.buffer = Some(BufferAssignment::New(metadata));
+                if !synced.shadow.is_compressed() {
+                    synced.last_active = Instant::now();
+                }
+                self.synced_buffers.insert(surface_state.id, synced);
+                EncodeBufferOutcome::Unchanged
+            },
+            Ok(Ok(SnapshotOutcome::Incremental {
+                mut synced,
+                metadata,
+                snapshot,
+            })) => {
+                surface_state.buffer = Some(BufferAssignment::New(metadata));
+                let tile_cache = self
+                    .tile_cache
+                    .as_mut()
+                    .expect("tile_cache must be owned before finalizing Phase A");
+                let (header, prepared) = filtering::finalize_incremental_frame(
+                    snapshot,
+                    surface_state.client,
+                    surface_state.id,
+                    &mut synced.shadow,
+                    Some(tile_cache),
+                );
+                let total_damage = header.copy_rects.len() + header.tile_rects.len();
+                let damage =
+                    (total_damage < constants::SENT_DAMAGE_LIMIT).then(|| {
+                        let mut rects = Vec::with_capacity(total_damage);
+                        rects.extend(header.copy_rects.iter().map(|cr| cr.dst_damage_rect()));
+                        rects.extend(header.tile_rects.iter().map(|r| {
+                            Rectangle::new(r.x as i32, r.y as i32, r.w as i32, r.h as i32)
+                        }));
+                        rects
+                    });
+                self.dispatch_prepared_frame(header, prepared, synced);
+                EncodeBufferOutcome::Sent { metadata, damage }
+            },
+            Ok(Ok(SnapshotOutcome::Full {
+                synced,
+                metadata,
+                snapshot,
+            })) => {
+                surface_state.buffer = Some(BufferAssignment::New(metadata));
+                let tile_cache = self
+                    .tile_cache
+                    .as_mut()
+                    .expect("tile_cache must be owned before finalizing Phase A");
+                let (header, prepared) = filtering::finalize_full_frame(
+                    snapshot,
+                    surface_state.client,
+                    surface_state.id,
+                    Some(tile_cache),
+                );
+                self.dispatch_prepared_frame(header, prepared, synced);
+                EncodeBufferOutcome::Sent {
+                    metadata,
+                    damage: None,
+                }
+            },
+            Ok(Err(err)) => EncodeBufferOutcome::Failed(err),
+            Err(err) => EncodeBufferOutcome::Failed(anyhow!(err)),
+        }
+    }
+}
+
+pub(crate) fn take_dirty_sync_descendants<N>(
+    dirty: &mut HashSet<WlSurfaceId>,
+    surface: &N,
+    children: &impl Fn(&N) -> Vec<N>,
+    is_sync: &impl Fn(&N) -> bool,
+    id: &impl Fn(&N) -> WlSurfaceId,
+) -> Vec<WlSurfaceId> {
+    let mut taken = Vec::new();
+    for child in children(surface) {
+        let child_sync = is_sync(&child);
+        let child_id = id(&child);
+        let child_was_dirty = dirty.remove(&child_id);
+        if child_was_dirty {
+            taken.push(child_id);
+        }
+        if child_sync || child_was_dirty {
+            taken.extend(take_dirty_sync_descendants(
+                dirty, &child, children, is_sync, id,
+            ));
+        }
+    }
+    taken
+}
+
+pub(crate) fn has_deferred_sync_descendant(
+    surface: &WlSurface,
+    frame_backpressure: &FrameBackpressure,
+) -> bool {
+    for child in compositor::get_children(surface) {
+        if !compositor::is_sync_subsurface(&child) {
+            continue;
+        }
+        if frame_backpressure.is_deferred(WlSurfaceId::new(&child))
+            || has_deferred_sync_descendant(&child, frame_backpressure)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[instrument(ret, level = "debug")]
+pub(crate) fn get_surface_z_order(surface: &WlSurface) -> Vec<SubsurfacePosition> {
+    let mut surface_order = Vec::new();
+    // `with_surface_tree_upward` iterates `PrivateSurfaceData::children`
+    // bottom-to-top (deepest to topmost), including `surface` itself in its
+    // true stacking position relative to its direct children. Returning
+    // `SkipChildren` at depth 1 skips grandchildren while still running the
+    // processor on each direct child.
+    compositor::with_surface_tree_upward(
+        surface,
+        true,
+        |_s, _data, &is_root| {
+            if is_root {
+                TraversalAction::DoChildren(false)
+            } else {
+                TraversalAction::SkipChildren
+            }
+        },
+        |s, surface_data, &is_root| {
+            let position = if is_root {
+                (0, 0).into()
+            } else {
+                surface_data
+                    .cached_state
+                    .get::<SubsurfaceCachedState>()
+                    .pending()
+                    .location
+                    .into()
+            };
+            surface_order.push(SubsurfacePosition {
+                id: WlSurfaceId::new(s),
+                position,
+            });
+        },
+        |_, _, _| true,
+    );
+    surface_order
+}
+
+pub(crate) fn sync_subsurface_role(
+    surface_state: &mut SurfaceState,
+    is_subsurface_role: bool,
+    parent_id: Option<WlSurfaceId>,
+) {
+    if !is_subsurface_role {
+        return;
+    }
+
+    match parent_id {
+        Some(parent_id) => match &mut surface_state.role {
+            Some(Role::SubSurface(subsurface_state)) => {
+                subsurface_state.parent = parent_id;
+            },
+            _ => {
+                surface_state.role = Some(Role::SubSurface(SubSurfaceState {
+                    parent: parent_id,
+                    location: (0, 0).into(),
+                    sync: true,
+                }));
+            },
+        },
+        None => {
+            debug!("NO PARENT FOR SUBSURFACE {:?}", surface_state);
+            surface_state.role = None;
+        },
+    }
+}
+
+// TODO: maybe make these methods on the relevant states
+
+#[instrument(skip_all, level = "debug")]
+pub fn set_regions(surface_attributes: &SurfaceAttributes, surface_state: &mut SurfaceState) {
+    surface_state.input_region = surface_attributes.input_region.as_ref().map(Into::into);
+    surface_state.opaque_region = surface_attributes.opaque_region.as_ref().map(Into::into);
+}
+
+#[instrument(skip_all, level = "debug")]
+pub fn set_transformation(
+    surface_attributes: &SurfaceAttributes,
+    surface_state: &mut SurfaceState,
+) {
+    surface_state.buffer_scale = surface_attributes.buffer_scale;
+    surface_state.buffer_transform = Some(surface_attributes.buffer_transform.into());
+}
+
+pub fn set_viewport_state(viewport_state: &ViewportCachedState, surface_state: &mut SurfaceState) {
+    surface_state.viewport_state = Some(viewport_state.into());
+}
+
+#[instrument(skip(state), level = "debug")]
+pub fn commit_impl(
+    surface: &WlSurface,
+    surface_data: &SurfaceData,
+    state: &mut WprsServerState,
+    sync: bool,
+    parent: Option<WlSurface>,
+    surface_order: Vec<SubsurfacePosition>,
+    children_dirty: bool,
+) -> Result<bool> {
+    let tracked = &mut surface_data
+        .data_map
+        .get::<LockedSurfaceState>()
+        .location(loc!())?
+        .0
+        .lock()
+        .unwrap();
+    let connected = state.serializer.other_end_connected();
+    let surface_id = tracked.state.id;
+    let was_committed = state.committed_surfaces.contains(&surface_id);
+    let was_dirty = tracked.dirty;
+    let prev_without_buffer = connected.then(|| tracked.state.clone_without_buffer());
+
+    sync_subsurface_role(
+        &mut tracked.state,
+        matches!(surface_data.role, Some("subsurface")),
+        parent.as_ref().map(WlSurfaceId::new),
+    );
+
+    tracked.state.z_ordered_children = surface_order;
+
+    let mut guard = surface_data.cached_state.get::<ViewportCachedState>();
+    let viewport_state = guard.current();
+
+    let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
+    let surface_attributes = guard.current();
+    compositor_utils::cap_surface_damage(&mut surface_attributes.damage);
+    let frame_callbacks = mem::take(&mut surface_attributes.frame_callbacks);
+    let frame_ready_at = state.frame_callback_ready_at(Instant::now());
+    let buffer_delta = surface_attributes
+        .buffer_delta
+        .take()
+        .filter(|delta| delta.x != 0 || delta.y != 0)
+        .map(Into::into);
+    if connected {
+        tracked.add_buffer_delta(buffer_delta);
+    } else {
+        tracked.pending_buffer_delta = None;
+        tracked.pending_damage = PendingDamage::None;
+    }
+
+    set_regions(surface_attributes, &mut tracked.state);
+    set_transformation(surface_attributes, &mut tracked.state);
+    set_viewport_state(viewport_state, &mut tracked.state);
+    set_xdg_surface_attributes(surface_data, &mut tracked.state);
+
+    match &mut tracked.state.role {
+        Some(Role::Cursor(_)) => {},
+        Some(Role::SubSurface(subsurface_state)) => {
+            subsurface_state.sync = sync;
+            subsurface_state.location = surface_data
+                .cached_state
+                .get::<SubsurfaceCachedState>()
+                .pending()
+                .location
+                .into();
+        },
+        Some(Role::XdgToplevel(toplevel_state)) => {
+            set_xdg_toplevel_attributes(surface_data, toplevel_state).location(loc!())?;
+        },
+        Some(Role::XdgPopup(_)) => {},
+        None => {},
+    }
+
+    debug!("buffer assignment: {:?}", &surface_attributes.buffer);
+    let mut damage_to_send = None;
+    let mut buffer_to_send = None;
+
+    match &surface_attributes.buffer {
+        Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
+            if !connected {
+                let res = compositor_utils::with_buffer_contents(buffer, |_, spec| {
+                    tracked.state.set_buffer(&spec)
+                });
+                state.schedule_or_fire_frame_callbacks(
+                    surface.clone(),
+                    surface_id,
+                    frame_callbacks,
+                    frame_ready_at,
+                );
+                match res {
+                    Ok(Ok(_)) => {
+                        surface_attributes.damage.clear();
+                    },
+                    Ok(Err(err)) => return Err(err).location(loc!()),
+                    Err(err) => return Err(err).location(loc!()),
+                }
+            } else if !state.can_start_encode() || state.frame_backpressure.is_deferred(surface_id)
+            {
+                let prev_meta = match tracked.state.buffer {
+                    Some(BufferAssignment::New(meta)) => Some(meta),
+                    _ => None,
+                };
+                let meta_res = compositor_utils::with_buffer_contents(buffer, |_, spec| {
+                    tracked.state.set_buffer(&spec)
+                });
+                let metadata = match meta_res {
+                    Ok(Ok(metadata)) => metadata,
+                    Ok(Err(err)) => {
+                        state.schedule_or_fire_frame_callbacks(
+                            surface.clone(),
+                            surface_id,
+                            frame_callbacks,
+                            frame_ready_at,
+                        );
+                        return Err(err).location(loc!());
+                    },
+                    Err(err) => {
+                        state.schedule_or_fire_frame_callbacks(
+                            surface.clone(),
+                            surface_id,
+                            frame_callbacks,
+                            frame_ready_at,
+                        );
+                        return Err(err).location(loc!());
+                    },
+                };
+                if prev_meta != Some(metadata) || surface_attributes.damage.is_empty() {
+                    tracked.pending_damage.mark_full();
+                } else {
+                    let rects = compositor_utils::damage_to_buffer_rects(
+                        &surface_attributes.damage,
+                        tracked.state.buffer_scale,
+                        tracked
+                            .state
+                            .buffer_transform
+                            .unwrap_or(Transform::Normal)
+                            .into(),
+                        tracked.state.viewport_state.as_ref(),
+                        (metadata.width, metadata.height),
+                    );
+                    tracked.pending_damage.merge(rects);
+                }
+                surface_attributes.damage.clear();
+                tracked.has_committed = true;
+                tracked.dirty = true;
+                state.frame_backpressure.defer(surface_id);
+                state.hold_frame_callbacks(surface, surface_id, frame_callbacks, frame_ready_at);
+                return Ok(false);
+            } else {
+                state.schedule_or_fire_frame_callbacks(
+                    surface.clone(),
+                    surface_id,
+                    frame_callbacks,
+                    frame_ready_at,
+                );
+                let outcome = state.encode_and_send_buffer(
+                    buffer,
+                    &mut tracked.state,
+                    ScanDamage::Raw(&surface_attributes.damage),
+                );
+                match outcome {
+                    EncodeBufferOutcome::Sent { metadata, damage } => {
+                        surface_attributes.damage.clear();
+                        damage_to_send = damage;
+                        buffer_to_send = Some(BufferAssignment::New(metadata));
+                    },
+                    EncodeBufferOutcome::Unchanged => {
+                        surface_attributes.damage.clear();
+                    },
+                    EncodeBufferOutcome::Failed(err) => {
+                        return Err(err).location(loc!());
+                    },
+                }
+            }
+        },
+        Some(SmithayBufferAssignment::Removed) => {
+            surface_attributes.damage.clear();
+            tracked.pending_damage = PendingDamage::None;
+            tracked.pending_buffer_delta = None;
+            tracked.state.buffer = None;
+            state.invalidate_surface_shadow(surface_id);
+            state.pending_pointer_hints.remove(&surface_id);
+            if state.frame_backpressure.remove_deferred(surface_id) {
+                state.release_held_frame_callbacks(surface_id);
+            }
+            state.schedule_or_fire_frame_callbacks(
+                surface.clone(),
+                surface_id,
+                frame_callbacks,
+                frame_ready_at,
+            );
+            buffer_to_send = Some(BufferAssignment::Removed);
+        },
+        // Retain `surface_attributes.damage` across bufferless commits (bounded
+        // by `cap_surface_damage`) so damage posted before a subsequent
+        // same-size `NewBuffer` commit is included in its incremental row-bands.
+        None => {
+            if connected && state.frame_backpressure.is_deferred(surface_id) {
+                if !surface_attributes.damage.is_empty() {
+                    if let Some(BufferAssignment::New(metadata)) = tracked.state.buffer {
+                        let rects = compositor_utils::damage_to_buffer_rects(
+                            &surface_attributes.damage,
+                            tracked.state.buffer_scale,
+                            tracked
+                                .state
+                                .buffer_transform
+                                .unwrap_or(Transform::Normal)
+                                .into(),
+                            tracked.state.viewport_state.as_ref(),
+                            (metadata.width, metadata.height),
+                        );
+                        tracked.pending_damage.merge(rects);
+                    } else {
+                        tracked.pending_damage.mark_full();
+                    }
+                    surface_attributes.damage.clear();
+                }
+                tracked.has_committed = true;
+                tracked.dirty = true;
+                state.hold_frame_callbacks(surface, surface_id, frame_callbacks, frame_ready_at);
+                return Ok(false);
+            }
+            state.schedule_or_fire_frame_callbacks(
+                surface.clone(),
+                surface_id,
+                frame_callbacks,
+                frame_ready_at,
+            );
+        },
+    }
+
+    let unmapped_xdg_surface = matches!(buffer_to_send, Some(BufferAssignment::Removed))
+        && matches!(
+            tracked.state.role,
+            Some(Role::XdgToplevel(_) | Role::XdgPopup(_))
+        );
+    tracked.has_committed = true;
+
+    let Some(prev_without_buffer) = prev_without_buffer else {
+        if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
+            popup_state.grab_serial = None;
+        }
+        if unmapped_xdg_surface {
+            tracked.dirty = true;
+        }
+        return Ok(false);
+    };
+
+    let mut surface_state_to_send = tracked.state.clone_without_buffer();
+    surface_state_to_send.buffer = buffer_to_send;
+    surface_state_to_send.buffer_delta = tracked.pending_buffer_delta.take();
+    if was_committed
+        && !was_dirty
+        && surface_state_to_send.buffer.is_none()
+        && surface_state_to_send == prev_without_buffer
+        && !children_dirty
+    {
+        return Ok(false);
+    }
+
+    surface_state_to_send.damage = damage_to_send;
+
+    let client = surface_state_to_send.client;
+    let surface = surface_state_to_send.id;
+    state
+        .serializer
+        .writer()
+        .send(SendType::Object(Request::Surface(SurfaceRequest {
+            client,
+            surface,
+            payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+        })));
+    state.committed_surfaces.insert(surface);
+    if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
+        popup_state.grab_serial = None;
+    }
+    // Keep `dirty = true` after an `xdg_shell` unmap (`attach(NULL)`) so the
+    // subsequent bufferless remap commit is not deduplicated away.
+    tracked.dirty = unmapped_xdg_surface;
+    Ok(true)
+}
+
+#[instrument(skip_all, level = "debug")]
+pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
+    let surface_order = get_surface_z_order(surface);
+
+    // TODO: https://github.com/Smithay/smithay/issues/538 - move into commit.
+    let parent = compositor::get_parent(surface);
+    // Smithay resets `SubsurfaceState::sync` to `true` when `wl_subsurface` is
+    // destroyed while clearing `parent`; a parentless surface has no ancestor
+    // to flush it.
+    let sync = parent.is_some() && compositor::is_sync_subsurface(surface);
+    let surface_id = WlSurfaceId::new(surface);
+    // Smithay applies a desync root's effectively-sync descendants before the
+    // root (and `on_commit_buffer_handler` leaves sync subsurfaces' `NewBuffer`
+    // in place): each sync descendant sends its buffer/`Commit` and marks
+    // itself in `dirty_sync_surfaces`, and the desync root drains those marks
+    // here to force `Commit(root)` so `wprsc`'s `commit_sync_children` flushes
+    // them.
+    let taken_dirty = if sync {
+        Vec::new()
+    } else {
+        take_dirty_sync_descendants(
+            &mut state.dirty_sync_surfaces,
+            surface,
+            &compositor::get_children,
+            &compositor::is_sync_subsurface,
+            &WlSurfaceId::new,
+        )
+    };
+    let children_dirty = !taken_dirty.is_empty();
+
+    let was_deferred_before = state.frame_backpressure.is_deferred(surface_id);
+    let res = state
+        .insert_surface(surface)
+        .location(loc!())
+        .and_then(|()| {
+            compositor::with_states(surface, |surface_data| {
+                commit_impl(
+                    surface,
+                    surface_data,
+                    state,
+                    sync,
+                    parent,
+                    surface_order,
+                    children_dirty,
+                )
+            })
+            .location(loc!())
+        });
+    let sent = match res {
+        Ok(sent) => sent,
+        Err(err) => {
+            // Restore drained descendant marks so an errored parent commit does
+            // not leave already-applied sync children unflushed.
+            state.dirty_sync_surfaces.extend(taken_dirty);
+            return Err(err);
+        },
+    };
+    if sync {
+        if sent {
+            state.dirty_sync_surfaces.insert(surface_id);
+        }
+    } else {
+        state.dirty_sync_surfaces.remove(&surface_id);
+        if state.serializer.other_end_connected()
+            && has_deferred_sync_descendant(surface, &state.frame_backpressure)
+        {
+            state.deferred_sync_ancestors.insert(surface_id);
+        } else {
+            state.deferred_sync_ancestors.remove(&surface_id);
+        }
+    }
+    on_commit_buffer_handler::<WprsServerState>(surface);
+    if was_deferred_before && !state.frame_backpressure.is_deferred(surface_id) {
+        state.flush_ready_deferred_sync_ancestors();
+    }
+    // When no `wprsc` is connected to supply a host configure, answer the
+    // initial (or post-unmap remap) xdg-shell commit directly so applications
+    // receive their initial configure instead of blocking indefinitely.
+    if !state.serializer.other_end_connected() {
+        if let Some(toplevel) = state
+            .xdg_shell_state
+            .toplevel_surfaces()
+            .iter()
+            .find(|t| t.wl_surface() == surface)
+            .cloned()
+            && !toplevel.is_initial_configure_sent()
+        {
+            state.send_detached_toplevel_configure(&toplevel);
+        } else if let Some(popup) = state
+            .xdg_shell_state
+            .popup_surfaces()
+            .iter()
+            .find(|p| p.wl_surface() == surface)
+            .cloned()
+            && !popup.is_initial_configure_sent()
+        {
+            popup.send_configure().log_and_ignore(loc!());
+        }
+    }
+    Ok(())
+}
+
+impl CompositorHandler for WprsServerState {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<ClientState>().unwrap().compositor_state
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn commit(&mut self, surface: &WlSurface) {
+        commit(surface, self).log_and_ignore(loc!());
+    }
+}
+
+smithay::delegate_compositor!(WprsServerState);
+smithay::delegate_viewporter!(WprsServerState);

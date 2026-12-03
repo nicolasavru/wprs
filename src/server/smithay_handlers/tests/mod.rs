@@ -1,0 +1,937 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Unit tests and shared Wayland wire harness for [`crate::server::smithay_handlers`].
+
+mod async_encode;
+mod buffer_encode;
+mod surface;
+mod xdg_shell;
+
+use std::collections::HashMap;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
+
+use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::wayland_server::Display;
+use smithay_client_toolkit::reexports::client::Connection;
+use smithay_client_toolkit::reexports::client::Dispatch;
+use smithay_client_toolkit::reexports::client::EventQueue;
+use smithay_client_toolkit::reexports::client::Proxy;
+use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
+use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
+use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
+use smithay_client_toolkit::reexports::client::protocol::wl_output;
+use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
+use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+use smithay_client_toolkit::reexports::client::protocol::wl_seat as client_seat;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
+use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
+use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
+use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+use smithay_client_toolkit::reexports::protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::xdg_output::zv1::client::zxdg_output_v1;
+
+use crate::serialization::Event;
+use crate::serialization::PriorityReceiver;
+use crate::serialization::RecvType;
+use crate::serialization::Request;
+use crate::serialization::SendType;
+use crate::serialization::Serializer;
+use crate::serialization::wayland::WlSurfaceId;
+use crate::server::WprsServerState;
+use crate::server::smithay_handlers::ClientState;
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum ClientConfigureEvent {
+    Decoration(zxdg_toplevel_decoration_v1::Mode),
+    Toplevel {
+        width: i32,
+        height: i32,
+        maximized: bool,
+        activated: bool,
+    },
+    Popup {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    PopupRepositioned(u32),
+    PopupDone,
+    SurfaceConfigure,
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(super) struct WireOutputSnapshot {
+    pub(super) wl_geometry: Option<(i32, i32)>,
+    pub(super) wl_mode: Option<(i32, i32, i32, bool)>,
+    pub(super) wl_scale: Option<i32>,
+    pub(super) wl_name: Option<String>,
+    pub(super) xdg_logical_position: Option<(i32, i32)>,
+    pub(super) xdg_logical_size: Option<(i32, i32)>,
+    pub(super) xdg_name: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct WireClientData {
+    pub(super) compositor: Option<WlCompositor>,
+    pub(super) subcompositor: Option<WlSubcompositor>,
+    pub(super) shm: Option<wl_shm::WlShm>,
+    pub(super) seat: Option<client_seat::WlSeat>,
+    pub(super) pointer: Option<wl_pointer::WlPointer>,
+    pub(super) keyboard: Option<wl_keyboard::WlKeyboard>,
+    pub(super) last_button_serial: Option<u32>,
+    pub(super) pointer_motions: Vec<(f64, f64)>,
+    pub(super) key_events: Vec<(u32, bool)>,
+    pub(super) xdg_wm_base: Option<XdgWmBase>,
+    pub(super) xdg_decoration_manager: Option<ZxdgDecorationManagerV1>,
+    pub(super) xdg_output_manager: Option<ZxdgOutputManagerV1>,
+    pub(super) wl_outputs: HashMap<u32, wl_output::WlOutput>,
+    pub(super) xdg_outputs: HashMap<u32, zxdg_output_v1::ZxdgOutputV1>,
+    pub(super) output_snapshots: HashMap<u32, WireOutputSnapshot>,
+    pub(super) configures: Vec<ClientConfigureEvent>,
+    pub(super) frame_callbacks_done: Vec<u32>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor =
+                        Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+                },
+                "wl_subcompositor" => {
+                    state.subcompositor =
+                        Some(registry.bind::<WlSubcompositor, _, _>(name, version.min(1), qh, ()));
+                },
+                "wl_shm" => {
+                    state.shm =
+                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
+                },
+                "wl_seat" => {
+                    state.seat = Some(registry.bind::<client_seat::WlSeat, _, _>(
+                        name,
+                        version.min(7),
+                        qh,
+                        (),
+                    ));
+                },
+                "xdg_wm_base" => {
+                    state.xdg_wm_base =
+                        Some(registry.bind::<XdgWmBase, _, _>(name, version.min(6), qh, ()));
+                },
+                "zxdg_decoration_manager_v1" => {
+                    state.xdg_decoration_manager =
+                        Some(registry.bind::<ZxdgDecorationManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                },
+                "zxdg_output_manager_v1" => {
+                    let manager =
+                        registry.bind::<ZxdgOutputManagerV1, _, _>(name, version.min(3), qh, ());
+                    for (&global_name, wl_out) in &state.wl_outputs {
+                        state
+                            .xdg_outputs
+                            .entry(global_name)
+                            .or_insert_with(|| manager.get_xdg_output(wl_out, qh, global_name));
+                    }
+                    state.xdg_output_manager = Some(manager);
+                },
+                "wl_output" => {
+                    let wl_out =
+                        registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, name);
+                    if let Some(manager) = &state.xdg_output_manager {
+                        state
+                            .xdg_outputs
+                            .insert(name, manager.get_xdg_output(&wl_out, qh, name));
+                    }
+                    state.wl_outputs.insert(name, wl_out);
+                    state.output_snapshots.entry(name).or_default();
+                },
+                _ => {},
+            }
+        } else if let wl_registry::Event::GlobalRemove { name } = event {
+            state.xdg_outputs.remove(&name);
+            state.wl_outputs.remove(&name);
+            state.output_snapshots.remove(&name);
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        done: &Arc<AtomicBool>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            done.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Dispatch<WlCompositor, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlCompositor,
+        _event: <WlCompositor as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlSubcompositor, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlSubcompositor,
+        _event: <WlSubcompositor as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ClientWlSurface, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientWlSurface,
+        _event: <ClientWlSurface as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlSubsurface, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlSubsurface,
+        _event: <WlSubsurface as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgWmBase, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        wm_base: &XdgWmBase,
+        event: <XdgWmBase as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            state
+                .configures
+                .push(ClientConfigureEvent::SurfaceConfigure);
+            xdg_surface.ack_configure(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } = event
+        {
+            let mut maximized = false;
+            let mut activated = false;
+            for &chunk in states.as_chunks::<4>().0 {
+                let raw = u32::from_ne_bytes(chunk);
+                if raw == xdg_toplevel::State::Maximized as u32 {
+                    maximized = true;
+                } else if raw == xdg_toplevel::State::Activated as u32 {
+                    activated = true;
+                }
+            }
+            state.configures.push(ClientConfigureEvent::Toplevel {
+                width,
+                height,
+                maximized,
+                activated,
+            });
+        }
+    }
+}
+
+impl Dispatch<xdg_positioner::XdgPositioner, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &xdg_positioner::XdgPositioner,
+        _event: xdg_positioner::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<xdg_popup::XdgPopup, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                state.configures.push(ClientConfigureEvent::Popup {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            },
+            xdg_popup::Event::Repositioned { token } => {
+                state
+                    .configures
+                    .push(ClientConfigureEvent::PopupRepositioned(token));
+            },
+            xdg_popup::Event::PopupDone => {
+                state.configures.push(ClientConfigureEvent::PopupDone);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<wl_shm::WlShm, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_shm::WlShm,
+        _event: wl_shm::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<client_seat::WlSeat, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        seat: &client_seat::WlSeat,
+        event: client_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let client_seat::Event::Capabilities {
+            capabilities: smithay_client_toolkit::reexports::client::WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(client_seat::Capability::Pointer) && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+            if caps.contains(client_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Button { serial, .. } => {
+                state.last_button_serial = Some(serial);
+            },
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_motions.push((surface_x, surface_y));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_keyboard::Event::Key {
+            key,
+            state: key_state,
+            ..
+        } = event
+        {
+            let pressed = matches!(
+                key_state,
+                smithay_client_toolkit::reexports::client::WEnum::Value(
+                    wl_keyboard::KeyState::Pressed
+                )
+            );
+            state.key_events.push((key, pressed));
+        }
+    }
+}
+
+impl Dispatch<WlShmPool, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlShmPool,
+        _event: <WlShmPool as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlBuffer, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlBuffer,
+        _event: <WlBuffer as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZxdgDecorationManagerV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZxdgDecorationManagerV1,
+        _event: <ZxdgDecorationManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        event: zxdg_toplevel_decoration_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zxdg_toplevel_decoration_v1::Event::Configure {
+            mode: smithay_client_toolkit::reexports::client::WEnum::Value(mode),
+        } = event
+        {
+            state
+                .configures
+                .push(ClientConfigureEvent::Decoration(mode));
+        }
+    }
+}
+
+impl Dispatch<ZxdgOutputManagerV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZxdgOutputManagerV1,
+        _event: <ZxdgOutputManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, u32> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_output::WlOutput,
+        event: wl_output::Event,
+        global_name: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let entry = state.output_snapshots.entry(*global_name).or_default();
+        match event {
+            wl_output::Event::Geometry { x, y, .. } => {
+                entry.wl_geometry = Some((x, y));
+            },
+            wl_output::Event::Mode {
+                flags: smithay_client_toolkit::reexports::client::WEnum::Value(flags),
+                width,
+                height,
+                refresh,
+            } => {
+                if flags.contains(wl_output::Mode::Current) {
+                    entry.wl_mode = Some((
+                        width,
+                        height,
+                        refresh,
+                        flags.contains(wl_output::Mode::Preferred),
+                    ));
+                }
+            },
+            wl_output::Event::Scale { factor } => {
+                entry.wl_scale = Some(factor);
+            },
+            wl_output::Event::Name { name } => {
+                entry.wl_name = Some(name);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, u32> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        global_name: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let entry = state.output_snapshots.entry(*global_name).or_default();
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                entry.xdg_logical_position = Some((x, y));
+            },
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                entry.xdg_logical_size = Some((width, height));
+            },
+            zxdg_output_v1::Event::Name { name } => {
+                entry.xdg_name = Some(name);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, u32> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        tag: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            state.frame_callbacks_done.push(*tag);
+        }
+    }
+}
+
+pub(super) struct WaylandTestHarness {
+    pub(super) display: Display<WprsServerState>,
+    pub(super) event_loop: EventLoop<'static, WprsServerState>,
+    pub(super) state: WprsServerState,
+    pub(super) conn: Connection,
+    pub(super) event_queue: EventQueue<WireClientData>,
+    pub(super) qh: QueueHandle<WireClientData>,
+    pub(super) client_data: WireClientData,
+    pub(super) rx: Option<PriorityReceiver<SendType<Request>>>,
+    pub(super) conn_id: Option<u64>,
+}
+
+impl WaylandTestHarness {
+    pub(super) fn new(connected: bool) -> Self {
+        let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+        let display: Display<WprsServerState> = Display::new().unwrap();
+        let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+        let mut state = WprsServerState::new(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            false,
+            Duration::from_millis(16),
+            false,
+        );
+        state.seat.add_pointer();
+        state
+            .seat
+            .add_keyboard(Default::default(), 200, 25)
+            .unwrap();
+
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        display
+            .handle()
+            .insert_client(
+                server_sock,
+                Arc::new(ClientState::new(state.serializer.writer())),
+            )
+            .unwrap();
+
+        let conn = Connection::from_socket(client_sock).unwrap();
+        let event_queue: EventQueue<WireClientData> = conn.new_event_queue();
+        let qh = event_queue.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+
+        let mut harness = Self {
+            display,
+            event_loop,
+            state,
+            conn,
+            event_queue,
+            qh,
+            client_data: WireClientData::default(),
+            rx: None,
+            conn_id: None,
+        };
+        harness.roundtrip();
+        harness.roundtrip();
+        if connected {
+            harness.connect_wprsc();
+            harness.drain_requests();
+        }
+        harness
+    }
+
+    pub(super) fn connect_wprsc_async(&mut self) {
+        if let Some(conn_id) = self.conn_id.take() {
+            self.state.serializer.disconnect_test_client(conn_id);
+            self.state.handle_event(conn_id, RecvType::Disconnected);
+        }
+        let (conn_id, rx) = self.state.serializer.connect_test_client();
+        self.conn_id = Some(conn_id);
+        self.rx = Some(rx);
+        self.state.handle_event(conn_id, RecvType::Connected);
+    }
+
+    pub(super) fn connect_wprsc(&mut self) {
+        self.connect_wprsc_async();
+        self.drain_pending_encode();
+    }
+
+    pub(super) fn disconnect_wprsc(&mut self) {
+        if let Some(conn_id) = self.conn_id.take() {
+            self.state.serializer.disconnect_test_client(conn_id);
+            self.state.handle_event(conn_id, RecvType::Disconnected);
+        }
+        self.rx = None;
+    }
+
+    pub(super) fn ack_frame_async(&mut self, seq: u64) {
+        let conn_id = self.conn_id.expect("wprsc must be connected");
+        self.state
+            .handle_event(conn_id, RecvType::Object(Event::FrameAck { seq }));
+    }
+
+    pub(super) fn ack_frame(&mut self, seq: u64) {
+        self.ack_frame_async(seq);
+        self.drain_pending_encode();
+    }
+
+    pub(super) fn drain_pending_encode(&mut self) {
+        self.state.drain_pending_encode(&mut self.event_loop);
+        self.display.flush_clients().unwrap();
+    }
+
+    pub(super) fn pump_timers(&mut self, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            self.event_loop
+                .dispatch(
+                    Some(remaining.min(Duration::from_millis(5))),
+                    &mut self.state,
+                )
+                .unwrap();
+            self.display.flush_clients().unwrap();
+        }
+        self.roundtrip();
+    }
+
+    pub(super) fn roundtrip_async(&mut self) {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = self.conn.display().sync(&self.qh, Arc::clone(&done));
+        self.conn.flush().unwrap();
+        self.display.dispatch_clients(&mut self.state).unwrap();
+        self.display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            self.event_queue
+                .blocking_dispatch(&mut self.client_data)
+                .unwrap();
+        }
+    }
+
+    pub(super) fn roundtrip(&mut self) {
+        self.roundtrip_async();
+        self.drain_pending_encode();
+    }
+
+    pub(super) fn drain_messages(&self) -> Vec<SendType<Request>> {
+        let Some(rx) = &self.rx else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            out.push(msg);
+        }
+        out
+    }
+
+    pub(super) fn drain_requests(&self) -> Vec<Request> {
+        self.drain_messages()
+            .into_iter()
+            .filter_map(|msg| match msg {
+                SendType::Object(req) => Some(req),
+                SendType::RawBuffer(_) => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn server_surface_id(&self, surface: &ClientWlSurface) -> WlSurfaceId {
+        let protocol_id = surface.id().protocol_id();
+        *self
+            .state
+            .object_map
+            .iter()
+            .find_map(|(sid, oid)| (oid.protocol_id() == protocol_id).then_some(sid))
+            .expect("surface not registered in object_map")
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_xdg_output_forwards_multi_monitor_and_fractional_layout() {
+    use crate::serialization::wayland::Mode as SerMode;
+    use crate::serialization::wayland::OutputEvent;
+    use crate::serialization::wayland::OutputInfo;
+    use crate::serialization::wayland::Subpixel as SerSubpixel;
+    use crate::serialization::wayland::Transform as SerTransform;
+
+    let mut h = WaylandTestHarness::new(true);
+    assert!(
+        h.client_data.xdg_output_manager.is_some(),
+        "wprsd must advertise zxdg_output_manager_v1"
+    );
+    let conn_id = h.conn_id.unwrap();
+
+    let make_output = |id: u32,
+                       name: &str,
+                       dimensions: (i32, i32),
+                       scale_factor: i32,
+                       transform: SerTransform,
+                       logical_position: (i32, i32),
+                       logical_size: (i32, i32)| OutputInfo {
+        id,
+        model: format!("Model-{id}"),
+        make: "Vendor".to_string(),
+        // Sway reports `(0, 0)` on `wl_output.geometry` for every monitor.
+        location: (0, 0).into(),
+        physical_size: (600, 340).into(),
+        subpixel: SerSubpixel::HorizontalRgb,
+        transform,
+        scale_factor,
+        mode: SerMode {
+            dimensions: dimensions.into(),
+            refresh_rate: 60000,
+            current: true,
+            preferred: true,
+        },
+        logical_position: Some(logical_position.into()),
+        logical_size: Some(logical_size.into()),
+        name: Some(name.to_string()),
+        description: None,
+    };
+
+    let left = make_output(
+        1,
+        "DP-1",
+        (1920, 1080),
+        1,
+        SerTransform::Normal,
+        (0, 0),
+        (1920, 1080),
+    );
+    let middle = make_output(
+        2,
+        "DP-2",
+        (3840, 2160),
+        2,
+        SerTransform::Normal,
+        (1920, 0),
+        (2560, 1440),
+    );
+    let right = make_output(
+        3,
+        "HDMI-A-1",
+        (1920, 1080),
+        2,
+        SerTransform::_90,
+        (4480, 0),
+        (720, 1280),
+    );
+
+    for output in [left, middle.clone(), right] {
+        h.state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Output(OutputEvent::New(output))),
+        );
+    }
+    // Two roundtrips: first discovers `wl_output` globals and sends
+    // `get_xdg_output`; second receives initial `zxdg_output_v1` events.
+    h.roundtrip();
+    h.roundtrip();
+
+    let by_name: HashMap<String, &WireOutputSnapshot> = h
+        .client_data
+        .output_snapshots
+        .values()
+        .map(|snap| (snap.wl_name.clone().expect("wl_output.name"), snap))
+        .collect();
+    assert_eq!(by_name.len(), 3);
+
+    assert_eq!(by_name["1_DP-1"].wl_geometry, Some((0, 0)));
+    assert_eq!(by_name["1_DP-1"].wl_mode, Some((1920, 1080, 60000, true)));
+    assert_eq!(by_name["1_DP-1"].wl_scale, Some(1));
+    assert_eq!(by_name["1_DP-1"].xdg_logical_position, Some((0, 0)));
+    assert_eq!(by_name["1_DP-1"].xdg_logical_size, Some((1920, 1080)));
+    assert_eq!(by_name["1_DP-1"].xdg_name.as_deref(), Some("1_DP-1"));
+
+    assert_eq!(by_name["2_DP-2"].wl_geometry, Some((1920, 0)));
+    assert_eq!(by_name["2_DP-2"].wl_mode, Some((3840, 2160, 60000, true)));
+    assert_eq!(by_name["2_DP-2"].wl_scale, Some(2));
+    assert_eq!(by_name["2_DP-2"].xdg_logical_position, Some((1920, 0)));
+    assert_eq!(by_name["2_DP-2"].xdg_logical_size, Some((2560, 1440)));
+
+    assert_eq!(by_name["3_HDMI-A-1"].wl_geometry, Some((4480, 0)));
+    assert_eq!(
+        by_name["3_HDMI-A-1"].wl_mode,
+        Some((1920, 1080, 60000, true))
+    );
+    assert_eq!(by_name["3_HDMI-A-1"].wl_scale, Some(2));
+    assert_eq!(by_name["3_HDMI-A-1"].xdg_logical_position, Some((4480, 0)));
+    assert_eq!(by_name["3_HDMI-A-1"].xdg_logical_size, Some((720, 1280)));
+
+    // Updating position, mode, and fractional scale must update both
+    // `wl_output` (preserving `Preferred`) and `zxdg_output_v1`.
+    let mut updated_middle = middle;
+    updated_middle.mode.dimensions = (2560, 1440).into();
+    updated_middle.scale_factor = 1;
+    updated_middle.logical_position = Some((1920, 100).into());
+    updated_middle.logical_size = Some((2048, 1152).into());
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(OutputEvent::Update(updated_middle.clone()))),
+    );
+    h.roundtrip();
+
+    let middle_snap = h
+        .client_data
+        .output_snapshots
+        .values()
+        .find(|snap| snap.wl_name.as_deref() == Some("2_DP-2"))
+        .unwrap();
+    assert_eq!(middle_snap.wl_geometry, Some((1920, 100)));
+    assert_eq!(middle_snap.wl_mode, Some((2560, 1440, 60000, true)));
+    assert_eq!(middle_snap.wl_scale, Some(1));
+    assert_eq!(middle_snap.xdg_logical_position, Some((1920, 100)));
+    assert_eq!(middle_snap.xdg_logical_size, Some((2048, 1152)));
+
+    // Destroying an output withdraws its global cleanly.
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Output(OutputEvent::Destroy(updated_middle))),
+    );
+    h.roundtrip();
+    assert_eq!(h.client_data.output_snapshots.len(), 2);
+    assert!(
+        h.client_data
+            .output_snapshots
+            .values()
+            .all(|snap| snap.wl_name.as_deref() != Some("2_DP-2"))
+    );
+}
