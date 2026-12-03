@@ -25,9 +25,7 @@ use std::arch::x86_64::_mm_add_epi32;
 use std::arch::x86_64::_mm_add_epi64;
 use std::arch::x86_64::_mm_alignr_epi8;
 use std::arch::x86_64::_mm_and_si128;
-use std::arch::x86_64::_mm_andnot_si128;
 use std::arch::x86_64::_mm_castsi128_ps;
-use std::arch::x86_64::_mm_cmpeq_epi8;
 use std::arch::x86_64::_mm_cmpeq_epi32;
 use std::arch::x86_64::_mm_cvtsi32_si128;
 use std::arch::x86_64::_mm_cvtsi128_si32;
@@ -75,8 +73,12 @@ use std::arch::x86_64::_mm_unpacklo_epi64;
 use std::arch::x86_64::_mm_xor_si128;
 use std::mem::MaybeUninit;
 
+use super::simd_bytes;
+use super::simd_bytes::Ssse3Bytes;
 use crate::buffer_pointer::BufferPointer;
-use crate::filtering::RowKernel;
+use crate::filtering::AosKernel;
+use crate::filtering::PaletteKernel;
+use crate::filtering::RowDiffKernel;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
@@ -87,11 +89,9 @@ use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
-use crate::filtering::palette::validate_palette_indices_scalar;
 use crate::filtering::phase_a::ActiveRowBandCtx;
 use crate::filtering::phase_a::QuadBbox;
 use crate::filtering::tile_hash;
-use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
 use crate::serialization::framing::packed_palette_indices_len;
 use crate::vec4u8::Vec4u8;
 
@@ -422,31 +422,6 @@ unsafe fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-unsafe fn row_up_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
-    let len = src.len();
-    debug_assert_eq!(prev.len(), len);
-    debug_assert_eq!(dst.len(), len);
-    let lim = (len / 16) * 16;
-    // SAFETY: SSE2 is mandatory on x86_64 and `i + 16 <= len`.
-    unsafe {
-        let mut i = 0usize;
-        while i < lim {
-            let d = _mm_loadu_si128(src.as_ptr().add(i).cast::<__m128i>());
-            let u = _mm_loadu_si128(prev.as_ptr().add(i).cast::<__m128i>());
-            _mm_storeu_si128(
-                dst.as_mut_ptr().add(i).cast::<__m128i>(),
-                _mm_add_epi8(d, u),
-            );
-            i += 16;
-        }
-    }
-    for j in lim..len {
-        dst[j] = src[j].wrapping_add(prev[j]);
-    }
-}
-
-#[target_feature(enable = "ssse3")]
-#[inline]
 unsafe fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
     let len = src.len().min(prev.len()).min(dst.len());
     debug_assert_eq!(src.len(), len);
@@ -707,55 +682,6 @@ unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-unsafe fn splat_row_impl<const STREAM: bool>(dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
-    debug_assert!(!STREAM || (dst.as_mut_ptr() as usize).is_multiple_of(16));
-    let lim = (dst.len() / 4) * 4;
-    // SAFETY: SSE2 is mandatory on x86_64; each iteration writes 4 `Vec4u8` (16 bytes),
-    // and caller upholds 16-byte alignment when `STREAM` is `true`.
-    unsafe {
-        let word = u32::from_le_bytes([pixel.0, pixel.1, pixel.2, pixel.3]) as i32;
-        let vec = _mm_set1_epi32(word);
-        let mut x = 0usize;
-        while x < lim {
-            let p = dst.as_mut_ptr().add(x).cast::<__m128i>();
-            if STREAM {
-                _mm_stream_si128(p, vec);
-            } else {
-                _mm_storeu_si128(p, vec);
-            }
-            x += 4;
-        }
-    }
-    dst[lim..].fill(MaybeUninit::new(pixel));
-}
-
-#[target_feature(enable = "ssse3")]
-#[inline]
-unsafe fn copy_row_stream_impl(src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
-    let n = dst.len();
-    debug_assert_eq!(src.len(), n);
-    debug_assert!(n.is_multiple_of(16));
-    debug_assert!((dst.as_mut_ptr() as usize).is_multiple_of(16));
-    // SAFETY: SSE2 is mandatory on x86_64, caller guarantees 16-byte
-    // alignment on `dst` and `n % 16 == 0`.
-    unsafe {
-        let mut x = 0usize;
-        while x < n {
-            let v0 = _mm_loadu_si128(src.as_ptr().add(x).cast::<__m128i>());
-            let v1 = _mm_loadu_si128(src.as_ptr().add(x + 4).cast::<__m128i>());
-            let v2 = _mm_loadu_si128(src.as_ptr().add(x + 8).cast::<__m128i>());
-            let v3 = _mm_loadu_si128(src.as_ptr().add(x + 12).cast::<__m128i>());
-            _mm_stream_si128(dst.as_mut_ptr().add(x).cast::<__m128i>(), v0);
-            _mm_stream_si128(dst.as_mut_ptr().add(x + 4).cast::<__m128i>(), v1);
-            _mm_stream_si128(dst.as_mut_ptr().add(x + 8).cast::<__m128i>(), v2);
-            _mm_stream_si128(dst.as_mut_ptr().add(x + 12).cast::<__m128i>(), v3);
-            x += 16;
-        }
-    }
-}
-
-#[target_feature(enable = "ssse3")]
-#[inline]
 unsafe fn merge_bgrx_alpha_row_ptr<const STREAM: bool, const CONST_ALPHA: bool>(
     src: *const Vec4u8,
     alpha_p: *const u8,
@@ -1009,104 +935,6 @@ unsafe fn score_strip_row_impl<const HAS_ALPHA: bool>(
     }
 }
 
-#[cold]
-#[inline(never)]
-#[target_feature(enable = "ssse3")]
-unsafe fn copy_lt64_ssse3(src: *const u8, dst: *mut u8, len: usize) {
-    debug_assert!(len > 0 && len < 64);
-    // SAFETY: SSE2 is mandatory on x86_64; `1 <= len < 64` and non-overlapping.
-    unsafe {
-        let mut off = 0usize;
-        while off + 16 <= len {
-            let v = _mm_loadu_si128(src.add(off).cast::<__m128i>());
-            _mm_storeu_si128(dst.add(off).cast::<__m128i>(), v);
-            off += 16;
-        }
-        let rem = len - off;
-        if rem != 0 {
-            if len >= 16 {
-                let v = _mm_loadu_si128(src.add(len - 16).cast::<__m128i>());
-                _mm_storeu_si128(dst.add(len - 16).cast::<__m128i>(), v);
-            } else if rem >= 8 {
-                let a = src.cast::<u64>().read_unaligned();
-                let b = src.add(rem - 8).cast::<u64>().read_unaligned();
-                dst.cast::<u64>().write_unaligned(a);
-                dst.add(rem - 8).cast::<u64>().write_unaligned(b);
-            } else if rem >= 4 {
-                let a = src.cast::<u32>().read_unaligned();
-                let b = src.add(rem - 4).cast::<u32>().read_unaligned();
-                dst.cast::<u32>().write_unaligned(a);
-                dst.add(rem - 4).cast::<u32>().write_unaligned(b);
-            } else if rem >= 2 {
-                let a = src.cast::<u16>().read_unaligned();
-                let b = src.add(rem - 2).cast::<u16>().read_unaligned();
-                dst.cast::<u16>().write_unaligned(a);
-                dst.add(rem - 2).cast::<u16>().write_unaligned(b);
-            } else {
-                *dst = *src;
-            }
-        }
-    }
-}
-
-#[target_feature(enable = "ssse3")]
-#[inline]
-unsafe fn copy_bytes_stream_impl(src: *const u8, dst: *mut u8, len: usize) {
-    if len == 0 {
-        return;
-    }
-    // SAFETY: SSE2 is mandatory on x86_64; caller guarantees valid non-overlapping ranges.
-    unsafe {
-        if len < 128 {
-            if len < 64 {
-                copy_lt64_ssse3(src, dst, len);
-            } else {
-                let a = _mm_loadu_si128(src.cast::<__m128i>());
-                let b = _mm_loadu_si128(src.add(16).cast::<__m128i>());
-                let c = _mm_loadu_si128(src.add(32).cast::<__m128i>());
-                let d = _mm_loadu_si128(src.add(48).cast::<__m128i>());
-                let e = _mm_loadu_si128(src.add(len - 64).cast::<__m128i>());
-                let f = _mm_loadu_si128(src.add(len - 48).cast::<__m128i>());
-                let g = _mm_loadu_si128(src.add(len - 32).cast::<__m128i>());
-                let h = _mm_loadu_si128(src.add(len - 16).cast::<__m128i>());
-                _mm_storeu_si128(dst.cast::<__m128i>(), a);
-                _mm_storeu_si128(dst.add(16).cast::<__m128i>(), b);
-                _mm_storeu_si128(dst.add(32).cast::<__m128i>(), c);
-                _mm_storeu_si128(dst.add(48).cast::<__m128i>(), d);
-                _mm_storeu_si128(dst.add(len - 64).cast::<__m128i>(), e);
-                _mm_storeu_si128(dst.add(len - 48).cast::<__m128i>(), f);
-                _mm_storeu_si128(dst.add(len - 32).cast::<__m128i>(), g);
-                _mm_storeu_si128(dst.add(len - 16).cast::<__m128i>(), h);
-            }
-            return;
-        }
-        let head = (64 - (dst as usize & 63)) & 63;
-        if head != 0 {
-            copy_lt64_ssse3(src, dst, head);
-        }
-        let s = src.add(head);
-        let d = dst.add(head);
-        let rem = len - head;
-        let lim64 = rem & !63;
-        let mut i = 0usize;
-        while i < lim64 {
-            let v0 = _mm_loadu_si128(s.add(i).cast::<__m128i>());
-            let v1 = _mm_loadu_si128(s.add(i + 16).cast::<__m128i>());
-            let v2 = _mm_loadu_si128(s.add(i + 32).cast::<__m128i>());
-            let v3 = _mm_loadu_si128(s.add(i + 48).cast::<__m128i>());
-            _mm_stream_si128(d.add(i).cast::<__m128i>(), v0);
-            _mm_stream_si128(d.add(i + 16).cast::<__m128i>(), v1);
-            _mm_stream_si128(d.add(i + 32).cast::<__m128i>(), v2);
-            _mm_stream_si128(d.add(i + 48).cast::<__m128i>(), v3);
-            i += 64;
-        }
-        let tail = rem - lim64;
-        if tail != 0 {
-            copy_lt64_ssse3(s.add(i), d.add(i), tail);
-        }
-    }
-}
-
 #[target_feature(enable = "ssse3")]
 #[inline]
 unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
@@ -1174,80 +1002,6 @@ unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, us
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-unsafe fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
-    let first = *data.first()?;
-    let lim = (data.len() / 16) * 16;
-    // SAFETY: SSE2 is mandatory on x86_64 and `i + 16 <= data.len()`.
-    unsafe {
-        let target = _mm_set1_epi8(first as i8);
-        let mut i = 0usize;
-        while i < lim {
-            let v = _mm_loadu_si128(data.as_ptr().add(i).cast::<__m128i>());
-            if _mm_movemask_epi8(_mm_cmpeq_epi8(v, target)) != 0xFFFF {
-                return None;
-            }
-            i += 16;
-        }
-    }
-    data[lim..].iter().all(|&b| b == first).then_some(first)
-}
-
-#[target_feature(enable = "ssse3")]
-#[inline]
-unsafe fn row_sub1_forward_impl(src: &[u8], dst: &mut [u8]) {
-    let len = src.len();
-    debug_assert_eq!(dst.len(), len);
-    let lim = (len / 16) * 16;
-    // SAFETY: Caller guarantees SSSE3 and `i + 16 <= len`.
-    unsafe {
-        let mut prev = _mm_setzero_si128();
-        let mut i = 0usize;
-        while i < lim {
-            let v = _mm_loadu_si128(src.as_ptr().add(i).cast::<__m128i>());
-            let shifted = _mm_alignr_epi8::<15>(v, prev);
-            _mm_storeu_si128(
-                dst.as_mut_ptr().add(i).cast::<__m128i>(),
-                _mm_sub_epi8(v, shifted),
-            );
-            prev = v;
-            i += 16;
-        }
-    }
-    let mut p = if lim > 0 { src[lim - 1] } else { 0 };
-    for j in lim..len {
-        let cur = src[j];
-        dst[j] = cur.wrapping_sub(p);
-        p = cur;
-    }
-}
-
-#[target_feature(enable = "ssse3")]
-#[inline]
-unsafe fn row_up_forward_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) {
-    let len = cur.len();
-    debug_assert_eq!(prev.len(), len);
-    debug_assert_eq!(dst.len(), len);
-    let lim = (len / 16) * 16;
-    // SAFETY: SSE2 is mandatory on x86_64 and `i + 16 <= len`.
-    unsafe {
-        let mut i = 0usize;
-        while i < lim {
-            let c = _mm_loadu_si128(cur.as_ptr().add(i).cast::<__m128i>());
-            let u = _mm_loadu_si128(prev.as_ptr().add(i).cast::<__m128i>());
-            _mm_storeu_si128(
-                dst.as_mut_ptr().add(i).cast::<__m128i>(),
-                _mm_sub_epi8(c, u),
-            );
-            i += 16;
-        }
-    }
-    for j in lim..len {
-        dst[j] = cur[j].wrapping_sub(prev[j]);
-    }
-}
-
-#[target_feature(enable = "ssse3")]
-#[inline]
 unsafe fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
     let len = src.len();
     debug_assert_eq!(dst.len(), len);
@@ -1273,231 +1027,6 @@ unsafe fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
     for j in lim..len {
         acc = acc.wrapping_add(src[j]);
         dst[j] = acc;
-    }
-}
-
-#[target_feature(enable = "ssse3")]
-#[inline]
-fn ssse3_px_neq_mask4<const HAS_ALPHA: bool>(
-    diff: __m128i,
-    rgb_mask: __m128i,
-    zero: __m128i,
-) -> u32 {
-    let masked = if HAS_ALPHA {
-        diff
-    } else {
-        _mm_and_si128(diff, rgb_mask)
-    };
-    let eq = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(masked, zero))) as u32;
-    (!eq) & 0xF
-}
-
-#[target_feature(enable = "ssse3")]
-#[inline]
-unsafe fn diff_and_update_row_impl<const HAS_ALPHA: bool>(
-    src: BufferPointer<Vec4u8>,
-    shadow: &mut [Vec4u8],
-) -> Option<(usize, usize)> {
-    let n = src.len();
-    debug_assert_eq!(shadow.len(), n);
-    let src_p = src.ptr();
-    let dst_p = shadow.as_mut_ptr();
-    let lim16 = n & !15;
-    let lim4 = n & !3;
-    let mut first = usize::MAX;
-    let mut last_end = 0usize;
-    // SAFETY: Caller guarantees SSSE3, `src_p` and `dst_p` are valid for
-    // `n` `Vec4u8`s and non-overlapping, and all offsets remain `< n`.
-    unsafe {
-        let zero = _mm_setzero_si128();
-        let rgb_mask = _mm_set1_epi32(0x00FF_FFFFu32 as i32);
-        let mut i = 0usize;
-
-        // 4-vector OR-screened scan (64 B = 16 px/iter). Keeps `s0..s3` in
-        // XMM registers so a mismatch commits those exact loads without
-        // ever re-reading `src_p` (TOCTOU-safe).
-        while i < lim16 {
-            let s0 = _mm_loadu_si128(src_p.add(i).cast::<__m128i>());
-            let x0 = _mm_xor_si128(s0, _mm_loadu_si128(dst_p.add(i).cast::<__m128i>()));
-            let s1 = _mm_loadu_si128(src_p.add(i + 4).cast::<__m128i>());
-            let x1 = _mm_xor_si128(s1, _mm_loadu_si128(dst_p.add(i + 4).cast::<__m128i>()));
-            let s2 = _mm_loadu_si128(src_p.add(i + 8).cast::<__m128i>());
-            let x2 = _mm_xor_si128(s2, _mm_loadu_si128(dst_p.add(i + 8).cast::<__m128i>()));
-            let s3 = _mm_loadu_si128(src_p.add(i + 12).cast::<__m128i>());
-            let x3 = _mm_xor_si128(s3, _mm_loadu_si128(dst_p.add(i + 12).cast::<__m128i>()));
-            let any = _mm_or_si128(_mm_or_si128(x0, x1), _mm_or_si128(x2, x3));
-            if ssse3_px_neq_mask4::<HAS_ALPHA>(any, rgb_mask, zero) != 0 {
-                let m0 = ssse3_px_neq_mask4::<HAS_ALPHA>(x0, rgb_mask, zero);
-                let m1 = ssse3_px_neq_mask4::<HAS_ALPHA>(x1, rgb_mask, zero);
-                let m2 = ssse3_px_neq_mask4::<HAS_ALPHA>(x2, rgb_mask, zero);
-                let m3 = ssse3_px_neq_mask4::<HAS_ALPHA>(x3, rgb_mask, zero);
-                if m0 != 0 {
-                    _mm_storeu_si128(dst_p.add(i).cast::<__m128i>(), s0);
-                }
-                if m1 != 0 {
-                    _mm_storeu_si128(dst_p.add(i + 4).cast::<__m128i>(), s1);
-                }
-                if m2 != 0 {
-                    _mm_storeu_si128(dst_p.add(i + 8).cast::<__m128i>(), s2);
-                }
-                if m3 != 0 {
-                    _mm_storeu_si128(dst_p.add(i + 12).cast::<__m128i>(), s3);
-                }
-                let mask16 = m0 | (m1 << 4) | (m2 << 8) | (m3 << 12);
-                debug_assert_ne!(mask16, 0);
-                if first == usize::MAX {
-                    first = i + mask16.trailing_zeros() as usize;
-                }
-                last_end = i + (32 - mask16.leading_zeros() as usize);
-            }
-            i += 16;
-        }
-
-        while i < lim4 {
-            let s = _mm_loadu_si128(src_p.add(i).cast::<__m128i>());
-            let diff = _mm_xor_si128(s, _mm_loadu_si128(dst_p.add(i).cast::<__m128i>()));
-            let neq = ssse3_px_neq_mask4::<HAS_ALPHA>(diff, rgb_mask, zero);
-            if neq != 0 {
-                _mm_storeu_si128(dst_p.add(i).cast::<__m128i>(), s);
-                if first == usize::MAX {
-                    first = i + neq.trailing_zeros() as usize;
-                }
-                last_end = i + (32 - neq.leading_zeros() as usize);
-            }
-            i += 4;
-        }
-        for j in lim4..n {
-            let s = src_p.add(j).read();
-            let d = dst_p.add(j).read();
-            let differs = if HAS_ALPHA {
-                s != d
-            } else {
-                s.0 != d.0 || s.1 != d.1 || s.2 != d.2
-            };
-            if differs {
-                dst_p.add(j).write(s);
-                if first == usize::MAX {
-                    first = j;
-                }
-                last_end = j + 1;
-            }
-        }
-    }
-    (first != usize::MAX).then_some((first, last_end))
-}
-
-#[target_feature(enable = "ssse3")]
-#[inline]
-unsafe fn copy_and_scan_row_impl<const HAS_ALPHA: bool>(
-    src: *const u8,
-    dst: *mut u8,
-    n_px: usize,
-    first_word: u32,
-) -> (bool, bool) {
-    let lim = (n_px / 4) * 4;
-    // SAFETY: Caller guarantees SSSE3, `src` readable and `dst` writable
-    // for `n_px * 4` bytes and non-overlapping.
-    unsafe {
-        let alpha_mask = _mm_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
-        let first_vec = _mm_set1_epi32(first_word as i32);
-        let mut dacc = _mm_setzero_si128();
-        let mut aand = _mm_set1_epi8(-1);
-        let mut i = 0usize;
-        while i < lim {
-            let off = i * 4;
-            let r = _mm_loadu_si128(src.add(off).cast());
-            _mm_storeu_si128(dst.add(off).cast(), r);
-            let m = if HAS_ALPHA {
-                r
-            } else {
-                _mm_or_si128(r, alpha_mask)
-            };
-            dacc = _mm_or_si128(dacc, _mm_xor_si128(m, first_vec));
-            if HAS_ALPHA {
-                aand = _mm_and_si128(aand, m);
-            }
-            i += 4;
-        }
-        let mut tail_diff = 0u32;
-        let mut tail_alpha = u32::MAX;
-        for j in lim..n_px {
-            let off = j * 4;
-            let raw = src.add(off).cast::<u32>().read_unaligned();
-            dst.add(off).cast::<u32>().write_unaligned(raw);
-            let canon = if HAS_ALPHA {
-                raw
-            } else {
-                raw | XRGB_ALPHA_MASK_U32
-            };
-            tail_diff |= canon ^ first_word;
-            if HAS_ALPHA {
-                tail_alpha &= canon;
-            }
-        }
-        let solid = tail_diff == 0
-            && _mm_movemask_epi8(_mm_cmpeq_epi8(dacc, _mm_setzero_si128())) == 0xFFFF;
-        let opaque = !HAS_ALPHA
-            || ((tail_alpha & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32
-                && (_mm_movemask_epi8(_mm_cmpeq_epi8(aand, _mm_set1_epi8(-1))) & 0x8888) == 0x8888);
-        (solid, opaque)
-    }
-}
-
-#[target_feature(enable = "ssse3")]
-#[inline]
-unsafe fn validate_palette_indices_impl(n_colors: usize, packed: &[u8]) -> bool {
-    let len = packed.len();
-    // SAFETY: Caller guarantees SSSE3 and all loads stay in `0..len`.
-    unsafe {
-        let zero = _mm_setzero_si128();
-        if n_colors == 3 {
-            let lim = (len / 16) * 16;
-            let mut acc = zero;
-            let mut i = 0usize;
-            while i < lim {
-                let v = _mm_loadu_si128(packed.as_ptr().add(i).cast());
-                acc = _mm_or_si128(acc, _mm_and_si128(v, _mm_srli_epi16::<1>(v)));
-                i += 16;
-            }
-            let masked = _mm_and_si128(acc, _mm_set1_epi8(0x55));
-            if _mm_movemask_epi8(_mm_cmpeq_epi8(masked, zero)) != 0xFFFF {
-                return false;
-            }
-            validate_palette_indices_scalar(3, &packed[lim..])
-        } else if (5..16).contains(&n_colors) {
-            let lim = (len / 16) * 16;
-            let mask_0f = _mm_set1_epi8(0x0F);
-            let mut max_lo = zero;
-            let mut max_hi = zero;
-            let mut i = 0usize;
-            while i < lim {
-                let v = _mm_loadu_si128(packed.as_ptr().add(i).cast());
-                max_lo = _mm_max_epu8(max_lo, _mm_and_si128(v, mask_0f));
-                max_hi = _mm_max_epu8(max_hi, _mm_andnot_si128(mask_0f, v));
-                i += 16;
-            }
-            let combined = _mm_max_epu8(max_lo, _mm_srli_epi16::<4>(max_hi));
-            let excess = _mm_subs_epu8(combined, _mm_set1_epi8((n_colors - 1) as i8));
-            if _mm_movemask_epi8(_mm_cmpeq_epi8(excess, zero)) != 0xFFFF {
-                return false;
-            }
-            validate_palette_indices_scalar(n_colors, &packed[lim..])
-        } else if (17..MAX_PALETTE_COLORS).contains(&n_colors) {
-            let lim = (len / 16) * 16;
-            let mut max_v = zero;
-            let mut i = 0usize;
-            while i < lim {
-                max_v = _mm_max_epu8(max_v, _mm_loadu_si128(packed.as_ptr().add(i).cast()));
-                i += 16;
-            }
-            let excess = _mm_subs_epu8(max_v, _mm_set1_epi8((n_colors - 1) as i8));
-            if _mm_movemask_epi8(_mm_cmpeq_epi8(excess, zero)) != 0xFFFF {
-                return false;
-            }
-            validate_palette_indices_scalar(n_colors, &packed[lim..])
-        } else {
-            true
-        }
     }
 }
 
@@ -1934,187 +1463,33 @@ impl Kernel {
     }
 }
 
-impl RowKernel for Kernel {
+impl RowDiffKernel for Kernel {
     const STREAM_ALIGN: usize = 16;
 
     #[inline(always)]
-    fn bgra_to_subgreen_bgr3<const HAS_ALPHA: bool>(
-        self,
-        src: BufferPointer<Vec4u8>,
-        dst_bgr: &mut [u8],
-        dst_alpha: &mut [u8],
-    ) {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { bgra_to_subgreen_bgr3_impl::<HAS_ALPHA>(src, dst_bgr, dst_alpha) }
-    }
-
-    #[inline(always)]
-    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { row_sub3_forward_and_sads_impl(cur, dst) }
-    }
-
-    #[inline(always)]
-    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { row_up_forward_and_sads_all4_impl(cur, prev, dst_up) }
-    }
-
-    #[inline(always)]
-    fn row_sub3_forward(self, src: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { row_sub3_forward_impl(src, dst) }
-    }
-
-    #[inline(always)]
-    fn row_sub3_forward_in_place(self, buf: &mut [u8]) {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { row_sub3_forward_in_place_impl(buf) }
-    }
-
-    #[inline(always)]
-    fn row_sub3_inverse(self, src: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { row_sub3_inverse_impl(src, dst) }
-    }
-
-    #[inline(always)]
-    fn row_up_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { row_up_inverse_impl(src, prev, dst) }
-    }
-
-    #[inline(always)]
-    fn row_subup3_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { row_subup3_inverse_impl(src, prev, dst) }
-    }
-
-    #[inline(always)]
-    unsafe fn subgreen_bgr3_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
-        self,
-        src_bgr: &[u8],
-        alpha_row: &[u8],
-        const_alpha: u8,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
-        // 16-byte alignment on `dst` when `STREAM` is `true`.
-        unsafe {
-            subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA>(src_bgr, alpha_row, const_alpha, dst)
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn row_up_subgreen_bgr3_to_bgra<
-        const STREAM: bool,
-        const CONST_ALPHA: bool,
-        const WRITE_DEC: bool,
-    >(
-        self,
-        filt_bgr: &[u8],
-        prev_bgr: &[u8],
-        cur_dec: &mut [u8],
-        alpha_row: &[u8],
-        const_alpha: u8,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
-        // 16-byte alignment on `dst` when `STREAM` is `true`.
-        unsafe {
-            row_up_subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA, WRITE_DEC>(
-                filt_bgr,
-                prev_bgr,
-                cur_dec,
-                alpha_row,
-                const_alpha,
-                dst,
-            )
-        }
+    fn fence_stream(self) {
+        // SAFETY: `_mm_sfence` is baseline SSE (mandatory on all x86_64 CPUs).
+        unsafe { _mm_sfence() };
     }
 
     #[inline(always)]
     unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
         // SAFETY: `self` witnesses `ssse3` support, and caller upholds
         // 16-byte alignment on `dst` when `STREAM` is `true`.
-        unsafe { splat_row_impl::<STREAM>(dst, pixel) }
+        unsafe { simd_bytes::splat_row::<Ssse3Bytes, STREAM>(dst, pixel) }
     }
 
     #[inline(always)]
     unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
         // SAFETY: `self` witnesses `ssse3` support, and caller upholds
         // 16-byte alignment and 16-pixel multiple length.
-        unsafe { copy_row_stream_impl(src, dst) }
+        unsafe { simd_bytes::copy_row_stream::<Ssse3Bytes>(src, dst) }
     }
 
     #[inline(always)]
-    unsafe fn merge_bgrx_alpha_row<const STREAM: bool, const CONST_ALPHA: bool>(
-        self,
-        src: &[Vec4u8],
-        alpha_row: &[u8],
-        const_alpha: u8,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        let tw = dst.len();
-        debug_assert_eq!(src.len(), tw);
-        debug_assert!(CONST_ALPHA || alpha_row.len() == tw);
-        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
-        // 16-byte alignment on `dst` when `STREAM` is `true`.
-        unsafe {
-            merge_bgrx_alpha_row_ptr::<STREAM, CONST_ALPHA>(
-                src.as_ptr(),
-                alpha_row.as_ptr(),
-                const_alpha,
-                dst.as_mut_ptr(),
-                tw,
-            );
-        }
-    }
-
-    #[inline(always)]
-    fn merge_bgrx_alpha_row_in_place<const CONST_ALPHA: bool>(
-        self,
-        pixels: &mut [Vec4u8],
-        alpha_row: &[u8],
-        const_alpha: u8,
-    ) {
-        let tw = pixels.len();
-        debug_assert!(CONST_ALPHA || alpha_row.len() == tw);
-        // SAFETY: `self` witnesses `ssse3` support, and
-        // `merge_bgrx_alpha_row_ptr` loads each vector before storing back.
-        unsafe {
-            merge_bgrx_alpha_row_ptr::<false, CONST_ALPHA>(
-                pixels.as_ptr(),
-                alpha_row.as_ptr(),
-                const_alpha,
-                pixels.as_mut_ptr().cast::<MaybeUninit<Vec4u8>>(),
-                tw,
-            );
-        }
-    }
-
-    #[inline(always)]
-    fn is_constant_plane(self, data: &[u8]) -> Option<u8> {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { is_constant_plane_impl(data) }
-    }
-
-    #[inline(always)]
-    fn row_sub1_forward(self, src: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { row_sub1_forward_impl(src, dst) }
-    }
-
-    #[inline(always)]
-    fn row_up_forward(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { row_up_forward_impl(cur, prev, dst) }
-    }
-
-    #[inline(always)]
-    fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { row_sub1_inverse_impl(src, dst) }
+    unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize) {
+        // SAFETY: `self` witnesses SSSE3; caller guarantees non-overlapping ranges.
+        unsafe { simd_bytes::copy_bytes_stream::<Ssse3Bytes>(src, dst, len) }
     }
 
     #[inline(always)]
@@ -2124,7 +1499,7 @@ impl RowKernel for Kernel {
         shadow: &mut [Vec4u8],
     ) -> Option<(usize, usize)> {
         // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { diff_and_update_row_impl::<HAS_ALPHA>(src, shadow) }
+        unsafe { simd_bytes::diff_and_update_row::<Ssse3Bytes, HAS_ALPHA>(src, shadow) }
     }
 
     #[inline(always)]
@@ -2137,77 +1512,9 @@ impl RowKernel for Kernel {
     ) -> (bool, bool) {
         // SAFETY: `self` witnesses `ssse3` support, and caller upholds
         // pointer bounds and non-overlapping invariants.
-        unsafe { copy_and_scan_row_impl::<HAS_ALPHA>(src, dst, n_px, first_word) }
-    }
-
-    #[inline(always)]
-    fn validate_palette_indices(self, n_colors: usize, packed: &[u8]) -> bool {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { validate_palette_indices_impl(n_colors, packed) }
-    }
-
-    #[inline(always)]
-    fn pack_palette_indices(self, indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
-        // SAFETY: `self` witnesses `ssse3` support.
-        unsafe { pack_palette_indices_impl(indices, n_colors, packed) }
-    }
-
-    #[inline(always)]
-    unsafe fn decode_palette_1bpp_row<const STREAM: bool>(
-        self,
-        c0: Vec4u8,
-        c1: Vec4u8,
-        packed: &[u8],
-        idx_pos: usize,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
-        // `packed` and `STREAM` alignment invariants.
-        unsafe { decode_palette_1bpp_row_impl::<STREAM>(c0, c1, packed, idx_pos, dst) }
-    }
-
-    #[inline(always)]
-    unsafe fn decode_palette_2bpp_row<const STREAM: bool>(
-        self,
-        lut: &[Vec4u8; 4],
-        packed: &[u8],
-        idx_pos: usize,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
-        // `packed` and `STREAM` alignment invariants.
-        unsafe { decode_palette_2bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
-    }
-
-    #[inline(always)]
-    unsafe fn decode_palette_4bpp_row<const STREAM: bool>(
-        self,
-        lut: &PaletteLut4,
-        packed: &[u8],
-        idx_pos: usize,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
-        // `packed` and `STREAM` alignment invariants.
-        unsafe { decode_palette_4bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
-    }
-
-    #[inline(always)]
-    unsafe fn decode_palette_8bpp_row<const STREAM: bool>(
-        self,
-        lut: &[u32; MAX_PALETTE_COLORS],
-        packed_row: &[u8],
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
-        // `packed_row` and `STREAM` alignment invariants.
-        unsafe { decode_palette_8bpp_row_impl::<STREAM>(lut, packed_row, dst) }
-    }
-
-    #[inline(always)]
-    fn fence_stream(self) {
-        // SAFETY: `_mm_sfence` is baseline SSE (mandatory on all x86_64 CPUs).
-        unsafe { _mm_sfence() };
+        unsafe {
+            simd_bytes::copy_and_scan_row::<Ssse3Bytes, HAS_ALPHA>(src, dst, n_px, first_word)
+        }
     }
 
     #[inline(always)]
@@ -2248,18 +1555,6 @@ impl RowKernel for Kernel {
     ) -> i32 {
         // SAFETY: `self` witnesses SSSE3; caller guarantees 16 readable pixels.
         unsafe { score_strip_row_impl::<HAS_ALPHA>(curr, prev_src, prev_dst) }
-    }
-
-    #[inline(always)]
-    unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize) {
-        // SAFETY: `self` witnesses SSSE3; caller guarantees non-overlapping ranges.
-        unsafe { copy_bytes_stream_impl(src, dst, len) }
-    }
-
-    #[inline(always)]
-    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
-        // SAFETY: `self` witnesses SSSE3; caller guarantees `row_ptr` valid for `tw >= 2`.
-        unsafe { scan_bimodal_row_impl(row_ptr, tw) }
     }
 
     #[inline(always)]
@@ -2336,6 +1631,253 @@ impl RowKernel for Kernel {
         }
         // SAFETY: Caller upholds disjoint-row shadow bounds and hash-slice invariants.
         unsafe { screen_and_diff_row_band_fallback::<HAS_ALPHA>(self, ctx, scans, prev_hashes) }
+    }
+}
+
+impl AosKernel for Kernel {
+    #[inline(always)]
+    fn bgra_to_subgreen_bgr3<const HAS_ALPHA: bool>(
+        self,
+        src: BufferPointer<Vec4u8>,
+        dst_bgr: &mut [u8],
+        dst_alpha: &mut [u8],
+    ) {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { bgra_to_subgreen_bgr3_impl::<HAS_ALPHA>(src, dst_bgr, dst_alpha) }
+    }
+
+    #[inline(always)]
+    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { row_sub3_forward_and_sads_impl(cur, dst) }
+    }
+
+    #[inline(always)]
+    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { row_up_forward_and_sads_all4_impl(cur, prev, dst_up) }
+    }
+
+    #[inline(always)]
+    fn row_sub3_forward(self, src: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { row_sub3_forward_impl(src, dst) }
+    }
+
+    #[inline(always)]
+    fn row_sub3_forward_in_place(self, buf: &mut [u8]) {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { row_sub3_forward_in_place_impl(buf) }
+    }
+
+    #[inline(always)]
+    fn row_sub3_inverse(self, src: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { row_sub3_inverse_impl(src, dst) }
+    }
+
+    #[inline(always)]
+    fn row_up_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { simd_bytes::row_up_inverse::<Ssse3Bytes>(src, prev, dst) }
+    }
+
+    #[inline(always)]
+    fn row_subup3_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { row_subup3_inverse_impl(src, prev, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn subgreen_bgr3_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
+        src_bgr: &[u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
+        // 16-byte alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA>(src_bgr, alpha_row, const_alpha, dst)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn row_up_subgreen_bgr3_to_bgra<
+        const STREAM: bool,
+        const CONST_ALPHA: bool,
+        const WRITE_DEC: bool,
+    >(
+        self,
+        filt_bgr: &[u8],
+        prev_bgr: &[u8],
+        cur_dec: &mut [u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
+        // 16-byte alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            row_up_subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA, WRITE_DEC>(
+                filt_bgr,
+                prev_bgr,
+                cur_dec,
+                alpha_row,
+                const_alpha,
+                dst,
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn merge_bgrx_alpha_row<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
+        src: &[Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        let tw = dst.len();
+        assert_eq!(src.len(), tw);
+        assert!(CONST_ALPHA || alpha_row.len() == tw);
+        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
+        // 16-byte alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            merge_bgrx_alpha_row_ptr::<STREAM, CONST_ALPHA>(
+                src.as_ptr(),
+                alpha_row.as_ptr(),
+                const_alpha,
+                dst.as_mut_ptr(),
+                tw,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn merge_bgrx_alpha_row_in_place<const CONST_ALPHA: bool>(
+        self,
+        pixels: &mut [Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+    ) {
+        let tw = pixels.len();
+        assert!(CONST_ALPHA || alpha_row.len() == tw);
+        // SAFETY: `self` witnesses `ssse3` support, and
+        // `merge_bgrx_alpha_row_ptr` loads each vector before storing back.
+        unsafe {
+            merge_bgrx_alpha_row_ptr::<false, CONST_ALPHA>(
+                pixels.as_ptr(),
+                alpha_row.as_ptr(),
+                const_alpha,
+                pixels.as_mut_ptr().cast::<MaybeUninit<Vec4u8>>(),
+                tw,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn is_constant_plane(self, data: &[u8]) -> Option<u8> {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { simd_bytes::is_constant_plane::<Ssse3Bytes>(data) }
+    }
+
+    #[inline(always)]
+    fn row_sub1_forward(self, src: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { simd_bytes::row_sub1_forward::<Ssse3Bytes>(src, dst) }
+    }
+
+    #[inline(always)]
+    fn row_up_forward(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { simd_bytes::row_up_forward::<Ssse3Bytes>(cur, prev, dst) }
+    }
+
+    #[inline(always)]
+    fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { row_sub1_inverse_impl(src, dst) }
+    }
+}
+
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn validate_palette_indices_impl(n_colors: usize, packed: &[u8]) -> bool {
+    // SAFETY: Caller enables `ssse3`.
+    unsafe { simd_bytes::validate_palette_indices::<Ssse3Bytes>(n_colors, packed) }
+}
+
+impl PaletteKernel for Kernel {
+    #[inline(always)]
+    fn validate_palette_indices(self, n_colors: usize, packed: &[u8]) -> bool {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { validate_palette_indices_impl(n_colors, packed) }
+    }
+
+    #[inline(always)]
+    fn pack_palette_indices(self, indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
+        // SAFETY: `self` witnesses `ssse3` support.
+        unsafe { pack_palette_indices_impl(indices, n_colors, packed) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_1bpp_row<const STREAM: bool>(
+        self,
+        c0: Vec4u8,
+        c1: Vec4u8,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
+        // `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_1bpp_row_impl::<STREAM>(c0, c1, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_2bpp_row<const STREAM: bool>(
+        self,
+        lut: &[Vec4u8; 4],
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
+        // `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_2bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_4bpp_row<const STREAM: bool>(
+        self,
+        lut: &PaletteLut4,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
+        // `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_4bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_8bpp_row<const STREAM: bool>(
+        self,
+        lut: &[u32; MAX_PALETTE_COLORS],
+        packed_row: &[u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `ssse3` support, and caller upholds
+        // `packed_row` and `STREAM` alignment invariants.
+        unsafe { decode_palette_8bpp_row_impl::<STREAM>(lut, packed_row, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+        // SAFETY: `self` witnesses SSSE3; caller guarantees `row_ptr` valid for `tw >= 2`.
+        unsafe { scan_bimodal_row_impl(row_ptr, tw) }
     }
 }
 

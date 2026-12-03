@@ -29,8 +29,10 @@ use zstd::zstd_safe;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::MIN_2D_BAND_HEIGHT;
+use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
+use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::encode::tile_quadrants;
 use crate::filtering::prefetch;
 use crate::filtering::scroll;
@@ -1024,7 +1026,7 @@ pub(crate) unsafe fn copy_rect_to_shadow(
 /// `src`, and disjoint from all regions concurrently accessed by other
 /// threads.
 #[inline(always)]
-pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowKernel, const HAS_ALPHA: bool>(
+pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     src: BufferPointer<u8>,
     shadow: &ShadowRows,
@@ -1129,6 +1131,55 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowKernel, const HAS_A
     RectScanMeta {
         solid_px: solid.then(|| first_word.to_ne_bytes()),
         all_opaque: !HAS_ALPHA || all_opaque,
+    }
+}
+
+struct CopyAndScanRectToShadow<'a, const HAS_ALPHA: bool> {
+    src: BufferPointer<'a, u8>,
+    shadow: &'a ShadowRows,
+    stride: usize,
+    rect: TileRect,
+}
+
+impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for CopyAndScanRectToShadow<'_, HAS_ALPHA> {
+    type Output = RectScanMeta;
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) -> RectScanMeta {
+        // SAFETY: Caller of `copy_and_scan_rect_to_shadow` upholds
+        // `copy_and_scan_rect_to_shadow_with` invariants.
+        unsafe {
+            copy_and_scan_rect_to_shadow_with::<K, HAS_ALPHA>(
+                kernel,
+                self.src,
+                self.shadow,
+                self.stride,
+                self.rect,
+            )
+        }
+    }
+}
+
+/// Dispatches [`copy_and_scan_rect_to_shadow_with`] on `tier`.
+///
+/// # Safety
+/// Caller must uphold [`copy_and_scan_rect_to_shadow_with`] invariants.
+#[inline(always)]
+pub(crate) unsafe fn copy_and_scan_rect_to_shadow<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    src: BufferPointer<u8>,
+    shadow: &ShadowRows,
+    stride: usize,
+    rect: TileRect,
+) -> RectScanMeta {
+    // SAFETY: Caller upholds `copy_and_scan_rect_to_shadow_with` invariants.
+    unsafe {
+        tier.dispatch_unsafe(CopyAndScanRectToShadow::<HAS_ALPHA> {
+            src,
+            shadow,
+            stride,
+            rect,
+        })
     }
 }
 
@@ -1588,7 +1639,7 @@ unsafe fn finish_full_quadrant<const HAS_ALPHA: bool>(
 /// `rect` must be strictly in-bounds within `shadow` and disjoint from all
 /// regions concurrently accessed by other threads.
 #[inline(always)]
-unsafe fn diff_and_update_strip_prefix_with<K: RowKernel, const HAS_ALPHA: bool>(
+unsafe fn diff_and_update_strip_prefix_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     aos: BufferPointer<Vec4u8>,
     shadow: &ShadowRows,
@@ -1627,7 +1678,7 @@ unsafe fn diff_and_update_strip_prefix_with<K: RowKernel, const HAS_ALPHA: bool>
 /// regions concurrently accessed by other threads.
 #[cfg(test)]
 #[inline(always)]
-pub(crate) unsafe fn diff_and_update_strip_with<K: RowKernel, const HAS_ALPHA: bool>(
+pub(crate) unsafe fn diff_and_update_strip_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     aos: BufferPointer<Vec4u8>,
     shadow: &ShadowRows,
@@ -1664,7 +1715,7 @@ pub(crate) unsafe fn diff_and_update_strip_with<K: RowKernel, const HAS_ALPHA: b
 /// `rect` must be strictly in-bounds within `shadow` and disjoint from all
 /// regions concurrently accessed by other threads.
 #[inline(always)]
-unsafe fn diff_and_update_strip_slot_with<K: RowKernel, const HAS_ALPHA: bool>(
+unsafe fn diff_and_update_strip_slot_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     data: BufferPointer<u8>,
     aos: BufferPointer<Vec4u8>,
@@ -1714,15 +1765,15 @@ pub(crate) struct ActiveRowBandCtx<'a> {
     pub(crate) cache_non_empty: bool,
 }
 
-/// Portable fallback for [`RowKernel::finish_active_row_band_2d`], streaming
+/// Portable fallback for [`RowDiffKernel::finish_active_row_band_2d`], streaming
 /// remaining rows `[trigger_y + 1, ctx.y1)` linearly with incremental
 /// [`tile_hash::RowTileHasher`] updates (and `copy_and_absorb_band_rows` once
 /// all quadrants reach `bbox.full`).
 ///
 /// # Safety
-/// Caller must uphold [`RowKernel::finish_active_row_band_2d`] invariants.
+/// Caller must uphold [`RowDiffKernel::finish_active_row_band_2d`] invariants.
 #[inline(always)]
-pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowKernel, const HAS_ALPHA: bool>(
+pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     ctx: &ActiveRowBandCtx<'_>,
     qx_bboxes: &mut [QuadBbox],
@@ -1958,7 +2009,7 @@ pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowKernel, const HAS_ALPH
 /// `n_qx` horizontal quadrants, keeping clean / small-crop bands completely
 /// free of hasher state, `bbox.full` branches, and per-row function calls (so
 /// SIMD mask constants remain live in registers with zero stack spills), and
-/// handing off to [`RowKernel::finish_active_row_band_2d`] on the first row
+/// handing off to [`RowDiffKernel::finish_active_row_band_2d`] on the first row
 /// where any quadrant escalates to `bbox.full` or reaches
 /// `CROP_CACHE_LOOKUP_MIN_PIXELS`.
 ///
@@ -1966,7 +2017,7 @@ pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowKernel, const HAS_ALPH
 /// Rows `[y0, y1)` must be strictly in-bounds within `shadow` and disjoint from
 /// all rows concurrently accessed by other threads.
 #[inline(always)]
-pub(crate) unsafe fn diff_and_update_row_band_2d_with<K: RowKernel, const HAS_ALPHA: bool>(
+pub(crate) unsafe fn diff_and_update_row_band_2d_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     ctx: &ActiveRowBandCtx<'_>,
 ) {
@@ -2050,7 +2101,7 @@ pub(crate) unsafe fn diff_and_update_row_band_2d_with<K: RowKernel, const HAS_AL
 /// Quadrant `qx` over `[ctx.y0, ctx.y1)` must be strictly in-bounds within
 /// `ctx.shadow` and exclusively owned by this worker.
 #[inline(always)]
-pub(crate) unsafe fn diff_and_update_single_quad_with<K: RowKernel, const HAS_ALPHA: bool>(
+pub(crate) unsafe fn diff_and_update_single_quad_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     ctx: &ActiveRowBandCtx<'_>,
     scans: &SlotScans,
@@ -2425,13 +2476,13 @@ unsafe fn try_overwrite_full_band<const HAS_ALPHA: bool>(
     true
 }
 
-/// Portable implementation of [`RowKernel::screen_and_diff_row_band_2d`] (also
+/// Portable implementation of [`RowDiffKernel::screen_and_diff_row_band_2d`] (also
 /// used on AArch64 with hardware ARMv8 AES and under Miri tests).
 ///
 /// # Safety
-/// Caller must uphold [`RowKernel::screen_and_diff_row_band_2d`] invariants.
+/// Caller must uphold [`RowDiffKernel::screen_and_diff_row_band_2d`] invariants.
 #[inline(always)]
-pub(crate) unsafe fn screen_and_diff_row_band_2d_with<K: RowKernel, const HAS_ALPHA: bool>(
+pub(crate) unsafe fn screen_and_diff_row_band_2d_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     ctx: &ActiveRowBandCtx<'_>,
     scans: &SlotScans,
@@ -2522,7 +2573,7 @@ pub(crate) unsafe fn screen_and_diff_row_band_2d_with<K: RowKernel, const HAS_AL
 /// Column stripe `[cx0, cx0 + cw)` over `[y0, y1)` must be in-bounds,
 /// exclusively owned by this worker, and traversed in overlap-safe order.
 #[inline(always)]
-unsafe fn diff_and_update_scroll_band_with<K: RowKernel, const HAS_ALPHA: bool>(
+unsafe fn diff_and_update_scroll_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     data: BufferPointer<u8>,
     aos: BufferPointer<Vec4u8>,
@@ -2701,7 +2752,7 @@ unsafe fn diff_and_update_scroll_band_with<K: RowKernel, const HAS_ALPHA: bool>(
 /// `sr.footprint()`, and column stripe `qx` must be exclusively owned by this
 /// worker across `scroll_bands`.
 #[inline(always)]
-unsafe fn diff_and_update_scroll_column_with<K: RowKernel, const HAS_ALPHA: bool>(
+unsafe fn diff_and_update_scroll_column_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     data: BufferPointer<u8>,
     aos: BufferPointer<Vec4u8>,
@@ -3071,7 +3122,7 @@ pub(crate) fn phase_b_owner_full_entry(
 /// Every entry in `sub_bands` must cover strictly in-bounds, pairwise disjoint
 /// regions in `shadow`.
 #[inline(always)]
-pub(crate) unsafe fn diff_and_update_worker_with<K: RowKernel, const HAS_ALPHA: bool>(
+pub(crate) unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     data: BufferPointer<u8>,
     aos: BufferPointer<Vec4u8>,
@@ -3186,6 +3237,116 @@ pub(crate) unsafe fn diff_and_update_worker_with<K: RowKernel, const HAS_ALPHA: 
     }
 }
 
+struct DiffAndUpdateWorker<'a, const HAS_ALPHA: bool> {
+    data: BufferPointer<'a, u8>,
+    aos: BufferPointer<'a, Vec4u8>,
+    shadow: &'a ShadowRows,
+    width: usize,
+    stride: usize,
+    stride_px: usize,
+    n_qx: usize,
+    sub_bands: &'a [ScanSubBand],
+    dirty_slots: &'a [AtomicU32],
+    slot_scans: Option<&'a SlotScans>,
+    cache_non_empty: bool,
+    quad_hashes: Option<&'a PhaseAQuadHashes>,
+    schedule: &'a PhaseASchedule<'a>,
+    worker_idx: usize,
+}
+
+impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DiffAndUpdateWorker<'_, HAS_ALPHA> {
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        // SAFETY: Caller of `diff_and_update_worker` upholds
+        // `diff_and_update_worker_with` invariants.
+        unsafe {
+            diff_and_update_worker_with::<K, HAS_ALPHA>(
+                kernel,
+                self.data,
+                self.aos,
+                self.shadow,
+                self.width,
+                self.stride,
+                self.stride_px,
+                self.n_qx,
+                self.sub_bands,
+                self.dirty_slots,
+                self.slot_scans,
+                self.cache_non_empty,
+                self.quad_hashes,
+                self.schedule,
+                self.worker_idx,
+            );
+        }
+    }
+}
+
+/// Dispatches [`diff_and_update_worker_with`] on `tier`.
+///
+/// # Safety
+/// Caller must uphold [`diff_and_update_worker_with`] invariants.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn diff_and_update_worker(
+    tier: arch::Tier,
+    has_alpha: bool,
+    data: BufferPointer<u8>,
+    aos: BufferPointer<Vec4u8>,
+    shadow: &ShadowRows,
+    width: usize,
+    stride: usize,
+    stride_px: usize,
+    n_qx: usize,
+    sub_bands: &[ScanSubBand],
+    dirty_slots: &[AtomicU32],
+    slot_scans: Option<&SlotScans>,
+    cache_non_empty: bool,
+    quad_hashes: Option<&PhaseAQuadHashes>,
+    schedule: &PhaseASchedule<'_>,
+    worker_idx: usize,
+) {
+    // SAFETY: Caller upholds `diff_and_update_worker_with` invariants.
+    unsafe {
+        if has_alpha {
+            tier.dispatch_unsafe(DiffAndUpdateWorker::<true> {
+                data,
+                aos,
+                shadow,
+                width,
+                stride,
+                stride_px,
+                n_qx,
+                sub_bands,
+                dirty_slots,
+                slot_scans,
+                cache_non_empty,
+                quad_hashes,
+                schedule,
+                worker_idx,
+            });
+        } else {
+            tier.dispatch_unsafe(DiffAndUpdateWorker::<false> {
+                data,
+                aos,
+                shadow,
+                width,
+                stride,
+                stride_px,
+                n_qx,
+                sub_bands,
+                dirty_slots,
+                slot_scans,
+                cache_non_empty,
+                quad_hashes,
+                schedule,
+                worker_idx,
+            });
+        }
+    }
+}
+
 /// Worker loop for Phase A incremental shadow diffing fused with overlap-safe
 /// vertical scroll replay.
 ///
@@ -3194,7 +3355,7 @@ pub(crate) unsafe fn diff_and_update_worker_with<K: RowKernel, const HAS_ALPHA: 
 /// regions in `shadow`, and `sr` must lie within a single contiguous
 /// `RowBand2D` range of `sub_bands`.
 #[inline(always)]
-pub(crate) unsafe fn diff_and_update_scroll_worker_with<K: RowKernel, const HAS_ALPHA: bool>(
+pub(crate) unsafe fn diff_and_update_scroll_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     data: BufferPointer<u8>,
     aos: BufferPointer<Vec4u8>,
@@ -3287,6 +3448,112 @@ pub(crate) unsafe fn diff_and_update_scroll_worker_with<K: RowKernel, const HAS_
                     }
                 },
             }
+        }
+    }
+}
+
+struct DiffAndUpdateScrollWorker<'a, const HAS_ALPHA: bool> {
+    data: BufferPointer<'a, u8>,
+    aos: BufferPointer<'a, Vec4u8>,
+    shadow: &'a ShadowRows,
+    width: usize,
+    stride: usize,
+    stride_px: usize,
+    n_qx: usize,
+    sub_bands: &'a [ScanSubBand],
+    sr: CopyRect,
+    dirty_slots: &'a [AtomicU32],
+    slot_scans: Option<&'a SlotScans>,
+    cache_non_empty: bool,
+    next_sub: &'a AtomicUsize,
+}
+
+impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DiffAndUpdateScrollWorker<'_, HAS_ALPHA> {
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        // SAFETY: Caller of `diff_and_update_scroll_worker` upholds
+        // `diff_and_update_scroll_worker_with` invariants.
+        unsafe {
+            diff_and_update_scroll_worker_with::<K, HAS_ALPHA>(
+                kernel,
+                self.data,
+                self.aos,
+                self.shadow,
+                self.width,
+                self.stride,
+                self.stride_px,
+                self.n_qx,
+                self.sub_bands,
+                self.sr,
+                self.dirty_slots,
+                self.slot_scans,
+                self.cache_non_empty,
+                self.next_sub,
+            );
+        }
+    }
+}
+
+/// Out-of-line dispatcher for [`diff_and_update_scroll_worker_with`] so scroll
+/// worker stacks stay off `snapshot_incremental_frame_impl`.
+///
+/// # Safety
+/// Caller must uphold [`diff_and_update_scroll_worker_with`] invariants.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn diff_and_update_scroll_worker(
+    tier: arch::Tier,
+    has_alpha: bool,
+    data: BufferPointer<u8>,
+    aos: BufferPointer<Vec4u8>,
+    shadow: &ShadowRows,
+    width: usize,
+    stride: usize,
+    stride_px: usize,
+    n_qx: usize,
+    sub_bands: &[ScanSubBand],
+    sr: CopyRect,
+    dirty_slots: &[AtomicU32],
+    slot_scans: Option<&SlotScans>,
+    cache_non_empty: bool,
+    next_sub: &AtomicUsize,
+) {
+    // SAFETY: Caller upholds `diff_and_update_scroll_worker_with` invariants.
+    unsafe {
+        if has_alpha {
+            tier.dispatch_unsafe(DiffAndUpdateScrollWorker::<true> {
+                data,
+                aos,
+                shadow,
+                width,
+                stride,
+                stride_px,
+                n_qx,
+                sub_bands,
+                sr,
+                dirty_slots,
+                slot_scans,
+                cache_non_empty,
+                next_sub,
+            });
+        } else {
+            tier.dispatch_unsafe(DiffAndUpdateScrollWorker::<false> {
+                data,
+                aos,
+                shadow,
+                width,
+                stride,
+                stride_px,
+                n_qx,
+                sub_bands,
+                sr,
+                dirty_slots,
+                slot_scans,
+                cache_non_empty,
+                next_sub,
+            });
         }
     }
 }
@@ -3702,7 +3969,8 @@ pub(crate) fn snapshot_incremental_frame_impl(
                 // SAFETY: `sub_bands` cover disjoint regions in `shadow`, and
                 // `sr` is pure-vertical inside a contiguous `RowBand2D` slice.
                 unsafe {
-                    tier.diff_and_update_scroll_worker(
+                    diff_and_update_scroll_worker(
+                        tier,
                         has_alpha,
                         data,
                         aos,
@@ -3829,7 +4097,8 @@ pub(crate) fn snapshot_incremental_frame_impl(
                 compressor.pool.execute(n_sub, |state| {
                     // SAFETY: `sub_bands` cover disjoint regions in `shadow`.
                     unsafe {
-                        tier.diff_and_update_worker(
+                        diff_and_update_worker(
+                            tier,
                             has_alpha,
                             data,
                             aos,
@@ -4258,14 +4527,16 @@ fn snapshot_full_frame_with_tier(
                     // and each `entry_idx` is claimed once.
                     let meta = unsafe {
                         let meta = if has_alpha {
-                            tier.copy_and_scan_rect_to_shadow::<true>(
+                            copy_and_scan_rect_to_shadow::<true>(
+                                tier,
                                 data,
                                 &shadow_rows,
                                 stride,
                                 rect,
                             )
                         } else {
-                            tier.copy_and_scan_rect_to_shadow::<false>(
+                            copy_and_scan_rect_to_shadow::<false>(
+                                tier,
                                 data,
                                 &shadow_rows,
                                 stride,

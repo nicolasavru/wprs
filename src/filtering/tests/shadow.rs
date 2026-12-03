@@ -22,9 +22,11 @@ use super::make_textured_document;
 use super::test_vec;
 use super::with_test_codec;
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::AosKernel;
 use crate::filtering::ClientTileCache;
 use crate::filtering::FrameHints;
 use crate::filtering::MIN_DORMANT_COMPRESS_BYTES;
+use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::ScalarKernel;
 use crate::filtering::ServerTileCache;
@@ -32,6 +34,7 @@ use crate::filtering::ShadowBuffer;
 use crate::filtering::ValidatedTileStream;
 use crate::filtering::apply_copy_rects_in_place;
 use crate::filtering::arch;
+use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::decompress_and_unfilter_streaming;
 use crate::filtering::decompress_cache_puts_only;
 use crate::filtering::encode::filter_and_compress_full_streaming_with_tier;
@@ -39,11 +42,13 @@ use crate::filtering::encode::filter_and_compress_incremental_streaming_impl;
 use crate::filtering::encode::select_and_filter_row;
 use crate::filtering::filter_and_compress_full_streaming;
 use crate::filtering::filter_and_compress_incremental_streaming;
+use crate::filtering::phase_a::ActiveRowBandCtx;
 use crate::filtering::phase_a::MOTION_BYPASS_STREAK_THRESHOLD;
 use crate::filtering::phase_a::ShadowRows;
 use crate::filtering::phase_a::SlotDirty;
 use crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with;
 use crate::filtering::phase_a::copy_rect_to_shadow;
+use crate::filtering::phase_a::diff_and_update_strip_with;
 use crate::filtering::phase_a::parallel_compress_chunks_with;
 use crate::filtering::phase_a::parallel_decompress_chunks_uninit_with;
 use crate::filtering::phase_a::plan_incremental_scan;
@@ -77,6 +82,94 @@ use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::ShardingDecompressor;
 use crate::vec4u8::Vec4u8;
+
+struct TestDiffStrip<'a, const HAS_ALPHA: bool> {
+    aos: BufferPointer<'a, Vec4u8>,
+    shadow: &'a ShadowRows,
+    stride_px: usize,
+    rect: TileRect,
+}
+
+impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for TestDiffStrip<'_, HAS_ALPHA> {
+    type Output = bool;
+
+    unsafe fn call<K: RowKernel>(self, kernel: K) -> bool {
+        // SAFETY: Caller upholds `diff_and_update_strip_with` invariants.
+        unsafe {
+            diff_and_update_strip_with::<K, HAS_ALPHA>(
+                kernel,
+                self.aos,
+                self.shadow,
+                self.stride_px,
+                self.rect,
+            )
+        }
+    }
+}
+
+struct TestDiffRowBand2d<'a, const HAS_ALPHA: bool> {
+    ctx: ActiveRowBandCtx<'a>,
+}
+
+impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for TestDiffRowBand2d<'_, HAS_ALPHA> {
+    type Output = ();
+
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        // SAFETY: Caller upholds `diff_and_update_row_band_2d` invariants.
+        unsafe {
+            kernel.diff_and_update_row_band_2d::<HAS_ALPHA>(&self.ctx);
+        }
+    }
+}
+
+unsafe fn dispatch_diff_strip<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    aos: BufferPointer<Vec4u8>,
+    shadow: &ShadowRows,
+    stride_px: usize,
+    rect: TileRect,
+) -> bool {
+    // SAFETY: Caller upholds `diff_and_update_strip_with` invariants.
+    unsafe {
+        tier.dispatch_unsafe(TestDiffStrip::<HAS_ALPHA> {
+            aos,
+            shadow,
+            stride_px,
+            rect,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn dispatch_diff_row_band_2d<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    data: BufferPointer<u8>,
+    aos: BufferPointer<Vec4u8>,
+    shadow: &ShadowRows,
+    width: usize,
+    stride: usize,
+    y0: usize,
+    y1: usize,
+    dirty_slots: &[AtomicU32],
+) {
+    let ctx = ActiveRowBandCtx {
+        data,
+        aos,
+        shadow,
+        width,
+        stride,
+        y0,
+        y1,
+        slot_base: 0,
+        dirty_slots,
+        slot_scans: None,
+        cache_non_empty: false,
+    };
+    // SAFETY: Caller upholds `diff_and_update_row_band_2d` invariants.
+    unsafe {
+        tier.dispatch_unsafe(TestDiffRowBand2d::<HAS_ALPHA> { ctx });
+    }
+}
 
 #[test]
 fn test_shadow_diff_and_copy_miri_safe() {
@@ -118,13 +211,15 @@ fn test_shadow_diff_and_copy_miri_safe() {
             unsafe {
                 copy_rect_to_shadow(bp, &shadow_rows, stride, rect_band);
                 copy_rect_to_shadow(bp, &shadow_rows, stride, rect_strip);
-                assert!(!tier.diff_and_update_strip::<true>(
+                assert!(!dispatch_diff_strip::<true>(
+                    tier,
                     aos,
                     &shadow_rows,
                     stride_px,
                     rect_strip
                 ));
-                assert!(!tier.diff_and_update_strip::<false>(
+                assert!(!dispatch_diff_strip::<false>(
+                    tier,
                     aos,
                     &shadow_rows,
                     stride_px,
@@ -144,7 +239,8 @@ fn test_shadow_diff_and_copy_miri_safe() {
                 AtomicU32::new(SlotDirty::CLEAN_RAW),
             ];
             unsafe {
-                tier.diff_and_update_row_band_2d::<false>(
+                dispatch_diff_row_band_2d::<false>(
+                    tier,
                     bp,
                     aos,
                     &shadow_rows,
@@ -170,7 +266,8 @@ fn test_shadow_diff_and_copy_miri_safe() {
                 AtomicU32::new(SlotDirty::CLEAN_RAW),
             ];
             unsafe {
-                tier.diff_and_update_row_band_2d::<true>(
+                dispatch_diff_row_band_2d::<true>(
+                    tier,
                     bp,
                     aos,
                     &shadow_rows,
@@ -218,7 +315,8 @@ fn test_shadow_diff_and_copy_miri_safe() {
                 AtomicU32::new(SlotDirty::CLEAN_RAW),
             ];
             unsafe {
-                tier.diff_and_update_row_band_2d::<false>(
+                dispatch_diff_row_band_2d::<false>(
+                    tier,
                     bp,
                     aos,
                     &shadow_rows,
@@ -250,7 +348,8 @@ fn test_shadow_diff_and_copy_miri_safe() {
             let bp = unsafe { BufferPointer::new(&src_ptr, len) };
             let aos = unsafe { bp.cast::<Vec4u8>() };
             unsafe {
-                assert!(tier.diff_and_update_strip::<false>(
+                assert!(dispatch_diff_strip::<false>(
+                    tier,
                     aos,
                     &shadow_rows,
                     stride_px,

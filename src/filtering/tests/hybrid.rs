@@ -31,6 +31,7 @@ use crate::filtering::decompress_and_unfilter;
 use crate::filtering::decompress_and_unfilter_streaming;
 use crate::filtering::encode::MIN_JPEG_DIM;
 use crate::filtering::encode::encode_jpeg_leaf;
+use crate::filtering::encode::filter_aos_zstd_leaf;
 use crate::filtering::encode::filter_hybrid_tile;
 use crate::filtering::encode::filter_lossless_leaf;
 use crate::filtering::encode::tile_quadrants;
@@ -565,9 +566,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         if tw <= SUBTILE_W && th <= SUBTILE_H {
             return TilePayload::Leaf(if ref_is_text_safe(frame, stride_px, rect) {
                 if HAS_ALPHA && !meta.tile.all_opaque {
-                    tier.filter_aos_zstd_leaf::<true>(aos, stride_px, rect, state)
+                    filter_aos_zstd_leaf::<true>(tier, aos, stride_px, rect, state)
                 } else {
-                    tier.filter_aos_zstd_leaf::<false>(aos, stride_px, rect, state)
+                    filter_aos_zstd_leaf::<false>(tier, aos, stride_px, rect, state)
                 }
             } else if HAS_ALPHA && !meta.tile.all_opaque {
                 encode_jpeg_leaf::<true>(tier, aos, false, stride_px, rect, quality, subsamp, state)
@@ -587,9 +588,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         }
         if text_safe_count == n_quads {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
-                tier.filter_aos_zstd_leaf::<true>(aos, stride_px, rect, state)
+                filter_aos_zstd_leaf::<true>(tier, aos, stride_px, rect, state)
             } else {
-                tier.filter_aos_zstd_leaf::<false>(aos, stride_px, rect, state)
+                filter_aos_zstd_leaf::<false>(tier, aos, stride_px, rect, state)
             })
         } else if text_safe_count == 0 {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
@@ -610,9 +611,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     filter_lossless_leaf::<HAS_ALPHA>(tier, aos, stride_px, qrect, qmeta, state)
                 } else if (qrect.w as usize) < MIN_JPEG_DIM || (qrect.h as usize) < MIN_JPEG_DIM {
                     if HAS_ALPHA && !qmeta.all_opaque {
-                        tier.filter_aos_zstd_leaf::<true>(aos, stride_px, qrect, state)
+                        filter_aos_zstd_leaf::<true>(tier, aos, stride_px, qrect, state)
                     } else {
-                        tier.filter_aos_zstd_leaf::<false>(aos, stride_px, qrect, state)
+                        filter_aos_zstd_leaf::<false>(tier, aos, stride_px, qrect, state)
                     }
                 } else if HAS_ALPHA && !qmeta.all_opaque {
                     encode_jpeg_leaf::<true>(

@@ -31,8 +31,11 @@ use std::sync::atomic::Ordering;
 
 use zstd::bulk::Decompressor;
 
+use crate::filtering::AosKernel;
+use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
+use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::ensure_len;
 use crate::filtering::palette::decode_palette_tile;
 use crate::filtering::palette::parse_palette_header;
@@ -74,6 +77,7 @@ fn predictor_at(predictors: &[u8], ry: usize) -> u8 {
 /// Raw pointer handle to the destination frame buffer (or uninitialized
 /// [`ClientTileCache`] slot spare capacity) preserving pointer provenance for
 /// disjoint per-row mutable writes across parallel workers.
+#[derive(Copy, Clone)]
 pub(crate) struct FrameRows {
     pub(crate) base: *mut MaybeUninit<Vec4u8>,
     pub(crate) stride_px: usize,
@@ -172,7 +176,7 @@ fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
 /// `K::STREAM_ALIGN`.
 #[inline(always)]
 pub(crate) unsafe fn decode_jpeg_alpha_rows_with<
-    K: RowKernel,
+    K: AosKernel,
     const STREAM: bool,
     const CONST_ALPHA: bool,
 >(
@@ -180,7 +184,7 @@ pub(crate) unsafe fn decode_jpeg_alpha_rows_with<
     a_filt: &[u8],
     const_alpha: u8,
     jpeg_rows: &[Vec4u8],
-    frame: &FrameRows,
+    frame: FrameRows,
     x0: usize,
     y0: usize,
     tw: usize,
@@ -235,11 +239,11 @@ pub(crate) unsafe fn decode_jpeg_alpha_rows_with<
 /// initialized with decoded `BGRX` pixels, and disjoint from all other tiles
 /// being decoded concurrently.
 #[inline(always)]
-pub(crate) unsafe fn decode_jpeg_alpha_rows_in_place_with<K: RowKernel, const CONST_ALPHA: bool>(
+pub(crate) unsafe fn decode_jpeg_alpha_rows_in_place_with<K: AosKernel, const CONST_ALPHA: bool>(
     kernel: K,
     a_filt: &[u8],
     const_alpha: u8,
-    frame: &FrameRows,
+    frame: FrameRows,
     x0: usize,
     y0: usize,
     tw: usize,
@@ -279,6 +283,99 @@ pub(crate) unsafe fn decode_jpeg_alpha_rows_in_place_with<K: RowKernel, const CO
             unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0).cast::<Vec4u8>(), tw) };
         kernel.merge_bgrx_alpha_row_in_place::<CONST_ALPHA>(dst_row, alpha_row, const_alpha);
         use_a = !use_a;
+    }
+}
+
+struct DecodeJpegAlphaRowsInPlace<'a, const CONST_ALPHA: bool> {
+    a_filt: &'a [u8],
+    const_alpha: u8,
+    frame: FrameRows,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    alpha_row_a: &'a mut Vec<u8>,
+    alpha_row_b: &'a mut Vec<u8>,
+}
+
+impl<const CONST_ALPHA: bool> UnsafeWithRowKernel for DecodeJpegAlphaRowsInPlace<'_, CONST_ALPHA> {
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        // SAFETY: Caller upholds `decode_jpeg_alpha_rows_in_place_with` invariants.
+        unsafe {
+            decode_jpeg_alpha_rows_in_place_with::<K, CONST_ALPHA>(
+                kernel,
+                self.a_filt,
+                self.const_alpha,
+                self.frame,
+                self.x0,
+                self.y0,
+                self.tw,
+                self.th,
+                self.alpha_row_a,
+                self.alpha_row_b,
+            );
+        }
+    }
+}
+
+struct DecodeJpegAlphaRows<'a, const STREAM: bool, const CONST_ALPHA: bool> {
+    a_filt: &'a [u8],
+    const_alpha: u8,
+    jpeg_rows: &'a [Vec4u8],
+    frame: FrameRows,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    alpha_row_a: &'a mut Vec<u8>,
+    alpha_row_b: &'a mut Vec<u8>,
+}
+
+impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
+    for DecodeJpegAlphaRows<'_, STREAM, CONST_ALPHA>
+{
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        if STREAM && K::STREAM_ALIGN == 1 {
+            // SAFETY: Caller upholds `decode_jpeg_alpha_rows_with` invariants.
+            unsafe {
+                decode_jpeg_alpha_rows_with::<K, false, CONST_ALPHA>(
+                    kernel,
+                    self.a_filt,
+                    self.const_alpha,
+                    self.jpeg_rows,
+                    self.frame,
+                    self.x0,
+                    self.y0,
+                    self.tw,
+                    self.th,
+                    self.alpha_row_a,
+                    self.alpha_row_b,
+                );
+            }
+        } else {
+            // SAFETY: Caller upholds `decode_jpeg_alpha_rows_with` invariants.
+            unsafe {
+                decode_jpeg_alpha_rows_with::<K, STREAM, CONST_ALPHA>(
+                    kernel,
+                    self.a_filt,
+                    self.const_alpha,
+                    self.jpeg_rows,
+                    self.frame,
+                    self.x0,
+                    self.y0,
+                    self.tw,
+                    self.th,
+                    self.alpha_row_a,
+                    self.alpha_row_b,
+                );
+            }
+        }
     }
 }
 
@@ -351,30 +448,30 @@ unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
         // in `(x0, y0, tw, th)` inside exclusively owned `frame`.
         unsafe {
             if let Some(a) = const_alpha {
-                tier.decode_jpeg_alpha_rows_in_place::<true>(
-                    &[],
-                    a,
-                    frame,
+                tier.dispatch_unsafe_out_of_line(DecodeJpegAlphaRowsInPlace::<true> {
+                    a_filt: &[],
+                    const_alpha: a,
+                    frame: *frame,
                     x0,
                     y0,
                     tw,
                     th,
-                    &mut state.alpha_row_a,
-                    &mut state.alpha_row_b,
-                );
+                    alpha_row_a: &mut state.alpha_row_a,
+                    alpha_row_b: &mut state.alpha_row_b,
+                });
             } else if HAS_ALPHA {
                 let a_filt = alpha_filt_slice.unwrap();
-                tier.decode_jpeg_alpha_rows_in_place::<false>(
+                tier.dispatch_unsafe_out_of_line(DecodeJpegAlphaRowsInPlace::<false> {
                     a_filt,
-                    0,
-                    frame,
+                    const_alpha: 0,
+                    frame: *frame,
                     x0,
                     y0,
                     tw,
                     th,
-                    &mut state.alpha_row_a,
-                    &mut state.alpha_row_b,
-                );
+                    alpha_row_a: &mut state.alpha_row_a,
+                    alpha_row_b: &mut state.alpha_row_b,
+                });
             }
         }
         return Ok(false);
@@ -407,60 +504,60 @@ unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     unsafe {
         if let Some(a) = const_alpha {
             if stream_rows {
-                tier.decode_jpeg_alpha_rows::<true, true>(
-                    &[],
-                    a,
+                tier.dispatch_unsafe_out_of_line(DecodeJpegAlphaRows::<true, true> {
+                    a_filt: &[],
+                    const_alpha: a,
                     jpeg_rows,
-                    frame,
+                    frame: *frame,
                     x0,
                     y0,
                     tw,
                     th,
-                    &mut state.alpha_row_a,
-                    &mut state.alpha_row_b,
-                );
+                    alpha_row_a: &mut state.alpha_row_a,
+                    alpha_row_b: &mut state.alpha_row_b,
+                });
             } else {
-                tier.decode_jpeg_alpha_rows::<false, true>(
-                    &[],
-                    a,
+                tier.dispatch_unsafe_out_of_line(DecodeJpegAlphaRows::<false, true> {
+                    a_filt: &[],
+                    const_alpha: a,
                     jpeg_rows,
-                    frame,
+                    frame: *frame,
                     x0,
                     y0,
                     tw,
                     th,
-                    &mut state.alpha_row_a,
-                    &mut state.alpha_row_b,
-                );
+                    alpha_row_a: &mut state.alpha_row_a,
+                    alpha_row_b: &mut state.alpha_row_b,
+                });
             }
         } else if HAS_ALPHA {
             let a_filt = alpha_filt_slice.unwrap();
             if stream_rows {
-                tier.decode_jpeg_alpha_rows::<true, false>(
+                tier.dispatch_unsafe_out_of_line(DecodeJpegAlphaRows::<true, false> {
                     a_filt,
-                    0,
+                    const_alpha: 0,
                     jpeg_rows,
-                    frame,
+                    frame: *frame,
                     x0,
                     y0,
                     tw,
                     th,
-                    &mut state.alpha_row_a,
-                    &mut state.alpha_row_b,
-                );
+                    alpha_row_a: &mut state.alpha_row_a,
+                    alpha_row_b: &mut state.alpha_row_b,
+                });
             } else {
-                tier.decode_jpeg_alpha_rows::<false, false>(
+                tier.dispatch_unsafe_out_of_line(DecodeJpegAlphaRows::<false, false> {
                     a_filt,
-                    0,
+                    const_alpha: 0,
                     jpeg_rows,
-                    frame,
+                    frame: *frame,
                     x0,
                     y0,
                     tw,
                     th,
-                    &mut state.alpha_row_a,
-                    &mut state.alpha_row_b,
-                );
+                    alpha_row_a: &mut state.alpha_row_a,
+                    alpha_row_b: &mut state.alpha_row_b,
+                });
             }
         }
     }
@@ -474,7 +571,7 @@ unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
 /// `K::STREAM_ALIGN` and `tw.is_multiple_of(16)` must hold.
 #[inline(always)]
 pub(crate) unsafe fn unfilter_aos_zstd_rows_with<
-    K: RowKernel,
+    K: AosKernel,
     const STREAM: bool,
     const CONST_ALPHA: bool,
 >(
@@ -483,7 +580,7 @@ pub(crate) unsafe fn unfilter_aos_zstd_rows_with<
     filt_bgr: &[u8],
     alpha_filt: &[u8],
     const_alpha: u8,
-    frame: &FrameRows,
+    frame: FrameRows,
     x0: usize,
     y0: usize,
     tw: usize,
@@ -583,6 +680,73 @@ pub(crate) unsafe fn unfilter_aos_zstd_rows_with<
     }
 }
 
+struct UnfilterAosZstdRows<'a, const STREAM: bool, const CONST_ALPHA: bool> {
+    predictors: &'a [u8],
+    filt_bgr: &'a [u8],
+    alpha_filt: &'a [u8],
+    const_alpha: u8,
+    frame: FrameRows,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    dec_row_a: &'a mut [u8],
+    dec_row_b: &'a mut [u8],
+    alpha_row_a: &'a mut [u8],
+    alpha_row_b: &'a mut [u8],
+}
+
+impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
+    for UnfilterAosZstdRows<'_, STREAM, CONST_ALPHA>
+{
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        if STREAM && K::STREAM_ALIGN == 1 {
+            // SAFETY: Caller upholds `unfilter_aos_zstd_rows_with` invariants.
+            unsafe {
+                unfilter_aos_zstd_rows_with::<K, false, CONST_ALPHA>(
+                    kernel,
+                    self.predictors,
+                    self.filt_bgr,
+                    self.alpha_filt,
+                    self.const_alpha,
+                    self.frame,
+                    self.x0,
+                    self.y0,
+                    self.tw,
+                    self.th,
+                    self.dec_row_a,
+                    self.dec_row_b,
+                    self.alpha_row_a,
+                    self.alpha_row_b,
+                );
+            }
+        } else {
+            // SAFETY: Caller upholds `unfilter_aos_zstd_rows_with` invariants.
+            unsafe {
+                unfilter_aos_zstd_rows_with::<K, STREAM, CONST_ALPHA>(
+                    kernel,
+                    self.predictors,
+                    self.filt_bgr,
+                    self.alpha_filt,
+                    self.const_alpha,
+                    self.frame,
+                    self.x0,
+                    self.y0,
+                    self.tw,
+                    self.th,
+                    self.dec_row_a,
+                    self.dec_row_b,
+                    self.alpha_row_a,
+                    self.alpha_row_b,
+                );
+            }
+        }
+    }
+}
+
 /// # Safety
 /// `rect` shifted by `dst_origin` must already be validated in-bounds within
 /// `frame` and disjoint from all other tiles being decoded concurrently.
@@ -660,49 +824,49 @@ pub(crate) unsafe fn unfilter_aos_zstd_leaf<const HAS_ALPHA: bool>(
     unsafe {
         if let Some(a) = const_alpha {
             if stream_rows {
-                tier.unfilter_aos_zstd_rows::<true, true>(
+                tier.dispatch_unsafe_out_of_line(UnfilterAosZstdRows::<true, true> {
                     predictors,
                     filt_bgr,
-                    &[],
-                    a,
-                    frame,
+                    alpha_filt: &[],
+                    const_alpha: a,
+                    frame: *frame,
                     x0,
                     y0,
                     tw,
                     th,
                     dec_row_a,
                     dec_row_b,
-                    &mut [],
-                    &mut [],
-                );
+                    alpha_row_a: &mut [],
+                    alpha_row_b: &mut [],
+                });
             } else {
-                tier.unfilter_aos_zstd_rows::<false, true>(
+                tier.dispatch_unsafe_out_of_line(UnfilterAosZstdRows::<false, true> {
                     predictors,
                     filt_bgr,
-                    &[],
-                    a,
-                    frame,
+                    alpha_filt: &[],
+                    const_alpha: a,
+                    frame: *frame,
                     x0,
                     y0,
                     tw,
                     th,
                     dec_row_a,
                     dec_row_b,
-                    &mut [],
-                    &mut [],
-                );
+                    alpha_row_a: &mut [],
+                    alpha_row_b: &mut [],
+                });
             }
         } else if HAS_ALPHA {
             let a_filt = alpha_filt_slice.unwrap();
             let alpha_row_a = &mut state.alpha_row_a[..tw];
             let alpha_row_b = &mut state.alpha_row_b[..if th > 1 { tw } else { 0 }];
             if stream_rows {
-                tier.unfilter_aos_zstd_rows::<true, false>(
+                tier.dispatch_unsafe_out_of_line(UnfilterAosZstdRows::<true, false> {
                     predictors,
                     filt_bgr,
-                    a_filt,
-                    0,
-                    frame,
+                    alpha_filt: a_filt,
+                    const_alpha: 0,
+                    frame: *frame,
                     x0,
                     y0,
                     tw,
@@ -711,14 +875,14 @@ pub(crate) unsafe fn unfilter_aos_zstd_leaf<const HAS_ALPHA: bool>(
                     dec_row_b,
                     alpha_row_a,
                     alpha_row_b,
-                );
+                });
             } else {
-                tier.unfilter_aos_zstd_rows::<false, false>(
+                tier.dispatch_unsafe_out_of_line(UnfilterAosZstdRows::<false, false> {
                     predictors,
                     filt_bgr,
-                    a_filt,
-                    0,
-                    frame,
+                    alpha_filt: a_filt,
+                    const_alpha: 0,
+                    frame: *frame,
                     x0,
                     y0,
                     tw,
@@ -727,7 +891,7 @@ pub(crate) unsafe fn unfilter_aos_zstd_leaf<const HAS_ALPHA: bool>(
                     dec_row_b,
                     alpha_row_a,
                     alpha_row_b,
-                );
+                });
             }
         } else {
             unreachable!("prepare_alpha_decode::<false> always returns Some(0xFF)");
@@ -748,7 +912,7 @@ unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
     dst_origin: (usize, usize),
     allow_stream: bool,
     payload: &LeafPayload,
-    frame: &FrameRows,
+    frame: FrameRows,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     let x0 = rect.x as usize - dst_origin.0;
@@ -810,7 +974,7 @@ unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                     palette,
                     n_colors,
                     packed,
-                    frame,
+                    &frame,
                     x0,
                     y0,
                     tw,
@@ -835,7 +999,7 @@ unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                     predictors,
                     color,
                     alpha,
-                    frame,
+                    &frame,
                     state,
                 )
             }
@@ -850,7 +1014,7 @@ unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                     allow_stream,
                     data,
                     alpha,
-                    frame,
+                    &frame,
                     state,
                 )
             }
@@ -869,7 +1033,7 @@ unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
     dst_origin: (usize, usize),
     allow_stream: bool,
     payload: &TilePayload,
-    frame: &FrameRows,
+    frame: FrameRows,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     let mut idx = 0usize;
@@ -927,12 +1091,12 @@ unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
 /// `(rect.h - 1) * src_stride_px + rect.w` pixels and `rect` is in-bounds and
 /// disjoint in `frame`.
 #[inline(always)]
-unsafe fn copy_pixels_to_frame_with<K: RowKernel>(
+unsafe fn copy_pixels_to_frame_with<K: RowDiffKernel>(
     kernel: K,
     src: &[Vec4u8],
     src_stride_px: usize,
     rect: TileRect,
-    frame: &FrameRows,
+    frame: FrameRows,
 ) -> bool {
     let x0 = rect.x as usize;
     let y0 = rect.y as usize;
@@ -972,12 +1136,12 @@ unsafe fn copy_pixels_to_frame_with<K: RowKernel>(
 /// `l1_idx` entries are occupied and read-only for the duration of the call,
 /// and verified `tile_rects` are in-bounds and pairwise disjoint in `frame`.
 #[inline(always)]
-pub(crate) unsafe fn blit_hits_worker_with<K: RowKernel>(
+pub(crate) unsafe fn blit_hits_worker_with<K: RowDiffKernel>(
     kernel: K,
     l1_slots: &SyncL1Slots,
     hits: &[ValidatedCacheHit],
     tile_rects: &[TileRect],
-    frame: &FrameRows,
+    frame: FrameRows,
     next_hit: &AtomicUsize,
 ) {
     let n_hits = hits.len();
@@ -997,6 +1161,33 @@ pub(crate) unsafe fn blit_hits_worker_with<K: RowKernel>(
     }
     if streamed_any {
         kernel.fence_stream();
+    }
+}
+
+struct BlitHitsWorker<'a> {
+    l1_slots: &'a SyncL1Slots,
+    hits: &'a [ValidatedCacheHit],
+    tile_rects: &'a [TileRect],
+    frame: FrameRows,
+    next_hit: &'a AtomicUsize,
+}
+
+impl UnsafeWithRowKernel for BlitHitsWorker<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        // SAFETY: Caller upholds `blit_hits_worker_with` invariants.
+        unsafe {
+            blit_hits_worker_with(
+                kernel,
+                self.l1_slots,
+                self.hits,
+                self.tile_rects,
+                self.frame,
+                self.next_hit,
+            );
+        }
     }
 }
 
@@ -1024,7 +1215,7 @@ unsafe fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
     direct: DirectL2Hit,
     payload: &TilePayload,
     dst_rect: TileRect,
-    frame: &FrameRows,
+    frame: FrameRows,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     // SAFETY: `dst_rect` is validated in-bounds in `frame`.
@@ -1048,7 +1239,7 @@ unsafe fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
                 (0, 0),
                 true,
                 payload,
-                &sub_frame,
+                sub_frame,
                 state,
             )
         };
@@ -1091,7 +1282,7 @@ unsafe fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
                     (sub.rect.x as usize, sub.rect.y as usize),
                     true,
                     &sub.payload,
-                    &sub_frame,
+                    sub_frame,
                     state,
                 )
             };
@@ -1126,7 +1317,7 @@ unsafe fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
             (0, 0),
             false,
             payload,
-            &scratch_frame,
+            scratch_frame,
             state,
         )
     };
@@ -1175,7 +1366,7 @@ pub(crate) unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: boo
     tier: arch::Tier,
     ctx: &Step2HitCtx<'_>,
     tile_rects: &[TileRect],
-    frame: &FrameRows,
+    frame: FrameRows,
     next_job: &AtomicUsize,
     first_err: &Mutex<Option<anyhow::Error>>,
     state: &mut DecompressorWorkerState,
@@ -1219,7 +1410,7 @@ pub(crate) unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: boo
                     (0, 0),
                     false,
                     &entry.payload,
-                    &l1_frame,
+                    l1_frame,
                     state,
                 )
             };
@@ -1307,6 +1498,37 @@ pub(crate) unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: boo
     }
 }
 
+struct ResolveHitsWorker<'a, const HAS_ALPHA: bool> {
+    tier: arch::Tier,
+    ctx: &'a Step2HitCtx<'a>,
+    tile_rects: &'a [TileRect],
+    frame: FrameRows,
+    next_job: &'a AtomicUsize,
+    first_err: &'a Mutex<Option<anyhow::Error>>,
+    state: &'a mut DecompressorWorkerState,
+}
+
+impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for ResolveHitsWorker<'_, HAS_ALPHA> {
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        // SAFETY: Caller upholds `resolve_hits_worker_with` invariants.
+        unsafe {
+            resolve_hits_worker_with::<K, HAS_ALPHA>(
+                kernel,
+                self.tier,
+                self.ctx,
+                self.tile_rects,
+                self.frame,
+                self.next_job,
+                self.first_err,
+                self.state,
+            );
+        }
+    }
+}
+
 /// Disjoint per-tile `FramePut` table populated lock-free during Step 1.
 pub(crate) struct SyncFramePuts {
     slots: Vec<UnsafeCell<Option<FramePut>>>,
@@ -1357,7 +1579,7 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
     tier: arch::Tier,
     item: Result<Cow<'a, CompressedTile>>,
     tile_rects: &[TileRect],
-    frame: &FrameRows,
+    frame: FrameRows,
     claimed: &[AtomicBool],
     cache_ctx: Option<&DecodeCacheCtx>,
     state: &mut DecompressorWorkerState,
@@ -1493,7 +1715,7 @@ pub(crate) unsafe fn unfilter_tiles_worker_with<'a, K: RowKernel, const HAS_ALPH
     kernel: K,
     tier: arch::Tier,
     tile_rects: &[TileRect],
-    frame: &FrameRows,
+    frame: FrameRows,
     claimed: &[AtomicBool],
     completed: &AtomicUsize,
     first_err: &Mutex<Option<anyhow::Error>>,
@@ -1527,6 +1749,45 @@ pub(crate) unsafe fn unfilter_tiles_worker_with<'a, K: RowKernel, const HAS_ALPH
     }
     if streamed_any {
         kernel.fence_stream();
+    }
+}
+
+struct UnfilterTilesWorker<'a, 'b, const HAS_ALPHA: bool, F> {
+    tier: arch::Tier,
+    tile_rects: &'b [TileRect],
+    frame: FrameRows,
+    claimed: &'b [AtomicBool],
+    completed: &'b AtomicUsize,
+    first_err: &'b Mutex<Option<anyhow::Error>>,
+    cache_ctx: Option<&'b DecodeCacheCtx>,
+    next_tile: &'b F,
+    state: &'b mut DecompressorWorkerState,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a, const HAS_ALPHA: bool, F> UnsafeWithRowKernel for UnfilterTilesWorker<'a, '_, HAS_ALPHA, F>
+where
+    F: Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
+{
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        // SAFETY: Caller upholds `unfilter_tiles_worker_with` invariants.
+        unsafe {
+            unfilter_tiles_worker_with::<K, HAS_ALPHA, F>(
+                kernel,
+                self.tier,
+                self.tile_rects,
+                self.frame,
+                self.claimed,
+                self.completed,
+                self.first_err,
+                self.cache_ctx,
+                self.next_tile,
+                self.state,
+            );
+        }
     }
 }
 
@@ -1636,7 +1897,7 @@ unsafe fn run_step2_hits(
     hit_refs: &[AtomicU32],
     tile_rects: &[TileRect],
     frame_puts: &[Option<FramePut>],
-    frame: &FrameRows,
+    frame: FrameRows,
     has_alpha: bool,
     hit_count: usize,
 ) -> Result<()> {
@@ -1653,7 +1914,13 @@ unsafe fn run_step2_hits(
             // SAFETY: Every `l1_ready_hits` entry was validated, is read-only,
             // and targets pairwise-disjoint `tile_rects`.
             unsafe {
-                tier.blit_hits_worker(&sync_l1, &plan.l1_ready_hits, tile_rects, frame, &next_hit);
+                tier.dispatch_unsafe_out_of_line(BlitHitsWorker {
+                    l1_slots: &sync_l1,
+                    hits: &plan.l1_ready_hits,
+                    tile_rects,
+                    frame,
+                    next_hit: &next_hit,
+                });
             }
         });
         return Ok(());
@@ -1677,9 +1944,27 @@ unsafe fn run_step2_hits(
             // SAFETY: `prepare_step2_hits` guaranteed disjoint L1 read/promote
             // sets, validated all hits, and `tile_rects` are pairwise disjoint.
             unsafe {
-                tier.resolve_hits_worker(
-                    has_alpha, &ctx, tile_rects, frame, &next_job, &step2_err, state,
-                );
+                if has_alpha {
+                    tier.dispatch_unsafe_out_of_line(ResolveHitsWorker::<true> {
+                        tier,
+                        ctx: &ctx,
+                        tile_rects,
+                        frame,
+                        next_job: &next_job,
+                        first_err: &step2_err,
+                        state,
+                    });
+                } else {
+                    tier.dispatch_unsafe_out_of_line(ResolveHitsWorker::<false> {
+                        tier,
+                        ctx: &ctx,
+                        tile_rects,
+                        frame,
+                        next_job: &next_job,
+                        first_err: &step2_err,
+                        state,
+                    });
+                }
             }
         });
     }
@@ -1696,13 +1981,13 @@ unsafe fn run_step2_hits(
             // SAFETY: All promoted L1 slots are now finalized and read-only,
             // and `tile_rects` are pairwise disjoint.
             unsafe {
-                tier.blit_hits_worker(
-                    &sync_l1,
-                    &plan.deferred_same_slot_hits,
+                tier.dispatch_unsafe_out_of_line(BlitHitsWorker {
+                    l1_slots: &sync_l1,
+                    hits: &plan.deferred_same_slot_hits,
                     tile_rects,
                     frame,
-                    &next_def,
-                );
+                    next_hit: &next_def,
+                });
             }
         });
     }
@@ -1808,17 +2093,33 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
         decompressor.pool.execute(n_tiles, |state| {
             // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint.
             unsafe {
-                tier.unfilter_tiles_worker(
-                    has_alpha,
-                    tile_rects,
-                    &frame,
-                    &claimed,
-                    &completed,
-                    &first_err,
-                    cache_ctx.as_ref(),
-                    &next_tile,
-                    state,
-                );
+                if has_alpha {
+                    tier.dispatch_unsafe_out_of_line(UnfilterTilesWorker::<true, _> {
+                        tier,
+                        tile_rects,
+                        frame,
+                        claimed: &claimed,
+                        completed: &completed,
+                        first_err: &first_err,
+                        cache_ctx: cache_ctx.as_ref(),
+                        next_tile: &next_tile,
+                        state,
+                        _marker: std::marker::PhantomData,
+                    });
+                } else {
+                    tier.dispatch_unsafe_out_of_line(UnfilterTilesWorker::<false, _> {
+                        tier,
+                        tile_rects,
+                        frame,
+                        claimed: &claimed,
+                        completed: &completed,
+                        first_err: &first_err,
+                        cache_ctx: cache_ctx.as_ref(),
+                        next_tile: &next_tile,
+                        state,
+                        _marker: std::marker::PhantomData,
+                    });
+                }
             }
         });
 
@@ -1866,7 +2167,7 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
                         &hit_refs,
                         tile_rects,
                         &frame_puts,
-                        &frame,
+                        frame,
                         has_alpha,
                         hit_count,
                     )

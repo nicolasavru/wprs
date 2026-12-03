@@ -47,16 +47,13 @@ use std::arch::x86_64::_mm512_add_epi8;
 use std::arch::x86_64::_mm512_add_epi64;
 use std::arch::x86_64::_mm512_alignr_epi32;
 use std::arch::x86_64::_mm512_and_si512;
-use std::arch::x86_64::_mm512_andnot_si512;
 use std::arch::x86_64::_mm512_broadcast_i32x4;
 use std::arch::x86_64::_mm512_broadcastd_epi32;
 use std::arch::x86_64::_mm512_bslli_epi128;
 use std::arch::x86_64::_mm512_castsi256_si512;
 use std::arch::x86_64::_mm512_castsi512_si128;
 use std::arch::x86_64::_mm512_castsi512_si256;
-use std::arch::x86_64::_mm512_cmpeq_epi8_mask;
 use std::arch::x86_64::_mm512_cmpeq_epi32_mask;
-use std::arch::x86_64::_mm512_cmpneq_epi8_mask;
 use std::arch::x86_64::_mm512_cmpneq_epi32_mask;
 use std::arch::x86_64::_mm512_cvtepi16_epi8;
 use std::arch::x86_64::_mm512_cvtepi32_epi8;
@@ -91,7 +88,6 @@ use std::arch::x86_64::_mm512_set1_epi16;
 use std::arch::x86_64::_mm512_set1_epi32;
 use std::arch::x86_64::_mm512_setzero_si512;
 use std::arch::x86_64::_mm512_shuffle_epi8;
-use std::arch::x86_64::_mm512_srli_epi16;
 use std::arch::x86_64::_mm512_srli_epi64;
 use std::arch::x86_64::_mm512_srlv_epi32;
 use std::arch::x86_64::_mm512_storeu_si512;
@@ -105,19 +101,25 @@ use std::arch::x86_64::_mm512_zextsi128_si512;
 use std::arch::x86_64::_mm512_zextsi256_si512;
 use std::mem::MaybeUninit;
 
+use super::simd_bytes;
+use super::simd_bytes::Avx512Bytes;
 use crate::buffer_pointer::BufferPointer;
-use crate::filtering::RowKernel;
+use crate::filtering::AosKernel;
+use crate::filtering::PaletteKernel;
+use crate::filtering::RowDiffKernel;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
+use crate::filtering::palette::MgState;
+use crate::filtering::palette::MgSuffix;
 use crate::filtering::palette::PaletteLut4;
 use crate::filtering::palette::decode_palette_1bpp_scalar;
 use crate::filtering::palette::decode_palette_2bpp_scalar;
 use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
+use crate::filtering::palette::mg_avx2;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
-use crate::filtering::palette::validate_palette_indices_scalar;
 use crate::filtering::phase_a::ActiveRowBandCtx;
 use crate::filtering::phase_a::QuadBbox;
 use crate::filtering::tile_hash;
@@ -225,9 +227,6 @@ const fn concat_shift_left_idx(shift: usize) -> [u8; 64] {
 
 /// Shifts `(prev, cur)` left by 3 bytes (`prev[61..64]` followed by `cur[0..61]`).
 const SHIFT_LEFT3_IDX: [u8; 64] = concat_shift_left_idx(3);
-
-/// Shifts `(prev, cur)` left by 1 byte (`prev[63]` followed by `cur[0..63]`).
-const SHIFT_LEFT1_IDX: [u8; 64] = concat_shift_left_idx(1);
 
 /// Builds a `vpermb` index table shifting a 64-byte vector left by `shift` bytes
 /// (lanes `< shift` are zeroed via opmask `u64::MAX << shift`).
@@ -752,28 +751,6 @@ unsafe fn row_sub3_inverse_impl(src: &[u8], dst: &mut [u8]) {
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-unsafe fn row_up_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
-    let len = src.len();
-    debug_assert_eq!(prev.len(), len);
-    debug_assert_eq!(dst.len(), len);
-    let lim = (len / 64) * 64;
-    // SAFETY: Caller guarantees AVX-512BW and `i + 64 <= len`.
-    unsafe {
-        let mut i = 0usize;
-        while i < lim {
-            let d = _mm512_loadu_si512(src.as_ptr().add(i).cast());
-            let u = _mm512_loadu_si512(prev.as_ptr().add(i).cast());
-            _mm512_storeu_si512(dst.as_mut_ptr().add(i).cast(), _mm512_add_epi8(d, u));
-            i += 64;
-        }
-    }
-    for j in lim..len {
-        dst[j] = src[j].wrapping_add(prev[j]);
-    }
-}
-
-#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
-#[inline]
 unsafe fn row_subup3_inverse_impl(src: &[u8], prev: &[u8], dst: &mut [u8]) {
     let len = src.len().min(prev.len()).min(dst.len());
     debug_assert_eq!(src.len(), len);
@@ -1170,48 +1147,6 @@ unsafe fn row_up_subgreen_bgr3_to_bgra_impl<
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-unsafe fn splat_row_impl<const STREAM: bool>(dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
-    debug_assert!(!STREAM || (dst.as_mut_ptr() as usize).is_multiple_of(64));
-    let lim = (dst.len() / 16) * 16;
-    // SAFETY: Caller guarantees AVX-512F; each iteration writes 16 `Vec4u8`
-    // (64 bytes), and caller upholds 64-byte alignment when `STREAM` is `true`.
-    unsafe {
-        let word = u32::from_le_bytes([pixel.0, pixel.1, pixel.2, pixel.3]) as i32;
-        let vec = _mm512_set1_epi32(word);
-        let mut x = 0usize;
-        while x < lim {
-            let p = dst.as_mut_ptr().add(x).cast::<__m512i>();
-            if STREAM {
-                _mm512_stream_si512(p, vec);
-            } else {
-                _mm512_storeu_si512(p.cast(), vec);
-            }
-            x += 16;
-        }
-    }
-    dst[lim..].fill(MaybeUninit::new(pixel));
-}
-
-#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-unsafe fn copy_row_stream_impl(src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
-    let n = dst.len();
-    debug_assert_eq!(src.len(), n);
-    debug_assert!(n.is_multiple_of(16));
-    debug_assert!((dst.as_mut_ptr() as usize).is_multiple_of(64));
-    // SAFETY: Caller guarantees AVX-512F, 64-byte alignment on `dst`, and `n % 16 == 0`.
-    unsafe {
-        let mut x = 0usize;
-        while x < n {
-            let v = _mm512_loadu_si512(src.as_ptr().add(x).cast());
-            _mm512_stream_si512(dst.as_mut_ptr().add(x).cast::<__m512i>(), v);
-            x += 16;
-        }
-    }
-}
-
-#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
-#[inline]
 unsafe fn merge_bgrx_alpha_row_ptr<const STREAM: bool, const CONST_ALPHA: bool>(
     src: *const Vec4u8,
     alpha_p: *const u8,
@@ -1405,70 +1340,6 @@ unsafe fn score_strip_row_impl<const HAS_ALPHA: bool>(
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-unsafe fn copy_bytes_stream_impl(src: *const u8, dst: *mut u8, len: usize) {
-    if len == 0 {
-        return;
-    }
-    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI and valid non-overlapping ranges.
-    unsafe {
-        if len < 128 {
-            if len <= 64 {
-                let mask = if len == 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << len) - 1
-                };
-                let v = _mm512_maskz_loadu_epi8(mask, src.cast());
-                _mm512_mask_storeu_epi8(dst.cast(), mask, v);
-            } else {
-                let v0 = _mm512_loadu_si512(src.cast());
-                let rem = len - 64;
-                let mask = (1u64 << rem) - 1;
-                let v1 = _mm512_maskz_loadu_epi8(mask, src.add(64).cast());
-                _mm512_storeu_si512(dst.cast(), v0);
-                _mm512_mask_storeu_epi8(dst.add(64).cast(), mask, v1);
-            }
-            return;
-        }
-        let head = (64 - (dst as usize & 63)) & 63;
-        if head != 0 {
-            let mask = (1u64 << head) - 1;
-            let v = _mm512_maskz_loadu_epi8(mask, src.cast());
-            _mm512_mask_storeu_epi8(dst.cast(), mask, v);
-        }
-        let s = src.add(head);
-        let d = dst.add(head);
-        let rem = len - head;
-        let lim256 = rem & !255;
-        let lim64 = rem & !63;
-        let mut i = 0usize;
-        while i < lim256 {
-            let v0 = _mm512_loadu_si512(s.add(i).cast());
-            let v1 = _mm512_loadu_si512(s.add(i + 64).cast());
-            let v2 = _mm512_loadu_si512(s.add(i + 128).cast());
-            let v3 = _mm512_loadu_si512(s.add(i + 192).cast());
-            _mm512_stream_si512(d.add(i).cast::<__m512i>(), v0);
-            _mm512_stream_si512(d.add(i + 64).cast::<__m512i>(), v1);
-            _mm512_stream_si512(d.add(i + 128).cast::<__m512i>(), v2);
-            _mm512_stream_si512(d.add(i + 192).cast::<__m512i>(), v3);
-            i += 256;
-        }
-        while i < lim64 {
-            let v = _mm512_loadu_si512(s.add(i).cast());
-            _mm512_stream_si512(d.add(i).cast::<__m512i>(), v);
-            i += 64;
-        }
-        let tail = rem - lim64;
-        if tail != 0 {
-            let mask = (1u64 << tail) - 1;
-            let v = _mm512_maskz_loadu_epi8(mask, s.add(i).cast());
-            _mm512_mask_storeu_epi8(d.add(i).cast(), mask, v);
-        }
-    }
-}
-
-#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
-#[inline]
 unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
     debug_assert!(tw >= 2);
     if tw < 17 {
@@ -1527,75 +1398,6 @@ unsafe fn scan_bimodal_row_impl(row_ptr: *const Vec4u8, tw: usize) -> (usize, us
 
 #[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-unsafe fn is_constant_plane_impl(data: &[u8]) -> Option<u8> {
-    let first = *data.first()?;
-    let lim = (data.len() / 64) * 64;
-    // SAFETY: Caller guarantees AVX-512BW and `i + 64 <= data.len()`.
-    unsafe {
-        let target = _mm512_set1_epi8(first as i8);
-        let mut i = 0usize;
-        while i < lim {
-            let v = _mm512_loadu_si512(data.as_ptr().add(i).cast());
-            if _mm512_cmpeq_epi8_mask(v, target) != u64::MAX {
-                return None;
-            }
-            i += 64;
-        }
-    }
-    data[lim..].iter().all(|&b| b == first).then_some(first)
-}
-
-#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-unsafe fn row_sub1_forward_impl(src: &[u8], dst: &mut [u8]) {
-    let len = src.len();
-    debug_assert_eq!(dst.len(), len);
-    let lim = (len / 64) * 64;
-    // SAFETY: Caller guarantees AVX-512BW/VBMI and `i + 64 <= len`.
-    unsafe {
-        let shift_idx = load_table(&SHIFT_LEFT1_IDX);
-        let mut prev = _mm512_setzero_si512();
-        let mut i = 0usize;
-        while i < lim {
-            let v = _mm512_loadu_si512(src.as_ptr().add(i).cast());
-            let shifted = _mm512_permutex2var_epi8(prev, shift_idx, v);
-            _mm512_storeu_si512(dst.as_mut_ptr().add(i).cast(), _mm512_sub_epi8(v, shifted));
-            prev = v;
-            i += 64;
-        }
-    }
-    let mut p = if lim > 0 { src[lim - 1] } else { 0 };
-    for j in lim..len {
-        let cur = src[j];
-        dst[j] = cur.wrapping_sub(p);
-        p = cur;
-    }
-}
-
-#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-unsafe fn row_up_forward_impl(cur: &[u8], prev: &[u8], dst: &mut [u8]) {
-    let len = cur.len();
-    debug_assert_eq!(prev.len(), len);
-    debug_assert_eq!(dst.len(), len);
-    let lim = (len / 64) * 64;
-    // SAFETY: Caller guarantees AVX-512BW and `i + 64 <= len`.
-    unsafe {
-        let mut i = 0usize;
-        while i < lim {
-            let c = _mm512_loadu_si512(cur.as_ptr().add(i).cast());
-            let u = _mm512_loadu_si512(prev.as_ptr().add(i).cast());
-            _mm512_storeu_si512(dst.as_mut_ptr().add(i).cast(), _mm512_sub_epi8(c, u));
-            i += 64;
-        }
-    }
-    for j in lim..len {
-        dst[j] = cur[j].wrapping_sub(prev[j]);
-    }
-}
-
-#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
-#[inline]
 unsafe fn row_sub1_inverse_impl(src: &[u8], dst: &mut [u8]) {
     let len = src.len();
     debug_assert_eq!(dst.len(), len);
@@ -1645,231 +1447,6 @@ fn avx512_diff_mask<const HAS_ALPHA: bool>(diff: __m512i) -> u64 {
         _mm512_test_epi8_mask(diff, diff)
     } else {
         _mm512_mask_test_epi8_mask(MASK_RGB, diff, diff)
-    }
-}
-
-#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-unsafe fn diff_and_update_row_impl<const HAS_ALPHA: bool>(
-    src: BufferPointer<Vec4u8>,
-    shadow: &mut [Vec4u8],
-) -> Option<(usize, usize)> {
-    let n = src.len();
-    debug_assert_eq!(shadow.len(), n);
-    let src_p = src.ptr();
-    let dst_p = shadow.as_mut_ptr();
-    let lim64 = n & !63;
-    let lim16 = n & !15;
-    let mut first = usize::MAX;
-    let mut last_end = 0usize;
-    // SAFETY: Caller guarantees AVX-512BW, `src_p` and `dst_p` are valid
-    // for `n` `Vec4u8`s and non-overlapping (`src` is shm/caller, `shadow`
-    // is exclusively borrowed), and all offsets remain strictly `< n`.
-    unsafe {
-        let mut i = 0usize;
-
-        // 4-vector OR-screened scan (256 B = 64 px/iter). Keeps `s0..s3` in
-        // ZMM registers so a mismatch commits those exact loads without
-        // ever re-reading `src_p` (TOCTOU-safe under concurrent `wl_shm`
-        // mutation).
-        while i < lim64 {
-            let s0 = _mm512_loadu_si512(src_p.add(i).cast());
-            let x0 = _mm512_xor_si512(s0, _mm512_loadu_si512(dst_p.add(i).cast()));
-            let s1 = _mm512_loadu_si512(src_p.add(i + 16).cast());
-            let x1 = _mm512_xor_si512(s1, _mm512_loadu_si512(dst_p.add(i + 16).cast()));
-            let s2 = _mm512_loadu_si512(src_p.add(i + 32).cast());
-            let x2 = _mm512_xor_si512(s2, _mm512_loadu_si512(dst_p.add(i + 32).cast()));
-            let s3 = _mm512_loadu_si512(src_p.add(i + 48).cast());
-            let x3 = _mm512_xor_si512(s3, _mm512_loadu_si512(dst_p.add(i + 48).cast()));
-            let any = _mm512_or_si512(_mm512_or_si512(x0, x1), _mm512_or_si512(x2, x3));
-            if avx512_diff_mask::<HAS_ALPHA>(any) != 0 {
-                let m0 = avx512_diff_mask::<HAS_ALPHA>(x0);
-                let m1 = avx512_diff_mask::<HAS_ALPHA>(x1);
-                let m2 = avx512_diff_mask::<HAS_ALPHA>(x2);
-                let m3 = avx512_diff_mask::<HAS_ALPHA>(x3);
-                if m0 != 0 {
-                    _mm512_storeu_si512(dst_p.add(i).cast(), s0);
-                    if first == usize::MAX {
-                        first = i + (m0.trailing_zeros() as usize >> 2);
-                    }
-                    last_end = i + ((63 - m0.leading_zeros() as usize) >> 2) + 1;
-                }
-                if m1 != 0 {
-                    _mm512_storeu_si512(dst_p.add(i + 16).cast(), s1);
-                    if first == usize::MAX {
-                        first = i + 16 + (m1.trailing_zeros() as usize >> 2);
-                    }
-                    last_end = i + 16 + ((63 - m1.leading_zeros() as usize) >> 2) + 1;
-                }
-                if m2 != 0 {
-                    _mm512_storeu_si512(dst_p.add(i + 32).cast(), s2);
-                    if first == usize::MAX {
-                        first = i + 32 + (m2.trailing_zeros() as usize >> 2);
-                    }
-                    last_end = i + 32 + ((63 - m2.leading_zeros() as usize) >> 2) + 1;
-                }
-                if m3 != 0 {
-                    _mm512_storeu_si512(dst_p.add(i + 48).cast(), s3);
-                    if first == usize::MAX {
-                        first = i + 48 + (m3.trailing_zeros() as usize >> 2);
-                    }
-                    last_end = i + 48 + ((63 - m3.leading_zeros() as usize) >> 2) + 1;
-                }
-            }
-            i += 64;
-        }
-
-        while i < lim16 {
-            let s = _mm512_loadu_si512(src_p.add(i).cast());
-            let x = _mm512_xor_si512(s, _mm512_loadu_si512(dst_p.add(i).cast()));
-            let neq = avx512_diff_mask::<HAS_ALPHA>(x);
-            if neq != 0 {
-                _mm512_storeu_si512(dst_p.add(i).cast(), s);
-                if first == usize::MAX {
-                    first = i + (neq.trailing_zeros() as usize >> 2);
-                }
-                last_end = i + ((63 - neq.leading_zeros() as usize) >> 2) + 1;
-            }
-            i += 16;
-        }
-        for j in lim16..n {
-            let s = src_p.add(j).read();
-            let d = dst_p.add(j).read();
-            let differs = if HAS_ALPHA {
-                s != d
-            } else {
-                s.0 != d.0 || s.1 != d.1 || s.2 != d.2
-            };
-            if differs {
-                dst_p.add(j).write(s);
-                if first == usize::MAX {
-                    first = j;
-                }
-                last_end = j + 1;
-            }
-        }
-    }
-    (first != usize::MAX).then_some((first, last_end))
-}
-
-#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-unsafe fn copy_and_scan_row_impl<const HAS_ALPHA: bool>(
-    src: *const u8,
-    dst: *mut u8,
-    n_px: usize,
-    first_word: u32,
-) -> (bool, bool) {
-    let lim = (n_px / 16) * 16;
-    // SAFETY: Caller guarantees AVX-512BW, `src` readable and `dst` writable
-    // for `n_px * 4` bytes and non-overlapping.
-    unsafe {
-        let alpha_mask = _mm512_set1_epi32(XRGB_ALPHA_MASK_U32 as i32);
-        let first_vec = _mm512_set1_epi32(first_word as i32);
-        let mut dacc = _mm512_setzero_si512();
-        let mut aand = _mm512_set1_epi8(-1);
-        let mut i = 0usize;
-        while i < lim {
-            let off = i * 4;
-            let r = _mm512_loadu_si512(src.add(off).cast());
-            _mm512_storeu_si512(dst.add(off).cast(), r);
-            let m = if HAS_ALPHA {
-                r
-            } else {
-                _mm512_or_si512(r, alpha_mask)
-            };
-            dacc = _mm512_or_si512(dacc, _mm512_xor_si512(m, first_vec));
-            if HAS_ALPHA {
-                aand = _mm512_and_si512(aand, m);
-            }
-            i += 16;
-        }
-        let mut tail_diff = 0u32;
-        let mut tail_alpha = u32::MAX;
-        for j in lim..n_px {
-            let off = j * 4;
-            let raw = src.add(off).cast::<u32>().read_unaligned();
-            dst.add(off).cast::<u32>().write_unaligned(raw);
-            let canon = if HAS_ALPHA {
-                raw
-            } else {
-                raw | XRGB_ALPHA_MASK_U32
-            };
-            tail_diff |= canon ^ first_word;
-            if HAS_ALPHA {
-                tail_alpha &= canon;
-            }
-        }
-        let solid = tail_diff == 0 && _mm512_cmpneq_epi8_mask(dacc, _mm512_setzero_si512()) == 0;
-        let opaque = !HAS_ALPHA
-            || ((tail_alpha & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32
-                && (_mm512_cmpeq_epi8_mask(aand, _mm512_set1_epi8(-1)) & 0x8888_8888_8888_8888)
-                    == 0x8888_8888_8888_8888);
-        (solid, opaque)
-    }
-}
-
-#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-unsafe fn validate_palette_indices_impl(n_colors: usize, packed: &[u8]) -> bool {
-    let len = packed.len();
-    // SAFETY: Caller guarantees AVX-512BW/VL/VBMI and all loads stay in `0..len`.
-    unsafe {
-        if n_colors == 3 {
-            let lim = (len / 64) * 64;
-            let mut acc = _mm512_setzero_si512();
-            let mut i = 0usize;
-            while i < lim {
-                let v = _mm512_loadu_si512(packed.as_ptr().add(i).cast());
-                acc = _mm512_or_si512(acc, _mm512_and_si512(v, _mm512_srli_epi16::<1>(v)));
-                i += 64;
-            }
-            if _mm512_test_epi8_mask(acc, _mm512_set1_epi8(0x55)) != 0 {
-                return false;
-            }
-            validate_palette_indices_scalar(3, &packed[lim..])
-        } else if (5..16).contains(&n_colors) {
-            let lim = (len / 64) * 64;
-            let mask_0f = _mm512_set1_epi8(0x0F);
-            let mut max_lo = _mm512_setzero_si512();
-            let mut max_hi = _mm512_setzero_si512();
-            let mut i = 0usize;
-            while i < lim {
-                let v = _mm512_loadu_si512(packed.as_ptr().add(i).cast());
-                max_lo = _mm512_max_epu8(max_lo, _mm512_and_si512(v, mask_0f));
-                max_hi = _mm512_max_epu8(max_hi, _mm512_andnot_si512(mask_0f, v));
-                i += 64;
-            }
-            let combined = _mm512_max_epu8(max_lo, _mm512_srli_epi16::<4>(max_hi));
-            let excess = _mm512_subs_epu8(combined, _mm512_set1_epi8((n_colors - 1) as i8));
-            if _mm512_cmpneq_epi8_mask(excess, _mm512_setzero_si512()) != 0 {
-                return false;
-            }
-            validate_palette_indices_scalar(n_colors, &packed[lim..])
-        } else if (17..MAX_PALETTE_COLORS).contains(&n_colors) {
-            let lim128 = (len / 128) * 128;
-            let mut max0 = _mm512_setzero_si512();
-            let mut max1 = _mm512_setzero_si512();
-            let mut i = 0usize;
-            while i < lim128 {
-                max0 = _mm512_max_epu8(max0, _mm512_loadu_si512(packed.as_ptr().add(i).cast()));
-                max1 =
-                    _mm512_max_epu8(max1, _mm512_loadu_si512(packed.as_ptr().add(i + 64).cast()));
-                i += 128;
-            }
-            if i + 64 <= len {
-                max0 = _mm512_max_epu8(max0, _mm512_loadu_si512(packed.as_ptr().add(i).cast()));
-                i += 64;
-            }
-            let combined = _mm512_max_epu8(max0, max1);
-            let excess = _mm512_subs_epu8(combined, _mm512_set1_epi8((n_colors - 1) as i8));
-            if _mm512_cmpneq_epi8_mask(excess, _mm512_setzero_si512()) != 0 {
-                return false;
-            }
-            validate_palette_indices_scalar(n_colors, &packed[i..])
-        } else {
-            true
-        }
     }
 }
 
@@ -2193,187 +1770,33 @@ impl Kernel {
     }
 }
 
-impl RowKernel for Kernel {
+impl RowDiffKernel for Kernel {
     const STREAM_ALIGN: usize = 64;
 
     #[inline(always)]
-    fn bgra_to_subgreen_bgr3<const HAS_ALPHA: bool>(
-        self,
-        src: BufferPointer<Vec4u8>,
-        dst_bgr: &mut [u8],
-        dst_alpha: &mut [u8],
-    ) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { bgra_to_subgreen_bgr3_impl::<HAS_ALPHA>(src, dst_bgr, dst_alpha) }
-    }
-
-    #[inline(always)]
-    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { row_sub3_forward_and_sads_impl(cur, dst) }
-    }
-
-    #[inline(always)]
-    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { row_up_forward_and_sads_all4_impl(cur, prev, dst_up) }
-    }
-
-    #[inline(always)]
-    fn row_sub3_forward(self, src: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { row_sub3_forward_impl(src, dst) }
-    }
-
-    #[inline(always)]
-    fn row_sub3_forward_in_place(self, buf: &mut [u8]) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { row_sub3_forward_in_place_impl(buf) }
-    }
-
-    #[inline(always)]
-    fn row_sub3_inverse(self, src: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { row_sub3_inverse_impl(src, dst) }
-    }
-
-    #[inline(always)]
-    fn row_up_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { row_up_inverse_impl(src, prev, dst) }
-    }
-
-    #[inline(always)]
-    fn row_subup3_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { row_subup3_inverse_impl(src, prev, dst) }
-    }
-
-    #[inline(always)]
-    unsafe fn subgreen_bgr3_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
-        self,
-        src_bgr: &[u8],
-        alpha_row: &[u8],
-        const_alpha: u8,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
-        // and caller upholds 64-byte alignment on `dst` when `STREAM` is `true`.
-        unsafe {
-            subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA>(src_bgr, alpha_row, const_alpha, dst)
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn row_up_subgreen_bgr3_to_bgra<
-        const STREAM: bool,
-        const CONST_ALPHA: bool,
-        const WRITE_DEC: bool,
-    >(
-        self,
-        filt_bgr: &[u8],
-        prev_bgr: &[u8],
-        cur_dec: &mut [u8],
-        alpha_row: &[u8],
-        const_alpha: u8,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
-        // and caller upholds 64-byte alignment on `dst` when `STREAM` is `true`.
-        unsafe {
-            row_up_subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA, WRITE_DEC>(
-                filt_bgr,
-                prev_bgr,
-                cur_dec,
-                alpha_row,
-                const_alpha,
-                dst,
-            )
-        }
+    fn fence_stream(self) {
+        // SAFETY: `_mm_sfence` is baseline SSE (mandatory on all x86_64 CPUs).
+        unsafe { _mm_sfence() };
     }
 
     #[inline(always)]
     unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
         // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
         // and caller upholds 64-byte alignment on `dst` when `STREAM` is `true`.
-        unsafe { splat_row_impl::<STREAM>(dst, pixel) }
+        unsafe { simd_bytes::splat_row::<Avx512Bytes, STREAM>(dst, pixel) }
     }
 
     #[inline(always)]
     unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
         // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
         // and caller upholds 64-byte alignment and 16-pixel multiple length.
-        unsafe { copy_row_stream_impl(src, dst) }
+        unsafe { simd_bytes::copy_row_stream::<Avx512Bytes>(src, dst) }
     }
 
     #[inline(always)]
-    unsafe fn merge_bgrx_alpha_row<const STREAM: bool, const CONST_ALPHA: bool>(
-        self,
-        src: &[Vec4u8],
-        alpha_row: &[u8],
-        const_alpha: u8,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        let tw = dst.len();
-        debug_assert_eq!(src.len(), tw);
-        debug_assert!(CONST_ALPHA || alpha_row.len() == tw);
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
-        // and caller upholds 64-byte alignment on `dst` when `STREAM` is `true`.
-        unsafe {
-            merge_bgrx_alpha_row_ptr::<STREAM, CONST_ALPHA>(
-                src.as_ptr(),
-                alpha_row.as_ptr(),
-                const_alpha,
-                dst.as_mut_ptr(),
-                tw,
-            );
-        }
-    }
-
-    #[inline(always)]
-    fn merge_bgrx_alpha_row_in_place<const CONST_ALPHA: bool>(
-        self,
-        pixels: &mut [Vec4u8],
-        alpha_row: &[u8],
-        const_alpha: u8,
-    ) {
-        let tw = pixels.len();
-        debug_assert!(CONST_ALPHA || alpha_row.len() == tw);
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
-        // and `merge_bgrx_alpha_row_ptr` loads each vector before storing back.
-        unsafe {
-            merge_bgrx_alpha_row_ptr::<false, CONST_ALPHA>(
-                pixels.as_ptr(),
-                alpha_row.as_ptr(),
-                const_alpha,
-                pixels.as_mut_ptr().cast::<MaybeUninit<Vec4u8>>(),
-                tw,
-            );
-        }
-    }
-
-    #[inline(always)]
-    fn is_constant_plane(self, data: &[u8]) -> Option<u8> {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { is_constant_plane_impl(data) }
-    }
-
-    #[inline(always)]
-    fn row_sub1_forward(self, src: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { row_sub1_forward_impl(src, dst) }
-    }
-
-    #[inline(always)]
-    fn row_up_forward(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { row_up_forward_impl(cur, prev, dst) }
-    }
-
-    #[inline(always)]
-    fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { row_sub1_inverse_impl(src, dst) }
+    unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize) {
+        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller guarantees non-overlapping ranges.
+        unsafe { simd_bytes::copy_bytes_stream::<Avx512Bytes>(src, dst, len) }
     }
 
     #[inline(always)]
@@ -2383,7 +1806,7 @@ impl RowKernel for Kernel {
         shadow: &mut [Vec4u8],
     ) -> Option<(usize, usize)> {
         // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { diff_and_update_row_impl::<HAS_ALPHA>(src, shadow) }
+        unsafe { simd_bytes::diff_and_update_row::<Avx512Bytes, HAS_ALPHA>(src, shadow) }
     }
 
     #[inline(always)]
@@ -2396,77 +1819,9 @@ impl RowKernel for Kernel {
     ) -> (bool, bool) {
         // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
         // and caller upholds pointer bounds and non-overlapping invariants.
-        unsafe { copy_and_scan_row_impl::<HAS_ALPHA>(src, dst, n_px, first_word) }
-    }
-
-    #[inline(always)]
-    fn validate_palette_indices(self, n_colors: usize, packed: &[u8]) -> bool {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { validate_palette_indices_impl(n_colors, packed) }
-    }
-
-    #[inline(always)]
-    fn pack_palette_indices(self, indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
-        unsafe { pack_palette_indices_impl(indices, n_colors, packed) }
-    }
-
-    #[inline(always)]
-    unsafe fn decode_palette_1bpp_row<const STREAM: bool>(
-        self,
-        c0: Vec4u8,
-        c1: Vec4u8,
-        packed: &[u8],
-        idx_pos: usize,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
-        // and caller upholds `packed` and `STREAM` alignment invariants.
-        unsafe { decode_palette_1bpp_row_impl::<STREAM>(c0, c1, packed, idx_pos, dst) }
-    }
-
-    #[inline(always)]
-    unsafe fn decode_palette_2bpp_row<const STREAM: bool>(
-        self,
-        lut: &[Vec4u8; 4],
-        packed: &[u8],
-        idx_pos: usize,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
-        // and caller upholds `packed` and `STREAM` alignment invariants.
-        unsafe { decode_palette_2bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
-    }
-
-    #[inline(always)]
-    unsafe fn decode_palette_4bpp_row<const STREAM: bool>(
-        self,
-        lut: &PaletteLut4,
-        packed: &[u8],
-        idx_pos: usize,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
-        // and caller upholds `packed` and `STREAM` alignment invariants.
-        unsafe { decode_palette_4bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
-    }
-
-    #[inline(always)]
-    unsafe fn decode_palette_8bpp_row<const STREAM: bool>(
-        self,
-        lut: &[u32; MAX_PALETTE_COLORS],
-        packed_row: &[u8],
-        dst: &mut [MaybeUninit<Vec4u8>],
-    ) {
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
-        // and caller upholds `packed_row` and `STREAM` alignment invariants.
-        unsafe { decode_palette_8bpp_row_impl::<STREAM>(lut, packed_row, dst) }
-    }
-
-    #[inline(always)]
-    fn fence_stream(self) {
-        // SAFETY: `_mm_sfence` is baseline SSE (mandatory on all x86_64 CPUs).
-        unsafe { _mm_sfence() };
+        unsafe {
+            simd_bytes::copy_and_scan_row::<Avx512Bytes, HAS_ALPHA>(src, dst, n_px, first_word)
+        }
     }
 
     #[inline(always)]
@@ -2507,18 +1862,6 @@ impl RowKernel for Kernel {
     ) -> i32 {
         // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller guarantees 16 readable pixels.
         unsafe { score_strip_row_impl::<HAS_ALPHA>(curr, prev_src, prev_dst) }
-    }
-
-    #[inline(always)]
-    unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize) {
-        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller guarantees non-overlapping ranges.
-        unsafe { copy_bytes_stream_impl(src, dst, len) }
-    }
-
-    #[inline(always)]
-    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
-        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller guarantees `row_ptr` valid for `tw >= 2`.
-        unsafe { scan_bimodal_row_impl(row_ptr, tw) }
     }
 
     #[inline(always)]
@@ -2614,6 +1957,265 @@ impl RowKernel for Kernel {
         }
         // SAFETY: Caller upholds disjoint-row shadow bounds and hash-slice invariants.
         unsafe { screen_and_diff_row_band_fallback::<HAS_ALPHA>(self, ctx, scans, prev_hashes) }
+    }
+}
+
+impl AosKernel for Kernel {
+    #[inline(always)]
+    fn bgra_to_subgreen_bgr3<const HAS_ALPHA: bool>(
+        self,
+        src: BufferPointer<Vec4u8>,
+        dst_bgr: &mut [u8],
+        dst_alpha: &mut [u8],
+    ) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { bgra_to_subgreen_bgr3_impl::<HAS_ALPHA>(src, dst_bgr, dst_alpha) }
+    }
+
+    #[inline(always)]
+    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { row_sub3_forward_and_sads_impl(cur, dst) }
+    }
+
+    #[inline(always)]
+    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4] {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { row_up_forward_and_sads_all4_impl(cur, prev, dst_up) }
+    }
+
+    #[inline(always)]
+    fn row_sub3_forward(self, src: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { row_sub3_forward_impl(src, dst) }
+    }
+
+    #[inline(always)]
+    fn row_sub3_forward_in_place(self, buf: &mut [u8]) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { row_sub3_forward_in_place_impl(buf) }
+    }
+
+    #[inline(always)]
+    fn row_sub3_inverse(self, src: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { row_sub3_inverse_impl(src, dst) }
+    }
+
+    #[inline(always)]
+    fn row_up_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { simd_bytes::row_up_inverse::<Avx512Bytes>(src, prev, dst) }
+    }
+
+    #[inline(always)]
+    fn row_subup3_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { row_subup3_inverse_impl(src, prev, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn subgreen_bgr3_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
+        src_bgr: &[u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        // and caller upholds 64-byte alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA>(src_bgr, alpha_row, const_alpha, dst)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn row_up_subgreen_bgr3_to_bgra<
+        const STREAM: bool,
+        const CONST_ALPHA: bool,
+        const WRITE_DEC: bool,
+    >(
+        self,
+        filt_bgr: &[u8],
+        prev_bgr: &[u8],
+        cur_dec: &mut [u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        // and caller upholds 64-byte alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            row_up_subgreen_bgr3_to_bgra_impl::<STREAM, CONST_ALPHA, WRITE_DEC>(
+                filt_bgr,
+                prev_bgr,
+                cur_dec,
+                alpha_row,
+                const_alpha,
+                dst,
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn merge_bgrx_alpha_row<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
+        src: &[Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        let tw = dst.len();
+        assert_eq!(src.len(), tw);
+        assert!(CONST_ALPHA || alpha_row.len() == tw);
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        // and caller upholds 64-byte alignment on `dst` when `STREAM` is `true`.
+        unsafe {
+            merge_bgrx_alpha_row_ptr::<STREAM, CONST_ALPHA>(
+                src.as_ptr(),
+                alpha_row.as_ptr(),
+                const_alpha,
+                dst.as_mut_ptr(),
+                tw,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn merge_bgrx_alpha_row_in_place<const CONST_ALPHA: bool>(
+        self,
+        pixels: &mut [Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+    ) {
+        let tw = pixels.len();
+        assert!(CONST_ALPHA || alpha_row.len() == tw);
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        // and `merge_bgrx_alpha_row_ptr` loads each vector before storing back.
+        unsafe {
+            merge_bgrx_alpha_row_ptr::<false, CONST_ALPHA>(
+                pixels.as_ptr(),
+                alpha_row.as_ptr(),
+                const_alpha,
+                pixels.as_mut_ptr().cast::<MaybeUninit<Vec4u8>>(),
+                tw,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn is_constant_plane(self, data: &[u8]) -> Option<u8> {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { simd_bytes::is_constant_plane::<Avx512Bytes>(data) }
+    }
+
+    #[inline(always)]
+    fn row_sub1_forward(self, src: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { simd_bytes::row_sub1_forward::<Avx512Bytes>(src, dst) }
+    }
+
+    #[inline(always)]
+    fn row_up_forward(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { simd_bytes::row_up_forward::<Avx512Bytes>(cur, prev, dst) }
+    }
+
+    #[inline(always)]
+    fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { row_sub1_inverse_impl(src, dst) }
+    }
+}
+
+#[target_feature(enable = "avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+unsafe fn validate_palette_indices_impl(n_colors: usize, packed: &[u8]) -> bool {
+    // SAFETY: Caller enables `avx512bw,avx512vl,avx512vbmi`.
+    unsafe { simd_bytes::validate_palette_indices::<Avx512Bytes>(n_colors, packed) }
+}
+
+impl PaletteKernel for Kernel {
+    #[inline(always)]
+    fn validate_palette_indices(self, n_colors: usize, packed: &[u8]) -> bool {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { validate_palette_indices_impl(n_colors, packed) }
+    }
+
+    #[inline(always)]
+    fn pack_palette_indices(self, indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support.
+        unsafe { pack_palette_indices_impl(indices, n_colors, packed) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_1bpp_row<const STREAM: bool>(
+        self,
+        c0: Vec4u8,
+        c1: Vec4u8,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        // and caller upholds `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_1bpp_row_impl::<STREAM>(c0, c1, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_2bpp_row<const STREAM: bool>(
+        self,
+        lut: &[Vec4u8; 4],
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        // and caller upholds `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_2bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_4bpp_row<const STREAM: bool>(
+        self,
+        lut: &PaletteLut4,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        // and caller upholds `packed` and `STREAM` alignment invariants.
+        unsafe { decode_palette_4bpp_row_impl::<STREAM>(lut, packed, idx_pos, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_palette_8bpp_row<const STREAM: bool>(
+        self,
+        lut: &[u32; MAX_PALETTE_COLORS],
+        packed_row: &[u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
+    ) {
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        // and caller upholds `packed_row` and `STREAM` alignment invariants.
+        unsafe { decode_palette_8bpp_row_impl::<STREAM>(lut, packed_row, dst) }
+    }
+
+    #[inline(always)]
+    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI; caller guarantees `row_ptr` valid for `tw >= 2`.
+        unsafe { scan_bimodal_row_impl(row_ptr, tw) }
+    }
+
+    #[inline(always)]
+    unsafe fn misra_gries_pass1(
+        self,
+        suffix: MgSuffix<'_>,
+        threshold: usize,
+        state: &mut MgState,
+    ) -> bool {
+        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI (superset of AVX2); caller
+        // upholds `mg_pass1_scalar` preconditions.
+        unsafe { mg_avx2::pass1(suffix, threshold, state) }
     }
 }
 
@@ -2774,9 +2376,9 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
                 let mut became_full = false;
                 let mut dirty = false;
                 // SAFETY: Caller guarantees AVX-512BW/VL/VBMI is enabled.
-                if let Some((fx, lx)) =
-                    unsafe { diff_and_update_row_impl::<HAS_ALPHA>(src_chunk, dst_chunk) }
-                {
+                if let Some((fx, lx)) = unsafe {
+                    simd_bytes::diff_and_update_row::<Avx512Bytes, HAS_ALPHA>(src_chunk, dst_chunk)
+                } {
                     dirty = true;
                     let max_crop_area = (cw * ch * CROP_MAX_AREA_PCT) / 100;
                     became_full = bbox.record_row(ry, fx, lx, max_crop_area);

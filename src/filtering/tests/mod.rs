@@ -31,7 +31,10 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::AosKernel;
 use crate::filtering::FrameHints;
+use crate::filtering::PaletteKernel;
+use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::ScalarKernel;
 use crate::filtering::ShadowBuffer;
@@ -1914,6 +1917,64 @@ fn verify_palette_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str
     //    `pal_has_alpha = false/true`, and upfront OOB rejection leaving zero
     //    partial destination writes.
     verify_palette_tile_decode(kernel, tier_name);
+
+    // 4. `misra_gries_pass1` invariant and heavy-hitter parity vs `ScalarKernel`.
+    let dom = Vec4u8(0xFA, 0xFB, 0xFC, 0xFF);
+    let dom_u32 = u32::from_le_bytes([dom.0, dom.1, dom.2, 0xFF]);
+    for &(tw, th) in &[(7usize, 16usize), (16, 16), (33, 20), (64, 16)] {
+        let n = tw * th;
+        let thresh = (n * 35).div_ceil(100);
+        for &dom_cnt in &[0usize, thresh - 1, thresh, n] {
+            let mut buf: Vec<Vec4u8> = (0..n)
+                .map(|i| Vec4u8((i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, 0x33, 0xFF))
+                .collect();
+            for px in &mut buf[n - dom_cnt..] {
+                *px = dom;
+            }
+            let p = buf.as_ptr();
+            // SAFETY: `buf` has length `n == tw * th` and lives for this loop iteration.
+            let bp = unsafe { BufferPointer::new(&p, buf.len()) };
+            let suffix = palette::MgSuffix {
+                aos: bp,
+                stride_px: tw,
+                rect: TileRect {
+                    x: 0,
+                    y: 0,
+                    w: tw as u32,
+                    h: th as u32,
+                },
+                ovf_ry: 0,
+                ovf_x: 0,
+                pf_rows: false,
+            };
+            let mut st_s = palette::MgState::default();
+            let mut st_k = palette::MgState::default();
+            // SAFETY: `suffix.rect` is strictly within `bp` (`tw * th == n`).
+            let early_s = unsafe { ScalarKernel.misra_gries_pass1(suffix, thresh, &mut st_s) };
+            // SAFETY: `suffix.rect` is strictly within `bp` (`tw * th == n`).
+            let early_k = unsafe { kernel.misra_gries_pass1(suffix, thresh, &mut st_k) };
+            if early_k {
+                assert!(
+                    dom_cnt >= thresh,
+                    "[{tier_name}] false early exit tw={tw} th={th} dom_cnt={dom_cnt} thresh={thresh}"
+                );
+            } else {
+                assert!(
+                    st_k.n0 + st_k.n1 <= n && (n - st_k.n0 - st_k.n1).is_multiple_of(3),
+                    "[{tier_name}] invalid MgState {st_k:?} for tw={tw} th={th}"
+                );
+                if dom_cnt >= thresh {
+                    assert!(
+                        (st_k.n0 > 0 && st_k.c0 == dom_u32) || (st_k.n1 > 0 && st_k.c1 == dom_u32),
+                        "[{tier_name}] missed heavy hitter tw={tw} th={th} dom_cnt={dom_cnt}: {st_k:?}"
+                    );
+                }
+            }
+            if early_s {
+                assert!(dom_cnt >= thresh);
+            }
+        }
+    }
 }
 
 #[inline(always)]

@@ -23,7 +23,12 @@ use std::mem::MaybeUninit;
 use std::slice;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::PaletteKernel;
+use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
+use crate::filtering::arch;
+use crate::filtering::arch::UnsafeWithRowKernel;
+use crate::filtering::arch::WithRowKernel;
 use crate::filtering::decode::FrameRows;
 use crate::prelude::*;
 use crate::serialization::framing::SUBTILE_H;
@@ -146,7 +151,7 @@ unsafe fn load_pixel_le(row_ptr: *const Vec4u8, x: usize) -> u32 {
     u32::from_le(unsafe { row_ptr.add(x).cast::<u32>().read_unaligned() })
 }
 
-/// Portable scalar reference for [`RowKernel::scan_bimodal_row`]: counts
+/// Portable scalar reference for [`PaletteKernel::scan_bimodal_row`]: counts
 /// `(smooth_cnt, sharp_cnt, edge_runs)` over the `tw - 1` horizontal adjacent
 /// pixel pairs in `row_ptr[..tw]`, ignoring byte 3 (alpha / padding).
 ///
@@ -199,7 +204,7 @@ pub(crate) unsafe fn scan_bimodal_row_scalar(
 /// early bailouts reject textured photos within the first few dozen rows with
 /// exact equivalence to a full-rect scan.
 #[inline(always)]
-pub(crate) fn is_bimodal_text_safe_with<K: RowKernel>(
+pub(crate) fn is_bimodal_text_safe_with<K: PaletteKernel>(
     kernel: K,
     aos: BufferPointer<Vec4u8>,
     stride_px: usize,
@@ -267,15 +272,45 @@ pub(crate) fn is_bimodal_text_safe_with<K: RowKernel>(
     sharp_cnt >= min_sharp
 }
 
+struct IsBimodalTextSafe<'a> {
+    aos: BufferPointer<'a, Vec4u8>,
+    stride_px: usize,
+    rect: TileRect,
+}
+
+impl WithRowKernel for IsBimodalTextSafe<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> bool {
+        is_bimodal_text_safe_with(kernel, self.aos, self.stride_px, self.rect)
+    }
+}
+
+/// Dispatches [`is_bimodal_text_safe_with`] out-of-line on `tier`.
+#[inline]
+pub(super) fn is_bimodal_text_safe(
+    tier: arch::Tier,
+    aos: BufferPointer<Vec4u8>,
+    stride_px: usize,
+    rect: TileRect,
+) -> bool {
+    tier.dispatch_out_of_line(IsBimodalTextSafe {
+        aos,
+        stride_px,
+        rect,
+    })
+}
+
 /// 2-slot Misra-Gries frequency summary maintaining `n0 == 0 <=> c0 == 0`,
 /// `n1 == 0 <=> c1 == 0`, `n0 > 0 && n1 > 0 => c0 != c1`, and
 /// `n0 + n1 + 3 * decrements == total_pixels`.
-#[derive(Copy, Clone, Default)]
-struct MgState {
-    c0: u32,
-    n0: usize,
-    c1: u32,
-    n1: usize,
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MgState {
+    pub(in crate::filtering) c0: u32,
+    pub(in crate::filtering) n0: usize,
+    pub(in crate::filtering) c1: u32,
+    pub(in crate::filtering) n1: usize,
 }
 
 impl MgState {
@@ -355,13 +390,13 @@ impl MgState {
 
 /// Validated suffix region `(ovf_ry, ovf_x)..end` of a `TileRect` inside `aos`.
 #[derive(Copy, Clone)]
-struct MgSuffix<'a> {
-    aos: BufferPointer<'a, Vec4u8>,
-    stride_px: usize,
-    rect: TileRect,
-    ovf_ry: usize,
-    ovf_x: usize,
-    pf_rows: bool,
+pub(crate) struct MgSuffix<'a> {
+    pub(in crate::filtering) aos: BufferPointer<'a, Vec4u8>,
+    pub(in crate::filtering) stride_px: usize,
+    pub(in crate::filtering) rect: TileRect,
+    pub(in crate::filtering) ovf_ry: usize,
+    pub(in crate::filtering) ovf_x: usize,
+    pub(in crate::filtering) pf_rows: bool,
 }
 
 /// Portable scalar Misra-Gries Pass-1 suffix scan.
@@ -375,7 +410,11 @@ struct MgSuffix<'a> {
 /// inside `suffix.aos` at stride `suffix.stride_px` pointing to initialized
 /// `Vec4u8` values valid for reads for the duration of the call.
 #[inline]
-unsafe fn mg_pass1_scalar(suffix: MgSuffix<'_>, threshold: usize, state: &mut MgState) -> bool {
+pub(in crate::filtering) unsafe fn mg_pass1_scalar(
+    suffix: MgSuffix<'_>,
+    threshold: usize,
+    state: &mut MgState,
+) -> bool {
     let x0 = suffix.rect.x as usize;
     let y0 = suffix.rect.y as usize;
     let tw = suffix.rect.w as usize;
@@ -465,7 +504,7 @@ unsafe fn mg_count_suffix(suffix: MgSuffix<'_>, c0: u32, c1: u32, check1: bool) 
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-mod mg_avx2 {
+pub(in crate::filtering) mod mg_avx2 {
     use std::arch::x86_64::__m256i;
     use std::arch::x86_64::_mm_add_epi32;
     use std::arch::x86_64::_mm_cvtsi128_si32;
@@ -578,7 +617,7 @@ mod mg_avx2 {
     /// `# Safety` preconditions of [`super::mg_pass1_scalar`] on `suffix`.
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn pass1(
+    pub(in crate::filtering) unsafe fn pass1(
         suffix: MgSuffix<'_>,
         threshold: usize,
         state: &mut MgState,
@@ -840,6 +879,37 @@ const fn color_hash(color: u32) -> usize {
     (color.wrapping_mul(0x9E37_79B1) >> 23) as usize & HASH_MASK
 }
 
+struct MisraGriesPass1<'a, 'b> {
+    suffix: MgSuffix<'a>,
+    threshold: usize,
+    state: &'b mut MgState,
+}
+
+impl UnsafeWithRowKernel for MisraGriesPass1<'_, '_> {
+    type Output = bool;
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) -> bool {
+        // SAFETY: Caller upholds `PaletteKernel::misra_gries_pass1` preconditions.
+        unsafe { kernel.misra_gries_pass1(self.suffix, self.threshold, self.state) }
+    }
+}
+
+struct PackPaletteIndices<'a> {
+    indices: &'a [u8],
+    n_colors: usize,
+    packed: &'a mut [u8],
+}
+
+impl WithRowKernel for PackPaletteIndices<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> usize {
+        kernel.pack_palette_indices(self.indices, self.n_colors, self.packed)
+    }
+}
+
 #[repr(C, align(64))]
 struct ColorTable {
     entries: [ColorEntry; HASH_SLOTS],
@@ -894,6 +964,7 @@ impl ColorTable {
     #[inline(never)]
     fn finish_misra_gries_from_counts(
         &self,
+        tier: arch::Tier,
         cur_epoch: u16,
         aos: BufferPointer<Vec4u8>,
         stride_px: usize,
@@ -935,21 +1006,15 @@ impl ColorTable {
             ovf_x,
             pf_rows: stride_px > tw && stride_px * 4 >= super::prefetch::MIN_PAGE_STRIDE_BYTES,
         };
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
-        let early_ts = if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support;
-            // the hoisted `assert!` above verified non-empty `rect`, in-bounds
-            // `(ovf_ry, ovf_x)`, and `(y0 + th - 1) * stride_px + x0 + tw <= aos.len()`.
-            unsafe { mg_avx2::pass1(suffix, threshold, &mut state) }
-        } else {
-            // SAFETY: The hoisted `assert!` above verified all `rect` rows lie
-            // within `aos` at stride `stride_px` and `(ovf_ry, ovf_x)` is in bounds.
-            unsafe { mg_pass1_scalar(suffix, threshold, &mut state) }
+        // SAFETY: The hoisted `assert!` above verified non-empty `rect`, in-bounds
+        // `(ovf_ry, ovf_x)`, and `(y0 + th - 1) * stride_px + x0 + tw <= aos.len()`.
+        let early_ts = unsafe {
+            tier.dispatch_unsafe(MisraGriesPass1 {
+                suffix,
+                threshold,
+                state: &mut state,
+            })
         };
-        #[cfg(not(all(target_arch = "x86_64", not(miri))))]
-        // SAFETY: The hoisted `assert!` above verified all `rect` rows lie
-        // within `aos` at stride `stride_px` and `(ovf_ry, ovf_x)` is in bounds.
-        let early_ts = unsafe { mg_pass1_scalar(suffix, threshold, &mut state) };
         if early_ts {
             return HybridScan::TextSafeNoPalette;
         }
@@ -994,6 +1059,7 @@ impl ColorTable {
     #[inline(never)]
     fn finish_translucent_rgb(
         &mut self,
+        tier: arch::Tier,
         aos: BufferPointer<Vec4u8>,
         stride_px: usize,
         rect: TileRect,
@@ -1095,6 +1161,7 @@ impl ColorTable {
                     if entry.epoch != cur_epoch {
                         if rgb_count >= MAX_PALETTE_COLORS {
                             return self.finish_misra_gries_from_counts(
+                                tier,
                                 cur_epoch,
                                 aos,
                                 stride_px,
@@ -1135,6 +1202,7 @@ impl ColorTable {
     #[inline]
     fn scan_hybrid<const TRACK_ALPHA: bool>(
         &mut self,
+        tier: arch::Tier,
         aos: BufferPointer<Vec4u8>,
         stride_px: usize,
         rect: TileRect,
@@ -1233,6 +1301,7 @@ impl ColorTable {
                             let threshold = (n_px * TEXT_SAFE_DOMINANT_BG_PCT).div_ceil(100);
                             return if TRACK_ALPHA {
                                 self.finish_translucent_rgb(
+                                    tier,
                                     aos,
                                     stride_px,
                                     rect,
@@ -1243,6 +1312,7 @@ impl ColorTable {
                                 )
                             } else {
                                 self.finish_misra_gries_from_counts(
+                                    tier,
                                     cur_epoch,
                                     aos,
                                     stride_px,
@@ -1474,15 +1544,17 @@ impl PaletteScratch {
     /// [`HybridScan::Palette`], populates `self.palette[..n_colors]` and
     /// `self.indices[..n_px]`.
     #[inline]
-    pub(crate) fn scan_hybrid_leaf<const TRACK_ALPHA: bool>(
+    pub(super) fn scan_hybrid_leaf<const TRACK_ALPHA: bool>(
         &mut self,
+        tier: arch::Tier,
         aos: BufferPointer<Vec4u8>,
         stride_px: usize,
         rect: TileRect,
     ) -> HybridScan {
         let n_px = rect.w as usize * rect.h as usize;
-        debug_assert!(n_px > 0 && n_px <= TILE_PIXELS);
+        assert!(n_px > 0 && n_px <= TILE_PIXELS);
         self.table.scan_hybrid::<TRACK_ALPHA>(
+            tier,
             aos,
             stride_px,
             rect,
@@ -1498,20 +1570,22 @@ impl PaletteScratch {
     /// `self.indices[q * SUBTILE_PIXELS .. q * SUBTILE_PIXELS + n_px]` so mixed
     /// `Split` tiles encode palette quadrants with zero second pixel scan.
     #[inline]
-    pub(crate) fn scan_hybrid_quadrant<const TRACK_ALPHA: bool>(
+    pub(super) fn scan_hybrid_quadrant<const TRACK_ALPHA: bool>(
         &mut self,
+        tier: arch::Tier,
         q: usize,
         aos: BufferPointer<Vec4u8>,
         stride_px: usize,
         rect: TileRect,
     ) -> HybridScan {
         let n_px = rect.w as usize * rect.h as usize;
-        debug_assert!(q < 4 && n_px > 0 && n_px <= SUBTILE_PIXELS);
+        assert!(q < 4 && n_px > 0 && n_px <= SUBTILE_PIXELS);
         let quad_pals = self
             .quad_palettes
             .get_or_insert_with(|| Box::new([[0u32; MAX_PALETTE_COLORS]; 4]));
         let start = q * SUBTILE_PIXELS;
         self.table.scan_hybrid::<TRACK_ALPHA>(
+            tier,
             aos,
             stride_px,
             rect,
@@ -1535,17 +1609,17 @@ impl PaletteScratch {
     #[inline]
     pub(super) fn pack_indices_range(
         &mut self,
-        tier: super::arch::Tier,
+        tier: arch::Tier,
         start: usize,
         n_px: usize,
         n_colors: usize,
     ) {
         if (2..=16).contains(&n_colors) {
-            tier.pack_palette_indices(
-                &self.indices[start..start + n_px],
+            tier.dispatch(PackPaletteIndices {
+                indices: &self.indices[start..start + n_px],
                 n_colors,
-                &mut self.packed,
-            );
+                packed: &mut self.packed,
+            });
         }
     }
 
@@ -1591,7 +1665,7 @@ pub(crate) fn parse_palette_header(
 /// every active palette index is `< n_colors` (using `kernel` SIMD for
 /// non-power-of-two palette counts `3`, `5..=15`, and `17..=255`).
 #[inline(always)]
-pub(crate) fn validate_palette_packed<K: RowKernel>(
+pub(crate) fn validate_palette_packed<K: PaletteKernel>(
     kernel: K,
     n_colors: usize,
     packed: &[u8],
@@ -1690,7 +1764,7 @@ fn build_palette_lut8(
 /// concurrently. `palette_bytes` and `n_colors` must have been validated by
 /// [`parse_palette_header`].
 #[inline(always)]
-pub(crate) unsafe fn decode_palette_tile<K: RowKernel>(
+pub(crate) unsafe fn decode_palette_tile<K: RowDiffKernel + PaletteKernel>(
     kernel: K,
     pal_has_alpha: bool,
     palette_bytes: &[u8],
@@ -1812,7 +1886,7 @@ pub(crate) unsafe fn decode_palette_tile<K: RowKernel>(
 /// indices via `kernel`), returning the `[Vec4u8; 256]` lookup table and active
 /// color count `n_colors` (`2..=256`).
 #[cfg(test)]
-pub(crate) fn prepare_palette_lut<K: RowKernel>(
+pub(crate) fn prepare_palette_lut<K: PaletteKernel>(
     kernel: K,
     pal_has_alpha: bool,
     palette_bytes: &[u8],

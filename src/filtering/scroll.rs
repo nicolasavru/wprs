@@ -35,8 +35,10 @@ use std::sync::atomic::Ordering;
 use tracing::instrument;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
+use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::MAX_COPY_RECTS;
 use crate::serialization::framing::RowBand;
@@ -580,13 +582,12 @@ pub(super) unsafe fn copy_strided_rows_temporal(
 
 /// Copies `rows` strided rows of `row_len` bytes from `src` to `dst`, advancing
 /// pointers by `step` bytes per row, using non-temporal streaming stores and a
-/// single trailing [`RowKernel::fence_stream`].
+/// single trailing [`RowDiffKernel::fence_stream`].
 ///
 /// # Safety
 /// Caller must uphold [`copy_strided_rows_temporal`] invariants.
-#[cfg_attr(not(all(target_arch = "x86_64", not(miri))), allow(dead_code))]
 #[inline(always)]
-pub(super) unsafe fn copy_strided_rows_stream_with<K: RowKernel, const PREFETCH_SRC: bool>(
+pub(super) unsafe fn copy_strided_rows_stream_with<K: RowDiffKernel, const PREFETCH_SRC: bool>(
     kernel: K,
     mut src: *const u8,
     mut dst: *mut u8,
@@ -618,6 +619,83 @@ pub(super) unsafe fn copy_strided_rows_stream_with<K: RowKernel, const PREFETCH_
         }
     }
     kernel.fence_stream();
+}
+
+struct CopyStridedRowsStream<const PREFETCH_SRC: bool> {
+    src: *const u8,
+    dst: *mut u8,
+    rows: usize,
+    row_len: usize,
+    step: isize,
+}
+
+impl<const PREFETCH_SRC: bool> UnsafeWithRowKernel for CopyStridedRowsStream<PREFETCH_SRC> {
+    type Output = ();
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) {
+        if K::STREAM_ALIGN == 1 {
+            // SAFETY: Caller upholds `copy_strided_rows_temporal` invariants.
+            unsafe {
+                copy_strided_rows_temporal(
+                    self.src,
+                    self.dst,
+                    self.rows,
+                    self.row_len,
+                    self.step,
+                    PREFETCH_SRC,
+                );
+            }
+        } else {
+            // SAFETY: Caller upholds `copy_strided_rows_stream_with` invariants.
+            unsafe {
+                copy_strided_rows_stream_with::<K, PREFETCH_SRC>(
+                    kernel,
+                    self.src,
+                    self.dst,
+                    self.rows,
+                    self.row_len,
+                    self.step,
+                );
+            }
+        }
+    }
+}
+
+/// Dispatches [`copy_strided_rows_stream_with`] out-of-line on `tier`.
+///
+/// # Safety
+/// Caller must uphold [`copy_strided_rows_temporal`] invariants.
+#[inline(always)]
+unsafe fn copy_strided_rows_stream(
+    tier: arch::Tier,
+    src: *const u8,
+    dst: *mut u8,
+    rows: usize,
+    row_len: usize,
+    step: isize,
+    pf_src: bool,
+) {
+    // SAFETY: Caller upholds `copy_strided_rows_temporal` invariants.
+    unsafe {
+        if pf_src {
+            tier.dispatch_unsafe_out_of_line(CopyStridedRowsStream::<true> {
+                src,
+                dst,
+                rows,
+                row_len,
+                step,
+            });
+        } else {
+            tier.dispatch_unsafe_out_of_line(CopyStridedRowsStream::<false> {
+                src,
+                dst,
+                rows,
+                row_len,
+                step,
+            });
+        }
+    }
 }
 
 /// Copies `copy_h` rows of `row_bytes` from `(src_x, src_y0)` in `src_base` to
@@ -654,7 +732,7 @@ pub(super) unsafe fn copy_rect_rows(
         let s = src_base.add(first_src_row * stride + src_x);
         let d = dst_base.add(first_dst_row * stride + dst_x);
         if use_stream {
-            tier.copy_strided_rows_stream(s, d, rows, row_len, step, pf_src);
+            copy_strided_rows_stream(tier, s, d, rows, row_len, step, pf_src);
         } else {
             copy_strided_rows_temporal(s, d, rows, row_len, step, pf_src);
         }
@@ -1005,7 +1083,7 @@ fn run_full_copy_worker(
                 let s = src.0.add(start);
                 let d = dst.0.add(start);
                 if use_stream {
-                    tier.copy_strided_rows_stream(s, d, 1, len, 0, false);
+                    copy_strided_rows_stream(tier, s, d, 1, len, 0, false);
                 } else {
                     ptr::copy_nonoverlapping(s, d, len);
                 }
@@ -1089,7 +1167,8 @@ pub(super) fn copy_frame_region_pool_with<S: Send + 'static>(
                 if use_stream {
                     // SAFETY: Bounds asserted above; `src` and `dst` are distinct slices.
                     unsafe {
-                        tier.copy_strided_rows_stream(
+                        copy_strided_rows_stream(
+                            tier,
                             src.as_ptr(),
                             dst.as_mut_ptr(),
                             1,
@@ -2159,7 +2238,7 @@ fn pick_two_strips(
 /// # Safety
 /// `band_y1 * stride_px <= aos.len()`, `prev.len()`, and `seed_sx + STRIP_W <= stride_px`.
 #[inline(always)]
-unsafe fn simd_vertical_seed<K: RowKernel, const HAS_ALPHA: bool>(
+unsafe fn simd_vertical_seed<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     aos: BufferPointer<Vec4u8>,
     prev: &[Vec4u8],
@@ -2214,7 +2293,7 @@ unsafe fn simd_vertical_seed<K: RowKernel, const HAS_ALPHA: bool>(
 /// # Safety
 /// Same invariants as [`detect_copy_rects_after_tier0_with`].
 #[inline(always)]
-unsafe fn stage1_vertical<K: RowKernel, const HAS_ALPHA: bool>(
+unsafe fn stage1_vertical<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     view: FrameView<'_>,
     band_y0: usize,
@@ -2768,7 +2847,7 @@ unsafe fn detect_stages_2_and_3(
 /// `aos` and `prev` must be valid for `height * stride_px` pixels,
 /// `band_y1 <= height`, `width <= stride_px`, and `grid.n_strips == strip_count(width)`.
 #[inline(always)]
-pub(super) unsafe fn detect_copy_rects_after_tier0_with<K: RowKernel, const HAS_ALPHA: bool>(
+pub(super) unsafe fn detect_copy_rects_after_tier0_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     aos: BufferPointer<Vec4u8>,
     prev: &[Vec4u8],
@@ -2820,13 +2899,13 @@ pub(super) struct CopyRectDetectOutcome {
 
 /// Detects profitable 2D [`CopyRect`]s within `[band_y0, band_y1)`, keeping the
 /// Tier-0 clean-frame fast path compact (`272 B` grid, zero stack probes) before
-/// handing off to [`RowKernel::detect_copy_rects_after_tier0`].
+/// handing off to [`RowDiffKernel::detect_copy_rects_after_tier0`].
 ///
 /// # Safety
 /// `aos` and `prev` must be valid for `height * stride_px` pixels,
 /// `band_y1 <= height`, and `width <= stride_px`.
 #[inline(always)]
-pub(super) unsafe fn detect_copy_rects_in_band_with<K: RowKernel, const HAS_ALPHA: bool>(
+pub(super) unsafe fn detect_copy_rects_in_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     aos: BufferPointer<Vec4u8>,
     prev: &[Vec4u8],
@@ -2921,6 +3000,39 @@ pub(super) unsafe fn detect_copy_rects_in_band_with<K: RowKernel, const HAS_ALPH
     BandActivityMasks {
         dense_dirty: dense_dirty_bands,
         full_cand: full_cand_bands,
+    }
+}
+
+struct DetectCopyRectsInBand<'a, const HAS_ALPHA: bool> {
+    aos: BufferPointer<'a, Vec4u8>,
+    prev: &'a [Vec4u8],
+    width: usize,
+    stride_px: usize,
+    band_y0: usize,
+    band_y1: usize,
+    hints: &'a FrameHints,
+    out: &'a mut Vec<CopyRect>,
+}
+
+impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DetectCopyRectsInBand<'_, HAS_ALPHA> {
+    type Output = BandActivityMasks;
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) -> BandActivityMasks {
+        // SAFETY: Caller upholds `detect_copy_rects_in_band_with` invariants.
+        unsafe {
+            detect_copy_rects_in_band_with::<K, HAS_ALPHA>(
+                kernel,
+                self.aos,
+                self.prev,
+                self.width,
+                self.stride_px,
+                self.band_y0,
+                self.band_y1,
+                self.hints,
+                self.out,
+            )
+        }
     }
 }
 
@@ -3287,25 +3399,32 @@ pub(super) fn detect_copy_rects_and_activity_with_tier(
             if y0 >= y1 || y1 > height || y1 - y0 < MIN_COPY_DIM as usize {
                 continue;
             }
-            let detect_band = if has_alpha {
-                arch::Tier::detect_copy_rects_in_band::<true>
-            } else {
-                arch::Tier::detect_copy_rects_in_band::<false>
-            };
             // SAFETY: `aos` and `prev` both cover `total_pixels = height * stride_px`,
             // `y1 <= height`, and `width <= stride_px`.
             let masks = unsafe {
-                detect_band(
-                    tier,
-                    aos,
-                    prev,
-                    width,
-                    stride_px,
-                    y0,
-                    y1,
-                    &hints,
-                    &mut copy_rects,
-                )
+                if has_alpha {
+                    tier.dispatch_unsafe_out_of_line(DetectCopyRectsInBand::<true> {
+                        aos,
+                        prev,
+                        width,
+                        stride_px,
+                        band_y0: y0,
+                        band_y1: y1,
+                        hints: &hints,
+                        out: &mut copy_rects,
+                    })
+                } else {
+                    tier.dispatch_unsafe_out_of_line(DetectCopyRectsInBand::<false> {
+                        aos,
+                        prev,
+                        width,
+                        stride_px,
+                        band_y0: y0,
+                        band_y1: y1,
+                        hints: &hints,
+                        out: &mut copy_rects,
+                    })
+                }
             };
             dense_dirty_bands |= masks.dense_dirty;
             full_cand_bands |= masks.full_cand;

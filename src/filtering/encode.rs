@@ -24,12 +24,17 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::AosKernel;
 use crate::filtering::MIN_2D_BAND_HEIGHT;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
+use crate::filtering::arch::UnsafeWithRowKernel;
+use crate::filtering::arch::WithRowKernel;
 use crate::filtering::ensure_len;
+use crate::filtering::palette;
 use crate::filtering::palette::HybridScan;
 use crate::filtering::palette::SUBTILE_PIXELS;
+use crate::filtering::phase_a;
 use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::IncrementalSnapshotOutcome;
 use crate::filtering::phase_a::MAX_AFFINITY_WORKERS;
@@ -96,7 +101,7 @@ use crate::vec4u8::Vec4u8;
 /// `cur_raw` (using `prev_raw` when `ry > 0`), writes the winning filtered
 /// bytes into `filt_row`, and returns `(predictor_tag, winning_sad)`.
 #[inline(always)]
-fn select_and_filter_row_with_sad<K: RowKernel>(
+fn select_and_filter_row_with_sad<K: AosKernel>(
     kernel: K,
     ry: usize,
     cur_raw: &[u8],
@@ -139,7 +144,7 @@ fn select_and_filter_row_with_sad<K: RowKernel>(
 
 #[cfg(test)]
 #[inline(always)]
-pub(crate) fn select_and_filter_row<K: RowKernel>(
+pub(crate) fn select_and_filter_row<K: AosKernel>(
     kernel: K,
     ry: usize,
     cur_raw: &[u8],
@@ -405,7 +410,7 @@ impl AlphaRowEncoder {
     }
 
     #[inline(always)]
-    fn push_row<K: RowKernel>(
+    fn push_row<K: AosKernel>(
         &mut self,
         kernel: K,
         ry: usize,
@@ -474,7 +479,7 @@ fn finish_alpha_channel(
 /// - For the duration of this call, no thread mutates any pixel in
 ///   `src[ry * stride_px .. ry * stride_px + tw]` for `ry in 0..th`.
 #[inline(always)]
-pub(crate) unsafe fn filter_alpha_from_bgra_with<K: RowKernel>(
+pub(crate) unsafe fn filter_alpha_from_bgra_with<K: AosKernel>(
     kernel: K,
     src: *const Vec4u8,
     stride_px: usize,
@@ -513,8 +518,65 @@ pub(crate) unsafe fn filter_alpha_from_bgra_with<K: RowKernel>(
     alpha_enc.const_alpha()
 }
 
+struct FilterAlphaFromBgra<'a> {
+    src: *const Vec4u8,
+    stride_px: usize,
+    tw: usize,
+    th: usize,
+    alpha_rows: &'a mut Vec<u8>,
+    filt_alpha: &'a mut Vec<u8>,
+}
+
+impl UnsafeWithRowKernel for FilterAlphaFromBgra<'_> {
+    type Output = Option<u8>;
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) -> Option<u8> {
+        // SAFETY: Caller of `filter_alpha_from_bgra` upholds
+        // `filter_alpha_from_bgra_with` invariants.
+        unsafe {
+            filter_alpha_from_bgra_with(
+                kernel,
+                self.src,
+                self.stride_px,
+                self.tw,
+                self.th,
+                self.alpha_rows,
+                self.filt_alpha,
+            )
+        }
+    }
+}
+
+/// Dispatches [`filter_alpha_from_bgra_with`] on `tier`.
+///
+/// # Safety
+/// Caller must uphold [`filter_alpha_from_bgra_with`] invariants.
 #[inline(always)]
-pub(crate) fn filter_aos_zstd_leaf_with<K: RowKernel, const HAS_ALPHA: bool>(
+pub(crate) unsafe fn filter_alpha_from_bgra(
+    tier: arch::Tier,
+    src: *const Vec4u8,
+    stride_px: usize,
+    tw: usize,
+    th: usize,
+    alpha_rows: &mut Vec<u8>,
+    filt_alpha: &mut Vec<u8>,
+) -> Option<u8> {
+    // SAFETY: Caller upholds `filter_alpha_from_bgra_with` invariants.
+    unsafe {
+        tier.dispatch_unsafe(FilterAlphaFromBgra {
+            src,
+            stride_px,
+            tw,
+            th,
+            alpha_rows,
+            filt_alpha,
+        })
+    }
+}
+
+#[inline(always)]
+pub(crate) fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
     kernel: K,
     aos: BufferPointer<Vec4u8>,
     stride_px: usize,
@@ -638,6 +700,45 @@ pub(crate) fn filter_aos_zstd_leaf_with<K: RowKernel, const HAS_ALPHA: bool>(
     }
 }
 
+struct FilterAosZstdLeaf<'a, const HAS_ALPHA: bool> {
+    aos: BufferPointer<'a, Vec4u8>,
+    stride_px: usize,
+    rect: TileRect,
+    state: &'a mut CompressorWorkerState,
+}
+
+impl<const HAS_ALPHA: bool> WithRowKernel for FilterAosZstdLeaf<'_, HAS_ALPHA> {
+    type Output = LeafPayload;
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> LeafPayload {
+        filter_aos_zstd_leaf_with::<K, HAS_ALPHA>(
+            kernel,
+            self.aos,
+            self.stride_px,
+            self.rect,
+            self.state,
+        )
+    }
+}
+
+/// Dispatches [`filter_aos_zstd_leaf_with`] out-of-line on `tier`.
+#[inline(always)]
+pub(crate) fn filter_aos_zstd_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    aos: BufferPointer<Vec4u8>,
+    stride_px: usize,
+    rect: TileRect,
+    state: &mut CompressorWorkerState,
+) -> LeafPayload {
+    tier.dispatch_out_of_line(FilterAosZstdLeaf::<HAS_ALPHA> {
+        aos,
+        stride_px,
+        rect,
+        state,
+    })
+}
+
 pub(crate) fn filter_lossless_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     aos: BufferPointer<Vec4u8>,
@@ -655,9 +756,9 @@ pub(crate) fn filter_lossless_leaf<const HAS_ALPHA: bool>(
         return leaf;
     }
     if HAS_ALPHA && !meta.all_opaque {
-        tier.filter_aos_zstd_leaf::<true>(aos, stride_px, rect, state)
+        filter_aos_zstd_leaf::<true>(tier, aos, stride_px, rect, state)
     } else {
-        tier.filter_aos_zstd_leaf::<false>(aos, stride_px, rect, state)
+        filter_aos_zstd_leaf::<false>(tier, aos, stride_px, rect, state)
     }
 }
 
@@ -709,7 +810,8 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
             //   `Vec4u8` elements that are not concurrently mutated during this
             //   call.
             unsafe {
-                tier.filter_alpha_from_bgra(
+                filter_alpha_from_bgra(
+                    tier,
                     aos.ptr().add(y0 * stride_px + x0),
                     stride_px,
                     tw,
@@ -749,7 +851,8 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
             //   and `state.filt_alpha`), so it is non-null, aligned, within one
             //   allocation (`<= isize::MAX` bytes), and immutable for this call.
             unsafe {
-                tier.filter_alpha_from_bgra(
+                filter_alpha_from_bgra(
+                    tier,
                     jpeg_px.as_ptr(),
                     tw,
                     tw,
@@ -803,13 +906,15 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     // text detection runs out-of-line only on `Photo` rects about to hit JPEG.
     if tw <= SUBTILE_W && th <= SUBTILE_H {
         let mut scan = if HAS_ALPHA && !meta.tile.all_opaque {
-            state.palette.scan_hybrid_leaf::<true>(aos, stride_px, rect)
+            state
+                .palette
+                .scan_hybrid_leaf::<true>(tier, aos, stride_px, rect)
         } else {
             state
                 .palette
-                .scan_hybrid_leaf::<false>(aos, stride_px, rect)
+                .scan_hybrid_leaf::<false>(tier, aos, stride_px, rect)
         };
-        if scan == HybridScan::Photo && tier.is_bimodal_text_safe(aos, stride_px, rect) {
+        if scan == HybridScan::Photo && palette::is_bimodal_text_safe(tier, aos, stride_px, rect) {
             scan = HybridScan::TextSafeNoPalette;
         }
         return TilePayload::Leaf(match scan {
@@ -827,9 +932,9 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
             },
             HybridScan::TextSafeNoPalette => {
                 if HAS_ALPHA && !meta.tile.all_opaque {
-                    tier.filter_aos_zstd_leaf::<true>(aos, stride_px, rect, state)
+                    filter_aos_zstd_leaf::<true>(tier, aos, stride_px, rect, state)
                 } else {
-                    tier.filter_aos_zstd_leaf::<false>(aos, stride_px, rect, state)
+                    filter_aos_zstd_leaf::<false>(tier, aos, stride_px, rect, state)
                 }
             },
             HybridScan::Photo => {
@@ -915,13 +1020,15 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
         let mut scan = if HAS_ALPHA && !qmeta.all_opaque {
             state
                 .palette
-                .scan_hybrid_quadrant::<true>(q, aos, stride_px, quads[q])
+                .scan_hybrid_quadrant::<true>(tier, q, aos, stride_px, quads[q])
         } else {
             state
                 .palette
-                .scan_hybrid_quadrant::<false>(q, aos, stride_px, quads[q])
+                .scan_hybrid_quadrant::<false>(tier, q, aos, stride_px, quads[q])
         };
-        if scan == HybridScan::Photo && tier.is_bimodal_text_safe(aos, stride_px, quads[q]) {
+        if scan == HybridScan::Photo
+            && palette::is_bimodal_text_safe(tier, aos, stride_px, quads[q])
+        {
             scan = HybridScan::TextSafeNoPalette;
         }
         scans[q] = scan;
@@ -930,9 +1037,9 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
 
     if text_safe_count == n_quads {
         TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
-            tier.filter_aos_zstd_leaf::<true>(aos, stride_px, rect, state)
+            filter_aos_zstd_leaf::<true>(tier, aos, stride_px, rect, state)
         } else {
-            tier.filter_aos_zstd_leaf::<false>(aos, stride_px, rect, state)
+            filter_aos_zstd_leaf::<false>(tier, aos, stride_px, rect, state)
         })
     } else if text_safe_count == 0 {
         TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
@@ -989,17 +1096,17 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                     },
                     HybridScan::TextSafeNoPalette => {
                         if HAS_ALPHA && !qmeta.all_opaque {
-                            tier.filter_aos_zstd_leaf::<true>(aos, stride_px, qrect, state)
+                            filter_aos_zstd_leaf::<true>(tier, aos, stride_px, qrect, state)
                         } else {
-                            tier.filter_aos_zstd_leaf::<false>(aos, stride_px, qrect, state)
+                            filter_aos_zstd_leaf::<false>(tier, aos, stride_px, qrect, state)
                         }
                     },
                     HybridScan::Photo => {
                         if (qrect.w as usize) < MIN_JPEG_DIM || (qrect.h as usize) < MIN_JPEG_DIM {
                             if HAS_ALPHA && !qmeta.all_opaque {
-                                tier.filter_aos_zstd_leaf::<true>(aos, stride_px, qrect, state)
+                                filter_aos_zstd_leaf::<true>(tier, aos, stride_px, qrect, state)
                             } else {
-                                tier.filter_aos_zstd_leaf::<false>(aos, stride_px, qrect, state)
+                                filter_aos_zstd_leaf::<false>(tier, aos, stride_px, qrect, state)
                             }
                         } else if HAS_ALPHA && !qmeta.all_opaque {
                             encode_jpeg_leaf::<true>(
@@ -1904,9 +2011,13 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                     // and each `tile_idx` is claimed once.
                     unsafe {
                         let meta = if has_alpha {
-                            tier.copy_and_scan_rect_to_shadow::<true>(data, shadow, stride, rect)
+                            phase_a::copy_and_scan_rect_to_shadow::<true>(
+                                tier, data, shadow, stride, rect,
+                            )
                         } else {
-                            tier.copy_and_scan_rect_to_shadow::<false>(data, shadow, stride, rect)
+                            phase_a::copy_and_scan_rect_to_shadow::<false>(
+                                tier, data, shadow, stride, rect,
+                            )
                         };
                         zero_shadow_row_padding(shadow, width_bytes, rect);
                         meta

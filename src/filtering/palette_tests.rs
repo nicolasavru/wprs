@@ -282,56 +282,58 @@ fn assert_scan_matches_oracle(
     }
 
     let n_px = rect.w as usize * rect.h as usize;
-    let scan = if track_alpha {
-        scratch.scan_hybrid_leaf::<true>(bp, stride_px, rect)
-    } else {
-        scratch.scan_hybrid_leaf::<false>(bp, stride_px, rect)
-    };
-    assert_eq!(scan.is_text_safe(), exp_text_safe);
-    match (scan, ref_pal) {
-        (HybridScan::Solid(px), Ok(1)) => {
-            assert_eq!(px, ref_scratch.palette[0].to_le_bytes());
-        },
-        (HybridScan::Palette { n_colors }, Ok(ref_n)) => {
-            assert_eq!(n_colors, ref_n);
-            assert_eq!(
-                scratch.palette[..n_colors],
-                ref_scratch.palette[..ref_n],
-                "palette table mismatch"
-            );
-            scratch.pack_indices_range(tier, 0, n_px, n_colors);
-            assert_eq!(
-                scratch.packed_indices(0, n_px, n_colors),
-                ref_scratch.packed_indices(0, n_px, ref_n),
-                "packed indices mismatch"
-            );
-        },
-        (HybridScan::TextSafeNoPalette, Err(_)) => assert!(exp_text_safe),
-        (HybridScan::Photo, Err(_)) => assert!(!exp_text_safe),
-        (got, expected) => panic!(
-            "scan_hybrid_leaf mismatch: got={got:?}, ref_pal={expected:?}, oracle_text_safe={exp_text_safe}"
-        ),
-    }
+    for tier in Tier::supported_tiers() {
+        let scan = if track_alpha {
+            scratch.scan_hybrid_leaf::<true>(tier, bp, stride_px, rect)
+        } else {
+            scratch.scan_hybrid_leaf::<false>(tier, bp, stride_px, rect)
+        };
+        assert_eq!(scan.is_text_safe(), exp_text_safe);
+        match (scan, ref_pal) {
+            (HybridScan::Solid(px), Ok(1)) => {
+                assert_eq!(px, ref_scratch.palette[0].to_le_bytes());
+            },
+            (HybridScan::Palette { n_colors }, Ok(ref_n)) => {
+                assert_eq!(n_colors, ref_n);
+                assert_eq!(
+                    scratch.palette[..n_colors],
+                    ref_scratch.palette[..ref_n],
+                    "palette table mismatch"
+                );
+                scratch.pack_indices_range(tier, 0, n_px, n_colors);
+                assert_eq!(
+                    scratch.packed_indices(0, n_px, n_colors),
+                    ref_scratch.packed_indices(0, n_px, ref_n),
+                    "packed indices mismatch"
+                );
+            },
+            (HybridScan::TextSafeNoPalette, Err(_)) => assert!(exp_text_safe),
+            (HybridScan::Photo, Err(_)) => assert!(!exp_text_safe),
+            (got, expected) => panic!(
+                "scan_hybrid_leaf mismatch ({tier:?}): got={got:?}, ref_pal={expected:?}, oracle_text_safe={exp_text_safe}"
+            ),
+        }
 
-    if n_px <= SUBTILE_PIXELS {
-        for q in 0..4 {
-            let qscan = if track_alpha {
-                scratch.scan_hybrid_quadrant::<true>(q, bp, stride_px, rect)
-            } else {
-                scratch.scan_hybrid_quadrant::<false>(q, bp, stride_px, rect)
-            };
-            assert_eq!(qscan, scan, "quadrant {q} scan differs from leaf scan");
-            if let HybridScan::Palette { n_colors } = qscan {
-                assert_eq!(
-                    scratch.quad_palette(q)[..n_colors],
-                    ref_scratch.palette[..n_colors]
-                );
-                let start = q * SUBTILE_PIXELS;
-                scratch.pack_indices_range(tier, start, n_px, n_colors);
-                assert_eq!(
-                    scratch.packed_indices(start, n_px, n_colors),
-                    ref_scratch.packed_indices(0, n_px, n_colors)
-                );
+        if n_px <= SUBTILE_PIXELS {
+            for q in 0..4 {
+                let qscan = if track_alpha {
+                    scratch.scan_hybrid_quadrant::<true>(tier, q, bp, stride_px, rect)
+                } else {
+                    scratch.scan_hybrid_quadrant::<false>(tier, q, bp, stride_px, rect)
+                };
+                assert_eq!(qscan, scan, "quadrant {q} scan differs from leaf scan");
+                if let HybridScan::Palette { n_colors } = qscan {
+                    assert_eq!(
+                        scratch.quad_palette(q)[..n_colors],
+                        ref_scratch.palette[..n_colors]
+                    );
+                    let start = q * SUBTILE_PIXELS;
+                    scratch.pack_indices_range(tier, start, n_px, n_colors);
+                    assert_eq!(
+                        scratch.packed_indices(start, n_px, n_colors),
+                        ref_scratch.packed_indices(0, n_px, n_colors)
+                    );
+                }
             }
         }
     }
@@ -340,6 +342,7 @@ fn assert_scan_matches_oracle(
 #[test]
 fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
     let mut scratch = PaletteScratch::new();
+    let tier = Tier::detect();
     let run = |scratch: &mut PaletteScratch, pixels: &[Vec4u8], w: u32, h: u32| -> bool {
         let r = TileRect { x: 0, y: 0, w, h };
         assert_scan_matches_oracle(scratch, pixels, w as usize, r, false);
@@ -347,7 +350,7 @@ fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
         let ptr = pixels.as_ptr();
         let bp = unsafe { BufferPointer::new(&ptr, pixels.len()) };
         scratch
-            .scan_hybrid_leaf::<false>(bp, w as usize, r)
+            .scan_hybrid_leaf::<false>(tier, bp, w as usize, r)
             .is_text_safe()
     };
     let unique_color = |i: usize| -> Vec4u8 {
@@ -481,7 +484,7 @@ fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
     let ptr = padded.as_ptr();
     let bp = unsafe { BufferPointer::new(&ptr, padded.len()) };
     assert_eq!(
-        scratch.scan_hybrid_leaf::<false>(bp, stride_px, rect),
+        scratch.scan_hybrid_leaf::<false>(tier, bp, stride_px, rect),
         HybridScan::Photo
     );
 
@@ -544,6 +547,7 @@ fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
 #[test]
 fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
     let mut scratch = PaletteScratch::new();
+    let tier = Tier::detect();
     let unique_color = |i: usize| -> Vec4u8 {
         Vec4u8(
             (i & 0xFF) as u8,
@@ -587,7 +591,7 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
             let bp = unsafe { BufferPointer::new(&p, buf.len()) };
             assert_eq!(
                 scratch
-                    .scan_hybrid_leaf::<false>(bp, sw, srect)
+                    .scan_hybrid_leaf::<false>(tier, bp, sw, srect)
                     .is_text_safe(),
                 expected,
                 "stripe col={col} cnt={cnt}"
@@ -627,7 +631,7 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
             let bp = unsafe { BufferPointer::new(&p, buf.len()) };
             assert_eq!(
                 scratch
-                    .scan_hybrid_leaf::<false>(bp, w, rect)
+                    .scan_hybrid_leaf::<false>(tier, bp, w, rect)
                     .is_text_safe(),
                 expected,
                 "single-lane merge col={col} cnt={cnt}"
@@ -669,7 +673,7 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
             let bp = unsafe { BufferPointer::new(&p, padded.len()) };
             assert_eq!(
                 scratch
-                    .scan_hybrid_leaf::<false>(bp, stride, rect)
+                    .scan_hybrid_leaf::<false>(tier, bp, stride, rect)
                     .is_text_safe(),
                 expected,
                 "tw={tw} th={th} cnt={cnt}"
@@ -730,7 +734,7 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
         let p = stale.as_ptr();
         let bp = unsafe { BufferPointer::new(&p, stale.len()) };
         assert_eq!(
-            scratch.scan_hybrid_leaf::<false>(bp, w, rect),
+            scratch.scan_hybrid_leaf::<false>(tier, bp, w, rect),
             HybridScan::Photo
         );
 
@@ -752,7 +756,9 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
             let p = tr.as_ptr();
             let bp = unsafe { BufferPointer::new(&p, tr.len()) };
             assert_eq!(
-                scratch.scan_hybrid_leaf::<true>(bp, w, rect).is_text_safe(),
+                scratch
+                    .scan_hybrid_leaf::<true>(tier, bp, w, rect)
+                    .is_text_safe(),
                 expected
             );
         }
@@ -779,7 +785,7 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
             let bp = unsafe { BufferPointer::new(&p, buf.len()) };
             assert_eq!(
                 scratch
-                    .scan_hybrid_leaf::<false>(bp, side, rect)
+                    .scan_hybrid_leaf::<false>(tier, bp, side, rect)
                     .is_text_safe(),
                 expected,
                 "side={side} cnt={cnt}"
@@ -964,15 +970,16 @@ fn test_color_table_epoch_wraparound_clears_stale_entries() {
 
     // 2. `scan_hybrid_leaf` across `u16::MAX -> 1` wraparound (both `TRACK_ALPHA` modes),
     //    plus `finish_translucent_rgb` triggering the wraparound internally.
+    let tier = Tier::detect();
     for track_alpha in [false, true] {
         let mut scratch = PaletteScratch::new();
         let tile_epoch1: Vec<Vec4u8> = (0..32).map(|i| if i % 2 == 0 { c0 } else { c1 }).collect();
         let p1 = tile_epoch1.as_ptr();
         let bp1 = unsafe { BufferPointer::new(&p1, tile_epoch1.len()) };
         let s1 = if track_alpha {
-            scratch.scan_hybrid_leaf::<true>(bp1, 16, rect)
+            scratch.scan_hybrid_leaf::<true>(tier, bp1, 16, rect)
         } else {
-            scratch.scan_hybrid_leaf::<false>(bp1, 16, rect)
+            scratch.scan_hybrid_leaf::<false>(tier, bp1, 16, rect)
         };
         assert_eq!(s1, HybridScan::Palette { n_colors: 2 });
         assert_eq!(scratch.table.cur_epoch, 1);
@@ -983,9 +990,9 @@ fn test_color_table_epoch_wraparound_clears_stale_entries() {
         let pw = tile_wrapped.as_ptr();
         let bpw = unsafe { BufferPointer::new(&pw, tile_wrapped.len()) };
         let sw = if track_alpha {
-            scratch.scan_hybrid_leaf::<true>(bpw, 16, rect)
+            scratch.scan_hybrid_leaf::<true>(tier, bpw, 16, rect)
         } else {
-            scratch.scan_hybrid_leaf::<false>(bpw, 16, rect)
+            scratch.scan_hybrid_leaf::<false>(tier, bpw, 16, rect)
         };
         assert_eq!(sw, HybridScan::Palette { n_colors: 2 });
         assert_eq!(scratch.table.cur_epoch, 1);
@@ -1002,7 +1009,7 @@ fn test_color_table_epoch_wraparound_clears_stale_entries() {
     let ps = seed_tile.as_ptr();
     let bps = unsafe { BufferPointer::new(&ps, seed_tile.len()) };
     assert_eq!(
-        scratch.scan_hybrid_leaf::<true>(bps, 16, rect),
+        scratch.scan_hybrid_leaf::<true>(tier, bps, 16, rect),
         HybridScan::Palette { n_colors: 2 }
     );
     assert_eq!(scratch.table.cur_epoch, 1);
@@ -1024,7 +1031,7 @@ fn test_color_table_epoch_wraparound_clears_stale_entries() {
     let pt = trans_257.as_ptr();
     let bpt = unsafe { BufferPointer::new(&pt, trans_257.len()) };
     assert_eq!(
-        scratch.scan_hybrid_leaf::<true>(bpt, 20, rect_t),
+        scratch.scan_hybrid_leaf::<true>(tier, bpt, 20, rect_t),
         HybridScan::TextSafeNoPalette
     );
     assert_eq!(scratch.table.cur_epoch, 1);
@@ -1118,10 +1125,11 @@ fn test_color_table_hash_collisions_and_slot_511_wraparound() {
         assert_scan_matches_oracle(&mut scratch, &ovf, 40, rect_ovf, has_alpha);
         let p = ovf.as_ptr();
         let bp = unsafe { BufferPointer::new(&p, ovf.len()) };
+        let tier = Tier::detect();
         let scan = if has_alpha {
-            scratch.scan_hybrid_leaf::<true>(bp, 40, rect_ovf)
+            scratch.scan_hybrid_leaf::<true>(tier, bp, 40, rect_ovf)
         } else {
-            scratch.scan_hybrid_leaf::<false>(bp, 40, rect_ovf)
+            scratch.scan_hybrid_leaf::<false>(tier, bp, 40, rect_ovf)
         };
         assert_eq!(scan, HybridScan::TextSafeNoPalette);
     }
@@ -1181,6 +1189,7 @@ fn test_two_color_alternating_and_run_drain_edge_cases() {
 #[test]
 fn test_palette_256_saturation_and_257_bailout_both_alpha_modes() {
     let mut scratch = PaletteScratch::new();
+    let tier = Tier::detect();
     let rect = TileRect {
         x: 0,
         y: 0,
@@ -1199,11 +1208,11 @@ fn test_palette_256_saturation_and_257_bailout_both_alpha_modes() {
     assert_eq!(scratch.try_encode_2d::<false>(bp, 16, rect), Ok(256));
     assert_eq!(scratch.try_encode_2d::<true>(bp, 16, rect), Ok(256));
     assert_eq!(
-        scratch.scan_hybrid_leaf::<false>(bp, 16, rect),
+        scratch.scan_hybrid_leaf::<false>(tier, bp, 16, rect),
         HybridScan::Palette { n_colors: 256 }
     );
     assert_eq!(
-        scratch.scan_hybrid_leaf::<true>(bp, 16, rect),
+        scratch.scan_hybrid_leaf::<true>(tier, bp, 16, rect),
         HybridScan::Palette { n_colors: 256 }
     );
 
@@ -1216,11 +1225,11 @@ fn test_palette_256_saturation_and_257_bailout_both_alpha_modes() {
     assert_eq!(scratch.try_encode_2d::<false>(bp, 16, rect), Err(19));
     assert_eq!(scratch.try_encode_2d::<true>(bp, 16, rect), Err(19));
     assert_eq!(
-        scratch.scan_hybrid_leaf::<false>(bp, 16, rect),
+        scratch.scan_hybrid_leaf::<false>(tier, bp, 16, rect),
         HybridScan::Photo
     );
     assert_eq!(
-        scratch.scan_hybrid_leaf::<true>(bp, 16, rect),
+        scratch.scan_hybrid_leaf::<true>(tier, bp, 16, rect),
         HybridScan::Photo
     );
 
@@ -1247,11 +1256,11 @@ fn test_palette_256_saturation_and_257_bailout_both_alpha_modes() {
     assert_eq!(scratch.try_encode_2d::<false>(bp, 16, rect), Ok(2));
     assert_eq!(scratch.try_encode_2d::<true>(bp, 16, rect), Err(17));
     assert_eq!(
-        scratch.scan_hybrid_leaf::<false>(bp, 16, rect),
+        scratch.scan_hybrid_leaf::<false>(tier, bp, 16, rect),
         HybridScan::Palette { n_colors: 2 }
     );
     assert_eq!(
-        scratch.scan_hybrid_leaf::<true>(bp, 16, rect),
+        scratch.scan_hybrid_leaf::<true>(tier, bp, 16, rect),
         HybridScan::TextSafeNoPalette
     );
 }
@@ -1317,7 +1326,7 @@ fn test_is_bimodal_text_safe_thresholds_and_scenarios() {
         );
         for tier in Tier::supported_tiers() {
             assert_eq!(
-                tier.is_bimodal_text_safe(bp, stride_px, rect),
+                is_bimodal_text_safe(tier, bp, stride_px, rect),
                 exp,
                 "tier {tier:?} mismatch on {label}"
             );

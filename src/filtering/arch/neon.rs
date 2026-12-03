@@ -54,7 +54,6 @@ use std::arch::aarch64::vdupq_laneq_u8;
 use std::arch::aarch64::vdupq_laneq_u32;
 use std::arch::aarch64::vdupq_n_u8;
 use std::arch::aarch64::vdupq_n_u32;
-use std::arch::aarch64::veorq_u8;
 use std::arch::aarch64::veorq_u32;
 use std::arch::aarch64::veorq_u64;
 use std::arch::aarch64::vextq_u8;
@@ -70,8 +69,6 @@ use std::arch::aarch64::vld3_u8;
 use std::arch::aarch64::vld3q_u8;
 use std::arch::aarch64::vld4_u8;
 use std::arch::aarch64::vld4q_u8;
-use std::arch::aarch64::vmaxq_u8;
-use std::arch::aarch64::vmaxvq_u8;
 use std::arch::aarch64::vmaxvq_u32;
 use std::arch::aarch64::vmull_high_u32;
 use std::arch::aarch64::vmull_u32;
@@ -106,19 +103,17 @@ use std::arch::aarch64::vuzp1q_u32;
 use std::arch::aarch64::vuzp2q_u32;
 use std::arch::aarch64::vzip1q_u8;
 use std::arch::aarch64::vzip1q_u16;
-use std::borrow::Cow;
 use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::AtomicUsize;
 
+use super::UnsafeWithRowKernel;
+use super::WithRowKernel;
+use super::simd_bytes;
+use super::simd_bytes::NeonBytes;
 use crate::buffer_pointer::BufferPointer;
-use crate::filtering::RowKernel;
-use crate::filtering::decode::DecodeCacheCtx;
-use crate::filtering::decode::FrameRows;
-use crate::filtering::decode::Step2HitCtx;
+use crate::filtering::AosKernel;
+use crate::filtering::PaletteKernel;
+use crate::filtering::RowDiffKernel;
 use crate::filtering::palette::BIMODAL_SHARP_MIN_DELTA;
 use crate::filtering::palette::BIMODAL_SMOOTH_MAX_DELTA;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
@@ -129,24 +124,7 @@ use crate::filtering::palette::decode_palette_4bpp_scalar;
 use crate::filtering::palette::decode_palette_8bpp_scalar;
 use crate::filtering::palette::pack_palette_indices_scalar;
 use crate::filtering::palette::scan_bimodal_row_scalar;
-use crate::filtering::palette::validate_palette_indices_scalar;
-use crate::filtering::phase_a::PhaseAQuadHashes;
-use crate::filtering::phase_a::PhaseASchedule;
-use crate::filtering::phase_a::ScanSubBand;
-use crate::filtering::phase_a::ShadowRows;
-use crate::filtering::tile_cache::SlotScans;
-use crate::filtering::tile_cache::SyncL1Slots;
-use crate::filtering::tile_cache::ValidatedCacheHit;
-use crate::filtering::tile_hash::RectScanMeta;
-use crate::filtering::tile_hash::XRGB_ALPHA_MASK_U32;
-use crate::prelude::*;
-use crate::serialization::framing::CompressedTile;
-use crate::serialization::framing::CopyRect;
-use crate::serialization::framing::LeafPayload;
-use crate::serialization::framing::TileRect;
 use crate::serialization::framing::packed_palette_indices_len;
-use crate::sharding_compression::CompressorWorkerState;
-use crate::sharding_compression::DecompressorWorkerState;
 use crate::vec4u8::Vec4u8;
 
 /// Table indices repeating pixel 3 (`bytes 9, 10, 11`) across all four 3-byte
@@ -167,9 +145,7 @@ fn abs_signed_u8(v: uint8x16_t) -> uint8x16_t {
 #[derive(Copy, Clone)]
 struct Kernel;
 
-impl RowKernel for Kernel {
-    const STREAM_ALIGN: usize = 1;
-
+impl AosKernel for Kernel {
     #[inline(always)]
     fn bgra_to_subgreen_bgr3<const HAS_ALPHA: bool>(
         self,
@@ -413,23 +389,8 @@ impl RowKernel for Kernel {
 
     #[inline(always)]
     fn row_up_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]) {
-        let len = src.len();
-        debug_assert_eq!(prev.len(), len);
-        debug_assert_eq!(dst.len(), len);
-        let lim = (len / 16) * 16;
-        // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
-        unsafe {
-            let mut i = 0usize;
-            while i < lim {
-                let d = vld1q_u8(src.as_ptr().add(i));
-                let u = vld1q_u8(prev.as_ptr().add(i));
-                vst1q_u8(dst.as_mut_ptr().add(i), vaddq_u8(d, u));
-                i += 16;
-            }
-        }
-        for j in lim..len {
-            dst[j] = src[j].wrapping_add(prev[j]);
-        }
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { simd_bytes::row_up_inverse::<NeonBytes>(src, prev, dst) };
     }
 
     #[inline(always)]
@@ -625,32 +586,6 @@ impl RowKernel for Kernel {
     }
 
     #[inline(always)]
-    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
-        let lim = (dst.len() / 4) * 4;
-        // SAFETY: `x + 4 <= dst.len()`, so `vst1q_u8` writes 16 bytes in bounds.
-        unsafe {
-            let word = u32::from_ne_bytes([pixel.0, pixel.1, pixel.2, pixel.3]);
-            let vec = vreinterpretq_u8_u32(vdupq_n_u32(word));
-            let base = dst.as_mut_ptr().cast::<u8>();
-            let mut x = 0usize;
-            while x < lim {
-                vst1q_u8(base.add(x * 4), vec);
-                x += 4;
-            }
-        }
-        dst[lim..].fill(MaybeUninit::new(pixel));
-    }
-
-    #[inline(always)]
-    unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
-        debug_assert_eq!(src.len(), dst.len());
-        // SAFETY: `src` and `dst` have equal lengths and cannot overlap.
-        unsafe {
-            ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<Vec4u8>(), src.len());
-        }
-    }
-
-    #[inline(always)]
     unsafe fn merge_bgrx_alpha_row<const STREAM: bool, const CONST_ALPHA: bool>(
         self,
         src: &[Vec4u8],
@@ -698,67 +633,20 @@ impl RowKernel for Kernel {
 
     #[inline(always)]
     fn is_constant_plane(self, data: &[u8]) -> Option<u8> {
-        let first = *data.first()?;
-        let lim = (data.len() / 16) * 16;
-        // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= data.len()`.
-        unsafe {
-            let target = vdupq_n_u8(first);
-            let mut i = 0usize;
-            while i < lim {
-                let v = vld1q_u8(data.as_ptr().add(i));
-                if vmaxvq_u8(veorq_u8(v, target)) != 0 {
-                    return None;
-                }
-                i += 16;
-            }
-        }
-        data[lim..].iter().all(|&b| b == first).then_some(first)
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { simd_bytes::is_constant_plane::<NeonBytes>(data) }
     }
 
     #[inline(always)]
     fn row_sub1_forward(self, src: &[u8], dst: &mut [u8]) {
-        let len = src.len();
-        debug_assert_eq!(dst.len(), len);
-        let lim = (len / 16) * 16;
-        // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
-        unsafe {
-            let mut prev = vdupq_n_u8(0);
-            let mut i = 0usize;
-            while i < lim {
-                let v = vld1q_u8(src.as_ptr().add(i));
-                let shifted = vextq_u8::<15>(prev, v);
-                vst1q_u8(dst.as_mut_ptr().add(i), vsubq_u8(v, shifted));
-                prev = v;
-                i += 16;
-            }
-        }
-        let mut p = if lim > 0 { src[lim - 1] } else { 0 };
-        for j in lim..len {
-            let cur = src[j];
-            dst[j] = cur.wrapping_sub(p);
-            p = cur;
-        }
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { simd_bytes::row_sub1_forward::<NeonBytes>(src, dst) };
     }
 
     #[inline(always)]
     fn row_up_forward(self, cur: &[u8], prev: &[u8], dst: &mut [u8]) {
-        let len = cur.len();
-        debug_assert_eq!(prev.len(), len);
-        debug_assert_eq!(dst.len(), len);
-        let lim = (len / 16) * 16;
-        // SAFETY: NEON is mandatory on AArch64 and `i + 16 <= len`.
-        unsafe {
-            let mut i = 0usize;
-            while i < lim {
-                let c = vld1q_u8(cur.as_ptr().add(i));
-                let u = vld1q_u8(prev.as_ptr().add(i));
-                vst1q_u8(dst.as_mut_ptr().add(i), vsubq_u8(c, u));
-                i += 16;
-            }
-        }
-        for j in lim..len {
-            dst[j] = cur[j].wrapping_sub(prev[j]);
-        }
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { simd_bytes::row_up_forward::<NeonBytes>(cur, prev, dst) };
     }
 
     #[inline(always)]
@@ -789,241 +677,13 @@ impl RowKernel for Kernel {
             dst[j] = acc;
         }
     }
+}
 
-    #[inline(always)]
-    fn diff_and_update_row<const HAS_ALPHA: bool>(
-        self,
-        src: BufferPointer<Vec4u8>,
-        shadow: &mut [Vec4u8],
-    ) -> Option<(usize, usize)> {
-        const LANE_WEIGHTS: [u32; 4] = [1, 2, 4, 8];
-        let n = src.len();
-        debug_assert_eq!(shadow.len(), n);
-        let src_p = src.ptr();
-        let dst_p = shadow.as_mut_ptr();
-        let lim16 = n & !15;
-        let lim4 = n & !3;
-        let mut first = usize::MAX;
-        let mut last_end = 0usize;
-        // SAFETY: NEON is mandatory on AArch64, `src_p` and `dst_p` are valid
-        // for `n` `Vec4u8`s and non-overlapping, and all offsets remain `< n`.
-        unsafe {
-            let rgb_mask = vreinterpretq_u8_u32(vdupq_n_u32(0x00FF_FFFF));
-            let weights = vld1q_u32(LANE_WEIGHTS.as_ptr());
-            let mut i = 0usize;
-
-            // 4-vector OR-screened scan (64 B = 16 px/iter). Keeps `s0..s3` in
-            // NEON registers so a mismatch commits those exact loads without
-            // ever re-reading `src_p` (TOCTOU-safe).
-            while i < lim16 {
-                let s0 = vld1q_u8(src_p.add(i).cast::<u8>());
-                let x0 = veorq_u8(s0, vld1q_u8(dst_p.add(i).cast::<u8>()));
-                let s1 = vld1q_u8(src_p.add(i + 4).cast::<u8>());
-                let x1 = veorq_u8(s1, vld1q_u8(dst_p.add(i + 4).cast::<u8>()));
-                let s2 = vld1q_u8(src_p.add(i + 8).cast::<u8>());
-                let x2 = veorq_u8(s2, vld1q_u8(dst_p.add(i + 8).cast::<u8>()));
-                let s3 = vld1q_u8(src_p.add(i + 12).cast::<u8>());
-                let x3 = veorq_u8(s3, vld1q_u8(dst_p.add(i + 12).cast::<u8>()));
-                let any = vorrq_u8(vorrq_u8(x0, x1), vorrq_u8(x2, x3));
-                let any_m = if HAS_ALPHA {
-                    any
-                } else {
-                    vandq_u8(any, rgb_mask)
-                };
-                if vmaxvq_u32(vreinterpretq_u32_u8(any_m)) != 0 {
-                    let m0 = vreinterpretq_u32_u8(if HAS_ALPHA {
-                        x0
-                    } else {
-                        vandq_u8(x0, rgb_mask)
-                    });
-                    let m1 = vreinterpretq_u32_u8(if HAS_ALPHA {
-                        x1
-                    } else {
-                        vandq_u8(x1, rgb_mask)
-                    });
-                    let m2 = vreinterpretq_u32_u8(if HAS_ALPHA {
-                        x2
-                    } else {
-                        vandq_u8(x2, rgb_mask)
-                    });
-                    let m3 = vreinterpretq_u32_u8(if HAS_ALPHA {
-                        x3
-                    } else {
-                        vandq_u8(x3, rgb_mask)
-                    });
-                    let b0 = vaddvq_u32(vandq_u32(vtstq_u32(m0, m0), weights));
-                    let b1 = vaddvq_u32(vandq_u32(vtstq_u32(m1, m1), weights));
-                    let b2 = vaddvq_u32(vandq_u32(vtstq_u32(m2, m2), weights));
-                    let b3 = vaddvq_u32(vandq_u32(vtstq_u32(m3, m3), weights));
-                    if b0 != 0 {
-                        vst1q_u8(dst_p.add(i).cast::<u8>(), s0);
-                    }
-                    if b1 != 0 {
-                        vst1q_u8(dst_p.add(i + 4).cast::<u8>(), s1);
-                    }
-                    if b2 != 0 {
-                        vst1q_u8(dst_p.add(i + 8).cast::<u8>(), s2);
-                    }
-                    if b3 != 0 {
-                        vst1q_u8(dst_p.add(i + 12).cast::<u8>(), s3);
-                    }
-                    let mask16 = b0 | (b1 << 4) | (b2 << 8) | (b3 << 12);
-                    debug_assert_ne!(mask16, 0);
-                    if first == usize::MAX {
-                        first = i + mask16.trailing_zeros() as usize;
-                    }
-                    last_end = i + (32 - mask16.leading_zeros() as usize);
-                }
-                i += 16;
-            }
-
-            while i < lim4 {
-                let s = vld1q_u8(src_p.add(i).cast::<u8>());
-                let d = vld1q_u8(dst_p.add(i).cast::<u8>());
-                let diff = veorq_u8(s, d);
-                let masked = if HAS_ALPHA {
-                    diff
-                } else {
-                    vandq_u8(diff, rgb_mask)
-                };
-                let m32 = vreinterpretq_u32_u8(masked);
-                if vmaxvq_u32(m32) != 0 {
-                    vst1q_u8(dst_p.add(i).cast::<u8>(), s);
-                    let lane_mask = vaddvq_u32(vandq_u32(vtstq_u32(m32, m32), weights));
-                    debug_assert_ne!(lane_mask, 0);
-                    if first == usize::MAX {
-                        first = i + lane_mask.trailing_zeros() as usize;
-                    }
-                    last_end = i + (32 - lane_mask.leading_zeros() as usize);
-                }
-                i += 4;
-            }
-            for j in lim4..n {
-                let s = src_p.add(j).read();
-                let d = dst_p.add(j).read();
-                let differs = if HAS_ALPHA {
-                    s != d
-                } else {
-                    s.0 != d.0 || s.1 != d.1 || s.2 != d.2
-                };
-                if differs {
-                    dst_p.add(j).write(s);
-                    if first == usize::MAX {
-                        first = j;
-                    }
-                    last_end = j + 1;
-                }
-            }
-        }
-        (first != usize::MAX).then_some((first, last_end))
-    }
-
-    #[inline(always)]
-    unsafe fn copy_and_scan_row<const HAS_ALPHA: bool>(
-        self,
-        src: *const u8,
-        dst: *mut u8,
-        n_px: usize,
-        first_word: u32,
-    ) -> (bool, bool) {
-        let lim = (n_px / 4) * 4;
-        // SAFETY: NEON is mandatory on AArch64; caller guarantees `src` readable
-        // and `dst` writable for `n_px * 4` bytes and non-overlapping.
-        unsafe {
-            let alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(XRGB_ALPHA_MASK_U32));
-            let first_vec = vreinterpretq_u8_u32(vdupq_n_u32(first_word));
-            let mut dacc = vdupq_n_u8(0);
-            let mut aand = vdupq_n_u8(0xFF);
-            let mut i = 0usize;
-            while i < lim {
-                let off = i * 4;
-                let r = vld1q_u8(src.add(off));
-                vst1q_u8(dst.add(off), r);
-                let m = if HAS_ALPHA {
-                    r
-                } else {
-                    vorrq_u8(r, alpha_mask)
-                };
-                dacc = vorrq_u8(dacc, veorq_u8(m, first_vec));
-                if HAS_ALPHA {
-                    aand = vandq_u8(aand, m);
-                }
-                i += 4;
-            }
-            let mut tail_diff = 0u32;
-            let mut tail_alpha = u32::MAX;
-            for j in lim..n_px {
-                let off = j * 4;
-                let raw = src.add(off).cast::<u32>().read_unaligned();
-                dst.add(off).cast::<u32>().write_unaligned(raw);
-                let canon = if HAS_ALPHA {
-                    raw
-                } else {
-                    raw | XRGB_ALPHA_MASK_U32
-                };
-                tail_diff |= canon ^ first_word;
-                if HAS_ALPHA {
-                    tail_alpha &= canon;
-                }
-            }
-            let solid = tail_diff == 0 && vmaxvq_u8(dacc) == 0;
-            let opaque = !HAS_ALPHA
-                || ((tail_alpha & XRGB_ALPHA_MASK_U32) == XRGB_ALPHA_MASK_U32
-                    && vmaxvq_u8(veorq_u8(vandq_u8(aand, alpha_mask), alpha_mask)) == 0);
-            (solid, opaque)
-        }
-    }
-
+impl PaletteKernel for Kernel {
     #[inline(always)]
     fn validate_palette_indices(self, n_colors: usize, packed: &[u8]) -> bool {
-        let len = packed.len();
-        // SAFETY: NEON is mandatory on AArch64 and all loads stay in `0..len`.
-        unsafe {
-            if n_colors == 3 {
-                let lim = (len / 16) * 16;
-                let mut acc = vdupq_n_u8(0);
-                let mut i = 0usize;
-                while i < lim {
-                    let v = vld1q_u8(packed.as_ptr().add(i));
-                    acc = vorrq_u8(acc, vandq_u8(v, vshrq_n_u8::<1>(v)));
-                    i += 16;
-                }
-                if vmaxvq_u8(vandq_u8(acc, vdupq_n_u8(0x55))) != 0 {
-                    return false;
-                }
-                validate_palette_indices_scalar(3, &packed[lim..])
-            } else if (5..16).contains(&n_colors) {
-                let lim = (len / 16) * 16;
-                let mask_0f = vdupq_n_u8(0x0F);
-                let mut max_lo = vdupq_n_u8(0);
-                let mut max_hi = vdupq_n_u8(0);
-                let mut i = 0usize;
-                while i < lim {
-                    let v = vld1q_u8(packed.as_ptr().add(i));
-                    max_lo = vmaxq_u8(max_lo, vandq_u8(v, mask_0f));
-                    max_hi = vmaxq_u8(max_hi, vshrq_n_u8::<4>(v));
-                    i += 16;
-                }
-                if vmaxvq_u8(vmaxq_u8(max_lo, max_hi)) >= n_colors as u8 {
-                    return false;
-                }
-                validate_palette_indices_scalar(n_colors, &packed[lim..])
-            } else if (17..MAX_PALETTE_COLORS).contains(&n_colors) {
-                let lim = (len / 16) * 16;
-                let mut max_v = vdupq_n_u8(0);
-                let mut i = 0usize;
-                while i < lim {
-                    max_v = vmaxq_u8(max_v, vld1q_u8(packed.as_ptr().add(i)));
-                    i += 16;
-                }
-                if vmaxvq_u8(max_v) >= n_colors as u8 {
-                    return false;
-                }
-                validate_palette_indices_scalar(n_colors, &packed[lim..])
-            } else {
-                true
-            }
-        }
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { simd_bytes::validate_palette_indices::<NeonBytes>(n_colors, packed) }
     }
 
     #[inline(always)]
@@ -1294,7 +954,110 @@ impl RowKernel for Kernel {
     }
 
     #[inline(always)]
+    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
+        if tw < 5 {
+            // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
+            return unsafe { scan_bimodal_row_scalar(row_ptr, tw) };
+        }
+        // SAFETY: NEON is mandatory on AArch64; `tw >= 5` guarantees every
+        // 4-pixel (`16 B`) load at `x - 1` and `x` (`1 <= x <= tw - 4`) stays
+        // strictly inside `[0..tw)`.
+        unsafe {
+            let mask_rgb = vreinterpretq_u8_u32(vdupq_n_u32(0x00FF_FFFF));
+            let v_smooth = vdupq_n_u8(BIMODAL_SMOOTH_MAX_DELTA);
+            let v_sharp_m1 = vdupq_n_u8(BIMODAL_SHARP_MIN_DELTA - 1);
+            let lane_bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+            let mut v_smooth_acc = vdupq_n_u32(0);
+
+            let mut sharp = 0usize;
+            let mut runs = 0usize;
+            let mut prev_sharp = 0u32;
+            let mut x = 1usize;
+
+            while x + 4 <= tw {
+                let a = vld1q_u8(row_ptr.add(x - 1).cast::<u8>());
+                let b = vld1q_u8(row_ptr.add(x).cast::<u8>());
+                let diff = vandq_u8(vabdq_u8(a, b), mask_rgb);
+                let sm_lane = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_smooth)));
+                v_smooth_acc = vsubq_u32(v_smooth_acc, sm_lane);
+                let not_sh = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_sharp_m1)));
+                let sh = vaddvq_u32(vandq_u32(not_sh, lane_bits)) ^ 0xF;
+                sharp += sh.count_ones() as usize;
+                runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+                prev_sharp = sh >> 3;
+                x += 4;
+            }
+
+            let mut smooth = vaddvq_u32(v_smooth_acc) as usize;
+
+            if x < tw {
+                let shift = 4 - (tw - x);
+                let a = vld1q_u8(row_ptr.add(tw - 5).cast::<u8>());
+                let b = vld1q_u8(row_ptr.add(tw - 4).cast::<u8>());
+                let diff = vandq_u8(vabdq_u8(a, b), mask_rgb);
+                let sm_lane = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_smooth)));
+                let sm = vaddvq_u32(vandq_u32(sm_lane, lane_bits)) >> shift;
+                let not_sh = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_sharp_m1)));
+                let sh = (vaddvq_u32(vandq_u32(not_sh, lane_bits)) ^ 0xF) >> shift;
+                smooth += sm.count_ones() as usize;
+                sharp += sh.count_ones() as usize;
+                runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
+            }
+
+            (smooth, sharp, runs)
+        }
+    }
+}
+
+impl RowDiffKernel for Kernel {
+    const STREAM_ALIGN: usize = 1;
+
+    #[inline(always)]
     fn fence_stream(self) {}
+
+    #[inline(always)]
+    unsafe fn splat_row<const STREAM: bool>(self, dst: &mut [MaybeUninit<Vec4u8>], pixel: Vec4u8) {
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { simd_bytes::splat_row::<NeonBytes, false>(dst, pixel) };
+    }
+
+    #[inline(always)]
+    unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]) {
+        assert_eq!(src.len(), dst.len());
+        // SAFETY: `src` and `dst` have equal lengths and cannot overlap.
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<Vec4u8>(), src.len());
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize) {
+        // SAFETY: Caller guarantees non-overlapping readable `src` and writable `dst`.
+        unsafe { ptr::copy_nonoverlapping(src, dst, len) };
+    }
+
+    #[inline(always)]
+    fn diff_and_update_row<const HAS_ALPHA: bool>(
+        self,
+        src: BufferPointer<Vec4u8>,
+        shadow: &mut [Vec4u8],
+    ) -> Option<(usize, usize)> {
+        // SAFETY: NEON is architecturally mandatory on AArch64.
+        unsafe { simd_bytes::diff_and_update_row::<NeonBytes, HAS_ALPHA>(src, shadow) }
+    }
+
+    #[inline(always)]
+    unsafe fn copy_and_scan_row<const HAS_ALPHA: bool>(
+        self,
+        src: *const u8,
+        dst: *mut u8,
+        n_px: usize,
+        first_word: u32,
+    ) -> (bool, bool) {
+        // SAFETY: NEON is architecturally mandatory on AArch64 and caller upholds
+        // `src`/`dst` non-overlapping bounds.
+        unsafe { simd_bytes::copy_and_scan_row::<NeonBytes, HAS_ALPHA>(src, dst, n_px, first_word) }
+    }
 
     #[inline(always)]
     unsafe fn probe_strip_activity<const HAS_ALPHA: bool>(
@@ -1454,68 +1217,6 @@ impl RowKernel for Kernel {
             if vmaxvq_u32(any_moved) != 0 { 3 } else { 0 }
         }
     }
-
-    #[inline(always)]
-    unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize) {
-        // SAFETY: Caller guarantees non-overlapping readable `src` and writable `dst`.
-        unsafe { ptr::copy_nonoverlapping(src, dst, len) };
-    }
-
-    #[inline(always)]
-    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize) {
-        debug_assert!(tw >= 2);
-        if tw < 5 {
-            // SAFETY: Caller guarantees `row_ptr` is valid for `tw >= 2` reads.
-            return unsafe { scan_bimodal_row_scalar(row_ptr, tw) };
-        }
-        // SAFETY: NEON is mandatory on AArch64; `tw >= 5` guarantees every
-        // 4-pixel (`16 B`) load at `x - 1` and `x` (`1 <= x <= tw - 4`) stays
-        // strictly inside `[0..tw)`.
-        unsafe {
-            let mask_rgb = vreinterpretq_u8_u32(vdupq_n_u32(0x00FF_FFFF));
-            let v_smooth = vdupq_n_u8(BIMODAL_SMOOTH_MAX_DELTA);
-            let v_sharp_m1 = vdupq_n_u8(BIMODAL_SHARP_MIN_DELTA - 1);
-            let lane_bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
-            let mut v_smooth_acc = vdupq_n_u32(0);
-
-            let mut sharp = 0usize;
-            let mut runs = 0usize;
-            let mut prev_sharp = 0u32;
-            let mut x = 1usize;
-
-            while x + 4 <= tw {
-                let a = vld1q_u8(row_ptr.add(x - 1).cast::<u8>());
-                let b = vld1q_u8(row_ptr.add(x).cast::<u8>());
-                let diff = vandq_u8(vabdq_u8(a, b), mask_rgb);
-                let sm_lane = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_smooth)));
-                v_smooth_acc = vsubq_u32(v_smooth_acc, sm_lane);
-                let not_sh = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_sharp_m1)));
-                let sh = vaddvq_u32(vandq_u32(not_sh, lane_bits)) ^ 0xF;
-                sharp += sh.count_ones() as usize;
-                runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
-                prev_sharp = sh >> 3;
-                x += 4;
-            }
-
-            let mut smooth = vaddvq_u32(v_smooth_acc) as usize;
-
-            if x < tw {
-                let shift = 4 - (tw - x);
-                let a = vld1q_u8(row_ptr.add(tw - 5).cast::<u8>());
-                let b = vld1q_u8(row_ptr.add(tw - 4).cast::<u8>());
-                let diff = vandq_u8(vabdq_u8(a, b), mask_rgb);
-                let sm_lane = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_smooth)));
-                let sm = vaddvq_u32(vandq_u32(sm_lane, lane_bits)) >> shift;
-                let not_sh = vceqzq_u32(vreinterpretq_u32_u8(vqsubq_u8(diff, v_sharp_m1)));
-                let sh = (vaddvq_u32(vandq_u32(not_sh, lane_bits)) ^ 0xF) >> shift;
-                smooth += sm.count_ones() as usize;
-                sharp += sh.count_ones() as usize;
-                runs += (sh & !((sh << 1) | prev_sharp)).count_ones() as usize;
-            }
-
-            (smooth, sharp, runs)
-        }
-    }
 }
 
 #[inline(always)]
@@ -1631,495 +1332,52 @@ impl Tier {
     }
 
     #[inline(always)]
-    pub(in crate::filtering) fn pack_palette_indices(
-        self,
-        indices: &[u8],
-        n_colors: usize,
-        packed: &mut [u8],
-    ) -> usize {
-        Kernel.pack_palette_indices(indices, n_colors, packed)
-    }
-
-    #[inline(always)]
-    pub(in crate::filtering) fn filter_aos_zstd_leaf<const HAS_ALPHA: bool>(
-        self,
-        aos: BufferPointer<Vec4u8>,
-        stride_px: usize,
-        rect: TileRect,
-        state: &mut CompressorWorkerState,
-    ) -> LeafPayload {
-        crate::filtering::encode::filter_aos_zstd_leaf_with::<Kernel, HAS_ALPHA>(
-            Kernel, aos, stride_px, rect, state,
-        )
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::encode::filter_alpha_from_bgra_with`] preconditions.
-    #[inline(always)]
-    pub(in crate::filtering) unsafe fn filter_alpha_from_bgra(
-        self,
-        src: *const Vec4u8,
-        stride_px: usize,
-        tw: usize,
-        th: usize,
-        alpha_rows: &mut Vec<u8>,
-        filt_alpha: &mut Vec<u8>,
-    ) -> Option<u8> {
-        // SAFETY: By this method's `# Safety` contract, the caller upholds
-        // every precondition of `crate::filtering::encode::filter_alpha_from_bgra_with`.
-        unsafe {
-            crate::filtering::encode::filter_alpha_from_bgra_with(
-                Kernel, src, stride_px, tw, th, alpha_rows, filt_alpha,
-            )
-        }
-    }
-
-    #[inline(never)]
-    pub(in crate::filtering) fn is_bimodal_text_safe(
-        self,
-        aos: BufferPointer<Vec4u8>,
-        stride_px: usize,
-        rect: TileRect,
-    ) -> bool {
-        crate::filtering::palette::is_bimodal_text_safe_with(Kernel, aos, stride_px, rect)
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::decode::unfilter_tiles_worker_with`] invariants.
-    #[inline(always)]
-    pub(in crate::filtering) unsafe fn unfilter_tiles_worker<'a, F>(
-        self,
-        has_alpha: bool,
-        tile_rects: &[TileRect],
-        frame: &FrameRows,
-        claimed: &[AtomicBool],
-        completed: &AtomicUsize,
-        first_err: &Mutex<Option<anyhow::Error>>,
-        cache_ctx: Option<&DecodeCacheCtx>,
-        next_tile: &F,
-        state: &mut DecompressorWorkerState,
-    ) where
-        F: Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
-    {
-        // SAFETY: Caller upholds validated-frame and disjoint-tile invariants.
-        unsafe {
-            if has_alpha {
-                crate::filtering::decode::unfilter_tiles_worker_with::<Kernel, true, F>(
-                    Kernel, self, tile_rects, frame, claimed, completed, first_err, cache_ctx,
-                    next_tile, state,
-                );
-            } else {
-                crate::filtering::decode::unfilter_tiles_worker_with::<Kernel, false, F>(
-                    Kernel, self, tile_rects, frame, claimed, completed, first_err, cache_ctx,
-                    next_tile, state,
-                );
-            }
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::decode::blit_hits_worker_with`] invariants.
-    #[inline(always)]
-    pub(in crate::filtering) unsafe fn blit_hits_worker(
-        self,
-        l1_slots: &SyncL1Slots,
-        hits: &[ValidatedCacheHit],
-        tile_rects: &[TileRect],
-        frame: &FrameRows,
-        next_hit: &AtomicUsize,
-    ) {
-        // SAFETY: Caller upholds validated-hit and disjoint-tile invariants.
-        unsafe {
-            crate::filtering::decode::blit_hits_worker_with(
-                Kernel, l1_slots, hits, tile_rects, frame, next_hit,
-            );
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::decode::resolve_hits_worker_with`] invariants.
-    #[inline(always)]
-    pub(in crate::filtering) unsafe fn resolve_hits_worker(
-        self,
-        has_alpha: bool,
-        ctx: &Step2HitCtx<'_>,
-        tile_rects: &[TileRect],
-        frame: &FrameRows,
-        next_job: &AtomicUsize,
-        first_err: &Mutex<Option<anyhow::Error>>,
-        state: &mut DecompressorWorkerState,
-    ) {
-        // SAFETY: Caller upholds Step-2 disjoint-slot and disjoint-tile invariants.
-        unsafe {
-            if has_alpha {
-                crate::filtering::decode::resolve_hits_worker_with::<Kernel, true>(
-                    Kernel, self, ctx, tile_rects, frame, next_job, first_err, state,
-                );
-            } else {
-                crate::filtering::decode::resolve_hits_worker_with::<Kernel, false>(
-                    Kernel, self, ctx, tile_rects, frame, next_job, first_err, state,
-                );
-            }
-        }
-    }
-
-    #[inline(always)]
     pub(in crate::filtering) const fn stream_align(self) -> usize {
-        1
+        Kernel::STREAM_ALIGN
     }
 
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::decode::unfilter_aos_zstd_rows_with`] invariants.
-    #[inline(never)]
-    pub(in crate::filtering) unsafe fn unfilter_aos_zstd_rows<
-        const STREAM: bool,
-        const CONST_ALPHA: bool,
-    >(
-        self,
-        predictors: &[u8],
-        filt_bgr: &[u8],
-        alpha_filt: &[u8],
-        const_alpha: u8,
-        frame: &FrameRows,
-        x0: usize,
-        y0: usize,
-        tw: usize,
-        th: usize,
-        dec_row_a: &mut [u8],
-        dec_row_b: &mut [u8],
-        alpha_row_a: &mut [u8],
-        alpha_row_b: &mut [u8],
-    ) {
-        // SAFETY: Caller upholds validated-frame and disjoint-rect invariants;
-        // `Kernel::STREAM_ALIGN == 1` never issues streaming stores.
-        unsafe {
-            crate::filtering::decode::unfilter_aos_zstd_rows_with::<Kernel, false, CONST_ALPHA>(
-                Kernel,
-                predictors,
-                filt_bgr,
-                alpha_filt,
-                const_alpha,
-                frame,
-                x0,
-                y0,
-                tw,
-                th,
-                dec_row_a,
-                dec_row_b,
-                alpha_row_a,
-                alpha_row_b,
-            );
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::decode::decode_jpeg_alpha_rows_with`] invariants.
-    #[inline(never)]
-    pub(in crate::filtering) unsafe fn decode_jpeg_alpha_rows<
-        const STREAM: bool,
-        const CONST_ALPHA: bool,
-    >(
-        self,
-        a_filt: &[u8],
-        const_alpha: u8,
-        jpeg_rows: &[Vec4u8],
-        frame: &FrameRows,
-        x0: usize,
-        y0: usize,
-        tw: usize,
-        th: usize,
-        alpha_row_a: &mut Vec<u8>,
-        alpha_row_b: &mut Vec<u8>,
-    ) {
-        // SAFETY: Caller upholds validated-frame and disjoint-rect invariants;
-        // `Kernel::STREAM_ALIGN == 1` never issues streaming stores.
-        unsafe {
-            crate::filtering::decode::decode_jpeg_alpha_rows_with::<Kernel, false, CONST_ALPHA>(
-                Kernel,
-                a_filt,
-                const_alpha,
-                jpeg_rows,
-                frame,
-                x0,
-                y0,
-                tw,
-                th,
-                alpha_row_a,
-                alpha_row_b,
-            );
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::decode::decode_jpeg_alpha_rows_in_place_with`] invariants.
-    #[inline(never)]
-    pub(in crate::filtering) unsafe fn decode_jpeg_alpha_rows_in_place<const CONST_ALPHA: bool>(
-        self,
-        a_filt: &[u8],
-        const_alpha: u8,
-        frame: &FrameRows,
-        x0: usize,
-        y0: usize,
-        tw: usize,
-        th: usize,
-        alpha_row_a: &mut Vec<u8>,
-        alpha_row_b: &mut Vec<u8>,
-    ) {
-        // SAFETY: Caller upholds validated-frame, initialized-BGRX, and disjoint-rect invariants.
-        unsafe {
-            crate::filtering::decode::decode_jpeg_alpha_rows_in_place_with::<Kernel, CONST_ALPHA>(
-                Kernel,
-                a_filt,
-                const_alpha,
-                frame,
-                x0,
-                y0,
-                tw,
-                th,
-                alpha_row_a,
-                alpha_row_b,
-            );
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with`] invariants.
     #[inline(always)]
-    pub(in crate::filtering) unsafe fn copy_and_scan_rect_to_shadow<const HAS_ALPHA: bool>(
-        self,
-        src: BufferPointer<u8>,
-        shadow: &ShadowRows,
-        stride: usize,
-        rect: TileRect,
-    ) -> RectScanMeta {
-        // SAFETY: Caller upholds disjoint-rect shadow invariants.
-        unsafe {
-            crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with::<Kernel, HAS_ALPHA>(
-                Kernel, src, shadow, stride, rect,
-            )
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::phase_a::diff_and_update_worker_with`] invariants.
-    #[inline(always)]
-    pub(in crate::filtering) unsafe fn diff_and_update_worker(
-        self,
-        has_alpha: bool,
-        data: BufferPointer<u8>,
-        aos: BufferPointer<Vec4u8>,
-        shadow: &ShadowRows,
-        width: usize,
-        stride: usize,
-        stride_px: usize,
-        n_qx: usize,
-        sub_bands: &[ScanSubBand],
-        dirty_slots: &[AtomicU32],
-        slot_scans: Option<&SlotScans>,
-        cache_non_empty: bool,
-        quad_hashes: Option<&PhaseAQuadHashes>,
-        schedule: &PhaseASchedule<'_>,
-        worker_idx: usize,
-    ) {
-        // SAFETY: Caller upholds disjoint-band shadow invariants.
-        unsafe {
-            if has_alpha {
-                crate::filtering::phase_a::diff_and_update_worker_with::<Kernel, true>(
-                    Kernel,
-                    data,
-                    aos,
-                    shadow,
-                    width,
-                    stride,
-                    stride_px,
-                    n_qx,
-                    sub_bands,
-                    dirty_slots,
-                    slot_scans,
-                    cache_non_empty,
-                    quad_hashes,
-                    schedule,
-                    worker_idx,
-                );
-            } else {
-                crate::filtering::phase_a::diff_and_update_worker_with::<Kernel, false>(
-                    Kernel,
-                    data,
-                    aos,
-                    shadow,
-                    width,
-                    stride,
-                    stride_px,
-                    n_qx,
-                    sub_bands,
-                    dirty_slots,
-                    slot_scans,
-                    cache_non_empty,
-                    quad_hashes,
-                    schedule,
-                    worker_idx,
-                );
-            }
-        }
+    pub(in crate::filtering) fn dispatch<V: WithRowKernel>(self, visitor: V) -> V::Output {
+        visitor.call(Kernel)
     }
 
     #[inline(never)]
-    pub(in crate::filtering) unsafe fn diff_and_update_scroll_worker(
+    pub(in crate::filtering) fn dispatch_out_of_line<V: WithRowKernel>(
         self,
-        has_alpha: bool,
-        data: BufferPointer<u8>,
-        aos: BufferPointer<Vec4u8>,
-        shadow: &ShadowRows,
-        width: usize,
-        stride: usize,
-        stride_px: usize,
-        n_qx: usize,
-        sub_bands: &[ScanSubBand],
-        sr: CopyRect,
-        dirty_slots: &[AtomicU32],
-        slot_scans: Option<&SlotScans>,
-        cache_non_empty: bool,
-        next_sub: &AtomicUsize,
-    ) {
-        // SAFETY: Caller upholds disjoint-band and scroll-band shadow invariants.
-        unsafe {
-            if has_alpha {
-                crate::filtering::phase_a::diff_and_update_scroll_worker_with::<Kernel, true>(
-                    Kernel,
-                    data,
-                    aos,
-                    shadow,
-                    width,
-                    stride,
-                    stride_px,
-                    n_qx,
-                    sub_bands,
-                    sr,
-                    dirty_slots,
-                    slot_scans,
-                    cache_non_empty,
-                    next_sub,
-                );
-            } else {
-                crate::filtering::phase_a::diff_and_update_scroll_worker_with::<Kernel, false>(
-                    Kernel,
-                    data,
-                    aos,
-                    shadow,
-                    width,
-                    stride,
-                    stride_px,
-                    n_qx,
-                    sub_bands,
-                    sr,
-                    dirty_slots,
-                    slot_scans,
-                    cache_non_empty,
-                    next_sub,
-                );
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(in crate::filtering) unsafe fn diff_and_update_strip<const HAS_ALPHA: bool>(
-        self,
-        aos: BufferPointer<Vec4u8>,
-        shadow: &ShadowRows,
-        stride_px: usize,
-        rect: TileRect,
-    ) -> bool {
-        // SAFETY: Caller upholds disjoint-rect shadow invariants.
-        unsafe {
-            crate::filtering::phase_a::diff_and_update_strip_with::<Kernel, HAS_ALPHA>(
-                Kernel, aos, shadow, stride_px, rect,
-            )
-        }
-    }
-
-    #[cfg(test)]
-    pub(in crate::filtering) unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(
-        self,
-        data: BufferPointer<u8>,
-        aos: BufferPointer<Vec4u8>,
-        shadow: &ShadowRows,
-        width: usize,
-        stride: usize,
-        y0: usize,
-        y1: usize,
-        dirty_slots: &[AtomicU32],
-    ) {
-        let ctx = crate::filtering::phase_a::ActiveRowBandCtx {
-            data,
-            aos,
-            shadow,
-            width,
-            stride,
-            y0,
-            y1,
-            slot_base: 0,
-            dirty_slots,
-            slot_scans: None,
-            cache_non_empty: false,
-        };
-        // SAFETY: Caller upholds disjoint-row shadow invariants.
-        unsafe {
-            crate::filtering::phase_a::diff_and_update_row_band_2d_with::<Kernel, HAS_ALPHA>(
-                Kernel, &ctx,
-            );
-        }
+        visitor: V,
+    ) -> V::Output {
+        visitor.call(Kernel)
     }
 
     /// # Safety
-    /// Caller must uphold [`crate::filtering::scroll::detect_copy_rects_in_band_with`] invariants.
-    #[inline(never)]
-    pub(in crate::filtering) unsafe fn detect_copy_rects_in_band<const HAS_ALPHA: bool>(
-        self,
-        aos: BufferPointer<Vec4u8>,
-        prev: &[Vec4u8],
-        width: usize,
-        stride_px: usize,
-        band_y0: usize,
-        band_y1: usize,
-        hints: &crate::filtering::scroll::FrameHints,
-        out: &mut Vec<CopyRect>,
-    ) -> crate::filtering::scroll::BandActivityMasks {
-        // SAFETY: Caller upholds band and buffer bounds invariants.
-        unsafe {
-            crate::filtering::scroll::detect_copy_rects_in_band_with::<Kernel, HAS_ALPHA>(
-                Kernel, aos, prev, width, stride_px, band_y0, band_y1, hints, out,
-            )
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::scroll::copy_strided_rows_stream_with`] invariants.
+    /// Caller must uphold all safety preconditions required by `V::call`.
     #[inline(always)]
-    pub(in crate::filtering) unsafe fn copy_strided_rows_stream(
+    pub(in crate::filtering) unsafe fn dispatch_unsafe<V: UnsafeWithRowKernel>(
         self,
-        src: *const u8,
-        dst: *mut u8,
-        rows: usize,
-        row_len: usize,
-        step: isize,
-        pf_src: bool,
-    ) {
-        // SAFETY: Caller upholds disjoint-row and buffer bounds invariants.
-        unsafe {
-            crate::filtering::scroll::copy_strided_rows_temporal(
-                src, dst, rows, row_len, step, pf_src,
-            );
-        }
+        visitor: V,
+    ) -> V::Output {
+        // SAFETY: Caller upholds all safety preconditions required by `V::call`.
+        unsafe { visitor.call(Kernel) }
+    }
+
+    /// # Safety
+    /// Caller must uphold all safety preconditions required by `V::call`.
+    #[inline(never)]
+    pub(in crate::filtering) unsafe fn dispatch_unsafe_out_of_line<V: UnsafeWithRowKernel>(
+        self,
+        visitor: V,
+    ) -> V::Output {
+        // SAFETY: Caller upholds all safety preconditions required by `V::call`.
+        unsafe { visitor.call(Kernel) }
     }
 
     #[cfg(test)]
     pub(in crate::filtering) fn supported_tiers() -> Vec<Self> {
         vec![Self]
     }
-}
 
-#[cfg(test)]
-pub(in crate::filtering) fn verify_all_supported_kernels() -> Vec<Tier> {
-    crate::filtering::tests::verify_kernel_matches_scalar(Kernel, "neon");
-    vec![Tier]
+    #[cfg(test)]
+    pub(in crate::filtering) const fn label(self) -> &'static str {
+        "neon"
+    }
 }

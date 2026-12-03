@@ -23,77 +23,19 @@
 //!   statically with AVX-512. Runtime feature detection caches CPUID in a
 //!   relaxed `AtomicU8` after the first call. Each SIMD kernel is a private
 //!   zero-sized capability token constructed exclusively inside runtime-verified
-//!   `#[target_feature]` outer tile/strip/worker wrappers so every `RowKernel`
-//!   method inlines directly into the loop with zero per-row calls and zero ISA
-//!   leakage into baseline code.
+//!   `#[target_feature]` dispatch trampolines (`WithRowKernel` /
+//!   `UnsafeWithRowKernel`) so every `RowKernel` method inlines directly into
+//!   the loop with zero per-row calls and zero ISA leakage into baseline code.
 //! - `aarch64` (non-Miri): AArch64 NEON backend in `neon`.
 //! - Fallback / Miri: portable scalar backend in `scalar`.
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-use std::borrow::Cow;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use std::sync::Mutex;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use std::sync::atomic::AtomicBool;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use std::sync::atomic::AtomicU32;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use std::sync::atomic::AtomicUsize;
-
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::buffer_pointer::BufferPointer;
-#[cfg(all(
-    target_arch = "x86_64",
-    not(miri),
-    not(target_feature = "ssse3"),
-    not(target_feature = "avx2"),
-    not(all(
-        target_feature = "avx512bw",
-        target_feature = "avx512vl",
-        target_feature = "avx512vbmi",
-    )),
-))]
+use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::decode::DecodeCacheCtx;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::decode::FrameRows;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::decode::Step2HitCtx;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::phase_a::PhaseAQuadHashes;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::phase_a::PhaseASchedule;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::phase_a::ScanSubBand;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::phase_a::ShadowRows;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::tile_cache::SlotScans;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::tile_cache::SyncL1Slots;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::tile_cache::ValidatedCacheHit;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::filtering::tile_hash::RectScanMeta;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::prelude::*;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::serialization::framing::CompressedTile;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::serialization::framing::CopyRect;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::serialization::framing::LeafPayload;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::serialization::framing::TileRect;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::sharding_compression::CompressorWorkerState;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::sharding_compression::DecompressorWorkerState;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use crate::vec4u8::Vec4u8;
 
 mod scalar;
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+mod simd_bytes;
 
 #[cfg(any(
     test,
@@ -112,19 +54,33 @@ mod scalar;
 pub(crate) use scalar::ScalarKernel;
 #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(super) use scalar::Tier;
-#[cfg(all(
-    test,
-    any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))),
-))]
-pub(super) use scalar::verify_all_supported_kernels;
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 mod neon;
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 pub(super) use neon::Tier;
-#[cfg(all(test, target_arch = "aarch64", not(miri)))]
-pub(super) use neon::verify_all_supported_kernels;
+
+/// Visitor executed inside a verified architecture tier's `#[target_feature]`
+/// context with that tier's zero-sized [`RowKernel`] token.
+pub(crate) trait WithRowKernel {
+    type Output;
+
+    fn call<K: RowKernel>(self, kernel: K) -> Self::Output;
+}
+
+/// Unsafe visitor executed inside a verified architecture tier's
+/// `#[target_feature]` context when `call` carries caller-upheld memory safety
+/// preconditions.
+pub(crate) trait UnsafeWithRowKernel {
+    type Output;
+
+    /// # Safety
+    /// Callers of [`Tier::dispatch_unsafe`] and
+    /// [`Tier::dispatch_unsafe_out_of_line`] must uphold all memory-safety
+    /// preconditions required by `Self::call`.
+    unsafe fn call<K: RowKernel>(self, kernel: K) -> Self::Output;
+}
 
 /// Compiled x86_64 SIMD execution tier, pruned to tiers at or above the
 /// compile-time baseline target features.
@@ -239,9 +195,9 @@ mod detect {
 /// row strictly contiguously from `x = 0..width` (zero 512 B prefetcher holes),
 /// executing `CopyAndAbsorb` in-place on `bbox.full` quadrants and absorbing
 /// `!bbox.full` active quadrants directly from the L1d-hot 512 B `shadow` chunk
-/// just scanned by `diff_and_update_row_impl`, with VEX `vaesenc` (zero
-/// `vzeroupper` transitions on AVX2/AVX-512) and a `copy_and_absorb` fast exit
-/// once `full_count == n_qx`.
+/// just scanned by `diff_and_update_row`, with VEX `vaesenc` (zero `vzeroupper`
+/// transitions on AVX2/AVX-512) and a `copy_and_absorb` fast exit once
+/// `full_count == n_qx`.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 macro_rules! impl_finish_active_row_band_aes {
     ($base_feat:literal, $aes_feat:literal) => {
@@ -397,9 +353,11 @@ macro_rules! impl_finish_active_row_band_aes {
                 let row_off = y * stride;
                 // SAFETY: `[y0, y1)` bounds validated above; `shadow` is exclusively owned.
                 let src_row_base = unsafe { src_base.add(row_off) };
+                // SAFETY: `[y0, y1)` bounds validated above; `shadow` is exclusively owned.
                 let sh_row_base = unsafe { ctx.shadow.base.add(row_off) };
                 let (_, row_after) = ctx.aos.split_at(y * stride_px);
                 let (mut rem_aos, _) = row_after.split_at(width);
+                // SAFETY: `sh_row_base` is valid for `width` exclusively owned `Vec4u8` pixels.
                 let dst_row =
                     unsafe { slice::from_raw_parts_mut(sh_row_base.cast::<Vec4u8>(), width) };
 
@@ -437,7 +395,11 @@ macro_rules! impl_finish_active_row_band_aes {
                         let mut dirty = false;
                         // SAFETY: Caller guarantees this tier's SIMD feature is enabled.
                         if let Some((fx, lx)) =
-                            unsafe { diff_and_update_row_impl::<HAS_ALPHA>(src_chunk, dst_chunk) }
+                            crate::filtering::RowDiffKernel::diff_and_update_row::<HAS_ALPHA>(
+                                unsafe { Kernel::new_unchecked() },
+                                src_chunk,
+                                dst_chunk,
+                            )
                         {
                             dirty = true;
                             let max_crop_area = (cw * ch * CROP_MAX_AREA_PCT) / 100;
@@ -640,7 +602,7 @@ macro_rules! impl_finish_active_row_band_aes {
             let y1 = ctx.y1;
             let ch = y1 - y0;
             let n_qx = ctx.dirty_slots.len();
-            debug_assert_eq!(prev_hashes.len(), n_qx);
+            assert_eq!(prev_hashes.len(), n_qx);
             if width == 0 || ch == 0 {
                 return true;
             }
@@ -783,538 +745,90 @@ mod avx2;
 mod ssse3;
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-macro_rules! define_tier_wrappers {
+macro_rules! define_tier_dispatch {
     (
-        mod_name: $wrapper_mod:ident,
+        dispatch: $dispatch_fn:ident,
+        dispatch_ool: $dispatch_ool_fn:ident,
+        dispatch_unsafe: $dispatch_unsafe_fn:ident,
+        dispatch_unsafe_ool: $dispatch_unsafe_ool_fn:ident,
         tier_mod: $tier_mod:ident,
         feature: $feat:literal,
-        tier: $tier_variant:expr,
-        label: $label:literal,
     ) => {
-        mod $wrapper_mod {
-            use std::borrow::Cow;
-            use std::sync::Mutex;
-            use std::sync::atomic::AtomicBool;
-            use std::sync::atomic::AtomicU32;
-            use std::sync::atomic::AtomicUsize;
+        #[inline]
+        #[target_feature(enable = $feat)]
+        unsafe fn $dispatch_fn<V: WithRowKernel>(visitor: V) -> V::Output {
+            // SAFETY: Caller verified `$feat` CPU support via `X86Tier`.
+            let kernel = unsafe { $tier_mod::Kernel::new_unchecked() };
+            visitor.call(kernel)
+        }
 
-            use super::X86Tier;
-            use crate::buffer_pointer::BufferPointer;
-            use crate::filtering::RowKernel;
-            use crate::filtering::decode::DecodeCacheCtx;
-            use crate::filtering::decode::FrameRows;
-            use crate::filtering::decode::Step2HitCtx;
-            use crate::filtering::phase_a::PhaseAQuadHashes;
-            use crate::filtering::phase_a::PhaseASchedule;
-            use crate::filtering::phase_a::ScanSubBand;
-            use crate::filtering::phase_a::ShadowRows;
-            use crate::filtering::tile_cache::SlotScans;
-            use crate::filtering::tile_cache::SyncL1Slots;
-            use crate::filtering::tile_cache::ValidatedCacheHit;
-            use crate::filtering::tile_hash::RectScanMeta;
-            use crate::prelude::*;
-            use crate::serialization::framing::CompressedTile;
-            use crate::serialization::framing::CopyRect;
-            use crate::serialization::framing::LeafPayload;
-            use crate::serialization::framing::TileRect;
-            use crate::sharding_compression::CompressorWorkerState;
-            use crate::sharding_compression::DecompressorWorkerState;
-            use crate::vec4u8::Vec4u8;
+        #[inline(never)]
+        #[target_feature(enable = $feat)]
+        unsafe fn $dispatch_ool_fn<V: WithRowKernel>(visitor: V) -> V::Output {
+            // SAFETY: Caller verified `$feat` CPU support via `X86Tier`.
+            let kernel = unsafe { $tier_mod::Kernel::new_unchecked() };
+            visitor.call(kernel)
+        }
 
-            #[target_feature(enable = $feat)]
-            #[inline]
-            pub(super) unsafe fn pack_palette_indices(
-                indices: &[u8],
-                n_colors: usize,
-                packed: &mut [u8],
-            ) -> usize {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`.
-                let kernel = unsafe { super::$tier_mod::Kernel::new_unchecked() };
-                kernel.pack_palette_indices(indices, n_colors, packed)
-            }
+        #[inline]
+        #[target_feature(enable = $feat)]
+        unsafe fn $dispatch_unsafe_fn<V: UnsafeWithRowKernel>(visitor: V) -> V::Output {
+            // SAFETY: Caller verified `$feat` CPU support via `X86Tier` and
+            // upholds all safety preconditions required by `V::call`.
+            unsafe { visitor.call($tier_mod::Kernel::new_unchecked()) }
+        }
 
-            #[target_feature(enable = $feat)]
-            #[inline]
-            pub(super) unsafe fn filter_aos_zstd_leaf<const HAS_ALPHA: bool>(
-                aos: BufferPointer<Vec4u8>,
-                stride_px: usize,
-                rect: TileRect,
-                state: &mut CompressorWorkerState,
-            ) -> LeafPayload {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`.
-                let kernel = unsafe { super::$tier_mod::Kernel::new_unchecked() };
-                crate::filtering::encode::filter_aos_zstd_leaf_with::<
-                    super::$tier_mod::Kernel,
-                    HAS_ALPHA,
-                >(kernel, aos, stride_px, rect, state)
-            }
-
-            /// # Safety
-            /// Caller must have verified `$feat` CPU support via
-            /// `X86Tier::detect()` and uphold
-            /// [`crate::filtering::encode::filter_alpha_from_bgra_with`] preconditions.
-            #[target_feature(enable = $feat)]
-            #[inline]
-            pub(super) unsafe fn filter_alpha_from_bgra(
-                src: *const Vec4u8,
-                stride_px: usize,
-                tw: usize,
-                th: usize,
-                alpha_rows: &mut Vec<u8>,
-                filt_alpha: &mut Vec<u8>,
-            ) -> Option<u8> {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`.
-                let kernel = unsafe { super::$tier_mod::Kernel::new_unchecked() };
-                // SAFETY: By this function's `# Safety` contract, the caller
-                // upholds every precondition of `filter_alpha_from_bgra_with`.
-                unsafe {
-                    crate::filtering::encode::filter_alpha_from_bgra_with(
-                        kernel, src, stride_px, tw, th, alpha_rows, filt_alpha,
-                    )
-                }
-            }
-
-            #[target_feature(enable = $feat)]
-            #[inline(never)]
-            pub(super) unsafe fn is_bimodal_text_safe(
-                aos: BufferPointer<Vec4u8>,
-                stride_px: usize,
-                rect: TileRect,
-            ) -> bool {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`.
-                let kernel = unsafe { super::$tier_mod::Kernel::new_unchecked() };
-                crate::filtering::palette::is_bimodal_text_safe_with(kernel, aos, stride_px, rect)
-            }
-
-            #[target_feature(enable = $feat)]
-            #[inline]
-            pub(super) unsafe fn unfilter_tiles_worker<'a, const HAS_ALPHA: bool, F>(
-                tile_rects: &[TileRect],
-                frame: &FrameRows,
-                claimed: &[AtomicBool],
-                completed: &AtomicUsize,
-                first_err: &Mutex<Option<anyhow::Error>>,
-                cache_ctx: Option<&DecodeCacheCtx>,
-                next_tile: &F,
-                state: &mut DecompressorWorkerState,
-            ) where
-                F: Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
-            {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`
-                // and upheld validated-frame/disjoint-tile invariants.
-                unsafe {
-                    let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::decode::unfilter_tiles_worker_with::<
-                        super::$tier_mod::Kernel,
-                        HAS_ALPHA,
-                        F,
-                    >(
-                        kernel,
-                        $tier_variant,
-                        tile_rects,
-                        frame,
-                        claimed,
-                        completed,
-                        first_err,
-                        cache_ctx,
-                        next_tile,
-                        state,
-                    );
-                }
-            }
-
-            #[target_feature(enable = $feat)]
-            #[inline]
-            pub(super) unsafe fn blit_hits_worker(
-                l1_slots: &SyncL1Slots,
-                hits: &[ValidatedCacheHit],
-                tile_rects: &[TileRect],
-                frame: &FrameRows,
-                next_hit: &AtomicUsize,
-            ) {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`
-                // and upheld validated-hit and disjoint-tile invariants.
-                unsafe {
-                    let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::decode::blit_hits_worker_with(
-                        kernel, l1_slots, hits, tile_rects, frame, next_hit,
-                    );
-                }
-            }
-
-            #[target_feature(enable = $feat)]
-            #[inline]
-            pub(super) unsafe fn resolve_hits_worker<const HAS_ALPHA: bool>(
-                ctx: &Step2HitCtx<'_>,
-                tile_rects: &[TileRect],
-                frame: &FrameRows,
-                next_job: &AtomicUsize,
-                first_err: &Mutex<Option<anyhow::Error>>,
-                state: &mut DecompressorWorkerState,
-            ) {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`
-                // and upheld Step-2 disjoint-slot and disjoint-tile invariants.
-                unsafe {
-                    let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::decode::resolve_hits_worker_with::<
-                        super::$tier_mod::Kernel,
-                        HAS_ALPHA,
-                    >(
-                        kernel,
-                        $tier_variant,
-                        ctx,
-                        tile_rects,
-                        frame,
-                        next_job,
-                        first_err,
-                        state,
-                    );
-                }
-            }
-
-            #[target_feature(enable = $feat)]
-            #[inline(never)]
-            pub(super) unsafe fn unfilter_aos_zstd_rows<
-                const STREAM: bool,
-                const CONST_ALPHA: bool,
-            >(
-                predictors: &[u8],
-                filt_bgr: &[u8],
-                alpha_filt: &[u8],
-                const_alpha: u8,
-                frame: &FrameRows,
-                x0: usize,
-                y0: usize,
-                tw: usize,
-                th: usize,
-                dec_row_a: &mut [u8],
-                dec_row_b: &mut [u8],
-                alpha_row_a: &mut [u8],
-                alpha_row_b: &mut [u8],
-            ) {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`
-                // and upheld validated-frame/disjoint-rect/alignment invariants.
-                unsafe {
-                    let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::decode::unfilter_aos_zstd_rows_with::<
-                        super::$tier_mod::Kernel,
-                        STREAM,
-                        CONST_ALPHA,
-                    >(
-                        kernel,
-                        predictors,
-                        filt_bgr,
-                        alpha_filt,
-                        const_alpha,
-                        frame,
-                        x0,
-                        y0,
-                        tw,
-                        th,
-                        dec_row_a,
-                        dec_row_b,
-                        alpha_row_a,
-                        alpha_row_b,
-                    );
-                }
-            }
-
-            #[target_feature(enable = $feat)]
-            #[inline(never)]
-            pub(super) unsafe fn decode_jpeg_alpha_rows<
-                const STREAM: bool,
-                const CONST_ALPHA: bool,
-            >(
-                a_filt: &[u8],
-                const_alpha: u8,
-                jpeg_rows: &[Vec4u8],
-                frame: &FrameRows,
-                x0: usize,
-                y0: usize,
-                tw: usize,
-                th: usize,
-                alpha_row_a: &mut Vec<u8>,
-                alpha_row_b: &mut Vec<u8>,
-            ) {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`
-                // and upheld validated-frame/disjoint-rect/alignment invariants.
-                unsafe {
-                    let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::decode::decode_jpeg_alpha_rows_with::<
-                        super::$tier_mod::Kernel,
-                        STREAM,
-                        CONST_ALPHA,
-                    >(
-                        kernel,
-                        a_filt,
-                        const_alpha,
-                        jpeg_rows,
-                        frame,
-                        x0,
-                        y0,
-                        tw,
-                        th,
-                        alpha_row_a,
-                        alpha_row_b,
-                    );
-                }
-            }
-
-            #[target_feature(enable = $feat)]
-            #[inline(never)]
-            pub(super) unsafe fn decode_jpeg_alpha_rows_in_place<const CONST_ALPHA: bool>(
-                a_filt: &[u8],
-                const_alpha: u8,
-                frame: &FrameRows,
-                x0: usize,
-                y0: usize,
-                tw: usize,
-                th: usize,
-                alpha_row_a: &mut Vec<u8>,
-                alpha_row_b: &mut Vec<u8>,
-            ) {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`
-                // and upheld validated-frame/initialized-BGRX/disjoint-rect invariants.
-                unsafe {
-                    let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::decode::decode_jpeg_alpha_rows_in_place_with::<
-                        super::$tier_mod::Kernel,
-                        CONST_ALPHA,
-                    >(
-                        kernel,
-                        a_filt,
-                        const_alpha,
-                        frame,
-                        x0,
-                        y0,
-                        tw,
-                        th,
-                        alpha_row_a,
-                        alpha_row_b,
-                    );
-                }
-            }
-
-            #[target_feature(enable = $feat)]
-            #[inline]
-            pub(super) unsafe fn copy_and_scan_rect_to_shadow<const HAS_ALPHA: bool>(
-                src: BufferPointer<u8>,
-                shadow: &ShadowRows,
-                stride: usize,
-                rect: TileRect,
-            ) -> RectScanMeta {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`
-                // and upheld disjoint-rect shadow invariants.
-                unsafe {
-                    let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with::<
-                        super::$tier_mod::Kernel,
-                        HAS_ALPHA,
-                    >(kernel, src, shadow, stride, rect)
-                }
-            }
-
-            #[target_feature(enable = $feat)]
-            #[inline]
-            pub(super) unsafe fn diff_and_update_worker<const HAS_ALPHA: bool>(
-                data: BufferPointer<u8>,
-                aos: BufferPointer<Vec4u8>,
-                shadow: &ShadowRows,
-                width: usize,
-                stride: usize,
-                stride_px: usize,
-                n_qx: usize,
-                sub_bands: &[ScanSubBand],
-                dirty_slots: &[AtomicU32],
-                slot_scans: Option<&SlotScans>,
-                cache_non_empty: bool,
-                quad_hashes: Option<&PhaseAQuadHashes>,
-                schedule: &PhaseASchedule<'_>,
-                worker_idx: usize,
-            ) {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`
-                // and upheld disjoint-band shadow invariants.
-                unsafe {
-                    let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::phase_a::diff_and_update_worker_with::<
-                        super::$tier_mod::Kernel,
-                        HAS_ALPHA,
-                    >(
-                        kernel,
-                        data,
-                        aos,
-                        shadow,
-                        width,
-                        stride,
-                        stride_px,
-                        n_qx,
-                        sub_bands,
-                        dirty_slots,
-                        slot_scans,
-                        cache_non_empty,
-                        quad_hashes,
-                        schedule,
-                        worker_idx,
-                    );
-                }
-            }
-
-            #[target_feature(enable = $feat)]
-            #[inline]
-            pub(super) unsafe fn diff_and_update_scroll_worker<const HAS_ALPHA: bool>(
-                data: BufferPointer<u8>,
-                aos: BufferPointer<Vec4u8>,
-                shadow: &ShadowRows,
-                width: usize,
-                stride: usize,
-                stride_px: usize,
-                n_qx: usize,
-                sub_bands: &[ScanSubBand],
-                sr: CopyRect,
-                dirty_slots: &[AtomicU32],
-                slot_scans: Option<&SlotScans>,
-                cache_non_empty: bool,
-                next_sub: &AtomicUsize,
-            ) {
-                // SAFETY: Caller verified CPU feature support via `X86Tier::detect()`
-                // and upheld disjoint-band and scroll-band shadow invariants.
-                unsafe {
-                    let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::phase_a::diff_and_update_scroll_worker_with::<
-                        super::$tier_mod::Kernel,
-                        HAS_ALPHA,
-                    >(
-                        kernel,
-                        data,
-                        aos,
-                        shadow,
-                        width,
-                        stride,
-                        stride_px,
-                        n_qx,
-                        sub_bands,
-                        sr,
-                        dirty_slots,
-                        slot_scans,
-                        cache_non_empty,
-                        next_sub,
-                    );
-                }
-            }
-
-            #[cfg(test)]
-            #[target_feature(enable = $feat)]
-            pub(super) unsafe fn diff_and_update_strip<const HAS_ALPHA: bool>(
-                aos: BufferPointer<Vec4u8>,
-                shadow: &ShadowRows,
-                stride_px: usize,
-                rect: TileRect,
-            ) -> bool {
-                // SAFETY: Caller verified CPU feature support and disjoint-rect invariants.
-                unsafe {
-                    let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::phase_a::diff_and_update_strip_with::<
-                        super::$tier_mod::Kernel,
-                        HAS_ALPHA,
-                    >(kernel, aos, shadow, stride_px, rect)
-                }
-            }
-
-            #[cfg(test)]
-            #[target_feature(enable = $feat)]
-            pub(super) unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(
-                data: BufferPointer<u8>,
-                aos: BufferPointer<Vec4u8>,
-                shadow: &ShadowRows,
-                width: usize,
-                stride: usize,
-                y0: usize,
-                y1: usize,
-                dirty_slots: &[AtomicU32],
-            ) {
-                let ctx = crate::filtering::phase_a::ActiveRowBandCtx {
-                    data,
-                    aos,
-                    shadow,
-                    width,
-                    stride,
-                    y0,
-                    y1,
-                    slot_base: 0,
-                    dirty_slots,
-                    slot_scans: None,
-                    cache_non_empty: false,
-                };
-                // SAFETY: Caller verified CPU feature support and disjoint-row invariants.
-                unsafe {
-                    let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::RowKernel::diff_and_update_row_band_2d::<HAS_ALPHA>(
-                        kernel, &ctx,
-                    );
-                }
-            }
-
-            #[target_feature(enable = $feat)]
-            #[inline(never)]
-            pub(super) unsafe fn detect_copy_rects_in_band<const HAS_ALPHA: bool>(
-                aos: BufferPointer<Vec4u8>,
-                prev: &[Vec4u8],
-                width: usize,
-                stride_px: usize,
-                band_y0: usize,
-                band_y1: usize,
-                hints: &crate::filtering::scroll::FrameHints,
-                out: &mut Vec<CopyRect>,
-            ) -> crate::filtering::scroll::BandActivityMasks {
-                // SAFETY: Caller verified CPU feature support and band bounds invariants.
-                unsafe {
-                    let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::scroll::detect_copy_rects_in_band_with::<
-                        super::$tier_mod::Kernel,
-                        HAS_ALPHA,
-                    >(
-                        kernel, aos, prev, width, stride_px, band_y0, band_y1, hints, out,
-                    )
-                }
-            }
-
-            #[target_feature(enable = $feat)]
-            #[inline(never)]
-            pub(super) unsafe fn copy_strided_rows_stream<const PREFETCH_SRC: bool>(
-                src: *const u8,
-                dst: *mut u8,
-                rows: usize,
-                row_len: usize,
-                step: isize,
-            ) {
-                // SAFETY: Caller verified CPU feature support and disjoint-row bounds.
-                unsafe {
-                    let kernel = super::$tier_mod::Kernel::new_unchecked();
-                    crate::filtering::scroll::copy_strided_rows_stream_with::<
-                        super::$tier_mod::Kernel,
-                        PREFETCH_SRC,
-                    >(kernel, src, dst, rows, row_len, step);
-                }
-            }
-
-            #[cfg(test)]
-            #[target_feature(enable = $feat)]
-            pub(super) unsafe fn verify_kernel() {
-                // SAFETY: Caller verified CPU feature support before invoking test.
-                let kernel = unsafe { super::$tier_mod::Kernel::new_unchecked() };
-                crate::filtering::tests::verify_kernel_matches_scalar(kernel, $label);
-            }
+        #[inline(never)]
+        #[target_feature(enable = $feat)]
+        unsafe fn $dispatch_unsafe_ool_fn<V: UnsafeWithRowKernel>(visitor: V) -> V::Output {
+            // SAFETY: Caller verified `$feat` CPU support via `X86Tier` and
+            // upholds all safety preconditions required by `V::call`.
+            unsafe { visitor.call($tier_mod::Kernel::new_unchecked()) }
         }
     };
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(miri),
+    not(target_feature = "ssse3"),
+    not(target_feature = "avx2"),
+    not(all(
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vbmi",
+    )),
+))]
+#[inline(never)]
+fn dispatch_scalar_out_of_line<V: WithRowKernel>(visitor: V) -> V::Output {
+    visitor.call(ScalarKernel)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(miri),
+    not(target_feature = "ssse3"),
+    not(target_feature = "avx2"),
+    not(all(
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vbmi",
+    )),
+))]
+#[inline(never)]
+unsafe fn dispatch_unsafe_scalar_out_of_line<V: UnsafeWithRowKernel>(visitor: V) -> V::Output {
+    // SAFETY: Caller upholds all safety preconditions required by `V::call`.
+    unsafe { visitor.call(ScalarKernel) }
+}
+
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-define_tier_wrappers! {
-    mod_name: dispatch_avx512,
+define_tier_dispatch! {
+    dispatch: dispatch_avx512,
+    dispatch_ool: dispatch_avx512_out_of_line,
+    dispatch_unsafe: dispatch_unsafe_avx512,
+    dispatch_unsafe_ool: dispatch_unsafe_avx512_out_of_line,
     tier_mod: avx512,
     feature: "avx512bw,avx512vl,avx512vbmi",
-    tier: X86Tier::Avx512,
-    label: "avx512",
 }
 
 #[cfg(all(
@@ -1326,12 +840,13 @@ define_tier_wrappers! {
         target_feature = "avx512vbmi",
     )),
 ))]
-define_tier_wrappers! {
-    mod_name: dispatch_avx2,
+define_tier_dispatch! {
+    dispatch: dispatch_avx2,
+    dispatch_ool: dispatch_avx2_out_of_line,
+    dispatch_unsafe: dispatch_unsafe_avx2,
+    dispatch_unsafe_ool: dispatch_unsafe_avx2_out_of_line,
     tier_mod: avx2,
     feature: "avx2",
-    tier: X86Tier::Avx2,
-    label: "avx2",
 }
 
 #[cfg(all(
@@ -1344,12 +859,13 @@ define_tier_wrappers! {
         target_feature = "avx512vbmi",
     )),
 ))]
-define_tier_wrappers! {
-    mod_name: dispatch_ssse3,
+define_tier_dispatch! {
+    dispatch: dispatch_ssse3,
+    dispatch_ool: dispatch_ssse3_out_of_line,
+    dispatch_unsafe: dispatch_unsafe_ssse3,
+    dispatch_unsafe_ool: dispatch_unsafe_ssse3_out_of_line,
     tier_mod: ssse3,
     feature: "ssse3",
-    tier: X86Tier::Ssse3,
-    label: "ssse3",
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -1370,502 +886,6 @@ impl X86Tier {
     }
 
     #[inline(always)]
-    pub(super) fn filter_aos_zstd_leaf<const HAS_ALPHA: bool>(
-        self,
-        aos: BufferPointer<Vec4u8>,
-        stride_px: usize,
-        rect: TileRect,
-        state: &mut CompressorWorkerState,
-    ) -> LeafPayload {
-        match self {
-            #[cfg(all(
-                not(target_feature = "ssse3"),
-                not(target_feature = "avx2"),
-                not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )),
-            ))]
-            Self::Scalar => crate::filtering::encode::filter_aos_zstd_leaf_with::<
-                ScalarKernel,
-                HAS_ALPHA,
-            >(ScalarKernel, aos, stride_px, rect, state),
-            #[cfg(all(
-                not(target_feature = "avx2"),
-                not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )),
-            ))]
-            // SAFETY: `X86Tier::Ssse3` is produced only after verifying `ssse3`.
-            Self::Ssse3 => unsafe {
-                dispatch_ssse3::filter_aos_zstd_leaf::<HAS_ALPHA>(aos, stride_px, rect, state)
-            },
-            #[cfg(not(all(
-                target_feature = "avx512bw",
-                target_feature = "avx512vl",
-                target_feature = "avx512vbmi",
-            )))]
-            // SAFETY: `X86Tier::Avx2` is produced only after verifying `avx2`.
-            Self::Avx2 => unsafe {
-                dispatch_avx2::filter_aos_zstd_leaf::<HAS_ALPHA>(aos, stride_px, rect, state)
-            },
-            // SAFETY: `X86Tier::Avx512` is produced only after verifying
-            // `avx512bw + avx512vl + avx512vbmi`.
-            Self::Avx512 => unsafe {
-                dispatch_avx512::filter_aos_zstd_leaf::<HAS_ALPHA>(aos, stride_px, rect, state)
-            },
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn pack_palette_indices(
-        self,
-        indices: &[u8],
-        n_colors: usize,
-        packed: &mut [u8],
-    ) -> usize {
-        match self {
-            #[cfg(all(
-                not(target_feature = "ssse3"),
-                not(target_feature = "avx2"),
-                not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )),
-            ))]
-            Self::Scalar => ScalarKernel.pack_palette_indices(indices, n_colors, packed),
-            #[cfg(all(
-                not(target_feature = "avx2"),
-                not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )),
-            ))]
-            // SAFETY: `X86Tier::Ssse3` is produced only after verifying `ssse3`.
-            Self::Ssse3 => unsafe {
-                dispatch_ssse3::pack_palette_indices(indices, n_colors, packed)
-            },
-            #[cfg(not(all(
-                target_feature = "avx512bw",
-                target_feature = "avx512vl",
-                target_feature = "avx512vbmi",
-            )))]
-            // SAFETY: `X86Tier::Avx2` is produced only after verifying `avx2`.
-            Self::Avx2 => unsafe { dispatch_avx2::pack_palette_indices(indices, n_colors, packed) },
-            // SAFETY: `X86Tier::Avx512` is produced only after verifying
-            // `avx512bw + avx512vl + avx512vbmi`.
-            Self::Avx512 => unsafe {
-                dispatch_avx512::pack_palette_indices(indices, n_colors, packed)
-            },
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::encode::filter_alpha_from_bgra_with`] preconditions.
-    #[inline(always)]
-    pub(super) unsafe fn filter_alpha_from_bgra(
-        self,
-        src: *const Vec4u8,
-        stride_px: usize,
-        tw: usize,
-        th: usize,
-        alpha_rows: &mut Vec<u8>,
-        filt_alpha: &mut Vec<u8>,
-    ) -> Option<u8> {
-        match self {
-            #[cfg(all(
-                not(target_feature = "ssse3"),
-                not(target_feature = "avx2"),
-                not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )),
-            ))]
-            // SAFETY: By this method's `# Safety` contract, the caller upholds
-            // every precondition of `crate::filtering::encode::filter_alpha_from_bgra_with`.
-            Self::Scalar => unsafe {
-                crate::filtering::encode::filter_alpha_from_bgra_with(
-                    ScalarKernel,
-                    src,
-                    stride_px,
-                    tw,
-                    th,
-                    alpha_rows,
-                    filt_alpha,
-                )
-            },
-            #[cfg(all(
-                not(target_feature = "avx2"),
-                not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )),
-            ))]
-            // SAFETY: `X86Tier::Ssse3` is produced only after verifying `ssse3`,
-            // and this method's `# Safety` contract passes through the
-            // `filter_alpha_from_bgra_with` preconditions.
-            Self::Ssse3 => unsafe {
-                dispatch_ssse3::filter_alpha_from_bgra(
-                    src, stride_px, tw, th, alpha_rows, filt_alpha,
-                )
-            },
-            #[cfg(not(all(
-                target_feature = "avx512bw",
-                target_feature = "avx512vl",
-                target_feature = "avx512vbmi",
-            )))]
-            // SAFETY: `X86Tier::Avx2` is produced only after verifying `avx2`,
-            // and this method's `# Safety` contract passes through the
-            // `filter_alpha_from_bgra_with` preconditions.
-            Self::Avx2 => unsafe {
-                dispatch_avx2::filter_alpha_from_bgra(
-                    src, stride_px, tw, th, alpha_rows, filt_alpha,
-                )
-            },
-            // SAFETY: `X86Tier::Avx512` is produced only after verifying
-            // `avx512bw + avx512vl + avx512vbmi`, and this method's `# Safety`
-            // contract passes through the `filter_alpha_from_bgra_with`
-            // preconditions.
-            Self::Avx512 => unsafe {
-                dispatch_avx512::filter_alpha_from_bgra(
-                    src, stride_px, tw, th, alpha_rows, filt_alpha,
-                )
-            },
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn is_bimodal_text_safe(
-        self,
-        aos: BufferPointer<Vec4u8>,
-        stride_px: usize,
-        rect: TileRect,
-    ) -> bool {
-        match self {
-            #[cfg(all(
-                not(target_feature = "ssse3"),
-                not(target_feature = "avx2"),
-                not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )),
-            ))]
-            Self::Scalar => crate::filtering::palette::is_bimodal_text_safe_with(
-                ScalarKernel,
-                aos,
-                stride_px,
-                rect,
-            ),
-            #[cfg(all(
-                not(target_feature = "avx2"),
-                not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )),
-            ))]
-            // SAFETY: `X86Tier::Ssse3` is produced only after verifying `ssse3`.
-            Self::Ssse3 => unsafe { dispatch_ssse3::is_bimodal_text_safe(aos, stride_px, rect) },
-            #[cfg(not(all(
-                target_feature = "avx512bw",
-                target_feature = "avx512vl",
-                target_feature = "avx512vbmi",
-            )))]
-            // SAFETY: `X86Tier::Avx2` is produced only after verifying `avx2`.
-            Self::Avx2 => unsafe { dispatch_avx2::is_bimodal_text_safe(aos, stride_px, rect) },
-            // SAFETY: `X86Tier::Avx512` is produced only after verifying
-            // `avx512bw + avx512vl + avx512vbmi`.
-            Self::Avx512 => unsafe { dispatch_avx512::is_bimodal_text_safe(aos, stride_px, rect) },
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::decode::unfilter_tiles_worker_with`] invariants.
-    #[inline(always)]
-    pub(super) unsafe fn unfilter_tiles_worker<'a, F>(
-        self,
-        has_alpha: bool,
-        tile_rects: &[TileRect],
-        frame: &FrameRows,
-        claimed: &[AtomicBool],
-        completed: &AtomicUsize,
-        first_err: &Mutex<Option<anyhow::Error>>,
-        cache_ctx: Option<&DecodeCacheCtx>,
-        next_tile: &F,
-        state: &mut DecompressorWorkerState,
-    ) where
-        F: Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
-    {
-        // SAFETY: Each arm's tier witness verifies required CPU features, and
-        // caller upholds validated-frame/disjoint-tile invariants.
-        unsafe {
-            match self {
-                #[cfg(all(
-                    not(target_feature = "ssse3"),
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Scalar => {
-                    if has_alpha {
-                        crate::filtering::decode::unfilter_tiles_worker_with::<ScalarKernel, true, F>(
-                            ScalarKernel,
-                            self,
-                            tile_rects,
-                            frame,
-                            claimed,
-                            completed,
-                            first_err,
-                            cache_ctx,
-                            next_tile,
-                            state,
-                        );
-                    } else {
-                        crate::filtering::decode::unfilter_tiles_worker_with::<
-                            ScalarKernel,
-                            false,
-                            F,
-                        >(
-                            ScalarKernel,
-                            self,
-                            tile_rects,
-                            frame,
-                            claimed,
-                            completed,
-                            first_err,
-                            cache_ctx,
-                            next_tile,
-                            state,
-                        );
-                    }
-                },
-                #[cfg(all(
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Ssse3 => {
-                    if has_alpha {
-                        dispatch_ssse3::unfilter_tiles_worker::<true, F>(
-                            tile_rects, frame, claimed, completed, first_err, cache_ctx, next_tile,
-                            state,
-                        );
-                    } else {
-                        dispatch_ssse3::unfilter_tiles_worker::<false, F>(
-                            tile_rects, frame, claimed, completed, first_err, cache_ctx, next_tile,
-                            state,
-                        );
-                    }
-                },
-                #[cfg(not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )))]
-                Self::Avx2 => {
-                    if has_alpha {
-                        dispatch_avx2::unfilter_tiles_worker::<true, F>(
-                            tile_rects, frame, claimed, completed, first_err, cache_ctx, next_tile,
-                            state,
-                        );
-                    } else {
-                        dispatch_avx2::unfilter_tiles_worker::<false, F>(
-                            tile_rects, frame, claimed, completed, first_err, cache_ctx, next_tile,
-                            state,
-                        );
-                    }
-                },
-                Self::Avx512 => {
-                    if has_alpha {
-                        dispatch_avx512::unfilter_tiles_worker::<true, F>(
-                            tile_rects, frame, claimed, completed, first_err, cache_ctx, next_tile,
-                            state,
-                        );
-                    } else {
-                        dispatch_avx512::unfilter_tiles_worker::<false, F>(
-                            tile_rects, frame, claimed, completed, first_err, cache_ctx, next_tile,
-                            state,
-                        );
-                    }
-                },
-            }
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::decode::blit_hits_worker_with`] invariants.
-    #[inline(always)]
-    pub(super) unsafe fn blit_hits_worker(
-        self,
-        l1_slots: &SyncL1Slots,
-        hits: &[ValidatedCacheHit],
-        tile_rects: &[TileRect],
-        frame: &FrameRows,
-        next_hit: &AtomicUsize,
-    ) {
-        // SAFETY: Each arm's tier witness verifies required CPU features, and
-        // caller upholds validated-hit and disjoint-tile invariants.
-        unsafe {
-            match self {
-                #[cfg(all(
-                    not(target_feature = "ssse3"),
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Scalar => crate::filtering::decode::blit_hits_worker_with(
-                    ScalarKernel,
-                    l1_slots,
-                    hits,
-                    tile_rects,
-                    frame,
-                    next_hit,
-                ),
-                #[cfg(all(
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Ssse3 => {
-                    dispatch_ssse3::blit_hits_worker(l1_slots, hits, tile_rects, frame, next_hit);
-                },
-                #[cfg(not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )))]
-                Self::Avx2 => {
-                    dispatch_avx2::blit_hits_worker(l1_slots, hits, tile_rects, frame, next_hit);
-                },
-                Self::Avx512 => {
-                    dispatch_avx512::blit_hits_worker(l1_slots, hits, tile_rects, frame, next_hit);
-                },
-            }
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::decode::resolve_hits_worker_with`] invariants.
-    #[inline(always)]
-    pub(super) unsafe fn resolve_hits_worker(
-        self,
-        has_alpha: bool,
-        ctx: &Step2HitCtx<'_>,
-        tile_rects: &[TileRect],
-        frame: &FrameRows,
-        next_job: &AtomicUsize,
-        first_err: &Mutex<Option<anyhow::Error>>,
-        state: &mut DecompressorWorkerState,
-    ) {
-        // SAFETY: Each arm's tier witness verifies required CPU features, and
-        // caller upholds Step-2 disjoint-slot and disjoint-tile invariants.
-        unsafe {
-            match self {
-                #[cfg(all(
-                    not(target_feature = "ssse3"),
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Scalar => {
-                    if has_alpha {
-                        crate::filtering::decode::resolve_hits_worker_with::<ScalarKernel, true>(
-                            ScalarKernel,
-                            self,
-                            ctx,
-                            tile_rects,
-                            frame,
-                            next_job,
-                            first_err,
-                            state,
-                        );
-                    } else {
-                        crate::filtering::decode::resolve_hits_worker_with::<ScalarKernel, false>(
-                            ScalarKernel,
-                            self,
-                            ctx,
-                            tile_rects,
-                            frame,
-                            next_job,
-                            first_err,
-                            state,
-                        );
-                    }
-                },
-                #[cfg(all(
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Ssse3 => {
-                    if has_alpha {
-                        dispatch_ssse3::resolve_hits_worker::<true>(
-                            ctx, tile_rects, frame, next_job, first_err, state,
-                        );
-                    } else {
-                        dispatch_ssse3::resolve_hits_worker::<false>(
-                            ctx, tile_rects, frame, next_job, first_err, state,
-                        );
-                    }
-                },
-                #[cfg(not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )))]
-                Self::Avx2 => {
-                    if has_alpha {
-                        dispatch_avx2::resolve_hits_worker::<true>(
-                            ctx, tile_rects, frame, next_job, first_err, state,
-                        );
-                    } else {
-                        dispatch_avx2::resolve_hits_worker::<false>(
-                            ctx, tile_rects, frame, next_job, first_err, state,
-                        );
-                    }
-                },
-                Self::Avx512 => {
-                    if has_alpha {
-                        dispatch_avx512::resolve_hits_worker::<true>(
-                            ctx, tile_rects, frame, next_job, first_err, state,
-                        );
-                    } else {
-                        dispatch_avx512::resolve_hits_worker::<false>(
-                            ctx, tile_rects, frame, next_job, first_err, state,
-                        );
-                    }
-                },
-            }
-        }
-    }
-
-    #[inline(always)]
     pub(super) const fn stream_align(self) -> usize {
         match self {
             #[cfg(all(
@@ -1877,7 +897,7 @@ impl X86Tier {
                     target_feature = "avx512vbmi",
                 )),
             ))]
-            Self::Scalar => 1,
+            Self::Scalar => ScalarKernel::STREAM_ALIGN,
             #[cfg(all(
                 not(target_feature = "avx2"),
                 not(all(
@@ -1886,149 +906,93 @@ impl X86Tier {
                     target_feature = "avx512vbmi",
                 )),
             ))]
-            Self::Ssse3 => 16,
+            Self::Ssse3 => ssse3::Kernel::STREAM_ALIGN,
             #[cfg(not(all(
                 target_feature = "avx512bw",
                 target_feature = "avx512vl",
                 target_feature = "avx512vbmi",
             )))]
-            Self::Avx2 => 32,
-            Self::Avx512 => 64,
+            Self::Avx2 => avx2::Kernel::STREAM_ALIGN,
+            Self::Avx512 => avx512::Kernel::STREAM_ALIGN,
         }
     }
 
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::decode::unfilter_aos_zstd_rows_with`] invariants.
     #[inline(always)]
-    pub(super) unsafe fn unfilter_aos_zstd_rows<const STREAM: bool, const CONST_ALPHA: bool>(
-        self,
-        predictors: &[u8],
-        filt_bgr: &[u8],
-        alpha_filt: &[u8],
-        const_alpha: u8,
-        frame: &FrameRows,
-        x0: usize,
-        y0: usize,
-        tw: usize,
-        th: usize,
-        dec_row_a: &mut [u8],
-        dec_row_b: &mut [u8],
-        alpha_row_a: &mut [u8],
-        alpha_row_b: &mut [u8],
-    ) {
-        // SAFETY: Each arm's tier witness verifies required CPU features, and
-        // caller upholds validated-frame/disjoint-rect/alignment invariants.
-        unsafe {
-            match self {
-                #[cfg(all(
-                    not(target_feature = "ssse3"),
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Scalar => crate::filtering::decode::unfilter_aos_zstd_rows_with::<
-                    ScalarKernel,
-                    false,
-                    CONST_ALPHA,
-                >(
-                    ScalarKernel,
-                    predictors,
-                    filt_bgr,
-                    alpha_filt,
-                    const_alpha,
-                    frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    dec_row_a,
-                    dec_row_b,
-                    alpha_row_a,
-                    alpha_row_b,
-                ),
-                #[cfg(all(
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Ssse3 => dispatch_ssse3::unfilter_aos_zstd_rows::<STREAM, CONST_ALPHA>(
-                    predictors,
-                    filt_bgr,
-                    alpha_filt,
-                    const_alpha,
-                    frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    dec_row_a,
-                    dec_row_b,
-                    alpha_row_a,
-                    alpha_row_b,
-                ),
-                #[cfg(not(all(
+    pub(super) fn dispatch<V: WithRowKernel>(self, visitor: V) -> V::Output {
+        match self {
+            #[cfg(all(
+                not(target_feature = "ssse3"),
+                not(target_feature = "avx2"),
+                not(all(
                     target_feature = "avx512bw",
                     target_feature = "avx512vl",
                     target_feature = "avx512vbmi",
-                )))]
-                Self::Avx2 => dispatch_avx2::unfilter_aos_zstd_rows::<STREAM, CONST_ALPHA>(
-                    predictors,
-                    filt_bgr,
-                    alpha_filt,
-                    const_alpha,
-                    frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    dec_row_a,
-                    dec_row_b,
-                    alpha_row_a,
-                    alpha_row_b,
-                ),
-                Self::Avx512 => dispatch_avx512::unfilter_aos_zstd_rows::<STREAM, CONST_ALPHA>(
-                    predictors,
-                    filt_bgr,
-                    alpha_filt,
-                    const_alpha,
-                    frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    dec_row_a,
-                    dec_row_b,
-                    alpha_row_a,
-                    alpha_row_b,
-                ),
-            }
+                )),
+            ))]
+            Self::Scalar => visitor.call(ScalarKernel),
+            #[cfg(all(
+                not(target_feature = "avx2"),
+                not(all(
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl",
+                    target_feature = "avx512vbmi",
+                )),
+            ))]
+            // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`.
+            Self::Ssse3 => unsafe { dispatch_ssse3(visitor) },
+            #[cfg(not(all(
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+                target_feature = "avx512vbmi",
+            )))]
+            // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`.
+            Self::Avx2 => unsafe { dispatch_avx2(visitor) },
+            // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`.
+            Self::Avx512 => unsafe { dispatch_avx512(visitor) },
+        }
+    }
+
+    #[inline]
+    pub(super) fn dispatch_out_of_line<V: WithRowKernel>(self, visitor: V) -> V::Output {
+        match self {
+            #[cfg(all(
+                not(target_feature = "ssse3"),
+                not(target_feature = "avx2"),
+                not(all(
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl",
+                    target_feature = "avx512vbmi",
+                )),
+            ))]
+            Self::Scalar => dispatch_scalar_out_of_line(visitor),
+            #[cfg(all(
+                not(target_feature = "avx2"),
+                not(all(
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl",
+                    target_feature = "avx512vbmi",
+                )),
+            ))]
+            // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`.
+            Self::Ssse3 => unsafe { dispatch_ssse3_out_of_line(visitor) },
+            #[cfg(not(all(
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+                target_feature = "avx512vbmi",
+            )))]
+            // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`.
+            Self::Avx2 => unsafe { dispatch_avx2_out_of_line(visitor) },
+            // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`.
+            Self::Avx512 => unsafe { dispatch_avx512_out_of_line(visitor) },
         }
     }
 
     /// # Safety
-    /// Caller must uphold [`crate::filtering::decode::decode_jpeg_alpha_rows_with`] invariants.
+    /// Caller must uphold all safety preconditions required by `V::call`.
     #[inline(always)]
-    pub(super) unsafe fn decode_jpeg_alpha_rows<const STREAM: bool, const CONST_ALPHA: bool>(
-        self,
-        a_filt: &[u8],
-        const_alpha: u8,
-        jpeg_rows: &[Vec4u8],
-        frame: &FrameRows,
-        x0: usize,
-        y0: usize,
-        tw: usize,
-        th: usize,
-        alpha_row_a: &mut Vec<u8>,
-        alpha_row_b: &mut Vec<u8>,
-    ) {
-        // SAFETY: Each arm's tier witness verifies required CPU features, and
-        // caller upholds validated-frame/disjoint-rect/alignment invariants.
+    pub(super) unsafe fn dispatch_unsafe<V: UnsafeWithRowKernel>(self, visitor: V) -> V::Output {
+        // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`,
+        // and caller upholds all `V::call` preconditions.
         unsafe {
             match self {
                 #[cfg(all(
@@ -2040,23 +1004,7 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Scalar => crate::filtering::decode::decode_jpeg_alpha_rows_with::<
-                    ScalarKernel,
-                    false,
-                    CONST_ALPHA,
-                >(
-                    ScalarKernel,
-                    a_filt,
-                    const_alpha,
-                    jpeg_rows,
-                    frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    alpha_row_a,
-                    alpha_row_b,
-                ),
+                Self::Scalar => visitor.call(ScalarKernel),
                 #[cfg(all(
                     not(target_feature = "avx2"),
                     not(all(
@@ -2065,68 +1013,27 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Ssse3 => dispatch_ssse3::decode_jpeg_alpha_rows::<STREAM, CONST_ALPHA>(
-                    a_filt,
-                    const_alpha,
-                    jpeg_rows,
-                    frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    alpha_row_a,
-                    alpha_row_b,
-                ),
+                Self::Ssse3 => dispatch_unsafe_ssse3(visitor),
                 #[cfg(not(all(
                     target_feature = "avx512bw",
                     target_feature = "avx512vl",
                     target_feature = "avx512vbmi",
                 )))]
-                Self::Avx2 => dispatch_avx2::decode_jpeg_alpha_rows::<STREAM, CONST_ALPHA>(
-                    a_filt,
-                    const_alpha,
-                    jpeg_rows,
-                    frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    alpha_row_a,
-                    alpha_row_b,
-                ),
-                Self::Avx512 => dispatch_avx512::decode_jpeg_alpha_rows::<STREAM, CONST_ALPHA>(
-                    a_filt,
-                    const_alpha,
-                    jpeg_rows,
-                    frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    alpha_row_a,
-                    alpha_row_b,
-                ),
+                Self::Avx2 => dispatch_unsafe_avx2(visitor),
+                Self::Avx512 => dispatch_unsafe_avx512(visitor),
             }
         }
     }
 
     /// # Safety
-    /// Caller must uphold [`crate::filtering::decode::decode_jpeg_alpha_rows_in_place_with`] invariants.
-    #[inline(always)]
-    pub(super) unsafe fn decode_jpeg_alpha_rows_in_place<const CONST_ALPHA: bool>(
+    /// Caller must uphold all safety preconditions required by `V::call`.
+    #[inline]
+    pub(super) unsafe fn dispatch_unsafe_out_of_line<V: UnsafeWithRowKernel>(
         self,
-        a_filt: &[u8],
-        const_alpha: u8,
-        frame: &FrameRows,
-        x0: usize,
-        y0: usize,
-        tw: usize,
-        th: usize,
-        alpha_row_a: &mut Vec<u8>,
-        alpha_row_b: &mut Vec<u8>,
-    ) {
-        // SAFETY: Each arm's tier witness verifies required CPU features, and
-        // caller upholds validated-frame/initialized-BGRX/disjoint-rect invariants.
+        visitor: V,
+    ) -> V::Output {
+        // SAFETY: `self` was produced by `Self::detect()` / `supported_tiers()`,
+        // and caller upholds all `V::call` preconditions.
         unsafe {
             match self {
                 #[cfg(all(
@@ -2138,21 +1045,7 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Scalar => crate::filtering::decode::decode_jpeg_alpha_rows_in_place_with::<
-                    ScalarKernel,
-                    CONST_ALPHA,
-                >(
-                    ScalarKernel,
-                    a_filt,
-                    const_alpha,
-                    frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    alpha_row_a,
-                    alpha_row_b,
-                ),
+                Self::Scalar => dispatch_unsafe_scalar_out_of_line(visitor),
                 #[cfg(all(
                     not(target_feature = "avx2"),
                     not(all(
@@ -2161,781 +1054,14 @@ impl X86Tier {
                         target_feature = "avx512vbmi",
                     )),
                 ))]
-                Self::Ssse3 => dispatch_ssse3::decode_jpeg_alpha_rows_in_place::<CONST_ALPHA>(
-                    a_filt,
-                    const_alpha,
-                    frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    alpha_row_a,
-                    alpha_row_b,
-                ),
+                Self::Ssse3 => dispatch_unsafe_ssse3_out_of_line(visitor),
                 #[cfg(not(all(
                     target_feature = "avx512bw",
                     target_feature = "avx512vl",
                     target_feature = "avx512vbmi",
                 )))]
-                Self::Avx2 => dispatch_avx2::decode_jpeg_alpha_rows_in_place::<CONST_ALPHA>(
-                    a_filt,
-                    const_alpha,
-                    frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    alpha_row_a,
-                    alpha_row_b,
-                ),
-                Self::Avx512 => dispatch_avx512::decode_jpeg_alpha_rows_in_place::<CONST_ALPHA>(
-                    a_filt,
-                    const_alpha,
-                    frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    alpha_row_a,
-                    alpha_row_b,
-                ),
-            }
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with`] invariants.
-    #[inline(always)]
-    pub(super) unsafe fn copy_and_scan_rect_to_shadow<const HAS_ALPHA: bool>(
-        self,
-        src: BufferPointer<u8>,
-        shadow: &ShadowRows,
-        stride: usize,
-        rect: TileRect,
-    ) -> RectScanMeta {
-        // SAFETY: Each arm's tier witness verifies required CPU features, and
-        // caller upholds disjoint-rect shadow invariants.
-        unsafe {
-            match self {
-                #[cfg(all(
-                    not(target_feature = "ssse3"),
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Scalar => crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with::<
-                    ScalarKernel,
-                    HAS_ALPHA,
-                >(ScalarKernel, src, shadow, stride, rect),
-                #[cfg(all(
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Ssse3 => dispatch_ssse3::copy_and_scan_rect_to_shadow::<HAS_ALPHA>(
-                    src, shadow, stride, rect,
-                ),
-                #[cfg(not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )))]
-                Self::Avx2 => dispatch_avx2::copy_and_scan_rect_to_shadow::<HAS_ALPHA>(
-                    src, shadow, stride, rect,
-                ),
-                Self::Avx512 => dispatch_avx512::copy_and_scan_rect_to_shadow::<HAS_ALPHA>(
-                    src, shadow, stride, rect,
-                ),
-            }
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::phase_a::diff_and_update_worker_with`] invariants.
-    #[inline(always)]
-    pub(super) unsafe fn diff_and_update_worker(
-        self,
-        has_alpha: bool,
-        data: BufferPointer<u8>,
-        aos: BufferPointer<Vec4u8>,
-        shadow: &ShadowRows,
-        width: usize,
-        stride: usize,
-        stride_px: usize,
-        n_qx: usize,
-        sub_bands: &[ScanSubBand],
-        dirty_slots: &[AtomicU32],
-        slot_scans: Option<&SlotScans>,
-        cache_non_empty: bool,
-        quad_hashes: Option<&PhaseAQuadHashes>,
-        schedule: &PhaseASchedule<'_>,
-        worker_idx: usize,
-    ) {
-        // SAFETY: Each arm's tier witness verifies required CPU features, and
-        // caller upholds disjoint-band shadow invariants.
-        unsafe {
-            match self {
-                #[cfg(all(
-                    not(target_feature = "ssse3"),
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Scalar => {
-                    if has_alpha {
-                        crate::filtering::phase_a::diff_and_update_worker_with::<ScalarKernel, true>(
-                            ScalarKernel,
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            quad_hashes,
-                            schedule,
-                            worker_idx,
-                        );
-                    } else {
-                        crate::filtering::phase_a::diff_and_update_worker_with::<ScalarKernel, false>(
-                            ScalarKernel,
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            quad_hashes,
-                            schedule,
-                            worker_idx,
-                        );
-                    }
-                },
-                #[cfg(all(
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Ssse3 => {
-                    if has_alpha {
-                        dispatch_ssse3::diff_and_update_worker::<true>(
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            quad_hashes,
-                            schedule,
-                            worker_idx,
-                        );
-                    } else {
-                        dispatch_ssse3::diff_and_update_worker::<false>(
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            quad_hashes,
-                            schedule,
-                            worker_idx,
-                        );
-                    }
-                },
-                #[cfg(not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )))]
-                Self::Avx2 => {
-                    if has_alpha {
-                        dispatch_avx2::diff_and_update_worker::<true>(
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            quad_hashes,
-                            schedule,
-                            worker_idx,
-                        );
-                    } else {
-                        dispatch_avx2::diff_and_update_worker::<false>(
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            quad_hashes,
-                            schedule,
-                            worker_idx,
-                        );
-                    }
-                },
-                Self::Avx512 => {
-                    if has_alpha {
-                        dispatch_avx512::diff_and_update_worker::<true>(
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            quad_hashes,
-                            schedule,
-                            worker_idx,
-                        );
-                    } else {
-                        dispatch_avx512::diff_and_update_worker::<false>(
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            quad_hashes,
-                            schedule,
-                            worker_idx,
-                        );
-                    }
-                },
-            }
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::phase_a::diff_and_update_scroll_worker_with`] invariants.
-    #[inline(never)]
-    pub(super) unsafe fn diff_and_update_scroll_worker(
-        self,
-        has_alpha: bool,
-        data: BufferPointer<u8>,
-        aos: BufferPointer<Vec4u8>,
-        shadow: &ShadowRows,
-        width: usize,
-        stride: usize,
-        stride_px: usize,
-        n_qx: usize,
-        sub_bands: &[ScanSubBand],
-        sr: CopyRect,
-        dirty_slots: &[AtomicU32],
-        slot_scans: Option<&SlotScans>,
-        cache_non_empty: bool,
-        next_sub: &AtomicUsize,
-    ) {
-        // SAFETY: Each arm's tier witness verifies required CPU features, and
-        // caller upholds disjoint-band and scroll-band shadow invariants.
-        unsafe {
-            match self {
-                #[cfg(all(
-                    not(target_feature = "ssse3"),
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Scalar => {
-                    if has_alpha {
-                        crate::filtering::phase_a::diff_and_update_scroll_worker_with::<
-                            ScalarKernel,
-                            true,
-                        >(
-                            ScalarKernel,
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            sr,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            next_sub,
-                        );
-                    } else {
-                        crate::filtering::phase_a::diff_and_update_scroll_worker_with::<
-                            ScalarKernel,
-                            false,
-                        >(
-                            ScalarKernel,
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            sr,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            next_sub,
-                        );
-                    }
-                },
-                #[cfg(all(
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Ssse3 => {
-                    if has_alpha {
-                        dispatch_ssse3::diff_and_update_scroll_worker::<true>(
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            sr,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            next_sub,
-                        );
-                    } else {
-                        dispatch_ssse3::diff_and_update_scroll_worker::<false>(
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            sr,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            next_sub,
-                        );
-                    }
-                },
-                #[cfg(not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )))]
-                Self::Avx2 => {
-                    if has_alpha {
-                        dispatch_avx2::diff_and_update_scroll_worker::<true>(
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            sr,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            next_sub,
-                        );
-                    } else {
-                        dispatch_avx2::diff_and_update_scroll_worker::<false>(
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            sr,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            next_sub,
-                        );
-                    }
-                },
-                Self::Avx512 => {
-                    if has_alpha {
-                        dispatch_avx512::diff_and_update_scroll_worker::<true>(
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            sr,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            next_sub,
-                        );
-                    } else {
-                        dispatch_avx512::diff_and_update_scroll_worker::<false>(
-                            data,
-                            aos,
-                            shadow,
-                            width,
-                            stride,
-                            stride_px,
-                            n_qx,
-                            sub_bands,
-                            sr,
-                            dirty_slots,
-                            slot_scans,
-                            cache_non_empty,
-                            next_sub,
-                        );
-                    }
-                },
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) unsafe fn diff_and_update_strip<const HAS_ALPHA: bool>(
-        self,
-        aos: BufferPointer<Vec4u8>,
-        shadow: &ShadowRows,
-        stride_px: usize,
-        rect: TileRect,
-    ) -> bool {
-        // SAFETY: Caller verified `self` is host-supported and upheld disjoint-rect invariants.
-        unsafe {
-            match self {
-                #[cfg(all(
-                    not(target_feature = "ssse3"),
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Scalar => crate::filtering::phase_a::diff_and_update_strip_with::<
-                    ScalarKernel,
-                    HAS_ALPHA,
-                >(ScalarKernel, aos, shadow, stride_px, rect),
-                #[cfg(all(
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Ssse3 => {
-                    dispatch_ssse3::diff_and_update_strip::<HAS_ALPHA>(aos, shadow, stride_px, rect)
-                },
-                #[cfg(not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )))]
-                Self::Avx2 => {
-                    dispatch_avx2::diff_and_update_strip::<HAS_ALPHA>(aos, shadow, stride_px, rect)
-                },
-                Self::Avx512 => dispatch_avx512::diff_and_update_strip::<HAS_ALPHA>(
-                    aos, shadow, stride_px, rect,
-                ),
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) unsafe fn diff_and_update_row_band_2d<const HAS_ALPHA: bool>(
-        self,
-        data: BufferPointer<u8>,
-        aos: BufferPointer<Vec4u8>,
-        shadow: &ShadowRows,
-        width: usize,
-        stride: usize,
-        y0: usize,
-        y1: usize,
-        dirty_slots: &[AtomicU32],
-    ) {
-        // SAFETY: Caller verified `self` is host-supported and upheld disjoint-row invariants.
-        unsafe {
-            match self {
-                #[cfg(all(
-                    not(target_feature = "ssse3"),
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Scalar => {
-                    let ctx = crate::filtering::phase_a::ActiveRowBandCtx {
-                        data,
-                        aos,
-                        shadow,
-                        width,
-                        stride,
-                        y0,
-                        y1,
-                        slot_base: 0,
-                        dirty_slots,
-                        slot_scans: None,
-                        cache_non_empty: false,
-                    };
-                    crate::filtering::phase_a::diff_and_update_row_band_2d_with::<
-                        ScalarKernel,
-                        HAS_ALPHA,
-                    >(ScalarKernel, &ctx);
-                },
-                #[cfg(all(
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Ssse3 => dispatch_ssse3::diff_and_update_row_band_2d::<HAS_ALPHA>(
-                    data,
-                    aos,
-                    shadow,
-                    width,
-                    stride,
-                    y0,
-                    y1,
-                    dirty_slots,
-                ),
-                #[cfg(not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )))]
-                Self::Avx2 => dispatch_avx2::diff_and_update_row_band_2d::<HAS_ALPHA>(
-                    data,
-                    aos,
-                    shadow,
-                    width,
-                    stride,
-                    y0,
-                    y1,
-                    dirty_slots,
-                ),
-                Self::Avx512 => dispatch_avx512::diff_and_update_row_band_2d::<HAS_ALPHA>(
-                    data,
-                    aos,
-                    shadow,
-                    width,
-                    stride,
-                    y0,
-                    y1,
-                    dirty_slots,
-                ),
-            }
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::scroll::detect_copy_rects_in_band_with`] invariants.
-    #[inline(always)]
-    pub(super) unsafe fn detect_copy_rects_in_band<const HAS_ALPHA: bool>(
-        self,
-        aos: BufferPointer<Vec4u8>,
-        prev: &[Vec4u8],
-        width: usize,
-        stride_px: usize,
-        band_y0: usize,
-        band_y1: usize,
-        hints: &crate::filtering::scroll::FrameHints,
-        out: &mut Vec<CopyRect>,
-    ) -> crate::filtering::scroll::BandActivityMasks {
-        // SAFETY: Each arm's tier witness verifies required CPU features, and
-        // caller upholds band and buffer bounds invariants.
-        unsafe {
-            match self {
-                #[cfg(all(
-                    not(target_feature = "ssse3"),
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Scalar => crate::filtering::scroll::detect_copy_rects_in_band_with::<
-                    ScalarKernel,
-                    HAS_ALPHA,
-                >(
-                    ScalarKernel,
-                    aos,
-                    prev,
-                    width,
-                    stride_px,
-                    band_y0,
-                    band_y1,
-                    hints,
-                    out,
-                ),
-                #[cfg(all(
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Ssse3 => dispatch_ssse3::detect_copy_rects_in_band::<HAS_ALPHA>(
-                    aos, prev, width, stride_px, band_y0, band_y1, hints, out,
-                ),
-                #[cfg(not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )))]
-                Self::Avx2 => dispatch_avx2::detect_copy_rects_in_band::<HAS_ALPHA>(
-                    aos, prev, width, stride_px, band_y0, band_y1, hints, out,
-                ),
-                Self::Avx512 => dispatch_avx512::detect_copy_rects_in_band::<HAS_ALPHA>(
-                    aos, prev, width, stride_px, band_y0, band_y1, hints, out,
-                ),
-            }
-        }
-    }
-
-    /// # Safety
-    /// Caller must uphold [`crate::filtering::scroll::copy_strided_rows_stream_with`] invariants.
-    #[inline(always)]
-    pub(super) unsafe fn copy_strided_rows_stream(
-        self,
-        src: *const u8,
-        dst: *mut u8,
-        rows: usize,
-        row_len: usize,
-        step: isize,
-        pf_src: bool,
-    ) {
-        // SAFETY: Each arm's tier witness verifies required CPU features, and
-        // caller upholds disjoint-row and buffer bounds invariants.
-        unsafe {
-            match self {
-                #[cfg(all(
-                    not(target_feature = "ssse3"),
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Scalar => crate::filtering::scroll::copy_strided_rows_temporal(
-                    src, dst, rows, row_len, step, pf_src,
-                ),
-                #[cfg(all(
-                    not(target_feature = "avx2"),
-                    not(all(
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vl",
-                        target_feature = "avx512vbmi",
-                    )),
-                ))]
-                Self::Ssse3 => {
-                    if pf_src {
-                        dispatch_ssse3::copy_strided_rows_stream::<true>(
-                            src, dst, rows, row_len, step,
-                        );
-                    } else {
-                        dispatch_ssse3::copy_strided_rows_stream::<false>(
-                            src, dst, rows, row_len, step,
-                        );
-                    }
-                },
-                #[cfg(not(all(
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vl",
-                    target_feature = "avx512vbmi",
-                )))]
-                Self::Avx2 => {
-                    if pf_src {
-                        dispatch_avx2::copy_strided_rows_stream::<true>(
-                            src, dst, rows, row_len, step,
-                        );
-                    } else {
-                        dispatch_avx2::copy_strided_rows_stream::<false>(
-                            src, dst, rows, row_len, step,
-                        );
-                    }
-                },
-                Self::Avx512 => {
-                    if pf_src {
-                        dispatch_avx512::copy_strided_rows_stream::<true>(
-                            src, dst, rows, row_len, step,
-                        );
-                    } else {
-                        dispatch_avx512::copy_strided_rows_stream::<false>(
-                            src, dst, rows, row_len, step,
-                        );
-                    }
-                },
+                Self::Avx2 => dispatch_unsafe_avx2_out_of_line(visitor),
+                Self::Avx512 => dispatch_unsafe_avx512_out_of_line(visitor),
             }
         }
     }
@@ -2986,58 +1112,56 @@ impl X86Tier {
 
         tiers
     }
+
+    #[cfg(test)]
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            #[cfg(all(
+                not(target_feature = "ssse3"),
+                not(target_feature = "avx2"),
+                not(all(
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl",
+                    target_feature = "avx512vbmi",
+                )),
+            ))]
+            Self::Scalar => "scalar",
+            #[cfg(all(
+                not(target_feature = "avx2"),
+                not(all(
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl",
+                    target_feature = "avx512vbmi",
+                )),
+            ))]
+            Self::Ssse3 => "ssse3",
+            #[cfg(not(all(
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+                target_feature = "avx512vbmi",
+            )))]
+            Self::Avx2 => "avx2",
+            Self::Avx512 => "avx512",
+        }
+    }
 }
 
-#[cfg(all(test, target_arch = "x86_64", not(miri)))]
-pub(super) fn verify_all_supported_kernels() -> Vec<X86Tier> {
-    let mut tested = Vec::new();
-    #[cfg(all(
-        not(target_feature = "ssse3"),
-        not(target_feature = "avx2"),
-        not(all(
-            target_feature = "avx512bw",
-            target_feature = "avx512vl",
-            target_feature = "avx512vbmi",
-        )),
-    ))]
-    {
-        crate::filtering::tests::verify_kernel_matches_scalar(ScalarKernel, "scalar");
-        tested.push(X86Tier::Scalar);
+#[cfg(test)]
+pub(super) fn verify_all_supported_kernels() -> Vec<Tier> {
+    struct VerifyKernel(&'static str);
+
+    impl WithRowKernel for VerifyKernel {
+        type Output = ();
+
+        #[inline(always)]
+        fn call<K: RowKernel>(self, kernel: K) {
+            crate::filtering::tests::verify_kernel_matches_scalar(kernel, self.0);
+        }
     }
 
-    #[cfg(all(
-        not(target_feature = "avx2"),
-        not(all(
-            target_feature = "avx512bw",
-            target_feature = "avx512vl",
-            target_feature = "avx512vbmi",
-        )),
-    ))]
-    if std::arch::is_x86_feature_detected!("ssse3") {
-        // SAFETY: `is_x86_feature_detected!("ssse3")` verified above.
-        unsafe { dispatch_ssse3::verify_kernel() };
-        tested.push(X86Tier::Ssse3);
+    let tiers = Tier::supported_tiers();
+    for &tier in &tiers {
+        tier.dispatch(VerifyKernel(tier.label()));
     }
-
-    #[cfg(not(all(
-        target_feature = "avx512bw",
-        target_feature = "avx512vl",
-        target_feature = "avx512vbmi",
-    )))]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: `is_x86_feature_detected!("avx2")` verified above.
-        unsafe { dispatch_avx2::verify_kernel() };
-        tested.push(X86Tier::Avx2);
-    }
-
-    if std::arch::is_x86_feature_detected!("avx512bw")
-        && std::arch::is_x86_feature_detected!("avx512vl")
-        && std::arch::is_x86_feature_detected!("avx512vbmi")
-    {
-        // SAFETY: `avx512bw + avx512vl + avx512vbmi` verified above.
-        unsafe { dispatch_avx512::verify_kernel() };
-        tested.push(X86Tier::Avx512);
-    }
-
-    tested
+    tiers
 }

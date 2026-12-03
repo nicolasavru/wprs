@@ -188,6 +188,8 @@ pub use tile_cache::ServerTileCache;
 
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
+use crate::filtering::palette::MgState;
+use crate::filtering::palette::MgSuffix;
 use crate::filtering::palette::PaletteLut4;
 use crate::filtering::phase_a::ActiveRowBandCtx;
 use crate::filtering::phase_a::QuadBbox;
@@ -200,75 +202,17 @@ use crate::vec4u8::Vec4u8;
 /// `TILE_PIXELS`) to avoid shattering 1-row updates into many tiny tile headers.
 pub(crate) const MIN_2D_BAND_HEIGHT: u32 = 8;
 
-/// Architecture-specific row kernels operating on exact-length slices (no slack
-/// bytes required).
+/// Architecture-specific Phase-A diff, streaming copy, and scroll-detection
+/// kernels operating on exact-length slices (no slack bytes required).
 ///
 /// Implementors are zero-sized capability tokens (`Copy`) whose construction
 /// witnesses that the target CPU supports the corresponding ISA extension;
 /// x86 SIMD kernels are private to [`arch`] and constructed only inside
-/// runtime-verified `#[target_feature]` wrappers.
-pub(crate) trait RowKernel: Copy {
+/// runtime-verified `#[target_feature]` dispatch trampolines.
+pub(crate) trait RowDiffKernel: Copy {
     const STREAM_ALIGN: usize;
 
-    fn bgra_to_subgreen_bgr3<const HAS_ALPHA: bool>(
-        self,
-        src: BufferPointer<Vec4u8>,
-        dst_bgr: &mut [u8],
-        dst_alpha: &mut [u8],
-    );
-
-    /// Computes `(sad(cur), sad(Sub3(cur)))` in one read pass while writing
-    /// `Sub3(cur)` into `dst` (for row 0, where only `None` and `Sub` are valid).
-    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64);
-
-    /// Computes `[sad(None), sad(Sub), sad(Up), sad(SubUp)]` in a single read
-    /// pass over `(cur, prev)` while speculatively writing `Up(cur, prev)` into
-    /// `dst_up` (skipping a second pass whenever `Up` wins).
-    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4];
-
-    fn row_sub3_forward(self, src: &[u8], dst: &mut [u8]);
-
-    /// Applies `Sub3` (`buf[j] -= buf[j - 3]`) in place; applied to `dst_up`
-    /// from [`Self::row_up_forward_and_sads_all4`] to materialize `SubUp`
-    /// without re-reading `cur` or `prev`.
-    fn row_sub3_forward_in_place(self, buf: &mut [u8]);
-
-    fn row_sub3_inverse(self, src: &[u8], dst: &mut [u8]);
-
-    fn row_up_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]);
-
-    fn row_subup3_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]);
-
-    /// # Safety
-    /// When `STREAM` is `true`, `dst.as_mut_ptr()` must be aligned to `Self::STREAM_ALIGN`.
-    unsafe fn subgreen_bgr3_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
-        self,
-        src_bgr: &[u8],
-        alpha_row: &[u8],
-        const_alpha: u8,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    );
-
-    /// Fuses `Up` inverse prediction (`dec = filt_bgr + prev_bgr`) with
-    /// `SubGreen` BGR3 -> BGRA unpacking in a single register pass. When
-    /// `WRITE_DEC` is `true`, stores `dec` into `cur_dec` for subsequent rows;
-    /// when `false`, skips writing `cur_dec` completely.
-    ///
-    /// # Safety
-    /// When `STREAM` is `true`, `dst.as_mut_ptr()` must be aligned to `Self::STREAM_ALIGN`.
-    unsafe fn row_up_subgreen_bgr3_to_bgra<
-        const STREAM: bool,
-        const CONST_ALPHA: bool,
-        const WRITE_DEC: bool,
-    >(
-        self,
-        filt_bgr: &[u8],
-        prev_bgr: &[u8],
-        cur_dec: &mut [u8],
-        alpha_row: &[u8],
-        const_alpha: u8,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    );
+    fn fence_stream(self);
 
     /// # Safety
     /// When `STREAM` is `true`, `dst.as_mut_ptr()` must be aligned to `Self::STREAM_ALIGN`.
@@ -283,39 +227,15 @@ pub(crate) trait RowKernel: Copy {
     /// `dst.len().is_multiple_of(16)` must hold.
     unsafe fn copy_row_stream(self, src: &[Vec4u8], dst: &mut [MaybeUninit<Vec4u8>]);
 
-    /// Replaces byte 3 of each `BGRX` pixel in `src` with either `const_alpha`
-    /// (when `CONST_ALPHA` is `true`) or `alpha_row[i]` (when `CONST_ALPHA` is
-    /// `false`), writing the resulting `BGRA` pixels into `dst`.
+    /// Copies `len` non-overlapping bytes from `src` to `dst` using
+    /// cache-line-aligned non-temporal streaming stores on the interior (and
+    /// regular stores on unaligned head/tail bytes). Caller must execute
+    /// [`Self::fence_stream`] once after all streaming copies complete.
     ///
     /// # Safety
-    /// Caller must guarantee `src.len() == dst.len()` and
-    /// `CONST_ALPHA || alpha_row.len() == dst.len()`. When `STREAM` is `true`,
-    /// `(dst.as_mut_ptr() as usize).is_multiple_of(Self::STREAM_ALIGN)` must hold.
-    unsafe fn merge_bgrx_alpha_row<const STREAM: bool, const CONST_ALPHA: bool>(
-        self,
-        src: &[Vec4u8],
-        alpha_row: &[u8],
-        const_alpha: u8,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    );
-
-    /// Replaces byte 3 of each initialized `BGRX` pixel in `pixels` in place
-    /// with either `const_alpha` (when `CONST_ALPHA` is `true`) or
-    /// `alpha_row[i]` (when `CONST_ALPHA` is `false`).
-    fn merge_bgrx_alpha_row_in_place<const CONST_ALPHA: bool>(
-        self,
-        pixels: &mut [Vec4u8],
-        alpha_row: &[u8],
-        const_alpha: u8,
-    );
-
-    fn is_constant_plane(self, data: &[u8]) -> Option<u8>;
-
-    fn row_sub1_forward(self, src: &[u8], dst: &mut [u8]);
-
-    fn row_up_forward(self, cur: &[u8], prev: &[u8], dst: &mut [u8]);
-
-    fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]);
+    /// `src` must be readable for `len` bytes, `dst` must be writable for `len`
+    /// bytes, and `[src, src + len)` must not overlap `[dst, dst + len)`.
+    unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize);
 
     /// Compares `src` (via [`BufferPointer`], never creating `&[u8]` over
     /// `wl_shm`) against `shadow` pixel-by-pixel (`BGRA` when `HAS_ALPHA`, or
@@ -346,79 +266,6 @@ pub(crate) trait RowKernel: Copy {
         n_px: usize,
         first_word: u32,
     ) -> (bool, bool);
-
-    /// Validates that every active palette index in `packed` is `< n_colors`
-    /// (`2..=256`). Trailing padding bits in any partial final byte must
-    /// already have been verified zero by the caller.
-    fn validate_palette_indices(self, n_colors: usize, packed: &[u8]) -> bool;
-
-    /// Bitpacks `indices` (each element in `0..n_colors`) into `packed` for
-    /// `n_colors` (`1..=256`), zero-filling any trailing padding bits and
-    /// returning the number of packed bytes written.
-    fn pack_palette_indices(self, indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize;
-
-    /// Decodes one 1-bpp (`2`-color) palette row (`dst.len()` pixels) starting
-    /// at pixel offset `idx_pos` in `packed`.
-    ///
-    /// # Safety
-    /// `packed` must contain at least `(idx_pos + dst.len()).div_ceil(8)` bytes.
-    /// When `STREAM` is `true`, `(dst.as_mut_ptr() as usize).is_multiple_of(Self::STREAM_ALIGN)`,
-    /// `dst.len().is_multiple_of(16)`, and `idx_pos.is_multiple_of(8)` must hold.
-    unsafe fn decode_palette_1bpp_row<const STREAM: bool>(
-        self,
-        c0: Vec4u8,
-        c1: Vec4u8,
-        packed: &[u8],
-        idx_pos: usize,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    );
-
-    /// Decodes one 2-bpp (`3..=4`-color) palette row (`dst.len()` pixels)
-    /// starting at pixel offset `idx_pos` in `packed`.
-    ///
-    /// # Safety
-    /// `packed` must contain at least `(idx_pos + dst.len()).div_ceil(4)` bytes.
-    /// When `STREAM` is `true`, `(dst.as_mut_ptr() as usize).is_multiple_of(Self::STREAM_ALIGN)`,
-    /// `dst.len().is_multiple_of(16)`, and `idx_pos.is_multiple_of(4)` must hold.
-    unsafe fn decode_palette_2bpp_row<const STREAM: bool>(
-        self,
-        lut: &[Vec4u8; 4],
-        packed: &[u8],
-        idx_pos: usize,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    );
-
-    /// Decodes one 4-bpp (`5..=16`-color) palette row (`dst.len()` pixels)
-    /// starting at pixel offset `idx_pos` in `packed`.
-    ///
-    /// # Safety
-    /// `packed` must contain at least `(idx_pos + dst.len()).div_ceil(2)` bytes.
-    /// When `STREAM` is `true`, `(dst.as_mut_ptr() as usize).is_multiple_of(Self::STREAM_ALIGN)`,
-    /// `dst.len().is_multiple_of(16)`, and `idx_pos.is_multiple_of(2)` must hold.
-    unsafe fn decode_palette_4bpp_row<const STREAM: bool>(
-        self,
-        lut: &PaletteLut4,
-        packed: &[u8],
-        idx_pos: usize,
-        dst: &mut [MaybeUninit<Vec4u8>],
-    );
-
-    /// Decodes one 8-bpp (`17..=256`-color) palette row (`dst.len()` pixels)
-    /// from `packed_row` (`packed_row.len() == dst.len()`), where each `lut[i]`
-    /// holds `[b, g, r, a]` in native-endian `u32` byte order.
-    ///
-    /// # Safety
-    /// `packed_row.len() == dst.len()` must hold. When `STREAM` is `true`,
-    /// `(dst.as_mut_ptr() as usize).is_multiple_of(Self::STREAM_ALIGN)` and
-    /// `dst.len().is_multiple_of(16)` must hold.
-    unsafe fn decode_palette_8bpp_row<const STREAM: bool>(
-        self,
-        lut: &[u32; MAX_PALETTE_COLORS],
-        packed_row: &[u8],
-        dst: &mut [MaybeUninit<Vec4u8>],
-    );
-
-    fn fence_stream(self);
 
     /// Zero-hash Tier-0 16-pixel (`64 B`) scroll strip activity probe.
     ///
@@ -480,27 +327,6 @@ pub(crate) trait RowKernel: Copy {
         prev_src: *const Vec4u8,
         prev_dst: *const Vec4u8,
     ) -> i32;
-
-    /// Copies `len` non-overlapping bytes from `src` to `dst` using
-    /// cache-line-aligned non-temporal streaming stores on the interior (and
-    /// regular stores on unaligned head/tail bytes). Caller must execute
-    /// [`Self::fence_stream`] once after all streaming copies complete.
-    ///
-    /// # Safety
-    /// `src` must be readable for `len` bytes, `dst` must be writable for `len`
-    /// bytes, and `[src, src + len)` must not overlap `[dst, dst + len)`.
-    unsafe fn copy_bytes_stream(self, src: *const u8, dst: *mut u8, len: usize);
-
-    /// Counts `(smooth_cnt, sharp_cnt, edge_runs)` across the `tw - 1`
-    /// horizontal adjacent pixel pairs in `row_ptr[..tw]` (`tw >= 2`), where
-    /// each pair's RGB delta is `max(|dB|, |dG|, |dR|)` (ignoring byte 3),
-    /// `smooth` is `<= BIMODAL_SMOOTH_MAX_DELTA`, `sharp` is
-    /// `>= BIMODAL_SHARP_MIN_DELTA`, and `edge_runs` counts maximal contiguous
-    /// runs of sharp pairs (`sharp[x] && !sharp[x - 1]`).
-    ///
-    /// # Safety
-    /// `row_ptr` must be valid for `tw` `Vec4u8` reads (`tw >= 2`).
-    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize);
 
     /// Runs multi-stage 2D copy-rect detection out-of-line from Tier 0 so
     /// unchanged frames never allocate hash tables or trigger stack probes.
@@ -593,6 +419,218 @@ pub(crate) trait RowKernel: Copy {
         }
     }
 }
+
+/// Architecture-specific AoS `SubGreen` BGR3 / alpha filtering and unfiltering
+/// row kernels.
+pub(crate) trait AosKernel: Copy {
+    fn bgra_to_subgreen_bgr3<const HAS_ALPHA: bool>(
+        self,
+        src: BufferPointer<Vec4u8>,
+        dst_bgr: &mut [u8],
+        dst_alpha: &mut [u8],
+    );
+
+    /// Computes `(sad(cur), sad(Sub3(cur)))` in one read pass while writing
+    /// `Sub3(cur)` into `dst` (for row 0, where only `None` and `Sub` are valid).
+    fn row_sub3_forward_and_sads(self, cur: &[u8], dst: &mut [u8]) -> (u64, u64);
+
+    /// Computes `[sad(None), sad(Sub), sad(Up), sad(SubUp)]` in a single read
+    /// pass over `(cur, prev)` while speculatively writing `Up(cur, prev)` into
+    /// `dst_up` (skipping a second pass whenever `Up` wins).
+    fn row_up_forward_and_sads_all4(self, cur: &[u8], prev: &[u8], dst_up: &mut [u8]) -> [u64; 4];
+
+    fn row_sub3_forward(self, src: &[u8], dst: &mut [u8]);
+
+    /// Applies `Sub3` (`buf[j] -= buf[j - 3]`) in place; applied to `dst_up`
+    /// from [`Self::row_up_forward_and_sads_all4`] to materialize `SubUp`
+    /// without re-reading `cur` or `prev`.
+    fn row_sub3_forward_in_place(self, buf: &mut [u8]);
+
+    fn row_sub3_inverse(self, src: &[u8], dst: &mut [u8]);
+
+    fn row_up_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]);
+
+    fn row_subup3_inverse(self, src: &[u8], prev: &[u8], dst: &mut [u8]);
+
+    /// # Safety
+    /// When `STREAM` is `true`, `dst.as_mut_ptr()` must be aligned to
+    /// [`RowDiffKernel::STREAM_ALIGN`].
+    unsafe fn subgreen_bgr3_to_bgra<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
+        src_bgr: &[u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+
+    /// Fuses `Up` inverse prediction (`dec = filt_bgr + prev_bgr`) with
+    /// `SubGreen` BGR3 -> BGRA unpacking in a single register pass. When
+    /// `WRITE_DEC` is `true`, stores `dec` into `cur_dec` for subsequent rows;
+    /// when `false`, skips writing `cur_dec` completely.
+    ///
+    /// # Safety
+    /// When `STREAM` is `true`, `dst.as_mut_ptr()` must be aligned to
+    /// [`RowDiffKernel::STREAM_ALIGN`].
+    unsafe fn row_up_subgreen_bgr3_to_bgra<
+        const STREAM: bool,
+        const CONST_ALPHA: bool,
+        const WRITE_DEC: bool,
+    >(
+        self,
+        filt_bgr: &[u8],
+        prev_bgr: &[u8],
+        cur_dec: &mut [u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+
+    /// Replaces byte 3 of each `BGRX` pixel in `src` with either `const_alpha`
+    /// (when `CONST_ALPHA` is `true`) or `alpha_row[i]` (when `CONST_ALPHA` is
+    /// `false`), writing the resulting `BGRA` pixels into `dst`.
+    ///
+    /// # Safety
+    /// Caller must guarantee `src.len() == dst.len()` and
+    /// `CONST_ALPHA || alpha_row.len() == dst.len()`. When `STREAM` is `true`,
+    /// `(dst.as_mut_ptr() as usize).is_multiple_of(RowDiffKernel::STREAM_ALIGN)` must hold.
+    unsafe fn merge_bgrx_alpha_row<const STREAM: bool, const CONST_ALPHA: bool>(
+        self,
+        src: &[Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+
+    /// Replaces byte 3 of each initialized `BGRX` pixel in `pixels` in place
+    /// with either `const_alpha` (when `CONST_ALPHA` is `true`) or
+    /// `alpha_row[i]` (when `CONST_ALPHA` is `false`).
+    fn merge_bgrx_alpha_row_in_place<const CONST_ALPHA: bool>(
+        self,
+        pixels: &mut [Vec4u8],
+        alpha_row: &[u8],
+        const_alpha: u8,
+    );
+
+    fn is_constant_plane(self, data: &[u8]) -> Option<u8>;
+
+    fn row_sub1_forward(self, src: &[u8], dst: &mut [u8]);
+
+    fn row_up_forward(self, cur: &[u8], prev: &[u8], dst: &mut [u8]);
+
+    fn row_sub1_inverse(self, src: &[u8], dst: &mut [u8]);
+}
+
+/// Architecture-specific palette bitpacking/validation/decoding and hybrid
+/// text-classification kernels.
+pub(crate) trait PaletteKernel: Copy {
+    /// Validates that every active palette index in `packed` is `< n_colors`
+    /// (`2..=256`). Trailing padding bits in any partial final byte must
+    /// already have been verified zero by the caller.
+    fn validate_palette_indices(self, n_colors: usize, packed: &[u8]) -> bool;
+
+    /// Bitpacks `indices` (each element in `0..n_colors`) into `packed` for
+    /// `n_colors` (`1..=256`), zero-filling any trailing padding bits and
+    /// returning the number of packed bytes written.
+    fn pack_palette_indices(self, indices: &[u8], n_colors: usize, packed: &mut [u8]) -> usize;
+
+    /// Decodes one 1-bpp (`2`-color) palette row (`dst.len()` pixels) starting
+    /// at pixel offset `idx_pos` in `packed`.
+    ///
+    /// # Safety
+    /// `packed` must contain at least `(idx_pos + dst.len()).div_ceil(8)` bytes.
+    /// When `STREAM` is `true`,
+    /// `(dst.as_mut_ptr() as usize).is_multiple_of(RowDiffKernel::STREAM_ALIGN)`,
+    /// `dst.len().is_multiple_of(16)`, and `idx_pos.is_multiple_of(8)` must hold.
+    unsafe fn decode_palette_1bpp_row<const STREAM: bool>(
+        self,
+        c0: Vec4u8,
+        c1: Vec4u8,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+
+    /// Decodes one 2-bpp (`3..=4`-color) palette row (`dst.len()` pixels)
+    /// starting at pixel offset `idx_pos` in `packed`.
+    ///
+    /// # Safety
+    /// `packed` must contain at least `(idx_pos + dst.len()).div_ceil(4)` bytes.
+    /// When `STREAM` is `true`,
+    /// `(dst.as_mut_ptr() as usize).is_multiple_of(RowDiffKernel::STREAM_ALIGN)`,
+    /// `dst.len().is_multiple_of(16)`, and `idx_pos.is_multiple_of(4)` must hold.
+    unsafe fn decode_palette_2bpp_row<const STREAM: bool>(
+        self,
+        lut: &[Vec4u8; 4],
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+
+    /// Decodes one 4-bpp (`5..=16`-color) palette row (`dst.len()` pixels)
+    /// starting at pixel offset `idx_pos` in `packed`.
+    ///
+    /// # Safety
+    /// `packed` must contain at least `(idx_pos + dst.len()).div_ceil(2)` bytes.
+    /// When `STREAM` is `true`,
+    /// `(dst.as_mut_ptr() as usize).is_multiple_of(RowDiffKernel::STREAM_ALIGN)`,
+    /// `dst.len().is_multiple_of(16)`, and `idx_pos.is_multiple_of(2)` must hold.
+    unsafe fn decode_palette_4bpp_row<const STREAM: bool>(
+        self,
+        lut: &PaletteLut4,
+        packed: &[u8],
+        idx_pos: usize,
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+
+    /// Decodes one 8-bpp (`17..=256`-color) palette row (`dst.len()` pixels)
+    /// from `packed_row` (`packed_row.len() == dst.len()`), where each `lut[i]`
+    /// holds `[b, g, r, a]` in native-endian `u32` byte order.
+    ///
+    /// # Safety
+    /// `packed_row.len() == dst.len()` must hold. When `STREAM` is `true`,
+    /// `(dst.as_mut_ptr() as usize).is_multiple_of(RowDiffKernel::STREAM_ALIGN)`
+    /// and `dst.len().is_multiple_of(16)` must hold.
+    unsafe fn decode_palette_8bpp_row<const STREAM: bool>(
+        self,
+        lut: &[u32; MAX_PALETTE_COLORS],
+        packed_row: &[u8],
+        dst: &mut [MaybeUninit<Vec4u8>],
+    );
+
+    /// Counts `(smooth_cnt, sharp_cnt, edge_runs)` across the `tw - 1`
+    /// horizontal adjacent pixel pairs in `row_ptr[..tw]` (`tw >= 2`), where
+    /// each pair's RGB delta is `max(|dB|, |dG|, |dR|)` (ignoring byte 3),
+    /// `smooth` is `<= BIMODAL_SMOOTH_MAX_DELTA`, `sharp` is
+    /// `>= BIMODAL_SHARP_MIN_DELTA`, and `edge_runs` counts maximal contiguous
+    /// runs of sharp pairs (`sharp[x] && !sharp[x - 1]`).
+    ///
+    /// # Safety
+    /// `row_ptr` must be valid for `tw` `Vec4u8` reads (`tw >= 2`).
+    unsafe fn scan_bimodal_row(self, row_ptr: *const Vec4u8, tw: usize) -> (usize, usize, usize);
+
+    /// Runs the 2-slot Misra-Gries Pass-1 suffix scan over `suffix`
+    /// (`(ovf_ry, ovf_x)..end`), returning `true` on early exit when a color is
+    /// proven to reach `threshold` and otherwise updating `state` in place.
+    ///
+    /// # Safety
+    /// Caller must uphold [`palette::mg_pass1_scalar`] preconditions on `suffix`.
+    #[inline(always)]
+    unsafe fn misra_gries_pass1(
+        self,
+        suffix: MgSuffix<'_>,
+        threshold: usize,
+        state: &mut MgState,
+    ) -> bool {
+        // SAFETY: Caller upholds `palette::mg_pass1_scalar` preconditions on `suffix`.
+        unsafe { palette::mg_pass1_scalar(suffix, threshold, state) }
+    }
+}
+
+/// Complete architecture-specific row kernel bundle used by generic
+/// [`arch::Tier`] dispatch.
+pub(crate) trait RowKernel: RowDiffKernel + AosKernel + PaletteKernel {}
+
+impl<T: RowDiffKernel + AosKernel + PaletteKernel> RowKernel for T {}
 
 /// Ensures `buf` has length at least `needed` without shrinking existing capacity.
 #[inline]

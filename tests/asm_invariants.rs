@@ -564,6 +564,9 @@ mod tests {
             "row_paeth",
             "row_avg",
             "absorb_row",
+            "simd_bytes::diff_and_update_row",
+            "simd_bytes::copy_and_scan_row",
+            "simd_bytes::is_constant_plane",
         ]);
 
         let forbidden_leaf_calls = [
@@ -579,9 +582,11 @@ mod tests {
             target_feature = "avx512vbmi",
         )))]
         {
-            let avx2_leaves = bin.require_matching("dispatch_avx2::filter_aos_zstd_leaf", 2, |f| {
-                f.name.contains("arch::dispatch_avx2::filter_aos_zstd_leaf")
-            });
+            let avx2_leaves =
+                bin.require_matching("dispatch_avx2_out_of_line::<FilterAosZstdLeaf>", 2, |f| {
+                    f.name.contains("arch::dispatch_avx2_out_of_line::<")
+                        && f.name.contains("FilterAosZstdLeaf<")
+                });
             for func in avx2_leaves {
                 assert_no_stack_probes(func);
                 assert_no_forbidden_calls(func, &forbidden_leaf_calls);
@@ -629,12 +634,12 @@ mod tests {
                 );
             }
 
-            // Under baseline AVX2 (`x86-64-v3`), `dispatch_avx2::diff_and_update_worker`
+            // Under baseline AVX2 (`x86-64-v3`), `dispatch_unsafe_avx2::<DiffAndUpdateWorker>`
             // inlines into `snapshot_incremental_frame_impl`; under portable `x86-64`
             // it stays out-of-line. Verify whichever symbol holds the worker loop.
             let avx2_workers = bin.find_matching(|f| {
-                f.name
-                    .contains("arch::dispatch_avx2::diff_and_update_worker")
+                f.name.contains("arch::dispatch_unsafe_avx2::<")
+                    && f.name.contains("DiffAndUpdateWorker<")
             });
             if avx2_workers.is_empty() {
                 let inlined_workers = bin.require_matching(
@@ -649,13 +654,25 @@ mod tests {
                 );
                 for func in inlined_workers {
                     assert_no_stack_probes(func);
-                    assert_no_forbidden_calls(func, &["diff_and_update_row_impl"]);
+                    assert_no_forbidden_calls(
+                        func,
+                        &[
+                            "diff_and_update_row_impl",
+                            "simd_bytes::diff_and_update_row",
+                        ],
+                    );
                     assert_no_legacy_movntdq(func);
                 }
             } else {
                 for func in avx2_workers {
                     assert_no_stack_probes(func);
-                    assert_no_forbidden_calls(func, &["diff_and_update_row_impl"]);
+                    assert_no_forbidden_calls(
+                        func,
+                        &[
+                            "diff_and_update_row_impl",
+                            "simd_bytes::diff_and_update_row",
+                        ],
+                    );
                     assert_no_legacy_movntdq(func);
                     assert!(
                         func.has_register("%ymm"),
@@ -665,11 +682,14 @@ mod tests {
                 }
             }
 
-            let avx2_copy =
-                bin.require_matching("dispatch_avx2::copy_strided_rows_stream", 2, |f| {
-                    f.name
-                        .contains("arch::dispatch_avx2::copy_strided_rows_stream")
-                });
+            let avx2_copy = bin.require_matching(
+                "dispatch_unsafe_avx2_out_of_line::<CopyStridedRowsStream>",
+                2,
+                |f| {
+                    f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
+                        && f.name.contains("CopyStridedRowsStream<")
+                },
+            );
             for func in avx2_copy {
                 assert_no_stack_probes(func);
                 assert_no_legacy_movntdq(func);
@@ -679,12 +699,33 @@ mod tests {
                     func.name,
                 );
             }
+
+            let avx2_detect = bin.require_matching(
+                "dispatch_unsafe_avx2_out_of_line::<DetectCopyRectsInBand>",
+                2,
+                |f| {
+                    f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
+                        && f.name.contains("DetectCopyRectsInBand<")
+                },
+            );
+            for func in avx2_detect {
+                assert_no_stack_probes(func);
+                assert_no_legacy_movntdq(func);
+                assert!(
+                    func.calls
+                        .iter()
+                        .any(|c| c.target.contains("detect_copy_rects_after_tier0_impl")),
+                    "Expected cold out-of-line `detect_copy_rects_after_tier0_impl` call in `{}`.",
+                    func.name,
+                );
+            }
         }
 
-        let avx512_leaves = bin.require_matching("dispatch_avx512::filter_aos_zstd_leaf", 2, |f| {
-            f.name
-                .contains("arch::dispatch_avx512::filter_aos_zstd_leaf")
-        });
+        let avx512_leaves =
+            bin.require_matching("dispatch_avx512_out_of_line::<FilterAosZstdLeaf>", 2, |f| {
+                f.name.contains("arch::dispatch_avx512_out_of_line::<")
+                    && f.name.contains("FilterAosZstdLeaf<")
+            });
         for func in avx512_leaves {
             assert_no_stack_probes(func);
             assert_no_forbidden_calls(func, &forbidden_leaf_calls);
@@ -748,13 +789,19 @@ mod tests {
         }
 
         let avx512_workers =
-            bin.require_matching("dispatch_avx512::diff_and_update_worker", 2, |f| {
-                f.name
-                    .contains("arch::dispatch_avx512::diff_and_update_worker")
+            bin.require_matching("dispatch_unsafe_avx512::<DiffAndUpdateWorker>", 2, |f| {
+                f.name.contains("arch::dispatch_unsafe_avx512::<")
+                    && f.name.contains("DiffAndUpdateWorker<")
             });
         for func in avx512_workers {
             assert_no_stack_probes(func);
-            assert_no_forbidden_calls(func, &["diff_and_update_row_impl"]);
+            assert_no_forbidden_calls(
+                func,
+                &[
+                    "diff_and_update_row_impl",
+                    "simd_bytes::diff_and_update_row",
+                ],
+            );
             assert_no_legacy_movntdq(func);
             assert!(
                 func.has_register("%zmm"),
@@ -775,17 +822,42 @@ mod tests {
             assert_no_legacy_movntdq(func);
         }
 
-        let avx512_copy =
-            bin.require_matching("dispatch_avx512::copy_strided_rows_stream", 2, |f| {
+        let avx512_copy = bin.require_matching(
+            "dispatch_unsafe_avx512_out_of_line::<CopyStridedRowsStream>",
+            2,
+            |f| {
                 f.name
-                    .contains("arch::dispatch_avx512::copy_strided_rows_stream")
-            });
+                    .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
+                    && f.name.contains("CopyStridedRowsStream<")
+            },
+        );
         for func in avx512_copy {
             assert_no_stack_probes(func);
             assert_no_legacy_movntdq(func);
             assert!(
                 func.has_register("%zmm") && func.has_mnemonic("vmovntdq"),
                 "Expected `%zmm` and `vmovntdq` in `{}`.",
+                func.name,
+            );
+        }
+
+        let avx512_detect = bin.require_matching(
+            "dispatch_unsafe_avx512_out_of_line::<DetectCopyRectsInBand>",
+            2,
+            |f| {
+                f.name
+                    .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
+                    && f.name.contains("DetectCopyRectsInBand<")
+            },
+        );
+        for func in avx512_detect {
+            assert_no_stack_probes(func);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.calls
+                    .iter()
+                    .any(|c| c.target.contains("detect_copy_rects_after_tier0_impl")),
+                "Expected cold out-of-line `detect_copy_rects_after_tier0_impl` call in `{}`.",
                 func.name,
             );
         }
@@ -800,8 +872,15 @@ mod tests {
                 f.name.contains("finish_misra_gries_from_counts")
             });
         let pass1_out_of_line = bin.find_matching(|f| f.name.contains("palette::mg_avx2::pass1"));
+        let dispatch_trampolines = bin.find_matching(|f| {
+            f.name.contains("arch::dispatch_unsafe_avx") && f.name.contains("MisraGriesPass1")
+        });
 
-        for func in finishers.iter().chain(pass1_out_of_line.iter()) {
+        for func in finishers
+            .iter()
+            .chain(pass1_out_of_line.iter())
+            .chain(dispatch_trampolines.iter())
+        {
             assert_no_stack_probes(func);
             let blends = func.matching_insns(|insn| insn.mnemonic == "vpblendvb");
             assert!(
@@ -812,13 +891,16 @@ mod tests {
             );
         }
 
-        // Under baseline AVX2 (`x86-64-v3`), `mg_avx2::pass1` inlines into
-        // `finish_misra_gries_from_counts`; under portable `x86-64`, it stays
-        // out-of-line behind `#[target_feature(enable = "avx2")]`.
-        let simd_holders = if pass1_out_of_line.is_empty() {
-            &finishers
-        } else {
+        // `mg_avx2::pass1` is either shared out-of-line (called by both AVX2
+        // and AVX-512 tier dispatchers) or inlined into the AVX2 dispatcher /
+        // `finish_misra_gries_from_counts`. Verify whichever symbols hold the
+        // AVX2 Pass 1 loop.
+        let simd_holders = if !pass1_out_of_line.is_empty() {
             &pass1_out_of_line
+        } else if !dispatch_trampolines.is_empty() {
+            &dispatch_trampolines
+        } else {
+            &finishers
         };
         for func in simd_holders {
             assert_no_forbidden_calls(func, &["wprs::filtering::"]);
@@ -843,6 +925,8 @@ mod tests {
             "row_paeth",
             "row_avg",
             "row_sub_inverse",
+            "simd_bytes::splat_row",
+            "simd_bytes::copy_row_stream",
         ]);
 
         #[cfg(not(all(
@@ -851,10 +935,14 @@ mod tests {
             target_feature = "avx512vbmi",
         )))]
         {
-            let avx2_rows = bin.require_matching("dispatch_avx2::unfilter_aos_zstd_rows", 4, |f| {
-                f.name
-                    .contains("arch::dispatch_avx2::unfilter_aos_zstd_rows")
-            });
+            let avx2_rows = bin.require_matching(
+                "dispatch_unsafe_avx2_out_of_line::<UnfilterAosZstdRows>",
+                4,
+                |f| {
+                    f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
+                        && f.name.contains("UnfilterAosZstdRows<")
+                },
+            );
             for func in avx2_rows {
                 assert_no_stack_probes(func);
                 // LLVM shares one out-of-line `avx2::row_sub3_inverse_impl` across
@@ -909,11 +997,14 @@ mod tests {
                 assert_no_legacy_movntdq(func);
             }
 
-            let avx2_workers =
-                bin.require_matching("dispatch_avx2::unfilter_tiles_worker", 2, |f| {
-                    f.name
-                        .contains("arch::dispatch_avx2::unfilter_tiles_worker")
-                });
+            let avx2_workers = bin.require_matching(
+                "dispatch_unsafe_avx2_out_of_line::<UnfilterTilesWorker>",
+                2,
+                |f| {
+                    f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
+                        && f.name.contains("UnfilterTilesWorker<")
+                },
+            );
             for func in avx2_workers {
                 assert_no_stack_probes(func);
                 // `avx2::validate_palette_indices_impl` runs once per `< 256`-color
@@ -949,12 +1040,12 @@ mod tests {
             }
 
             let avx2_blits = bin.require_matching(
-                "dispatch_avx2::{blit_hits_worker, copy_strided_rows_stream}",
+                "dispatch_unsafe_avx2_out_of_line::{BlitHitsWorker, CopyStridedRowsStream}",
                 3,
                 |f| {
-                    f.name.contains("arch::dispatch_avx2::blit_hits_worker")
-                        || f.name
-                            .contains("arch::dispatch_avx2::copy_strided_rows_stream")
+                    f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
+                        && (f.name.contains("BlitHitsWorker")
+                            || f.name.contains("CopyStridedRowsStream<"))
                 },
             );
             for func in avx2_blits {
@@ -968,10 +1059,15 @@ mod tests {
             }
         }
 
-        let avx512_rows = bin.require_matching("dispatch_avx512::unfilter_aos_zstd_rows", 4, |f| {
-            f.name
-                .contains("arch::dispatch_avx512::unfilter_aos_zstd_rows")
-        });
+        let avx512_rows = bin.require_matching(
+            "dispatch_unsafe_avx512_out_of_line::<UnfilterAosZstdRows>",
+            4,
+            |f| {
+                f.name
+                    .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
+                    && f.name.contains("UnfilterAosZstdRows<")
+            },
+        );
         for func in avx512_rows {
             assert_no_stack_probes(func);
             assert_no_forbidden_calls(func, &["wprs::filtering::"]);
@@ -991,11 +1087,15 @@ mod tests {
             }
         }
 
-        let avx512_workers =
-            bin.require_matching("dispatch_avx512::unfilter_tiles_worker", 2, |f| {
+        let avx512_workers = bin.require_matching(
+            "dispatch_unsafe_avx512_out_of_line::<UnfilterTilesWorker>",
+            2,
+            |f| {
                 f.name
-                    .contains("arch::dispatch_avx512::unfilter_tiles_worker")
-            });
+                    .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
+                    && f.name.contains("UnfilterTilesWorker<")
+            },
+        );
         for func in avx512_workers {
             assert_no_stack_probes(func);
             // LLVM keeps non-streaming `1bpp`/`2bpp` `<false>` palette helpers
@@ -1009,7 +1109,6 @@ mod tests {
                     "decode_palette_2bpp_row_impl::<true>",
                     "decode_palette_4bpp",
                     "decode_palette_8bpp",
-                    "validate_palette_indices",
                     "merge_bgrx_alpha_row",
                 ],
             );
@@ -1017,6 +1116,20 @@ mod tests {
             assert!(
                 func.has_register("%zmm") && func.has_mnemonic("vmovntdq"),
                 "Expected `%zmm` and `vmovntdq` in `{}`.",
+                func.name,
+            );
+        }
+
+        for func in bin.find_matching(|f| {
+            f.name
+                .contains("arch::avx512::validate_palette_indices_impl")
+        }) {
+            assert_no_stack_probes(func);
+            assert_no_forbidden_calls(func, &["wprs::filtering::"]);
+            assert_no_legacy_movntdq(func);
+            assert!(
+                func.has_register("%zmm"),
+                "Expected `%zmm` SIMD instructions in `{}`.",
                 func.name,
             );
         }
@@ -1038,12 +1151,13 @@ mod tests {
         }
 
         let avx512_blits = bin.require_matching(
-            "dispatch_avx512::{blit_hits_worker, copy_strided_rows_stream}",
+            "dispatch_unsafe_avx512_out_of_line::{BlitHitsWorker, CopyStridedRowsStream}",
             3,
             |f| {
-                f.name.contains("arch::dispatch_avx512::blit_hits_worker")
-                    || f.name
-                        .contains("arch::dispatch_avx512::copy_strided_rows_stream")
+                f.name
+                    .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
+                    && (f.name.contains("BlitHitsWorker")
+                        || f.name.contains("CopyStridedRowsStream<"))
             },
         );
         for func in avx512_blits {

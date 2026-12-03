@@ -24,7 +24,7 @@ use super::make_textured_document;
 use super::with_test_codec;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::ClientTileCache;
-use crate::filtering::RowKernel;
+use crate::filtering::RowDiffKernel;
 use crate::filtering::ScalarKernel;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;

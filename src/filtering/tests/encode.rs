@@ -27,10 +27,10 @@ use super::assert_decodes_at_both_alignments;
 use super::test_vec;
 use super::with_test_codec;
 use crate::buffer_pointer::BufferPointer;
+use crate::filtering::AosKernel;
 use crate::filtering::ClientTileCache;
 use crate::filtering::FrameHints;
 use crate::filtering::IncrementalSnapshotOutcome;
-use crate::filtering::RowKernel;
 use crate::filtering::ScalarKernel;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;
@@ -44,7 +44,9 @@ use crate::filtering::decompress_and_unfilter_streaming;
 use crate::filtering::encode::MIN_JPEG_DIM;
 use crate::filtering::encode::encode_jpeg_leaf;
 use crate::filtering::encode::fast_log2_f32;
+use crate::filtering::encode::filter_alpha_from_bgra;
 use crate::filtering::encode::filter_alpha_from_bgra_with;
+use crate::filtering::encode::filter_aos_zstd_leaf;
 use crate::filtering::encode::probe_literal_only_huffman;
 use crate::filtering::encode_prepared_frame;
 use crate::filtering::filter_and_compress;
@@ -1372,12 +1374,13 @@ fn test_fused_alpha_row_encoder_and_bgra_parity_miri_safe() {
                 );
             }
 
-            // 2. Active SIMD tier dispatch (`tier.filter_alpha_from_bgra`).
+            // 2. Active SIMD tier dispatch (`filter_alpha_from_bgra`).
             let mut alpha_rows_t = Vec::new();
             let mut filt_alpha_t = Vec::new();
             // SAFETY: Same live strided slice bounds as above.
             let got_tier = unsafe {
-                tier.filter_alpha_from_bgra(
+                filter_alpha_from_bgra(
+                    tier,
                     frame.as_ptr().add(y0 * stride_px + x0),
                     stride_px,
                     tw,
@@ -1468,7 +1471,7 @@ fn test_fused_alpha_aos_and_jpeg_bit_exact_parity() {
                 let p = frame.as_ptr();
                 // SAFETY: `frame` lives for the duration of `execute` and has `frame.len()` pixels.
                 let bp = unsafe { BufferPointer::new(&p, frame.len()) };
-                let payload = tier.filter_aos_zstd_leaf::<true>(bp, stride_px, rect, state);
+                let payload = filter_aos_zstd_leaf::<true>(tier, bp, stride_px, rect, state);
                 let LeafPayload::AosZstd { alpha, .. } = &payload else {
                     panic!("expected AosZstd");
                 };
@@ -1609,7 +1612,7 @@ fn test_fused_alpha_aos_and_jpeg_bit_exact_parity() {
                 let p = frame.as_ptr();
                 // SAFETY: `frame` lives for the duration of `execute` and has `frame.len()` pixels.
                 let bp = unsafe { BufferPointer::new(&p, frame.len()) };
-                let payload = tier.filter_aos_zstd_leaf::<true>(bp, stride_px, rect, state);
+                let payload = filter_aos_zstd_leaf::<true>(tier, bp, stride_px, rect, state);
                 let LeafPayload::AosZstd { alpha, .. } = &payload else {
                     panic!("expected AosZstd");
                 };

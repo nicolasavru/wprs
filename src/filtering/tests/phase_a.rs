@@ -29,7 +29,7 @@ use super::with_test_codec;
 use crate::buffer_pointer::BufferPointer;
 use crate::filtering::ClientTileCache;
 use crate::filtering::FrameHints;
-use crate::filtering::RowKernel;
+use crate::filtering::RowDiffKernel;
 use crate::filtering::ScalarKernel;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;
@@ -250,7 +250,8 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
             let bucket = WorkBucket::new(0, sub_bands.len());
             let schedule = PhaseASchedule::single(&bucket, None);
             unsafe {
-                tier.diff_and_update_worker(
+                crate::filtering::phase_a::diff_and_update_worker(
+                    tier,
                     has_alpha,
                     bp,
                     aos,
@@ -548,7 +549,8 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
                     let mut scans = tile_cache::SlotScans::new(total_s_slots, key);
                     let next_sub = AtomicUsize::new(0);
                     unsafe {
-                        tier.diff_and_update_scroll_worker(
+                        crate::filtering::phase_a::diff_and_update_scroll_worker(
+                            tier,
                             has_alpha,
                             bp,
                             aos,
