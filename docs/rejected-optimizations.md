@@ -8,9 +8,9 @@ not repeat the same dead ends.
 
 All empirical codec and pipeline measurements below were run on `release-lto`
 builds (`-C target-cpu=x86-64-v3`, alignment-controlled with
-`-align-all-functions=6`, both 16C/8D multithreaded and 1T `tcache=0`) across
-real desktop screenshots, incremental UI/scroll/tab-switch sequences, and
-synthetic stress workloads.
+`-align-all-functions=6`, both multithreaded up to 16C/16D — earlier runs used
+16C/8D — and 1T `tcache=0`) across real desktop screenshots, incremental
+UI/scroll/tab-switch sequences, and synthetic stress workloads.
 
 ## Evaluated and Rejected
 
@@ -183,11 +183,12 @@ soundness boundary.
 
 Evaluated hoisting all per-frame scan/plan vectors onto `ShardingCompressor` and
 `ShardingDecompressor`, switching `tile_rects` to `Arc<[TileRect]>`, and
-stack-allocating `DecodeCacheCtx::put_claimed` with 64 B alignment padding.
+stack-allocating the former `DecodeCacheCtx::put_claimed` array with 64 B
+alignment padding.
 
 Rejected because driving per-frame scratch allocations down to `0 ops / 0 B` on
 static/typing frames moved alignment-controlled E2E latency by `0`–`7 us/frame`
-(`< 1%`) while embedding `DecodeScratch` inline caused repeatable MT
+(`< 1%`) while embedding a `DecodeScratch` struct inline caused repeatable MT
 false-sharing decode regressions (`+3.7%` to `+6.8%`). Only the two
 zero-complexity simplifications (borrowing `&[RowBand]` in
 `plan_incremental_scan` and dropping a redundant `tile_rects.clone()`) were
@@ -291,6 +292,648 @@ unlike bimodal `TextSafe` (early-bailing `1,574/1,574` photo quadrants at
 `+57.9%` 1T photo scan time without ~800–1,200+ lines of multiply-heavy 4-arch
 SIMD.
 
+### Stateless unhinted 2D Stage 3 `CopyRect` detection
+
+Evaluated running 2D patch matching (`stage3_2d` in `src/filtering/scroll.rs`)
+unconditionally without pointer/scroll translation hints, including an
+ultra-lean stateless variant (`28x20` patch, 1024-slot 4 KiB table,
+`+/-192 x +/-140` search), against gating `stage3_2d` on pointer/scroll
+translation hints (`36x36` / `28x24` in a 2048-slot 8 KiB L1d table) while
+keeping Stage 1 vertical/multi-pane, Stage 2 1-row 256-slot horizontal/sidebar
+(`stage2_horizontal`), and `try_last_copy_rects` frames `2..N` stateless.
+
+Rejected stateless Stage 3 because full unhinted `S2+S3` added `+21.98` to
+`+27.53 us` cold DRAM on non-scroll frames (`stage3_2d` alone `17.03`–
+`21.69 us`). Even the ultra-lean stateless variant still regressed `Def` MT
+(`tab_4k_aba_return +3.5%`, `popup_4k_close +8.4%`,
+`hybrid_mixed_128_incremental +6.2%`, `aos_crop_40_xrgb +3.0%`,
+`scroll_4k_full_dy1200 +4.7%`) and `A6` MT (`hybrid_mixed_128_incremental
++2.1%`, `aos_crop_120_xrgb +2.8%`), degraded 2D recall (missing
+`c2d_diag_4k_m96_m64` `0/1` and hitting `9/10` on `c2d_diag_4k_smooth_10f`),
+and bloated `scroll.rs` `.text` (`112.8 KiB`, Tier-0 stack `472 B` vs `328 B`).
+Gating `stage3_2d` on translation hints eliminated unhinted miss cost
+(`+0.0 us`) while keeping `100%` recall across all 14 2D workloads (including
+unhinted frames `2..10` drag and diagonal inertia via `try_last_copy_rects`).
+
+### Full-motion bypass skipping Phase-A hashing and `CacheHit` lookup
+
+Evaluated skipping Phase-A tile hashing and `CacheHit` lookups once sustained
+full-motion churn triggers after `K` consecutive frames (`Design B`, tested at
+`K = 4`, `K = 8`, and with 1-in-16 tile probing), compared to bypassing only
+S3-FIFO L2 admission while keeping hashing and `CacheHit` lookups active
+(`Design A`, `K = 8`).
+
+Rejected skipping hashing and `CacheHit` lookups because it broke
+return-to-cached-content hits on same-surface return after 30–60 motion frames
+(`0.0%` vs `100.0%` hit rate; `3.13 MB` Lossless, `2.04 MB` Hybrid `Q90 4:4:4`,
+and `1.84 MB` Hybrid `Q85 4:2:0` return wire vs `3,282 B`), eliminated
+static-overlay hits during partial-screen motion (`0/105` vs `15/105` hits,
+`+499 KB` Lossless / `+243 KB` Hybrid wire), and at `K = 4` broke 8-tab cycling
+(`0.0%` hit rate on passes 2–3 vs `98.2%` at `K = 8`; 1-in-16 probing recovered
+only `13.4%`). On pure sustained 4K motion, skipping hashing added only `-0.1%`
+to `-1.4%` 1T E2E over admission-only bypass (and regressed
+`motion_4k_mixed83_lossless_60f` `+2.0%` MT), whereas admission-only bypass
+(`K = 8`) already cuts client L2 `VmRSS` `-80.4%` to `-87.2%` and lossless
+decode `-19.7%` to `-27.8%` MT while preserving `100%` hit rates.
+
+### Write-side `write_vectored` tile batching and read-side `BufReader` bypass
+
+Evaluated two zero-copy socket framing changes alongside read-side exact
+bounded reads (`read_exact_vec`, kept to eliminate `> 64 KiB` realloc cliffs):
+(1) write-side `write_vectored` (`IoSlice`) tile batching (`+408` net prod
+lines across `src/serialization/framing.rs` and `src/serialization/mod.rs` with
+a 4 KiB inline fast path and persistent scratch) to avoid `BufWriter` copies on
+`> 4 KiB` payloads, and (2) a read-side `BufReader` `>= 32 KiB` direct-read
+bypass (`+75` prod lines).
+
+Rejected both. For write-side `write_vectored`, despite wins on synthetic
+uncompressible `dithered_photo_4k`, incremental alignment-controlled E2E MT
+(`A6`, 9 pairs) on real workloads was flat or regressed (`e2e_aos_4k_xrgb
+-0.24%` `5/9`, `e2e_aos_4k_argb +4.42%` `2/9`, `e2e_cold_4k_first -0.21%`
+`3/9`, `e2e_screenshot_web_14f -0.60%` `4/9`, `e2e_hybrid_4k_q90_444 +0.54%`
+`4/9`), final `Def` 1T E2E regressed `+2.45%` to `+4.91%` on 7/8 workloads
+(`0/5`–`2/5` wins), and 50 Mbps WAN high-priority interleaving showed severe
+tail jitter (`1.13 -> 46.30 ms` `Def`, `1/3` wins) vs stock `BufWriter`. For
+read-side `BufReader` `>= 32 KiB` direct bypass, pinned same-CCX `A6`
+`read_loop` CPU regressed `+11.7%` on `dithered_photo_4k` (`4.522 -> 5.053 ms`)
+and `+14.5%` on `aos_4k_xrgb` (`1.927 -> 2.207 ms`) because `BufReader(256 KiB)`
+already coalesces 2–4 tiles per `recvfrom()` syscall and L2-hot userspace
+copies beat issuing extra per-tile syscalls.
+
+### Bit-exact lossless temporal `DeltaTile` (`curr - prev` / `curr ^ prev`)
+
+Evaluated bit-exact temporal pixel deltas (`curr.wrapping_sub(prev)` /
+`curr ^ prev`) across 55 workloads (modal focus scrims, hover tints, text
+selections, glass HUDs, and sparse overlays), 14 delta formats, and 8
+zero-double-encode selectors, strictly guarded by a 1-bit per-quadrant
+`prev_lossy` bitset in Hybrid mode so JPEG tiles are never delta bases.
+
+Rejected at Phase 0 on six independent grounds. First, `prev_lossy` collapses
+Hybrid mode, blocking `95%`–`100%` of dirty photo tiles and `57/148` tiles
+(`~65%` of wire) on 4K web (dark 45% scrim Oracle `-2.5%` Q90 / `-2.7%` Q85 and
+`0.0%` on selector `S4`; light 35% scrim `-4.7%` / `-5.2%` `S4`; all photo
+hovers, tooltips, subtitles, and rubberbands `0.0%`), while on photo workloads
+where Lossless deltas win (4K subtitles `218.7 -> 101.2 KB`), Hybrid Q90
+baseline without deltas is already smaller (`92.4 KB`). Second, multiplicative
+alpha scrims scale delta gradients by `a / (1 - a)` (`0.82` at 45% dark scrim
+yielding `-4.0%` Lossless Oracle and `0.0%` `S4` on 4K web; `4.56` at 82% glass
+HUD where `curr` beats `delta`), while tight dirty-bbox cropping already
+eliminates `68%`–`96%` of sparse overlay wire (`-91.3%` rubberband, `-96.1%`
+crosshair, `-83.3%` 1-line selection). Third, workloads fragment across
+incompatible delta formats (SubGreen+predicted for photos/scrims, raw 3-byte
+for subpixel-RGB IDE, palette-XOR for inverse video, palette-sub for UI hover).
+Fourth, uncached frame-dependent deltas cannot populate frame-independent
+S3-FIFO L2 `ClientTileCache`, turning a 2-cycle modal open/close from `2.58 MB`
+into `~4.92 MB` (`+91%` worse on dark scrim, `+62%`–`+70%` on light scrim,
+`+46%` on IDE selection). Fifth, preserving `prev` during synchronous Phase A
+breaks `finish_full_quadrant` shadow-read elision (`+1.87 ms` at 16T = `+103%`
+on Phase A, plus `+0.59 ms` AVX2 selector = `+51.4%` total encode slowdown on
+`warm_4k_full_diff` with `0 B` saved), and 2-slot swapchain AVX2 decode is
+`1.42x`–`2.15x` slower on 4K frames (`2.10 -> 2.97`–`3.55 ms` dark scrim,
+`2.23 -> 3.58`–`4.54 ms` light scrim, `1.77 -> 3.04`–`3.80 ms` warm diff at 8T).
+Sixth, safe implementation across Phase A, `prev_lossy`/`CopyRect`,
+`ServerTileCache`, wire framing, 2-slot swapchain, and five SIMD tiers costs
+~`1,150`–`1,750` net prod lines for negative end-to-end value.
+
+### Custom RLE and long-match sequence emission on mixed `AosZstd` tiles
+
+Evaluated emitting custom zero-run (`offset = 1`, `ml >= 8..32`), any-byte /
+3-byte pixel (`offset = 1, 3`), 2D vertical (`offset = row_bytes`), and
+lightweight L1-hash long-match (`ml >= 12..24`, `step = 3, 4`) sequences via
+`ZSTD_compressSequencesAndLiterals` on non-literal-only `AosZstd` BGR tiles to
+avoid short matchfinder overhead on mixed UI+photo regions while keeping zero
+wire or decoder changes.
+
+Rejected because unconditional RLE bloats real UI and text workloads (`+4.98%`
+Lossless / `+8.44%` Hybrid web, `+6.98%`–`+9.67%` warm 4K desktop, `+82.24%`
+4K IDE for `ml >= 12` zero-runs; pure `offset = 3` pixel RLE also regresses
+stock Zstd decode `+92%` to `+308%` by missing libzstd's fast `offset = 1`
+RLE copy loop), 2D vertical scanning slows encode `+57%` to `+131%` with
+negligible wire gain, and custom L1 long-match hashing still bloats Hybrid web
+(`+1.52%`) and IDE (`+1.95%`) while running `+2.9%` to `+13.5%` slower than
+libzstd's fused `L-2` + Huffman + `MinMatch(7)` matchfinder. Even with a fast
+AVX2/SWAR zero-run emitter (`-37%` to `-51%` isolated Zstd encode, `-24%` to
+`-30%` decode), safe zero-double-encode non-zero-match strip selectors yield
+only `-0.17%` to `-0.41%` total wire on real web/desktop while regressing 1T
+encode on 4K desktop (`+2.0%`), IDE (`+2.1%`), and cropped AoS (`+1.1%` to
+`+5.9%`) due to per-tile probe cost; looser selectors immediately bloat warm
+4K (`+0.26%` to `+0.96%`) and IDE (`+0.87%` to `+1.97%`). On pure photo and
+cropped AoS tiles where RLE helped, tuning the existing
+`probe_literal_only_huffman` thresholds captured `2x` larger CPU gains (`-8%`
+to `-15%` 1T encode) with zero added code complexity.
+
+### Streaming tile empty-flush threshold and `write_loop` `BufWriter` cap
+
+Evaluated adding a non-zero buffered-byte flush threshold (`8`–`128 KiB` or
+never) on `TryRecvError::Empty` and lowering `MAX_COALESCED_TILE_BYTES`
+(`32`–`128 KiB`) in `StreamingCompressedTiles::framed_write_with_interleave`,
+plus capping `write_loop`'s `BufWriter` capacity from `wmem_max` (`4`–`16 MiB`)
+to `wmem_max.min(256 KiB)` or `wmem_max.min(512 KiB)` across 12 real streaming
+workloads over `UnixStream::pair()` (localhost, 50 Mbps, and 10 Mbps paced
+relay; both 16C/8D MT and 1T).
+
+Rejected at Phase 0. First, `framed_write_with_interleave` already flushes on
+every `TryRecvError::Empty` (`0 B` threshold) before blocking for the next tile
+(disabling mid-frame flushes regressed full-frame localhost MT E2E `+28.6%` to
+`+40.4%` and 1T E2E `+39.4%` to `+93.8%`, plus `+33.9%` 1T on 4K scroll).
+Raising the empty-flush threshold above `0 B` monotonically degraded
+time-to-first-tile and 1T E2E (`+3.2%` to `+30.6%` on 4K cursor/highlight,
+`+2.1%` to `+13.9%` on `hybrid_cold_4k_first`, `+3.3%` to `+18.1%` on
+`screenshot_web`) because saving a `~1 us` `write()` syscall is dwarfed by
+delaying `wprsc` decode `100`–`600 us` for the next tile; WAN E2E was
+wire-bound (`+/-0.3%`) with `0 B` achieving the lowest TTFT. Lowering
+`MAX_COALESCED_TILE_BYTES` below `256 KiB` multiplied `write()` syscalls
+(`photo_3d` `15 -> 52`, E2E `+11.9%`) with no TTFT gain. Second, capping
+`write_loop`'s `BufWriter` to `256 KiB` clashed with
+`MAX_COALESCED_TILE_BYTES = 256 KiB` (batch overshoot + framing headers caused
+mid-tile auto-flushes followed immediately by `stream.flush()`, raising
+`photo_3d` `write()` syscalls `+60%` from `15.5 -> 24.8`), while capping at
+`512 KiB` was flat on MT/1T/WAN E2E and saved `0 KiB` of real `VmRSS`
+(`AnonHugePages = 0 KiB`, shrinking only unused `VmSize` because Linux
+demand-pages `BufWriter` and flushes occur at `<= 256 KiB` payloads).
+
+### Conditional `SubGreen` (`NoSubGreen` flag) on `AosZstd` tiles
+
+Evaluated adding a per-tile `NoSubGreen` mode (encoding raw 3-byte BGR instead
+of `(B - G, G, R - G)` inside an unused 1-byte payload tag bit at `+0 B/tile`)
+to avoid decorrelating RGB subpixel-AA fringes on UI and IDE `AosZstd` tiles.
+
+Rejected because under adaptive 4-predictor `{None, Sub, Up, SubUp}` filtering
+(`L-2` + Huffman + `MinMatch(7)` and literal-only 4-way Huffman), unconditional
+raw BGR bloats every workload: `+5.31%` across 6 real 4K IDE/terminal/web-docs
+captures (`+2.17%` to `+6.55%` on the 4 RGB subpixel-AA captures; `+7.56%` to
+`+12.33%` on grayscale-AA), `+22.35%` Lossless / `+17.63%`–`+18.95%` Hybrid web
+screenshots, `+26.31%` cold 4K desktop, `+15.87%` / `+13.12%` warm 4K desktop,
+`+8.65%` photo/3D, and `+5.94%`–`+7.32%` synthetic full/cropped AoS (`L1` +
+`MinMatch(7)` behaves identically). Even an unreachable zero-cost per-tile
+oracle (`min(SubGreen, NoSubGreen)`) saves only `-0.14%` on 4K IDE (`-0.03%` to
+`-0.50%` on individual subpixel-AA captures), `-0.18%` Lossless / `-0.11%`
+Hybrid web, `-0.03%`–`-0.05%` cold 4K desktop, and `0.00%` (`0/70`–`0/76` tiles)
+on warm 4K desktop; the only `> 1%` oracle (`-1.83%` photo/3D, `-2.02%`–`-2.45%`
+photo-tiled stress frames) comes exclusively from 4 synthetic/dithered CG
+renders (`0/210` wins on real camera photos). Across 25 cheap sampled-row
+(`2`/`4`/`8`-row `Up`, `Sub`, `Best4`, `NZ`, `H0`, and fringe) selectors, every
+zero-double-encode rule bloats real web (`+0.04%`–`+1.70%`, worst image
+`+1.03%`–`+7.69%`) and IDE (`+0.02%`–`+1.05%`) while regressing AVX2 1T encode
+CPU (`+0.75%`–`+1.54%`) and failing to justify a new wire tag plus `NoSubGreen`
+encode/decode/fused-`Up` kernels across all 5 SIMD backends. On UI/IDE tiles,
+the dominant gap vs `SubGreen` adaptive filtering is instead the `None`
+predictor (`p_mode = 0`, also rejected below due to `libzstd` `offset = 3`
+decode stalls), which alone saves `-10.22%` (`-10.38%` oracle) on 4K IDE and
+`-3.60%`–`-5.10%` oracle on warm 4K desktop; even on top of
+`min(Base, SubGreen+None)`, adding `NoSubGreen` yields only `-0.04%`–`-0.06%`
+on web and `0.00%` on warm 4K desktop.
+
+### `None` predictor (`p_mode = 0`) on text and UI `AosZstd` tiles
+
+Evaluated selecting whole-tile, strip-level, or per-row `None` prediction
+(`p_mode = 0`) with existing `SubGreen(BGR)` on `AosZstd` text/UI tiles (zero
+wire or decoder changes) so cross-line LZ77 glyph matches survive instead of
+being broken by per-row SAD picking `Up` on blank rows.
+
+Rejected due to a severe Zstd decompression regression caused by `offset = 3`
+overlapping copies on 3-byte-packed BGR streams. A zero-double-encode 8-row-pair
+selector (`nfS8 <= 22%`, `nfSh24 >= 55%`, `vs8 <= 15%`, `2*nfV >= nfH`,
+`area >= 2048`) cleanly captured wire savings (`-9.75%` IDE 4K, `-7.59%` cropped
+IDE, `-3.05%` to `-4.36%` warm 4K diffs, `-1.40%` to `-2.18%` web screenshots,
+`+0.00%` across `2,099` photo/cropped-AoS tiles, `+0.17%` worst real image,
+`+0.00%` worst adversarial tile), while per-row rules bloated IDE (`+1.30%` to
+`+3.28%`) and strip rules slowed encode (`+5.1%` to `+9.1%`). However, real
+`release-lto` AVX2 benchmarks showed decode regressing `+45.1%` 1D (`4.87 ->
+7.07 ms/frame`, `0/11` wins) and `+33.3%` 8D MT (`0.78 -> 1.04 ms/frame`, `0/9`
+wins; `+48.1%` 1D / `+41.2%` 8D MT on subpixel-RGB IDE), `+4.6%` to `+5.6%` 1D
+on web screenshots, and `+9.8%` to `+10.5%` 1T on warm 4K, while the selector
+scan slowed non-IDE encode `+0.3%` to `+1.2%` 1T (`236 Mbps` 1T CPU breakeven
+on IDE). Root cause: under `p_mode = 0`, `SubGreen(BGR)` turns every non-black
+background (including `#ffffff` and `#1e1e1e`) into period-3 repeats (`86%`–
+`91%` of tile bytes), which Zstd encodes at `offset = 3` (`23.8%` of IDE match
+bytes vs `1.6%` baseline). In `libzstd`'s `ZSTD_overlapCopy8`, `offset = 3`
+produces `diff = op - ip = 9 < 16`, so `ZSTD_wildcopy`'s `COPY8` loop reads 1
+byte behind the previous 8-byte store on every iteration and stalls x86-64
+store-to-load forwarding (`+83.9%` Zstd decode, `48.9 -> 89.9 us/tile`, swamping
+the `-18.8%` unfilter saving). Whole-tile `Sub` (`p_mode = 1`) verified the root
+cause by dropping `offset = 3` to `0.0%` and cutting Zstd decode `2.21x`
+(`40.6 us/tile`), but bloated wire `+4.30%` on IDE (`+6.64%` hybrid web). No
+zero-wire-change mitigation helped: Zstd `L1`, `L-3` to `L-10`, `MinMatch` 4–6,
+and mixing `Up` on identical rows all remained `+45%` to `+98%` slower in Zstd
+decode, and even subtracting the dominant background pixel still left `18.2%`
+`offset = 3` match bytes (`+50.6%` Zstd decode). A ~20-line portable C
+`ZSTD_wildcopy` constant-pattern patch eliminates the STLF stall, flipping
+triggered IDE Zstd decode `-54.1%` (`89.5 -> 41.1 us/tile`) and E2E IDE decode
+`-14.2%` to `-15.2%` vs stock baseline, so `p_mode = 0` remains blocked unless
+clients ship a patched `libzstd` short-offset wildcopy.
+
+### Per-channel planar literal-only Zstd (`[G, B-G, R-G]`) on `AosZstd` tiles
+
+Evaluated separating filtered `SubGreen(BGR)` residuals into per-channel planar
+blocks (`[G, B-G, R-G]` 3-block or `[G, (B-G)||(R-G)]` 2-block) via
+`ZSTD_compressSequencesAndLiterals` (`Nb_Sequences = 0`) using an unused 1-byte
+payload tag bit (`+0 B/tile`), along with alternate color transforms (`R-B`,
+bijective 8-bit modular `YCoCg`), per-channel `{None, Sub, Up, SubUp}`/`Paeth`
+predictors, and per-channel `H0` probe expansion.
+
+Rejected on real-workload wire ceiling, CPU regressions, and five-architecture
+decoder complexity. On currently triggered literal-only tiles, 3-block
+`[G, B-G, R-G]` cut wire `-2.47%` (`-2.87%` of `Huf4x`, `-82.9 KB/frame`) on
+lossless photo/3D, `-2.23%` on synthetic 4K photo AoS, and `-1.00%` to `-1.37%`
+on cropped AoS, but saved only `-0.07%` on lossless web (`4/1,086` tiles) and
+cold 4K desktop (`1/100`), `-0.01%` on Hybrid web (`3/1,137`), and `0.00%` on
+Hybrid 4K desktop, warm 4K diffs, and 4K IDE. Even an unreachable zero-cost
+per-tile oracle across all `AosZstd` tiles saved only `-0.32%` on lossless web
+(`-5.5 KB/frame`), `-0.26%` cold 4K, `-0.10%` warm 4K, `-0.04%` Hybrid web, and
+`0.00%` on Hybrid 4K desktop and 4K IDE (Hybrid routes photos to TurboJPEG, and
+UI/text tiles rely on 3-byte LZ77 matches); zero-double-encode per-channel `H0`
+probes captured `-0.08%` to `-0.16%` on lossless web and `-0.00%` to `-0.01%`
+on Hybrid web. Two-block `[G, (B-G)||(R-G)]` lost `40%`–`65%` of the wire gain
+(`-1.46%` photo/3D, `-0.80%` 4K photo, bloating tinted CG tiles) and errored on
+incompressible `256x256` tiles (`131,072 B == ZSTD_BLOCKSIZE_MAX`); `R-B` and
+modular `YCoCg` bloated photo/3D (`+0.69%` to `+1.58%`) and cropped AoS. In
+`release-lto` AVX2 benchmarks, 3-block planar regressed encode `+4.9%` to
+`+6.1%` 1T on full `256x256` photo tiles (`+11.4`–`11.7 us/tile` deinterleave
+plus `+6.5%`–`+7.3%` Zstd encode for 3 Huffman tables vs 2; direct planar
+filtering remained `+7.5`–`8.3 us/tile` slower than AoS) for `-1.2%` to `-1.7%`
+1T decode (`737`–`829 Mbps` 1T breakeven). On `<= 128 KiB` cropped/partial
+tiles, splitting 1 block into 3 inflated Zstd encode `+36.8%`–`+43.1%`, Zstd
+decode `+36.2%`–`+40.3%`, and planar unfilter `+27.0%`–`+71.9%`, regressing
+total 1T encode `+7.3%`–`+9.8%` and decode `+10.8%`–`+14.2%` (`34`–`69 Mbps`
+breakeven; `+4.5%`–`+11.2%` on triggered web/4K tiles). Gating to `> 128 KiB`
+tiles dropped cropped AoS, cold 4K, and all Hybrid workloads to `0.00%`, leaving
+only `-2.09%`–`-2.17%` on pure lossless photos with `+4.9%`–`+6.1%` slower
+encode—unjustifiable for a wire-format bump, `+3.0 MiB` worker scratch RSS at
+16C, and ~800–1,200+ lines of planar deinterleave and five-backend SIMD decode.
+
+### LPT tile scheduling across encode, streaming decode, and batch decode
+
+Evaluated longest-processing-time-first (LPT) tile dispatch across all three
+parallel tile pipelines: encode Phase B (free Phase-A metadata tiers `E1a`
+per-bucket / `E1a_solid_main` / `E1b` global, plus 1-byte previous-frame
+`ShadowBuffer` cost hints `E2a`/`E2b`), streaming decode (`D2` zero-stall
+5-bucket / `BinaryHeap` priority queues over `crossbeam_channel`, pure FIFO
+`Mutex`+`Condvar` control, and 4-tile/8-tile/`100 us` initial reorder windows),
+and batch `decompress_and_unfilter` (`D1` 5-bucket and full score sort).
+
+Rejected across all three surfaces. On encode Phase B (`16C/8D` and `8C/4D`),
+per-tile durations do span `~2 us` (`Hit`/`Solid`) to `~490 us` (`Jpeg`), yet
+global LPT (`E1b`, `E2b`, and even an exact-duration live oracle) destroys
+Phase A->B L2/CCX work-stealing affinity and regresses `16C` encode `+2.16%` to
+`+4.26%` geomean (`+5.9%` to `+14.3%` on 2-pass 4K, `+7.1%` to `+12.6%` on 4K
+IDE) and `8C` encode `+2.73%` to `+2.86%` (`+5.5%` to `+9.3%` on warm 4K diffs);
+on live streaming localhost, global encode LPT also causes Johnson's-rule TTFT
+starvation (`+7.7%` to `+13.0%` E2E regression when all 16 workers start on
+`500`–`800 us` tiles). Affinity-preserving per-bucket LPT (`E1a`) has only
+`-0.2%` to `-1.4%` simulated ceiling and regresses alignment-controlled encode
+(`+2.42%` `16C/8D`, `+0.14%` `8C/4D` A6) and `8C/4D` E2E (`+0.68%` A6 / `+1.70%`
+Def); emitting `Solid` serially on the main thread (`E1a_solid_main`) delays
+pool launch (`+1.12%` A6 `8C/4D` E2E), and 1-byte previous-frame hints (`E2a`)
+add `ShadowBuffer` state and `AtomicU8` writeback overhead (`+2.70%` Def /
+`-0.37%` A6 `16C` enc, `+0.93%` A6 `8C/4D` E2E) without beating stock even on
+correlated animations. On streaming decode (`wprsc`), `wprsd` completion order
+is anti-LPT (`46%`–`58%` of heaviest 10% tiles arrive in the final 25%), but at
+`50 Mbps` WAN the pipeline is wire-bound (`0.19`–`0.46 ms` post-last-tile
+tail = `0.1%`, `0.00%`–`+0.01%` delta even for a full oracle; initial reorder
+windows add `+0.1`–`0.24 ms` stalls). On localhost, replacing lock-free
+`crossbeam_channel` `recv()` with a `Mutex`+`Condvar` single-reader queue adds
+`+3.48%`–`+5.19%` (`16C/8D`) and `+1.50%`–`+5.68%` (`8C/4D`) sync overhead
+(measured directly via the `d2_fifo` control), causing `d2_bucket` to regress
+standalone streaming decode on small/fast frames (`+42%`–`+64%` cursor updates,
+`+8.5%`–`+15.7%` popup close, `+3.3%`–`+14.1%` 4K IDE) and `8C/4D` streaming
+E2E (`+0.74%` A6 / `+2.41%` Def), leaving only `-1.38%` A6 (`-1.77%` Def) on
+`16C/8D` localhost E2E for `~115` LOC of tricky blocking concurrency code.
+Batch `decompress_and_unfilter` (`D1`) is benchmark/test-only (never called by
+`wprsc`) and nets only `-1.23%` (`8D`), `-1.01%` (`4D`), and `-0.98%` (`16D`)
+A6 geomean while regressing `ide_corpus` (`+5.0%` `8D`) and lossless web/4K
+(`+2.2%`–`+4.8%` `16D`) by disrupting raster output-buffer write locality.
+
+### Non-period-3 `p_mode = 0` (`None`) `AosZstd` text/UI tile layouts
+
+Evaluated four non-period-3 `p_mode = 0` (`None`) tile layouts designed to
+capture cross-line LZ77 text/UI savings without `libzstd`'s period-3 `offset =
+3` (`diff = 9 < 16`) store-to-load forwarding decode cliff (`+82.9%` Zstd
+decode / `+45.2%` 8D AoS MT on 4K IDE): 4-byte raw `BGRX_Raw` (`offset = 4`,
+zero SIMD), 4-byte `SubGreen` `BGR0_SG` (`offset = 4`, 2-insn enc / 3-insn
+dec), per-row planar `RowPlanar_SG` (`[G | B-G | R-G]` per row, `offset = 1`,
+`192 KiB`), and tile-planar `TilePlanar_SG` (3 contiguous `64 KiB` planes in
+1-stream, 3-block flushed, and 3-stream variants, `offset = 1`), alongside
+raw-channel planar variants, inline 4-byte alpha on translucent `Argb8888`, and
+a 12-point Zstd encoder sweep (`L-3`/`L-2`/`L-1`/`L1` x `MinMatch` `4`–`7`;
+`libzstd 1.5.7` rejects `MinMatch(8)`).
+
+Rejected all four. Both planar layouts (`RowPlanar_SG`, `TilePlanar_SG`) broke
+multi-channel LZ77 glyph matches, exploding sequence counts `2.53x`–`2.83x`
+(`974 -> 2,469`–`2,754 seq/tile`), bloating 4K IDE wire `+20.8%` to `+46.9%`
+across every Zstd level and `MinMatch` (even `+21.1%` to `+22.1%` on grayscale-
+AA syntax-highlighted IDE with 3-block flushing, `0` RLE blocks), bloating web
+(`+0.42%` to `+3.39%`) and warm 4K (`+2.47%` to `+8.59%`), and slowing 4K IDE
+encode `+44.5%` to `+54.2%` 1T (`+33.7%` to `+39.5%` 16C MT) and decode `+14.3%`
+to `+17.1%` 1T (`+14.8%` to `+18.0%` 8D MT). Both 4-byte layouts eliminated
+`offset = 3` (`24.0% -> 0.0%`, shifting to `20.2%`–`27.0%` `offset = 4`) and
+killed the IDE Zstd decode cliff (`88.2 -> 48.8`–`49.7 us/tile`), but expanding
+tiles `+33.3%` (`192 -> 256 KiB`) plus requiring `L-1` (`stepSize = 2`) instead
+of `L-2` (`stepSize = 3`) produced an unfavorable tradeoff. Without `SubGreen`,
+`BGRX_Raw` halved IDE savings (`-5.61%` gated / `-5.75%` uncond vs `-9.91%` for
+3-byte `None`) while bloating every non-IDE workload (`+2.31%` Lossless /
+`+3.73%` Hybrid web, up to `+19.82%` on `news.ycombinator.com`, `+1.00%` to
+`+2.64%` 4K desktop, `+2.55%` cropped editor; `37.6%` precision) and slowing
+IDE encode `+14.7%` 1T / `+10.2%` 16C MT. `BGR0_SG` (`L-1_MM7`) kept only
+`-4.42%` gated 4K IDE wire (`-2.86%` RGB subpixel-AA, `-0.44%` Lossless /
+`-0.66%` Hybrid web, `-2.02%` / `-2.88%` warm 4K) while bloating 4K desktop
+(`+0.20%` to `+0.47%`) and `6/14` web pages (up to `+1.10%`; `68.7%` overall
+precision, `71.1%` tightened), slowing encode `+16.5%` 1T / `+8.6%` 16C MT on
+IDE (`+19.2%` 1T / `+5.4%` 16C MT on subpixel-AA IDE, `+11.2%` 1T / `+8.6%` 16C
+MT on Hybrid web, `+10.7%` to `+16.1%` 1T on warm 4K), still slowing non-IDE
+Zstd decode `+13.9%` to `+15.0%` from `+75%`–`+79%` extra sequences (`1T` net
+CPU breakevens `50`–`51 Mbps` web, `117 Mbps` subpixel IDE, `214 Mbps` all IDE,
+`202`–`220 Mbps` warm 4K), and adding a wire-incompatible tag, 5-arch SIMD plus
+selector, and `+1.5 MiB` worker scratch RSS. Inline 4-byte alpha saved `-5.3%`
+to `-24.1%` (`-14.5%` to `-24.1%` when separate alpha exceeded `70 KB/frame`)
+only on translucent non-constant-alpha `Argb8888` IDE frames, which are rare
+relative to opaque `Xrgb8888` surfaces.
+
+### Unconditional optimal JPEG Huffman coding (`optimize_coding = TRUE`)
+
+Evaluated enabling libjpeg-turbo two-pass optimal Huffman coding
+(`cinfo.optimize_coding = TRUE`) unconditionally (and tile-size-gated) on
+perceptual `jpegli-YC135` `Hybrid` JPEG tiles (`Q90 4:4:4`, `Q85 4:2:0`,
+`Q85 4:4:4`, `Q95 4:4:4`, `Q75 4:2:0`), plus omitting the 18-byte JFIF `APP0`
+marker (`write_JFIF_header = FALSE`).
+
+Rejected as an unconditional (or tile-size-gated) default; deferred for future
+WAN / bandwidth-pressure gating. Optimal Huffman is 100% bit-exact (`0` pixel
+diffs across `15,020` tiles, `0` tiles regressed in size), shrinks wire across
+every workload (`-6.9%` to `-9.6%` total / `-8.4%` to `-12.5%` JPEG on photos,
+`-6.1%` to `-6.8%` on `128x128` splits, `-2.1%` to `-2.5%` on cold 4K, `-18.6%`
+to `-38.7%` on small cropped tiles via `-262` to `-308 B/tile` shorter `DHT`
+plus shorter `SOS` scans), speeds up `tj3Decompress8` decode (`-1%` to `-7%`),
+and triggers zero steady-state `mmap`/`munmap` churn. However, two-pass coding
+slows isolated JPEG tile encode `2.0x`–`2.45x` (`+74%` to `+145%`), regressing
+16C/8D MT encode `+8.2%` to `+84.0%` (`Q90 4:4:4`) / `+5.2%` to `+52.0%`
+(`Q85 4:2:0`), 1T encode `+8.6%` to `+88.5%`, localhost `UnixStream` E2E
+`+7.3%` to `+25.0%` (`Q90 4:4:4`, `0/9` wins) / `+3.3%` to `+19.8%`
+(`Q85 4:2:0`), and 16-worker `VmRSS` `+2.2` to `+7.3 MiB` (retained in thread
+arenas across `malloc_trim(0)`). Full-frame breakeven is `28`–`86 Mbps` 1T
+(`246`–`673 Mbps` 16C MT), while live WAN E2E wins unanimously at `50 Mbps`
+(`-0.7%` to `-7.6%`, `-1.5` to `-10.6 ms/frame`) and `10 Mbps` (`-0.8%` to
+`-7.3%`, `-8.1` to `-53.0 ms/frame`), making it a strong candidate solely under
+adaptive WAN link-pressure gating. Omitting the JFIF `APP0` header saves only
+`-18 B/tile` (`-0.05%` to `-0.12%` of real frame wire) and is not worth
+dropping standard JFIF headers.
+
+### Symmetric CCX / L3-slice worker thread affinity (`sched_setaffinity`)
+
+Evaluated pinning `WorkerPool` threads on Linux via `/sys/devices/system/cpu`
+L3 `shared_cpu_list` and NUMA topology (`A1_L3_Blk` contiguous L3 blocks
+preserving Phase A->B neighbor stealing, `A1c_L3_Clr` plus caller pinning,
+`A1r_L3_RR` round-robin L3 blocks, `A2_L3_Node` single-NUMA L3 blocks, and
+`A3_Core` 1-core pinning) against Linux CFS default (`A0_OS`) on top of
+auto-sized `1..=16` worker pools (`release-lto`, `-align-all-functions=6`, 3
+interleaved passes across 1-CCX 8c, 2-CCX 16c, 4-CCX 32c, 2-NUMA 64c,
+unpinned/clustered background hogs, and 2-process localhost `wprsd+wprsc` E2E).
+
+Rejected all affinity policies. On uncontended 4-CCX 32c (16 workers across 4
+L3 slices), CFS already spreads runnable wakeups dynamically while every
+workers-only pinning policy regressed or stayed flat (`A1_L3_Blk` `+5.26%` enc
+/ `+1.57%` dec, `A1r_L3_RR` `+0.88%` / `+0.35%`, `A2_L3_Node` `-0.35%` /
+`+0.82%` / `+10.69%` swap, `A3_Core` `+2.98%` / `+0.39%`). On 2-NUMA 64c,
+cross-NUMA L3 spreading regressed heavily (`A1_L3_Blk` `+4.37%` enc / `+11.67%`
+dec / `+13.64%` swap; `A3_Core` `+6.41%` / `+14.14%`), while single-NUMA
+`A2_L3_Node` recovered `-6.04%` enc / `-1.12%` dec on 64c at the cost of
+`+4.13%` 4-CCX localhost E2E and `+10.69%` swap regressions. Pinning the caller
+thread (`A1c_L3_Clr`) regressed decode `+54.4%` to `+64.4%` by restricting
+subsequent thread inheritance to one CCX. On 2-process localhost `wprsd+wprsc`
+4-CCX E2E, every workers-only policy regressed (`+1.13%` to `+5.88%` ALL,
+`+20.80%` Hybrid for `A3_Core` due to cross-process core collisions). Worst of
+all, under clustered background CPU load (`32c` with 16 busy threads pinned to
+CCX 0-1), CFS cleanly migrated `wprs` onto idle CCX 2-3 while every pinning
+policy trapped half the pool on the saturated CCXs, regressing encode
+`+20.0%` to `+27.4%` (`+31.8%` to `+40.0%` Hybrid), decode `+20.4%` to
+`+23.1%` (`+34.2%` to `+38.4%` Hybrid), and localhost E2E `+15.4%` to `+23.9%`.
+
+### Fused `Sub3` / `SubUp3` inverse + `SubGreen`->`BGRA` decode
+
+Evaluated extending the fused `Up` (`p_mode == 2`) single-pass decode kernel to
+`Sub3` (`p_mode == 1`) and `SubUp3` (`p_mode == 3`) with `cur_dec` store elision
+when `!next_needs_prev`, using a unified zero-spill AVX2 prototype
+(`row_sub_or_subup3_subgreen_bgr3_to_bgra::<HAS_PREV, STREAM, CONST_ALPHA,
+WRITE_DEC>`) verified bit-exact across 90 `filtering::` tests and 18 workloads.
+
+Rejected at Phase 0 on four independent grounds. First, unlike `Up` (one
+`vpaddb` with zero horizontal shuffle work), `Sub3`/`SubUp3` + `SubGreen`
+executes `18` shuffle/shift uops per `48 B` on 2 shuffle ports (`9` cycles
+minimum) plus a serial `carry` recurrence; fusing eliminates zero shuffle uops,
+zero ALU uops, and zero framebuffer stores—only `4` L1d-hot `cur_dec` loads per
+`48 B` (hidden behind the shuffle ports) and rare `cur_dec` stores (`WRITE_DEC
+== false` occurs on only `1.0%`–`9.0%` of photo/web/4K `SubUp3` rows, `24.1%` on
+IDE's `7.9%` `SubUp3` rows, and `24.9%`–`44.9%` of `Sub3` rows on real corpora,
+i.e. `~1%`–`6%` of AoS rows). Even in an isolated row microbenchmark at
+`tw = 256, STREAM = true` (`98.2%`–`100%` of real `p1+p3` rows), fusion saved
+only `-2.1%` on `SubUp3` (`71.40 -> 69.89 ns/row`; `-1.0%` with per-pixel alpha)
+and `-4.6%` on `Sub3 WRITE_DEC=false` (`65.05 -> 62.07 ns/row`). Second, total
+`unfilter_aos_zstd_rows` is only `5.4%`–`18.4%` of 1T decode (`5.4%` Hybrid 4K,
+`8.1%` Hybrid web, `11.1%` `photo_3d`, `11.9%` `aos_4k_256_xrgb`, `13.3%` LL
+web), capping real-world decode impact at noise: interleaved `11p+1w`
+`release-lto` A/B (`Def` and `-align-all-functions=6` `A6`, `100%` pixel parity)
+measured `A6 1T` `Real10 +0.17%` (`photo_3d +0.25%`, `aos_4k_256_xrgb +0.67%`,
+`syn_smooth_grad_4k +0.59%`, `syn_sub3_4k -0.62%`), `Def 1T` `Real10 -0.11%`
+(`All18 -0.64%`), `Def 16D` `All18 -0.32%` (`AoS256 +0.23%`, `screenshot_web
++2.38%`), and `A6 16D` `All18 -0.25%` (`AoS256 +0.70%`, `ide_corpus +2.95%`).
+Third, fusing non-streaming (`STREAM = false`) cropped AoS regressed MT decode
+across all four MT matrices (`aos_crop_72_xrgb` `+2.95%` to `+14.40%`,
+`aos_crop_120_xrgb` `+2.40%` to `+10.51%`, `0/11`–`4/11` wins) because
+multi-threaded RFO framebuffer-store contention stalls the ROB inside the
+serial `carry` prefix-sum loop. Fourth, the four AVX2 `unfilter_aos_zstd_rows`
+instantiations bloated `+77.5%` (`19,084 -> 33,874 B`, `+14.8 KiB`;
+`::<true, true>` `+93.8%`, `3,838 -> 7,438 B`), which would also require
+maintaining five `unsafe` SIMD backends (`scalar`, `ssse3`, `avx2`, `avx512`,
+`neon`) for near-zero real-world gain.
+
+### Fused 3-operand `diff_and_update_row_from` and `!move_up` copy+hash
+
+Evaluated fusing `ptr::copy_nonoverlapping(shadow[src_y], shadow[y], ov_bytes)`
+and `diff_and_update_row(wl_shm[y], shadow[y])` inside
+`diff_and_update_scroll_band_with` into a single 3-operand SIMD pass
+`diff_and_update_row_from(wl_shm[y], shadow[src_y], shadow[y])` across all five
+backends (`avx512`, `avx2`, `ssse3`, `neon`, `scalar`), along with non-temporal
+streaming stores (`vmovntdq`) and `!move_up` (`dy > 0`) fused `copy_and_hash`.
+
+Rejected at Phase 0 because the win vanishes on multithreaded hosts (`8C`,
+`16C`, `2-NUMA`) and fails the resulting-complexity bar (`+816` net lines across
+three files / five SIMD backends, plus four scroll-band helpers). Each column
+stripe is only `512 B` (`SUBTILE_W = 128 px` = 8 cache lines, `1.6%` of a
+32 KiB L1D), so baseline `memcpy` lands `shadow[y]` in L1D and
+`diff_and_update_row` immediately reads it from L1D/STLF with zero writes on
+clean scrolled rows; fusing saves zero DRAM or L3 bytes (`~100 MB/frame` on 4K
+scroll saturates single-NUMA memory bandwidth at `~1.5`–`2.0 ms/f`). A
+standalone 10-frame DRAM-cold C microbenchmark confirmed `16T` is flat
+(`1.323` vs `1.312 ms/f`, `-0.8%` on 4K `dy=8`; `1.291` vs `1.345 ms/f`, `+4.2%`
+on 4K `dy=128`; `0.312` vs `0.301 ms/f`, `-3.5%` on 1080p `dy=8`) despite
+`-17.5%` on `1T`. Full alignment-controlled `release-lto` `wprs` sweeps (`Def`
+and `A6`, 100% `dh=` parity) reproduced the exact split: `1T` won `-8.0%` to
+`-27.5%` (`5/5` across all 13 scroll workloads), but `16C` (`9p+1w`) was flat
+to mixed (`Def`: `-4.5%` to `+7.0%`, geomean `+0.7%`; `A6`: `-4.2%` to `+5.2%`
+on 4K scrolls, `+18.0%` `1/9` on `smooth_1080p_10f`), `8C` was flat/negative
+(`Def`: `-5.2%` to `+7.2%`; `A6`: `+19.5%` `0/5` on `smooth_1080p_10f`), and
+`2-NUMA` regressed on smooth scrolls (`+8.2%` to `+18.7%`). Real web pages trim
+constant margins at 16-px granularity (`dst_x = 16/48`), forcing column 0 onto a
+partial-stripe split (`diff_and_update_row` + `diff_and_update_row_from`) that
+becomes the `16C` straggler on 15-column 1080p. Non-temporal `vmovntdq` stores
+also regressed (`+26%` to `+105%` on L3-resident 1080p; `+8%` to `+21%` on 4K
+`dy=8..128` where `shadow[y]` was already read as `shadow[src_y]` inside the
+same column pass). Pure `!move_up` revealed-band fused `copy_and_hash` alone
+only skips L2-hot reads (`< 0.1%` on `16C`, `-1.7%` FullEnc on `1T` `dy=+1200`),
+and extending `tile_hash.rs` with `Range<usize>` prefix copying (`+853` diff
+lines) only affects at most one boundary band (`~2 us` on `16C`).
+
+### Eliminating Hybrid `256x256` `shadow` re-reads via quadrant-first scanning
+
+Evaluated eliminating the `0..ovf_ry` re-scan when `try_encode_2d` overflows 256
+colors on splittable `256x256` Hybrid tiles, along with other remaining Hybrid
+`shadow` re-reads (`is_bimodal_text_safe`, `top_deferred`, `MG verify2`,
+translucent JPEG alpha extraction, and solid quadrants inside `256x256` tiles).
+Phase-0 1T instrumentation (`release-lto`, `x86-64-v3`, `tcache=0`) across 17
+Hybrid workloads showed `try_encode_2d` overflow accounts for only `0.4%`–`0.7%`
+on 4K photos (`0.28`–`0.38 ms/f`, mean `ovf_ry = 1.0`–`1.2`), `2.6%`–`4.6%` on
+web/desktop/IDE/motion (`0.62`–`2.35 ms/f`, mean `ovf_ry = 10.6`–`72.3`,
+overlapped `shadow` reads `0.03x`–`0.12x` frame pixels), and `0.0%` on
+`<= 128x128` incremental frames. Other secondary passes are small or already
+near memory bandwidth: `top_deferred` rescans `0.0%`–`0.5%`, `MG verify2`
+`0.0%`–`1.0%`, `is_bimodal_text_safe` `0.0%`–`0.8%` on UI/IDE and `1.7%`–`2.4%`
+on photos (`0.22 ns/px` AVX2, skipping `DomBg` quadrants), and AVX2
+`filter_alpha_from_bgra` `0.0%` on opaque, `0.6%` on translucent 4K desktop,
+and `3.1%` on translucent 4K photos (`0.23 ns/px` AVX2).
+
+Rejected two prototyped quadrant-order alternatives (`Def` and `A6`
+`-align-all-functions=6`, 16C/8D, 8C/8D, and 1T `tcache=0`) because row-major
+`try_encode_2d` plus `top_row_known_palette` avoids regressing `<= 256`-color
+and `Split` tiles while keeping exact wire parity and minimal complexity. Pure
+quadrant-first `scan_hybrid_quadrant` with exact raster-order palette merging
+(`+0 B` exact wire parity) won `-2.2%` to `-3.3%` (1T) on `photo_3d` but
+regressed `warm_4k_diff` (`+6.3%` to `+7.7%` 1T, `0/5`) and `pal_4k` 1/4/8-bpp
+(`+19.0%` to `+34.4%` 1T, `0/5`) due to four per-quadrant hash builds plus a
+64 KiB scalar LUT remap on `<= 256`-color tiles (`RealHybrid` 1T geomean
+`+0.85%` Def / `+0.15%` A6). Shared-table quadrant-order scanning (`q_first`
+direct Misra-Gries handoff, no hash rebuild or remap on `<= 256`-color tiles,
+solid-quadrant skipping, and generalized `deferred[4]`) still regressed `pal_4k`
+1/4/8-bpp (`+2.3%` to `+15.9%` 1T, `0/5` on 1-bpp/8-bpp), `warm_4k_diff`
+(`+0.4%` to `+1.6%` 1T), and `motion_4k` (`+0.6%` to `+2.5%` 1T) because
+quadrant-order scanning doubles row-stride jumps (`512` half-rows vs `256` full
+rows), cuts horizontal runs at `x = 128`, tracks `counts` on `q_first`, re-scans
+deferred `Q0` on `Split` tiles via `filter_lossless_leaf`, and still re-scans
+`q_ovf > q_first` on combined overflow. Net 1T geomean was `-0.49%` Def /
+`-1.04%` A6 on `RealHybrid(16)` and `+0.41%` Def / `+0.48%` A6 across all 23
+workloads while adding ~200 lines and changing whole-tile palette index order
+(`-2` to `-2,608 B` wire shift).
+
+### Hash-cached Tier-0 scroll probes on `ShadowBuffer`
+
+Evaluated caching 64-bit strip hashes (`22 x 16 = 352` strips, `2.8 KiB` at 4K)
+on `ShadowBuffer` so Tier-0 scroll and dense-band probing
+(`detect_copy_rects_in_band_with`) reads only `wl_shm` instead of
+`wl_shm + shadow`, testing five SIMD hashers (AES-NI, 256-bit VAES, AVX2
+`vpmuludq`, 2-way SSE4.2 CRC32C, and AVX2 fold) across 16 single-surface L3-hot
+and 4-/8-surface cold-DRAM (`266`–`798 MiB`) workloads on 16C, 8C, 2-NUMA, and
+1T `tcache=0`.
+
+Rejected at Phase 0 because Tier-0 is already tiny everywhere and cannot clear
+even a `1%` end-to-end ceiling. Because 4K Tier-0 reads only `22.5 KiB` per
+buffer (`352` independent 64 B strips with 100% predicted-not-taken branches on
+clean strips), out-of-order DRAM MLP keeps the entire Tier-0 loop (`wl_shm +
+shadow`) to `1.06`–`2.85 us/f` (`0.27%`–`0.68%` of encode) on single-surface
+`unchanged_4k_full`, `4.57`–`8.32 us/f` (`0.51%`–`1.15%`) on 4K typing/cursor,
+and `4.03`–`13.90 us/f` (`0.14%`–`1.56%`) on cold-DRAM `multi4`/`multi8` 4K
+workloads (with `try_prescreen_compressed_shadow` already skipping Tier-0 on
+unchanged dormant compressed shadows). Explicit `clflush` + cross-NUMA checks
+confirm reading all `352` `shadow` lines from cold DRAM adds only `3.6`–`3.9 us`
+local (`6.3`–`7.1 us` remote NUMA, THP or 4 KiB pages). Because irreducible
+`wl_shm` strip loads already take `0.35`–`5.00 us/f`, even a zero-ALU oracle
+caps savings at `0.16%`–`1.01%` of encode (`0.6`–`7.5 us/f`); real 64-bit hashes
+plus TOCTOU-safe post-Phase-A refresh saved at most `0.04%`–`0.51%` on
+cold-DRAM unchanged while slowing typing, cursor, popup, and NT-invalidated
+tab-return frames (`4.42 -> 7.65`–`12.60 us/f` on `tab_4k_aba_return`) for
+cross-cutting `ShadowBuffer` invalidation and five-backend SIMD complexity.
+
+### SIMD `palette.rs` run-skipping and 32-px dominant-color counting
+
+Evaluated two AVX2/AVX-512 optimizations in `src/filtering/palette.rs`:
+(1) replacing the 8-px `diff |=` run checks plus `0..7` scalar drain loops in
+`try_encode_2d`, `scan_hybrid`, and `finish_translucent_rgb` with `vpcmpeqd` +
+`vmovmskps` + `trailing_ones` (with scalar drain, branchless 8 B / 16 B
+unaligned splat over-stores, 16-px unrolling, and peeled first-8-px `vptest`
+gating), and (2) replacing the exact-verification pass in
+`finish_misra_gries_from_counts` with explicit 32-px AVX2 `vpblendw(0x55)` +
+`vpacksswb` + `vpmovmskb` + `popcnt` (plus standalone `u32` auto-vectorization
+and the former Pass-1 `x + 3 <= tw` tail triple-cancellation).
+
+Rejected both levers at Phase 0. On immediate `vpcmpeqd` + `vmovmskps` +
+`trailing_ones` with 8 B over-store (`a2b`), short-run palette workloads
+regressed severely across all topologies and alignments (`+82.7%` to `+94.4%`
+on `pal_4k_1bpp_2c`/`2bpp`, `+69.0%` to `+78.5%` on `4bpp`, `+32.3%` to
+`+40.9%` on `8bpp`, `+10.6%` to `+11.3%` on `pal_4k_aa_text` at 1T `tcache=0`;
+`+23.6%` to `+57.6%` at 8C; `+11.5%` to `+42.5%` at 16C) for only `-0.3%` to
+`-2.7%` on real 1T web/IDE workloads (flat/mixed at 8C/16C). Baseline
+`diff |=` already auto-vectorizes to `vpor` + `vpxor` + `vptest`, where a
+predicted-taken `vptest != 0` leaves `x` unchanged so OoO execution speculates
+straight into scalar drain; making `x` data-dependent on `vmovd` +
+`vpbroadcastd` -> `vpcmpeqd` -> `vmovmskps` -> `not` -> `tzcnt` -> pixel load
+creates an unbreakable ~22-cycle loop-carried dependency chain on `2..7`-px
+runs (`88.8%`–`94.4%` of `pal_4k_*` runs and `78.2%`–`94.7%` of `photo_3d`
+8-px probes). Peeling the first 8-px `vptest` before entering 16-px/8-px
+`vpcmpeqd` + over-store eliminated the `pal_4k_*` regression (`-0.5%` to
+`-6.9%` at 1T), but because `64%`–`76%` of real UI runs are length 1 and
+`~75%`–`80%` of `try_encode_2d`/`scan_hybrid` time sits in hash probes rather
+than the vectorized run loop, its marginal real-workload gain was only `0.0%`
+to `-0.9%` at 1T (`< 0.5%` in MT, with `+1.9%` `A6` regression on
+`hybrid_warm_4k_diff_q85`) for ~100 lines of `unsafe` SIMD and subtle
+over-store invariants. Under `-C target-cpu=x86-64-v4`, portable 16-px loops
+already compile to `vpord %zmm` + `vpcmpneqd %zmm, %k0` + `kortestw %k0`, while
+`vpcompressd` does not fit `try_encode_2d`/`scan_hybrid` because non-background
+pixels require exact column indices and raster-order 257th-color bailout.
+
+For dominant-color counting, Phase-0 profiling showed the exact-verification
+loop (`finish_misra_gries_from_counts` pass 2) is only `0.0%`–`1.0%` of 1T
+Hybrid encode (`0.0%`–`0.7%` at 16C; `0.308 ms/frame` max on
+`hybrid_cold_4k_q85`, `0.199 ms/frame` on `hybrid_web_q85`, `<= 0.011 ms/frame`
+on IDE/photo). Exploiting `n0 >= n1` (`check1 => check0`), hoisting `check1`,
+and using `u32` accumulators in portable safe Rust (later adopted cleanly in
+`mg_count_suffix` alongside branchless 16-lane AVX2 Pass 1) already
+auto-vectorizes to 32-px AVX2 `vpcmpeqd` + 4x `vpsubd` (`-43.9%` web / `-48.7%`
+IDE / `-28.8%` photo isolated), within `0.8%`–`1.5%` of explicit AVX2
+`vpblendw` + `vpacksswb` + `vpmovmskb` + `popcnt` (`-45.4%` / `-49.8%` /
+`-29.6%`) since 32 px/iter is already L1/L2-bandwidth bound (`<= 0.015%`
+full-frame gap). As a standalone change, even combining portable pass 2 with
+the former pass-1 tail triple-cancellation (`+644 B` code growth) yielded only
+`-0.2%` to `-0.9%` on real 1T Hybrid workloads (`0.0%` Lossless) and disappeared
+below layout noise at 8C/16C.
+
+### GP64 `u64`-packed LUT lookup in `decode_palette_8bpp_row_impl`
+
+Evaluated replacing `_mm256_setr_epi32` (`vmovd + 3x vpinsrd (mem)`) in AVX2 and
+AVX-512 `decode_palette_8bpp_row_impl` (`src/filtering/x86.rs`) with GP64
+`u64`-packed LUT lookups (`2x u32` or `1x u64` index loads, `shlq $32 + orq`,
+writing via `4x movq` for `STREAM = false` or `_mm256_set_epi64x` /
+`2x _mm_stream_si128` / `4x movntiq` for `STREAM = true`), plus AVX2
+`vpgatherdd`, `vmovd + vpunpck`, and 2x-unrolled 16-pixel `setr` variants.
+
+Rejected at Phase 0 because `llvm-mca-19`'s apparent Zen 3/4 `FP45` saturation
+(`10.6`–`11.1 cyc/8px` AVX2, `20.6`–`22.1 cyc/16px` AVX-512) is a `3x`
+scheduling-model bug (`llvm-mca-19` assigns `RThroughput = 1.50` to memory
+`vpinsrd`, whereas direct Zen 3 silicon measurement yields `0.50 cyc/insn` and
+`4.01 cyc/8px` for two `vmovd + 3x vpinsrd` chains). The existing AVX2 kernel
+already runs at `5.68`–`5.78 cyc/8px` (`4.5 Gpx/s`) on `STREAM = true` and
+`6.10`–`6.80 cyc/8px` on `STREAM = false`, whereas GP64 packing increases loop
+size from `27`–`28` to `37`–`42` insns/8px and regresses Zen 3 across all
+non-DRAM-bound sizes (`+28.9%` to `+36.8%` WB and `+64.5%` to `+72.5%` NT on
+`128x128`/`256x256` tiles; `+49.7%` `tw=256` NT, `+46.2%` `tw=128` NT, `+23.9%`
+`tw=256` WB, `+15.0%` `tw=255` odd WB on full 4K frames, `0/9` wins; `movntiq`
+`+25.7%` to `+48.7%` slower; `1x u64` `+31.9%` to `+71.4%` slower) while also
+regressing Skylake (`+15.7%` WB, `+12.8%` NT in `llvm-mca-19`). Under AVX-512,
+LLVM auto-vectorizes GP64 `movq`/`zmm` loops into `vpgatherdd` (`+62%` to
+`+93%` slower even on Zen 3 and severe under Intel GDS mitigation), and
+`8x movntiq` spills to stack (`+13.0%` slower on `skylake-avx512`). Only SSSE3
+retains GP64 packing because SSSE3 predates SSE4.1 `pinsrd`. 2x-unrolled 16-px
+`_mm256_setr_epi32` gained `-4.8%` to `-7.8%` on WB (`< 0.1%` full-frame) but
+regressed `128x128` NT (`+2.1%`) and saved `< 2%` on `256x256` NT (`< 0.08%`
+full-frame) for 2x loop code size.
+
 ## Intentionally Not Tried (Low Expected Ceiling / Unfavorable Tradeoff)
 
 ### Fusing `decode_palette_tile` bounds validation into LUT expansion
@@ -307,15 +950,17 @@ duplicates checked/unchecked SIMD decode kernels across five backends.
 
 ### Decode-side `CacheHit` CCX/L3 work-stealing affinity on `wprsc`
 
-Idea: Partition `blit_hits_worker_with` blits deterministically by `tile.y` or
-`slot_id` across decode workers with cache-line-aligned work-stealing buckets
-(mirroring encode-side Phase A->B affinity).
+Idea: Partition `resolve_hits_worker_with` / `blit_hits_worker_with` blits
+deterministically by `tile.y` or `slot_id` across decode workers with
+cache-line-aligned work-stealing buckets (mirroring encode-side Phase A->B
+affinity).
 
 Not tried because unlike encode Phase A->B (where the same core writes a tile to
-L2 and re-reads it microseconds later), `CacheHit` blits occur frames or seconds
-later after intervening work has churned private caches; `tab_4k_aba_return`
-decode is already `~0.88 ms/frame` total, and transitioning `ClientTileCache` to
-compressed S3-FIFO L2 + optional raw L1 changes the decode cache layout anyway.
+L2 and re-reads it microseconds later), `CacheHit` resolutions occur frames or
+seconds later after intervening work has churned private caches;
+`tab_4k_aba_return` decode is already `~0.88 ms/frame` total, and
+`ClientTileCache` now uses compressed S3-FIFO L2 + optional raw L1 (where L2
+hits decompress payloads rather than blitting raw buffers).
 
 ### Receive-side zero-copy `rkyv::access` on `Object` and `DataToTransfer`
 
@@ -325,6 +970,33 @@ views across Wayland request/event handlers to eliminate receive-side clones.
 Not tried because small Wayland `Request`/`Event` messages are tiny and off the
 pixel hot path (`_int_malloc`+`_int_free` are `~0.25%` of total CPU), while
 `Archived<T>` types would leak across handler signatures. Large clipboard
-`DataToTransfer` payloads are better handled via `<= 64 KiB` chunked streaming
-in the prioritized `write_loop` (reusing a persistent `AlignedVec` on the send
-side via `rkyv::api::high::to_bytes_in` is tracked separately).
+`DataToTransfer` payloads are already handled via `<= 64 KiB` chunked streaming
+(`DATA_TRANSFER_CHUNK_BYTES`) in the prioritized `write_loop`, and the send side
+already reuses a persistent `AlignedVec` via `rkyv::api::high::to_bytes_in`.
+
+### Hot-loop micro-optimizations screened out by `llvm-mca` and Cachegrind
+
+Idea: Apply four local hot-loop micro-optimizations surfaced during an
+`llvm-mca-19` (`znver3`/`znver4`/`skylake`) and Valgrind Cachegrind audit:
+(1) `3x32 B` packed stores (`4x vperm2i128` + `3x vpalignr`) in AVX2
+`bgra_to_subgreen_bgr3::<false>` (`src/filtering/x86.rs`), (2) 2x unrolling of
+AVX2 `select_and_filter_row` (`64 B/iter`), (3) branchless `still_solid`
+tracking in `copy_and_absorb_band_rows` (`src/filtering/tile_hash.rs`), and
+(4) replacing the per-row indirect predictor jump table in
+`unfilter_aos_zstd_rows` (`src/filtering/mod.rs`).
+
+Not tried because static port-pressure and branch-cost ceilings fail the
+complexity bar. In `llvm-mca-19`, `3x32 B` stores in `bgra_to_subgreen_bgr3`
+cut simulated throughput only `-6.5%` on `znver3` (`8.11 -> 7.58 cyc/32px`) and
+`-6.9%` on `znver4` (`10.84 -> 10.09`) by shifting saturation from store ports
+to FP shuffle ports (`97.4%` resource pressure, `< 0.2%` 1T lossless encode
+ceiling), and 2x-unrolled `select_and_filter_row` saves only `-0.3%` (`6.26 ->
+6.24 cyc/32 B`) because `FP0`/`FP1` (`vpsadbw` + shuffles) are already
+saturated. In Cachegrind, `if !h.still_solid` mispredicted `32.7k` times
+(`12.2%`) across four 4K tab switches (`~40 us/frame`, `< 0.3%` MT / `< 1.0%`
+1T Phase A), while running the solid check unconditionally costs `+6.3%` ALU
+(`5.09 -> 5.41 cyc/64 B`) on the non-solid majority. Finally, while
+`unfilter_aos_zstd_rows`'s predictor jump table accounts for `89%`–`91%` of
+Lossless/Incremental indirect branch mispredicts (`10.0k`–`18.5k` `Bim`, `~23%`
+rate), total cost is only `~14 us/frame` (`< 0.5%` 1T decode) and branchless
+evaluation would waste work across all four predictors.
