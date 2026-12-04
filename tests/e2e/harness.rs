@@ -317,7 +317,7 @@ pub struct E2eHarness {
 }
 
 impl E2eHarness {
-    pub fn new(tag: &str, options: ClientOptions) -> Self {
+    pub fn with_mock_host(tag: &str, options: ClientOptions, mut host: MockHost) -> Self {
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
 
@@ -330,7 +330,6 @@ impl E2eHarness {
         server.insert_app_client(server_app_sock);
         let app = RemoteApp::from_socket(client_app_sock, temp_dir.path().to_path_buf());
 
-        let mut host = MockHost::new();
         let (client, host_client) = WprscNode::connect(&socket_path, &mut host, options);
 
         let mut harness = Self {
@@ -347,6 +346,10 @@ impl E2eHarness {
         });
         harness.roundtrip_app();
         harness
+    }
+
+    pub fn new(tag: &str, options: ClientOptions) -> Self {
+        Self::with_mock_host(tag, options, MockHost::new())
     }
 
     pub fn with_default_options(tag: &str) -> Self {

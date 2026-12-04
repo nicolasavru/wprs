@@ -1029,6 +1029,7 @@ fn make_client_surface_state(
         damage: None,
         output_ids: Vec::new(),
         viewport_state: None,
+        content_type: wayland::ContentType::None,
         xdg_surface_state: None,
     }
 }

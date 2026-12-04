@@ -51,6 +51,8 @@ use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
+use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
 use smithay_client_toolkit::registry::ProvidesRegistryState;
 use smithay_client_toolkit::registry::RegistryState;
 use smithay_client_toolkit::registry_handlers;
@@ -1157,6 +1159,8 @@ impl PrimarySelectionSourceHandler for WprsClientState {
 smithay_client_toolkit::delegate_dispatch2!(WprsClientState);
 smithay_client_toolkit::delegate_registry!(WprsClientState);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpViewporter);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeV1);
 
 impl ProvidesRegistryState for WprsClientState {
     fn registry(&mut self) -> &mut RegistryState {

@@ -41,6 +41,7 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
+use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SubSurfaceState;
 use crate::serialization::wayland::SubsurfacePosition;
@@ -68,6 +69,7 @@ fn make_surface_state(id: u64, role: Option<Role>) -> SurfaceState {
         damage: None,
         output_ids: Vec::new(),
         viewport_state: None,
+        content_type: ContentType::None,
         xdg_surface_state: None,
     }
 }

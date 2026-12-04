@@ -401,3 +401,42 @@ fn test_surface_event_paused_wire_roundtrip() {
         assert_eq!(decoded, event);
     }
 }
+
+#[test]
+fn test_content_type_conversions_and_wire_roundtrip() {
+    assert_eq!(ContentType::default(), ContentType::None);
+
+    let cases = [
+        (
+            ContentType::None,
+            SmithayContentType::None,
+            SctkContentType::None,
+        ),
+        (
+            ContentType::Photo,
+            SmithayContentType::Photo,
+            SctkContentType::Photo,
+        ),
+        (
+            ContentType::Video,
+            SmithayContentType::Video,
+            SctkContentType::Video,
+        ),
+        (
+            ContentType::Game,
+            SmithayContentType::Game,
+            SctkContentType::Game,
+        ),
+    ];
+
+    for (wire, smithay, sctk) in cases {
+        assert_eq!(ContentType::from(smithay), wire);
+        assert_eq!(SmithayContentType::from(wire), smithay);
+        assert_eq!(ContentType::from(sctk), wire);
+        assert_eq!(SctkContentType::from(wire), sctk);
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&wire).unwrap();
+        let decoded = rkyv::from_bytes::<ContentType, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, wire);
+    }
+}

@@ -38,6 +38,7 @@ use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
+use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
@@ -720,6 +721,7 @@ pub struct WprsServerState {
     pub data_device_state: WprsDataDeviceState,
     pub primary_selection_state: PrimarySelectionState,
     pub viewporter_state: ViewporterState,
+    pub content_type_state: ContentTypeState,
 
     pub seat: Seat<Self>,
 
@@ -824,6 +826,7 @@ impl WprsServerState {
             data_device_state: WprsDataDeviceState::new(&dh),
             primary_selection_state: PrimarySelectionState::new::<Self>(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
+            content_type_state: ContentTypeState::new::<Self>(&dh),
             seat,
             serializer,
             compressor: Some(ShardingCompressor::new(default_worker_count(), 1).unwrap()),

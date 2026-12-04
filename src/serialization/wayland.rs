@@ -26,6 +26,7 @@ use rkyv::Serialize;
 use smithay::backend::input::AxisRelativeDirection as SmithayAxisRelativeDirection;
 use smithay::backend::input::AxisSource as SmithayAxisSource;
 use smithay::output::Subpixel as SmithaySubpixel;
+use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as SmithayContentType;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_output::Transform as SmithayWlTransform;
 use smithay::reexports::wayland_server::protocol::wl_shm::Format as SmithayBufferFormat;
@@ -46,6 +47,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisRelativeDirection as SctkAxisRelativeDirection;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisSource as SctkAxisSource;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format as SctkBufferFormat;
+use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::Type as SctkContentType;
 use smithay_client_toolkit::seat::keyboard::RawModifiers as SctkRawModifiers;
 use smithay_client_toolkit::seat::keyboard::RepeatInfo as SctkRepeatInfo;
 use smithay_client_toolkit::seat::pointer::AxisScroll as SctkAxisScroll;
@@ -665,6 +667,67 @@ pub struct SubsurfacePosition {
     pub position: Point<i32>,
 }
 
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum ContentType {
+    #[default]
+    None,
+    Photo,
+    Video,
+    Game,
+}
+
+impl From<SmithayContentType> for ContentType {
+    fn from(content_type: SmithayContentType) -> Self {
+        match content_type {
+            SmithayContentType::None => Self::None,
+            SmithayContentType::Photo => Self::Photo,
+            SmithayContentType::Video => Self::Video,
+            SmithayContentType::Game => Self::Game,
+            _ => {
+                warn!("Unknown content type {content_type:?}, using None instead.");
+                Self::None
+            },
+        }
+    }
+}
+
+impl From<ContentType> for SmithayContentType {
+    fn from(content_type: ContentType) -> Self {
+        match content_type {
+            ContentType::None => Self::None,
+            ContentType::Photo => Self::Photo,
+            ContentType::Video => Self::Video,
+            ContentType::Game => Self::Game,
+        }
+    }
+}
+
+impl From<SctkContentType> for ContentType {
+    fn from(content_type: SctkContentType) -> Self {
+        match content_type {
+            SctkContentType::None => Self::None,
+            SctkContentType::Photo => Self::Photo,
+            SctkContentType::Video => Self::Video,
+            SctkContentType::Game => Self::Game,
+            _ => {
+                warn!("Unknown content type {content_type:?}, using None instead.");
+                Self::None
+            },
+        }
+    }
+}
+
+impl From<ContentType> for SctkContentType {
+    fn from(content_type: ContentType) -> Self {
+        match content_type {
+            ContentType::None => Self::None,
+            ContentType::Photo => Self::Photo,
+            ContentType::Video => Self::Video,
+            ContentType::Game => Self::Game,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub struct SurfaceState {
     pub client: ClientId,
@@ -685,6 +748,7 @@ pub struct SurfaceState {
     // server-side only
     pub output_ids: Vec<u32>,
     pub viewport_state: Option<ViewportState>,
+    pub content_type: ContentType,
 
     // Interfaces
     pub xdg_surface_state: Option<xdg_shell::XdgSurfaceState>,
@@ -708,6 +772,7 @@ impl SurfaceState {
             damage: None,
             output_ids: Vec::new(),
             viewport_state: None,
+            content_type: ContentType::None,
             xdg_surface_state: None,
         })
     }

@@ -54,6 +54,8 @@ use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
+use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::registry::RegistryState;
 use smithay_client_toolkit::registry::SimpleGlobal;
@@ -95,6 +97,7 @@ use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferMetadata;
+use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::DataDestinationEvent;
@@ -264,6 +267,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) shm_state: Shm,
     pub(crate) xdg_shell_state: XdgShell,
     pub(crate) wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
+    pub(crate) wp_content_type_manager: Option<SimpleGlobal<WpContentTypeManagerV1, 1>>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
 }
@@ -284,6 +288,10 @@ impl WaylandGlobals {
                 .context(loc!(), "xdg shell is not available")?,
             wp_viewporter: SimpleGlobal::<WpViewporter, 1>::bind(globals, qh)
                 .context(loc!(), "wp_viewporter is not available")
+                .warn(loc!())
+                .ok(),
+            wp_content_type_manager: SimpleGlobal::<WpContentTypeManagerV1, 1>::bind(globals, qh)
+                .context(loc!(), "wp_content_type_manager_v1 is not available")
                 .warn(loc!())
                 .ok(),
             data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
@@ -1270,6 +1278,8 @@ pub struct RemoteSurface {
     pub pending_buffer_delta: Option<Point<i32>>,
     pub viewport: Option<WpViewport>,
     pub current_viewport_state: Option<ViewportState>,
+    pub content_type_obj: Option<WpContentTypeV1>,
+    pub current_content_type: ContentType,
 }
 
 impl RemoteSurface {
@@ -1307,6 +1317,8 @@ impl RemoteSurface {
             pending_buffer_delta: None,
             viewport: None,
             current_viewport_state: None,
+            content_type_obj: None,
+            current_content_type: ContentType::None,
         })
     }
 
@@ -1508,6 +1520,33 @@ impl RemoteSurface {
         self.current_viewport_state = Some(viewport_state);
     }
 
+    pub fn set_content_type(
+        &mut self,
+        content_type: ContentType,
+        wp_content_type_manager: &Option<SimpleGlobal<WpContentTypeManagerV1, 1>>,
+        qh: &QueueHandle<WprsClientState>,
+    ) {
+        let Some(wp_content_type_manager) = wp_content_type_manager else {
+            return;
+        };
+        let Ok(wp_content_type_manager) = wp_content_type_manager.get() else {
+            return;
+        };
+
+        // Skip unchanged transitions (including initial `ContentType::None` so
+        // no `wp_content_type_v1` object is created unnecessarily).
+        if self.current_content_type == content_type {
+            return;
+        }
+
+        let wl_surface = self.wl_surface().clone();
+        let content_type_obj = self.content_type_obj.get_or_insert_with(|| {
+            wp_content_type_manager.get_surface_content_type(&wl_surface, qh, ())
+        });
+        content_type_obj.set_content_type(content_type.into());
+        self.current_content_type = content_type;
+    }
+
     pub fn set_input_region(
         &mut self,
         region: Option<Region>,
@@ -1607,6 +1646,9 @@ impl Drop for RemoteSurface {
     fn drop(&mut self) {
         if let Some(viewport) = &self.viewport {
             viewport.destroy();
+        }
+        if let Some(content_type_obj) = &self.content_type_obj {
+            content_type_obj.destroy();
         }
     }
 }

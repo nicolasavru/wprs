@@ -83,6 +83,8 @@ use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::TraversalAction;
+use smithay::wayland::content_type::ContentTypeState;
+use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
@@ -108,6 +110,7 @@ use smithay::wayland::shm::ShmHandler;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 use wprs::compositor_utils;
+use wprs::serialization::wayland::ContentType;
 
 use crate::pipe_io::AsyncPipeReader;
 use crate::pipe_io::AsyncPipeWriter;
@@ -143,6 +146,8 @@ pub struct HostSurfaceRecord {
     pub subsurface_sync: Option<bool>,
     pub z_order: Vec<ObjectId>,
     pub window_geometry: Option<Rectangle<i32, Logical>>,
+    pub content_type: ContentType,
+    pub has_content_type_state: bool,
 }
 
 #[derive(Default)]
@@ -303,6 +308,7 @@ pub struct MockHostState {
     data_device_state: DataDeviceState,
     primary_selection_state: PrimarySelectionState,
     _viewporter_state: ViewporterState,
+    _content_type_state: Option<ContentTypeState>,
     pub seat: Seat<Self>,
 
     created_surfaces: usize,
@@ -360,6 +366,19 @@ impl MockHostState {
                         .get::<SurfaceCachedState>()
                         .current()
                         .geometry;
+                }
+
+                if surface_data
+                    .cached_state
+                    .has::<ContentTypeSurfaceCachedState>()
+                {
+                    record.has_content_type_state = true;
+                    record.content_type = (*surface_data
+                        .cached_state
+                        .get::<ContentTypeSurfaceCachedState>()
+                        .current()
+                        .content_type())
+                    .into();
                 }
 
                 let mut attrs_guard = surface_data.cached_state.get::<SurfaceAttributes>();
@@ -632,6 +651,10 @@ pub struct MockHost {
 
 impl MockHost {
     pub fn new() -> Self {
+        Self::with_content_type(true)
+    }
+
+    pub fn with_content_type(advertise_content_type: bool) -> Self {
         let display: Display<MockHostState> =
             Display::new().expect("Failed to create mock host Wayland display.");
         let dh = display.handle();
@@ -679,6 +702,8 @@ impl MockHost {
             data_device_state: DataDeviceState::new::<MockHostState>(&dh),
             primary_selection_state: PrimarySelectionState::new::<MockHostState>(&dh),
             _viewporter_state: ViewporterState::new::<MockHostState>(&dh),
+            _content_type_state: advertise_content_type
+                .then(|| ContentTypeState::new::<MockHostState>(&dh)),
             seat,
             created_surfaces: 0,
             surfaces: HashMap::new(),
@@ -774,6 +799,22 @@ impl MockHost {
     pub fn toplevel_window_geometry(&self, idx: usize) -> Option<Rectangle<i32, Logical>> {
         let id = self.state.toplevels[idx].wl_surface().id();
         self.state.surfaces.get(&id)?.window_geometry
+    }
+
+    pub fn toplevel_content_type(&self, idx: usize) -> ContentType {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .map_or(ContentType::None, |record| record.content_type)
+    }
+
+    pub fn toplevel_has_content_type_state(&self, idx: usize) -> bool {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .is_some_and(|record| record.has_content_type_state)
     }
 
     pub fn toplevel_z_order(&self, idx: usize) -> &[ObjectId] {

@@ -406,6 +406,7 @@ fn test_wprsc_scroll_blit_end_to_end_swapchain_damage_and_resync() {
             damage,
             output_ids: Vec::new(),
             viewport_state: None,
+            content_type: wayland::ContentType::None,
             xdg_surface_state: None,
         };
         h.client
@@ -687,6 +688,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 damage,
                 output_ids: Vec::new(),
                 viewport_state: None,
+                content_type: wayland::ContentType::None,
                 xdg_surface_state: None,
             };
             h.client
@@ -1131,6 +1133,7 @@ fn test_wprsc_cropped_subtile_scroll_scrollbar_and_odd_edits_swapchain() {
             damage,
             output_ids: Vec::new(),
             viewport_state: None,
+            content_type: wayland::ContentType::None,
             xdg_surface_state: None,
         };
         h.client
