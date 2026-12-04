@@ -318,3 +318,204 @@ fn test_subtract_and_complement_bounded_caps_and_exactness() {
         256,
     ));
 }
+
+fn cr(src_x: u32, src_y: u32, dst_x: u32, dst_y: u32, w: u32, h: u32) -> CopyRect {
+    CopyRect {
+        src_x,
+        src_y,
+        dst_x,
+        dst_y,
+        w,
+        h,
+    }
+}
+
+#[test]
+fn test_decoded_damage_from_incremental_dedup_empty_and_limit() {
+    let limit = constants::SENT_DAMAGE_LIMIT;
+
+    // Empty incremental frame -> `Empty` (does not promote to `Full`).
+    assert_eq!(
+        DecodedDamage::from_incremental(&[], &[]),
+        DecodedDamage::empty()
+    );
+    assert_eq!(
+        DecodedDamage::from_incremental(&[], &[tr(0, 0, 0, 10)]),
+        DecodedDamage::empty()
+    );
+
+    // Tight 1-tile incremental edit -> exact single rect, 0 copy rects.
+    let single = DecodedDamage::from_incremental(&[], &[tr(140, 180, 24, 32)]);
+    assert_eq!(
+        single,
+        DecodedDamage {
+            damage: FrameDamage::Rects(vec![Rectangle::new(140, 180, 24, 32)]),
+            copy_rect_count: 0,
+        }
+    );
+
+    // Scroll (`CopyRect`) + contained interior tile + revealed edge tile:
+    // contained tile is excluded while revealed edge tile is kept.
+    let scroll = cr(0, 32, 0, 0, 512, 480);
+    let inside_scroll = tr(40, 40, 16, 16);
+    let partial_overlap = tr(0, 472, 128, 40);
+    let revealed = tr(0, 480, 512, 32);
+    let scroll_dmg =
+        DecodedDamage::from_incremental(&[scroll], &[inside_scroll, partial_overlap, revealed]);
+    assert_eq!(
+        scroll_dmg,
+        DecodedDamage {
+            damage: FrameDamage::Rects(vec![
+                Rectangle::new(0, 0, 512, 480),
+                Rectangle::new(0, 472, 128, 40),
+                Rectangle::new(0, 480, 512, 32),
+            ]),
+            copy_rect_count: 1,
+        }
+    );
+
+    // Boundary around `SENT_DAMAGE_LIMIT` without copy rects:
+    // `LIMIT - 1` stays `Rects`; `LIMIT` promotes to `Full`.
+    let many_tiles: Vec<TileRect> = (0..limit as u32).map(|i| tr(i * 4, 0, 2, 2)).collect();
+    let below = DecodedDamage::from_incremental(&[], &many_tiles[..limit - 1]);
+    assert_eq!(below.copy_rect_count, 0);
+    assert!(matches!(&below.damage, FrameDamage::Rects(r) if r.len() == limit - 1));
+    assert_eq!(
+        DecodedDamage::from_incremental(&[], &many_tiles),
+        DecodedDamage::full()
+    );
+
+    // Boundary with a `CopyRect`: tiles contained inside `copy_dst` are skipped
+    // before checking `SENT_DAMAGE_LIMIT`, so `1 + (LIMIT - 2)` uncovered tiles
+    // plus many contained tiles still fit in `Rects`, while one more uncovered
+    // tile promotes cleanly to `Full`.
+    let copy_zone = cr(0, 100, 0, 1000, 1024, 1024);
+    let mut mixed_tiles: Vec<TileRect> = (0..100u32)
+        .map(|i| tr((i % 10) * 16, 1000 + (i / 10) * 16, 8, 8))
+        .collect();
+    for i in 0..(limit - 2) as u32 {
+        mixed_tiles.push(tr(i * 4, 0, 2, 2));
+    }
+    let just_under = DecodedDamage::from_incremental(&[copy_zone], &mixed_tiles);
+    assert_eq!(just_under.copy_rect_count, 1);
+    assert!(matches!(&just_under.damage, FrameDamage::Rects(r) if r.len() == limit - 1));
+
+    mixed_tiles.push(tr(4000, 0, 2, 2));
+    assert_eq!(
+        DecodedDamage::from_incremental(&[copy_zone], &mixed_tiles),
+        DecodedDamage::full()
+    );
+}
+
+#[test]
+fn test_frame_damage_merge_decoded_commit_selection_scroll_and_coalescing() {
+    let limit = constants::SENT_DAMAGE_LIMIT;
+
+    // 1. Full decoded damage (new buffer / resize / non-incremental) always
+    //    produces `FrameDamage::Full`, even when app reported tiny damage.
+    let mut full = FrameDamage::Empty;
+    full.merge_decoded_commit(
+        DecodedDamage::full(),
+        Some(vec![Rectangle::new(0, 0, 4, 4)]),
+    );
+    assert_eq!(full, FrameDamage::Full);
+
+    // 2. Empty decoded damage never promotes `Empty` or `Rects` to `Full`,
+    //    even if app damage is `None` or full-screen.
+    let mut empty = FrameDamage::Empty;
+    empty.merge_decoded_commit(DecodedDamage::empty(), None);
+    assert_eq!(empty, FrameDamage::Empty);
+    empty.merge_decoded_commit(
+        DecodedDamage::empty(),
+        Some(vec![Rectangle::new(0, 0, 3840, 2160)]),
+    );
+    assert_eq!(empty, FrameDamage::Empty);
+
+    let keep = Rectangle::new(10, 20, 30, 40);
+    let mut partial = FrameDamage::Rects(vec![keep]);
+    partial.merge_decoded_commit(DecodedDamage::empty(), None);
+    assert_eq!(partial, FrameDamage::Rects(vec![keep]));
+
+    // 3. Remote app reporting full-surface (`None`, `Some([])`, non-positive,
+    //    `(0, 0, 3840, 2160)`, or saturating `(0, 0, i32::MAX, i32::MAX)`) on a
+    //    tiny 1-tile edit emits ONLY the tight cropped tile rect.
+    let tight = tr(140, 180, 24, 32);
+    let tight_rect = Rectangle::new(140, 180, 24, 32);
+    let dec_tight = DecodedDamage::from_incremental(&[], &[tight]);
+    for app_damage in [
+        None,
+        Some(Vec::new()),
+        Some(vec![
+            Rectangle::new(0, 0, 0, 0),
+            Rectangle::new(5, 5, -4, 10),
+        ]),
+        Some(vec![Rectangle::new(0, 0, 3840, 2160)]),
+        Some(vec![Rectangle::new(0, 0, i32::MAX, i32::MAX); 8]),
+        // Equal area prefers `dec_rects`.
+        Some(vec![Rectangle::new(0, 0, 24, 32)]),
+    ] {
+        let mut dmg = FrameDamage::Empty;
+        dmg.merge_decoded_commit(dec_tight.clone(), app_damage);
+        assert_eq!(dmg, FrameDamage::Rects(vec![tight_rect]));
+    }
+
+    // 4. Remote app reporting strictly smaller non-empty damage than an
+    //    uncropped `128x128` tile keeps the tighter app damage.
+    let uncropped = DecodedDamage::from_incremental(&[], &[tr(0, 0, 128, 128)]);
+    let strip1 = Rectangle::new(0, 0, 128, 2);
+    let strip2 = Rectangle::new(0, 126, 128, 2);
+    let mut tighter = FrameDamage::Empty;
+    tighter.merge_decoded_commit(uncropped.clone(), Some(vec![strip1, strip2]));
+    assert_eq!(tighter, FrameDamage::Rects(vec![strip1, strip2]));
+
+    // App sending `>= SENT_DAMAGE_LIMIT` tiny rects (smaller total area) must
+    // NOT blow up to `Full` when `dec_rects` fits under the limit.
+    let tiny_many = vec![Rectangle::new(0, 0, 1, 1); limit];
+    let mut bounded = FrameDamage::Empty;
+    bounded.merge_decoded_commit(uncropped, Some(tiny_many));
+    assert_eq!(
+        bounded,
+        FrameDamage::Rects(vec![Rectangle::new(0, 0, 128, 128)])
+    );
+
+    // 5. Scroll safety: when app damage is strictly smaller than decoded scroll
+    //    damage, keep tighter app damage while still ensuring every `copy_dst`
+    //    is covered (without duplicating an already-covered `copy_dst`).
+    let scroll = cr(0, 16, 0, 0, 640, 496);
+    let scroll_dst = scroll.dst_damage_rect();
+    let revealed_tile = tr(0, 384, 128, 128);
+    let dec_scroll = DecodedDamage::from_incremental(&[scroll], &[revealed_tile]);
+
+    let tight_strip = Rectangle::new(0, 496, 128, 16);
+    let mut omitted_copy = FrameDamage::Empty;
+    omitted_copy.merge_decoded_commit(dec_scroll.clone(), Some(vec![tight_strip]));
+    assert_eq!(
+        omitted_copy,
+        FrameDamage::Rects(vec![tight_strip, scroll_dst])
+    );
+
+    let mut included_copy = FrameDamage::Empty;
+    included_copy.merge_decoded_commit(dec_scroll, Some(vec![scroll_dst, tight_strip]));
+    assert_eq!(
+        included_copy,
+        FrameDamage::Rects(vec![scroll_dst, tight_strip])
+    );
+
+    // 6. Multi-frame coalescing while waiting on host frame callback unions
+    //    rects cleanly and promotes to `Full` at `SENT_DAMAGE_LIMIT`.
+    let mut coalesced = FrameDamage::Empty;
+    for i in 0..(limit - 1) as i32 {
+        let dec = DecodedDamage::from_incremental(&[], &[tr(i as u32 * 4, 0, 2, 2)]);
+        coalesced.merge_decoded_commit(dec, Some(vec![Rectangle::new(0, 0, 3840, 2160)]));
+    }
+    assert!(matches!(&coalesced, FrameDamage::Rects(r) if r.len() == limit - 1));
+    coalesced.merge_decoded_commit(
+        DecodedDamage::from_incremental(&[], &[tr(2000, 0, 2, 2)]),
+        None,
+    );
+    assert_eq!(coalesced, FrameDamage::Full);
+
+    // `Full` stays sticky across subsequent tight incremental commits.
+    coalesced.merge_decoded_commit(dec_tight, Some(vec![tight_rect]));
+    assert_eq!(coalesced, FrameDamage::Full);
+}

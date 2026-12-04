@@ -3479,3 +3479,159 @@ fn e2e_byte_capped_backpressure_holds_second_large_frame_until_ack() {
     );
     drop((cal_buf, buf_a, buf_b));
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_tight_host_damage_buffer_on_full_app_damage_and_scroll() {
+    let options = ClientOptions {
+        compression_mode: CompressionMode::Lossless,
+        tile_cache_l2: TileCacheConfig::DEFAULT,
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::new("tight-host-damage", options);
+
+    let (w, h_px) = (512usize, 512usize);
+    let frame1 = make_mixed_frame(w, h_px, w, 5);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Tight Damage Window",
+        "org.wprs.e2e.tight_damage",
+        None,
+        w as i32,
+        h_px as i32,
+        &frame1,
+    );
+
+    let snap1 = h.host.toplevel_buffer(0).expect("Host frame 1 missing.");
+    assert_eq!(snap1.pixels, frame1, "Frame 1 pixel mismatch.");
+    assert_eq!(
+        snap1.buffer_damage,
+        vec![Rectangle::new((0, 0).into(), (i32::MAX, i32::MAX).into())],
+        "Initial full buffer commit must emit Full damage_buffer.",
+    );
+
+    // Frame 2: `RemoteApp` modifies ONLY a `24x32` region at `(140, 180)` while
+    // submitting full-window `damage_buffer(0, 0, 512, 512)`. `wprsc` must emit
+    // ONLY the tight pixel-diffed rect to `MockHost` with bit-exact pixels.
+    let mut frame2 = frame1.clone();
+    patch_ui_rect(
+        &mut frame2,
+        w,
+        140,
+        180,
+        24,
+        32,
+        [0x12, 0xA8, 0xF0, 0xFF],
+        [0xF4, 0xD0, 0x20, 0xFF],
+    );
+    let _buf2 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (0, 0, w as i32, h_px as i32),
+        &frame2,
+        2,
+    );
+    let snap2 = h.host.toplevel_buffer(0).expect("Host frame 2 missing.");
+    assert_eq!(snap2.pixels, frame2, "Frame 2 pixel mismatch.");
+    assert_eq!(
+        snap2.buffer_damage,
+        vec![Rectangle::new((140, 180).into(), (24, 32).into())],
+        "Full-window app damage on a 24x32 edit must emit ONLY the tight 24x32 damage_buffer rect.",
+    );
+    let area2: u64 = snap2
+        .buffer_damage
+        .iter()
+        .map(|r| (r.size.w as u64) * (r.size.h as u64))
+        .sum();
+    assert!(
+        area2 * 100 < (w * h_px) as u64,
+        "Damaged area ({area2} px) must stay strictly < 1% of full surface ({} px).",
+        w * h_px,
+    );
+
+    // Frame 3: second small `16x20` edit in a different quadrant, again with
+    // full-window app damage `(0, 0, 512, 512)`.
+    let mut frame3 = frame2.clone();
+    patch_ui_rect(
+        &mut frame3,
+        w,
+        300,
+        70,
+        16,
+        20,
+        [0xE8, 0x22, 0x44, 0xFF],
+        [0x18, 0x30, 0x90, 0xFF],
+    );
+    let _buf3 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (0, 0, w as i32, h_px as i32),
+        &frame3,
+        3,
+    );
+    let snap3 = h.host.toplevel_buffer(0).expect("Host frame 3 missing.");
+    assert_eq!(snap3.pixels, frame3, "Frame 3 pixel mismatch.");
+    assert_eq!(
+        snap3.buffer_damage,
+        vec![Rectangle::new((300, 70).into(), (16, 20).into())],
+        "Second small edit with full-window app damage must emit ONLY (300, 70, 16, 20).",
+    );
+
+    // Frame 4: vertical scroll up by 32px PLUS a `16x16` edit inside the
+    // scrolled viewport at `(40, 40)` (covered by `copy_dst`). `wprsc` must
+    // deduplicate the contained interior edit rect so `MockHost` does not
+    // receive redundant overlapping `damage_buffer` rects, while keeping
+    // bit-exact pixel parity across the entire scrolled + edited surface.
+    let scroll_dy = 32usize;
+    let exposed = make_mixed_frame(w, scroll_dy, w, 83);
+    let mut frame4 = scroll_frame_up(&frame3, &exposed, w, h_px, scroll_dy);
+    patch_ui_rect(
+        &mut frame4,
+        w,
+        40,
+        40,
+        16,
+        16,
+        [0x08, 0xC8, 0x48, 0xFF],
+        [0xF8, 0xF8, 0x10, 0xFF],
+    );
+    let _buf4 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (0, 0, w as i32, h_px as i32),
+        &frame4,
+        4,
+    );
+    let snap4 = h.host.toplevel_buffer(0).expect("Host frame 4 missing.");
+    assert_eq!(
+        snap4.pixels, frame4,
+        "Frame 4 scrolled + edited pixel mismatch."
+    );
+    assert!(
+        !snap4.buffer_damage.is_empty(),
+        "Frame 4 must emit non-empty damage_buffer.",
+    );
+    assert!(
+        !snap4
+            .buffer_damage
+            .contains(&Rectangle::new((40, 40).into(), (16, 16).into())),
+        "Contained interior edit (40, 40, 16, 16) must be deduplicated against scroll copy_dst: {:?}",
+        snap4.buffer_damage,
+    );
+    let covers_point = |x: i32, y: i32| {
+        snap4.buffer_damage.iter().any(|r| {
+            x >= r.loc.x && y >= r.loc.y && x < r.loc.x + r.size.w && y < r.loc.y + r.size.h
+        })
+    };
+    assert!(
+        covers_point(40, 40) && covers_point(55, 55) && covers_point(256, 496),
+        "Scroll damage must still cover both scrolled viewport and newly revealed rows: {:?}",
+        snap4.buffer_damage,
+    );
+}

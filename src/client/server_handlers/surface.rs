@@ -133,11 +133,17 @@ impl WprsClientState {
                 )
                 .location(loc!())?;
 
-            remote_surface
-                .frame_damage
-                .merge_commit(surface_state.damage.take(), had_new_buffer);
-            for copy_damage in remote_surface.pending_copy_damage.drain(..) {
-                remote_surface.frame_damage.ensure_covered(copy_damage);
+            let app_damage = surface_state.damage.take();
+            if had_new_buffer
+                && let Some(decoded_damage) = remote_surface.pending_decoded_damage.take()
+            {
+                remote_surface
+                    .frame_damage
+                    .merge_decoded_commit(decoded_damage, app_damage);
+            } else {
+                remote_surface
+                    .frame_damage
+                    .merge_commit(app_damage, had_new_buffer);
             }
             remote_surface.add_buffer_delta(surface_state.buffer_delta.take());
 

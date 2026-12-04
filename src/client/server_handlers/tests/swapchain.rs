@@ -1333,3 +1333,377 @@ fn test_wprsc_cropped_subtile_scroll_scrollbar_and_odd_edits_swapchain() {
         assert_active_slot_eq(&mut h, frame, label);
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_tight_decoded_damage_full_app_damage_scroll_dedup_and_coalescing() {
+    use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::CopyRect;
+    use crate::serialization::framing::LeafPayload;
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::TilePayload;
+    use crate::serialization::framing::TileRect;
+    use crate::serialization::geometry::Rectangle;
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::wayland::BufferMetadata;
+
+    let mut h = ClientDndHarness::new();
+    h.host.hold_committed_buffers = true;
+
+    let client_id = ClientId(11);
+    let sid = WlSurfaceId(1101);
+    let width = 512i32;
+    let height = 512i32;
+    let meta = BufferMetadata {
+        width,
+        height,
+        stride: width * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    let mut next_seq = 1u64;
+
+    let mut send_solid_frame = |h: &mut ClientDndHarness,
+                                frame_meta: BufferMetadata,
+                                incremental: bool,
+                                copy_rects: Vec<CopyRect>,
+                                tile_rects: Vec<TileRect>,
+                                color: [u8; 4]| {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for tile_idx in 0..tile_rects.len() as u32 {
+            tx.send(Ok(CompressedTile {
+                tile_idx,
+                cache_put: None,
+                payload: TilePayload::Leaf(LeafPayload::Solid(color)),
+            }))
+            .unwrap();
+        }
+        drop(tx);
+        let seq = next_seq;
+        next_seq += 1;
+        h.client
+            .handle_request(RecvType::RawBuffer(CompressedTileStream {
+                header: RawBufferHeader {
+                    frame_seq: seq,
+                    client: client_id,
+                    surface: sid,
+                    metadata: frame_meta,
+                    incremental,
+                    copy_rects,
+                    reset_tile_cache: None,
+                    tile_rects,
+                },
+                tiles: rx,
+            }));
+        h.client.drain_pending_decode();
+        assert_eq!(h.drain_events(), vec![Event::FrameAck { seq }]);
+    };
+
+    let commit_surface = |h: &mut ClientDndHarness,
+                          commit_meta: BufferMetadata,
+                          damage: Option<Vec<Rectangle<i32>>>,
+                          fire_frame: bool| {
+        let state = SurfaceState {
+            client: client_id,
+            id: sid,
+            buffer: Some(BufferAssignment::New(commit_meta)),
+            role: None,
+            buffer_delta: None,
+            buffer_scale: 1,
+            buffer_transform: None,
+            opaque_region: None,
+            input_region: None,
+            z_ordered_children: vec![wayland::SubsurfacePosition {
+                id: sid,
+                position: (0, 0).into(),
+            }],
+            damage,
+            output_ids: Vec::new(),
+            viewport_state: None,
+            content_type: wayland::ContentType::None,
+            xdg_surface_state: None,
+        };
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: sid,
+                payload: SurfaceRequestPayload::Commit(state),
+            })));
+        h.sync();
+        if fire_frame {
+            h.fire_frame_callbacks();
+        }
+    };
+
+    // 1. Initial full frame emits `Full` `(0, 0, i32::MAX, i32::MAX)` even if
+    //    `Commit.damage` reports a tiny rect.
+    send_solid_frame(
+        &mut h,
+        meta,
+        false,
+        Vec::new(),
+        vec![
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 256,
+                h: 256,
+            },
+            TileRect {
+                x: 256,
+                y: 0,
+                w: 256,
+                h: 256,
+            },
+            TileRect {
+                x: 0,
+                y: 256,
+                w: 256,
+                h: 256,
+            },
+            TileRect {
+                x: 256,
+                y: 256,
+                w: 256,
+                h: 256,
+            },
+        ],
+        [0xE0, 0xE0, 0xE0, 0xFF],
+    );
+    commit_surface(&mut h, meta, Some(vec![Rectangle::new(0, 0, 8, 8)]), true);
+    let host_surface_id = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&sid)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    let take_damage = |h: &mut ClientDndHarness| -> Vec<Rectangle<i32>> {
+        h.host
+            .damage_buffers
+            .drain(..)
+            .filter(|&(id, ..)| id == host_surface_id)
+            .map(|(_, x, y, w, hh)| Rectangle::new(x, y, w, hh))
+            .collect()
+    };
+    assert_eq!(
+        take_damage(&mut h),
+        vec![Rectangle::new(0, 0, i32::MAX, i32::MAX)],
+        "initial full frame must emit Full damage"
+    );
+
+    // 2. Small `24x32` incremental edit with full-surface `Commit.damage`
+    //    `(0, 0, 512, 512)` emits ONLY the tight decoded `(140, 180, 24, 32)` rect.
+    send_solid_frame(
+        &mut h,
+        meta,
+        true,
+        Vec::new(),
+        vec![TileRect {
+            x: 140,
+            y: 180,
+            w: 24,
+            h: 32,
+        }],
+        [0x12, 0x34, 0x56, 0xFF],
+    );
+    commit_surface(
+        &mut h,
+        meta,
+        Some(vec![Rectangle::new(0, 0, width, height)]),
+        true,
+    );
+    assert_eq!(
+        take_damage(&mut h),
+        vec![Rectangle::new(140, 180, 24, 32)],
+        "full-surface app damage must be tightened to decoded incremental rect"
+    );
+
+    // 3. Uncropped `128x128` incremental tile where app reported strictly
+    //    smaller two thin strips keeps the tighter app damage.
+    let strip1 = Rectangle::new(0, 0, 128, 2);
+    let strip2 = Rectangle::new(0, 126, 128, 2);
+    send_solid_frame(
+        &mut h,
+        meta,
+        true,
+        Vec::new(),
+        vec![TileRect {
+            x: 0,
+            y: 0,
+            w: 128,
+            h: 128,
+        }],
+        [0x22, 0x33, 0x44, 0xFF],
+    );
+    commit_surface(&mut h, meta, Some(vec![strip1, strip2]), true);
+    assert_eq!(
+        take_damage(&mut h),
+        vec![strip1, strip2],
+        "strictly tighter non-empty app damage must be preserved over uncropped tile"
+    );
+
+    // 4. Scroll `CopyRect` + contained interior tile + revealed edge tile with
+    //    `Commit.damage = None`: emits ONLY `[copy_dst, revealed_tile]`,
+    //    excluding the tile already contained in `copy_dst`.
+    let scroll = CopyRect {
+        src_x: 0,
+        src_y: 32,
+        dst_x: 0,
+        dst_y: 0,
+        w: 512,
+        h: 480,
+    };
+    let contained = TileRect {
+        x: 40,
+        y: 40,
+        w: 16,
+        h: 16,
+    };
+    let revealed = TileRect {
+        x: 0,
+        y: 480,
+        w: 512,
+        h: 32,
+    };
+    send_solid_frame(
+        &mut h,
+        meta,
+        true,
+        vec![scroll],
+        vec![contained, revealed],
+        [0x55, 0x66, 0x77, 0xFF],
+    );
+    // Hold frame callback after this commit so step 5 tests coalescing.
+    commit_surface(&mut h, meta, None, false);
+    assert_eq!(
+        take_damage(&mut h),
+        vec![
+            Rectangle::new(0, 0, 512, 480),
+            Rectangle::new(0, 480, 512, 32),
+        ],
+        "scroll must deduplicate tiles contained inside copy_dst"
+    );
+
+    // 5. Multi-frame coalescing while host frame callback is still pending:
+    //    two incremental commits with full-surface app damage coalesce cleanly
+    //    and emit ONLY `[r1, r2]` once the frame callback fires.
+    let r1 = TileRect {
+        x: 60,
+        y: 60,
+        w: 20,
+        h: 20,
+    };
+    let r2 = TileRect {
+        x: 320,
+        y: 320,
+        w: 24,
+        h: 18,
+    };
+    for rect in [r1, r2] {
+        send_solid_frame(
+            &mut h,
+            meta,
+            true,
+            Vec::new(),
+            vec![rect],
+            [0x10, 0x20, 0x30, 0xFF],
+        );
+        commit_surface(
+            &mut h,
+            meta,
+            Some(vec![Rectangle::new(0, 0, width, height)]),
+            false,
+        );
+    }
+    assert!(
+        take_damage(&mut h).is_empty(),
+        "no damage may be emitted before held frame callback fires"
+    );
+    h.fire_frame_callbacks();
+    assert_eq!(
+        take_damage(&mut h),
+        vec![
+            Rectangle::new(60, 60, 20, 20),
+            Rectangle::new(320, 320, 24, 18),
+        ],
+        "coalesced incremental frames must emit exact union of decoded rects"
+    );
+
+    // 6. Empty incremental frame (`copy_rects = []`, `tile_rects = []`) with
+    //    `Commit.damage = None` must NOT promote to `Full`.
+    send_solid_frame(
+        &mut h,
+        meta,
+        true,
+        Vec::new(),
+        Vec::new(),
+        [0x00, 0x00, 0x00, 0xFF],
+    );
+    commit_surface(&mut h, meta, None, true);
+    assert!(
+        take_damage(&mut h).is_empty(),
+        "empty incremental frame must not promote damage to Full"
+    );
+
+    // 7. Resize allocates a new buffer and promotes cleanly to `Full`.
+    let meta2 = BufferMetadata {
+        width: 256,
+        height: 256,
+        stride: 256 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    send_solid_frame(
+        &mut h,
+        meta2,
+        false,
+        Vec::new(),
+        vec![TileRect {
+            x: 0,
+            y: 0,
+            w: 256,
+            h: 256,
+        }],
+        [0xAA, 0xBB, 0xCC, 0xFF],
+    );
+    commit_surface(
+        &mut h,
+        meta2,
+        Some(vec![Rectangle::new(0, 0, 16, 16)]),
+        true,
+    );
+    assert_eq!(
+        take_damage(&mut h),
+        vec![Rectangle::new(0, 0, i32::MAX, i32::MAX)],
+        "resized buffer must emit Full damage"
+    );
+
+    // 8. Same-size non-incremental full frame (`incremental: false`) also
+    //    emits `Full` even when `Commit.damage` reports a tiny rect.
+    send_solid_frame(
+        &mut h,
+        meta2,
+        false,
+        Vec::new(),
+        vec![TileRect {
+            x: 0,
+            y: 0,
+            w: 256,
+            h: 256,
+        }],
+        [0xBB, 0xCC, 0xDD, 0xFF],
+    );
+    commit_surface(
+        &mut h,
+        meta2,
+        Some(vec![Rectangle::new(0, 0, 16, 16)]),
+        true,
+    );
+    assert_eq!(
+        take_damage(&mut h),
+        vec![Rectangle::new(0, 0, i32::MAX, i32::MAX)],
+        "same-size non-incremental frame must emit Full damage"
+    );
+}

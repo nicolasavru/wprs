@@ -68,6 +68,7 @@ use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Buffer as BufferCoords;
 use smithay::utils::IsAlive;
 use smithay::utils::Logical;
 use smithay::utils::Rectangle;
@@ -80,6 +81,7 @@ use smithay::wayland::compositor::BufferAssignment;
 use smithay::wayland::compositor::CompositorClientState;
 use smithay::wayland::compositor::CompositorHandler;
 use smithay::wayland::compositor::CompositorState;
+use smithay::wayland::compositor::Damage;
 use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::TraversalAction;
@@ -134,6 +136,8 @@ pub struct HostBufferSnapshot {
     /// Tightly packed visible BGRA pixels (`width * height * 4` bytes).
     pub pixels: Vec<u8>,
     pub commit_count: usize,
+    /// Buffer-space `wl_surface.damage_buffer` rects submitted with this commit.
+    pub buffer_damage: Vec<Rectangle<i32, BufferCoords>>,
 }
 
 /// Per-surface committed state observed on the mock host compositor.
@@ -239,7 +243,11 @@ struct ActiveHostDnd {
     inner: Arc<Mutex<MockDndSourceInner>>,
 }
 
-fn snapshot_shm_buffer(buffer: &WlBuffer, commit_count: usize) -> HostBufferSnapshot {
+fn snapshot_shm_buffer(
+    buffer: &WlBuffer,
+    commit_count: usize,
+    buffer_damage: Vec<Rectangle<i32, BufferCoords>>,
+) -> HostBufferSnapshot {
     compositor_utils::with_buffer_contents(buffer, |ptr, spec| {
         assert!(
             spec.width > 0 && spec.height > 0,
@@ -269,6 +277,7 @@ fn snapshot_shm_buffer(buffer: &WlBuffer, commit_count: usize) -> HostBufferSnap
             format: spec.format,
             pixels,
             commit_count,
+            buffer_damage,
         }
     })
     .expect("Failed to read committed wl_shm buffer on mock host.")
@@ -389,7 +398,16 @@ impl MockHostState {
                     Some(BufferAssignment::NewBuffer(new_buf)) => {
                         record.commit_count += 1;
                         self.buffer_commit_order.push(surface.id());
-                        let snap = snapshot_shm_buffer(&new_buf, record.commit_count);
+                        let buffer_damage: Vec<Rectangle<i32, BufferCoords>> = attrs
+                            .damage
+                            .drain(..)
+                            .filter_map(|d| match d {
+                                Damage::Buffer(rect) => Some(rect),
+                                Damage::Surface(_) => None,
+                            })
+                            .collect();
+                        let snap =
+                            snapshot_shm_buffer(&new_buf, record.commit_count, buffer_damage);
                         if let Some(prev) = record.active_buffer.replace(new_buf)
                             && Some(&prev) != record.active_buffer.as_ref()
                         {
@@ -398,6 +416,7 @@ impl MockHostState {
                         record.buffer = Some(snap);
                     },
                     Some(BufferAssignment::Removed) => {
+                        attrs.damage.clear();
                         if let Some(prev) = record.active_buffer.take() {
                             prev.release();
                         }

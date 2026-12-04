@@ -66,6 +66,7 @@ use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::XdgSurface;
 use smithay_client_toolkit::shm::Shm;
 
+use crate::client_utils::DecodedDamage;
 use crate::client_utils::FrameDamage;
 use crate::client_utils::MAX_COMPLEMENT_RECTS;
 use crate::client_utils::SeatObject;
@@ -94,7 +95,6 @@ use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_BYTES;
 use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Point;
-use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::ContentType;
@@ -1274,7 +1274,7 @@ pub struct RemoteSurface {
     pub frame_callback_completed: bool,
     pub(crate) pause_tracker: SurfacePauseTracker,
     pub frame_damage: FrameDamage,
-    pub pending_copy_damage: Vec<Rectangle<i32>>,
+    pub(crate) pending_decoded_damage: Option<DecodedDamage>,
     pub pending_buffer_delta: Option<Point<i32>>,
     pub viewport: Option<WpViewport>,
     pub current_viewport_state: Option<ViewportState>,
@@ -1313,7 +1313,7 @@ impl RemoteSurface {
             frame_callback_completed: true,
             pause_tracker: SurfacePauseTracker::default(),
             frame_damage: FrameDamage::Empty,
-            pending_copy_damage: Vec::new(),
+            pending_decoded_damage: None,
             pending_buffer_delta: None,
             viewport: None,
             current_viewport_state: None,
@@ -1337,7 +1337,7 @@ impl RemoteSurface {
     pub(crate) fn drop_buffer(&mut self) {
         self.buffer = None;
         self.frame_damage = FrameDamage::Empty;
-        self.pending_copy_damage.clear();
+        self.pending_decoded_damage = None;
         self.pending_buffer_delta = None;
     }
 

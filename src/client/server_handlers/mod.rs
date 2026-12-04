@@ -25,7 +25,6 @@ use crate::client::DecodeResult;
 use crate::client::RemoteSurface;
 use crate::client::WprsClientState;
 use crate::client::subsurface;
-use crate::client_utils::FrameDamage;
 use crate::fallible_entry::FallibleEntryExt;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
@@ -191,10 +190,14 @@ impl WprsClientState {
                     })
                     .location(loc!())?;
                 remote_surface.decoding = false;
-                if decoded.full_damage {
-                    remote_surface.frame_damage = FrameDamage::Full;
+                if let Some(uncommitted) = remote_surface
+                    .pending_decoded_damage
+                    .replace(decoded.damage)
+                {
+                    remote_surface
+                        .frame_damage
+                        .merge_decoded_commit(uncommitted, None);
                 }
-                remote_surface.pending_copy_damage = decoded.copy_damage;
                 remote_surface.buffer = Some(decoded.buffer);
                 Ok(())
             })(),
