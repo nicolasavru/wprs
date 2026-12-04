@@ -47,11 +47,14 @@ use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::
 use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ClientDecoMode;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel as client_xdg_toplevel;
+use wprs::args::AdaptiveHybridConfig;
+use wprs::args::FramerateSetting;
 use wprs::client::ClientOptions;
 use wprs::client::HOST_FRAME_WITHHELD_THRESHOLD;
 use wprs::client::HeartbeatTickAction;
 use wprs::selection::DataControlProtocol;
 use wprs::serialization::CompressionMode;
+use wprs::serialization::TileCacheConfig;
 use wprs::serialization::geometry::Rectangle as WireRectangle;
 use wprs::serialization::wayland::BufferFormat;
 use wprs::serialization::wayland::ContentType;
@@ -12338,4 +12341,396 @@ fn e2e_2d_copyrect_scroll_horizontal_and_hinted_diagonal() {
         held.push(buf);
     }
     assert_eq!(held.len(), 5);
+}
+
+fn make_adaptive_mixed_frame(width: usize, height: usize, ui_split_x: usize, seed: u8) -> Vec<u8> {
+    let mut pixels = vec![0u8; width * height * 4];
+    for y in 0..height {
+        // Unique 16-bit row signature embedded in crisp 2-color UI blocks.
+        let row_bits = ((y as u32)
+            .wrapping_mul(2654435761)
+            .wrapping_add(u32::from(seed).wrapping_mul(97)))
+            ^ ((y as u32) << 7);
+        for x in 0..width {
+            let off = (y * width + x) * 4;
+            if x < ui_split_x {
+                let cell = (x / 8) as u32;
+                let bit = (row_bits >> (cell & 31)) & 1;
+                let band = ((y / 16) as u8).wrapping_add(seed) & 1;
+                if (bit == 1) ^ (band == 1 && (x % 8) < 4) {
+                    // Crisp dark ink pixel.
+                    pixels[off] = 0x24;
+                    pixels[off + 1] = 0x1E;
+                    pixels[off + 2] = 0x1A;
+                    pixels[off + 3] = 0xFF;
+                } else {
+                    // Crisp light paper background.
+                    pixels[off] = 0xF2;
+                    pixels[off + 1] = 0xF4;
+                    pixels[off + 2] = 0xF6;
+                    pixels[off + 3] = 0xFF;
+                }
+            } else {
+                let px = x - ui_split_x;
+                let hash = ((px as u32)
+                    .wrapping_mul(17)
+                    .wrapping_add((y as u32).wrapping_mul(31))
+                    .wrapping_add(u32::from(seed).wrapping_mul(53)))
+                    as u8;
+                let b = ((px * 2 + y / 2 + usize::from(seed) * 7) & 0xFF) as u8;
+                let g = ((y * 2 + px / 3 + usize::from(hash & 0x1F)) & 0xFF) as u8;
+                let r = (((px + y) * 3 / 2 + usize::from(seed) * 19 + usize::from(hash & 0x0F))
+                    & 0xFF) as u8;
+                let a = 0x40u8.wrapping_add(((px * 3 + y * 5 + usize::from(seed)) & 0xBF) as u8);
+                pixels[off] = b;
+                pixels[off + 1] = g;
+                pixels[off + 2] = r;
+                pixels[off + 3] = a;
+            }
+        }
+    }
+    pixels
+}
+
+/// Computes mean absolute RGB channel error across `x >= ui_split_x` and
+/// asserts that the lossless UI region `x < ui_split_x` AND all alpha bytes
+/// match `expected` bit-for-bit.
+fn photo_rgb_mae_and_assert_lossless_ui(
+    actual: &[u8],
+    expected: &[u8],
+    width: usize,
+    height: usize,
+    ui_split_x: usize,
+    label: &str,
+) -> f64 {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{label}: buffer length mismatch."
+    );
+    let mut rgb_err_sum = 0u64;
+    let mut photo_channels = 0u64;
+    for y in 0..height {
+        let ui_start = y * width * 4;
+        let ui_end = ui_start + ui_split_x * 4;
+        assert_eq!(
+            &actual[ui_start..ui_end],
+            &expected[ui_start..ui_end],
+            "{label}: lossless UI half drifted on row {y}.",
+        );
+        for x in ui_split_x..width {
+            let off = (y * width + x) * 4;
+            assert_eq!(
+                actual[off + 3],
+                expected[off + 3],
+                "{label}: alpha channel drifted at ({x}, {y}).",
+            );
+            for c in 0..3 {
+                rgb_err_sum += u64::from(actual[off + c].abs_diff(expected[off + c]));
+            }
+            photo_channels += 3;
+        }
+    }
+    rgb_err_sum as f64 / photo_channels as f64
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_adaptive_hybrid_stepdown_cache_reuse_and_selective_idle_sharp_refresh() {
+    let options = ClientOptions {
+        compression_mode: CompressionMode::hybrid_default(),
+        tile_cache_l2: TileCacheConfig::DEFAULT,
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::new("adaptive-hybrid", options);
+
+    // Enable `--framerate auto` and confirm resolution against `MockHost`'s 60 Hz output.
+    h.server
+        .state_mut()
+        .set_framerate_setting(FramerateSetting::Auto);
+    assert_eq!(h.server.state().resolved_base_framerate_hz(), 60);
+
+    // Configure deterministic, fast-converging adaptive Hybrid thresholds.
+    let adaptive_cfg = AdaptiveHybridConfig {
+        step_down_bps: 40_000_000,
+        ramp_up_bps: 60_000_000,
+        step_down_queue_delay_ms: 30,
+        ramp_up_queue_delay_ms: 10,
+        step_down_confirm_samples: 2,
+        step_down_cooldown_ms: 20,
+        ramp_up_confirm_samples: 8,
+        ramp_up_hold_ms: 5_000,
+        optimize_coding_max_bps_high_workers: 150_000_000,
+        optimize_coding_max_bps_low_workers: 40_000_000,
+        idle_refresh_delay_ms: 220,
+        min_adaptive_framerate: 20,
+        ..AdaptiveHybridConfig::default()
+    };
+    h.server
+        .state_mut()
+        .set_adaptive_hybrid_config(adaptive_cfg)
+        .expect("AdaptiveHybridConfig must validate.");
+
+    // 768x512 split at x = 384:
+    // - x in 0..256:   2 pure lossless 256x256 UI tiles (8 lossless quadrants)
+    // - x in 256..512: 2 mixed Split 256x256 tiles (4 lossless UI quads + 4 photo quads)
+    // - x in 512..768: 2 pure photo 256x256 tiles (8 photo quads -> 2 coalesced 256x256 tiles)
+    // Total: 12 lossless UI quadrants, 12 photo quadrants, 6 coalesced refresh tiles.
+    let (w, h_px, ui_split_x) = (768usize, 512usize, 384usize);
+    let frame_a = make_adaptive_mixed_frame(w, h_px, ui_split_x, 1);
+
+    // 1. Baseline Tier-0 unconstrained commit: stays sharp (`tier_idx == 0`),
+    //    `optimize_jpeg_coding == false`, zero degraded quadrants, and caches
+    //    Frame A's tiles at Tier 0 (`Q90 4:4:4`).
+    let (toplevel, _buf_a1) = map_initial_toplevel(
+        &mut h,
+        "Adaptive Hybrid Window",
+        "org.wprs.e2e.adaptive_hybrid",
+        Some(ClientDecoMode::ClientSide),
+        w as i32,
+        h_px as i32,
+        &frame_a,
+    );
+    h.pump_until(DEFAULT_TIMEOUT, "Frame A FrameAck reaches wprsd", |h| {
+        h.server.state().in_flight_frame_count() == 0 && !h.server.state().has_encode_in_flight()
+    });
+    let st_baseline = h
+        .server
+        .state()
+        .adaptive_hybrid_status()
+        .expect("Active session must report adaptive status.");
+    assert_eq!(st_baseline.tier_idx, 0);
+    assert!(!st_baseline.optimize_jpeg_coding);
+    assert_eq!(h.server.state().total_degraded_quad_count(), 0);
+    let tier0_wire_bytes = st_baseline
+        .last_wire_bytes
+        .expect("Frame A must record wire_bytes.");
+    let host_frame_a = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Host Frame A missing.")
+        .pixels
+        .clone();
+    let _ = photo_rgb_mae_and_assert_lossless_ui(
+        &host_frame_a,
+        &frame_a,
+        w,
+        h_px,
+        ui_split_x,
+        "Frame A Tier 0",
+    );
+
+    // Helper: commit a full frame, wait for `wprsd` to finish encoding onto the
+    // real Unix socket, hold `wprsc` for `wan_delay` to simulate WAN RTT, then
+    // pump to completion and return `(host_pixels, wire_bytes)`.
+    let commit_paced = |h: &mut E2eHarness,
+                        frame: &[u8],
+                        expected_commits: usize,
+                        wan_delay: Duration|
+     -> (AppShmBuffer, Vec<u8>, u64) {
+        let buf = h
+            .app
+            .create_shm_buffer(w as i32, h_px as i32, wl_shm::Format::Argb8888, frame);
+        toplevel.surface.attach(Some(&buf.wl_buffer), 0, 0);
+        toplevel.surface.damage_buffer(0, 0, w as i32, h_px as i32);
+        toplevel.surface.commit();
+        h.app.flush();
+
+        if !wan_delay.is_zero() {
+            h.pump_app_and_server_until(
+                DEFAULT_TIMEOUT,
+                "wprsd finishes encoding paced frame",
+                |h| {
+                    h.server.state().in_flight_frame_count() == 1
+                        && !h.server.state().has_encode_in_flight()
+                },
+            );
+            thread::sleep(wan_delay);
+        }
+
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "host commits paced frame and wprsd receives FrameAck",
+            |h| {
+                h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|snap| snap.commit_count >= expected_commits)
+                    && h.server.state().in_flight_frame_count() == 0
+                    && !h.server.state().has_encode_in_flight()
+            },
+        );
+        let pixels = h
+            .host
+            .toplevel_buffer(0)
+            .expect("Host buffer missing after paced commit.")
+            .pixels
+            .clone();
+        let wire_bytes = h
+            .server
+            .state()
+            .adaptive_hybrid_status()
+            .unwrap()
+            .last_wire_bytes
+            .unwrap();
+        (buf, pixels, wire_bytes)
+    };
+
+    // 2. Drive real WAN latency/throughput pressure across 5 distinct frames ->
+    //    steps down to Tier 2 (`Q70 4:2:0`) with `optimize_jpeg_coding == true`
+    //    (even on 2-core `taskset -c 0-1` hosts where the breakeven is 40 Mbps),
+    //    strictly smaller wire bytes than Tier 0, and ONLY the 12 photo
+    //    quadrants marked degraded (ZERO lossless UI quadrants!).
+    let mut commit_count = 1usize;
+    let mut last_wan_wire_bytes = 0u64;
+    let mut held_bufs = Vec::new();
+    for seed in 2u8..=6u8 {
+        commit_count += 1;
+        let frame = make_adaptive_mixed_frame(w, h_px, ui_split_x, seed);
+        let (buf, host_px, wire_bytes) =
+            commit_paced(&mut h, &frame, commit_count, Duration::from_millis(85));
+        let _ = photo_rgb_mae_and_assert_lossless_ui(
+            &host_px,
+            &frame,
+            w,
+            h_px,
+            ui_split_x,
+            "WAN stepped-down frame",
+        );
+        last_wan_wire_bytes = wire_bytes;
+        held_bufs.push(buf);
+    }
+
+    let st_wan = h.server.state().adaptive_hybrid_status().unwrap();
+    assert!(
+        st_wan.tier_idx >= 1,
+        "Expected adaptive step-down under WAN pressure, got {st_wan:?}."
+    );
+    assert!(
+        st_wan.optimize_jpeg_coding,
+        "Expected WAN-gated optimize_jpeg_coding to engage, got {st_wan:?}."
+    );
+    assert!(
+        last_wan_wire_bytes < tier0_wire_bytes,
+        "Stepped-down optimized frame ({last_wan_wire_bytes} B) must be smaller than Tier-0 frame ({tier0_wire_bytes} B)."
+    );
+    assert_eq!(
+        h.server.state().total_degraded_quad_count(),
+        12,
+        "ONLY the 12 photo quadrants (not the 12 lossless UI quadrants) may be marked degraded."
+    );
+
+    // 3. Higher-quality `Lossy` tile-cache reuse while stepped down:
+    //    returning to Frame A while at Tier 1/2 (`Q85/Q70 4:2:0`) MUST hit the
+    //    Tier-0 (`Q90 4:4:4`) cached slots, reproducing `host_frame_a`
+    //    bit-for-bit across the photo region with tiny wire bytes and clearing
+    //    degraded quadrants back to 0!
+    commit_count += 1;
+    let (buf_a2, host_frame_a_reused, cache_hit_wire_bytes) =
+        commit_paced(&mut h, &frame_a, commit_count, Duration::ZERO);
+    held_bufs.push(buf_a2);
+    assert_eq!(
+        host_frame_a_reused, host_frame_a,
+        "Stepped-down return to Frame A must reuse Tier-0 Q90 4:4:4 cached tiles bit-for-bit."
+    );
+    assert!(
+        cache_hit_wire_bytes < 1024,
+        "Full higher-quality tile cache reuse should send only tiny CacheHit refs (got {cache_hit_wire_bytes} B)."
+    );
+    assert_eq!(
+        h.server.state().total_degraded_quad_count(),
+        0,
+        "Reusing Tier-0 cached tiles must clear all degraded quadrant marks."
+    );
+
+    // 4. Commit a fresh uncached Frame 6 while STILL stepped down -> degraded
+    //    photo quadrants -> wait idle -> selective idle sharp refresh re-encodes
+    //    ONLY the 6 coalesced photo tile rects (4 mixed 128x128 + 2 pure 256x256)
+    //    back to Tier 0 sharp quality while lossless UI stays bit-exact and no
+    //    spurious repeat refreshes fire!
+    assert!(
+        h.server.state().adaptive_hybrid_status().unwrap().tier_idx >= 1,
+        "Controller must remain stepped down due to ramp_up_hold_ms."
+    );
+    let frame6 = make_adaptive_mixed_frame(w, h_px, ui_split_x, 7);
+    commit_count += 1;
+    let (buf6, host_frame6_degraded, _) =
+        commit_paced(&mut h, &frame6, commit_count, Duration::ZERO);
+    held_bufs.push(buf6);
+    assert_eq!(
+        h.server.state().total_degraded_quad_count(),
+        12,
+        "Uncached stepped-down Frame 6 must mark ONLY its 12 photo quadrants degraded."
+    );
+    let mae_before_refresh = photo_rgb_mae_and_assert_lossless_ui(
+        &host_frame6_degraded,
+        &frame6,
+        w,
+        h_px,
+        ui_split_x,
+        "Frame 6 before idle refresh",
+    );
+
+    // Stay completely idle (no app commits) until selective idle sharp refresh runs.
+    let expected_after_refresh = commit_count + 1;
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "selective idle sharp refresh updates degraded photo tiles to Tier 0",
+        |h| {
+            h.server
+                .state()
+                .adaptive_hybrid_status()
+                .is_some_and(|st| st.idle_refresh_frames == 1)
+                && h.server.state().total_degraded_quad_count() == 0
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|snap| snap.commit_count >= expected_after_refresh)
+        },
+    );
+
+    let st_refreshed = h.server.state().adaptive_hybrid_status().unwrap();
+    assert_eq!(st_refreshed.idle_refresh_frames, 1);
+    assert_eq!(
+        st_refreshed.idle_refresh_tiles, 6,
+        "Idle sharp refresh must re-encode ONLY the 4 degraded 128x128 mixed-tile photo quads + 2 coalesced 256x256 photo tiles (never lossless UI tiles)."
+    );
+    let host_frame6_sharp = h
+        .host
+        .toplevel_buffer(0)
+        .expect("Host Frame 6 missing after idle refresh.")
+        .pixels
+        .clone();
+    assert_ne!(
+        host_frame6_sharp, host_frame6_degraded,
+        "Idle sharp refresh must replace degraded photo tiles with sharper Tier-0 pixels."
+    );
+    let mae_after_refresh = photo_rgb_mae_and_assert_lossless_ui(
+        &host_frame6_sharp,
+        &frame6,
+        w,
+        h_px,
+        ui_split_x,
+        "Frame 6 after idle refresh",
+    );
+    assert!(
+        mae_after_refresh * 2.0 < mae_before_refresh,
+        "Tier-0 sharp refresh must substantially reduce photo RGB MAE (before={mae_before_refresh:.3}, after={mae_after_refresh:.3})."
+    );
+
+    // Wait past another `idle_refresh_delay_ms`: ZERO further idle refreshes may fire.
+    let idle_check_end = Instant::now() + Duration::from_millis(260);
+    while Instant::now() < idle_check_end {
+        h.pump_once();
+        thread::sleep(Duration::from_millis(10));
+    }
+    let st_final = h.server.state().adaptive_hybrid_status().unwrap();
+    assert_eq!(st_final.idle_refresh_frames, 1);
+    assert_eq!(
+        h.host.toplevel_buffer(0).unwrap().commit_count,
+        expected_after_refresh,
+        "No spurious repeat idle refreshes may fire after all degraded quadrants are sharp."
+    );
+
+    drop(held_bufs);
 }

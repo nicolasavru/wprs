@@ -43,6 +43,8 @@ use smithay::input::pointer::MotionEvent;
 use smithay::input::pointer::RelativeMotionEvent;
 use smithay::output::Output;
 use smithay::output::PhysicalProperties;
+use smithay::reexports::calloop::timer::TimeoutAction;
+use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Client;
@@ -67,6 +69,8 @@ use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
 
 use crate::args;
 use crate::compositor_utils;
+use crate::constants;
+use crate::filtering;
 use crate::pipe_pump;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
@@ -77,6 +81,7 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::TileCacheConfig;
 use crate::serialization::geometry::Point;
+use crate::serialization::geometry::Rectangle as WprsRectangle;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::CursorImage;
@@ -110,6 +115,7 @@ use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
+use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::TextInputEvent;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::fractional_scale_to_f64;
@@ -119,6 +125,7 @@ use crate::serialization::xdg_shell::PopupConfigureKind;
 use crate::serialization::xdg_shell::PopupEvent;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::ToplevelEvent;
+use crate::server::AckOutcome;
 use crate::server::ActivePointerGesture;
 use crate::server::ClientSession;
 use crate::server::DrainedDirtySync;
@@ -1295,10 +1302,13 @@ impl WprsServerState {
             },
         };
 
+        self.refresh_target_framerate();
         Ok(())
     }
 
     pub(crate) fn end_session(&mut self) {
+        self.idle_refresh_timer_deadline = None;
+        self.idle_refresh_timer_gen = self.idle_refresh_timer_gen.wrapping_add(1);
         self.toplevel_icon_manager_state.clear_host_icon_sizes();
         self.activation_manager_state
             .complete_all_pending_with_fallback();
@@ -1586,6 +1596,252 @@ impl WprsServerState {
         }
     }
 
+    fn clear_surface_degraded_quads(&mut self, surface_id: WlSurfaceId) {
+        if let Some(session) = self.session.as_mut()
+            && let Some(surface_state) = session.surfaces.get_mut(&surface_id)
+            && let Some(synced) = surface_state.synced_buffer.as_mut()
+        {
+            synced.degraded_quads.clear();
+        }
+    }
+
+    fn run_idle_sharp_refresh(&mut self, surface_id: WlSurfaceId) {
+        if !self.is_connected() || !self.can_start_encode() {
+            return;
+        }
+        let tier0_mode = self.session_ref().compression_mode;
+        let CompressionMode::Hybrid { .. } = tier0_mode else {
+            return;
+        };
+        let (synced_meta, refresh_rects, optimize_coding) = {
+            let session = self.session_ref();
+            if session.session_locked
+                || session.is_surface_paused(surface_id)
+                || session.frame_backpressure.is_deferred(surface_id)
+            {
+                return;
+            }
+            let Some(synced) = session
+                .surfaces
+                .get(&surface_id)
+                .and_then(|s| s.synced_buffer.as_ref())
+            else {
+                return;
+            };
+            let rects = synced
+                .degraded_quads
+                .collect_refresh_rects(synced.metadata.width as u32, synced.metadata.height as u32);
+            if rects.is_empty() {
+                return;
+            }
+            (
+                synced.metadata,
+                rects,
+                session.link_estimator.should_optimize_jpeg_coding(),
+            )
+        };
+
+        let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
+            self.clear_surface_degraded_quads(surface_id);
+            return;
+        };
+        if !surface.is_alive() {
+            self.clear_surface_degraded_quads(surface_id);
+            return;
+        }
+
+        let surface_order = get_surface_z_order(&surface);
+        let parent = compositor::get_parent(&surface);
+        let sync = parent.is_some() && compositor::is_sync_subsurface(&surface);
+        let parent_id = parent.as_ref().map(WlSurfaceId::from_surface);
+
+        enum RefreshSurfaceCheck {
+            Ready(SurfaceState),
+            ClearStale,
+            DeferToPendingCommit,
+        }
+
+        let check = compositor::with_states(&surface, |surface_data| {
+            let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
+                return RefreshSurfaceCheck::ClearStale;
+            };
+            let tracked = locked_state.0.lock().unwrap();
+            if !tracked.has_committed
+                || tracked.state.buffer != Some(BufferAssignment::New(synced_meta))
+            {
+                return RefreshSurfaceCheck::ClearStale;
+            }
+            if tracked.dirty {
+                return RefreshSurfaceCheck::DeferToPendingCommit;
+            }
+            let mut surface_state = tracked.state.clone_without_buffer();
+            sync_subsurface_role(
+                &mut surface_state,
+                matches!(surface_data.role, Some("subsurface")),
+                parent_id,
+            );
+            if let Some(Role::SubSurface(subsurface_state)) = &mut surface_state.role {
+                subsurface_state.sync = sync;
+                subsurface_state.location = Point::from_smithay(
+                    surface_data
+                        .cached_state
+                        .get::<SubsurfaceCachedState>()
+                        .pending()
+                        .location,
+                );
+            }
+            if let Some(Role::XdgPopup(popup_state)) = &mut surface_state.role {
+                popup_state.grab_serial = None;
+            }
+            surface_state.z_ordered_children = surface_order;
+            RefreshSurfaceCheck::Ready(surface_state)
+        });
+
+        let mut surface_state_to_send = match check {
+            RefreshSurfaceCheck::Ready(surface_state) => surface_state,
+            RefreshSurfaceCheck::ClearStale => {
+                self.clear_surface_degraded_quads(surface_id);
+                return;
+            },
+            RefreshSurfaceCheck::DeferToPendingCommit => return,
+        };
+
+        let Some(mut synced) = self
+            .session_mut()
+            .surfaces
+            .get_mut(&surface_id)
+            .and_then(|s| s.synced_buffer.take())
+        else {
+            return;
+        };
+        let compressor = self
+            .compressor
+            .as_mut()
+            .expect("compressor must be owned before shadow refresh");
+        let tile_cache = self
+            .tile_cache
+            .as_mut()
+            .expect("tile_cache must be owned before shadow refresh");
+        let (header, prepared) = filtering::prepare_shadow_refresh_frame(
+            &mut synced.shadow,
+            surface_state_to_send.client,
+            surface_id,
+            synced.metadata,
+            tier0_mode,
+            refresh_rects,
+            Some(tile_cache),
+            compressor,
+        );
+        let n_tiles = header.tile_rects.len();
+        let damage = (n_tiles < constants::SENT_DAMAGE_LIMIT).then(|| {
+            header
+                .tile_rects
+                .iter()
+                .map(|r| WprsRectangle::new(r.x as i32, r.y as i32, r.w as i32, r.h as i32))
+                .collect()
+        });
+        let metadata = synced.metadata;
+        self.dispatch_prepared_frame(header, prepared, synced, tier0_mode, 0, optimize_coding);
+
+        surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
+        surface_state_to_send.buffer_delta = None;
+        surface_state_to_send.damage = damage;
+        let client_surface = surface_state_to_send.client_surface();
+        self.serializer
+            .writer()
+            .send(SendType::Object(Request::Surface(SurfaceRequest {
+                surface: client_surface,
+                payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+            })));
+        {
+            let session = self.session_mut();
+            session.mark_surface_committed(surface_id);
+            session.idle_refresh_frames += 1;
+            session.idle_refresh_tiles += n_tiles as u64;
+        }
+        if sync {
+            self.session_mut().sync_tree.mark_dirty_sync(surface_id);
+            let mut ancestor = parent;
+            while let Some(cur) = ancestor {
+                if !compositor::is_sync_subsurface(&cur) {
+                    self.session_mut()
+                        .sync_tree
+                        .mark_deferred_ancestor(WlSurfaceId::from_surface(&cur));
+                    self.flush_ready_deferred_sync_ancestors();
+                    break;
+                }
+                ancestor = compositor::get_parent(&cur);
+            }
+        }
+    }
+
+    pub(crate) fn maybe_schedule_or_run_idle_refresh(&mut self, now: Instant) {
+        if !self.adaptive_hybrid.enabled
+            || !self
+                .active_session()
+                .is_some_and(|s| matches!(s.compression_mode, CompressionMode::Hybrid { .. }))
+        {
+            self.idle_refresh_timer_deadline = None;
+            return;
+        }
+        let Some(delay) = self.adaptive_hybrid.idle_refresh_delay() else {
+            self.idle_refresh_timer_deadline = None;
+            return;
+        };
+
+        let earliest = {
+            let session = self.session_ref();
+            if session.session_locked {
+                None
+            } else {
+                session
+                    .surfaces
+                    .iter()
+                    .filter_map(|(&id, surface_state)| {
+                        if surface_state.paused || session.frame_backpressure.is_deferred(id) {
+                            return None;
+                        }
+                        let synced = surface_state.synced_buffer.as_ref()?;
+                        (!synced.degraded_quads.is_empty())
+                            .then_some((synced.last_active + delay, id))
+                    })
+                    .min_by_key(|&(due_at, id)| (due_at, id.0))
+            }
+        };
+
+        let Some((due_at, surface_id)) = earliest else {
+            self.idle_refresh_timer_deadline = None;
+            return;
+        };
+
+        if due_at <= now {
+            if self.can_start_encode() {
+                self.idle_refresh_timer_deadline = None;
+                self.run_idle_sharp_refresh(surface_id);
+            }
+            return;
+        }
+
+        if self
+            .idle_refresh_timer_deadline
+            .is_none_or(|existing| due_at < existing)
+        {
+            self.idle_refresh_timer_gen = self.idle_refresh_timer_gen.wrapping_add(1);
+            let expected_gen = self.idle_refresh_timer_gen;
+            self.idle_refresh_timer_deadline = Some(due_at);
+            let wait = due_at.saturating_duration_since(now);
+            self.lh
+                .insert_source(Timer::from_duration(wait), move |_, _, state| {
+                    if state.idle_refresh_timer_gen == expected_gen {
+                        state.idle_refresh_timer_deadline = None;
+                        state.maybe_schedule_or_run_idle_refresh(Instant::now());
+                    }
+                    TimeoutAction::Drop
+                })
+                .expect("idle refresh timer registration should never fail");
+        }
+    }
+
     #[instrument(skip_all, level = "debug")]
     pub(crate) fn flush_deferred_surfaces(&mut self) {
         while self.is_connected() && self.can_start_encode() {
@@ -1602,11 +1858,20 @@ impl WprsServerState {
 
     #[instrument(skip_all, level = "debug")]
     fn handle_frame_ack(&mut self, seq: u64) -> Result<()> {
-        if !self.session_mut().frame_backpressure.ack(seq) {
-            debug!("ignoring stale or duplicate FrameAck({seq})");
-            return Ok(());
+        let now = Instant::now();
+        match self.session_mut().frame_backpressure.ack(seq, now) {
+            AckOutcome::Unknown => {
+                debug!("ignoring stale or duplicate FrameAck({seq})");
+                return Ok(());
+            },
+            AckOutcome::Acked(maybe_sample) => {
+                if let Some(sample) = maybe_sample {
+                    self.session_mut().link_estimator.record_delivery(sample);
+                }
+            },
         }
         self.flush_deferred_surfaces();
+        self.maybe_schedule_or_run_idle_refresh(now);
         Ok(())
     }
 
@@ -1679,6 +1944,7 @@ impl WprsServerState {
                             tracked.pending_damage.mark_full();
                             tracked.dirty = true;
                             self.session_mut().frame_backpressure.defer(surface_id);
+                            self.notify_backpressure_defer(Instant::now());
                             return;
                         }
                         match committed_wl_buffer(surface_data) {
@@ -1771,13 +2037,21 @@ impl WprsServerState {
         for (_, (_, global_id)) in old_outputs {
             self.dh.remove_global::<Self>(global_id);
         }
+        self.refresh_target_framerate();
         if self.session.is_some() {
             self.end_session();
         } else {
             self.reset_input_state(Vec::new(), Vec::new(), None, ServerTouchState::default());
         }
         self.reset_dnd_state();
-        self.session = Some(ClientSession::new(conn_id));
+        self.session = Some(ClientSession::new(
+            conn_id,
+            Instant::now(),
+            self.adaptive_hybrid.clone(),
+            CompressionMode::Lossless,
+            self.worker_count,
+            self.resolve_base_framerate_hz(),
+        ));
         self.invalidate_all_shadows();
         self.reconfigure_tile_cache(TileCacheConfig::DISABLED);
 
@@ -2258,8 +2532,11 @@ impl WprsServerState {
             SurfaceEventPayload::Paused(paused) => {
                 let surface_id = surface_event.surface_id;
                 let was_paused = self.session_mut().set_surface_paused(surface_id, paused);
-                if !paused && was_paused && self.resume_surface_if_unpaused(surface_id) {
-                    self.flush_deferred_surfaces();
+                if !paused && was_paused {
+                    if self.resume_surface_if_unpaused(surface_id) {
+                        self.flush_deferred_surfaces();
+                    }
+                    self.maybe_schedule_or_run_idle_refresh(Instant::now());
                 }
                 return Ok(());
             },
@@ -2370,6 +2647,7 @@ impl WprsServerState {
             }
             self.flush_deferred_surfaces();
             self.resync_pointer_constraints();
+            self.maybe_schedule_or_run_idle_refresh(Instant::now());
         }
         Ok(())
     }
@@ -2378,7 +2656,16 @@ impl WprsServerState {
     fn handle_set_compression_mode(&mut self, mode: CompressionMode) -> Result<()> {
         mode.validate().location(loc!())?;
         info!("client set compression mode: {mode:?}");
-        self.session_mut().compression_mode = mode;
+        if self.session_ref().compression_mode != mode {
+            let session = self.session_mut();
+            session.compression_mode = mode;
+            session.link_estimator.set_base_mode(mode);
+            session.clear_all_degraded_quads();
+            if let Some(in_flight) = &mut self.encode_in_flight {
+                in_flight.clear_degraded_on_return = true;
+            }
+            self.idle_refresh_timer_deadline = None;
+        }
         Ok(())
     }
 

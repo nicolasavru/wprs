@@ -955,6 +955,7 @@ unsafe extern "C" {
         height: u32,
         y_h_samp: c_int,
         y_v_samp: c_int,
+        optimize_coding: c_int,
         y_table: *const c_uint,
         c_table: *const c_uint,
         dst_buf: *mut u8,
@@ -1003,6 +1004,11 @@ impl RawJpegCompressor {
     /// stride `pitch` bytes) into `dst`, returning the number of JPEG bytes
     /// written.
     ///
+    /// When `optimize_coding` is `true`, libjpeg-turbo runs a two-pass Huffman
+    /// scan to emit custom optimal Huffman tables (smaller wire bytes,
+    /// bit-exact identical decoded pixels, higher encode CPU; gated to WAN
+    /// links by the adaptive Hybrid controller).
+    ///
     /// # Safety
     /// `src` must point to `height` readable, initialized rows of `width * 4`
     /// bytes separated by `pitch >= width * 4` bytes, with no concurrent
@@ -1015,6 +1021,7 @@ impl RawJpegCompressor {
         height: usize,
         quality: u8,
         subsamp: JpegSubsamp,
+        optimize_coding: bool,
         dst: &mut [u8],
     ) -> Result<usize> {
         if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
@@ -1044,9 +1051,15 @@ impl RawJpegCompressor {
         };
         let mut out_len = 0usize;
         let mut err_buf = [0 as c_char; 256];
-        // SAFETY: `self.handle` is live, caller upholds the `src` geometry
-        // contract, `y_table` and `c_table` each contain 64 initialized
-        // entries, and `dst` / `err_buf` are valid writable buffers.
+        // SAFETY:
+        // Operation: `wprs_jpeg_compress_bgrx` FFI call.
+        // Evidence: `self.handle` is a live compressor allocated by
+        // `wprs_jpeg_compressor_new`; the caller upholds `# Safety` for `src`
+        // (`height` initialized readable rows of `width * 4` bytes at stride
+        // `pitch`, not concurrently mutated); `self.y_table` and `self.c_table`
+        // each hold 64 initialized `c_uint` entries; `dst` and `err_buf` are
+        // exclusively borrowed writable slices; `out_len` is a valid stack
+        // `usize`; and `optimize_coding` is a plain `0`/`1` `c_int` flag.
         let rc = unsafe {
             wprs_jpeg_compress_bgrx(
                 self.handle,
@@ -1056,6 +1069,7 @@ impl RawJpegCompressor {
                 height_u32,
                 y_h_samp,
                 y_v_samp,
+                c_int::from(optimize_coding),
                 self.y_table.as_ptr(),
                 self.c_table.as_ptr(),
                 dst.as_mut_ptr(),
@@ -1459,6 +1473,7 @@ impl CompressorWorkerState {
         height: usize,
         quality: u8,
         subsamp: JpegSubsamp,
+        optimize_coding: bool,
     ) -> Result<Vec<u8>> {
         if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
             bail!(
@@ -1480,8 +1495,11 @@ impl CompressorWorkerState {
                 .jpeg_compressor
                 .insert(RawJpegCompressor::new().location(loc!())?),
         };
-        // SAFETY: Caller guarantees `src` is valid for `height` rows of
-        // `width * 4` bytes at stride `pitch`.
+        // SAFETY:
+        // Operation: `RawJpegCompressor::compress_bgrx_into`.
+        // Evidence: Caller upholds this function's `# Safety` contract that
+        // `src` points to `height` readable, initialized rows of `width * 4`
+        // bytes at stride `pitch` with no concurrent mutation within each row.
         let written = unsafe {
             comp.compress_bgrx_into(
                 src,
@@ -1490,6 +1508,7 @@ impl CompressorWorkerState {
                 height,
                 quality,
                 subsamp,
+                optimize_coding,
                 &mut self.jpeg_out[..needed],
             )
         }
@@ -1505,13 +1524,27 @@ impl CompressorWorkerState {
         height: usize,
         quality: u8,
         subsamp: JpegSubsamp,
+        optimize_coding: bool,
     ) -> Result<Vec<u8>> {
         let byte_len = width * height * 4;
         assert!(self.jpeg_pixels.len() >= byte_len);
         let src = self.jpeg_pixels.as_ptr();
-        // SAFETY: `self.jpeg_pixels` owns at least `width * height * 4`
-        // initialized bytes and is not mutated during `compress_jpeg_strided_raw`.
-        unsafe { self.compress_jpeg_strided_raw(src, width, width * 4, height, quality, subsamp) }
+        // SAFETY:
+        // Operation: `Self::compress_jpeg_strided_raw`.
+        // Evidence: Asserted `self.jpeg_pixels.len() >= width * height * 4`
+        // above; `self.jpeg_pixels` is exclusively owned by `&mut self`,
+        // initialized across `0..byte_len`, and not mutated during compression.
+        unsafe {
+            self.compress_jpeg_strided_raw(
+                src,
+                width,
+                width * 4,
+                height,
+                quality,
+                subsamp,
+                optimize_coding,
+            )
+        }
     }
 }
 

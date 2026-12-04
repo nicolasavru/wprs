@@ -1363,9 +1363,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     filter_aos_zstd_leaf::<false>(tier, img, rect, state)
                 }
             } else if HAS_ALPHA && !meta.tile.all_opaque {
-                encode_jpeg_leaf::<true>(tier, img, false, rect, quality, subsamp, state)
+                encode_jpeg_leaf::<true>(tier, img, false, rect, quality, subsamp, false, state)
             } else {
-                encode_jpeg_leaf::<false>(tier, img, false, rect, quality, subsamp, state)
+                encode_jpeg_leaf::<false>(tier, img, false, rect, quality, subsamp, false, state)
             });
         }
         let (quads, n_quads) = tile_quadrants(rect);
@@ -1384,9 +1384,9 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
             })
         } else if text_safe_count == 0 {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
-                encode_jpeg_leaf::<true>(tier, img, false, rect, quality, subsamp, state)
+                encode_jpeg_leaf::<true>(tier, img, false, rect, quality, subsamp, false, state)
             } else {
-                encode_jpeg_leaf::<false>(tier, img, false, rect, quality, subsamp, state)
+                encode_jpeg_leaf::<false>(tier, img, false, rect, quality, subsamp, false, state)
             })
         } else {
             let mut sub_tiles = Vec::with_capacity(n_quads);
@@ -1404,9 +1404,13 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                         filter_aos_zstd_leaf::<false>(tier, img, qrect, state)
                     }
                 } else if HAS_ALPHA && !qmeta.all_opaque {
-                    encode_jpeg_leaf::<true>(tier, img, false, qrect, quality, subsamp, state)
+                    encode_jpeg_leaf::<true>(
+                        tier, img, false, qrect, quality, subsamp, false, state,
+                    )
                 } else {
-                    encode_jpeg_leaf::<false>(tier, img, false, qrect, quality, subsamp, state)
+                    encode_jpeg_leaf::<false>(
+                        tier, img, false, qrect, quality, subsamp, false, state,
+                    )
                 };
                 sub_tiles.push(SubTile {
                     rect: qrect,
@@ -1553,6 +1557,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     rect,
                     85,
                     JpegSubsamp::Sub420,
+                    false,
                     &m_x,
                     st_got,
                 );
@@ -1563,6 +1568,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     rect,
                     85,
                     JpegSubsamp::Sub420,
+                    false,
                     &m_a,
                     st_got,
                 );
@@ -1941,6 +1947,7 @@ fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
                         th,
                         85,
                         JpegSubsamp::Sub420,
+                        false,
                     )
                     .unwrap()
             };
@@ -1958,7 +1965,7 @@ fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
             state.jpeg_pixels.resize(packed.len(), 0);
             state.jpeg_pixels[..packed.len()].copy_from_slice(&packed);
             let out = state
-                .compress_jpeg_from_scratch(tw, th, 85, JpegSubsamp::Sub420)
+                .compress_jpeg_from_scratch(tw, th, 85, JpegSubsamp::Sub420, false)
                 .unwrap();
             *jpeg_packed_slot.lock().unwrap() = out;
         });
@@ -3009,6 +3016,7 @@ fn test_fused_alpha_aos_and_jpeg_bit_exact_parity() {
                             rect,
                             85,
                             JpegSubsamp::Sub420,
+                            false,
                             state,
                         ) else {
                             panic!("expected Jpeg");
@@ -3142,6 +3150,7 @@ fn test_fused_alpha_aos_and_jpeg_bit_exact_parity() {
                             rect,
                             85,
                             JpegSubsamp::Sub420,
+                            false,
                             state,
                         ) else {
                             panic!("expected Jpeg");
@@ -3191,4 +3200,169 @@ fn test_fused_alpha_aos_and_jpeg_bit_exact_parity() {
             }
         }
     }
+}
+
+#[test]
+fn test_wire_byte_accounting_matches_framed_write_exactly() {
+    use crate::filtering::header_wire_bytes;
+    use crate::filtering::tile_wire_bytes;
+    use crate::serialization::ClientId;
+    use crate::serialization::framing::AlphaChannel;
+    use crate::serialization::framing::CacheHitRef;
+    use crate::serialization::framing::CacheHitRegion;
+    use crate::serialization::framing::CachePut;
+    use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::CopyRect;
+    use crate::serialization::framing::EncodedBytes;
+    use crate::serialization::framing::LeafPayload;
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::StreamingCompressedTiles;
+    use crate::serialization::framing::SubTile;
+    use crate::serialization::framing::TileCacheConfig;
+    use crate::serialization::framing::TilePayload;
+    use crate::serialization::wayland::WlSurfaceId;
+
+    let metadata = BufferMetadata {
+        width: 512,
+        height: 256,
+        stride: 512 * 4,
+        format: BufferFormat::Argb8888,
+    };
+    let rects = vec![
+        TileRect {
+            x: 0,
+            y: 0,
+            w: 128,
+            h: 128,
+        },
+        TileRect {
+            x: 128,
+            y: 0,
+            w: 128,
+            h: 128,
+        },
+        TileRect {
+            x: 0,
+            y: 128,
+            w: 128,
+            h: 128,
+        },
+        TileRect {
+            x: 128,
+            y: 128,
+            w: 128,
+            h: 128,
+        },
+        TileRect {
+            x: 256,
+            y: 0,
+            w: 256,
+            h: 256,
+        },
+        TileRect {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 16,
+        },
+    ];
+    let tiles = vec![
+        CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::Solid([1, 2, 3, 0xFF])),
+        },
+        CompressedTile {
+            tile_idx: 1,
+            cache_put: Some(CachePut::small(7)),
+            payload: TilePayload::Leaf(LeafPayload::Palette {
+                has_alpha: true,
+                palette: vec![1, 2, 3, 0x80, 4, 5, 6, 0xFF],
+                data: EncodedBytes::Zstd(vec![0xAA; 17]),
+            }),
+        },
+        CompressedTile {
+            tile_idx: 2,
+            cache_put: Some(CachePut::main(8)),
+            payload: TilePayload::Leaf(LeafPayload::AosZstd {
+                predictors: vec![0u8; 32],
+                color: EncodedBytes::Zstd(vec![0xBB; 29]),
+                alpha: AlphaChannel::Constant(0xC0),
+            }),
+        },
+        CompressedTile {
+            tile_idx: 3,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                data: vec![0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9],
+                alpha: AlphaChannel::Zstd(vec![0xCC; 13]),
+            }),
+        },
+        CompressedTile {
+            tile_idx: 4,
+            cache_put: Some(CachePut::small(9)),
+            payload: TilePayload::Split(vec![
+                SubTile {
+                    rect: TileRect {
+                        x: 256,
+                        y: 0,
+                        w: 128,
+                        h: 256,
+                    },
+                    payload: LeafPayload::Solid([9, 8, 7, 0x80]),
+                },
+                SubTile {
+                    rect: TileRect {
+                        x: 384,
+                        y: 0,
+                        w: 128,
+                        h: 256,
+                    },
+                    payload: LeafPayload::Jpeg {
+                        data: vec![0xFF, 0xD8, 0xAA, 0xFF, 0xD9],
+                        alpha: AlphaChannel::Omitted,
+                    },
+                },
+            ]),
+        },
+        CompressedTile {
+            tile_idx: 5,
+            cache_put: None,
+            payload: TilePayload::CacheHit(CacheHitRef {
+                slot_id: 7,
+                region: CacheHitRegion::Full,
+            }),
+        },
+    ];
+    let header = RawBufferHeader {
+        frame_seq: 42,
+        client: ClientId(1),
+        surface: WlSurfaceId(2),
+        metadata,
+        incremental: true,
+        copy_rects: vec![CopyRect {
+            src_x: 0,
+            src_y: 0,
+            dst_x: 16,
+            dst_y: 16,
+            w: 64,
+            h: 64,
+        }],
+        reset_tile_cache: Some(TileCacheConfig::DEFAULT),
+        tile_rects: rects,
+    };
+
+    let expected_bytes =
+        header_wire_bytes(&header) + tiles.iter().map(tile_wire_bytes).sum::<u64>();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    for tile in tiles {
+        tx.send(tile).unwrap();
+    }
+    drop(tx);
+
+    let mut wire = Vec::new();
+    StreamingCompressedTiles { header, tiles: rx }
+        .framed_write(&mut wire)
+        .unwrap();
+    assert_eq!(expected_bytes, wire.len() as u64);
 }

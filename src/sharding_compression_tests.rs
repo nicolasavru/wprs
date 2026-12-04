@@ -812,7 +812,7 @@ fn test_jpeg_dqt_marker_matches_jpegli_yc135_q90() {
     ] {
         // SAFETY: `bgrx` has `w * h * 4` initialized bytes.
         let jpeg = unsafe {
-            comp_state.compress_jpeg_strided_raw(bgrx.as_ptr(), w, w * 4, h, 90, subsamp)
+            comp_state.compress_jpeg_strided_raw(bgrx.as_ptr(), w, w * 4, h, 90, subsamp, false)
         }
         .unwrap();
         assert!(jpeg.len() >= 4 && jpeg[0] == 0xFF && jpeg[1] == 0xD8);
@@ -925,6 +925,7 @@ fn test_jpeg_roundtrip_qualities_subsamp_odd_dims_and_strided() {
                         h,
                         quality,
                         subsamp,
+                        false,
                     )
                 }
                 .unwrap();
@@ -1023,6 +1024,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
                 h,
                 90,
                 JpegSubsamp::Sub444,
+                false,
                 &mut tiny,
             )
         }
@@ -1047,6 +1049,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
                     h,
                     bad_q,
                     JpegSubsamp::Sub444,
+                    false,
                     &mut ok_buf,
                 )
             }
@@ -1063,6 +1066,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
                 h,
                 90,
                 JpegSubsamp::Sub444,
+                false,
                 &mut ok_buf,
             )
         }
@@ -1080,6 +1084,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
             h,
             90,
             JpegSubsamp::Sub444,
+            false,
             &mut ok_buf,
         )
     }
@@ -1094,6 +1099,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
             h,
             90,
             JpegSubsamp::Sub444,
+            false,
             &mut ref_buf,
         )
     }
@@ -1110,6 +1116,101 @@ fn test_jpeg_error_recovery_and_invalid_args() {
             .iter()
             .all(|px| px[3] == 0xFF)
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_jpeg_optimize_coding_smaller_and_bit_exact_pixels() {
+    let mut comp = RawJpegCompressor::new().unwrap();
+    let mut decomp = DecompressorWorkerState::new(0).unwrap();
+
+    for (w, h) in [(64usize, 64usize), (128, 128), (256, 256)] {
+        let mut src = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                let wave = ((x * 7 + y * 13) ^ (x.wrapping_mul(y) >> 3)) & 0xFF;
+                src[off] = (x * 2 + (wave / 3)) as u8;
+                src[off + 1] = (y * 2 + (wave / 2)) as u8;
+                src[off + 2] = ((x + y) + wave) as u8;
+                src[off + 3] = 0xFF;
+            }
+        }
+        for (quality, subsamp) in [
+            (90u8, JpegSubsamp::Sub444),
+            (85, JpegSubsamp::Sub420),
+            (70, JpegSubsamp::Sub420),
+        ] {
+            let cap = turbojpeg::compressed_buf_len(w, h, subsamp.into()).unwrap();
+            let mut std_buf = vec![0u8; cap];
+            let mut opt_buf = vec![0u8; cap];
+            // SAFETY: `src` owns `w * h * 4` initialized bytes and is immutable during compression.
+            let std_len = unsafe {
+                comp.compress_bgrx_into(
+                    src.as_ptr(),
+                    w,
+                    w * 4,
+                    h,
+                    quality,
+                    subsamp,
+                    false,
+                    &mut std_buf,
+                )
+            }
+            .unwrap();
+            // SAFETY: `src` owns `w * h * 4` initialized bytes and is immutable during compression.
+            let opt_len = unsafe {
+                comp.compress_bgrx_into(
+                    src.as_ptr(),
+                    w,
+                    w * 4,
+                    h,
+                    quality,
+                    subsamp,
+                    true,
+                    &mut opt_buf,
+                )
+            }
+            .unwrap();
+            assert!(
+                opt_len < std_len,
+                "{w}x{h} Q{quality} {subsamp:?}: expected optimized Huffman ({opt_len} B) < standard ({std_len} B)"
+            );
+
+            decomp
+                .decompress_jpeg_to_scratch(&std_buf[..std_len], w, h)
+                .unwrap();
+            let std_pixels = decomp.jpeg_pixels[..w * h * 4].to_vec();
+            decomp
+                .decompress_jpeg_to_scratch(&opt_buf[..opt_len], w, h)
+                .unwrap();
+            let opt_pixels = &decomp.jpeg_pixels[..w * h * 4];
+            assert_eq!(
+                opt_pixels,
+                std_pixels.as_slice(),
+                "{w}x{h} Q{quality} {subsamp:?}: optimized Huffman must decode bit-exact pixels"
+            );
+
+            // Toggling back to `optimize_coding = false` on the reused handle
+            // must produce byte-for-byte identical output to the first call.
+            let mut std_again = vec![0u8; cap];
+            // SAFETY: `src` owns `w * h * 4` initialized bytes and is immutable during compression.
+            let again_len = unsafe {
+                comp.compress_bgrx_into(
+                    src.as_ptr(),
+                    w,
+                    w * 4,
+                    h,
+                    quality,
+                    subsamp,
+                    false,
+                    &mut std_again,
+                )
+            }
+            .unwrap();
+            assert_eq!(&std_again[..again_len], &std_buf[..std_len]);
+        }
+    }
 }
 
 #[test]

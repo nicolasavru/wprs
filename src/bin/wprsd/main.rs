@@ -16,7 +16,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
 
 use bpaf::Parser;
 use smithay::reexports::calloop::EventLoop;
@@ -28,7 +27,9 @@ use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::wayland_server::Display;
 use smithay::wayland::socket::ListeningSocketSource;
 use wprs::args;
+use wprs::args::AdaptiveHybridConfig;
 use wprs::args::Config;
+use wprs::args::FramerateSetting;
 use wprs::args::XwaylandBackend;
 use wprs::prelude::*;
 use wprs::serialization::Serializer;
@@ -80,7 +81,8 @@ wprs::define_bin_config! {
     fields = {
         wayland_display: String = "wprs-0".to_string() => args::wayland_display(),
         socket: PathBuf = args::default_socket_path() => args::socket(),
-        framerate: u32 = 60 => args::framerate(),
+        framerate: FramerateSetting = FramerateSetting::default() => args::framerate(),
+        adaptive_hybrid: AdaptiveHybridConfig = AdaptiveHybridConfig::default() => bpaf::pure(None),
         xwayland: XwaylandBackend = XwaylandBackend::default() => args::xwayland(),
         xwayland_display: u32 = 100 => xwayland_display(),
         xwayland_path: Option<String> = None => xwayland_path(),
@@ -170,6 +172,7 @@ fn start_xwayland(config: &WprsdConfig) {
 #[allow(clippy::missing_panics_doc)]
 pub fn main() -> Result<()> {
     let config = args::init_config::<WprsdConfig, OptionalWprsdConfig>().location(loc!())?;
+    config.adaptive_hybrid.validate().location(loc!())?;
     config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
 
@@ -180,7 +183,8 @@ pub fn main() -> Result<()> {
     let mut event_loop = EventLoop::try_new().location(loc!())?;
     let display: Display<WprsServerState> = Display::new().location(loc!())?;
 
-    let frame_interval = Duration::from_secs_f64(1.0 / (config.framerate as f64));
+    let initial_hz = config.framerate.resolve_base_hz(None);
+    let frame_interval = FramerateSetting::frame_interval_for_hz(initial_hz);
 
     let mut state = WprsServerState::new(
         display.handle(),
@@ -191,6 +195,10 @@ pub fn main() -> Result<()> {
         config.kde_server_side_decorations,
     )
     .location(loc!())?;
+    state.set_framerate_setting(config.framerate);
+    state
+        .set_adaptive_hybrid_config(config.adaptive_hybrid.clone())
+        .location(loc!())?;
 
     init_wayland_listener(&config.wayland_display, display, &mut state, &event_loop)
         .location(loc!())?;

@@ -14,10 +14,12 @@
 
 //! Fused 2D tile forward filtering and compression.
 
+use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::slice;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -62,8 +64,10 @@ use crate::filtering::tile_cache::SyncColdOutcomes;
 use crate::filtering::tile_cache::TileCacheAction;
 use crate::filtering::tile_cache::TileEncodeMeta;
 use crate::filtering::tile_cache::TileQuality;
+use crate::filtering::tile_cache::extract_region_lossy_mask;
 use crate::filtering::tile_cache::pack_put_result;
 use crate::filtering::tile_cache::payload_lossless_promotion_mask;
+use crate::filtering::tile_cache::payload_lossy_mask;
 use crate::filtering::tile_hash;
 use crate::filtering::tile_hash::RectScanMeta;
 use crate::filtering::view::DisjointImageMut;
@@ -720,6 +724,7 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
     rect: TileRect,
     quality: u8,
     subsamp: JpegSubsamp,
+    optimize_coding: bool,
     state: &mut CompressorWorkerState,
 ) -> LeafPayload {
     let x0 = rect.x as usize;
@@ -735,12 +740,20 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
         // SAFETY: `img` points to owned `shadow` memory with `rect` initialized
         // and exclusively owned by this worker (or globally immutable post-Phase-A),
         // `x0 + tw <= img.width() <= stride_px` and `y0 + th <= img.height()`, and
-        // `compress_jpeg_strided_raw` passes `*const u8` directly to `tj3Compress8`
+        // `compress_jpeg_strided_raw` passes `*const u8` directly to libjpeg/TurboJPEG
         // (no spanning `&[u8]`), which strictly reads `[0..tw * 4]` per row.
         let data = unsafe {
             let src = img.row_ptr(y0).add(x0).cast::<u8>();
             state
-                .compress_jpeg_strided_raw(src, tw, stride_px * 4, th, quality, subsamp)
+                .compress_jpeg_strided_raw(
+                    src,
+                    tw,
+                    stride_px * 4,
+                    th,
+                    quality,
+                    subsamp,
+                    optimize_coding,
+                )
                 .expect("turbojpeg compression failed for valid tile")
         };
         let const_alpha = if HAS_ALPHA {
@@ -781,7 +794,7 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
             row_ptr.copy_to_nonoverlapping(dst_row);
         }
         let data = state
-            .compress_jpeg_from_scratch(tw, th, quality, subsamp)
+            .compress_jpeg_from_scratch(tw, th, quality, subsamp, optimize_coding)
             .expect("turbojpeg compression failed for valid tile");
         let const_alpha = if HAS_ALPHA {
             assert!(tw > 0 && th > 0 && n_px <= TILE_PIXELS);
@@ -826,6 +839,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     rect: TileRect,
     quality: u8,
     subsamp: JpegSubsamp,
+    optimize_coding: bool,
     meta: &TileEncodeMeta,
     state: &mut CompressorWorkerState,
 ) -> TilePayload {
@@ -886,6 +900,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                         rect,
                         quality,
                         subsamp,
+                        optimize_coding,
                         state,
                     )
                 } else {
@@ -896,6 +911,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                         rect,
                         quality,
                         subsamp,
+                        optimize_coding,
                         state,
                     )
                 }
@@ -982,6 +998,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                 rect,
                 quality,
                 subsamp,
+                optimize_coding,
                 state,
             )
         } else {
@@ -992,6 +1009,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                 rect,
                 quality,
                 subsamp,
+                optimize_coding,
                 state,
             )
         })
@@ -1005,7 +1023,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                 // deferred; `try_encode_2d` writes only `indices[..q_px]` and
                 // `self.palette`, leaving bottom-row quadrant indices
                 // (`>= SUBTILE_PIXELS`) and `quad_palettes` untouched.
-                debug_assert!((qrect.w as usize) * (qrect.h as usize) <= SUBTILE_PIXELS);
+                assert!((qrect.w as usize) * (qrect.h as usize) <= SUBTILE_PIXELS);
                 filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, qmeta, state)
             } else {
                 match scans[q] {
@@ -1047,6 +1065,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                                 qrect,
                                 quality,
                                 subsamp,
+                                optimize_coding,
                                 state,
                             )
                         } else {
@@ -1057,6 +1076,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
                                 qrect,
                                 quality,
                                 subsamp,
+                                optimize_coding,
                                 state,
                             )
                         }
@@ -1079,6 +1099,7 @@ fn filter_tile<const HAS_ALPHA: bool>(
     img_is_owned_shadow: bool,
     rect: TileRect,
     mode: CompressionMode,
+    optimize_coding: bool,
     meta: &TileEncodeMeta,
     state: &mut CompressorWorkerState,
 ) -> TilePayload {
@@ -1093,6 +1114,7 @@ fn filter_tile<const HAS_ALPHA: bool>(
             rect,
             quality,
             subsamp,
+            optimize_coding,
             meta,
             state,
         ),
@@ -1100,7 +1122,8 @@ fn filter_tile<const HAS_ALPHA: bool>(
 }
 
 /// Encodes one Phase-B tile according to its [`TileCacheAction`], recording
-/// `(l2_bytes, promo_mask)` into `put_results[tile_idx]` for `Put` tiles.
+/// `(l2_bytes, promo_mask)` into `put_results[tile_idx]` for `Put` tiles and
+/// optional degraded-JPEG quadrant masks into `lossy_masks[tile_idx]`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn encode_cached_tile(
@@ -1109,12 +1132,14 @@ fn encode_cached_tile(
     encode_img_is_shadow: bool,
     has_alpha: bool,
     mode: CompressionMode,
+    optimize_coding: bool,
     is_hybrid: bool,
     tile_idx: usize,
     rect: TileRect,
     action: TileCacheAction,
     meta: &TileEncodeMeta,
     put_results: &[AtomicU64],
+    lossy_masks: &[AtomicU8],
     state: &mut CompressorWorkerState,
 ) -> CompressedTile {
     match action {
@@ -1136,6 +1161,7 @@ fn encode_cached_tile(
                     encode_img_is_shadow,
                     rect,
                     mode,
+                    optimize_coding,
                     meta,
                     state,
                 )
@@ -1146,6 +1172,7 @@ fn encode_cached_tile(
                     encode_img_is_shadow,
                     rect,
                     mode,
+                    optimize_coding,
                     meta,
                     state,
                 )
@@ -1159,6 +1186,9 @@ fn encode_cached_tile(
                 pack_put_result(payload.l2_cached_bytes(), promo_mask),
                 Ordering::Relaxed,
             );
+            if !lossy_masks.is_empty() {
+                lossy_masks[tile_idx].store(payload_lossy_mask(rect, &payload), Ordering::Relaxed);
+            }
             CompressedTile {
                 tile_idx: tile_idx as u32,
                 cache_put: Some(put),
@@ -1173,6 +1203,7 @@ fn encode_cached_tile(
                     encode_img_is_shadow,
                     rect,
                     mode,
+                    optimize_coding,
                     meta,
                     state,
                 )
@@ -1183,10 +1214,14 @@ fn encode_cached_tile(
                     encode_img_is_shadow,
                     rect,
                     mode,
+                    optimize_coding,
                     meta,
                     state,
                 )
             };
+            if !lossy_masks.is_empty() {
+                lossy_masks[tile_idx].store(payload_lossy_mask(rect, &payload), Ordering::Relaxed);
+            }
             CompressedTile {
                 tile_idx: tile_idx as u32,
                 cache_put: None,
@@ -1496,6 +1531,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                         shadow_rows.is_some(),
                                         rect,
                                         mode,
+                                        false,
                                         &enc_meta,
                                         state,
                                     )
@@ -1506,6 +1542,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                         shadow_rows.is_some(),
                                         rect,
                                         mode,
+                                        false,
                                         &enc_meta,
                                         state,
                                     )
@@ -1543,6 +1580,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                         shadow_rows.is_some(),
                                         rect,
                                         mode,
+                                        false,
                                         &enc_meta,
                                         state,
                                     )
@@ -1553,6 +1591,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                         shadow_rows.is_some(),
                                         rect,
                                         mode,
+                                        false,
                                         &enc_meta,
                                         state,
                                     )
@@ -1815,12 +1854,14 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                     encode_img_is_shadow,
                     has_alpha,
                     mode,
+                    false,
                     is_hybrid,
                     tile_idx,
                     plan.tile_rects[tile_idx],
                     plan.actions[tile_idx],
                     &plan.metas[tile_idx],
                     &put_results,
+                    &[],
                     state,
                 );
                 if tiles_tx.send(tile).is_err() {
@@ -1917,6 +1958,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                     shadow_rows.is_some(),
                     rect,
                     mode,
+                    false,
                     &meta,
                     state,
                 )
@@ -1927,6 +1969,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                     shadow_rows.is_some(),
                     rect,
                     mode,
+                    false,
                     &meta,
                     state,
                 )
@@ -2005,6 +2048,111 @@ impl IncrementalFrameResult {
     }
 }
 
+#[inline]
+const fn encoded_bytes_wire_len(encoded: &EncodedBytes) -> u64 {
+    match encoded {
+        EncodedBytes::Uncompressed(data) | EncodedBytes::Zstd(data) => 1 + 4 + data.len() as u64,
+    }
+}
+
+#[inline]
+const fn alpha_channel_wire_len(alpha: &AlphaChannel) -> u64 {
+    match alpha {
+        AlphaChannel::Omitted => 0,
+        AlphaChannel::Constant(_) => 2,
+        AlphaChannel::Uncompressed(data) | AlphaChannel::Zstd(data) => 1 + 4 + data.len() as u64,
+    }
+}
+
+#[inline]
+const fn leaf_payload_wire_body_bytes(leaf: &LeafPayload) -> u64 {
+    match leaf {
+        LeafPayload::Solid(px) => {
+            if px[3] == 0xFF {
+                3
+            } else {
+                4
+            }
+        },
+        LeafPayload::Palette { palette, data, .. } => {
+            1 + palette.len() as u64 + encoded_bytes_wire_len(data)
+        },
+        LeafPayload::AosZstd {
+            predictors,
+            color,
+            alpha,
+        } => {
+            predictors.len() as u64 + encoded_bytes_wire_len(color) + alpha_channel_wire_len(alpha)
+        },
+        LeafPayload::Jpeg { data, alpha } => 4 + data.len() as u64 + alpha_channel_wire_len(alpha),
+    }
+}
+
+/// Exact serialized wire byte length of `header` as written by
+/// [`crate::serialization::framing::Framed::framed_write`].
+#[inline]
+pub fn header_wire_bytes(header: &RawBufferHeader) -> u64 {
+    const RAW_BUFFER_HEADER_FIXED_BYTES: u64 = 42;
+    const COPY_RECT_WIRE_BYTES: u64 = 24;
+    const TILE_CACHE_CONFIG_WIRE_BYTES: u64 = 8;
+    const TILE_RECT_WIRE_BYTES: u64 = 16;
+
+    let copy_bytes = if header.copy_rects.is_empty() {
+        0
+    } else {
+        1 + header.copy_rects.len() as u64 * COPY_RECT_WIRE_BYTES
+    };
+    let reset_bytes = if header.reset_tile_cache.is_some() {
+        TILE_CACHE_CONFIG_WIRE_BYTES
+    } else {
+        0
+    };
+    RAW_BUFFER_HEADER_FIXED_BYTES
+        + copy_bytes
+        + reset_bytes
+        + header.tile_rects.len() as u64 * TILE_RECT_WIRE_BYTES
+}
+
+/// Exact serialized wire byte length of `tile` on a streamed `RawBuffer` frame
+/// (including the 1-byte `TILE_STREAM_TILE` marker, 4-byte `tile_idx`, 1-byte
+/// payload tag, optional 3-byte `CachePut` slot ID, and payload body).
+#[inline]
+pub fn tile_wire_bytes(tile: &CompressedTile) -> u64 {
+    const STREAM_TILE_PREFIX_BYTES: u64 = 1 + 4 + 1;
+    const CACHE_PUT_SLOT_BYTES: u64 = 3;
+    const TILE_RECT_WIRE_BYTES: u64 = 16;
+
+    let put_bytes = if tile.cache_put.is_some() {
+        CACHE_PUT_SLOT_BYTES
+    } else {
+        0
+    };
+    let body_bytes = match &tile.payload {
+        TilePayload::Leaf(leaf) => leaf_payload_wire_body_bytes(leaf),
+        TilePayload::Split(subs) => {
+            let mut sum = 1u64;
+            for sub in subs {
+                sum += TILE_RECT_WIRE_BYTES + 1 + leaf_payload_wire_body_bytes(&sub.payload);
+            }
+            sum
+        },
+        TilePayload::CacheHit(_) => 3,
+    };
+    STREAM_TILE_PREFIX_BYTES + put_bytes + body_bytes
+}
+
+/// Wire-size and optional degraded-JPEG quadrant masks reported by
+/// [`encode_prepared_frame_with_stats`].
+#[derive(Debug, Default)]
+pub struct EncodeFrameStats {
+    /// Exact serialized wire byte count of all streamed tiles (excluding the
+    /// [`RawBufferHeader`], which is measured via [`header_wire_bytes`]).
+    pub tiles_wire_bytes: u64,
+    /// When `track_lossy` was `true` (a degraded Hybrid tier), one `(rect, mask)`
+    /// pair per streamed tile indicating which quadrants carried sub-Tier-0 JPEG
+    /// payloads (`LOSSY_MASK_*`) vs. sharp/lossless (`0`). Empty otherwise.
+    pub tile_lossy_masks: Vec<(TileRect, u8)>,
+}
 /// Maximum dirty tiles bucketed on the stack for Phase B home queues before
 /// spilling to heap (`512` covers 4K full-quadrant cropped frames with zero
 /// heap allocation).
@@ -2021,12 +2169,15 @@ fn run_phase_b_exact_affinity(
     shadow_img: ImagePointer<'_, Vec4u8>,
     has_alpha: bool,
     mode: CompressionMode,
+    optimize_coding: bool,
     is_hybrid: bool,
     affinity: &PhaseBAffinity,
     dirty_tiles: &[TileRect],
     actions: Option<&[TileCacheAction]>,
     metas: Option<&[TileEncodeMeta]>,
     put_results: &[AtomicU64],
+    lossy_masks: &[AtomicU8],
+    wire_bytes_total: &AtomicU64,
     tiles_tx: &crossbeam_channel::Sender<CompressedTile>,
     disconnected: &AtomicBool,
 ) {
@@ -2104,6 +2255,7 @@ fn run_phase_b_exact_affinity(
     // needs no `Drop`, and `MaybeUninit<WorkBucket>` has identical layout.
     let buckets = unsafe { slice::from_raw_parts(bucket_storage.as_ptr().cast::<WorkBucket>(), p) };
     compressor.pool.execute(n_tiles, |state| {
+        let mut local_wire_bytes = 0u64;
         let mut iter = WorkStealIter::new(buckets, state.worker_idx);
         while let Some(pos) = iter.next_idx() {
             let tile_idx = home[pos] as usize;
@@ -2116,19 +2268,23 @@ fn run_phase_b_exact_affinity(
                 true,
                 has_alpha,
                 mode,
+                optimize_coding,
                 is_hybrid,
                 tile_idx,
                 rect,
                 action,
                 meta,
                 put_results,
+                lossy_masks,
                 state,
             );
+            local_wire_bytes += tile_wire_bytes(&tile);
             if tiles_tx.send(tile).is_err() {
                 disconnected.store(true, Ordering::Relaxed);
                 break;
             }
         }
+        wire_bytes_total.fetch_add(local_wire_bytes, Ordering::Relaxed);
     });
 }
 
@@ -2138,13 +2294,16 @@ fn encode_prepared_frame_inner(
     tile_cache: Option<&mut ServerTileCache>,
     compressor: &mut ShardingCompressor,
     tiles_tx: crossbeam_channel::Sender<CompressedTile>,
-) -> Vec<TileRect> {
+    tier0_mode: Option<CompressionMode>,
+    track_lossy: bool,
+) -> (Vec<TileRect>, EncodeFrameStats) {
     let width = prepared.metadata.width as usize;
     let height = prepared.metadata.height as usize;
     let has_alpha = prepared.metadata.format == BufferFormat::Argb8888;
     let stride_px = prepared.metadata.stride as usize / 4;
     let total_pixels = prepared.total_pixels;
     let mode = prepared.mode;
+    let optimize_coding = prepared.optimize_jpeg_coding;
     let tier = prepared.tier;
     let is_hybrid = prepared.cache_plan.is_some() && matches!(mode, CompressionMode::Hybrid { .. });
 
@@ -2169,6 +2328,12 @@ fn encode_prepared_frame_inner(
     } else {
         Vec::new()
     };
+    let lossy_masks: Vec<AtomicU8> = if track_lossy {
+        (0..n_tiles).map(|_| AtomicU8::new(0)).collect()
+    } else {
+        Vec::new()
+    };
+    let wire_bytes_total = AtomicU64::new(0);
     let actions = prepared.cache_plan.as_ref().map(|p| p.actions.as_slice());
     let metas: Option<&[TileEncodeMeta]> = match &prepared.cache_plan {
         Some(plan) => Some(plan.metas.as_slice()),
@@ -2184,18 +2349,22 @@ fn encode_prepared_frame_inner(
                 shadow_img,
                 has_alpha,
                 mode,
+                optimize_coding,
                 is_hybrid,
                 affinity,
                 tiles_slice,
                 actions,
                 metas,
                 &put_results,
+                &lossy_masks,
+                &wire_bytes_total,
                 &tiles_tx,
                 &disconnected,
             );
         } else {
             let next_tile = AtomicUsize::new(0);
             compressor.pool.execute(n_tiles, |state| {
+                let mut local_wire_bytes = 0u64;
                 loop {
                     let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
                     if tile_idx >= n_tiles {
@@ -2210,27 +2379,77 @@ fn encode_prepared_frame_inner(
                         true,
                         has_alpha,
                         mode,
+                        optimize_coding,
                         is_hybrid,
                         tile_idx,
                         rect,
                         action,
                         meta,
                         &put_results,
+                        &lossy_masks,
                         state,
                     );
+                    local_wire_bytes += tile_wire_bytes(&tile);
                     if tiles_tx.send(tile).is_err() {
                         disconnected.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
+                wire_bytes_total.fetch_add(local_wire_bytes, Ordering::Relaxed);
             });
         }
     }
 
+    let was_disconnected = disconnected.load(Ordering::Relaxed);
+    let tile_lossy_masks = if track_lossy && !was_disconnected {
+        let mut resolved = Vec::with_capacity(n_tiles);
+        if let Some(plan) = prepared.cache_plan.as_ref()
+            && let Some(cache) = tile_cache.as_deref()
+            && let Some(t0) = tier0_mode
+        {
+            let mut intra_put_masks: Option<HashMap<u32, u8>> = None;
+            for (tile_idx, (&rect, &action)) in
+                plan.tile_rects.iter().zip(plan.actions.iter()).enumerate()
+            {
+                let mask = match action {
+                    TileCacheAction::Hit(hit_ref) => {
+                        if let Some(m) = cache.slot_hit_lossy_mask(hit_ref, t0) {
+                            m
+                        } else {
+                            let map = intra_put_masks.get_or_insert_with(|| {
+                                plan.planned_puts
+                                    .iter()
+                                    .map(|pp| {
+                                        (
+                                            pp.put.slot_id,
+                                            lossy_masks[pp.tile_idx as usize]
+                                                .load(Ordering::Relaxed),
+                                        )
+                                    })
+                                    .collect()
+                            });
+                            let parent_mask = map.get(&hit_ref.slot_id).copied().unwrap_or(0);
+                            extract_region_lossy_mask(parent_mask, hit_ref.region)
+                        }
+                    },
+                    _ => lossy_masks[tile_idx].load(Ordering::Relaxed),
+                };
+                resolved.push((rect, mask));
+            }
+        } else {
+            for (tile_idx, &rect) in tiles_slice.iter().enumerate() {
+                resolved.push((rect, lossy_masks[tile_idx].load(Ordering::Relaxed)));
+            }
+        }
+        resolved
+    } else {
+        Vec::new()
+    };
+
     if let Some(plan) = prepared.cache_plan.as_ref()
         && let Some(cache) = tile_cache
     {
-        if disconnected.load(Ordering::Relaxed) {
+        if was_disconnected {
             cache.reset_for_peer();
             shadow.motion_bypass.reset();
         } else {
@@ -2238,10 +2457,39 @@ fn encode_prepared_frame_inner(
         }
     }
 
-    match prepared.cache_plan {
+    let tiles = match prepared.cache_plan {
         Some(plan) => plan.tile_rects,
         None => prepared.uncached_tiles,
-    }
+    };
+    let stats = EncodeFrameStats {
+        tiles_wire_bytes: wire_bytes_total.into_inner(),
+        tile_lossy_masks,
+    };
+    (tiles, stats)
+}
+
+/// Phase-B frame encoder returning exact streamed tile wire bytes and optional
+/// per-tile degraded-JPEG bitmasks for adaptive `Hybrid` idle sharp refresh.
+#[instrument(skip_all, level = "debug")]
+pub fn encode_prepared_frame_with_stats(
+    prepared: PreparedFrame,
+    shadow: &mut ShadowBuffer,
+    tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    tiles_tx: crossbeam_channel::Sender<CompressedTile>,
+    tier0_mode: Option<CompressionMode>,
+    track_lossy: bool,
+) -> EncodeFrameStats {
+    encode_prepared_frame_inner(
+        prepared,
+        shadow,
+        tile_cache,
+        compressor,
+        tiles_tx,
+        tier0_mode,
+        track_lossy,
+    )
+    .1
 }
 
 /// Phase-B frame encoder: reads exclusively from the owned `shadow` buffer
@@ -2255,7 +2503,9 @@ pub fn encode_prepared_frame(
     compressor: &mut ShardingCompressor,
     tiles_tx: crossbeam_channel::Sender<CompressedTile>,
 ) {
-    let _ = encode_prepared_frame_inner(prepared, shadow, tile_cache, compressor, tiles_tx);
+    let _ = encode_prepared_frame_inner(
+        prepared, shadow, tile_cache, compressor, tiles_tx, None, false,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2304,8 +2554,9 @@ pub(crate) fn filter_and_compress_incremental_streaming_impl(
         header,
         tiles: tiles_rx,
     });
-    let dirty_tiles =
-        encode_prepared_frame_inner(prepared, shadow, tile_cache, compressor, tiles_tx);
+    let (dirty_tiles, _) = encode_prepared_frame_inner(
+        prepared, shadow, tile_cache, compressor, tiles_tx, None, false,
+    );
     IncrementalFrameResult {
         copy_rects,
         dirty_tiles,
