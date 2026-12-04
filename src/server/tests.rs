@@ -16,6 +16,7 @@ use super::*;
 
 #[test]
 fn test_frame_backpressure_credits_and_fifo_dedup() {
+    let t0 = Instant::now();
     let mut bp = FrameBackpressure::new(3);
     let s1 = WlSurfaceId(1);
     let s2 = WlSurfaceId(2);
@@ -24,15 +25,22 @@ fn test_frame_backpressure_credits_and_fifo_dedup() {
     assert!(bp.has_credit());
     assert_eq!(bp.in_flight_count(), 0);
 
-    let seq1 = bp.allocate_seq();
-    let seq2 = bp.allocate_seq();
-    let seq3 = bp.allocate_seq();
+    let seq1 = bp.allocate_seq(t0);
+    let seq2 = bp.allocate_seq(t0 + Duration::from_millis(5));
+    let seq3 = bp.allocate_seq(t0 + Duration::from_millis(10));
     assert_eq!((seq1, seq2, seq3), (1, 2, 3));
     assert!(!bp.has_credit());
     assert_eq!(bp.in_flight_count(), 3);
+    assert_eq!(
+        bp.oldest_in_flight_age(t0 + Duration::from_millis(25)),
+        Some(Duration::from_millis(25))
+    );
 
     // Stale/unknown ack is ignored.
-    assert!(!bp.ack(999));
+    assert_eq!(
+        bp.ack(999, t0 + Duration::from_millis(15)),
+        AckOutcome::Unknown
+    );
     assert!(!bp.has_credit());
 
     // Deferring deduplicates while preserving fair FIFO arrival order.
@@ -49,11 +57,41 @@ fn test_frame_backpressure_credits_and_fifo_dedup() {
     assert_eq!(bp.pop_deferred(), Some(s3));
     assert_eq!(bp.pop_deferred(), None);
 
-    // Valid ack frees credit once; duplicate ack is ignored.
-    assert!(bp.ack(seq2));
+    // Ordering A: `EncodeJobDone::wire_bytes` arrives before `FrameAck`,
+    // stripping Phase-B encode duration (`encode_done_at`) from delivery RTT.
+    let enc2_done = t0 + Duration::from_millis(8);
+    assert_eq!(bp.record_wire_bytes(seq2, 42_000, enc2_done), None);
+    let ack2_at = t0 + Duration::from_millis(30);
+    assert_eq!(
+        bp.ack(seq2, ack2_at),
+        AckOutcome::Acked(Some(FrameDeliverySample {
+            sent_at: enc2_done,
+            ack_at: ack2_at,
+            wire_bytes: 42_000,
+            in_flight_before_ack: 3,
+        }))
+    );
     assert!(bp.has_credit());
     assert_eq!(bp.in_flight_count(), 2);
-    assert!(!bp.ack(seq2));
+    // Duplicate ack is ignored.
+    assert_eq!(bp.ack(seq2, ack2_at), AckOutcome::Unknown);
+
+    // Ordering B (fast localhost): `FrameAck` arrives before `EncodeJobDone::wire_bytes`.
+    let ack1_at = t0 + Duration::from_millis(35);
+    assert_eq!(bp.ack(seq1, ack1_at), AckOutcome::Acked(None));
+    assert_eq!(bp.in_flight_count(), 1);
+    let enc1_done = t0 + Duration::from_millis(2);
+    assert_eq!(
+        bp.record_wire_bytes(seq1, 88_000, enc1_done),
+        Some(FrameDeliverySample {
+            sent_at: enc1_done,
+            ack_at: ack1_at,
+            wire_bytes: 88_000,
+            in_flight_before_ack: 2,
+        })
+    );
+    // Duplicate late wire-bytes report for already-paired seq is ignored.
+    assert_eq!(bp.record_wire_bytes(seq1, 88_000, enc1_done), None);
 }
 
 #[test]
@@ -98,7 +136,14 @@ fn test_client_session_remove_surface_and_pruning() {
     use crate::serialization::wayland::BufferFormat;
 
     let t0 = Instant::now();
-    let mut session = ClientSession::new(7, t0);
+    let mut session = ClientSession::new(
+        7,
+        t0,
+        AdaptiveHybridConfig::default(),
+        CompressionMode::Lossless,
+        4,
+        60,
+    );
     let s1 = WlSurfaceId(10);
     let s2 = WlSurfaceId(20);
     let meta = BufferMetadata {
@@ -111,6 +156,7 @@ fn test_client_session_remove_surface_and_pruning() {
         metadata: meta,
         shadow: ShadowBuffer::from_pixels(vec![0xAA; 64]),
         last_active: t0,
+        degraded_quads: DegradedQuads::default(),
     };
 
     for sid in [s1, s2] {
@@ -183,7 +229,14 @@ fn test_client_session_remove_surface_and_pruning() {
 
 #[test]
 fn test_client_session_is_surface_paused_combines_session_locked_and_surface_paused() {
-    let mut session = ClientSession::new(9, Instant::now());
+    let mut session = ClientSession::new(
+        9,
+        Instant::now(),
+        AdaptiveHybridConfig::default(),
+        CompressionMode::Lossless,
+        4,
+        60,
+    );
     let s_visible = WlSurfaceId(1);
     let s_suspended = WlSurfaceId(2);
     let s_new = WlSurfaceId(3);
@@ -285,13 +338,21 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
     let s_fresh = WlSurfaceId(4); // active (t0 + 25s)
     let s_tiny = WlSurfaceId(5); // tiny (< 1 MiB, oldest)
 
-    let mut session = ClientSession::new(1, t0);
+    let mut session = ClientSession::new(
+        1,
+        t0,
+        AdaptiveHybridConfig::default(),
+        CompressionMode::Lossless,
+        4,
+        60,
+    );
     session.set_synced_buffer(
         s_noise,
         SyncedSurfaceBuffer {
             metadata: big_meta,
             shadow: make_noise(),
             last_active: t0,
+            degraded_quads: DegradedQuads::default(),
         },
     );
     session.set_synced_buffer(
@@ -300,6 +361,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
             metadata: big_meta,
             shadow: make_compressible(1),
             last_active: t0 + Duration::from_secs(1),
+            degraded_quads: DegradedQuads::default(),
         },
     );
     session.set_synced_buffer(
@@ -308,6 +370,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
             metadata: big_meta,
             shadow: make_compressible(2),
             last_active: t0 + Duration::from_secs(2),
+            degraded_quads: DegradedQuads::default(),
         },
     );
     session.set_synced_buffer(
@@ -316,6 +379,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
             metadata: big_meta,
             shadow: make_compressible(3),
             last_active: t0 + Duration::from_secs(25),
+            degraded_quads: DegradedQuads::default(),
         },
     );
     session.set_synced_buffer(
@@ -324,6 +388,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
             metadata: tiny_meta,
             shadow: ShadowBuffer::from_pixels(vec![0x42u8; 64 * 64 * 4]),
             last_active: t0,
+            degraded_quads: DegradedQuads::default(),
         },
     );
     state.session = Some(session);

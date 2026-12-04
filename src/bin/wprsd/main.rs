@@ -16,7 +16,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
 
 use bpaf::Parser;
 use optional_struct::optional_struct;
@@ -32,7 +31,9 @@ use smithay::reexports::wayland_server::Display;
 use smithay::wayland::socket::ListeningSocketSource;
 use tracing::Level;
 use wprs::args;
+use wprs::args::AdaptiveHybridConfig;
 use wprs::args::Config;
+use wprs::args::FramerateSetting;
 use wprs::args::OptionalConfig;
 use wprs::args::SerializableLevel;
 use wprs::args::XwaylandBackend;
@@ -53,7 +54,8 @@ pub struct WprsdConfig {
     config_file: PathBuf,
     wayland_display: String,
     socket: PathBuf,
-    framerate: u32,
+    framerate: FramerateSetting,
+    adaptive_hybrid: AdaptiveHybridConfig,
     // Optional fields don't get wrapped unless we specify it ourselves
     #[optional_wrap]
     log_file: Option<PathBuf>,
@@ -76,7 +78,8 @@ impl Default for WprsdConfig {
             config_file: args::default_config_file("wprsd"),
             wayland_display: "wprs-0".to_string(),
             socket: args::default_socket_path(),
-            framerate: 60,
+            framerate: FramerateSetting::default(),
+            adaptive_hybrid: AdaptiveHybridConfig::default(),
             log_file: None,
             stderr_log_level: SerializableLevel(Level::INFO),
             file_log_level: SerializableLevel(Level::TRACE),
@@ -140,6 +143,7 @@ impl OptionalWprsdConfig {
         let wayland_display = args::wayland_display();
         let socket = args::socket();
         let framerate = args::framerate();
+        let adaptive_hybrid = bpaf::pure(None);
         let log_file = args::log_file();
         let stderr_log_level = args::stderr_log_level();
         let file_log_level = args::file_log_level();
@@ -156,6 +160,7 @@ impl OptionalWprsdConfig {
             wayland_display,
             socket,
             framerate,
+            adaptive_hybrid,
             log_file,
             stderr_log_level,
             file_log_level,
@@ -264,6 +269,7 @@ fn start_xwayland(config: &WprsdConfig) {
 #[allow(clippy::missing_panics_doc)]
 pub fn main() -> Result<()> {
     let config = args::init_config::<WprsdConfig, OptionalWprsdConfig>();
+    config.adaptive_hybrid.validate().location(loc!())?;
     args::set_log_priv_data(config.log_priv_data);
     utils::configure_tracing(
         config.stderr_log_level.0,
@@ -280,7 +286,8 @@ pub fn main() -> Result<()> {
     let mut event_loop = EventLoop::try_new().location(loc!())?;
     let display: Display<WprsServerState> = Display::new().location(loc!())?;
 
-    let frame_interval = Duration::from_secs_f64(1.0 / (config.framerate as f64));
+    let initial_hz = config.framerate.resolve_base_hz(None);
+    let frame_interval = FramerateSetting::frame_interval_for_hz(initial_hz);
 
     let mut state = WprsServerState::new(
         display.handle(),
@@ -290,6 +297,10 @@ pub fn main() -> Result<()> {
         frame_interval,
         config.kde_server_side_decorations,
     );
+    state.set_framerate_setting(config.framerate);
+    state
+        .set_adaptive_hybrid_config(config.adaptive_hybrid.clone())
+        .location(loc!())?;
 
     init_wayland_listener(&config.wayland_display, display, &mut state, &event_loop)
         .location(loc!())?;

@@ -47,6 +47,8 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 
+use crate::args::AdaptiveHybridConfig;
+use crate::args::FramerateSetting;
 use crate::constants;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;
@@ -72,6 +74,7 @@ use crate::utils::SerialMap;
 pub mod client_handlers;
 pub mod data_device;
 mod encode_worker;
+pub mod link_estimator;
 pub mod smithay_handlers;
 #[cfg(test)]
 mod tests;
@@ -79,6 +82,10 @@ mod tests;
 use data_device::WprsDataDeviceState;
 use encode_worker::EncodeJobDone;
 use encode_worker::EncodePipeline;
+use link_estimator::AdaptiveHybridStatus;
+use link_estimator::DegradedQuads;
+use link_estimator::FrameDeliverySample;
+use link_estimator::LinkEstimator;
 
 /// Buffer-space damage accumulated across deferred buffer commits while a
 /// surface is waiting for a frame credit.
@@ -169,13 +176,43 @@ impl TrackedSurfaceState {
 
 struct LockedSurfaceState(Mutex<TrackedSurfaceState>);
 
-/// End-to-end in-flight `RawBuffer` credit cap and fair FIFO deferred surface
-/// queue for the active `wprsc` connection.
+/// Maximum number of ACKed frames kept briefly while waiting for a late
+/// `EncodeJobDone::wire_bytes` report on fast localhost links.
+const MAX_AWAITING_WIRE_BYTES: usize = 16;
+
+#[derive(Debug, Copy, Clone)]
+struct InFlightFrame {
+    sent_at: Instant,
+    encoded: Option<(u64, Instant)>,
+}
+
+#[derive(Debug, Copy, Clone)]
+struct AwaitingWireBytes {
+    sent_at: Instant,
+    ack_at: Instant,
+    in_flight_before_ack: usize,
+}
+
+/// Outcome of acknowledging a `frame_seq` in [`FrameBackpressure`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum AckOutcome {
+    /// Stale or duplicate `frame_seq` not currently in flight.
+    Unknown,
+    /// Valid `frame_seq` acknowledged; carries a complete [`FrameDeliverySample`]
+    /// when `EncodeJobDone` already recorded `wire_bytes`, or `None` when
+    /// `FrameAck` arrived before `EncodeJobDone` (the sample will emit once
+    /// [`FrameBackpressure::record_wire_bytes`] arrives).
+    Acked(Option<FrameDeliverySample>),
+}
+
+/// End-to-end in-flight `RawBuffer` credit cap, per-frame RTT/wire-byte pairing,
+/// and fair FIFO deferred surface queue for the active `wprsc` connection.
 #[derive(Debug)]
 pub(crate) struct FrameBackpressure {
     next_frame_seq: u64,
     max_in_flight: usize,
-    in_flight: HashSet<u64>,
+    in_flight: HashMap<u64, InFlightFrame>,
+    awaiting_wire_bytes: VecDeque<(u64, AwaitingWireBytes)>,
     deferred_queue: VecDeque<WlSurfaceId>,
     deferred_set: HashSet<WlSurfaceId>,
 }
@@ -185,7 +222,8 @@ impl FrameBackpressure {
         Self {
             next_frame_seq: 0,
             max_in_flight,
-            in_flight: HashSet::with_capacity(max_in_flight),
+            in_flight: HashMap::with_capacity(max_in_flight),
+            awaiting_wire_bytes: VecDeque::new(),
             deferred_queue: VecDeque::new(),
             deferred_set: HashSet::new(),
         }
@@ -195,20 +233,82 @@ impl FrameBackpressure {
         self.in_flight.len() < self.max_in_flight
     }
 
-    #[cfg(test)]
     pub(crate) fn in_flight_count(&self) -> usize {
         self.in_flight.len()
     }
 
-    pub(crate) fn allocate_seq(&mut self) -> u64 {
+    pub(crate) fn oldest_in_flight_age(&self, now: Instant) -> Option<Duration> {
+        self.in_flight
+            .values()
+            .map(|frame| now.saturating_duration_since(frame.sent_at))
+            .max()
+    }
+
+    pub(crate) fn allocate_seq(&mut self, sent_at: Instant) -> u64 {
         self.next_frame_seq += 1;
         let seq = self.next_frame_seq;
-        self.in_flight.insert(seq);
+        self.in_flight.insert(
+            seq,
+            InFlightFrame {
+                sent_at,
+                encoded: None,
+            },
+        );
         seq
     }
 
-    pub(crate) fn ack(&mut self, seq: u64) -> bool {
-        self.in_flight.remove(&seq)
+    /// Records the serialized wire byte count and Phase-B completion timestamp
+    /// produced by `"wprsd-encode"` for `seq`, returning a completed
+    /// [`FrameDeliverySample`] immediately if `FrameAck(seq)` already arrived
+    /// ahead of `EncodeJobDone`.
+    pub(crate) fn record_wire_bytes(
+        &mut self,
+        seq: u64,
+        wire_bytes: u64,
+        encode_done_at: Instant,
+    ) -> Option<FrameDeliverySample> {
+        if let Some(frame) = self.in_flight.get_mut(&seq) {
+            frame.encoded = Some((wire_bytes, encode_done_at));
+            return None;
+        }
+        if let Some(pos) = self.awaiting_wire_bytes.iter().position(|(s, _)| *s == seq) {
+            let (_, awaiting) = self.awaiting_wire_bytes.remove(pos).unwrap();
+            return Some(FrameDeliverySample {
+                sent_at: encode_done_at.max(awaiting.sent_at),
+                ack_at: awaiting.ack_at,
+                wire_bytes,
+                in_flight_before_ack: awaiting.in_flight_before_ack,
+            });
+        }
+        None
+    }
+
+    pub(crate) fn ack(&mut self, seq: u64, ack_at: Instant) -> AckOutcome {
+        let in_flight_before_ack = self.in_flight.len();
+        let Some(frame) = self.in_flight.remove(&seq) else {
+            return AckOutcome::Unknown;
+        };
+        if let Some((wire_bytes, encode_done_at)) = frame.encoded {
+            AckOutcome::Acked(Some(FrameDeliverySample {
+                sent_at: encode_done_at.max(frame.sent_at),
+                ack_at,
+                wire_bytes,
+                in_flight_before_ack,
+            }))
+        } else {
+            if self.awaiting_wire_bytes.len() >= MAX_AWAITING_WIRE_BYTES {
+                self.awaiting_wire_bytes.pop_front();
+            }
+            self.awaiting_wire_bytes.push_back((
+                seq,
+                AwaitingWireBytes {
+                    sent_at: frame.sent_at,
+                    ack_at,
+                    in_flight_before_ack,
+                },
+            ));
+            AckOutcome::Acked(None)
+        }
     }
 
     pub(crate) fn defer(&mut self, surface_id: WlSurfaceId) {
@@ -281,12 +381,14 @@ impl ServerHeartbeatState {
 }
 
 /// Last buffer transmitted to the currently connected client for a surface,
-/// retaining a local shadow copy of its pixels (plus per-quadrant hashes) so
-/// subsequent commits skip unchanged `128x128` quadrants and identical frames.
+/// retaining a local shadow copy of its pixels (plus per-quadrant hashes and
+/// degraded lossy quadrant marks) so subsequent commits skip unchanged
+/// `128x128` quadrants and idle sharp refresh re-encodes only degraded tiles.
 pub struct SyncedSurfaceBuffer {
     pub metadata: BufferMetadata,
     pub shadow: ShadowBuffer,
     pub last_active: Instant,
+    pub(crate) degraded_quads: DegradedQuads,
 }
 
 /// Per-surface advisory logical pointer scroll/drag translation hint
@@ -373,6 +475,9 @@ pub(crate) struct ClientSession {
     pub(crate) conn_id: u64,
     pub(crate) surfaces: HashMap<WlSurfaceId, SessionSurfaceState>,
     pub(crate) frame_backpressure: FrameBackpressure,
+    pub(crate) link_estimator: LinkEstimator,
+    pub(crate) idle_refresh_frames: u64,
+    pub(crate) idle_refresh_tiles: u64,
     pub(crate) heartbeat: ServerHeartbeatState,
     /// Last pointer position in surface-local logical coordinates, used to
     /// derive button-held drag deltas.
@@ -385,11 +490,27 @@ pub(crate) struct ClientSession {
 }
 
 impl ClientSession {
-    pub(crate) fn new(conn_id: u64, connected_at: Instant) -> Self {
+    pub(crate) fn new(
+        conn_id: u64,
+        connected_at: Instant,
+        adaptive_hybrid: AdaptiveHybridConfig,
+        base_mode: CompressionMode,
+        worker_count: usize,
+        base_framerate_hz: u32,
+    ) -> Self {
         Self {
             conn_id,
             surfaces: HashMap::new(),
             frame_backpressure: FrameBackpressure::new(constants::MAX_IN_FLIGHT_FRAMES),
+            link_estimator: LinkEstimator::new(
+                adaptive_hybrid,
+                base_mode,
+                worker_count,
+                base_framerate_hz,
+                constants::MAX_IN_FLIGHT_FRAMES,
+            ),
+            idle_refresh_frames: 0,
+            idle_refresh_tiles: 0,
             heartbeat: ServerHeartbeatState::new(constants::STALL_TIMEOUT, connected_at),
             last_pointer_pos: None,
             serial_map: SerialMap::new(),
@@ -397,6 +518,14 @@ impl ClientSession {
             pressed_buttons: HashSet::new(),
             pending_receive_pipes: PendingDataTransfers::new(),
             session_locked: false,
+        }
+    }
+
+    pub(crate) fn clear_all_degraded_quads(&mut self) {
+        for surface_state in self.surfaces.values_mut() {
+            if let Some(synced) = surface_state.synced_buffer.as_mut() {
+                synced.degraded_quads.clear();
+            }
         }
     }
 
@@ -696,9 +825,11 @@ impl PendingTileCacheOp {
 /// `"wprsd-encode"`.
 #[derive(Debug)]
 pub(crate) struct InFlightEncode {
+    pub(crate) conn_id: u64,
     pub(crate) surface_id: WlSurfaceId,
     pub(crate) generation: u64,
     pub(crate) discard_shadow: bool,
+    pub(crate) clear_degraded_on_return: bool,
     pub(crate) pending_cache_op: Option<PendingTileCacheOp>,
 }
 
@@ -708,6 +839,11 @@ pub struct WprsServerState {
     pub compositor_state: CompositorState,
     pub start_time: Instant,
     pub frame_interval: Duration,
+    framerate_setting: FramerateSetting,
+    adaptive_hybrid: AdaptiveHybridConfig,
+    worker_count: usize,
+    pub(crate) idle_refresh_timer_deadline: Option<Instant>,
+    pub(crate) idle_refresh_timer_gen: u64,
     pub xwayland_enabled: bool,
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
@@ -810,12 +946,27 @@ impl WprsServerState {
         )
         .expect("timer registration should never fail");
 
+        let workers = default_worker_count();
+        let initial_hz = if frame_interval.is_zero() {
+            crate::args::DEFAULT_FRAMERATE_HZ
+        } else {
+            (1.0 / frame_interval.as_secs_f64())
+                .round()
+                .clamp(1.0, 1000.0) as u32
+        };
+        let framerate_setting = FramerateSetting::fixed(initial_hz).unwrap_or_default();
+
         Self {
             dh: dh.clone(),
             lh,
             compositor_state: CompositorState::new::<Self>(&dh),
             start_time: Instant::now(),
             frame_interval,
+            framerate_setting,
+            adaptive_hybrid: AdaptiveHybridConfig::default(),
+            worker_count: workers.get(),
+            idle_refresh_timer_deadline: None,
+            idle_refresh_timer_gen: 0,
             xwayland_enabled,
             xdg_shell_state: XdgShellState::new::<Self>(&dh),
             xdg_decoration_state: XdgDecorationState::new::<Self>(&dh),
@@ -829,7 +980,7 @@ impl WprsServerState {
             content_type_state: ContentTypeState::new::<Self>(&dh),
             seat,
             serializer,
-            compressor: Some(ShardingCompressor::new(default_worker_count(), 1).unwrap()),
+            compressor: Some(ShardingCompressor::new(workers, 1).unwrap()),
             compression_mode: CompressionMode::Lossless,
             tile_cache: Some(ServerTileCache::with_config(TileCacheConfig::DISABLED)),
             tile_cache_config: TileCacheConfig::DISABLED,
@@ -844,6 +995,116 @@ impl WprsServerState {
             outputs: HashMap::new(),
             next_transfer_id: 1,
             session: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolve_base_framerate_hz(&self) -> u32 {
+        let max_refresh_mhz = self
+            .outputs
+            .values()
+            .filter_map(|(output, _)| output.current_mode().map(|mode| mode.refresh))
+            .max();
+        self.framerate_setting.resolve_base_hz(max_refresh_mhz)
+    }
+
+    pub(crate) fn refresh_target_framerate(&mut self) {
+        let base_hz = self.resolve_base_framerate_hz();
+        self.frame_interval = FramerateSetting::frame_interval_for_hz(base_hz);
+        if let Some(session) = self.session.as_mut() {
+            session.link_estimator.set_base_framerate_hz(base_hz);
+        }
+    }
+
+    /// Configures `--framerate` (`Fixed(hz)` or `Auto`), immediately resolving
+    /// the active base framerate from connected outputs when `Auto`.
+    pub fn set_framerate_setting(&mut self, setting: FramerateSetting) {
+        self.framerate_setting = setting;
+        self.refresh_target_framerate();
+    }
+
+    /// Returns the currently resolved base framerate in Hz (before any active
+    /// WAN saturation step-down).
+    #[inline]
+    pub fn resolved_base_framerate_hz(&self) -> u32 {
+        self.resolve_base_framerate_hz()
+    }
+
+    /// Validates and installs a new [`AdaptiveHybridConfig`], updating any
+    /// active `ClientSession` immediately.
+    pub fn set_adaptive_hybrid_config(&mut self, config: AdaptiveHybridConfig) -> Result<()> {
+        config.validate().location(loc!())?;
+        self.adaptive_hybrid = config.clone();
+        if let Some(session) = self.session.as_mut() {
+            session.link_estimator.set_config(config);
+            if !self.adaptive_hybrid.enabled {
+                session.clear_all_degraded_quads();
+            }
+        }
+        if !self.adaptive_hybrid.enabled
+            && let Some(in_flight) = &mut self.encode_in_flight
+        {
+            in_flight.clear_degraded_on_return = true;
+        }
+        Ok(())
+    }
+
+    /// Returns a read-only diagnostic snapshot of the active session's adaptive
+    /// `Hybrid` link estimator, or `None` while detached.
+    pub fn adaptive_hybrid_status(&self) -> Option<AdaptiveHybridStatus> {
+        let session = self.session.as_ref()?;
+        Some(
+            session
+                .link_estimator
+                .status(session.idle_refresh_frames, session.idle_refresh_tiles),
+        )
+    }
+
+    /// Returns the number of currently degraded `128x128` JPEG quadrants
+    /// tracked for `surface_id` (0 when detached, sharp, or lossless).
+    pub fn degraded_quad_count(&self, surface_id: WlSurfaceId) -> usize {
+        self.session
+            .as_ref()
+            .and_then(|session| session.surfaces.get(&surface_id))
+            .and_then(|surface| surface.synced_buffer.as_ref())
+            .map_or(0, |synced| synced.degraded_quads.len())
+    }
+
+    /// Returns the total number of currently degraded `128x128` JPEG quadrants
+    /// across all surfaces in the active session.
+    pub fn total_degraded_quad_count(&self) -> usize {
+        self.session.as_ref().map_or(0, |session| {
+            session
+                .surfaces
+                .values()
+                .filter_map(|s| s.synced_buffer.as_ref())
+                .map(|synced| synced.degraded_quads.len())
+                .sum()
+        })
+    }
+
+    /// Returns the number of unacknowledged frames currently in flight to `wprsc`.
+    pub fn in_flight_frame_count(&self) -> usize {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.frame_backpressure.in_flight_count())
+    }
+
+    /// Returns whether an off-main-thread Phase-B encode job is currently running.
+    pub fn has_encode_in_flight(&self) -> bool {
+        self.encode_in_flight.is_some()
+    }
+
+    pub(crate) fn notify_backpressure_defer(&mut self, now: Instant) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if !session.frame_backpressure.has_credit()
+            && let Some(oldest_age) = session.frame_backpressure.oldest_in_flight_age(now)
+        {
+            session
+                .link_estimator
+                .on_backpressure_saturation(now, oldest_age);
         }
     }
 
@@ -978,9 +1239,24 @@ impl WprsServerState {
         }
         self.tile_cache = Some(tile_cache);
 
+        let now = Instant::now();
+        if let Some(session) = self.session.as_mut()
+            && session.conn_id == in_flight.conn_id
+            && let Some(sample) = session.frame_backpressure.record_wire_bytes(
+                done.frame_seq,
+                done.wire_bytes,
+                done.encode_done_at,
+            )
+        {
+            session.link_estimator.record_delivery(sample);
+        }
+
         if !in_flight.discard_shadow {
+            if in_flight.clear_degraded_on_return {
+                done.synced.degraded_quads.clear();
+            }
             if !done.synced.shadow.is_compressed() {
-                done.synced.last_active = Instant::now();
+                done.synced.last_active = now;
             }
             self.session_mut()
                 .set_synced_buffer(done.surface_id, done.synced);
@@ -988,6 +1264,7 @@ impl WprsServerState {
 
         self.release_unthrottled_held_frame_callbacks();
         self.flush_deferred_surfaces();
+        self.maybe_schedule_or_run_idle_refresh(now);
     }
 
     /// Pumps `event_loop` until any active off-main-thread Phase-B encode (and
@@ -1009,7 +1286,15 @@ impl WprsServerState {
         // "The server should give some time for the client to draw and commit
         // after sending the frame callback events to let it hit the next output
         // refresh."
-        now + self.frame_interval.saturating_sub(Duration::from_millis(2))
+        if let Some(session) = self.active_session() {
+            session.link_estimator.frame_callback_ready_at(
+                now,
+                self.frame_interval,
+                session.frame_backpressure.in_flight_count(),
+            )
+        } else {
+            now + self.frame_interval.saturating_sub(Duration::from_millis(2))
+        }
     }
 
     pub(crate) fn fire_frame_callbacks(&self, surface: &WlSurface, callbacks: Vec<WlCallback>) {

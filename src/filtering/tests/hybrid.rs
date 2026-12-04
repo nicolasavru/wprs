@@ -571,10 +571,12 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     filter_aos_zstd_leaf::<false>(tier, aos, stride_px, rect, state)
                 }
             } else if HAS_ALPHA && !meta.tile.all_opaque {
-                encode_jpeg_leaf::<true>(tier, aos, false, stride_px, rect, quality, subsamp, state)
+                encode_jpeg_leaf::<true>(
+                    tier, aos, false, stride_px, rect, quality, subsamp, false, state,
+                )
             } else {
                 encode_jpeg_leaf::<false>(
-                    tier, aos, false, stride_px, rect, quality, subsamp, state,
+                    tier, aos, false, stride_px, rect, quality, subsamp, false, state,
                 )
             });
         }
@@ -594,10 +596,12 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
             })
         } else if text_safe_count == 0 {
             TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
-                encode_jpeg_leaf::<true>(tier, aos, false, stride_px, rect, quality, subsamp, state)
+                encode_jpeg_leaf::<true>(
+                    tier, aos, false, stride_px, rect, quality, subsamp, false, state,
+                )
             } else {
                 encode_jpeg_leaf::<false>(
-                    tier, aos, false, stride_px, rect, quality, subsamp, state,
+                    tier, aos, false, stride_px, rect, quality, subsamp, false, state,
                 )
             })
         } else {
@@ -617,11 +621,11 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     }
                 } else if HAS_ALPHA && !qmeta.all_opaque {
                     encode_jpeg_leaf::<true>(
-                        tier, aos, false, stride_px, qrect, quality, subsamp, state,
+                        tier, aos, false, stride_px, qrect, quality, subsamp, false, state,
                     )
                 } else {
                     encode_jpeg_leaf::<false>(
-                        tier, aos, false, stride_px, qrect, quality, subsamp, state,
+                        tier, aos, false, stride_px, qrect, quality, subsamp, false, state,
                     )
                 };
                 sub_tiles.push(SubTile {
@@ -769,6 +773,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     rect,
                     85,
                     JpegSubsamp::Sub420,
+                    false,
                     &m_x,
                     st_got,
                 );
@@ -780,6 +785,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     rect,
                     85,
                     JpegSubsamp::Sub420,
+                    false,
                     &m_a,
                     st_got,
                 );
@@ -1194,6 +1200,7 @@ fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
                         th,
                         85,
                         JpegSubsamp::Sub420,
+                        false,
                     )
                     .unwrap()
             };
@@ -1211,7 +1218,7 @@ fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
             state.jpeg_pixels.resize(packed.len(), 0);
             state.jpeg_pixels[..packed.len()].copy_from_slice(&packed);
             let out = state
-                .compress_jpeg_from_scratch(tw, th, 85, JpegSubsamp::Sub420)
+                .compress_jpeg_from_scratch(tw, th, 85, JpegSubsamp::Sub420, false)
                 .unwrap();
             *jpeg_packed_slot.lock().unwrap() = out;
         });

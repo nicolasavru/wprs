@@ -99,6 +99,63 @@ pub(crate) const PROMOTE_ALL: u8 = PROMOTE_PRIMARY
     | PROMOTE_BOTTOM_LEFT
     | PROMOTE_BOTTOM_RIGHT;
 
+/// Degraded-JPEG bitmask flags reported per tile in Phase B when adaptive
+/// Hybrid tracks sub-Tier-0 lossy quadrants for selective idle sharp refresh.
+pub(crate) const LOSSY_MASK_FULL: u8 = 1 << 0;
+pub(crate) const LOSSY_MASK_TOP_LEFT: u8 = 1 << 1;
+pub(crate) const LOSSY_MASK_TOP_RIGHT: u8 = 1 << 2;
+pub(crate) const LOSSY_MASK_BOTTOM_LEFT: u8 = 1 << 3;
+pub(crate) const LOSSY_MASK_BOTTOM_RIGHT: u8 = 1 << 4;
+pub(crate) const LOSSY_MASK_SPLIT: u8 = 1 << 5;
+const LOSSY_QUAD_BITS: u8 =
+    LOSSY_MASK_TOP_LEFT | LOSSY_MASK_TOP_RIGHT | LOSSY_MASK_BOTTOM_LEFT | LOSSY_MASK_BOTTOM_RIGHT;
+
+/// Computes the per-tile lossy JPEG bitmask for a freshly encoded `payload` at
+/// a degraded (`tier_idx > 0`) Hybrid tier.
+#[inline]
+pub(crate) fn payload_lossy_mask(rect: TileRect, payload: &TilePayload) -> u8 {
+    match payload {
+        TilePayload::Leaf(LeafPayload::Jpeg { .. }) => LOSSY_MASK_FULL,
+        TilePayload::Leaf(
+            LeafPayload::Solid(_) | LeafPayload::Palette { .. } | LeafPayload::AosZstd { .. },
+        )
+        | TilePayload::CacheHit(_) => 0,
+        TilePayload::Split(subs) => {
+            let mut mask = LOSSY_MASK_SPLIT;
+            for sub in subs {
+                if matches!(sub.payload, LeafPayload::Jpeg { .. }) {
+                    mask |= region_promote_bit(quadrant_region(rect, sub.rect));
+                }
+            }
+            mask
+        },
+    }
+}
+
+/// Extracts the lossy bitmask for `region` from a parent tile's `parent_mask`.
+#[inline]
+pub(crate) const fn extract_region_lossy_mask(parent_mask: u8, region: CacheHitRegion) -> u8 {
+    match region {
+        CacheHitRegion::Full => parent_mask,
+        CacheHitRegion::TopLeft
+        | CacheHitRegion::TopRight
+        | CacheHitRegion::BottomLeft
+        | CacheHitRegion::BottomRight => {
+            if (parent_mask & LOSSY_MASK_SPLIT) != 0 {
+                if (parent_mask & (1u8 << (region as u8))) != 0 {
+                    LOSSY_MASK_FULL
+                } else {
+                    0
+                }
+            } else if (parent_mask & LOSSY_MASK_FULL) != 0 {
+                LOSSY_MASK_FULL
+            } else {
+                0
+            }
+        },
+    }
+}
+
 const NONE_SLOT: u32 = u32::MAX;
 const S3FIFO_MAX_FREQ: u8 = 3;
 const PUT_RESULT_BYTES_MASK: u64 = (1u64 << 56) - 1;
@@ -390,6 +447,16 @@ impl SlotScans {
     }
 }
 
+/// Ordering rank for chroma fidelity (`Sub444 > Sub422 > Sub420`).
+#[inline(always)]
+pub(crate) const fn subsamp_rank(subsamp: JpegSubsamp) -> u8 {
+    match subsamp {
+        JpegSubsamp::Sub420 => 0,
+        JpegSubsamp::Sub422 => 1,
+        JpegSubsamp::Sub444 => 2,
+    }
+}
+
 /// Quality class of a cached tile or sub-quadrant.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub(crate) enum TileQuality {
@@ -405,6 +472,24 @@ impl TileQuality {
         match mode {
             CompressionMode::Lossless => Self::Lossless,
             CompressionMode::Hybrid { quality, subsamp } => Self::Lossy { quality, subsamp },
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn satisfies_lossy(self, min_quality: u8, min_subsamp: JpegSubsamp) -> bool {
+        match self {
+            Self::Lossless => true,
+            Self::Lossy { quality, subsamp } => {
+                quality >= min_quality && subsamp_rank(subsamp) >= subsamp_rank(min_subsamp)
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn satisfies_mode(self, mode: CompressionMode) -> bool {
+        match mode {
+            CompressionMode::Lossless => matches!(self, Self::Lossless),
+            CompressionMode::Hybrid { quality, subsamp } => self.satisfies_lossy(quality, subsamp),
         }
     }
 }
@@ -449,16 +534,6 @@ const fn decode_subsamp(bits: u8) -> JpegSubsamp {
         0 => JpegSubsamp::Sub444,
         1 => JpegSubsamp::Sub422,
         _ => JpegSubsamp::Sub420,
-    }
-}
-
-#[inline(always)]
-const fn pack_quality_bits(quality: TileQuality) -> u16 {
-    match quality {
-        TileQuality::Lossless => 0,
-        TileQuality::Lossy { quality, subsamp } => {
-            1 | ((encode_subsamp(subsamp) as u16) << 1) | ((quality as u16) << 3)
-        },
     }
 }
 
@@ -544,12 +619,31 @@ fn hash_tile_meta(seed: u64, hash: TileHash, meta: u64) -> u64 {
 }
 
 #[inline(always)]
+fn hash_content_class(
+    seed: u64,
+    hash: TileHash,
+    w: u32,
+    h: u32,
+    has_alpha: bool,
+    is_lossy: bool,
+) -> u64 {
+    let meta = u64::from(is_lossy)
+        | (u64::from(has_alpha) << 11)
+        | (u64::from(w.wrapping_sub(1) as u16) << 16)
+        | (u64::from(h.wrapping_sub(1) as u16) << 32);
+    hash_tile_meta(seed, hash, meta)
+}
+
+#[inline(always)]
 fn hash_cache_key(seed: u64, key: &CacheKey) -> u64 {
-    let meta = u64::from(pack_quality_bits(key.quality))
-        | (u64::from(key.has_alpha) << 11)
-        | (u64::from(key.w.wrapping_sub(1) as u16) << 16)
-        | (u64::from(key.h.wrapping_sub(1) as u16) << 32);
-    hash_tile_meta(seed, key.hash, meta)
+    hash_content_class(
+        seed,
+        key.hash,
+        key.w,
+        key.h,
+        key.has_alpha,
+        !matches!(key.quality, TileQuality::Lossless),
+    )
 }
 
 #[inline(always)]
@@ -705,7 +799,10 @@ fn packed_matches_key(
 ) -> bool {
     let hit = unpack_hit_ref(packed);
     let slot = &slots[hit.slot_id as usize];
-    debug_assert!(slot.is_occupied());
+    assert!(
+        slot.is_occupied(),
+        "Indexed ServerTileCache slot must be occupied."
+    );
     if slot.has_alpha() != key.has_alpha || slot.region_quality(hit.region) != key.quality {
         return false;
     }
@@ -720,6 +817,45 @@ fn packed_matches_key(
     *entry_hash == key.hash
 }
 
+#[inline(always)]
+fn packed_lossy_match(
+    slots: &[ServerSlot],
+    sub_hashes: &[[TileHash; 4]],
+    packed: u32,
+    hash: TileHash,
+    w: u32,
+    h: u32,
+    has_alpha: bool,
+    min_quality: u8,
+    min_subsamp: JpegSubsamp,
+) -> Option<(CacheHitRef, u8, u8)> {
+    let hit = unpack_hit_ref(packed);
+    let slot = &slots[hit.slot_id as usize];
+    assert!(
+        slot.is_occupied(),
+        "Indexed ServerTileCache slot must be occupied."
+    );
+    if slot.has_alpha() != has_alpha {
+        return None;
+    }
+    let TileQuality::Lossy { quality, subsamp } = slot.region_quality(hit.region) else {
+        return None;
+    };
+    let rank = subsamp_rank(subsamp);
+    if quality < min_quality || rank < subsamp_rank(min_subsamp) {
+        return None;
+    }
+    let (rw, rh) = region_dims(slot.width(), slot.height(), hit.region);
+    if rw != w || rh != h {
+        return None;
+    }
+    let entry_hash = match hit.region {
+        CacheHitRegion::Full => &slot.primary_hash,
+        _ => &sub_hashes[slot.sub_base as usize][(hit.region as usize) - 1],
+    };
+    (*entry_hash == hash).then_some((hit, quality, rank))
+}
+
 #[inline]
 fn hash_packed_entry(
     seed: u64,
@@ -729,7 +865,10 @@ fn hash_packed_entry(
 ) -> u64 {
     let hit = unpack_hit_ref(packed);
     let slot = &slots[hit.slot_id as usize];
-    debug_assert!(slot.is_occupied());
+    assert!(
+        slot.is_occupied(),
+        "Indexed ServerTileCache slot must be occupied."
+    );
     let (w, h) = region_dims(slot.width(), slot.height(), hit.region);
     let hash = match hit.region {
         CacheHitRegion::Full => slot.primary_hash,
@@ -1706,31 +1845,30 @@ impl ServerTileCache {
         }
     }
 
+    /// Inspects an occupied inter-frame slot referenced by `hit_ref` and
+    /// returns its degraded-JPEG bitmask relative to `tier0_mode`, or `None`
+    /// when `hit_ref` refers to an uncommitted intra-frame `CachePut`.
     #[inline]
-    fn lookup_with_quality(
+    pub(crate) fn slot_hit_lossy_mask(
         &self,
-        hash: TileHash,
-        w: u32,
-        h: u32,
-        has_alpha: bool,
-        quality: TileQuality,
-    ) -> Option<CacheHitRef> {
-        if self.index.is_empty() {
-            return None;
+        hit_ref: CacheHitRef,
+        tier0_mode: CompressionMode,
+    ) -> Option<u8> {
+        let slot = self
+            .slots
+            .get(hit_ref.slot_id as usize)
+            .filter(|s| s.is_occupied())?;
+        if slot
+            .region_quality(hit_ref.region)
+            .satisfies_mode(tier0_mode)
+        {
+            return Some(0);
         }
-        let key = CacheKey {
-            hash,
-            w,
-            h,
-            has_alpha,
-            quality,
-        };
-        let h_val = hash_cache_key(self.hash_seed, &key);
-        self.index
-            .find(h_val, |&p| {
-                packed_matches_key(&self.slots, &self.sub_hashes, p, &key)
-            })
-            .map(|&p| unpack_hit_ref(p))
+        if hit_ref.region == CacheHitRegion::Full && slot.lossless_mask != 0 {
+            Some(LOSSY_MASK_SPLIT | ((!slot.lossless_mask) & LOSSY_QUAD_BITS))
+        } else {
+            Some(LOSSY_MASK_FULL)
+        }
     }
 
     #[inline]
@@ -1741,7 +1879,60 @@ impl ServerTileCache {
         h: u32,
         has_alpha: bool,
     ) -> Option<CacheHitRef> {
-        self.lookup_with_quality(hash, w, h, has_alpha, TileQuality::Lossless)
+        if self.index.is_empty() {
+            return None;
+        }
+        let key = CacheKey {
+            hash,
+            w,
+            h,
+            has_alpha,
+            quality: TileQuality::Lossless,
+        };
+        let h_val = hash_cache_key(self.hash_seed, &key);
+        self.index
+            .find(h_val, |&p| {
+                packed_matches_key(&self.slots, &self.sub_hashes, p, &key)
+            })
+            .map(|&p| unpack_hit_ref(p))
+    }
+
+    /// Looks up the highest-quality cached `Lossy` entry matching
+    /// `(hash, w, h, has_alpha)` whose quality and chroma subsampling are both
+    /// `>=` `(min_quality, min_subsamp)`.
+    #[inline]
+    fn lookup_lossy_at_least(
+        &self,
+        hash: TileHash,
+        w: u32,
+        h: u32,
+        has_alpha: bool,
+        min_quality: u8,
+        min_subsamp: JpegSubsamp,
+    ) -> Option<CacheHitRef> {
+        if self.index.is_empty() {
+            return None;
+        }
+        let h_val = hash_content_class(self.hash_seed, hash, w, h, has_alpha, true);
+        let mut best: Option<(CacheHitRef, u8, u8)> = None;
+        let _ = self.index.find(h_val, |&p| {
+            if let Some((hit, quality, rank)) = packed_lossy_match(
+                &self.slots,
+                &self.sub_hashes,
+                p,
+                hash,
+                w,
+                h,
+                has_alpha,
+                min_quality,
+                min_subsamp,
+            ) && best.is_none_or(|(_, bq, br)| (quality, rank) > (bq, br))
+            {
+                best = Some((hit, quality, rank));
+            }
+            false
+        });
+        best.map(|(hit, _, _)| hit)
     }
 
     #[inline]
@@ -1757,13 +1948,7 @@ impl ServerTileCache {
             return Some(hit_ref);
         }
         if let CompressionMode::Hybrid { quality, subsamp } = mode {
-            return self.lookup_with_quality(
-                hash,
-                w,
-                h,
-                has_alpha,
-                TileQuality::Lossy { quality, subsamp },
-            );
+            return self.lookup_lossy_at_least(hash, w, h, has_alpha, quality, subsamp);
         }
         None
     }
@@ -1840,13 +2025,9 @@ impl ServerTileCache {
         ) {
             return true;
         }
-        if let Some(hit_ref) = self.lookup_with_quality(
-            parent_hash,
-            rect.w,
-            rect.h,
-            has_alpha,
-            TileQuality::Lossy { quality, subsamp },
-        ) {
+        if let Some(hit_ref) =
+            self.lookup_lossy_at_least(parent_hash, rect.w, rect.h, has_alpha, quality, subsamp)
+        {
             plan.push_hit(rect, hit_ref);
             return true;
         }
@@ -2136,12 +2317,13 @@ impl ServerTileCache {
                             continue;
                         }
                         if let CompressionMode::Hybrid { quality, subsamp } = mode
-                            && let Some(lossy_hit) = self.lookup_with_quality(
+                            && let Some(lossy_hit) = self.lookup_lossy_at_least(
                                 parent_hash,
                                 rect.w,
                                 rect.h,
                                 has_alpha,
-                                TileQuality::Lossy { quality, subsamp },
+                                quality,
+                                subsamp,
                             )
                         {
                             if !self.try_push_all_quads_lossless(

@@ -3780,6 +3780,7 @@ pub struct PreparedFrame {
     pub(super) tier: arch::Tier,
     pub(super) metadata: BufferMetadata,
     pub(super) mode: CompressionMode,
+    pub(super) optimize_jpeg_coding: bool,
     pub(super) total_pixels: usize,
     incremental: bool,
     pub(super) cache_plan: Option<tile_cache::FrameCachePlan>,
@@ -3802,6 +3803,13 @@ impl PreparedFrame {
     #[inline]
     pub fn is_incremental(&self) -> bool {
         self.incremental
+    }
+
+    /// Enables or disables two-pass optimal JPEG Huffman coding for lossy tiles
+    /// encoded from this frame (off by default; zero wire-format change).
+    #[inline]
+    pub fn set_optimize_jpeg_coding(&mut self, optimize: bool) {
+        self.optimize_jpeg_coding = optimize;
     }
 }
 
@@ -4304,6 +4312,7 @@ pub fn finalize_incremental_frame(
         tier: snapshot.tier,
         metadata: snapshot.metadata,
         mode: snapshot.mode,
+        optimize_jpeg_coding: false,
         total_pixels: snapshot.total_pixels,
         incremental: true,
         cache_plan,
@@ -4662,12 +4671,161 @@ pub fn finalize_full_frame(
         tier: snapshot.tier,
         metadata: snapshot.metadata,
         mode: snapshot.mode,
+        optimize_jpeg_coding: false,
         total_pixels: snapshot.total_pixels,
         incremental: false,
         cache_plan,
         uncached_tiles,
         uncached_metas,
         affinity,
+    };
+    (header, prepared)
+}
+
+/// Builds an incremental [`RawBufferHeader`] and [`PreparedFrame`] directly
+/// from an existing [`ShadowBuffer`] for an explicit list of disjoint,
+/// in-bounds `tile_rects`.
+///
+/// Used by adaptive `Hybrid` idle sharp refresh to re-encode only previously
+/// degraded lossy quadrants at Tier 0 without touching `wl_shm` or re-encoding
+/// already-lossless tiles.
+#[instrument(skip_all, level = "debug")]
+pub fn prepare_shadow_refresh_frame(
+    shadow: &mut ShadowBuffer,
+    client: ClientId,
+    surface: WlSurfaceId,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    tile_rects: Vec<TileRect>,
+    mut tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+) -> (RawBufferHeader, PreparedFrame) {
+    let total_pixels = metadata
+        .validate()
+        .expect("server passed invalid BufferMetadata");
+    mode.validate()
+        .expect("server passed invalid CompressionMode");
+    assert!(
+        !tile_rects.is_empty(),
+        "Shadow refresh requires at least one tile rect."
+    );
+    let width = metadata.width as u32;
+    let height = metadata.height as u32;
+    for &rect in &tile_rects {
+        rect.validate_in_bounds(width, height)
+            .expect("server passed invalid shadow refresh TileRect");
+    }
+
+    let byte_len = total_pixels * 4;
+    shadow.ensure_raw(compressor);
+    assert!(shadow.len() >= byte_len);
+
+    let stride_px = metadata.stride as usize / 4;
+    let has_alpha = metadata.format == BufferFormat::Argb8888;
+    let tier = arch::Tier::detect();
+    let cache_enabled = tile_cache
+        .as_deref()
+        .is_some_and(ServerTileCache::is_enabled);
+
+    let (cache_plan, uncached_tiles, reset_tile_cache) = if cache_enabled
+        && let Some(cache) = tile_cache.as_deref_mut()
+    {
+        let mut base_entries = Vec::with_capacity(tile_rects.len());
+        let mut total_slots = 0usize;
+        for &rect in &tile_rects {
+            let (_, n_quads) = tile_quadrants(rect);
+            let mut quad_slots = [0usize; 4];
+            for slot in &mut quad_slots[..n_quads] {
+                *slot = total_slots;
+                total_slots += 1;
+            }
+            base_entries.push(BaseScanEntry::Tile2D {
+                rect,
+                quad_slots,
+                n_quads,
+            });
+        }
+
+        let mut slot_scans = SlotScans::new(total_slots, *cache.hash_key());
+        let shadow_ptr = shadow.raw_pixels().as_ptr().cast::<Vec4u8>();
+        // SAFETY: `shadow.raw_pixels()` is initialized with length
+        // `>= total_pixels * 4`, remains immutable during the parallel hash
+        // scan, and `Vec4u8` is `repr(C, packed)` with alignment 1.
+        let shadow_aos = unsafe { BufferPointer::new(&shadow_ptr, total_pixels) };
+        let n_entries = base_entries.len();
+        let next_entry = AtomicUsize::new(0);
+        compressor.pool.execute(n_entries, |_state| {
+            loop {
+                let entry_idx = next_entry.fetch_add(1, Ordering::Relaxed);
+                if entry_idx >= n_entries {
+                    break;
+                }
+                let BaseScanEntry::Tile2D {
+                    rect,
+                    quad_slots,
+                    n_quads,
+                } = base_entries[entry_idx]
+                else {
+                    unreachable!("Shadow refresh only constructs Tile2D entries.");
+                };
+                let (quads, _) = tile_quadrants(rect);
+                for q in 0..n_quads {
+                    let scan = if has_alpha {
+                        tile_hash::hash_rect_from_ptr::<true>(
+                            slot_scans.key(),
+                            shadow_aos,
+                            stride_px,
+                            quads[q],
+                        )
+                    } else {
+                        tile_hash::hash_rect_from_ptr::<false>(
+                            slot_scans.key(),
+                            shadow_aos,
+                            stride_px,
+                            quads[q],
+                        )
+                    };
+                    // SAFETY: `quad_slots[q]` is uniquely assigned to
+                    // `(entry_idx, q)` and each `entry_idx` is claimed at
+                    // most once via `next_entry`.
+                    unsafe { slot_scans.write(quad_slots[q], scan) };
+                }
+            }
+        });
+
+        let plan = cache.plan_frame(&base_entries, None, slot_scans.as_slice(), has_alpha, mode);
+        let reset = plan.reset_tile_cache;
+        (Some(plan), Vec::new(), reset)
+    } else {
+        let reset = tile_cache.and_then(ServerTileCache::take_reset_pending);
+        (None, tile_rects, reset)
+    };
+
+    let header_tile_rects = match &cache_plan {
+        Some(plan) => plan.tile_rects.clone(),
+        None => uncached_tiles.clone(),
+    };
+    let header = RawBufferHeader {
+        frame_seq: 0,
+        client,
+        surface,
+        metadata,
+        incremental: true,
+        copy_rects: Vec::new(),
+        reset_tile_cache,
+        tile_rects: header_tile_rects,
+    };
+    let prepared = PreparedFrame {
+        tier,
+        metadata,
+        mode,
+        optimize_jpeg_coding: false,
+        total_pixels,
+        incremental: true,
+        cache_plan,
+        uncached_tiles,
+        uncached_metas: Vec::new(),
+        affinity: None,
     };
     (header, prepared)
 }

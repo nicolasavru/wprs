@@ -156,6 +156,12 @@ impl WprsdNode {
             .expect("WprsdNode state already dropped.")
     }
 
+    pub fn state_mut(&mut self) -> &mut WprsServerState {
+        self.state
+            .as_mut()
+            .expect("WprsdNode state already dropped.")
+    }
+
     fn insert_app_client(&self, stream: UnixStream) {
         let writer = self.state().serializer.writer();
         self.display
@@ -391,6 +397,35 @@ impl E2eHarness {
         }
         self.server.pump();
         self.app.pump();
+    }
+
+    /// Pumps ONLY `RemoteApp` and `wprsd` without pumping `wprsc`, allowing
+    /// tests to pace real socket delivery / `FrameAck` latency end-to-end.
+    pub fn pump_app_and_server_until(
+        &mut self,
+        timeout: Duration,
+        description: &str,
+        mut predicate: impl FnMut(&Self) -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        let mut spins = 0u32;
+        loop {
+            self.app.pump();
+            self.server.pump();
+            if predicate(self) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Timed out after {timeout:?} waiting for: {description}",
+            );
+            spins += 1;
+            if spins < 8 {
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     pub fn pump_until(

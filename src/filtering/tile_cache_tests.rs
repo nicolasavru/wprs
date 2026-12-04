@@ -912,8 +912,13 @@ fn test_flat_server_client_lockstep_10k_subquads_hybrid_and_cold_fill() {
             region: CacheHitRegion::BottomRight,
         })
     );
-    // TR (41) and BL (42) stayed Lossy(85, Sub420): miss in Lossless, Hybrid(85, 444), Hybrid(75, 420),
-    // hit ONLY in Hybrid(85, 420).
+    // TR (41) and BL (42) stayed Lossy(85, Sub420): miss in Lossless and any
+    // higher-quality/chroma step-up (`Hybrid(85, 444)` or `Hybrid(90, 420)`),
+    // and hit on exact (`Hybrid(85, 420)`) or lower-quality step-down (`Hybrid(75, 420)`).
+    let hybrid_q90_420 = CompressionMode::Hybrid {
+        quality: 90,
+        subsamp: JpegSubsamp::Sub420,
+    };
     for &(id, exp_reg) in &[
         (41u64, CacheHitRegion::TopRight),
         (42u64, CacheHitRegion::BottomLeft),
@@ -927,8 +932,15 @@ fn test_flat_server_client_lockstep_10k_subquads_hybrid_and_cold_fill() {
             None
         );
         assert_eq!(
-            srv_sub.lookup(make_hash(id), 128, 128, false, hybrid_q75),
+            srv_sub.lookup(make_hash(id), 128, 128, false, hybrid_q90_420),
             None
+        );
+        assert_eq!(
+            srv_sub.lookup(make_hash(id), 128, 128, false, hybrid_q75),
+            Some(CacheHitRef {
+                slot_id: slot_256x256,
+                region: exp_reg,
+            })
         );
         assert_eq!(
             srv_sub.lookup(make_hash(id), 128, 128, false, hybrid_420),
@@ -1470,4 +1482,298 @@ fn test_slot_scans_band_mut_rejects_oob() {
     let scans = SlotScans::new(4, TileHashKey::from_seed(1));
     // SAFETY: Testing bounds assertion before any dereference.
     let _ = unsafe { scans.band_mut(2, 3) };
+}
+
+fn drive_mode_frame(
+    srv: &mut ServerTileCache,
+    cli: &mut ClientTileCache,
+    tile_ids: &[u64],
+    mode: CompressionMode,
+    promo_mask: u8,
+) -> Vec<TileCacheAction> {
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 64,
+        h: 64,
+    };
+    let entries: Vec<BaseScanEntry> = (0..tile_ids.len())
+        .map(|i| BaseScanEntry::Strip1D { rect, slot_idx: i })
+        .collect();
+    let scans: Vec<TileHashResult> = tile_ids
+        .iter()
+        .map(|&id| TileHashResult {
+            hash: make_hash(id),
+            meta: RectScanMeta::UNKNOWN,
+        })
+        .collect();
+
+    let plan = srv.plan_frame(&entries, None, &scans, false, mode);
+    if let Some(reset) = plan.reset_tile_cache {
+        cli.apply_header_ops(Some(reset)).unwrap();
+    }
+    let n = plan.tile_rects.len();
+    let put_results: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
+    let hit_refs: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+    let mut frame_puts: Vec<Option<FramePut>> = (0..n).map(|_| None).collect();
+
+    for (tile_idx, &action) in plan.actions.iter().enumerate() {
+        match action {
+            TileCacheAction::Hit(hit_ref) => {
+                hit_refs[tile_idx].store(hit_ref.to_u24().unwrap() + 1, Ordering::Relaxed);
+            },
+            TileCacheAction::Put(put) => {
+                let payload = make_synthetic_payload(tile_ids[tile_idx], 128);
+                let l2_bytes = payload.l2_cached_bytes();
+                put_results[tile_idx]
+                    .store(pack_put_result(l2_bytes, promo_mask), Ordering::Relaxed);
+                frame_puts[tile_idx] = Some(FramePut {
+                    put,
+                    rect: plan.tile_rects[tile_idx],
+                    payload,
+                });
+            },
+            TileCacheAction::Uncached | TileCacheAction::Solid(_) => {},
+        }
+    }
+
+    let actions = plan.actions.clone();
+    srv.commit_frame(&plan, &put_results, false, mode);
+    cli.commit_frame_s3fifo(&hit_refs, frame_puts, false)
+        .unwrap();
+    assert_eq!(srv.occupied_slots(), cli.occupied_slots());
+    assert_eq!(srv.used_bytes(), cli.used_bytes());
+    assert_eq!(srv.l2_slot_states(), cli.l2_slot_states());
+    actions
+}
+
+#[test]
+fn test_lossy_higher_quality_reuse_stepdown_miss_on_stepup_and_lossless_isolation() {
+    let cfg = TileCacheConfig::new(64 * 1024, 64).unwrap();
+    let mut srv = ServerTileCache::with_config(cfg);
+    let mut cli = ClientTileCache::with_budgets(0, cfg);
+
+    let q90_444 = CompressionMode::Hybrid {
+        quality: 90,
+        subsamp: JpegSubsamp::Sub444,
+    };
+    let q85_420 = CompressionMode::Hybrid {
+        quality: 85,
+        subsamp: JpegSubsamp::Sub420,
+    };
+    let q70_420 = CompressionMode::Hybrid {
+        quality: 70,
+        subsamp: JpegSubsamp::Sub420,
+    };
+    let q90_420 = CompressionMode::Hybrid {
+        quality: 90,
+        subsamp: JpegSubsamp::Sub420,
+    };
+    let q85_444 = CompressionMode::Hybrid {
+        quality: 85,
+        subsamp: JpegSubsamp::Sub444,
+    };
+
+    // 1. Insert tile 1 at Q90 4:4:4.
+    let acts = drive_mode_frame(&mut srv, &mut cli, &[1], q90_444, 0);
+    let TileCacheAction::Put(q90_put) = acts[0] else {
+        panic!("Expected initial Put, got {:?}", acts[0]);
+    };
+
+    // Stepping down to Q85 4:2:0, Q70 4:2:0, Q90 4:2:0, and Q85 4:4:4 all hit
+    // the higher-quality Q90 4:4:4 slot without re-encoding.
+    for lower_mode in [q85_420, q70_420, q90_420, q85_444] {
+        let acts = drive_mode_frame(&mut srv, &mut cli, &[1], lower_mode, 0);
+        assert_eq!(
+            acts[0],
+            TileCacheAction::Hit(CacheHitRef {
+                slot_id: q90_put.slot_id,
+                region: CacheHitRegion::Full,
+            }),
+            "Q90 4:4:4 must satisfy {lower_mode:?}"
+        );
+    }
+
+    // Strict Lossless isolation: Lossless MUST miss the Lossy Q90 4:4:4 slot.
+    let acts = drive_mode_frame(&mut srv, &mut cli, &[1], CompressionMode::Lossless, 0);
+    let TileCacheAction::Put(lossless_put) = acts[0] else {
+        panic!("Lossless must miss Lossy slot, got {:?}", acts[0]);
+    };
+    assert_ne!(lossless_put.slot_id, q90_put.slot_id);
+
+    // Once Lossless is cached, Hybrid prefers the Lossless slot.
+    let acts = drive_mode_frame(&mut srv, &mut cli, &[1], q70_420, 0);
+    assert_eq!(
+        acts[0],
+        TileCacheAction::Hit(CacheHitRef {
+            slot_id: lossless_put.slot_id,
+            region: CacheHitRegion::Full,
+        })
+    );
+
+    // 2. Insert tile 2 at Q70 4:2:0. Stepping UP to Q85 4:2:0 or Q90 4:4:4 MUST
+    //    miss so sharp refresh encodes a fresh sharper tile.
+    let acts = drive_mode_frame(&mut srv, &mut cli, &[2], q70_420, 0);
+    let TileCacheAction::Put(q70_put) = acts[0] else {
+        panic!("Expected Put for tile 2 at Q70 4:2:0, got {:?}", acts[0]);
+    };
+    assert_eq!(
+        srv.slot_hit_lossy_mask(
+            CacheHitRef {
+                slot_id: q70_put.slot_id,
+                region: CacheHitRegion::Full,
+            },
+            q90_444,
+        ),
+        Some(LOSSY_MASK_FULL),
+        "Q70 4:2:0 slot must report degraded relative to Tier-0 Q90 4:4:4"
+    );
+
+    let acts_up_85 = drive_mode_frame(&mut srv, &mut cli, &[2], q85_420, 0);
+    let TileCacheAction::Put(q85_put) = acts_up_85[0] else {
+        panic!(
+            "Q70 4:2:0 must NOT satisfy Q85 4:2:0, got {:?}",
+            acts_up_85[0]
+        );
+    };
+    assert_ne!(q85_put.slot_id, q70_put.slot_id);
+
+    let acts_up_90 = drive_mode_frame(&mut srv, &mut cli, &[2], q90_444, 0);
+    let TileCacheAction::Put(q90_t2_put) = acts_up_90[0] else {
+        panic!(
+            "Q85 4:2:0 must NOT satisfy Q90 4:4:4, got {:?}",
+            acts_up_90[0]
+        );
+    };
+    assert_eq!(
+        srv.slot_hit_lossy_mask(
+            CacheHitRef {
+                slot_id: q90_t2_put.slot_id,
+                region: CacheHitRegion::Full,
+            },
+            q90_444,
+        ),
+        Some(0),
+        "Tier-0 Q90 4:4:4 slot must report sharp (0)"
+    );
+
+    // With Q70 4:2:0, Q85 4:2:0, and Q90 4:4:4 all live in the index for tile 2,
+    // a stepped-down Q70 4:2:0 lookup MUST prefer the highest-quality Q90 4:4:4 slot.
+    let acts_best = drive_mode_frame(&mut srv, &mut cli, &[2], q70_420, 0);
+    assert_eq!(
+        acts_best[0],
+        TileCacheAction::Hit(CacheHitRef {
+            slot_id: q90_t2_put.slot_id,
+            region: CacheHitRegion::Full,
+        }),
+        "Stepped-down lookup must prefer the highest-quality cached Lossy slot"
+    );
+
+    // 3. Incomparable chroma/quality pairs MUST miss:
+    //    Q90 4:2:0 cannot satisfy Q90 4:4:4 (lower chroma);
+    //    Q85 4:4:4 cannot satisfy Q90 4:2:0 (lower quality).
+    let acts = drive_mode_frame(&mut srv, &mut cli, &[3], q90_420, 0);
+    assert!(matches!(acts[0], TileCacheAction::Put(_)));
+    let acts = drive_mode_frame(&mut srv, &mut cli, &[3], q90_444, 0);
+    assert!(
+        matches!(acts[0], TileCacheAction::Put(_)),
+        "Q90 4:2:0 must not satisfy Q90 4:4:4"
+    );
+
+    let acts = drive_mode_frame(&mut srv, &mut cli, &[4], q85_444, 0);
+    assert!(matches!(acts[0], TileCacheAction::Put(_)));
+    let acts = drive_mode_frame(&mut srv, &mut cli, &[4], q90_420, 0);
+    assert!(
+        matches!(acts[0], TileCacheAction::Put(_)),
+        "Q85 4:4:4 must not satisfy Q90 4:2:0"
+    );
+}
+
+#[test]
+fn test_lossy_slot_hit_lossy_mask_for_degraded_split_tile() {
+    let cfg = TileCacheConfig::new(64 * 1024, 64).unwrap();
+    let mut srv = ServerTileCache::with_config(cfg);
+
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 256,
+        h: 256,
+    };
+    let entries = [BaseScanEntry::Tile2D {
+        rect,
+        quad_slots: [0, 1, 2, 3],
+        n_quads: 4,
+    }];
+    let scans = [
+        TileHashResult {
+            hash: make_hash(10),
+            meta: RectScanMeta::UNKNOWN,
+        },
+        TileHashResult {
+            hash: make_hash(11),
+            meta: RectScanMeta::UNKNOWN,
+        },
+        TileHashResult {
+            hash: make_hash(12),
+            meta: RectScanMeta::UNKNOWN,
+        },
+        TileHashResult {
+            hash: make_hash(13),
+            meta: RectScanMeta::UNKNOWN,
+        },
+    ];
+    let q85_420 = CompressionMode::Hybrid {
+        quality: 85,
+        subsamp: JpegSubsamp::Sub420,
+    };
+    let q90_444 = CompressionMode::Hybrid {
+        quality: 90,
+        subsamp: JpegSubsamp::Sub444,
+    };
+    let plan = srv.plan_frame(&entries, None, &scans, false, q85_420);
+    let TileCacheAction::Put(put) = plan.actions[0] else {
+        panic!("Expected Put for splittable tile");
+    };
+    // Simulate a Split tile where TopLeft & TopRight are lossless and
+    // BottomLeft & BottomRight are degraded Q85 4:2:0 JPEG.
+    let put_results = [AtomicU64::new(pack_put_result(
+        512,
+        PROMOTE_TOP_LEFT | PROMOTE_TOP_RIGHT,
+    ))];
+    srv.commit_frame(&plan, &put_results, false, q85_420);
+
+    assert_eq!(
+        srv.slot_hit_lossy_mask(
+            CacheHitRef {
+                slot_id: put.slot_id,
+                region: CacheHitRegion::Full,
+            },
+            q90_444,
+        ),
+        Some(LOSSY_MASK_SPLIT | LOSSY_MASK_BOTTOM_LEFT | LOSSY_MASK_BOTTOM_RIGHT),
+        "Split hit must report only its JPEG quadrants as degraded"
+    );
+    assert_eq!(
+        srv.slot_hit_lossy_mask(
+            CacheHitRef {
+                slot_id: put.slot_id,
+                region: CacheHitRegion::TopLeft,
+            },
+            q90_444,
+        ),
+        Some(0),
+        "Lossless sub-quadrant must report sharp"
+    );
+    assert_eq!(
+        srv.slot_hit_lossy_mask(
+            CacheHitRef {
+                slot_id: put.slot_id,
+                region: CacheHitRegion::BottomRight,
+            },
+            q90_444,
+        ),
+        Some(LOSSY_MASK_FULL),
+        "Degraded JPEG sub-quadrant must report degraded"
+    );
 }
