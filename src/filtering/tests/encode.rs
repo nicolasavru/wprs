@@ -1777,6 +1777,7 @@ fn test_wire_byte_accounting_matches_framed_write_exactly() {
             tile_idx: 3,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                quality: 90,
                 data: vec![0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9],
                 alpha: AlphaChannel::Zstd(vec![0xCC; 13]),
             }),
@@ -1802,6 +1803,7 @@ fn test_wire_byte_accounting_matches_framed_write_exactly() {
                         h: 256,
                     },
                     payload: LeafPayload::Jpeg {
+                        quality: 85,
                         data: vec![0xFF, 0xD8, 0xAA, 0xFF, 0xD9],
                         alpha: AlphaChannel::Omitted,
                     },

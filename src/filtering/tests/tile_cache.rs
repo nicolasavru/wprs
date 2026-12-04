@@ -2106,6 +2106,7 @@ fn test_client_tile_cache_evict_resync_capacity_retention_and_rss_cap() {
                 put: CachePut::small(slot_id),
                 rect,
                 payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                    quality: 90,
                     data: px.to_vec(),
                     alpha: AlphaChannel::Omitted,
                 }),

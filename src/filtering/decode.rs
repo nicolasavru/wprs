@@ -328,6 +328,7 @@ impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
 fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     allow_stream: bool,
+    quality: u8,
     data: &[u8],
     alpha: &AlphaChannel,
     mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
@@ -346,16 +347,15 @@ fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
         || (HAS_ALPHA && matches!(alpha, AlphaChannel::Constant(0xFF)));
     if is_opaque {
         // Zero-copy strided decode directly into `dst` (owned `ClientTileCache`
-        // slot or disjoint rect of shared `wl_shm` output) using `TJPF_BGRA`,
-        // which unconditionally sets byte 3 to `0xFF` and issues its own `sfence`
-        // after any internal streaming stores.
+        // slot or disjoint rect of shared `wl_shm` output) using `JCS_EXT_BGRA`,
+        // which unconditionally sets byte 3 to `0xFF`.
         // SAFETY: `dst` owns exclusive write access to `tw x th` pixels with
         // stride `dst.stride() * 4` bytes; `decompress_jpeg_into_raw` strictly
         // writes `[0..tw * 4]` per row via `*mut u8`.
         unsafe {
             let dst_ptr = dst.as_mut_ptr().cast::<u8>();
             state
-                .decompress_jpeg_into_raw(data, tw, th, dst_ptr, dst.stride() * 4)
+                .decompress_jpeg_into_raw(data, quality, tw, th, dst_ptr, dst.stride() * 4)
                 .location(loc!())?;
         }
         return Ok(false);
@@ -372,7 +372,7 @@ fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
         unsafe {
             let dst_ptr = dst.as_mut_ptr().cast::<u8>();
             state
-                .decompress_jpeg_into_raw(data, tw, th, dst_ptr, dst.stride() * 4)
+                .decompress_jpeg_into_raw(data, quality, tw, th, dst_ptr, dst.stride() * 4)
                 .location(loc!())?;
         }
         let (const_alpha, alpha_filt_slice) = prepare_alpha_decode::<HAS_ALPHA>(
@@ -410,7 +410,7 @@ fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     // non-temporal streaming stores (`vmovntdq`) when aligned, avoiding RFO
     // read-modify-write traffic against `wl_shm`.
     state
-        .decompress_jpeg_to_scratch(data, tw, th)
+        .decompress_jpeg_to_scratch(data, quality, tw, th)
         .location(loc!())?;
     let (const_alpha, alpha_filt_slice) = prepare_alpha_decode::<HAS_ALPHA>(
         alpha,
@@ -848,9 +848,11 @@ fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
             dst,
             state,
         ),
-        LeafPayload::Jpeg { data, alpha } => {
-            unfilter_jpeg_leaf::<HAS_ALPHA>(tier, allow_stream, data, alpha, dst, state)
-        },
+        LeafPayload::Jpeg {
+            quality,
+            data,
+            alpha,
+        } => unfilter_jpeg_leaf::<HAS_ALPHA>(tier, allow_stream, *quality, data, alpha, dst, state),
     }
 }
 

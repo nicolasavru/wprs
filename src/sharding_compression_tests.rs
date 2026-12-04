@@ -737,19 +737,6 @@ const EXPECTED_Q90_C: [c_uint; 64] = [
     10, 11, 11, 12, 15, 16, 15, 12,
 ];
 
-// ITU-T T.81 Table A.6 zigzag-to-natural-order index map.
-#[rustfmt::skip]
-const JPEG_ZIGZAG_TO_NATURAL: [usize; 64] = [
-     0,  1,  8, 16,  9,  2,  3, 10,
-    17, 24, 32, 25, 18, 11,  4,  5,
-    12, 19, 26, 33, 40, 48, 41, 34,
-    27, 20, 13,  6,  7, 14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36,
-    29, 22, 15, 23, 30, 37, 44, 51,
-    58, 59, 52, 45, 38, 31, 39, 46,
-    53, 60, 61, 54, 47, 55, 62, 63,
-];
-
 #[test]
 fn test_jpegli_yc135_tables_monotonic_bounds_and_q90_values() {
     let (y90, c90) = compute_jpegli_yc135_tables(90);
@@ -791,8 +778,9 @@ fn test_jpegli_yc135_tables_monotonic_bounds_and_q90_values() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn test_jpeg_dqt_marker_matches_jpegli_yc135_q90() {
+fn test_jpeg_abbreviated_headers_and_sof0_markers() {
     let mut comp_state = CompressorWorkerState::new(0, 1).unwrap();
+    let mut stock_decomp = turbojpeg::Decompressor::new().unwrap();
     let w = 64usize;
     let h = 64usize;
     let mut bgrx = vec![0u8; w * h * 4];
@@ -811,72 +799,104 @@ fn test_jpeg_dqt_marker_matches_jpegli_yc135_q90() {
         (JpegSubsamp::Sub422, 0x21u8),
         (JpegSubsamp::Sub420, 0x22u8),
     ] {
-        // SAFETY: `bgrx` has `w * h * 4` initialized bytes.
-        let jpeg = unsafe {
-            comp_state.compress_jpeg_strided_raw(bgrx.as_ptr(), w, w * 4, h, 90, subsamp, false)
-        }
-        .unwrap();
-        assert!(jpeg.len() >= 4 && jpeg[0] == 0xFF && jpeg[1] == 0xD8);
+        for optimize_coding in [false, true] {
+            // SAFETY: `bgrx` has `w * h * 4` initialized bytes.
+            let jpeg = unsafe {
+                comp_state.compress_jpeg_strided_raw(
+                    bgrx.as_ptr(),
+                    w,
+                    w * 4,
+                    h,
+                    90,
+                    subsamp,
+                    optimize_coding,
+                )
+            }
+            .unwrap();
+            assert!(jpeg.len() >= 4 && jpeg[0] == 0xFF && jpeg[1] == 0xD8);
 
-        let mut dqt_tables: [Option<[c_uint; 64]>; 4] = [None; 4];
-        let mut sof0_comps: Option<[(u8, u8); 3]> = None;
-        let mut pos = 2usize;
-        while pos + 2 <= jpeg.len() {
-            assert_eq!(jpeg[pos], 0xFF, "expected marker at offset {pos}");
-            while pos < jpeg.len() && jpeg[pos] == 0xFF {
+            let mut jfif_count = 0usize;
+            let mut dqt_count = 0usize;
+            let mut dht_count = 0usize;
+            let mut sof0_comps: Option<[(u8, u8); 3]> = None;
+            let mut pos = 2usize;
+            while pos + 2 <= jpeg.len() {
+                assert_eq!(jpeg[pos], 0xFF, "expected marker at offset {pos}");
+                while pos < jpeg.len() && jpeg[pos] == 0xFF {
+                    pos += 1;
+                }
+                assert!(pos < jpeg.len());
+                let marker = jpeg[pos];
                 pos += 1;
-            }
-            assert!(pos < jpeg.len());
-            let marker = jpeg[pos];
-            pos += 1;
-            if marker == 0xDA || marker == 0xD9 {
-                break;
-            }
-            assert!(pos + 2 <= jpeg.len());
-            let seg_len = u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]) as usize;
-            assert!(seg_len >= 2 && pos + seg_len <= jpeg.len());
-            let payload = &jpeg[pos + 2..pos + seg_len];
-            pos += seg_len;
+                if marker == 0xDA || marker == 0xD9 {
+                    break;
+                }
+                assert!(pos + 2 <= jpeg.len());
+                let seg_len = u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]) as usize;
+                assert!(seg_len >= 2 && pos + seg_len <= jpeg.len());
+                let payload = &jpeg[pos + 2..pos + seg_len];
+                pos += seg_len;
 
-            if marker == 0xDB {
-                let mut p = 0usize;
-                while p < payload.len() {
-                    let pq_tq = payload[p];
-                    p += 1;
-                    let pq = pq_tq >> 4;
-                    let tq = (pq_tq & 0x0F) as usize;
-                    assert_eq!(pq, 0, "expected 8-bit baseline DQT precision");
-                    assert!(tq < 4 && p + 64 <= payload.len());
-                    let mut natural = [0 as c_uint; 64];
-                    for (zz_idx, &nat_idx) in JPEG_ZIGZAG_TO_NATURAL.iter().enumerate() {
-                        natural[nat_idx] = c_uint::from(payload[p + zz_idx]);
-                    }
-                    dqt_tables[tq] = Some(natural);
-                    p += 64;
+                match marker {
+                    0xE0 => jfif_count += 1,
+                    0xDB => dqt_count += 1,
+                    0xC4 => dht_count += 1,
+                    0xC0 => {
+                        assert_eq!(payload[0], 8, "expected 8-bit baseline SOF0");
+                        assert_eq!(u16::from_be_bytes([payload[1], payload[2]]) as usize, h);
+                        assert_eq!(u16::from_be_bytes([payload[3], payload[4]]) as usize, w);
+                        assert_eq!(payload[5], 3, "expected 3 YCbCr components");
+                        let mut comps = [(0u8, 0u8); 3];
+                        for (ci, slot) in comps.iter_mut().enumerate() {
+                            let base = 6 + ci * 3;
+                            *slot = (payload[base + 1], payload[base + 2]);
+                        }
+                        sof0_comps = Some(comps);
+                    },
+                    _ => {},
                 }
-            } else if marker == 0xC0 {
-                assert_eq!(payload[0], 8, "expected 8-bit baseline SOF0");
-                assert_eq!(u16::from_be_bytes([payload[1], payload[2]]) as usize, h);
-                assert_eq!(u16::from_be_bytes([payload[3], payload[4]]) as usize, w);
-                assert_eq!(payload[5], 3, "expected 3 YCbCr components");
-                let mut comps = [(0u8, 0u8); 3];
-                for (ci, slot) in comps.iter_mut().enumerate() {
-                    let base = 6 + ci * 3;
-                    *slot = (payload[base + 1], payload[base + 2]);
-                }
-                sof0_comps = Some(comps);
             }
+
+            assert_eq!(
+                jfif_count, 0,
+                "{subsamp:?} opt={optimize_coding}: JFIF APP0 must be omitted"
+            );
+            assert_eq!(
+                dqt_count, 0,
+                "{subsamp:?} opt={optimize_coding}: DQT must be omitted"
+            );
+            if optimize_coding {
+                assert!(
+                    dht_count >= 1,
+                    "{subsamp:?} opt=true: custom optimal DHT must be emitted"
+                );
+            } else {
+                assert_eq!(
+                    dht_count, 0,
+                    "{subsamp:?} opt=false: static Annex K DHT must be omitted"
+                );
+            }
+            assert_eq!(
+                sof0_comps,
+                Some([(expected_y_hv, 0), (0x11, 1), (0x11, 1)]),
+                "{subsamp:?} opt={optimize_coding}: SOF0 components"
+            );
+
+            // Standard TurboJPEG decoder has no pre-seeded DQT tables, so
+            // abbreviated streams must fail stock decompression.
+            let mut stock_out = vec![0u8; w * h * 4];
+            let stock_img = turbojpeg::Image {
+                pixels: stock_out.as_mut_slice(),
+                width: w,
+                pitch: w * 4,
+                height: h,
+                format: turbojpeg::PixelFormat::BGRA,
+            };
+            assert!(
+                stock_decomp.decompress(&jpeg, stock_img).is_err(),
+                "{subsamp:?} opt={optimize_coding}: abbreviated tile unexpectedly decoded without pre-seeded DQT"
+            );
         }
-
-        assert_eq!(dqt_tables[0], Some(EXPECTED_Q90_Y), "{subsamp:?} Y DQT");
-        assert_eq!(dqt_tables[1], Some(EXPECTED_Q90_C), "{subsamp:?} C DQT");
-        assert_eq!(dqt_tables[2], None);
-        assert_eq!(dqt_tables[3], None);
-        assert_eq!(
-            sof0_comps,
-            Some([(expected_y_hv, 0), (0x11, 1), (0x11, 1)]),
-            "{subsamp:?} SOF0 components"
-        );
     }
 }
 
@@ -941,6 +961,7 @@ fn test_jpeg_roundtrip_qualities_subsamp_odd_dims_and_strided() {
                 unsafe {
                     decomp_state.decompress_jpeg_into_raw(
                         &jpeg,
+                        quality,
                         w,
                         h,
                         dst.as_mut_ptr(),
@@ -985,6 +1006,20 @@ fn test_jpeg_roundtrip_qualities_subsamp_odd_dims_and_strided() {
                 assert_ne!(
                     prev_q70_jpeg, prev_q90_jpeg,
                     "cached DQT tables must update when quality changes"
+                );
+            }
+            if w >= 64 {
+                decomp_state
+                    .decompress_jpeg_to_scratch(&prev_q70_jpeg, 70, w, h)
+                    .unwrap();
+                let decoded_q70 = decomp_state.jpeg_pixels[..w * h * 4].to_vec();
+                decomp_state
+                    .decompress_jpeg_to_scratch(&prev_q70_jpeg, 90, w, h)
+                    .unwrap();
+                assert_ne!(
+                    &decomp_state.jpeg_pixels[..w * h * 4],
+                    decoded_q70.as_slice(),
+                    "pre-seeded DQT table must reflect the requested quality"
                 );
             }
         }
@@ -1108,14 +1143,190 @@ fn test_jpeg_error_recovery_and_invalid_args() {
     assert_eq!(&ok_buf[..written], &ref_buf[..ref_written]);
 
     decomp_state
-        .decompress_jpeg_to_scratch(&ok_buf[..written], w, h)
+        .decompress_jpeg_to_scratch(&ok_buf[..written], 90, w, h)
         .unwrap();
+    let expected_pixels = decomp_state.jpeg_pixels[..w * h * 4].to_vec();
     assert!(
-        decomp_state.jpeg_pixels[..w * h * 4]
+        expected_pixels
             .as_chunks::<4>()
             .0
             .iter()
             .all(|px| px[3] == 0xFF)
+    );
+
+    // Decompressor error handling & recovery on the SAME worker handle:
+    // 1. Invalid quality / empty / invalid geometry / wrong dimensions.
+    for bad_q in [0u8, 101, 255] {
+        assert!(
+            decomp_state
+                .decompress_jpeg_to_scratch(&ok_buf[..written], bad_q, w, h)
+                .is_err()
+        );
+    }
+    assert!(
+        decomp_state
+            .decompress_jpeg_to_scratch(&[], 90, w, h)
+            .is_err()
+    );
+    assert!(
+        decomp_state
+            .decompress_jpeg_to_scratch(&[0x00, 0x01, 0x02, 0x03], 90, w, h)
+            .is_err()
+    );
+    for (bad_w, bad_h) in [
+        (w + 1, h),
+        (w, h + 1),
+        (w - 1, h),
+        (w, h - 1),
+        (0, h),
+        (w, 0),
+    ] {
+        assert!(
+            decomp_state
+                .decompress_jpeg_to_scratch(&ok_buf[..written], 90, bad_w, bad_h)
+                .is_err(),
+            "expected error for wrong dimensions {bad_w}x{bad_h}"
+        );
+    }
+    let mut small_pitch_dst = vec![0u8; w * h * 4];
+    // SAFETY: Geometry check rejects before writing `small_pitch_dst`.
+    assert!(
+        unsafe {
+            decomp_state.decompress_jpeg_into_raw(
+                &ok_buf[..written],
+                90,
+                w,
+                h,
+                small_pitch_dst.as_mut_ptr(),
+                w * 4 - 1,
+            )
+        }
+        .is_err()
+    );
+
+    // 2. Truncated streams (including missing EOI) must fail loudly instead of
+    //    returning corrupt partial pixels via libjpeg warnings.
+    for trunc in [1usize, 2, 10, written / 2, written - 2, written - 1] {
+        assert!(
+            decomp_state
+                .decompress_jpeg_to_scratch(&ok_buf[..trunc], 90, w, h)
+                .is_err(),
+            "expected error for truncated stream len={trunc} (full={written})"
+        );
+    }
+
+    // 3. Corrupt entropy marker injected mid-scan must be promoted to error.
+    let mut corrupt_scan = ok_buf[..written].to_vec();
+    let mid = corrupt_scan.len() / 2;
+    corrupt_scan[mid] = 0xFF;
+    corrupt_scan[mid + 1] = 0xD0; // unexpected RST0 marker
+    assert!(
+        decomp_state
+            .decompress_jpeg_to_scratch(&corrupt_scan, 90, w, h)
+            .is_err(),
+        "corrupt scan marker must fail loudly"
+    );
+
+    // 4. Progressive JPEG (`SOF2`) and 1-component grayscale JPEG must both be
+    //    rejected cleanly before scan decompression.
+    let make_tj_jpeg = |progressive: bool, grayscale: bool| -> Vec<u8> {
+        let mut tj_comp = turbojpeg::Compressor::new().unwrap();
+        tj_comp.set_quality(90).unwrap();
+        if progressive {
+            // SAFETY: `tj3Init` / `tj3Set` / `tj3Compress8` / `tj3Free` / `tj3Destroy`
+            // operate on a fresh valid TurboJPEG compressor handle and `src`.
+            unsafe {
+                let h_tj = turbojpeg::raw::tj3Init(turbojpeg::raw::TJINIT_TJINIT_COMPRESS as c_int);
+                assert!(!h_tj.is_null());
+                assert_eq!(
+                    turbojpeg::raw::tj3Set(
+                        h_tj,
+                        turbojpeg::raw::TJPARAM_TJPARAM_QUALITY as c_int,
+                        90
+                    ),
+                    0
+                );
+                assert_eq!(
+                    turbojpeg::raw::tj3Set(
+                        h_tj,
+                        turbojpeg::raw::TJPARAM_TJPARAM_SUBSAMP as c_int,
+                        turbojpeg::raw::TJSAMP_TJSAMP_444 as c_int
+                    ),
+                    0
+                );
+                assert_eq!(
+                    turbojpeg::raw::tj3Set(
+                        h_tj,
+                        turbojpeg::raw::TJPARAM_TJPARAM_PROGRESSIVE as c_int,
+                        1
+                    ),
+                    0
+                );
+                let mut jpeg_buf: *mut u8 = ptr::null_mut();
+                let mut jpeg_size: turbojpeg::raw::size_t = 0;
+                let rc = turbojpeg::raw::tj3Compress8(
+                    h_tj,
+                    src.as_ptr(),
+                    w as c_int,
+                    (w * 4) as c_int,
+                    h as c_int,
+                    turbojpeg::raw::TJPF_TJPF_BGRX,
+                    &mut jpeg_buf,
+                    &mut jpeg_size,
+                );
+                assert_eq!(rc, 0);
+                let out = std::slice::from_raw_parts(jpeg_buf, jpeg_size as usize).to_vec();
+                turbojpeg::raw::tj3Free(jpeg_buf.cast::<c_void>());
+                turbojpeg::raw::tj3Destroy(h_tj);
+                out
+            }
+        } else if grayscale {
+            tj_comp.set_subsamp(turbojpeg::Subsamp::Gray).unwrap();
+            let gray = vec![128u8; w * h];
+            let img = turbojpeg::Image {
+                pixels: gray.as_slice(),
+                width: w,
+                pitch: w,
+                height: h,
+                format: turbojpeg::PixelFormat::GRAY,
+            };
+            tj_comp.compress_to_vec(img).unwrap()
+        } else {
+            unreachable!()
+        }
+    };
+    let progressive_jpeg = make_tj_jpeg(true, false);
+    assert!(
+        decomp_state
+            .decompress_jpeg_to_scratch(&progressive_jpeg, 90, w, h)
+            .is_err(),
+        "progressive JPEG must be rejected"
+    );
+    let grayscale_jpeg = make_tj_jpeg(false, true);
+    assert!(
+        decomp_state
+            .decompress_jpeg_to_scratch(&grayscale_jpeg, 90, w, h)
+            .is_err(),
+        "1-component grayscale JPEG must be rejected"
+    );
+
+    // 5. After all errors, the reused decompressor handle must decode the valid
+    //    abbreviated tile bit-for-bit identically to a fresh handle.
+    decomp_state
+        .decompress_jpeg_to_scratch(&ok_buf[..written], 90, w, h)
+        .unwrap();
+    assert_eq!(
+        &decomp_state.jpeg_pixels[..w * h * 4],
+        expected_pixels.as_slice()
+    );
+
+    let mut fresh_decomp = DecompressorWorkerState::new(1).unwrap();
+    fresh_decomp
+        .decompress_jpeg_to_scratch(&ok_buf[..written], 90, w, h)
+        .unwrap();
+    assert_eq!(
+        &fresh_decomp.jpeg_pixels[..w * h * 4],
+        expected_pixels.as_slice()
     );
 }
 
@@ -1173,23 +1384,38 @@ fn test_jpeg_optimize_coding_smaller_and_bit_exact_pixels() {
                 )
             }
             .unwrap();
-            assert!(
-                opt_len < std_len,
-                "{w}x{h} Q{quality} {subsamp:?}: expected optimized Huffman ({opt_len} B) < standard ({std_len} B)"
-            );
+            if w >= 128 {
+                assert!(
+                    opt_len < std_len,
+                    "{w}x{h} Q{quality} {subsamp:?}: expected optimized Huffman ({opt_len} B) < standard ({std_len} B)"
+                );
+            }
 
             decomp
-                .decompress_jpeg_to_scratch(&std_buf[..std_len], w, h)
+                .decompress_jpeg_to_scratch(&std_buf[..std_len], quality, w, h)
                 .unwrap();
             let std_pixels = decomp.jpeg_pixels[..w * h * 4].to_vec();
             decomp
-                .decompress_jpeg_to_scratch(&opt_buf[..opt_len], w, h)
+                .decompress_jpeg_to_scratch(&opt_buf[..opt_len], quality, w, h)
                 .unwrap();
             let opt_pixels = &decomp.jpeg_pixels[..w * h * 4];
             assert_eq!(
                 opt_pixels,
                 std_pixels.as_slice(),
                 "{w}x{h} Q{quality} {subsamp:?}: optimized Huffman must decode bit-exact pixels"
+            );
+
+            // Re-decoding an abbreviated `!optimize_coding` tile immediately
+            // after an `optimize_coding = true` tile (which overwrote libjpeg's
+            // Huffman table slots via custom DHT markers) on the SAME handle
+            // must restore Annex K tables and decode bit-for-bit identically.
+            decomp
+                .decompress_jpeg_to_scratch(&std_buf[..std_len], quality, w, h)
+                .unwrap();
+            assert_eq!(
+                &decomp.jpeg_pixels[..w * h * 4],
+                std_pixels.as_slice(),
+                "{w}x{h} Q{quality} {subsamp:?}: abbreviated decode after custom-DHT tile must match"
             );
 
             // Toggling back to `optimize_coding = false` on the reused handle
@@ -1211,6 +1437,67 @@ fn test_jpeg_optimize_coding_smaller_and_bit_exact_pixels() {
             .unwrap();
             assert_eq!(&std_again[..again_len], &std_buf[..std_len]);
         }
+    }
+
+    // Explicitly alternate qualities and `optimize_coding` flags on the same
+    // compressor and decompressor handles against fresh reference handles.
+    let w = 128usize;
+    let h = 128usize;
+    let mut src = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            src[off] = ((x * 5 + y * 3) & 0xFF) as u8;
+            src[off + 1] = (((x * 11) ^ (y * 7)) & 0xFF) as u8;
+            src[off + 2] = ((x * 3 + y * 13) & 0xFF) as u8;
+            src[off + 3] = 0x12;
+        }
+    }
+    let cap = turbojpeg::compressed_buf_len(w, h, turbojpeg::Subsamp::None).unwrap();
+    let mut reuse_buf = vec![0u8; cap];
+    let mut fresh_buf = vec![0u8; cap];
+    for &(q, subsamp, opt) in &[
+        (90u8, JpegSubsamp::Sub444, true),
+        (70, JpegSubsamp::Sub420, false),
+        (85, JpegSubsamp::Sub420, true),
+        (95, JpegSubsamp::Sub444, false),
+        (70, JpegSubsamp::Sub420, true),
+        (90, JpegSubsamp::Sub444, false),
+    ] {
+        // SAFETY: `src` owns `w * h * 4` initialized bytes.
+        let reuse_len = unsafe {
+            comp.compress_bgrx_into(src.as_ptr(), w, w * 4, h, q, subsamp, opt, &mut reuse_buf)
+        }
+        .unwrap();
+        let mut fresh_comp = RawJpegCompressor::new().unwrap();
+        // SAFETY: `src` owns `w * h * 4` initialized bytes.
+        let fresh_len = unsafe {
+            fresh_comp.compress_bgrx_into(
+                src.as_ptr(),
+                w,
+                w * 4,
+                h,
+                q,
+                subsamp,
+                opt,
+                &mut fresh_buf,
+            )
+        }
+        .unwrap();
+        assert_eq!(&reuse_buf[..reuse_len], &fresh_buf[..fresh_len]);
+
+        decomp
+            .decompress_jpeg_to_scratch(&reuse_buf[..reuse_len], q, w, h)
+            .unwrap();
+        let mut fresh_decomp = DecompressorWorkerState::new(1).unwrap();
+        fresh_decomp
+            .decompress_jpeg_to_scratch(&fresh_buf[..fresh_len], q, w, h)
+            .unwrap();
+        assert_eq!(
+            &decomp.jpeg_pixels[..w * h * 4],
+            &fresh_decomp.jpeg_pixels[..w * h * 4],
+            "reused handle mismatch at Q{q} {subsamp:?} opt={opt}"
+        );
     }
 }
 

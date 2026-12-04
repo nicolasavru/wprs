@@ -53,6 +53,7 @@ use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::SUBTILE_H;
 use crate::serialization::framing::SUBTILE_W;
 use crate::serialization::framing::SubTile;
+use crate::serialization::framing::TileCacheConfig;
 use crate::serialization::framing::TilePayload;
 use crate::serialization::framing::TileRect;
 use crate::serialization::wayland::BufferFormat;
@@ -1240,7 +1241,7 @@ fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
                 let dst_ptr = unsafe { canvas.as_mut_ptr().add((2 * dst_stride_px + x_off) * 4) };
                 unsafe {
                     state
-                        .decompress_jpeg_into_raw(&jpeg, tw, th, dst_ptr, dst_stride_px * 4)
+                        .decompress_jpeg_into_raw(&jpeg, 85, tw, th, dst_ptr, dst_stride_px * 4)
                         .unwrap();
                 }
             });
@@ -1484,4 +1485,173 @@ fn test_hybrid_strided_jpeg_corners_edges_and_alpha() {
             }
         }
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_hybrid_l2_cache_hit_across_adaptive_quality_shifts() {
+    let w = 256usize;
+    let h = 256usize;
+    let meta = BufferMetadata {
+        width: w as i32,
+        height: h as i32,
+        stride: (w * 4) as i32,
+        format: BufferFormat::Xrgb8888,
+    };
+    let mut frame_a = vec![0u8; w * h * 4];
+    let mut frame_b = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            frame_a[off] = ((x * 3 + y * 5) ^ ((x * y) >> 4)) as u8;
+            frame_a[off + 1] = ((x * 7 + y * 2 + 41) ^ ((x + y) >> 1)) as u8;
+            frame_a[off + 2] = ((x * 2 + y * 9 + 83) ^ (x.wrapping_mul(13) >> 3)) as u8;
+            frame_a[off + 3] = 0xFF;
+
+            frame_b[off] = ((x * 11 + y * 3 + 19) ^ ((x * y) >> 3)) as u8;
+            frame_b[off + 1] = ((x * 5 + y * 13 + 7) ^ (y >> 1)) as u8;
+            frame_b[off + 2] = ((x * 17 + y * 7 + 53) ^ (x >> 1)) as u8;
+            frame_b[off + 3] = 0xFF;
+        }
+    }
+
+    let mut comp = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+    let mut shadow = ShadowBuffer::new();
+    let mut srv_cache = ServerTileCache::with_config(TileCacheConfig::DEFAULT);
+    // `L1 = 0` forces every cache hit to re-decode the compressed L2
+    // `LeafPayload::Jpeg` slot using its self-contained `quality` byte.
+    let mut cli_cache = ClientTileCache::with_budgets(0, TileCacheConfig::DEFAULT);
+
+    let mode_q90 = CompressionMode::Hybrid {
+        quality: 90,
+        subsamp: JpegSubsamp::Sub444,
+    };
+    let mode_q70 = CompressionMode::Hybrid {
+        quality: 70,
+        subsamp: JpegSubsamp::Sub420,
+    };
+
+    let run_frame = |src: &[u8],
+                     mode: CompressionMode,
+                     full: bool,
+                     shadow: &mut ShadowBuffer,
+                     srv_cache: &mut ServerTileCache,
+                     cli_cache: &mut ClientTileCache,
+                     comp: &mut ShardingCompressor,
+                     decomp: &mut ShardingDecompressor,
+                     out: &mut [u8]|
+     -> Vec<CompressedTile> {
+        let p = src.as_ptr();
+        let bp = unsafe { BufferPointer::new(&p, src.len()) };
+        let mut streamed = None;
+        if full {
+            filter_and_compress_full_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                mode,
+                Some(shadow),
+                Some(srv_cache),
+                comp,
+                |s| streamed = Some(s),
+            );
+        } else {
+            let res = filter_and_compress_incremental_streaming(
+                bp,
+                ClientId(1),
+                WlSurfaceId(1),
+                meta,
+                mode,
+                None,
+                shadow,
+                Some(srv_cache),
+                comp,
+                |s| streamed = Some(s),
+            );
+            assert!(!res.is_unchanged());
+        }
+        let mut wire = Vec::new();
+        streamed.unwrap().framed_write(&mut wire).unwrap();
+
+        let mut rdr = wire.as_slice();
+        let mut inspect_stream = None;
+        CompressedTileStream::read_from_stream(&mut rdr, |s| {
+            inspect_stream = Some(s);
+            Ok(())
+        })
+        .unwrap();
+        let wire_tiles: Vec<CompressedTile> = inspect_stream
+            .unwrap()
+            .tiles
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+
+        let mut rdr2 = wire.as_slice();
+        let mut read_back = None;
+        CompressedTileStream::read_from_stream(&mut rdr2, |s| {
+            read_back = Some(s);
+            Ok(())
+        })
+        .unwrap();
+        let val = ValidatedTileStream::new(read_back.unwrap()).unwrap();
+        decompress_and_unfilter_streaming(val, decomp, out, Some(cli_cache)).unwrap();
+        wire_tiles
+    };
+
+    let mut out1 = vec![0u8; frame_a.len()];
+    let tiles1 = run_frame(
+        &frame_a,
+        mode_q90,
+        true,
+        &mut shadow,
+        &mut srv_cache,
+        &mut cli_cache,
+        &mut comp,
+        &mut decomp,
+        &mut out1,
+    );
+    assert_matches!(
+        tiles1[0].payload,
+        TilePayload::Leaf(LeafPayload::Jpeg { quality: 90, .. })
+    );
+    assert!(tiles1[0].cache_put.is_some());
+
+    // Frame 2 switches to Q70, moving the single decompressor worker's cached
+    // DQT table from Q90 to Q70.
+    let mut out2 = out1.clone();
+    let tiles2 = run_frame(
+        &frame_b,
+        mode_q70,
+        false,
+        &mut shadow,
+        &mut srv_cache,
+        &mut cli_cache,
+        &mut comp,
+        &mut decomp,
+        &mut out2,
+    );
+    assert_matches!(
+        tiles2[0].payload,
+        TilePayload::Leaf(LeafPayload::Jpeg { quality: 70, .. })
+    );
+
+    // Frame 3 returns to `frame_a` while still in Q70 mode: must hit the L2
+    // Q90 slot and re-decode bit-identically to Frame 1.
+    let mut out3 = out2.clone();
+    let tiles3 = run_frame(
+        &frame_a,
+        mode_q70,
+        false,
+        &mut shadow,
+        &mut srv_cache,
+        &mut cli_cache,
+        &mut comp,
+        &mut decomp,
+        &mut out3,
+    );
+    assert_matches!(tiles3[0].payload, TilePayload::CacheHit(_));
+    assert_eq!(out3, out1);
 }
