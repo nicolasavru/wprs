@@ -96,6 +96,7 @@ use crate::serialization::xdg_shell::PopupConfigureKind;
 use crate::serialization::xdg_shell::PopupEvent;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::ToplevelEvent;
+use crate::server::ClientSession;
 use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
 use crate::server::TrackedSurfaceState;
@@ -185,7 +186,7 @@ impl WprsServerState {
                     if !self.can_start_encode() {
                         tracked.pending_damage.mark_full();
                         tracked.dirty = true;
-                        self.frame_backpressure.defer(surface);
+                        self.session_mut().frame_backpressure.defer(surface);
                         return;
                     }
                     match self.encode_and_send_buffer(
@@ -223,7 +224,7 @@ impl WprsServerState {
                 surface,
                 payload: SurfaceRequestPayload::Commit(surface_state_to_send),
             })));
-        self.committed_surfaces.insert(surface);
+        self.session_mut().mark_surface_committed(surface);
         if tracked.state.buffer.is_some() {
             tracked.dirty = false;
         }
@@ -251,10 +252,11 @@ impl WprsServerState {
                 self.sync_surface_data(surface_data, parent_id, sync, z_ordered_children);
             });
         }
-        if !compositor::is_sync_subsurface(root)
-            && has_deferred_sync_descendant(root, &self.frame_backpressure)
-        {
-            self.deferred_sync_ancestors.insert(WlSurfaceId::new(root));
+        if !compositor::is_sync_subsurface(root) {
+            let session = self.session_mut();
+            if has_deferred_sync_descendant(root, &session.frame_backpressure) {
+                session.mark_deferred_sync_ancestor(WlSurfaceId::new(root));
+            }
         }
     }
 
@@ -264,10 +266,10 @@ impl WprsServerState {
             .encode_in_flight
             .as_ref()
             .is_some_and(|e| e.surface_id == surface_id && !e.discard_shadow);
-        if self.serializer.other_end_connected()
-            && !self.synced_buffers.contains_key(&surface_id)
+        if let Some(session) = self.active_session()
+            && !session.has_synced_buffer(surface_id)
             && !encoding_live
-            && !self.frame_backpressure.is_deferred(surface_id)
+            && !session.frame_backpressure.is_deferred(surface_id)
         {
             self.sync_surface_tree(surface);
         }
@@ -275,11 +277,11 @@ impl WprsServerState {
 
     fn flush_deferred_surface(&mut self, surface_id: WlSurfaceId) {
         let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
-            self.held_frame_callbacks.remove(&surface_id);
+            let _ = self.session_mut().take_held_frame_callbacks(surface_id);
             return;
         };
         if !surface.is_alive() {
-            self.held_frame_callbacks.remove(&surface_id);
+            let _ = self.session_mut().take_held_frame_callbacks(surface_id);
             return;
         }
 
@@ -291,7 +293,7 @@ impl WprsServerState {
             Vec::new()
         } else {
             take_dirty_sync_descendants(
-                &mut self.dirty_sync_surfaces,
+                &mut self.session_mut().surfaces,
                 &surface,
                 &compositor::get_children,
                 &compositor::is_sync_subsurface,
@@ -327,7 +329,7 @@ impl WprsServerState {
 
             let pending_damage_rects = tracked.pending_damage.take_rects();
             let pending_buffer_delta = tracked.pending_buffer_delta.take();
-            let was_committed = self.committed_surfaces.contains(&surface_id);
+            let was_committed = self.session_ref().is_surface_committed(surface_id);
 
             let mut buffer_to_send = None;
             let mut damage_to_send = None;
@@ -382,7 +384,7 @@ impl WprsServerState {
                     surface: surface_id,
                     payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                 })));
-            self.committed_surfaces.insert(surface_id);
+            self.session_mut().mark_surface_committed(surface_id);
             if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
                 popup_state.grab_serial = None;
             }
@@ -392,19 +394,23 @@ impl WprsServerState {
 
         match res {
             Ok(sent) => {
+                let session = self.session_mut();
                 if sync {
                     if sent {
-                        self.dirty_sync_surfaces.insert(surface_id);
+                        session.mark_dirty_sync(surface_id);
                     }
                 } else {
-                    self.dirty_sync_surfaces.remove(&surface_id);
-                    if !has_deferred_sync_descendant(&surface, &self.frame_backpressure) {
-                        self.deferred_sync_ancestors.remove(&surface_id);
+                    session.clear_dirty_sync(surface_id);
+                    if !has_deferred_sync_descendant(&surface, &session.frame_backpressure) {
+                        session.clear_deferred_sync_ancestor(surface_id);
                     }
                 }
             },
             Err(err) => {
-                self.dirty_sync_surfaces.extend(taken_dirty);
+                let session = self.session_mut();
+                for id in taken_dirty {
+                    session.mark_dirty_sync(id);
+                }
                 Err::<(), _>(err).log_and_ignore(loc!());
             },
         }
@@ -412,28 +418,40 @@ impl WprsServerState {
     }
 
     pub(crate) fn flush_ready_deferred_sync_ancestors(&mut self) {
-        if self.deferred_sync_ancestors.is_empty() || !self.serializer.other_end_connected() {
+        let Some(session) = self.active_session() else {
+            return;
+        };
+        let candidates: Vec<WlSurfaceId> = session
+            .surfaces
+            .iter()
+            .filter_map(|(&id, s)| s.deferred_sync_ancestor.then_some(id))
+            .collect();
+        if candidates.is_empty() {
             return;
         }
-        let candidates: Vec<WlSurfaceId> = self.deferred_sync_ancestors.iter().copied().collect();
         for ancestor_id in candidates {
-            if self.frame_backpressure.is_deferred(ancestor_id) {
+            if self
+                .session_ref()
+                .frame_backpressure
+                .is_deferred(ancestor_id)
+            {
                 continue;
             }
             let Ok((_, _, ancestor)) = self.object_client_surface_from_id(&ancestor_id) else {
-                self.deferred_sync_ancestors.remove(&ancestor_id);
+                self.session_mut().clear_deferred_sync_ancestor(ancestor_id);
                 continue;
             };
             if !ancestor.is_alive() {
-                self.deferred_sync_ancestors.remove(&ancestor_id);
+                self.session_mut().clear_deferred_sync_ancestor(ancestor_id);
                 continue;
             }
-            if has_deferred_sync_descendant(&ancestor, &self.frame_backpressure) {
+            if has_deferred_sync_descendant(&ancestor, &self.session_ref().frame_backpressure) {
                 continue;
             }
-            self.deferred_sync_ancestors.remove(&ancestor_id);
+            let session = self.session_mut();
+            session.clear_deferred_sync_ancestor(ancestor_id);
             let taken = take_dirty_sync_descendants(
-                &mut self.dirty_sync_surfaces,
+                &mut session.surfaces,
                 &ancestor,
                 &compositor::get_children,
                 &compositor::is_sync_subsurface,
@@ -461,14 +479,14 @@ impl WprsServerState {
                         surface: ancestor_id,
                         payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                     })));
-                self.committed_surfaces.insert(ancestor_id);
+                self.session_mut().mark_surface_committed(ancestor_id);
             });
         }
     }
 
     pub(crate) fn flush_deferred_surfaces(&mut self) {
-        while self.serializer.other_end_connected() && self.can_start_encode() {
-            let Some(surface_id) = self.frame_backpressure.pop_deferred() else {
+        while self.is_connected() && self.can_start_encode() {
+            let Some(surface_id) = self.session_mut().frame_backpressure.pop_deferred() else {
                 break;
             };
             self.flush_deferred_surface(surface_id);
@@ -477,7 +495,7 @@ impl WprsServerState {
     }
 
     fn handle_frame_ack(&mut self, seq: u64) -> Result<()> {
-        if !self.frame_backpressure.ack(seq) {
+        if !self.session_mut().frame_backpressure.ack(seq) {
             debug!("ignoring stale or duplicate FrameAck({seq})");
             return Ok(());
         }
@@ -492,14 +510,15 @@ impl WprsServerState {
         Ok(())
     }
 
-    fn cleanup_disconnected_session(&mut self) {
-        self.active_conn_id = None;
-        self.heartbeat.on_disconnected();
-        self.reset_dnd_state();
-        self.reset_input_state();
-        self.serial_map.clear();
-        self.frame_backpressure.reset();
-        self.deferred_sync_ancestors.clear();
+    fn end_session(&mut self) {
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        self.reset_dnd_state(&mut session.pressed_buttons);
+        self.reset_input_state(
+            mem::take(&mut session.pressed_keys),
+            mem::take(&mut session.pressed_buttons),
+        );
         if let Some(in_flight) = &mut self.encode_in_flight {
             in_flight.discard_shadow = true;
         }
@@ -508,19 +527,34 @@ impl WprsServerState {
             tracked.pending_buffer_delta = None;
             tracked.pending_damage = PendingDamage::None;
         });
-        self.release_unthrottled_held_frame_callbacks();
+        for (surface_id, surface_state) in session.surfaces.drain() {
+            if let Some(held) = surface_state.held_frame_callbacks {
+                self.schedule_or_fire_frame_callbacks(
+                    held.surface,
+                    surface_id,
+                    held.callbacks,
+                    held.ready_at,
+                );
+            }
+        }
+        // Dropping `session` closes `pending_receive_pipes` and discards all
+        // remaining per-session state (`surfaces`, `frame_backpressure`,
+        // `heartbeat`, `last_pointer_pos`, `serial_map`).
     }
 
     pub(crate) fn check_client_stall(&mut self, now: Instant) -> bool {
-        if !self.serializer.other_end_connected() || !self.heartbeat.is_stalled(now) {
+        let Some(session) = self.active_session() else {
+            return false;
+        };
+        if !session.heartbeat.is_stalled(now) {
             return false;
         }
         warn!(
             "wprsc connection stalled for >= {:?} without client activity; disconnecting.",
-            self.heartbeat.stall_timeout()
+            session.heartbeat.stall_timeout()
         );
         self.serializer.disconnect_active_connection();
-        self.cleanup_disconnected_session();
+        self.end_session();
         true
     }
 
@@ -631,9 +665,12 @@ impl WprsServerState {
             match event.kind {
                 PointerEventKind::Enter { serial } => {
                     debug!("pointer entered at {:?}", event.position);
-                    self.last_pointer_pos =
-                        Some((event.surface_id, (event.position.x, event.position.y)));
-                    let serial = self.serial_map.insert(serial);
+                    let serial = {
+                        let session = self.session_mut();
+                        session.last_pointer_pos =
+                            Some((event.surface_id, (event.position.x, event.position.y)));
+                        session.serial_map.insert(serial)
+                    };
                     pointer.motion(
                         self,
                         Some((surface, (0 as f64, 0 as f64).into())),
@@ -646,29 +683,34 @@ impl WprsServerState {
                 },
                 PointerEventKind::Leave { serial } => {
                     debug!("pointer left");
-                    self.last_pointer_pos = None;
-
-                    // During a proxied drag/drop, the host compositor sends
-                    // `wl_pointer.leave` and drives the session via
-                    // `wl_data_device` events instead, so keep pressed buttons
-                    // until the drag grab ends.
-                    if !self.data_device_state.is_proxy_dnd_grab_active() {
-                        let pressed_buttons: HashSet<u32> = mem::take(&mut self.pressed_buttons);
-                        for button in pressed_buttons {
-                            debug!("releasing button {}", button);
-                            pointer.button(
-                                self,
-                                &ButtonEvent {
-                                    time,
-                                    button,
-                                    serial: SERIAL_COUNTER.next_serial(),
-                                    state: ButtonState::Released,
-                                },
-                            );
+                    let pressed_buttons = {
+                        let proxy_dnd_active = self.data_device_state.is_proxy_dnd_grab_active();
+                        let session = self.session_mut();
+                        session.last_pointer_pos = None;
+                        // During a proxied drag/drop, the host compositor sends
+                        // `wl_pointer.leave` and drives the session via
+                        // `wl_data_device` events instead, so keep pressed
+                        // buttons until the drag grab ends.
+                        if proxy_dnd_active {
+                            HashSet::new()
+                        } else {
+                            mem::take(&mut session.pressed_buttons)
                         }
+                    };
+                    for button in pressed_buttons {
+                        debug!("releasing button {}", button);
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                time,
+                                button,
+                                serial: SERIAL_COUNTER.next_serial(),
+                                state: ButtonState::Released,
+                            },
+                        );
                     }
 
-                    let serial = self.serial_map.insert(serial);
+                    let serial = self.session_mut().serial_map.insert(serial);
                     pointer.motion(
                         self,
                         None,
@@ -682,20 +724,20 @@ impl WprsServerState {
                 PointerEventKind::Motion => {
                     debug!("pointer moved to {:?}", event.position);
                     let cur = (event.position.x, event.position.y);
-                    if !self.pressed_buttons.is_empty()
-                        && let Some((prev_sid, (px, py))) = self.last_pointer_pos
-                        && prev_sid == event.surface_id
                     {
-                        let dx = cur.0 - px;
-                        let dy = cur.1 - py;
-                        if dx != 0.0 || dy != 0.0 {
-                            self.pending_pointer_hints
-                                .entry(event.surface_id)
-                                .or_default()
-                                .record(cur, dx, dy);
+                        let session = self.session_mut();
+                        if !session.pressed_buttons.is_empty()
+                            && let Some((prev_sid, (px, py))) = session.last_pointer_pos
+                            && prev_sid == event.surface_id
+                        {
+                            let dx = cur.0 - px;
+                            let dy = cur.1 - py;
+                            if dx != 0.0 || dy != 0.0 {
+                                session.record_pointer_hint(event.surface_id, cur, dx, dy);
+                            }
                         }
+                        session.last_pointer_pos = Some((event.surface_id, cur));
                     }
-                    self.last_pointer_pos = Some((event.surface_id, cur));
                     pointer.motion(
                         self,
                         Some((surface, (0 as f64, 0 as f64).into())),
@@ -708,9 +750,12 @@ impl WprsServerState {
                 },
                 PointerEventKind::Press { serial, button } => {
                     debug!("button {:x} pressed at {:?}", button, event.position);
-                    self.last_pointer_pos =
-                        Some((event.surface_id, (event.position.x, event.position.y)));
-                    let serial = self.serial_map.insert(serial);
+                    let serial = {
+                        let session = self.session_mut();
+                        session.last_pointer_pos =
+                            Some((event.surface_id, (event.position.x, event.position.y)));
+                        session.serial_map.insert(serial)
+                    };
                     pointer.button(
                         self,
                         &ButtonEvent {
@@ -720,11 +765,11 @@ impl WprsServerState {
                             state: ButtonState::Pressed,
                         },
                     );
-                    self.pressed_buttons.insert(button);
+                    self.session_mut().pressed_buttons.insert(button);
                 },
                 PointerEventKind::Release { serial, button } => {
                     debug!("button {:x} released at {:?}", button, event.position);
-                    let serial = self.serial_map.insert(serial);
+                    let serial = self.session_mut().serial_map.insert(serial);
                     pointer.button(
                         self,
                         &ButtonEvent {
@@ -734,7 +779,7 @@ impl WprsServerState {
                             state: ButtonState::Released,
                         },
                     );
-                    self.pressed_buttons.remove(&button);
+                    self.session_mut().pressed_buttons.remove(&button);
                 },
                 PointerEventKind::Axis {
                     horizontal,
@@ -756,10 +801,12 @@ impl WprsServerState {
                     let dx = -axis_delta(horizontal);
                     let dy = -axis_delta(vertical);
                     if dx != 0.0 || dy != 0.0 {
-                        self.pending_pointer_hints
-                            .entry(event.surface_id)
-                            .or_default()
-                            .record((event.position.x, event.position.y), dx, dy);
+                        self.session_mut().record_pointer_hint(
+                            event.surface_id,
+                            (event.position.x, event.position.y),
+                            dx,
+                            dy,
+                        );
                     }
                     pointer.axis(
                         self,
@@ -773,17 +820,13 @@ impl WprsServerState {
         Ok(())
     }
 
-    #[instrument(
-        skip(self, keycode, state),
-        fields(keycode = "<redacted>", state = "<redacted>"),
-        level = "debug"
-    )]
-    fn set_key_state(&mut self, keycode: u32, state: KeyState, serial: Serial) -> Result<()> {
+    fn send_key_input(
+        &mut self,
+        keycode: u32,
+        state: SmithayKeyState,
+        serial: Serial,
+    ) -> Result<()> {
         let keyboard = self.seat.get_keyboard().location(loc!())?;
-
-        if args::get_log_priv_data() {
-            debug!("sending key input: code {keycode:?}, state {state:?}");
-        }
 
         fn filter(
             _: &mut WprsServerState,
@@ -796,84 +839,83 @@ impl WprsServerState {
             FilterResult::Forward
         }
 
-        // our keycode is getting offset by 8 for reasons
-        // see https://github.com/Smithay/smithay/pull/1536
+        // Our keycode is offset by 8 to match xkbcommon; see
+        // https://github.com/Smithay/smithay/pull/1536.
         let x11_keycode = keycode
             .checked_add(8)
             .context(loc!(), "keycode overflow")?
             .into();
         let time = self.start_time.elapsed().as_millis() as u32;
+        keyboard.input::<(), _>(self, x11_keycode, state, serial, time, filter);
+        Ok(())
+    }
+
+    #[instrument(
+        skip(self, keycode, state),
+        fields(keycode = "<redacted>", state = "<redacted>"),
+        level = "debug"
+    )]
+    fn set_key_state(&mut self, keycode: u32, state: KeyState, serial: Serial) -> Result<()> {
+        if args::get_log_priv_data() {
+            debug!("sending key input: code {keycode:?}, state {state:?}");
+        }
+        // Validate keycode overflow and keyboard existence before mutating
+        // `pressed_keys` so rejected inputs never leave stale entries.
+        let _ = self.seat.get_keyboard().location(loc!())?;
+        keycode.checked_add(8).context(loc!(), "keycode overflow")?;
+
         match state {
             KeyState::Pressed => {
-                if !self.pressed_keys.insert(keycode) {
+                if !self.session_mut().pressed_keys.insert(keycode) {
                     return Ok(());
                 }
-                keyboard.input::<(), _>(
-                    self,
-                    x11_keycode,
-                    SmithayKeyState::Pressed,
-                    serial,
-                    time,
-                    filter,
-                );
+                self.send_key_input(keycode, SmithayKeyState::Pressed, serial)?;
             },
             KeyState::Released => {
-                if !self.pressed_keys.remove(&keycode) {
+                if !self.session_mut().pressed_keys.remove(&keycode) {
                     return Ok(());
                 }
-                keyboard.input::<(), _>(
-                    self,
-                    x11_keycode,
-                    SmithayKeyState::Released,
-                    serial,
-                    time,
-                    filter,
-                );
+                self.send_key_input(keycode, SmithayKeyState::Released, serial)?;
             },
             KeyState::Repeated => {
-                // Map repeated to released + pressed
-                // Smithay 0.7 keystates don't support repetition
-                if self.pressed_keys.contains(&keycode) {
-                    keyboard.input::<(), _>(
-                        self,
-                        x11_keycode,
-                        SmithayKeyState::Released,
-                        serial,
-                        time,
-                        filter,
-                    );
+                // Map repeated to released + pressed since Smithay 0.7
+                // keystates do not support repetition.
+                if self.session_ref().pressed_keys.contains(&keycode) {
+                    self.send_key_input(keycode, SmithayKeyState::Released, serial)?;
                 }
-                keyboard.input::<(), _>(
-                    self,
-                    x11_keycode,
-                    SmithayKeyState::Pressed,
-                    serial,
-                    time,
-                    filter,
-                );
-                self.pressed_keys.insert(keycode);
+                self.send_key_input(keycode, SmithayKeyState::Pressed, serial)?;
+                self.session_mut().pressed_keys.insert(keycode);
             },
         }
 
+        Ok(())
+    }
+
+    fn release_pressed_keys(&mut self, pressed_keys: HashSet<u32>) -> Result<()> {
+        for keycode in pressed_keys {
+            self.send_key_input(
+                keycode,
+                SmithayKeyState::Released,
+                SERIAL_COUNTER.next_serial(),
+            )
+            .location(loc!())?;
+        }
         Ok(())
     }
 
     fn release_all_pressed_keys(&mut self) -> Result<()> {
-        let pressed: Vec<u32> = self.pressed_keys.iter().copied().collect();
-        for keycode in pressed {
-            self.set_key_state(keycode, KeyState::Released, SERIAL_COUNTER.next_serial())
-                .location(loc!())?;
-        }
-        Ok(())
+        let pressed = mem::take(&mut self.session_mut().pressed_keys);
+        self.release_pressed_keys(pressed)
     }
 
-    fn reset_input_state(&mut self) {
+    fn reset_input_state(&mut self, pressed_keys: HashSet<u32>, pressed_buttons: HashSet<u32>) {
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
         }
         self.data_device_state.set_clipboard_focus(&self.dh, None);
         primary_selection::set_primary_focus(&self.dh, &self.seat, None);
-        self.release_all_pressed_keys().log_and_ignore(loc!());
+        self.release_pressed_keys(pressed_keys)
+            .log_and_ignore(loc!());
         let seat = self.seat.clone();
         compositor_utils::sync_keyboard_modifiers(
             &seat,
@@ -885,7 +927,6 @@ impl WprsServerState {
 
         if let Some(pointer) = self.seat.get_pointer() {
             let time = self.start_time.elapsed().as_millis() as u32;
-            let pressed_buttons: HashSet<u32> = mem::take(&mut self.pressed_buttons);
             for button in pressed_buttons {
                 pointer.button(
                     self,
@@ -907,8 +948,6 @@ impl WprsServerState {
                 },
             );
             pointer.frame(self);
-        } else {
-            self.pressed_buttons.clear();
         }
     }
 
@@ -967,7 +1006,7 @@ impl WprsServerState {
                         .location(loc!())?;
                 }
 
-                let serial = self.serial_map.insert(serial);
+                let serial = self.session_mut().serial_map.insert(serial);
                 debug!("setting keyboard focus to surface {surface:?}");
                 keyboard.set_focus(self, Some(surface), serial);
                 self.data_device_state
@@ -975,7 +1014,7 @@ impl WprsServerState {
                 primary_selection::set_primary_focus(&self.dh, &self.seat, Some(client));
             },
             KeyboardEvent::Leave { serial } => {
-                let serial = self.serial_map.insert(serial);
+                let serial = self.session_mut().serial_map.insert(serial);
                 keyboard.set_focus(self, None, serial);
                 self.data_device_state.set_clipboard_focus(&self.dh, None);
                 primary_selection::set_primary_focus(&self.dh, &self.seat, None);
@@ -986,7 +1025,7 @@ impl WprsServerState {
                 raw_code,
                 state: istate,
             }) => {
-                let serial = self.serial_map.insert(serial);
+                let serial = self.session_mut().serial_map.insert(serial);
 
                 self.set_key_state(raw_code, istate, serial)
                     .location(loc!())?;
@@ -1010,7 +1049,7 @@ impl WprsServerState {
                 raw_modifiers,
                 layout_index,
             } => {
-                let serial = self.serial_map.insert(serial);
+                let serial = self.session_mut().serial_map.insert(serial);
                 let seat = self.seat.clone();
                 compositor_utils::sync_keyboard_modifiers(
                     &seat,
@@ -1260,13 +1299,11 @@ impl WprsServerState {
 
     #[instrument(skip_all, level = "debug")]
     fn handle_connect(&mut self, conn_id: u64) -> Result<()> {
-        self.active_conn_id = Some(conn_id);
-        self.heartbeat.on_connected(Instant::now());
-        self.reset_dnd_state();
-        self.reset_input_state();
-        self.serial_map.clear();
-        self.frame_backpressure.reset();
-        self.deferred_sync_ancestors.clear();
+        // End any prior session that was not explicitly torn down via
+        // `RecvType::Disconnected`, then start a fresh `ClientSession`.
+        self.end_session();
+        self.session = Some(ClientSession::new(conn_id, Instant::now()));
+
         let old_outputs: Vec<_> = self.outputs.drain().collect();
         // Clear all previous-session `output_ids` unconditionally (including IDs
         // recorded by `OutputsChanged` before `OutputEvent::New` arrived), and
@@ -1299,12 +1336,10 @@ impl WprsServerState {
         // connection so initial sync frames never exceed a reconnecting
         // client's configured budget before `Event::SetTileCacheConfig` arrives.
         self.compression_mode = CompressionMode::Lossless;
-        self.invalidate_all_shadows();
-        self.pending_pointer_hints.clear();
-        self.last_pointer_pos = None;
+        if let Some(in_flight) = &mut self.encode_in_flight {
+            in_flight.discard_shadow = true;
+        }
         self.reconfigure_tile_cache(TileCacheConfig::DISABLED);
-        self.dirty_sync_surfaces.clear();
-        self.committed_surfaces.clear();
 
         self.serializer
             .writer()
@@ -1332,8 +1367,6 @@ impl WprsServerState {
             self.send_cursor_status(&cursor_status);
         }
 
-        self.release_unthrottled_held_frame_callbacks();
-
         Ok(())
     }
 
@@ -1343,12 +1376,14 @@ impl WprsServerState {
         mime_type: String,
         fd: OwnedFd,
     ) {
-        if !self.serializer.other_end_connected() {
+        if !self.is_connected() {
             return;
         }
         let transfer_id = self.next_transfer_id;
         self.next_transfer_id += 1;
-        self.pending_receive_pipes.insert(transfer_id, fd);
+        self.session_mut()
+            .pending_receive_pipes
+            .insert(transfer_id, fd);
         self.serializer
             .writer()
             .send(SendType::Object(Request::Data(
@@ -1508,7 +1543,8 @@ impl WprsServerState {
                 };
             },
             DataEvent::TransferData(transfer_id, data) => {
-                self.pending_receive_pipes
+                self.session_mut()
+                    .pending_receive_pipes
                     .handle_chunk(transfer_id, data)
                     .location(loc!())?;
             },
@@ -1521,13 +1557,15 @@ impl WprsServerState {
     fn handle_surface_event(&mut self, surface_event: SurfaceEvent) -> Result<()> {
         let outputs = match surface_event.payload {
             SurfaceEventPayload::BufferResyncRequested => {
-                // Clear `synced_buffers` unconditionally before resolving the
-                // surface so the next application commit transmits a full frame
-                // without triggering an eager retry loop if client `/dev/shm` is full.
-                // Also reset the peer tile cache in band so any client-side cache
-                // desync self-heals on the next emitted frame.
+                // Clear the surface's synced buffer unconditionally before
+                // resolving the surface so the next application commit
+                // transmits a full frame without triggering an eager retry
+                // loop if client `/dev/shm` is full. Also reset the peer tile
+                // cache in band so any client-side cache desync self-heals on
+                // the next emitted frame.
                 self.invalidate_surface_shadow(surface_event.surface_id);
-                self.pending_pointer_hints.remove(&surface_event.surface_id);
+                self.session_mut()
+                    .clear_pending_pointer_hint(surface_event.surface_id);
                 self.reset_tile_cache_for_peer();
                 return Ok(());
             },
@@ -1600,8 +1638,8 @@ impl WprsServerState {
                 }
             },
             RecvType::Disconnected => {
-                if self.active_conn_id == Some(conn_id) {
-                    self.cleanup_disconnected_session();
+                if self.session.as_ref().is_some_and(|s| s.conn_id == conn_id) {
+                    self.end_session();
                 } else {
                     debug!("ignoring Disconnected for non-active session {conn_id}");
                 }
@@ -1612,7 +1650,12 @@ impl WprsServerState {
                     debug!("ignoring stale event from session {conn_id}");
                     return;
                 }
-                self.heartbeat.on_activity(Instant::now());
+                let session = self.session_mut();
+                assert_eq!(
+                    session.conn_id, conn_id,
+                    "active serializer connection ID diverged from ClientSession"
+                );
+                session.heartbeat.on_activity(Instant::now());
             },
         }
 

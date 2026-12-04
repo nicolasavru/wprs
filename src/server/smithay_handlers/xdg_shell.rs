@@ -64,6 +64,7 @@ use crate::serialization::xdg_shell::XdgSurfaceState;
 use crate::serialization::xdg_shell::XdgToplevelState;
 use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
+use crate::server::RemovedSessionSurface;
 use crate::server::WprsServerState;
 use crate::server::smithay_handlers::surface::get_surface_z_order;
 
@@ -124,7 +125,10 @@ impl WprsServerState {
             return;
         };
         let surface_id = WlSurfaceId::new(surface);
-        if !self.committed_surfaces.contains(&surface_id) {
+        if !self
+            .active_session()
+            .is_some_and(|session| session.is_surface_committed(surface_id))
+        {
             return;
         }
         self.serializer
@@ -200,8 +204,9 @@ impl WprsServerState {
         // `Commit` (or reconnect sync) applies it without sending a `ToplevelRequest` for an
         // unknown surface on `wprsc`.
         let surface_id = WlSurfaceId::new(surface.wl_surface());
-        let is_committed =
-            self.serializer.other_end_connected() && self.committed_surfaces.contains(&surface_id);
+        let is_committed = self
+            .active_session()
+            .is_some_and(|session| session.is_surface_committed(surface_id));
         compositor::with_states(surface.wl_surface(), |surface_data| {
             let locked_state = surface_data
                 .data_map
@@ -221,15 +226,16 @@ impl WprsServerState {
             self.send_toplevel_request(surface, payload_to_send);
         }
 
-        if !self.serializer.other_end_connected() && surface.is_initial_configure_sent() {
+        if !self.is_connected() && surface.is_initial_configure_sent() {
             self.send_detached_toplevel_configure(surface);
         }
     }
 
     fn set_decoration_mode(&mut self, surface: &WlSurface, mode: Option<DecorationMode>) -> bool {
         let surface_id = WlSurfaceId::new(surface);
-        let is_committed =
-            self.serializer.other_end_connected() && self.committed_surfaces.contains(&surface_id);
+        let is_committed = self
+            .active_session()
+            .is_some_and(|session| session.is_surface_committed(surface_id));
         let surface_order = is_committed.then(|| get_surface_z_order(surface));
         compositor::with_states(surface, |surface_data| {
             let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
@@ -263,7 +269,10 @@ impl WprsServerState {
                             payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                         })));
                     if tracked.state.buffer.is_some()
-                        && !self.frame_backpressure.is_deferred(surface_id)
+                        && !self
+                            .session_ref()
+                            .frame_backpressure
+                            .is_deferred(surface_id)
                     {
                         tracked.dirty = false;
                     }
@@ -277,11 +286,39 @@ impl WprsServerState {
     }
 
     fn send_post_commit_decoration_configure(&self, toplevel: &ToplevelSurface) {
-        if !self.serializer.other_end_connected() {
+        if !self.is_connected() {
             self.send_detached_toplevel_configure(toplevel);
         } else {
             toplevel.send_configure();
         }
+    }
+
+    fn reset_xdg_role(
+        &mut self,
+        surface: &WlSurface,
+        expected_msg: &str,
+    ) -> Option<RemovedSessionSurface> {
+        let surface_id = WlSurfaceId::new(surface);
+        self.discard_in_flight_shadow_for(surface_id);
+        let removed = self
+            .session
+            .as_mut()
+            .map(|session| session.remove_surface(surface_id));
+        compositor::with_states(surface, |surface_data| {
+            let mut tracked = surface_data
+                .data_map
+                .get::<LockedSurfaceState>()
+                .expect(expected_msg)
+                .0
+                .lock()
+                .unwrap();
+            tracked.state.role = None;
+            tracked.has_committed = false;
+            tracked.dirty = true;
+            tracked.pending_buffer_delta = None;
+            tracked.pending_damage = PendingDamage::None;
+        });
+        removed
     }
 }
 
@@ -294,7 +331,9 @@ impl XdgShellHandler for WprsServerState {
     fn new_toplevel(&mut self, toplevel: ToplevelSurface) {
         log_and_return!(self.insert_surface(toplevel.wl_surface()));
         let surface_id = WlSurfaceId::new(toplevel.wl_surface());
-        self.committed_surfaces.remove(&surface_id);
+        if let Some(session) = self.session.as_mut() {
+            session.clear_surface_committed(surface_id);
+        }
         compositor::with_states(toplevel.wl_surface(), |surface_data| {
             let tracked = &mut surface_data
                 .data_map
@@ -319,31 +358,30 @@ impl XdgShellHandler for WprsServerState {
         // If client() returns None, the surface was already destroyed and an
         // appropriate message would have been sent to the client, so we don't
         // need to worry about destroying the toplevel.
-        if toplevel.wl_surface().client().is_some() {
+        if let Some(client) = toplevel.wl_surface().client() {
             let surface_id = WlSurfaceId::new(toplevel.wl_surface());
-            self.invalidate_surface_shadow(surface_id);
-            self.pending_pointer_hints.remove(&surface_id);
-            self.dirty_sync_surfaces.remove(&surface_id);
-            self.frame_backpressure.remove_deferred(surface_id);
-            self.deferred_sync_ancestors.remove(&surface_id);
-            compositor::with_states(toplevel.wl_surface(), |surface_data| {
-                let mut tracked = surface_data
-                    .data_map
-                    .get::<LockedSurfaceState>()
-                    .expect("LockedSurfaceState inserted in new_toplevel")
-                    .0
-                    .lock()
-                    .unwrap();
-                tracked.state.role = None;
-                tracked.has_committed = false;
-                tracked.dirty = true;
-                tracked.pending_buffer_delta = None;
-                tracked.pending_damage = PendingDamage::None;
-            });
-
-            self.send_toplevel_request(&toplevel, ToplevelRequestPayload::Destroyed);
-            self.committed_surfaces.remove(&surface_id);
-            self.release_held_frame_callbacks(surface_id);
+            if let Some(removed) = self.reset_xdg_role(
+                toplevel.wl_surface(),
+                "LockedSurfaceState inserted in new_toplevel",
+            ) {
+                if removed.was_committed {
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Request::Toplevel(ToplevelRequest {
+                            client: serialization::ClientId::new(&client),
+                            surface: surface_id,
+                            payload: ToplevelRequestPayload::Destroyed,
+                        })));
+                }
+                if let Some(held) = removed.held_frame_callbacks {
+                    self.schedule_or_fire_frame_callbacks(
+                        held.surface,
+                        surface_id,
+                        held.callbacks,
+                        held.ready_at,
+                    );
+                }
+            }
         }
     }
 
@@ -351,7 +389,9 @@ impl XdgShellHandler for WprsServerState {
     fn new_popup(&mut self, popup: PopupSurface, positioner: PositionerState) {
         log_and_return!(self.insert_surface(popup.wl_surface()));
         let surface_id = WlSurfaceId::new(popup.wl_surface());
-        self.committed_surfaces.remove(&surface_id);
+        if let Some(session) = self.session.as_mut() {
+            session.clear_surface_committed(surface_id);
+        }
 
         // Uses with_states internally and with_states is not reentrant.
         let popup_state = log_and_return!(XdgPopupState::new(&popup, &positioner));
@@ -376,51 +416,41 @@ impl XdgShellHandler for WprsServerState {
         // need to worry about destroying the popup.
         if let Some(client) = popup.wl_surface().client() {
             let surface_id = WlSurfaceId::new(popup.wl_surface());
-            self.invalidate_surface_shadow(surface_id);
-            self.pending_pointer_hints.remove(&surface_id);
-            self.dirty_sync_surfaces.remove(&surface_id);
-            self.frame_backpressure.remove_deferred(surface_id);
-            self.deferred_sync_ancestors.remove(&surface_id);
-            let was_committed = self.committed_surfaces.remove(&surface_id);
-            // Uses with_states internally and with_states is not reentrant.
-            compositor::with_states(popup.wl_surface(), |surface_data| {
-                let mut tracked = surface_data
-                    .data_map
-                    .get::<LockedSurfaceState>()
-                    .expect("LockedSurfaceState inserted in new_popup")
-                    .0
-                    .lock()
-                    .unwrap();
-                tracked.state.role = None;
-                tracked.has_committed = false;
-                tracked.dirty = true;
-                tracked.pending_buffer_delta = None;
-                tracked.pending_damage = PendingDamage::None;
-            });
-
-            if was_committed {
-                self.serializer
-                    .writer()
-                    .send(SendType::Object(Request::Popup(PopupRequest {
-                        client: serialization::ClientId::new(&client),
-                        surface: surface_id,
-                        payload: PopupRequestPayload::Destroyed,
-                    })));
+            if let Some(removed) = self.reset_xdg_role(
+                popup.wl_surface(),
+                "LockedSurfaceState inserted in new_popup",
+            ) {
+                if removed.was_committed {
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Request::Popup(PopupRequest {
+                            client: serialization::ClientId::new(&client),
+                            surface: surface_id,
+                            payload: PopupRequestPayload::Destroyed,
+                        })));
+                }
+                if let Some(held) = removed.held_frame_callbacks {
+                    self.schedule_or_fire_frame_callbacks(
+                        held.surface,
+                        surface_id,
+                        held.callbacks,
+                        held.ready_at,
+                    );
+                }
             }
-            self.release_held_frame_callbacks(surface_id);
         };
     }
 
     fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, serial: Serial) {
-        if !self.serializer.other_end_connected() {
+        let Some(session) = self.active_session() else {
             return;
-        }
+        };
         let surface_id = WlSurfaceId::new(surface.wl_surface());
-        if self.committed_surfaces.contains(&surface_id) {
+        if session.is_surface_committed(surface_id) {
             warn!("Ignoring popup grab request for already-committed surface {surface_id:?}.");
             return;
         }
-        let Some(host_serial) = self.serial_map.get(serial) else {
+        let Some(host_serial) = session.serial_map.get(serial) else {
             warn!("Received popup grab request with unknown serial {serial:?}.");
             return;
         };
@@ -483,7 +513,11 @@ impl XdgShellHandler for WprsServerState {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, serial: Serial) {
-        let Some(client_serial) = self.serial_map.remove(serial) else {
+        let Some(client_serial) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.serial_map.remove(serial))
+        else {
             warn!("Received move request with unknown serial {serial:?}.");
             return;
         };
@@ -503,7 +537,11 @@ impl XdgShellHandler for WprsServerState {
         serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
-        let Some(client_serial) = self.serial_map.remove(serial) else {
+        let Some(client_serial) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.serial_map.remove(serial))
+        else {
             warn!("Received resize request with unknown serial {serial:?}.");
             return;
         };
@@ -525,8 +563,9 @@ impl XdgShellHandler for WprsServerState {
 
         let surface = popup.wl_surface();
         let surface_id = WlSurfaceId::new(surface);
-        let is_committed =
-            self.serializer.other_end_connected() && self.committed_surfaces.contains(&surface_id);
+        let is_committed = self
+            .active_session()
+            .is_some_and(|session| session.is_surface_committed(surface_id));
         let xdg_positioner = XdgPositioner::new(&positioner);
         let surface_order = is_committed.then(|| get_surface_z_order(surface));
         compositor::with_states(surface, |surface_data| {
@@ -557,7 +596,10 @@ impl XdgShellHandler for WprsServerState {
                         payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                     })));
                 if tracked.state.buffer.is_some()
-                    && !self.frame_backpressure.is_deferred(surface_id)
+                    && !self
+                        .session_ref()
+                        .frame_backpressure
+                        .is_deferred(surface_id)
                 {
                     tracked.dirty = false;
                 }
@@ -578,7 +620,11 @@ impl XdgShellHandler for WprsServerState {
         serial: Serial,
         location: Point<i32, Logical>,
     ) {
-        let Some(client_serial) = self.serial_map.get(serial) else {
+        let Some(client_serial) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.serial_map.get(serial))
+        else {
             warn!("Received show_window_menu request with unknown serial {serial:?}.");
             return;
         };

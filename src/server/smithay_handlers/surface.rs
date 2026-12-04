@@ -14,7 +14,8 @@
 
 //! Compositor, surface commit, subsurface, and buffer-encoding handlers.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::mem;
 use std::time::Instant;
 
@@ -59,6 +60,7 @@ use crate::server::FrameBackpressure;
 use crate::server::InFlightEncode;
 use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
+use crate::server::SessionSurfaceState;
 use crate::server::SyncedSurfaceBuffer;
 use crate::server::WprsServerState;
 use crate::server::encode_worker::EncodeJob;
@@ -89,7 +91,7 @@ impl WprsServerState {
         synced: SyncedSurfaceBuffer,
     ) {
         let surface_id = header.surface;
-        header.frame_seq = self.frame_backpressure.allocate_seq();
+        header.frame_seq = self.session_mut().frame_backpressure.allocate_seq();
         let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
         self.serializer
             .writer()
@@ -154,14 +156,15 @@ impl WprsServerState {
             },
         }
 
-        debug_assert!(self.can_start_encode());
+        assert!(self.can_start_encode());
 
         // Remove the existing shadow buffer before reading `wl_shm` so a
         // `BadMap` or validation failure never leaves a half-updated shadow
-        // in `synced_buffers`. Consume any pending advisory pointer hint on
+        // in `session.surfaces`. Consume any pending advisory pointer hint on
         // every commit so stale hints never leak to future frames.
-        let prev_synced = self.synced_buffers.remove(&surface_state.id);
-        let pending_hint = self.pending_pointer_hints.remove(&surface_state.id);
+        let (prev_synced, pending_hint) = self
+            .session_mut()
+            .take_buffer_encode_inputs(surface_state.id);
         let compressor = self
             .compressor
             .as_mut()
@@ -283,7 +286,8 @@ impl WprsServerState {
                 if !synced.shadow.is_compressed() {
                     synced.last_active = Instant::now();
                 }
-                self.synced_buffers.insert(surface_state.id, synced);
+                self.session_mut()
+                    .set_synced_buffer(surface_state.id, synced);
                 EncodeBufferOutcome::Unchanged
             },
             Ok(Ok(SnapshotOutcome::Incremental {
@@ -344,8 +348,22 @@ impl WprsServerState {
     }
 }
 
+fn take_dirty_sync_flag(
+    surfaces: &mut HashMap<WlSurfaceId, SessionSurfaceState>,
+    surface_id: WlSurfaceId,
+) -> bool {
+    let Entry::Occupied(mut entry) = surfaces.entry(surface_id) else {
+        return false;
+    };
+    let was_dirty = mem::replace(&mut entry.get_mut().dirty_sync, false);
+    if entry.get().is_empty() {
+        entry.remove();
+    }
+    was_dirty
+}
+
 pub(crate) fn take_dirty_sync_descendants<N>(
-    dirty: &mut HashSet<WlSurfaceId>,
+    surfaces: &mut HashMap<WlSurfaceId, SessionSurfaceState>,
     surface: &N,
     children: &impl Fn(&N) -> Vec<N>,
     is_sync: &impl Fn(&N) -> bool,
@@ -355,13 +373,13 @@ pub(crate) fn take_dirty_sync_descendants<N>(
     for child in children(surface) {
         let child_sync = is_sync(&child);
         let child_id = id(&child);
-        let child_was_dirty = dirty.remove(&child_id);
+        let child_was_dirty = take_dirty_sync_flag(surfaces, child_id);
         if child_was_dirty {
             taken.push(child_id);
         }
         if child_sync || child_was_dirty {
             taken.extend(take_dirty_sync_descendants(
-                dirty, &child, children, is_sync, id,
+                surfaces, &child, children, is_sync, id,
             ));
         }
     }
@@ -491,9 +509,9 @@ pub fn commit_impl(
         .0
         .lock()
         .unwrap();
-    let connected = state.serializer.other_end_connected();
+    let connected = state.is_connected();
     let surface_id = tracked.state.id;
-    let was_committed = state.committed_surfaces.contains(&surface_id);
+    let was_committed = connected && state.session_ref().is_surface_committed(surface_id);
     let was_dirty = tracked.dirty;
     let prev_without_buffer = connected.then(|| tracked.state.clone_without_buffer());
 
@@ -571,7 +589,11 @@ pub fn commit_impl(
                     Ok(Err(err)) => return Err(err).location(loc!()),
                     Err(err) => return Err(err).location(loc!()),
                 }
-            } else if !state.can_start_encode() || state.frame_backpressure.is_deferred(surface_id)
+            } else if !state.can_start_encode()
+                || state
+                    .session_ref()
+                    .frame_backpressure
+                    .is_deferred(surface_id)
             {
                 let prev_meta = match tracked.state.buffer {
                     Some(BufferAssignment::New(meta)) => Some(meta),
@@ -620,7 +642,7 @@ pub fn commit_impl(
                 surface_attributes.damage.clear();
                 tracked.has_committed = true;
                 tracked.dirty = true;
-                state.frame_backpressure.defer(surface_id);
+                state.session_mut().frame_backpressure.defer(surface_id);
                 state.hold_frame_callbacks(surface, surface_id, frame_callbacks, frame_ready_at);
                 return Ok(false);
             } else {
@@ -656,9 +678,21 @@ pub fn commit_impl(
             tracked.pending_buffer_delta = None;
             tracked.state.buffer = None;
             state.invalidate_surface_shadow(surface_id);
-            state.pending_pointer_hints.remove(&surface_id);
-            if state.frame_backpressure.remove_deferred(surface_id) {
-                state.release_held_frame_callbacks(surface_id);
+            let released = state.session.as_mut().and_then(|session| {
+                session.clear_pending_pointer_hint(surface_id);
+                session
+                    .frame_backpressure
+                    .remove_deferred(surface_id)
+                    .then(|| session.take_held_frame_callbacks(surface_id))
+                    .flatten()
+            });
+            if let Some(held) = released {
+                state.schedule_or_fire_frame_callbacks(
+                    held.surface,
+                    surface_id,
+                    held.callbacks,
+                    held.ready_at,
+                );
             }
             state.schedule_or_fire_frame_callbacks(
                 surface.clone(),
@@ -672,7 +706,12 @@ pub fn commit_impl(
         // by `cap_surface_damage`) so damage posted before a subsequent
         // same-size `NewBuffer` commit is included in its incremental row-bands.
         None => {
-            if connected && state.frame_backpressure.is_deferred(surface_id) {
+            if connected
+                && state
+                    .session_ref()
+                    .frame_backpressure
+                    .is_deferred(surface_id)
+            {
                 if !surface_attributes.damage.is_empty() {
                     if let Some(BufferAssignment::New(metadata)) = tracked.state.buffer {
                         let rects = compositor_utils::damage_to_buffer_rects(
@@ -747,7 +786,7 @@ pub fn commit_impl(
             surface,
             payload: SurfaceRequestPayload::Commit(surface_state_to_send),
         })));
-    state.committed_surfaces.insert(surface);
+    state.session_mut().mark_surface_committed(surface);
     if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
         popup_state.grab_serial = None;
     }
@@ -771,24 +810,28 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     let surface_id = WlSurfaceId::new(surface);
     // Smithay applies a desync root's effectively-sync descendants before the
     // root (and `on_commit_buffer_handler` leaves sync subsurfaces' `NewBuffer`
-    // in place): each sync descendant sends its buffer/`Commit` and marks
-    // itself in `dirty_sync_surfaces`, and the desync root drains those marks
-    // here to force `Commit(root)` so `wprsc`'s `commit_sync_children` flushes
-    // them.
+    // in place): each sync descendant sends its buffer/`Commit` and sets
+    // `dirty_sync`, and the desync root drains those marks here to force
+    // `Commit(root)` so `wprsc`'s `commit_sync_children` flushes them.
     let taken_dirty = if sync {
         Vec::new()
-    } else {
+    } else if let Some(session) = state.session.as_mut() {
         take_dirty_sync_descendants(
-            &mut state.dirty_sync_surfaces,
+            &mut session.surfaces,
             surface,
             &compositor::get_children,
             &compositor::is_sync_subsurface,
             &WlSurfaceId::new,
         )
+    } else {
+        Vec::new()
     };
     let children_dirty = !taken_dirty.is_empty();
 
-    let was_deferred_before = state.frame_backpressure.is_deferred(surface_id);
+    let was_deferred_before = state
+        .session
+        .as_ref()
+        .is_some_and(|session| session.frame_backpressure.is_deferred(surface_id));
     let res = state
         .insert_surface(surface)
         .location(loc!())
@@ -811,32 +854,43 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
         Err(err) => {
             // Restore drained descendant marks so an errored parent commit does
             // not leave already-applied sync children unflushed.
-            state.dirty_sync_surfaces.extend(taken_dirty);
+            if let Some(session) = state.session.as_mut() {
+                for id in taken_dirty {
+                    session.mark_dirty_sync(id);
+                }
+            }
             return Err(err);
         },
     };
-    if sync {
-        if sent {
-            state.dirty_sync_surfaces.insert(surface_id);
-        }
-    } else {
-        state.dirty_sync_surfaces.remove(&surface_id);
-        if state.serializer.other_end_connected()
-            && has_deferred_sync_descendant(surface, &state.frame_backpressure)
-        {
-            state.deferred_sync_ancestors.insert(surface_id);
+    if let Some(session) = state.session.as_mut() {
+        if sync {
+            if sent {
+                session.mark_dirty_sync(surface_id);
+            }
         } else {
-            state.deferred_sync_ancestors.remove(&surface_id);
+            session.clear_dirty_sync(surface_id);
+            let has_deferred_descendant = state.serializer.other_end_connected()
+                && has_deferred_sync_descendant(surface, &session.frame_backpressure);
+            if has_deferred_descendant {
+                session.mark_deferred_sync_ancestor(surface_id);
+            } else {
+                session.clear_deferred_sync_ancestor(surface_id);
+            }
         }
     }
     on_commit_buffer_handler::<WprsServerState>(surface);
-    if was_deferred_before && !state.frame_backpressure.is_deferred(surface_id) {
+    if was_deferred_before
+        && !state
+            .session
+            .as_ref()
+            .is_some_and(|session| session.frame_backpressure.is_deferred(surface_id))
+    {
         state.flush_ready_deferred_sync_ancestors();
     }
     // When no `wprsc` is connected to supply a host configure, answer the
     // initial (or post-unmap remap) xdg-shell commit directly so applications
     // receive their initial configure instead of blocking indefinitely.
-    if !state.serializer.other_end_connected() {
+    if !state.is_connected() {
         if let Some(toplevel) = state
             .xdg_shell_state
             .toplevel_surfaces()

@@ -187,7 +187,10 @@ fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack()
     }
     let seq0 = seq0.expect("frame 0 RawBuffer");
     assert_eq!(canvas, pixels);
-    assert_eq!(h.state.frame_backpressure.in_flight_count(), 1);
+    assert_eq!(
+        h.state.session_ref().frame_backpressure.in_flight_count(),
+        1
+    );
 
     // 2. Commit frame 1 with a pause gate on `"wprsd-encode"` so Phase B
     //    stays actively in flight while we exercise the main thread.
@@ -214,7 +217,10 @@ fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack()
     assert!(h.state.encode_in_flight.is_some());
     assert!(h.state.compressor.is_none());
     assert!(h.state.tile_cache.is_none());
-    assert_eq!(h.state.frame_backpressure.in_flight_count(), 2);
+    assert_eq!(
+        h.state.session_ref().frame_backpressure.in_flight_count(),
+        2
+    );
 
     // 3. While Phase B is blocked: Heartbeat, PointerFrame, KeyboardEvent,
     //    FrameAck, dormant sweep, and unsynced-surface check ALL complete
@@ -306,7 +312,10 @@ fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack()
 
     // FrameAck for seq0 frees its credit immediately without blocking.
     h.ack_frame_async(seq0);
-    assert_eq!(h.state.frame_backpressure.in_flight_count(), 1);
+    assert_eq!(
+        h.state.session_ref().frame_backpressure.in_flight_count(),
+        1
+    );
 
     // Dormant sweep skips immediately while compressor is checked out.
     assert_eq!(
@@ -324,7 +333,7 @@ fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack()
             .unwrap()
     };
     h.state.sync_surface_if_unsynced(&srv_surface);
-    assert!(!h.state.frame_backpressure.is_deferred(sid));
+    assert!(!h.state.session_ref().frame_backpressure.is_deferred(sid));
 
     // 4. Release Phase-B gate -> EncodeJobDone restores state and streams
     //    bit-exact frame 1 pixels.
@@ -333,7 +342,7 @@ fn test_wprsd_async_encode_keeps_calloop_responsive_to_input_heartbeat_and_ack()
     assert!(h.state.encode_in_flight.is_none());
     assert!(h.state.compressor.is_some());
     assert!(h.state.tile_cache.is_some());
-    assert!(h.state.synced_buffers.contains_key(&sid));
+    assert!(h.state.session_ref().has_synced_buffer(sid));
 
     let mut got_frame1 = false;
     for msg in h.drain_messages() {
@@ -444,9 +453,9 @@ fn test_wprsd_async_encode_defers_coalesces_pipelines_3_frames_and_unchanged_ski
     h.roundtrip_async();
 
     let sid_b = h.server_surface_id(&sb);
-    assert!(h.state.frame_backpressure.is_deferred(sid_b));
-    assert!(h.state.frame_backpressure.is_deferred(sid_a));
-    assert_eq!(h.state.frame_backpressure.deferred_len(), 2);
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(sid_b));
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(sid_a));
+    assert_eq!(h.state.session_ref().frame_backpressure.deferred_len(), 2);
     assert!(
         h.client_data.frame_callbacks_done.is_empty(),
         "deferred frame callbacks must stay held until flush"
@@ -459,10 +468,10 @@ fn test_wprsd_async_encode_defers_coalesces_pipelines_3_frames_and_unchanged_ski
     h.roundtrip_async();
 
     assert_eq!(
-        h.state.frame_backpressure.in_flight_count(),
+        h.state.session_ref().frame_backpressure.in_flight_count(),
         constants::MAX_IN_FLIGHT_FRAMES
     );
-    assert_eq!(h.state.frame_backpressure.deferred_len(), 0);
+    assert_eq!(h.state.session_ref().frame_backpressure.deferred_len(), 0);
     assert_eq!(h.client_data.frame_callbacks_done, vec![101, 102, 103]);
 
     let mut seqs = Vec::new();
@@ -502,11 +511,11 @@ fn test_wprsd_async_encode_defers_coalesces_pipelines_3_frames_and_unchanged_ski
     sb.damage_buffer(0, 0, 128, 128);
     sb.commit();
     h.roundtrip();
-    assert!(h.state.frame_backpressure.is_deferred(sid_b));
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(sid_b));
     assert!(h.drain_messages().is_empty());
 
     h.ack_frame(seqs.remove(0));
-    assert!(!h.state.frame_backpressure.is_deferred(sid_b));
+    assert!(!h.state.session_ref().frame_backpressure.is_deferred(sid_b));
     for msg in h.drain_messages() {
         if let SendType::RawBuffer(rb) = msg {
             let (hdr, _) =
@@ -586,7 +595,7 @@ fn test_wprsd_async_encode_mid_flight_invalidations_config_and_reconnect_lockste
     let _ = release_tx.send(());
     h.drain_pending_encode();
     assert!(
-        !h.state.synced_buffers.contains_key(&sid_a),
+        !h.state.session_ref().has_synced_buffer(sid_a),
         "attach(NULL) mid-Phase-B must discard the returned shadow"
     );
     let mut tmp_canvas = vec![0u8; pxa.len()];
@@ -634,7 +643,7 @@ fn test_wprsd_async_encode_mid_flight_invalidations_config_and_reconnect_lockste
     h.roundtrip_async();
     let _ = release_tx.send(());
     h.drain_pending_encode();
-    assert!(!h.state.synced_buffers.contains_key(&sid_b));
+    assert!(!h.state.session_ref().has_synced_buffer(sid_b));
     for msg in h.drain_messages() {
         if let SendType::RawBuffer(rb) = msg {
             let (hdr, _) =
@@ -679,7 +688,7 @@ fn test_wprsd_async_encode_mid_flight_invalidations_config_and_reconnect_lockste
     );
     let _ = release_tx.send(());
     h.drain_pending_encode();
-    assert!(!h.state.synced_buffers.contains_key(&sid_c));
+    assert!(!h.state.session_ref().has_synced_buffer(sid_c));
     assert_eq!(h.state.tile_cache.as_ref().unwrap().occupied_slots(), 0);
     for msg in h.drain_messages() {
         if let SendType::RawBuffer(rb) = msg {
@@ -794,7 +803,7 @@ fn test_wprsd_async_encode_mid_flight_invalidations_config_and_reconnect_lockste
         h.state.current_tile_cache_config(),
         TileCacheConfig::DISABLED
     );
-    assert!(h.state.frame_backpressure.is_deferred(sid_c));
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(sid_c));
 
     let _ = release_tx.send(());
     h.drain_pending_encode();
@@ -860,12 +869,12 @@ fn test_wprsd_async_encode_sync_subsurface_atomic_commit_order() {
     let pid = h.server_surface_id(&parent);
     let c1_id = h.server_surface_id(&c1);
     let c2_id = h.server_surface_id(&c2);
-    assert!(h.state.frame_backpressure.is_deferred(c2_id));
-    assert!(h.state.deferred_sync_ancestors.contains(&pid));
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(c2_id));
+    assert!(h.state.session_ref().is_deferred_sync_ancestor(pid));
 
     let _ = release_tx.send(());
     h.drain_pending_encode();
-    assert!(!h.state.deferred_sync_ancestors.contains(&pid));
+    assert!(!h.state.session_ref().is_deferred_sync_ancestor(pid));
 
     let mut tags = Vec::new();
     let mut seqs = Vec::new();
@@ -927,7 +936,12 @@ fn test_wprsd_async_encode_sync_subsurface_atomic_commit_order() {
 
     let pbuf_id = h.server_surface_id(&pbuf_surf);
     let c3_id = h.server_surface_id(&c3);
-    assert!(h.state.frame_backpressure.is_deferred(pbuf_id));
+    assert!(
+        h.state
+            .session_ref()
+            .frame_backpressure
+            .is_deferred(pbuf_id)
+    );
 
     let _ = release_tx.send(());
     h.drain_pending_encode();

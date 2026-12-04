@@ -48,6 +48,7 @@ use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::server::SessionSurfaceState;
 use crate::server::smithay_handlers::ClientState;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::smithay_handlers::take_dirty_sync_descendants;
@@ -169,7 +170,7 @@ fn test_subsurface_reparent_and_detach_wire() {
             ..
         }) if *surface == child_id && st.role.is_none()
     )));
-    assert!(!h.state.dirty_sync_surfaces.contains(&child_id));
+    assert!(!h.state.session_ref().is_dirty_sync(child_id));
 
     // Destroy old inert `sub1` and reparent the reused `child` onto `p2`
     // (default sync=true, offset (30, 40)), like Firefox reusing a tooltip
@@ -288,9 +289,21 @@ fn test_take_dirty_sync_descendants() {
     ];
 
     for &(label, initial, expected_taken, expected_remaining) in cases {
-        let mut dirty: HashSet<WlSurfaceId> = initial.iter().copied().map(WlSurfaceId).collect();
+        let mut surfaces: HashMap<WlSurfaceId, SessionSurfaceState> = initial
+            .iter()
+            .copied()
+            .map(|id| {
+                (
+                    WlSurfaceId(id),
+                    SessionSurfaceState {
+                        dirty_sync: true,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
         let mut taken = take_dirty_sync_descendants(
-            &mut dirty,
+            &mut surfaces,
             &0,
             &|n| tree.get(n).cloned().unwrap_or_default(),
             &|n| sync_nodes.contains(n),
@@ -304,8 +317,17 @@ fn test_take_dirty_sync_descendants() {
             .copied()
             .map(WlSurfaceId)
             .collect();
+        let remaining_dirty: HashSet<WlSurfaceId> = surfaces
+            .iter()
+            .filter_map(|(&id, s)| s.dirty_sync.then_some(id))
+            .collect();
         assert_eq!(taken, expected_taken, "{label}: taken");
-        assert_eq!(dirty, expected_remaining, "{label}: remaining");
+        assert_eq!(remaining_dirty, expected_remaining, "{label}: remaining");
+        assert_eq!(
+            surfaces.len(),
+            expected_remaining.len(),
+            "{label}: cleared entries must be pruned"
+        );
     }
 }
 
@@ -654,10 +676,10 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     }
     assert_eq!(in_flight_seqs.len(), constants::MAX_IN_FLIGHT_FRAMES);
     assert_eq!(
-        h.state.frame_backpressure.in_flight_count(),
+        h.state.session_ref().frame_backpressure.in_flight_count(),
         constants::MAX_IN_FLIGHT_FRAMES
     );
-    assert_eq!(h.state.frame_backpressure.deferred_len(), 0);
+    assert_eq!(h.state.session_ref().frame_backpressure.deferred_len(), 0);
     assert_eq!(s1_canvas, px1);
 
     // 2. Rapidly commit 12 more frames on S1 (with disjoint partial damage rects
@@ -697,16 +719,16 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
         "no frames or commits should be emitted while credits are exhausted"
     );
     assert_eq!(
-        h.state.frame_backpressure.in_flight_count(),
+        h.state.session_ref().frame_backpressure.in_flight_count(),
         constants::MAX_IN_FLIGHT_FRAMES
     );
-    assert_eq!(h.state.frame_backpressure.deferred_len(), 2);
+    assert_eq!(h.state.session_ref().frame_backpressure.deferred_len(), 2);
 
     // 3. Stale/unknown FrameAck is ignored and does not flush anything.
     h.ack_frame(99_999);
     assert!(h.drain_messages().is_empty());
     assert_eq!(
-        h.state.frame_backpressure.in_flight_count(),
+        h.state.session_ref().frame_backpressure.in_flight_count(),
         constants::MAX_IN_FLIGHT_FRAMES
     );
 
@@ -744,7 +766,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
         s1_canvas, px1,
         "coalesced S1 pixels must match final frame bit-for-bit"
     );
-    assert_eq!(h.state.frame_backpressure.deferred_len(), 1);
+    assert_eq!(h.state.session_ref().frame_backpressure.deferred_len(), 1);
 
     // 5. Ack 2nd credit -> S2 flushes NEXT (fair FIFO!) with exact final pixels.
     h.ack_frame(in_flight_seqs.remove(0));
@@ -766,7 +788,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
         s2_canvas, px2,
         "coalesced S2 pixels must match final frame bit-for-bit"
     );
-    assert_eq!(h.state.frame_backpressure.deferred_len(), 0);
+    assert_eq!(h.state.session_ref().frame_backpressure.deferred_len(), 0);
 
     // 6. Unmap (`attach(None)`) on a deferred surface removes it from deferred
     //    queue and immediately forwards `BufferAssignment::Removed`.
@@ -776,13 +798,13 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     s1.attach(Some(&b1), 0, 0);
     s1.commit();
     h.roundtrip();
-    assert!(h.state.frame_backpressure.is_deferred(sid1));
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(sid1));
     assert!(h.drain_messages().is_empty());
 
     s1.attach(None, 0, 0);
     s1.commit();
     h.roundtrip();
-    assert!(!h.state.frame_backpressure.is_deferred(sid1));
+    assert!(!h.state.session_ref().frame_backpressure.is_deferred(sid1));
     let reqs = h.drain_requests();
     assert!(reqs.iter().any(|r| matches!(
         r,
@@ -800,10 +822,10 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     s2.attach(Some(&b2), 0, 0);
     s2.commit();
     h.roundtrip();
-    assert!(h.state.frame_backpressure.is_deferred(sid2));
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(sid2));
     s2.destroy();
     h.roundtrip();
-    assert!(!h.state.frame_backpressure.is_deferred(sid2));
+    assert!(!h.state.session_ref().frame_backpressure.is_deferred(sid2));
     let reqs = h.drain_requests();
     assert!(reqs.iter().any(|r| matches!(
         r,
@@ -829,8 +851,8 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     h.roundtrip();
     let pid = h.server_surface_id(&parent);
     let cid = h.server_surface_id(&child);
-    assert!(h.state.frame_backpressure.is_deferred(cid));
-    assert!(h.state.deferred_sync_ancestors.contains(&pid));
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(cid));
+    assert!(h.state.session_ref().is_deferred_sync_ancestor(pid));
     h.drain_messages();
 
     h.ack_frame(in_flight_seqs.remove(0));
@@ -862,7 +884,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
         }
     }
     assert!(saw_child_buf && saw_child_commit && saw_parent_flush_commit);
-    assert!(!h.state.deferred_sync_ancestors.contains(&pid));
+    assert!(!h.state.session_ref().is_deferred_sync_ancestor(pid));
 
     // 9. Reconnect resets credits and caps initial `sync_surface_tree` across
     //    `MAX_IN_FLIGHT_FRAMES + 2` buffered toplevels.
@@ -901,10 +923,10 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
         .collect();
     assert_eq!(sync_seqs.len(), constants::MAX_IN_FLIGHT_FRAMES);
     assert_eq!(
-        h.state.frame_backpressure.in_flight_count(),
+        h.state.session_ref().frame_backpressure.in_flight_count(),
         constants::MAX_IN_FLIGHT_FRAMES
     );
-    assert_eq!(h.state.frame_backpressure.deferred_len(), 2);
+    assert_eq!(h.state.session_ref().frame_backpressure.deferred_len(), 2);
 
     // Acking two synced frames flushes the remaining 2 deferred toplevels.
     for _ in 0..2 {
@@ -920,7 +942,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
         assert_eq!(flushed_rbs.len(), 1);
         sync_seqs.extend(flushed_rbs);
     }
-    assert_eq!(h.state.frame_backpressure.deferred_len(), 0);
+    assert_eq!(h.state.session_ref().frame_backpressure.deferred_len(), 0);
 }
 
 #[test]
@@ -1262,4 +1284,225 @@ fn test_client_id_new_panics_without_client_state() {
         .insert_client(server_sock, Arc::new(NoClientState))
         .unwrap();
     let _ = WireClientId::new(&client);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::verbose_file_reads)]
+fn test_client_session_remove_surface_returns_held_callbacks_and_disconnect_resets_session() {
+    use std::fs::File;
+    use std::io::Read;
+    use std::io::Seek;
+    use std::io::Write;
+    use std::time::Instant;
+
+    use nix::fcntl::OFlag;
+    use nix::unistd;
+
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::wayland::AxisScroll;
+    use crate::serialization::wayland::DataTransferTarget;
+    use crate::serialization::wayland::KeyInner;
+    use crate::serialization::wayland::KeyState;
+    use crate::serialization::wayland::KeyboardEvent;
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+
+    let mut h = WaylandTestHarness::new(true);
+    h.state.frame_interval = Duration::ZERO;
+    let conn1 = h.conn_id.unwrap();
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let shm = h.client_data.shm.clone().unwrap();
+
+    let path = std::env::temp_dir().join(format!(
+        "wprs_session_reset_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(&[0x11; 16]).unwrap();
+    _ = std::fs::remove_file(&path);
+    let pool = shm.create_pool(file.as_fd(), 16, &h.qh, ());
+    let buf = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &h.qh, ());
+    let surface = compositor.create_surface(&h.qh, ());
+
+    // Exhaust all frame credits so the next commit defers and holds a real
+    // `WlCallback` on `surface`.
+    for i in 0..constants::MAX_IN_FLIGHT_FRAMES {
+        file.rewind().unwrap();
+        file.write_all(&[0x20 + i as u8; 16]).unwrap();
+        surface.attach(Some(&buf), 0, 0);
+        surface.commit();
+        h.roundtrip();
+    }
+    let sid = h.server_surface_id(&surface);
+    h.drain_messages();
+
+    // Deferred commit populates `held_frame_callbacks`, `frame_backpressure`,
+    // and keeps `synced_buffer` + `committed`. Also populate `pending_pointer_hint`,
+    // `last_pointer_pos`, `dirty_sync`, and `deferred_sync_ancestor`.
+    file.rewind().unwrap();
+    file.write_all(&[0x55; 16]).unwrap();
+    let _cb1 = surface.frame(&h.qh, 701);
+    surface.attach(Some(&buf), 0, 0);
+    surface.commit();
+    h.roundtrip();
+
+    h.state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerFrame(vec![
+            PointerEvent {
+                surface_id: sid,
+                position: (10.0, 15.0).into(),
+                kind: PointerEventKind::Enter { serial: 500 },
+            },
+            PointerEvent {
+                surface_id: sid,
+                position: (10.0, 15.0).into(),
+                kind: PointerEventKind::Axis {
+                    horizontal: AxisScroll {
+                        absolute: 12.0,
+                        ..Default::default()
+                    },
+                    vertical: AxisScroll::default(),
+                    source: None,
+                },
+            },
+        ])),
+    );
+    {
+        let session = h.state.session_mut();
+        session.mark_dirty_sync(sid);
+        session.mark_deferred_sync_ancestor(sid);
+    }
+
+    // 1. `ClientSession::remove_surface` atomically clears all per-surface
+    //    fields + deferred queue + matching `last_pointer_pos` and returns
+    //    the held frame callbacks for release.
+    let removed = h.state.session_mut().remove_surface(sid);
+    assert!(removed.was_committed);
+    assert!(removed.was_deferred);
+    let held = removed
+        .held_frame_callbacks
+        .expect("remove_surface must return held frame callbacks");
+    assert_eq!(held.callbacks.len(), 1);
+    assert!(!h.state.session_ref().surfaces.contains_key(&sid));
+    assert!(!h.state.session_ref().frame_backpressure.is_deferred(sid));
+    assert_eq!(h.state.session_ref().last_pointer_pos, None);
+
+    h.state
+        .schedule_or_fire_frame_callbacks(held.surface, sid, held.callbacks, held.ready_at);
+    h.roundtrip();
+    assert_eq!(h.client_data.frame_callbacks_done, vec![701]);
+    h.client_data.frame_callbacks_done.clear();
+
+    // 2. Populate every session-scoped subsystem (per-surface state, deferred
+    //    callback, pointer/keyboard state, serial map, pending receive pipe),
+    //    then disconnect -> `session` becomes `None` with zero stale state.
+    file.rewind().unwrap();
+    file.write_all(&[0x66; 16]).unwrap();
+    let _cb2 = surface.frame(&h.qh, 702);
+    surface.attach(Some(&buf), 0, 0);
+    surface.commit();
+    h.roundtrip();
+
+    h.state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerFrame(vec![
+            PointerEvent {
+                surface_id: sid,
+                position: (4.0, 8.0).into(),
+                kind: PointerEventKind::Enter { serial: 600 },
+            },
+            PointerEvent {
+                surface_id: sid,
+                position: (4.0, 8.0).into(),
+                kind: PointerEventKind::Press {
+                    serial: 601,
+                    button: 0x110,
+                },
+            },
+        ])),
+    );
+    h.state.handle_event(
+        conn1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Enter {
+            serial: 602,
+            surface_id: sid,
+            keycodes: Vec::new(),
+            keysyms: Vec::new(),
+        })),
+    );
+    h.state.handle_event(
+        conn1,
+        RecvType::Object(Event::KeyboardEvent(KeyboardEvent::Key(KeyInner {
+            serial: 603,
+            raw_code: 30,
+            state: KeyState::Pressed,
+        }))),
+    );
+    let (pipe_read, pipe_write) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    h.state.request_host_data_transfer(
+        DataTransferTarget::Selection,
+        "text/plain".to_string(),
+        pipe_write,
+    );
+    h.roundtrip();
+    let old_button_serial = h
+        .client_data
+        .last_button_serial
+        .expect("pointer button press must produce server serial");
+    assert!(!h.state.session_ref().pressed_keys.is_empty());
+    assert!(!h.state.session_ref().pressed_buttons.is_empty());
+    assert!(!h.state.session_ref().pending_receive_pipes.is_empty());
+    assert!(h.state.session_ref().frame_backpressure.is_deferred(sid));
+
+    h.disconnect_wprsc();
+    assert!(h.state.session.is_none());
+    let kbd = h.state.seat.get_keyboard().unwrap();
+    assert!(kbd.pressed_keys().is_empty());
+    assert!(kbd.current_focus().is_none());
+    assert!(
+        !h.state
+            .check_client_stall(Instant::now() + constants::STALL_TIMEOUT * 2)
+    );
+    assert_eq!(
+        h.state
+            .compress_dormant_shadows(Instant::now() + constants::DORMANT_SHADOW_IDLE_TIMEOUT * 2),
+        0
+    );
+
+    // Held frame callback was released and pending receive pipe was closed.
+    h.roundtrip();
+    assert_eq!(h.client_data.frame_callbacks_done, vec![702]);
+    let mut pipe_bytes = Vec::new();
+    File::from(pipe_read).read_to_end(&mut pipe_bytes).unwrap();
+    assert!(pipe_bytes.is_empty());
+
+    // 3. Subsequent reconnect starts with a completely fresh `ClientSession`.
+    h.connect_wprsc();
+    let session = h
+        .state
+        .session
+        .as_ref()
+        .expect("reconnect must allocate a fresh ClientSession");
+    assert!(session.conn_id > conn1);
+    assert!(session.surfaces.is_empty());
+    assert_eq!(session.frame_backpressure.in_flight_count(), 0);
+    assert_eq!(session.frame_backpressure.deferred_len(), 0);
+    assert_eq!(session.last_pointer_pos, None);
+    assert!(session.serial_map.get(old_button_serial.into()).is_none());
+    assert!(session.pressed_keys.is_empty());
+    assert!(session.pressed_buttons.is_empty());
+    assert!(session.pending_receive_pipes.is_empty());
+    assert!(!session.heartbeat.is_stalled(Instant::now()));
 }

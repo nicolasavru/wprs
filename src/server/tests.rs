@@ -15,7 +15,7 @@
 use super::*;
 
 #[test]
-fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
+fn test_frame_backpressure_credits_and_fifo_dedup() {
     let mut bp = FrameBackpressure::new(3);
     let s1 = WlSurfaceId(1);
     let s2 = WlSurfaceId(2);
@@ -54,14 +54,6 @@ fn test_frame_backpressure_credits_fifo_dedup_and_reset() {
     assert!(bp.has_credit());
     assert_eq!(bp.in_flight_count(), 2);
     assert!(!bp.ack(seq2));
-
-    // Reset clears in-flight and deferred state without reusing old seqs.
-    bp.defer(s1);
-    bp.reset();
-    assert_eq!(bp.in_flight_count(), 0);
-    assert_eq!(bp.deferred_len(), 0);
-    assert!(!bp.ack(seq1));
-    assert!(bp.allocate_seq() > seq3);
 }
 
 #[test]
@@ -91,10 +83,7 @@ fn test_pending_damage_merge_cap_and_full() {
 fn test_server_heartbeat_state() {
     let timeout = Duration::from_secs(20);
     let t0 = Instant::now();
-    let mut hb = ServerHeartbeatState::new(timeout);
-    assert!(!hb.is_stalled(t0 + timeout));
-
-    hb.on_connected(t0);
+    let mut hb = ServerHeartbeatState::new(timeout, t0);
     assert!(!hb.is_stalled(t0 + timeout - Duration::from_millis(1)));
     assert!(hb.is_stalled(t0 + timeout));
 
@@ -102,9 +91,83 @@ fn test_server_heartbeat_state() {
     hb.on_activity(t1);
     assert!(!hb.is_stalled(t0 + timeout));
     assert!(hb.is_stalled(t1 + timeout));
+}
 
-    hb.on_disconnected();
-    assert!(!hb.is_stalled(t1 + timeout + Duration::from_secs(60)));
+#[test]
+fn test_client_session_remove_surface_and_pruning() {
+    use crate::serialization::wayland::BufferFormat;
+
+    let t0 = Instant::now();
+    let mut session = ClientSession::new(7, t0);
+    let s1 = WlSurfaceId(10);
+    let s2 = WlSurfaceId(20);
+    let meta = BufferMetadata {
+        width: 4,
+        height: 4,
+        stride: 16,
+        format: BufferFormat::Xrgb8888,
+    };
+    let make_synced = || SyncedSurfaceBuffer {
+        metadata: meta,
+        shadow: ShadowBuffer::from_pixels(vec![0xAA; 64]),
+        last_active: t0,
+    };
+
+    for sid in [s1, s2] {
+        session.set_synced_buffer(sid, make_synced());
+        session.record_pointer_hint(sid, (12.0, 34.0), 3.0, -4.0);
+        session.mark_dirty_sync(sid);
+        session.mark_surface_committed(sid);
+        session.mark_deferred_sync_ancestor(sid);
+        session.frame_backpressure.defer(sid);
+    }
+    session.last_pointer_pos = Some((s1, (12.0, 34.0)));
+    assert_eq!(session.synced_buffer_count(), 2);
+
+    // Removing `s1` atomically clears all per-surface state, deferred queue
+    // membership, and matching `last_pointer_pos` without disturbing `s2`.
+    let removed = session.remove_surface(s1);
+    assert!(removed.was_committed);
+    assert!(removed.was_deferred);
+    assert!(removed.held_frame_callbacks.is_none());
+    assert!(!session.surfaces.contains_key(&s1));
+    assert!(!session.has_synced_buffer(s1));
+    assert_eq!(session.synced_buffer_count(), 1);
+    assert!(!session.has_pending_pointer_hint(s1));
+    assert!(!session.is_dirty_sync(s1));
+    assert!(!session.is_surface_committed(s1));
+    assert!(!session.is_deferred_sync_ancestor(s1));
+    assert!(!session.frame_backpressure.is_deferred(s1));
+    assert_eq!(session.last_pointer_pos, None);
+
+    // `s2` remains completely intact.
+    assert!(session.has_synced_buffer(s2));
+    assert!(session.has_pending_pointer_hint(s2));
+    assert!(session.is_dirty_sync(s2));
+    assert!(session.is_surface_committed(s2));
+    assert!(session.is_deferred_sync_ancestor(s2));
+    assert!(session.frame_backpressure.is_deferred(s2));
+
+    // Removing a non-matching surface preserves `last_pointer_pos`.
+    session.last_pointer_pos = Some((s2, (5.0, 6.0)));
+    let removed_again = session.remove_surface(s1);
+    assert!(!removed_again.was_committed);
+    assert!(!removed_again.was_deferred);
+    assert_eq!(session.last_pointer_pos, Some((s2, (5.0, 6.0))));
+
+    // Clearing every individual field prunes the empty `SessionSurfaceState`
+    // entry from `session.surfaces`.
+    let (synced, hint) = session.take_buffer_encode_inputs(s2);
+    assert!(synced.is_some());
+    assert!(hint.is_some());
+    assert_eq!(session.synced_buffer_count(), 0);
+    session.clear_dirty_sync(s2);
+    session.clear_surface_committed(s2);
+    session.clear_deferred_sync_ancestor(s2);
+    assert!(
+        !session.surfaces.contains_key(&s2),
+        "clearing all fields must prune the empty SessionSurfaceState entry"
+    );
 }
 
 #[test]
@@ -126,6 +189,13 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
         false,
         Duration::from_millis(16),
         false,
+    );
+
+    let t0 = Instant::now();
+    // With no active `ClientSession`, dormant sweep is a no-op.
+    assert_eq!(
+        state.compress_dormant_shadows(t0 + constants::DORMANT_SHADOW_IDLE_TIMEOUT),
+        0
     );
 
     let big_meta = BufferMetadata {
@@ -161,14 +231,14 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
         ShadowBuffer::from_pixels(v)
     };
 
-    let t0 = Instant::now();
     let s_noise = WlSurfaceId(1); // oldest (t0) — incompressible
     let s_old = WlSurfaceId(2); // second oldest (t0 + 1s)
     let s_mid = WlSurfaceId(3); // third oldest (t0 + 2s)
     let s_fresh = WlSurfaceId(4); // active (t0 + 25s)
     let s_tiny = WlSurfaceId(5); // tiny (< 1 MiB, oldest)
 
-    state.synced_buffers.insert(
+    let mut session = ClientSession::new(1, t0);
+    session.set_synced_buffer(
         s_noise,
         SyncedSurfaceBuffer {
             metadata: big_meta,
@@ -176,7 +246,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
             last_active: t0,
         },
     );
-    state.synced_buffers.insert(
+    session.set_synced_buffer(
         s_old,
         SyncedSurfaceBuffer {
             metadata: big_meta,
@@ -184,7 +254,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
             last_active: t0 + Duration::from_secs(1),
         },
     );
-    state.synced_buffers.insert(
+    session.set_synced_buffer(
         s_mid,
         SyncedSurfaceBuffer {
             metadata: big_meta,
@@ -192,7 +262,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
             last_active: t0 + Duration::from_secs(2),
         },
     );
-    state.synced_buffers.insert(
+    session.set_synced_buffer(
         s_fresh,
         SyncedSurfaceBuffer {
             metadata: big_meta,
@@ -200,7 +270,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
             last_active: t0 + Duration::from_secs(25),
         },
     );
-    state.synced_buffers.insert(
+    session.set_synced_buffer(
         s_tiny,
         SyncedSurfaceBuffer {
             metadata: tiny_meta,
@@ -208,6 +278,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
             last_active: t0,
         },
     );
+    state.session = Some(session);
 
     // Before idle timeout: nothing compressed.
     let t_early = t0 + constants::DORMANT_SHADOW_IDLE_TIMEOUT - Duration::from_secs(1);
@@ -219,22 +290,74 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
     // `s_fresh` is not yet idle; `s_tiny` is always skipped.
     let t1 = t0 + constants::DORMANT_SHADOW_IDLE_TIMEOUT + Duration::from_secs(5);
     assert_eq!(state.compress_dormant_shadows(t1), 1);
-    assert!(!state.synced_buffers[&s_noise].shadow.is_compressed());
     assert!(
-        !state.synced_buffers[&s_noise]
+        !state
+            .session_ref()
+            .synced_buffer(s_noise)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
+    assert!(
+        !state
+            .session_ref()
+            .synced_buffer(s_noise)
+            .unwrap()
             .shadow
             .is_dormant_compressible()
     );
-    assert!(state.synced_buffers[&s_old].shadow.is_compressed());
-    assert!(!state.synced_buffers[&s_mid].shadow.is_compressed());
-    assert!(!state.synced_buffers[&s_fresh].shadow.is_compressed());
-    assert!(!state.synced_buffers[&s_tiny].shadow.is_compressed());
+    assert!(
+        state
+            .session_ref()
+            .synced_buffer(s_old)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
+    assert!(
+        !state
+            .session_ref()
+            .synced_buffer(s_mid)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
+    assert!(
+        !state
+            .session_ref()
+            .synced_buffer(s_fresh)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
+    assert!(
+        !state
+            .session_ref()
+            .synced_buffer(s_tiny)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
 
     // Tick 2 at `t1`: `s_noise` is skipped (already marked incompressible),
     // so `s_mid` compresses cleanly.
     assert_eq!(state.compress_dormant_shadows(t1), 1);
-    assert!(state.synced_buffers[&s_mid].shadow.is_compressed());
-    assert!(!state.synced_buffers[&s_fresh].shadow.is_compressed());
+    assert!(
+        state
+            .session_ref()
+            .synced_buffer(s_mid)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
+    assert!(
+        !state
+            .session_ref()
+            .synced_buffer(s_fresh)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
 
     // Tick 3 at `t1`: no eligible surfaces left until `s_fresh` ages out.
     assert_eq!(state.compress_dormant_shadows(t1), 0);
@@ -243,6 +366,20 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
     // `s_tiny` stays raw forever.
     let t2 = t0 + Duration::from_secs(25) + constants::DORMANT_SHADOW_IDLE_TIMEOUT;
     assert_eq!(state.compress_dormant_shadows(t2), 1);
-    assert!(state.synced_buffers[&s_fresh].shadow.is_compressed());
-    assert!(!state.synced_buffers[&s_tiny].shadow.is_compressed());
+    assert!(
+        state
+            .session_ref()
+            .synced_buffer(s_fresh)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
+    assert!(
+        !state
+            .session_ref()
+            .synced_buffer(s_tiny)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
 }

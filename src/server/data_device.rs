@@ -16,6 +16,7 @@
 /// selection and transparent 1:1 proxied Wayland drag-and-drop through `wprsc`
 /// and the host compositor.
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::mem;
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
@@ -999,17 +1000,16 @@ impl WprsServerState {
         pointer.set_grab(self, ProxyDndGrab::new(start_data), serial, Focus::Clear);
     }
 
-    fn release_pressed_buttons_and_unset_dnd_grab(&mut self) {
+    fn release_dnd_grab_with_buttons(&mut self, pressed_buttons: HashSet<u32>) {
         if !self.data_device_state.proxy_dnd_grab_active {
             return;
         }
         let Some(pointer) = self.seat.get_pointer() else {
             self.data_device_state.proxy_dnd_grab_active = false;
-            self.pressed_buttons.clear();
             return;
         };
         let time = self.start_time.elapsed().as_millis() as u32;
-        for button in mem::take(&mut self.pressed_buttons) {
+        for button in pressed_buttons {
             pointer.button(
                 self,
                 &ButtonEvent {
@@ -1031,6 +1031,18 @@ impl WprsServerState {
         );
         pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
         self.data_device_state.proxy_dnd_grab_active = false;
+    }
+
+    fn release_pressed_buttons_and_unset_dnd_grab(&mut self) {
+        if !self.data_device_state.proxy_dnd_grab_active {
+            return;
+        }
+        let pressed_buttons = self
+            .session
+            .as_mut()
+            .map(|session| mem::take(&mut session.pressed_buttons))
+            .unwrap_or_default();
+        self.release_dnd_grab_with_buttons(pressed_buttons);
     }
 
     fn leave_active_incoming_dnd(&mut self) {
@@ -1145,13 +1157,13 @@ impl WprsServerState {
             return;
         };
 
-        if !self.serializer.other_end_connected() {
+        let Some(session) = self.active_session() else {
             debug!("denying drag while disconnected from wprsc");
             source.cancelled();
             return;
-        }
+        };
 
-        let Some(host_serial) = self.serial_map.get(serial) else {
+        let Some(host_serial) = session.serial_map.get(serial) else {
             warn!("denying drag with unknown serial {serial:?}");
             source.cancelled();
             return;
@@ -1225,7 +1237,7 @@ impl WprsServerState {
         // intervening `leave`.
         self.leave_active_incoming_dnd();
 
-        let serial = self.serial_map.insert(drag_enter.serial);
+        let serial = self.session_mut().serial_map.insert(drag_enter.serial);
         if !self.data_device_state.proxy_dnd_grab_active {
             let start_data = GrabStartData {
                 focus: Some((surface.clone(), (0.0, 0.0).into())),
@@ -1484,7 +1496,7 @@ impl WprsServerState {
         }
     }
 
-    pub(crate) fn reset_dnd_state(&mut self) {
+    pub(crate) fn reset_dnd_state(&mut self, pressed_buttons: &mut HashSet<u32>) {
         if let Some(active) = self.data_device_state.active_dnd_source.take()
             && source_is_alive(&active.source)
         {
@@ -1494,8 +1506,10 @@ impl WprsServerState {
         for (_, dropped) in self.data_device_state.dropped_dnd_offers.drain() {
             dropped.offer_state.lock().unwrap().active = false;
         }
-        self.release_pressed_buttons_and_unset_dnd_grab();
-        self.pending_receive_pipes.clear();
+        if self.data_device_state.proxy_dnd_grab_active {
+            let buttons = mem::take(pressed_buttons);
+            self.release_dnd_grab_with_buttons(buttons);
+        }
     }
 }
 

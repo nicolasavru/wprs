@@ -391,7 +391,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
             keysyms: Vec::new(),
         })),
     );
-    assert!(state.pressed_keys.is_empty());
+    assert!(state.session_ref().pressed_keys.is_empty());
     assert!(state.seat.get_keyboard().unwrap().pressed_keys().is_empty());
 
     // 2. Enter surf_a, verify RepeatInfo::Repeat and RepeatInfo::Disable.
@@ -534,7 +534,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
             },
         ]
     );
-    assert!(state.pressed_keys.is_empty());
+    assert!(state.session_ref().pressed_keys.is_empty());
     app.kbd_events.clear();
 
     // 5. Enter surf_b while surf_a is still focused (missed Leave) with key 59 held:
@@ -653,8 +653,8 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     );
     assert_eq!(app.pointer_button_releases, vec![0x110]);
     assert_eq!(app.pointer_leaves, vec![pid_b]);
-    assert!(state.pressed_keys.is_empty());
-    assert!(state.pressed_buttons.is_empty());
+    assert!(state.session_ref().pressed_keys.is_empty());
+    assert!(state.session_ref().pressed_buttons.is_empty());
     let kbd = state.seat.get_keyboard().unwrap();
     assert!(kbd.pressed_keys().is_empty());
     assert!(kbd.current_focus().is_none());
@@ -975,8 +975,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
         state.check_client_stall(now + crate::constants::STALL_TIMEOUT + Duration::from_secs(1))
     );
     assert!(!state.serializer.other_end_connected());
-    assert!(state.pressed_keys.is_empty());
-    assert!(state.pressed_buttons.is_empty());
+    assert!(state.session.is_none());
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     assert!(
         app.kbd_events

@@ -666,7 +666,7 @@ fn test_remote_to_remote_dnd_full_lifecycle_and_concurrent_transfer() {
         position: (10.0, 20.0).into(),
         kind: PointerEventKind::Leave { serial: 102 },
     }]));
-    assert!(h.state.pressed_buttons.contains(&0x110));
+    assert!(h.state.session_ref().pressed_buttons.contains(&0x110));
 
     // 3. Host enters destination surface -> destination gets offer + enter.
     h.send_event(Event::Data(DataEvent::DestinationEvent(
@@ -1673,7 +1673,7 @@ fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
             )));
         }
         assert_eq!(reader_thread.join().unwrap(), expected);
-        assert!(h.state.pending_receive_pipes.is_empty());
+        assert!(h.state.session_ref().pending_receive_pipes.is_empty());
     }
 
     // BrokenPipe: remote client drops its read end early; remaining chunks
@@ -1704,7 +1704,7 @@ fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
         bp_tid,
         DataToTransfer::empty_eof(),
     )));
-    assert!(h.state.pending_receive_pipes.is_empty());
+    assert!(h.state.session_ref().pending_receive_pipes.is_empty());
 
     // Disconnect mid-stream closes pending streaming pipe so remote client
     // gets EOF instead of hanging.
@@ -1729,7 +1729,7 @@ fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
     let mut got_disc = Vec::new();
     File::from(r_disc).read_to_end(&mut got_disc).unwrap();
     assert_eq!(got_disc, b"partial-before-disc");
-    assert!(h.state.pending_receive_pipes.is_empty());
+    assert!(h.state.session_ref().pending_receive_pipes.is_empty());
 
     // 2. Send side (`MimeTypeSendRequestedByDestination` -> remote client
     // writes pipe -> wprsd streams `<= 64 KiB` `DataRequest::TransferData`):

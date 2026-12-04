@@ -242,12 +242,6 @@ impl FrameBackpressure {
     pub(crate) fn deferred_len(&self) -> usize {
         self.deferred_set.len()
     }
-
-    pub(crate) fn reset(&mut self) {
-        self.in_flight.clear();
-        self.deferred_queue.clear();
-        self.deferred_set.clear();
-    }
 }
 
 pub(crate) struct HeldFrameCallbacks {
@@ -261,32 +255,23 @@ pub(crate) struct HeldFrameCallbacks {
 #[derive(Debug)]
 pub(crate) struct ServerHeartbeatState {
     stall_timeout: Duration,
-    last_client_activity: Option<Instant>,
+    last_client_activity: Instant,
 }
 
 impl ServerHeartbeatState {
-    pub(crate) fn new(stall_timeout: Duration) -> Self {
+    pub(crate) fn new(stall_timeout: Duration, connected_at: Instant) -> Self {
         Self {
             stall_timeout,
-            last_client_activity: None,
+            last_client_activity: connected_at,
         }
     }
 
-    pub(crate) fn on_connected(&mut self, now: Instant) {
-        self.last_client_activity = Some(now);
-    }
-
     pub(crate) fn on_activity(&mut self, now: Instant) {
-        self.last_client_activity = Some(now);
-    }
-
-    pub(crate) fn on_disconnected(&mut self) {
-        self.last_client_activity = None;
+        self.last_client_activity = now;
     }
 
     pub(crate) fn is_stalled(&self, now: Instant) -> bool {
-        self.last_client_activity
-            .is_some_and(|last| now.saturating_duration_since(last) >= self.stall_timeout)
+        now.saturating_duration_since(self.last_client_activity) >= self.stall_timeout
     }
 
     pub(crate) fn stall_timeout(&self) -> Duration {
@@ -301,6 +286,315 @@ pub struct SyncedSurfaceBuffer {
     pub metadata: BufferMetadata,
     pub shadow: ShadowBuffer,
     pub last_active: Instant,
+}
+
+/// Per-surface advisory logical pointer scroll/drag translation hint
+/// accumulated between Wayland commits and consumed on the next buffer encode.
+#[derive(Debug, Copy, Clone, Default)]
+pub(crate) struct PendingPointerHint {
+    pub(crate) focus_logical: Option<(f64, f64)>,
+    pub(crate) delta_logical: (f64, f64),
+}
+
+impl PendingPointerHint {
+    #[inline]
+    pub(crate) fn record(&mut self, focus: (f64, f64), dx: f64, dy: f64) {
+        if focus.0.is_finite() && focus.1.is_finite() {
+            self.focus_logical = Some(focus);
+        }
+        if dx.is_finite() {
+            self.delta_logical.0 += dx;
+        }
+        if dy.is_finite() {
+            self.delta_logical.1 += dy;
+        }
+    }
+}
+
+/// Per-surface state scoped to the active `wprsc` connection.
+#[derive(Default)]
+pub(crate) struct SessionSurfaceState {
+    /// Last synced buffer metadata and shadow pixels sent to the active client
+    /// so `commit_impl` can diff incremental updates and skip unchanged
+    /// quadrants/frames.
+    pub(crate) synced_buffer: Option<SyncedSurfaceBuffer>,
+    /// Advisory logical pointer scroll/drag hint queued between pointer events
+    /// and the next `wl_surface.commit` buffer encode.
+    pub(crate) pending_pointer_hint: Option<PendingPointerHint>,
+    /// Whether this synchronized subsurface sent a `Commit` to `wprsc` since
+    /// its desynchronized ancestor last committed, so a bufferless parent sync
+    /// commit still forwards `Commit(parent)` to flush it on `wprsc`.
+    pub(crate) dirty_sync: bool,
+    /// Whether the active `wprsc` has received at least one `Commit` under
+    /// this surface's active shell role, so pre-commit toplevel, decoration,
+    /// and reposition requests are buffered into `SurfaceState` instead of
+    /// targeting an unknown surface on `wprsc`.
+    pub(crate) committed: bool,
+    /// Frame callbacks held while this surface is deferred under backpressure.
+    pub(crate) held_frame_callbacks: Option<HeldFrameCallbacks>,
+    /// Whether this desynchronized ancestor already committed while one or
+    /// more of its effectively-synchronized descendants were deferred, so a
+    /// bufferless parent `Commit` is emitted once those descendants flush.
+    pub(crate) deferred_sync_ancestor: bool,
+}
+
+impl SessionSurfaceState {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.synced_buffer.is_none()
+            && self.pending_pointer_hint.is_none()
+            && !self.dirty_sync
+            && !self.committed
+            && self.held_frame_callbacks.is_none()
+            && !self.deferred_sync_ancestor
+    }
+}
+
+/// Summary returned by [`ClientSession::remove_surface`] when tearing down a
+/// surface or shell role.
+pub(crate) struct RemovedSessionSurface {
+    pub(crate) was_committed: bool,
+    pub(crate) was_deferred: bool,
+    pub(crate) held_frame_callbacks: Option<HeldFrameCallbacks>,
+}
+
+/// Per-connection state for the currently active `wprsc` client session.
+///
+/// Created on `RecvType::Connected` and dropped atomically on disconnect so no
+/// per-connection surface, input, backpressure, or transfer state can leak
+/// across `wprsc` reconnects.
+pub(crate) struct ClientSession {
+    pub(crate) conn_id: u64,
+    pub(crate) surfaces: HashMap<WlSurfaceId, SessionSurfaceState>,
+    pub(crate) frame_backpressure: FrameBackpressure,
+    pub(crate) heartbeat: ServerHeartbeatState,
+    /// Last pointer position in surface-local logical coordinates, used to
+    /// derive button-held drag deltas.
+    pub(crate) last_pointer_pos: Option<(WlSurfaceId, (f64, f64))>,
+    pub(crate) serial_map: SerialMap,
+    pub(crate) pressed_keys: HashSet<u32>,
+    pub(crate) pressed_buttons: HashSet<u32>,
+    pub(crate) pending_receive_pipes: PendingDataTransfers,
+}
+
+impl ClientSession {
+    pub(crate) fn new(conn_id: u64, connected_at: Instant) -> Self {
+        Self {
+            conn_id,
+            surfaces: HashMap::new(),
+            frame_backpressure: FrameBackpressure::new(constants::MAX_IN_FLIGHT_FRAMES),
+            heartbeat: ServerHeartbeatState::new(constants::STALL_TIMEOUT, connected_at),
+            last_pointer_pos: None,
+            serial_map: SerialMap::new(),
+            pressed_keys: HashSet::new(),
+            pressed_buttons: HashSet::new(),
+            pending_receive_pipes: PendingDataTransfers::new(),
+        }
+    }
+
+    fn clear_surface_field<T>(
+        &mut self,
+        surface_id: WlSurfaceId,
+        clear: impl FnOnce(&mut SessionSurfaceState) -> T,
+    ) -> Option<T> {
+        let Entry::Occupied(mut entry) = self.surfaces.entry(surface_id) else {
+            return None;
+        };
+        let value = clear(entry.get_mut());
+        if entry.get().is_empty() {
+            entry.remove();
+        }
+        Some(value)
+    }
+
+    /// Removes all session state for `surface_id` (unified surface map entry,
+    /// deferred queue membership, and matching `last_pointer_pos`) and returns
+    /// whether it was committed/deferred along with any held frame callbacks.
+    pub(crate) fn remove_surface(&mut self, surface_id: WlSurfaceId) -> RemovedSessionSurface {
+        let was_deferred = self.frame_backpressure.remove_deferred(surface_id);
+        if self
+            .last_pointer_pos
+            .is_some_and(|(sid, _)| sid == surface_id)
+        {
+            self.last_pointer_pos = None;
+        }
+        let Some(removed) = self.surfaces.remove(&surface_id) else {
+            return RemovedSessionSurface {
+                was_committed: false,
+                was_deferred,
+                held_frame_callbacks: None,
+            };
+        };
+        RemovedSessionSurface {
+            was_committed: removed.committed,
+            was_deferred,
+            held_frame_callbacks: removed.held_frame_callbacks,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_synced_buffer(&self, surface_id: WlSurfaceId) -> bool {
+        self.surfaces
+            .get(&surface_id)
+            .is_some_and(|s| s.synced_buffer.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synced_buffer(&self, surface_id: WlSurfaceId) -> Option<&SyncedSurfaceBuffer> {
+        self.surfaces
+            .get(&surface_id)
+            .and_then(|s| s.synced_buffer.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synced_buffer_count(&self) -> usize {
+        self.surfaces
+            .values()
+            .filter(|s| s.synced_buffer.is_some())
+            .count()
+    }
+
+    pub(crate) fn set_synced_buffer(
+        &mut self,
+        surface_id: WlSurfaceId,
+        synced: SyncedSurfaceBuffer,
+    ) {
+        self.surfaces.entry(surface_id).or_default().synced_buffer = Some(synced);
+    }
+
+    pub(crate) fn clear_synced_buffer(&mut self, surface_id: WlSurfaceId) {
+        self.clear_surface_field(surface_id, |s| {
+            s.synced_buffer = None;
+        });
+    }
+
+    pub(crate) fn take_buffer_encode_inputs(
+        &mut self,
+        surface_id: WlSurfaceId,
+    ) -> (Option<SyncedSurfaceBuffer>, Option<PendingPointerHint>) {
+        self.clear_surface_field(surface_id, |s| {
+            (s.synced_buffer.take(), s.pending_pointer_hint.take())
+        })
+        .unwrap_or((None, None))
+    }
+
+    pub(crate) fn record_pointer_hint(
+        &mut self,
+        surface_id: WlSurfaceId,
+        focus: (f64, f64),
+        dx: f64,
+        dy: f64,
+    ) {
+        self.surfaces
+            .entry(surface_id)
+            .or_default()
+            .pending_pointer_hint
+            .get_or_insert_default()
+            .record(focus, dx, dy);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_pointer_hint(&self, surface_id: WlSurfaceId) -> bool {
+        self.surfaces
+            .get(&surface_id)
+            .is_some_and(|s| s.pending_pointer_hint.is_some())
+    }
+
+    pub(crate) fn clear_pending_pointer_hint(&mut self, surface_id: WlSurfaceId) {
+        self.clear_surface_field(surface_id, |s| {
+            s.pending_pointer_hint = None;
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dirty_sync(&self, surface_id: WlSurfaceId) -> bool {
+        self.surfaces.get(&surface_id).is_some_and(|s| s.dirty_sync)
+    }
+
+    pub(crate) fn mark_dirty_sync(&mut self, surface_id: WlSurfaceId) {
+        self.surfaces.entry(surface_id).or_default().dirty_sync = true;
+    }
+
+    pub(crate) fn clear_dirty_sync(&mut self, surface_id: WlSurfaceId) {
+        self.clear_surface_field(surface_id, |s| {
+            s.dirty_sync = false;
+        });
+    }
+
+    #[inline]
+    pub(crate) fn is_surface_committed(&self, surface_id: WlSurfaceId) -> bool {
+        self.surfaces.get(&surface_id).is_some_and(|s| s.committed)
+    }
+
+    pub(crate) fn mark_surface_committed(&mut self, surface_id: WlSurfaceId) {
+        self.surfaces.entry(surface_id).or_default().committed = true;
+    }
+
+    pub(crate) fn clear_surface_committed(&mut self, surface_id: WlSurfaceId) {
+        self.clear_surface_field(surface_id, |s| {
+            s.committed = false;
+        });
+    }
+
+    pub(crate) fn hold_frame_callbacks(
+        &mut self,
+        surface: &WlSurface,
+        surface_id: WlSurfaceId,
+        callbacks: Vec<WlCallback>,
+        ready_at: Instant,
+    ) {
+        if callbacks.is_empty() {
+            return;
+        }
+        let slot = &mut self
+            .surfaces
+            .entry(surface_id)
+            .or_default()
+            .held_frame_callbacks;
+        match slot {
+            Some(held) => {
+                held.callbacks.extend(callbacks);
+                // Keep the earliest deadline so coalesced commits do not push
+                // back the callback deadline indefinitely.
+                held.ready_at = held.ready_at.min(ready_at);
+            },
+            None => {
+                *slot = Some(HeldFrameCallbacks {
+                    surface: surface.clone(),
+                    ready_at,
+                    callbacks,
+                });
+            },
+        }
+    }
+
+    pub(crate) fn take_held_frame_callbacks(
+        &mut self,
+        surface_id: WlSurfaceId,
+    ) -> Option<HeldFrameCallbacks> {
+        self.clear_surface_field(surface_id, |s| s.held_frame_callbacks.take())
+            .flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_deferred_sync_ancestor(&self, surface_id: WlSurfaceId) -> bool {
+        self.surfaces
+            .get(&surface_id)
+            .is_some_and(|s| s.deferred_sync_ancestor)
+    }
+
+    pub(crate) fn mark_deferred_sync_ancestor(&mut self, surface_id: WlSurfaceId) {
+        self.surfaces
+            .entry(surface_id)
+            .or_default()
+            .deferred_sync_ancestor = true;
+    }
+
+    pub(crate) fn clear_deferred_sync_ancestor(&mut self, surface_id: WlSurfaceId) {
+        self.clear_surface_field(surface_id, |s| {
+            s.deferred_sync_ancestor = false;
+        });
+    }
 }
 
 /// Advises glibc to return freed `brk` heap pages (such as dropped dormant
@@ -333,13 +627,11 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
         })));
 
         state.object_map.remove(&surface_state.id);
-        state.invalidate_surface_shadow(surface_state.id);
-        state.pending_pointer_hints.remove(&surface_state.id);
-        state.dirty_sync_surfaces.remove(&surface_state.id);
-        state.committed_surfaces.remove(&surface_state.id);
-        let was_deferred = state.frame_backpressure.remove_deferred(surface_state.id);
-        state.held_frame_callbacks.remove(&surface_state.id);
-        state.deferred_sync_ancestors.remove(&surface_state.id);
+        state.discard_in_flight_shadow_for(surface_state.id);
+        let was_deferred = state
+            .session
+            .as_mut()
+            .is_some_and(|session| session.remove_surface(surface_state.id).was_deferred);
         if matches!(
             &state.cursor_status,
             Some(SmithayCursorImageStatus::Surface(cursor_surface)) if cursor_surface == surface
@@ -352,29 +644,6 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
         state.flush_ready_deferred_sync_ancestors();
     }
     state.on_dnd_surface_destroyed(surface);
-}
-
-/// Per-surface advisory logical pointer scroll/drag translation hint
-/// accumulated between Wayland commits and consumed on the next buffer encode.
-#[derive(Debug, Copy, Clone, Default)]
-pub(crate) struct PendingPointerHint {
-    pub(crate) focus_logical: Option<(f64, f64)>,
-    pub(crate) delta_logical: (f64, f64),
-}
-
-impl PendingPointerHint {
-    #[inline]
-    pub(crate) fn record(&mut self, focus: (f64, f64), dx: f64, dy: f64) {
-        if focus.0.is_finite() && focus.1.is_finite() {
-            self.focus_logical = Some(focus);
-        }
-        if dx.is_finite() {
-            self.delta_logical.0 += dx;
-        }
-        if dy.is_finite() {
-            self.delta_logical.1 += dy;
-        }
-    }
 }
 
 /// Tile-cache mutation requested while [`ServerTileCache`] is checked out to
@@ -458,42 +727,13 @@ pub struct WprsServerState {
     /// `ObjectId`, used to look up the local surface for incoming remote
     /// pointer, keyboard, and drag-and-drop events.
     pub object_map: HashMap<WlSurfaceId, ObjectId>,
-    /// Tracks the last synced buffer metadata and shadow pixels sent to the
-    /// currently connected client for each surface so `commit_impl` can diff
-    /// incremental updates and skip unchanged quadrants/frames.
-    pub synced_buffers: HashMap<WlSurfaceId, SyncedSurfaceBuffer>,
-    /// Advisory logical pointer scroll/drag hints queued per surface between
-    /// pointer events and the next `wl_surface.commit` buffer encode.
-    pub(crate) pending_pointer_hints: HashMap<WlSurfaceId, PendingPointerHint>,
-    /// Last pointer position in surface-local logical coordinates, used to
-    /// derive button-held drag deltas.
-    last_pointer_pos: Option<(WlSurfaceId, (f64, f64))>,
-    /// Tracks synchronized subsurfaces that sent a `Commit` to `wprsc` since
-    /// their desynchronized ancestor last committed, so bufferless parent sync
-    /// commits still forward `Commit(parent)` to flush them on `wprsc`.
-    pub dirty_sync_surfaces: HashSet<WlSurfaceId>,
-    /// Tracks surfaces for which the currently connected `wprsc` has received
-    /// at least one `Commit` under the surface's active shell role, so
-    /// pre-commit toplevel/decoration/reposition requests are buffered into
-    /// `SurfaceState` instead of targeting an unknown surface on `wprsc`.
-    pub committed_surfaces: HashSet<WlSurfaceId>,
-    pub(crate) active_conn_id: Option<u64>,
-    pub(crate) frame_backpressure: FrameBackpressure,
-    pub(crate) held_frame_callbacks: HashMap<WlSurfaceId, HeldFrameCallbacks>,
-    /// Desynchronized ancestors that already committed while one or more of
-    /// their effectively-synchronized descendants were deferred, so a
-    /// bufferless parent `Commit` is emitted once those descendants flush.
-    pub(crate) deferred_sync_ancestors: HashSet<WlSurfaceId>,
-    pub(crate) heartbeat: ServerHeartbeatState,
     pub cursor_status: Option<SmithayCursorImageStatus>,
     next_cursor_seq: u64,
     pub outputs: HashMap<u32, (Output, GlobalId)>,
-    serial_map: SerialMap,
-    pressed_keys: HashSet<u32>,
-    pressed_buttons: HashSet<u32>,
-
     next_transfer_id: u64,
-    pending_receive_pipes: PendingDataTransfers,
+    /// Per-connection session state for the active `wprsc` peer, or `None`
+    /// while detached.
+    pub(crate) session: Option<ClientSession>,
 }
 
 impl Drop for WprsServerState {
@@ -574,30 +814,47 @@ impl WprsServerState {
             next_encode_hook: None,
             encode_pipeline,
             object_map: HashMap::new(),
-            synced_buffers: HashMap::new(),
-            pending_pointer_hints: HashMap::new(),
-            last_pointer_pos: None,
-            dirty_sync_surfaces: HashSet::new(),
-            committed_surfaces: HashSet::new(),
-            active_conn_id: None,
-            frame_backpressure: FrameBackpressure::new(constants::MAX_IN_FLIGHT_FRAMES),
-            held_frame_callbacks: HashMap::new(),
-            deferred_sync_ancestors: HashSet::new(),
-            heartbeat: ServerHeartbeatState::new(constants::STALL_TIMEOUT),
             cursor_status: None,
             next_cursor_seq: 1,
             outputs: HashMap::new(),
-            serial_map: SerialMap::new(),
-            pressed_keys: HashSet::new(),
-            pressed_buttons: HashSet::new(),
             next_transfer_id: 1,
-            pending_receive_pipes: PendingDataTransfers::new(),
+            session: None,
         }
     }
 
     #[inline]
+    pub(crate) fn session_ref(&self) -> &ClientSession {
+        self.session
+            .as_ref()
+            .expect("active wprsc session must exist")
+    }
+
+    #[inline]
+    pub(crate) fn session_mut(&mut self) -> &mut ClientSession {
+        self.session
+            .as_mut()
+            .expect("active wprsc session must exist")
+    }
+
+    #[inline]
+    pub(crate) fn active_session(&self) -> Option<&ClientSession> {
+        self.session
+            .as_ref()
+            .filter(|_| self.serializer.other_end_connected())
+    }
+
+    #[inline]
+    pub(crate) fn is_connected(&self) -> bool {
+        self.active_session().is_some()
+    }
+
+    #[inline]
     pub(crate) fn can_start_encode(&self) -> bool {
-        self.frame_backpressure.has_credit() && self.encode_in_flight.is_none()
+        self.encode_in_flight.is_none()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.frame_backpressure.has_credit())
     }
 
     /// Returns the logical negotiated [`TileCacheConfig`], even while
@@ -607,10 +864,7 @@ impl WprsServerState {
         self.tile_cache_config
     }
 
-    /// Removes `surface_id`'s cached shadow buffer and marks any active
-    /// in-flight encode for `surface_id` to discard its returned shadow.
-    pub(crate) fn invalidate_surface_shadow(&mut self, surface_id: WlSurfaceId) {
-        self.synced_buffers.remove(&surface_id);
+    pub(crate) fn discard_in_flight_shadow_for(&mut self, surface_id: WlSurfaceId) {
         if let Some(in_flight) = &mut self.encode_in_flight
             && in_flight.surface_id == surface_id
         {
@@ -618,13 +872,13 @@ impl WprsServerState {
         }
     }
 
-    /// Clears all cached shadow buffers and marks any active in-flight encode
-    /// to discard its returned shadow.
-    pub(crate) fn invalidate_all_shadows(&mut self) {
-        self.synced_buffers.clear();
-        if let Some(in_flight) = &mut self.encode_in_flight {
-            in_flight.discard_shadow = true;
+    /// Removes `surface_id`'s cached shadow buffer and marks any active
+    /// in-flight encode for `surface_id` to discard its returned shadow.
+    pub(crate) fn invalidate_surface_shadow(&mut self, surface_id: WlSurfaceId) {
+        if let Some(session) = self.session.as_mut() {
+            session.clear_synced_buffer(surface_id);
         }
+        self.discard_in_flight_shadow_for(surface_id);
     }
 
     pub(crate) fn clear_tile_cache(&mut self) {
@@ -669,8 +923,8 @@ impl WprsServerState {
             .encode_in_flight
             .take()
             .expect("EncodeJobDone arrived without active InFlightEncode");
-        debug_assert_eq!(in_flight.surface_id, done.surface_id);
-        debug_assert_eq!(in_flight.generation, done.generation);
+        assert_eq!(in_flight.surface_id, done.surface_id);
+        assert_eq!(in_flight.generation, done.generation);
 
         self.compressor = Some(done.compressor);
         let mut tile_cache = done.tile_cache;
@@ -687,7 +941,8 @@ impl WprsServerState {
             if !done.synced.shadow.is_compressed() {
                 done.synced.last_active = Instant::now();
             }
-            self.synced_buffers.insert(done.surface_id, done.synced);
+            self.session_mut()
+                .set_synced_buffer(done.surface_id, done.synced);
         }
 
         self.release_unthrottled_held_frame_callbacks();
@@ -741,22 +996,8 @@ impl WprsServerState {
         if callbacks.is_empty() {
             return;
         }
-        match self.held_frame_callbacks.entry(surface_id) {
-            Entry::Occupied(mut entry) => {
-                let held = entry.get_mut();
-                held.callbacks.extend(callbacks);
-                // Keep the earliest deadline so coalesced commits do not push
-                // back the callback deadline indefinitely.
-                held.ready_at = held.ready_at.min(ready_at);
-            },
-            Entry::Vacant(entry) => {
-                entry.insert(HeldFrameCallbacks {
-                    surface: surface.clone(),
-                    ready_at,
-                    callbacks,
-                });
-            },
-        }
+        self.session_mut()
+            .hold_frame_callbacks(surface, surface_id, callbacks, ready_at);
     }
 
     pub(crate) fn schedule_or_fire_frame_callbacks(
@@ -779,8 +1020,9 @@ impl WprsServerState {
                 if !surface.is_alive() {
                     return TimeoutAction::Drop;
                 }
-                if state.serializer.other_end_connected()
-                    && state.frame_backpressure.is_deferred(surface_id)
+                if state
+                    .active_session()
+                    .is_some_and(|session| session.frame_backpressure.is_deferred(surface_id))
                 {
                     state.hold_frame_callbacks(
                         &surface,
@@ -797,7 +1039,11 @@ impl WprsServerState {
     }
 
     pub(crate) fn release_held_frame_callbacks(&mut self, surface_id: WlSurfaceId) {
-        if let Some(held) = self.held_frame_callbacks.remove(&surface_id) {
+        if let Some(held) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.take_held_frame_callbacks(surface_id))
+        {
             self.schedule_or_fire_frame_callbacks(
                 held.surface,
                 surface_id,
@@ -808,14 +1054,25 @@ impl WprsServerState {
     }
 
     pub(crate) fn release_unthrottled_held_frame_callbacks(&mut self) {
-        let ready_ids: Vec<WlSurfaceId> = self
-            .held_frame_callbacks
-            .keys()
-            .copied()
-            .filter(|id| !self.frame_backpressure.is_deferred(*id))
-            .collect();
-        for surface_id in ready_ids {
-            self.release_held_frame_callbacks(surface_id);
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let mut ready = Vec::new();
+        session.surfaces.retain(|&surface_id, surface_state| {
+            if !session.frame_backpressure.is_deferred(surface_id)
+                && let Some(held) = surface_state.held_frame_callbacks.take()
+            {
+                ready.push((surface_id, held));
+            }
+            !surface_state.is_empty()
+        });
+        for (surface_id, held) in ready {
+            self.schedule_or_fire_frame_callbacks(
+                held.surface,
+                surface_id,
+                held.callbacks,
+                held.ready_at,
+            );
         }
     }
 
@@ -824,14 +1081,17 @@ impl WprsServerState {
     /// compressed on this tick.
     #[instrument(skip(self), level = "debug")]
     pub(crate) fn compress_dormant_shadows(&mut self, now: Instant) -> usize {
-        if self.compressor.is_none() {
-            // Phase B currently owns `compressor`; retry on the next sweep tick.
+        let (Some(compressor), Some(session)) = (self.compressor.as_mut(), self.session.as_mut())
+        else {
+            // Either no client session is active or Phase B currently owns
+            // `compressor`; retry on the next sweep tick.
             return 0;
-        }
-        let mut candidates: Vec<(Instant, WlSurfaceId)> = self
-            .synced_buffers
+        };
+        let mut candidates: Vec<(Instant, WlSurfaceId)> = session
+            .surfaces
             .iter()
-            .filter_map(|(&id, synced)| {
+            .filter_map(|(&id, surface_state)| {
+                let synced = surface_state.synced_buffer.as_ref()?;
                 (synced.shadow.is_dormant_compressible()
                     && now.saturating_duration_since(synced.last_active)
                         >= constants::DORMANT_SHADOW_IDLE_TIMEOUT)
@@ -844,17 +1104,17 @@ impl WprsServerState {
         // Compress the oldest dormant surfaces first; break ties deterministically.
         candidates.sort_unstable_by_key(|&(last_active, id)| (last_active, id.0));
 
-        let compressor = self
-            .compressor
-            .as_mut()
-            .expect("compressor availability checked above");
         let mut attempts = 0usize;
         let mut compressed = 0usize;
         for (_, id) in candidates {
             if attempts >= constants::MAX_DORMANT_COMPRESS_PER_TICK {
                 break;
             }
-            if let Some(synced) = self.synced_buffers.get_mut(&id) {
+            if let Some(synced) = session
+                .surfaces
+                .get_mut(&id)
+                .and_then(|s| s.synced_buffer.as_mut())
+            {
                 attempts += 1;
                 if synced.shadow.compress_dormant(compressor) {
                     compressed += 1;

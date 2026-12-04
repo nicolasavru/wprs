@@ -350,7 +350,7 @@ fn test_wprsd_tile_cache_aba_resync_disconnect_and_reconnect_wire() {
     assert_eq!(canvas, frame_b);
 
     // 1. Client negotiates `DEFAULT` -> Frame A emits `reset_tile_cache = Some(DEFAULT)`.
-    let conn_id = h.state.active_conn_id.unwrap();
+    let conn_id = h.state.session_ref().conn_id;
     h.state.handle_event(
         conn_id,
         crate::serialization::RecvType::Object(crate::serialization::Event::SetTileCacheConfig(
@@ -402,7 +402,7 @@ fn test_wprsd_tile_cache_aba_resync_disconnect_and_reconnect_wire() {
     // 3. `BufferResyncRequested` resets server tile cache and sets
     //    `reset_tile_cache = Some(DEFAULT)` on the next emitted full frame
     //    (self-healing, 0 CacheHits).
-    let conn_id = h.state.active_conn_id.unwrap();
+    let conn_id = h.state.session_ref().conn_id;
     h.state.handle_event(
         conn_id,
         crate::serialization::RecvType::Object(crate::serialization::Event::Surface(
@@ -485,7 +485,7 @@ fn test_wprsd_tile_cache_aba_resync_disconnect_and_reconnect_wire() {
     assert_eq!(hits_reconn_sync, 0);
     assert_eq!(canvas, frame_a);
 
-    let conn_id2 = h.state.active_conn_id.unwrap();
+    let conn_id2 = h.state.session_ref().conn_id;
     h.state.handle_event(
         conn_id2,
         crate::serialization::RecvType::Object(crate::serialization::Event::SetTileCacheConfig(
@@ -615,24 +615,47 @@ fn test_dormant_shadow_compression_lifecycle_unchanged_wake_and_resize() {
     }
     assert!(got_initial);
     assert_eq!(canvas, frame);
-    assert!(!h.state.synced_buffers[&sid].shadow.is_compressed());
+    assert!(
+        !h.state
+            .session_ref()
+            .synced_buffer(sid)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
 
     // 2. Sweep before timeout is a no-op; sweep at timeout compresses the dormant shadow.
-    let t_active = h.state.synced_buffers[&sid].last_active;
+    let t_active = h
+        .state
+        .session_ref()
+        .synced_buffer(sid)
+        .unwrap()
+        .last_active;
     assert_eq!(
         h.state.compress_dormant_shadows(
             t_active + constants::DORMANT_SHADOW_IDLE_TIMEOUT - Duration::from_secs(1)
         ),
         0
     );
-    assert!(!h.state.synced_buffers[&sid].shadow.is_compressed());
+    assert!(
+        !h.state
+            .session_ref()
+            .synced_buffer(sid)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
 
     assert_eq!(
         h.state
             .compress_dormant_shadows(t_active + constants::DORMANT_SHADOW_IDLE_TIMEOUT),
         1
     );
-    let compressed_len = h.state.synced_buffers[&sid]
+    let compressed_len = h
+        .state
+        .session_ref()
+        .synced_buffer(sid)
+        .unwrap()
         .shadow
         .compressed_bytes()
         .expect("expected shadow to be compressed after idle timeout");
@@ -649,7 +672,12 @@ fn test_dormant_shadow_compression_lifecycle_unchanged_wake_and_resize() {
         .count();
     assert_eq!(raw_bufs, 0);
     assert!(
-        h.state.synced_buffers[&sid].shadow.is_compressed(),
+        h.state
+            .session_ref()
+            .synced_buffer(sid)
+            .unwrap()
+            .shadow
+            .is_compressed(),
         "unchanged repaint must not decompress a dormant shadow with valid quad hashes"
     );
 
@@ -678,16 +706,35 @@ fn test_dormant_shadow_compression_lifecycle_unchanged_wake_and_resize() {
     assert!(woke_hdr.incremental);
     assert_eq!(woke_hdr.tile_rects.len(), 1);
     assert_eq!(canvas, frame);
-    assert!(!h.state.synced_buffers[&sid].shadow.is_compressed());
+    assert!(
+        !h.state
+            .session_ref()
+            .synced_buffer(sid)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
 
     // 5. Re-compress and resize: full frame replaces compressed shadow cleanly without decompressing.
-    let t_woke = h.state.synced_buffers[&sid].last_active;
+    let t_woke = h
+        .state
+        .session_ref()
+        .synced_buffer(sid)
+        .unwrap()
+        .last_active;
     assert_eq!(
         h.state
             .compress_dormant_shadows(t_woke + constants::DORMANT_SHADOW_IDLE_TIMEOUT),
         1
     );
-    assert!(h.state.synced_buffers[&sid].shadow.is_compressed());
+    assert!(
+        h.state
+            .session_ref()
+            .synced_buffer(sid)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
 
     let new_w = 256usize;
     let new_h = 256usize;
@@ -717,8 +764,23 @@ fn test_dormant_shadow_compression_lifecycle_unchanged_wake_and_resize() {
     let resized_hdr = resized_hdr.expect("expected full RawBuffer on resize");
     assert!(!resized_hdr.incremental);
     assert_eq!(resized_canvas, frame[..new_len]);
-    assert!(!h.state.synced_buffers[&sid].shadow.is_compressed());
-    assert_eq!(h.state.synced_buffers[&sid].shadow.len(), new_len);
+    assert!(
+        !h.state
+            .session_ref()
+            .synced_buffer(sid)
+            .unwrap()
+            .shadow
+            .is_compressed()
+    );
+    assert_eq!(
+        h.state
+            .session_ref()
+            .synced_buffer(sid)
+            .unwrap()
+            .shadow
+            .len(),
+        new_len
+    );
 }
 
 #[test]
@@ -884,7 +946,7 @@ fn test_wprsd_pointer_translation_hint_consumed_and_2d_copy_rect_wire() {
         ])),
     );
     assert!(
-        h.state.pending_pointer_hints.contains_key(&sid),
+        h.state.session_ref().has_pending_pointer_hint(sid),
         "axis event must queue PendingPointerHint"
     );
 
@@ -897,7 +959,7 @@ fn test_wprsd_pointer_translation_hint_consumed_and_2d_copy_rect_wire() {
     h.roundtrip();
 
     assert!(
-        !h.state.pending_pointer_hints.contains_key(&sid),
+        !h.state.session_ref().has_pending_pointer_hint(sid),
         "PendingPointerHint must be consumed on commit"
     );
     let mut got_crs = Vec::new();
@@ -932,7 +994,7 @@ fn test_wprsd_pointer_translation_hint_consumed_and_2d_copy_rect_wire() {
             },
         ])),
     );
-    assert!(h.state.pending_pointer_hints.contains_key(&sid));
+    assert!(h.state.session_ref().has_pending_pointer_hint(sid));
 
     let f2 = crop_doc(132, 68);
     file.rewind().unwrap();
@@ -941,7 +1003,7 @@ fn test_wprsd_pointer_translation_hint_consumed_and_2d_copy_rect_wire() {
     surface.damage_buffer(0, 0, width as i32, height as i32);
     surface.commit();
     h.roundtrip();
-    assert!(!h.state.pending_pointer_hints.contains_key(&sid));
+    assert!(!h.state.session_ref().has_pending_pointer_hint(sid));
     let mut got_crs2 = Vec::new();
     for msg in h.drain_messages() {
         if let SendType::RawBuffer(rb) = msg {
@@ -1021,7 +1083,7 @@ fn test_wprsd_commit_truncated_shm_worker_sigbus_detaches_without_crash() {
         }
     }
     h.ack_frame(frame_seq.expect("initial valid frame sent"));
-    assert_eq!(h.state.synced_buffers.len(), 1);
+    assert_eq!(h.state.session_ref().synced_buffer_count(), 1);
     let slots_before_fault = h.state.tile_cache.as_ref().unwrap().occupied_slots();
     assert!(slots_before_fault > 0);
 
@@ -1046,12 +1108,13 @@ fn test_wprsd_commit_truncated_shm_worker_sigbus_detaches_without_crash() {
         h.state.encode_in_flight.is_none(),
         "faulted Phase A must never launch Phase B"
     );
-    assert!(
-        h.state.synced_buffers.is_empty(),
+    assert_eq!(
+        h.state.session_ref().synced_buffer_count(),
+        0,
         "faulted commit must not retain a corrupted shadow buffer"
     );
     assert_eq!(
-        h.state.frame_backpressure.in_flight_count(),
+        h.state.session_ref().frame_backpressure.in_flight_count(),
         0,
         "faulted Phase A must not allocate or leak a frame credit"
     );
@@ -1152,8 +1215,11 @@ fn test_wprsd_commit_truncated_shm_worker_sigbus_full_frame_fails_pre_send() {
     let _ = h.event_queue.dispatch_pending(&mut h.client_data);
 
     assert!(h.state.encode_in_flight.is_none());
-    assert!(h.state.synced_buffers.is_empty());
-    assert_eq!(h.state.frame_backpressure.in_flight_count(), 0);
+    assert_eq!(h.state.session_ref().synced_buffer_count(), 0);
+    assert_eq!(
+        h.state.session_ref().frame_backpressure.in_flight_count(),
+        0
+    );
     assert_eq!(h.state.tile_cache.as_ref().unwrap().occupied_slots(), 0);
     let err = h
         .conn
