@@ -141,6 +141,7 @@ pub enum Event {
     SetTileCacheConfig(TileCacheConfig),
     FrameAck { seq: u64 },
     Heartbeat { seq: u64 },
+    SessionLocked(bool),
 }
 
 const CHANNEL_SIZE: usize = 1024;
@@ -245,7 +246,8 @@ impl Serializable for Event {
             | Self::SetCompressionMode(_)
             | Self::SetTileCacheConfig(_)
             | Self::FrameAck { .. }
-            | Self::Heartbeat { .. } => OutboundPriority::Normal,
+            | Self::Heartbeat { .. }
+            | Self::SessionLocked(_) => OutboundPriority::Normal,
         }
     }
 

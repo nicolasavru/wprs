@@ -184,10 +184,13 @@ impl WprsServerState {
         if matches!(surface_state_to_send.buffer, Some(BufferAssignment::New(_))) {
             match committed_wl_buffer(surface_data) {
                 Some(wl_buffer) => {
-                    if !self.can_start_encode() {
+                    let is_paused = self.session_ref().is_surface_paused(surface);
+                    if is_paused || !self.can_start_encode() {
                         tracked.pending_damage.mark_full();
                         tracked.dirty = true;
-                        self.session_mut().frame_backpressure.defer(surface);
+                        if !is_paused {
+                            self.session_mut().frame_backpressure.defer(surface);
+                        }
                         return;
                     }
                     match self.encode_and_send_buffer(
@@ -402,7 +405,9 @@ impl WprsServerState {
                     }
                 } else {
                     session.clear_dirty_sync(surface_id);
-                    if !has_deferred_sync_descendant(&surface, &session.frame_backpressure) {
+                    if has_deferred_sync_descendant(&surface, &session.frame_backpressure) {
+                        session.mark_deferred_sync_ancestor(surface_id);
+                    } else {
                         session.clear_deferred_sync_ancestor(surface_id);
                     }
                 }
@@ -431,10 +436,11 @@ impl WprsServerState {
             return;
         }
         for ancestor_id in candidates {
-            if self
-                .session_ref()
-                .frame_backpressure
-                .is_deferred(ancestor_id)
+            if self.session_ref().is_surface_paused(ancestor_id)
+                || self
+                    .session_ref()
+                    .frame_backpressure
+                    .is_deferred(ancestor_id)
             {
                 continue;
             }
@@ -1368,7 +1374,7 @@ impl WprsServerState {
         mime_type: String,
         fd: OwnedFd,
     ) {
-        if !self.is_connected() {
+        if !self.is_connected() || self.session_ref().session_locked {
             return;
         }
         let transfer_id = self.next_transfer_id;
@@ -1522,6 +1528,10 @@ impl WprsServerState {
                 self.handle_dnd_drop(offer_id);
             },
             DataEvent::DestinationEvent(DataDestinationEvent::SelectionSet(source, metadata)) => {
+                if self.session_ref().session_locked {
+                    debug!("Ignoring SelectionSet({source:?}) while session is locked.");
+                    return Ok(());
+                }
                 match source {
                     DataSource::Selection => self
                         .data_device_state
@@ -1535,6 +1545,9 @@ impl WprsServerState {
                 };
             },
             DataEvent::TransferData(transfer_id, data) => {
+                if self.session_ref().session_locked {
+                    return Ok(());
+                }
                 self.session_mut()
                     .pending_receive_pipes
                     .handle_chunk(transfer_id, data)
@@ -1543,6 +1556,38 @@ impl WprsServerState {
         }
 
         Ok(())
+    }
+
+    fn surface_needs_resume_flush(&self, surface_id: WlSurfaceId) -> bool {
+        self.object_client_surface_from_id(&surface_id)
+            .ok()
+            .is_some_and(|(_, _, surface)| {
+                surface.is_alive()
+                    && compositor::with_states(&surface, |surface_data| {
+                        surface_data
+                            .data_map
+                            .get::<LockedSurfaceState>()
+                            .is_some_and(|locked| {
+                                let tracked = locked.0.lock().unwrap();
+                                tracked.has_committed
+                                    && tracked.dirty
+                                    && tracked.state.buffer.is_some()
+                            })
+                    })
+            })
+    }
+
+    fn resume_surface_if_unpaused(&mut self, surface_id: WlSurfaceId) -> bool {
+        if self.session_ref().is_surface_paused(surface_id) {
+            return false;
+        }
+        if self.surface_needs_resume_flush(surface_id) {
+            self.session_mut().frame_backpressure.defer(surface_id);
+            true
+        } else {
+            self.release_held_frame_callbacks(surface_id);
+            false
+        }
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -1564,30 +1609,8 @@ impl WprsServerState {
             SurfaceEventPayload::Paused(paused) => {
                 let surface_id = surface_event.surface_id;
                 let was_paused = self.session_mut().set_surface_paused(surface_id, paused);
-                if !paused && was_paused {
-                    let needs_flush = self
-                        .object_client_surface_from_id(&surface_id)
-                        .ok()
-                        .is_some_and(|(_, _, surface)| {
-                            surface.is_alive()
-                                && compositor::with_states(&surface, |surface_data| {
-                                    surface_data
-                                        .data_map
-                                        .get::<LockedSurfaceState>()
-                                        .is_some_and(|locked| {
-                                            let tracked = locked.0.lock().unwrap();
-                                            tracked.has_committed
-                                                && tracked.dirty
-                                                && tracked.state.buffer.is_some()
-                                        })
-                                })
-                        });
-                    if needs_flush {
-                        self.session_mut().frame_backpressure.defer(surface_id);
-                        self.flush_deferred_surfaces();
-                    } else {
-                        self.release_held_frame_callbacks(surface_id);
-                    }
+                if !paused && was_paused && self.resume_surface_if_unpaused(surface_id) {
+                    self.flush_deferred_surfaces();
                 }
                 return Ok(());
             },
@@ -1651,6 +1674,33 @@ impl WprsServerState {
     }
 
     #[instrument(skip(self), level = "debug")]
+    fn handle_session_locked(&mut self, locked: bool) -> Result<()> {
+        let was_locked = mem::replace(&mut self.session_mut().session_locked, locked);
+        if locked == was_locked {
+            return Ok(());
+        }
+        info!(locked, "Client session lock state changed.");
+        if locked {
+            self.session_mut().pending_receive_pipes.clear();
+            self.data_device_state
+                .clear_host_clipboard_selection(&self.dh);
+            let has_host_primary =
+                primary_selection::current_primary_selection_userdata(&self.seat).is_some();
+            if has_host_primary {
+                primary_selection::clear_primary_selection(&self.dh, &self.seat);
+            }
+        } else {
+            let mut surface_ids: Vec<WlSurfaceId> = self.object_map.keys().copied().collect();
+            surface_ids.sort_unstable_by_key(|id| id.0);
+            for surface_id in surface_ids {
+                self.resume_surface_if_unpaused(surface_id);
+            }
+            self.flush_deferred_surfaces();
+        }
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, conn_id: u64, event: RecvType<Event>) {
         match event {
             RecvType::Connected => {
@@ -1701,6 +1751,7 @@ impl WprsServerState {
             },
             RecvType::Object(Event::FrameAck { seq }) => self.handle_frame_ack(seq),
             RecvType::Object(Event::Heartbeat { seq }) => self.handle_heartbeat(seq),
+            RecvType::Object(Event::SessionLocked(locked)) => self.handle_session_locked(locked),
             RecvType::RawBuffer(_) => unreachable!(),
         }
         .log_and_ignore(loc!());

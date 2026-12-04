@@ -614,3 +614,77 @@ fn test_wprsc_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
         "disconnecting serializer must stop chunked reader thread and close pipe"
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_session_locked_rejects_transfer_clears_pipes_and_resyncs_on_unlock() {
+    let mut h = ClientDndHarness::new();
+    let dd = h.host.data_device.clone().unwrap();
+
+    // Advertise initial host clipboard and register an in-flight send pipe.
+    let offer1 = h.create_host_offer();
+    offer1.offer("text/plain".to_string());
+    dd.selection(Some(&offer1));
+    h.sync();
+    h.drain_events();
+
+    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let _in_flight_tid = h.client.selection.register_send_pipe(w_fd);
+    assert!(!h.client.selection.pending_send_pipes.is_empty());
+
+    // Locking emits `Event::SessionLocked(true)` once and closes send pipes.
+    h.client.set_session_locked(true);
+    h.client.set_session_locked(true);
+    assert_eq!(h.drain_events(), vec![Event::SessionLocked(true)]);
+    assert!(h.client.selection.pending_send_pipes.is_empty());
+    let mut buf = Vec::new();
+    assert_eq!(File::from(r_fd).read_to_end(&mut buf).unwrap(), 0);
+
+    // Direct `RequestDataTransfer` while locked immediately replies `empty_eof`
+    // without touching the host `wl_data_offer`.
+    h.client.handle_request(RecvType::Object(Request::Data(
+        DataRequest::DestinationRequest(DataDestinationRequest::RequestDataTransfer {
+            target: DataTransferTarget::Selection,
+            mime_type: "text/plain".to_string(),
+            transfer_id: 777,
+        }),
+    )));
+    h.sync();
+    assert!(
+        h.host.receive_fds.is_empty(),
+        "wprsc must not call wl_data_offer.receive while locked",
+    );
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::Data(DataEvent::TransferData(
+            777,
+            DataToTransfer::empty_eof(),
+        ))],
+    );
+
+    // Host updates clipboard while locked: stored locally, not forwarded.
+    let offer2 = h.create_host_offer();
+    offer2.offer("text/html".to_string());
+    dd.selection(Some(&offer2));
+    h.sync();
+    assert!(
+        h.drain_events().is_empty(),
+        "wprsc must suppress SelectionSet while locked",
+    );
+
+    // Unlock emits `Event::SessionLocked(false)` followed by latest MIME list.
+    h.client.set_session_locked(false);
+    h.client.set_session_locked(false);
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::SessionLocked(false),
+            Event::Data(DataEvent::DestinationEvent(
+                DataDestinationEvent::SelectionSet(
+                    DataSource::Selection,
+                    SourceMetadata::from_mime_types(vec!["text/html".to_string()]),
+                ),
+            )),
+        ],
+    );
+}

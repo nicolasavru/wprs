@@ -380,6 +380,7 @@ pub(crate) struct ClientSession {
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
     pub(crate) pending_receive_pipes: PendingDataTransfers,
+    pub(crate) session_locked: bool,
 }
 
 impl ClientSession {
@@ -394,6 +395,7 @@ impl ClientSession {
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             pending_receive_pipes: PendingDataTransfers::new(),
+            session_locked: false,
         }
     }
 
@@ -603,7 +605,7 @@ impl ClientSession {
 
     #[inline]
     pub(crate) fn is_surface_paused(&self, surface_id: WlSurfaceId) -> bool {
-        self.surfaces.get(&surface_id).is_some_and(|s| s.paused)
+        self.session_locked || self.surfaces.get(&surface_id).is_some_and(|s| s.paused)
     }
 
     pub(crate) fn set_surface_paused(&mut self, surface_id: WlSurfaceId, paused: bool) -> bool {
@@ -892,6 +894,14 @@ impl WprsServerState {
         })
     }
 
+    /// Returns whether the active `wprsc` session has reported the host screen
+    /// as locked.
+    pub fn is_session_locked(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.session_locked)
+    }
+
     pub(crate) fn discard_in_flight_shadow_for(&mut self, surface_id: WlSurfaceId) {
         if let Some(in_flight) = &mut self.encode_in_flight
             && in_flight.surface_id == surface_id
@@ -1085,6 +1095,9 @@ impl WprsServerState {
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        if session.session_locked {
+            return;
+        }
         let mut ready = Vec::new();
         session.surfaces.retain(|&surface_id, surface_state| {
             if !surface_state.paused

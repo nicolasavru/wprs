@@ -14,6 +14,8 @@
 
 //! Drag-and-drop and clipboard data-device request handlers.
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 
 use smithay_client_toolkit::data_device_manager::data_offer;
@@ -51,9 +53,9 @@ impl WprsClientState {
     pub(super) fn handle_data(&mut self, data: DataRequest) -> Result<()> {
         match data {
             DataRequest::SourceRequest(DataSourceRequest::StartDrag(start_drag)) => {
-                if self.input.pressed_buttons.is_empty() {
+                if self.is_session_locked() || self.input.pressed_buttons.is_empty() {
                     debug!(
-                        "cancelling StartDrag {} because no pointer button is pressed on host",
+                        "cancelling StartDrag {} because session is locked or no pointer button is pressed on host",
                         start_drag.source_id
                     );
                     self.send_dnd_cancelled(start_drag.source_id);
@@ -142,6 +144,10 @@ impl WprsClientState {
                 source,
                 mut source_metadata,
             )) => {
+                if self.is_session_locked() {
+                    debug!("ignoring SetSelection({source:?}) while session is locked");
+                    return Ok(());
+                }
                 match source {
                     DataSource::Selection => {
                         // TODO: support multiple seats
@@ -196,6 +202,23 @@ impl WprsClientState {
                 mime_type,
                 transfer_id,
             }) => {
+                let writer = self.serializer.writer();
+                let Some(conn_id) = writer.active_conn_id() else {
+                    return Ok(());
+                };
+                if self.is_session_locked() {
+                    debug!(
+                        "rejecting RequestDataTransfer {transfer_id} ({target:?}, {mime_type:?}) while session is locked"
+                    );
+                    writer.send_on_connection(
+                        conn_id,
+                        SendType::Object(Event::Data(DataEvent::TransferData(
+                            transfer_id,
+                            DataToTransfer::empty_eof(),
+                        ))),
+                    );
+                    return Ok(());
+                }
                 let read_pipe = match target {
                     DataTransferTarget::Primary => self
                         .selection
@@ -213,10 +236,6 @@ impl WprsClientState {
                         })
                     },
                 };
-                let writer = self.serializer.writer();
-                let Some(conn_id) = writer.active_conn_id() else {
-                    return Ok(());
-                };
                 if let Some(read_pipe) = read_pipe {
                     debug!("spawning receive thread for mime {mime_type} transfer {transfer_id}");
                     // The data source application will write to the other end
@@ -225,9 +244,20 @@ impl WprsClientState {
                     // chunks to the server until EOF (or disconnect). Always
                     // finish with `eof: true` (even empty bytes on error) so
                     // `wprsd` closes the requesting client's fd.
+                    let session_locked = Arc::clone(&self.session_locked);
                     thread::spawn(move || {
                         debug!("in receive thread for mime {mime_type} transfer {transfer_id}");
                         utils::stream_read_pipe_chunks(read_pipe, |chunk| {
+                            if session_locked.load(Ordering::Acquire) {
+                                _ = writer.send_on_connection(
+                                    conn_id,
+                                    SendType::Object(Event::Data(DataEvent::TransferData(
+                                        transfer_id,
+                                        DataToTransfer::empty_eof(),
+                                    ))),
+                                );
+                                return false;
+                            }
                             debug!("read selection chunk for transfer {transfer_id}: {chunk:?}");
                             writer.send_on_connection(
                                 conn_id,
@@ -279,6 +309,9 @@ impl WprsClientState {
                 }
             },
             DataRequest::TransferData(transfer_id, data) => {
+                if self.is_session_locked() {
+                    return Ok(());
+                }
                 self.selection
                     .pending_send_pipes
                     .handle_chunk(transfer_id, data)

@@ -182,6 +182,43 @@ fn test_client_session_remove_surface_and_pruning() {
 }
 
 #[test]
+fn test_client_session_is_surface_paused_combines_session_locked_and_surface_paused() {
+    let mut session = ClientSession::new(9, Instant::now());
+    let s_visible = WlSurfaceId(1);
+    let s_suspended = WlSurfaceId(2);
+    let s_new = WlSurfaceId(3);
+
+    assert!(!session.session_locked);
+    assert!(!session.is_surface_paused(s_visible));
+    assert!(!session.is_surface_paused(s_suspended));
+    assert!(!session.is_surface_paused(s_new));
+
+    // Per-surface pause affects only the paused surface.
+    assert!(!session.set_surface_paused(s_suspended, true));
+    assert!(!session.is_surface_paused(s_visible));
+    assert!(session.is_surface_paused(s_suspended));
+    assert!(!session.is_surface_paused(s_new));
+
+    // Session lock pauses every existing and newly created surface while
+    // preserving individual per-surface `paused` flags.
+    session.session_locked = true;
+    assert!(session.is_surface_paused(s_visible));
+    assert!(session.is_surface_paused(s_suspended));
+    assert!(session.is_surface_paused(s_new));
+
+    // Clearing a per-surface flag while locked keeps it paused until unlock.
+    assert!(session.set_surface_paused(s_suspended, false));
+    assert!(session.is_surface_paused(s_suspended));
+
+    // Re-marking `s_suspended` paused and unlocking resumes only non-suspended surfaces.
+    assert!(!session.set_surface_paused(s_suspended, true));
+    session.session_locked = false;
+    assert!(!session.is_surface_paused(s_visible));
+    assert!(session.is_surface_paused(s_suspended));
+    assert!(!session.is_surface_paused(s_new));
+}
+
+#[test]
 #[cfg_attr(miri, ignore)]
 fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible() {
     use smithay::reexports::calloop::EventLoop;

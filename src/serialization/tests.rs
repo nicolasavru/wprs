@@ -1466,3 +1466,16 @@ fn test_client_id_next_monotonic_nonzero() {
     assert!(id2.0 > id1.0);
     assert!(id3.0 > id2.0);
 }
+
+#[test]
+fn test_event_session_locked_wire_roundtrip_and_priority() {
+    for locked in [true, false] {
+        let event = Event::SessionLocked(locked);
+        assert_eq!(event.priority(), OutboundPriority::Normal);
+        assert!(!event.can_coalesce_with(&Event::SessionLocked(!locked)));
+        assert!(!event.can_coalesce_with(&Event::SessionLocked(locked)));
+        let bytes = rkyv::to_bytes::<RancorError>(&event).unwrap();
+        let decoded = rkyv::from_bytes::<Event, RancorError>(&bytes).unwrap();
+        assert_eq!(decoded, event);
+    }
+}

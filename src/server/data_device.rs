@@ -941,6 +941,15 @@ impl WprsDataDeviceState {
         self.send_clipboard_to_focused_client(dh);
     }
 
+    /// Clears the active clipboard offer if it is host-proxied, leaving any
+    /// remote-app-owned clipboard selection intact.
+    pub fn clear_host_clipboard_selection(&mut self, dh: &DisplayHandle) {
+        if matches!(self.clipboard_selection, Some(ClipboardSelection::Host(_))) {
+            self.clipboard_selection = None;
+            self.send_clipboard_to_focused_client(dh);
+        }
+    }
+
     pub fn request_client_clipboard(&self, mime_type: String, fd: OwnedFd) -> Result<()> {
         match &self.clipboard_selection {
             Some(ClipboardSelection::Client(source)) => {

@@ -40,6 +40,7 @@ use wprs::args::TileCacheL1MiB;
 use wprs::args::TileCacheL2MiB;
 use wprs::client::ClientOptions;
 use wprs::client::HeartbeatTickAction;
+use wprs::client::SessionLockMonitor;
 use wprs::client::WprsClientState;
 use wprs::constants;
 use wprs::control_server;
@@ -266,6 +267,20 @@ fn main() -> Result<()> {
         )
         .unwrap();
 
+    let (session_lock_monitor, session_lock_rx) = SessionLockMonitor::start();
+    event_loop
+        .handle()
+        .insert_source(
+            session_lock_rx,
+            move |event, _metadata, state: &mut WprsClientState| match event {
+                Event::Msg(locked) => state.set_session_locked(locked),
+                Event::Closed => {
+                    debug!("Session lock monitor channel closed.");
+                },
+            },
+        )
+        .unwrap();
+
     {
         let capabilities = state.capabilities.clone();
         control_server::start(config.control_socket, move |input: &str| {
@@ -286,6 +301,7 @@ fn main() -> Result<()> {
         .location(loc!())?;
 
     event_loop.run(None, &mut state, |_| {}).location(loc!())?;
+    drop(session_lock_monitor);
 
     if state.timed_out() {
         bail!("connection to wprsd timed out");

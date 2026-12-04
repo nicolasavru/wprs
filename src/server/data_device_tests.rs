@@ -1835,3 +1835,94 @@ fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
         "old-session clipboard chunks must not leak into new connection"
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_session_locked_clears_host_clipboard_without_clobbering_client_clipboard() {
+    let mut h = DndHarness::new(true);
+    let mut client = h.add_client();
+
+    // Focus client so it receives clipboard selection offers.
+    h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
+        serial: 1,
+        surface_id: client.surface_id,
+        keycodes: Vec::new(),
+        keysyms: Vec::new(),
+    }));
+    h.roundtrip(&mut client);
+    h.drain_requests();
+
+    // 1. Host clipboard active -> `SessionLocked(true)` clears it and drops
+    //    any pending receive pipes.
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::SelectionSet(
+            DataSource::Selection,
+            SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
+        ),
+    )));
+    h.roundtrip(&mut client);
+    assert!(client.data.last_offer.is_some());
+
+    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    h.state.session_mut().pending_receive_pipes.insert(42, w_fd);
+
+    h.send_event(Event::SessionLocked(true));
+    h.roundtrip(&mut client);
+    assert!(h.state.session_ref().pending_receive_pipes.is_empty());
+    let mut got = Vec::new();
+    assert_eq!(File::from(r_fd).read_to_end(&mut got).unwrap(), 0);
+    assert!(
+        client
+            .data
+            .events
+            .contains(&RecordedEvent::DeviceSelection(false)),
+        "Host clipboard offer must be cleared on SessionLocked(true).",
+    );
+    client.data.events.clear();
+
+    // SelectionSet arriving while locked is ignored as defense-in-depth.
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::SelectionSet(
+            DataSource::Selection,
+            SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
+        ),
+    )));
+    h.roundtrip(&mut client);
+    assert!(
+        !client
+            .data
+            .events
+            .contains(&RecordedEvent::DeviceSelection(true)),
+        "SelectionSet arriving while locked must not advertise a host offer.",
+    );
+
+    // 2. Unlock, let the remote client own the clipboard, then lock again:
+    //    the client-owned clipboard must NOT be clobbered or cancelled.
+    h.send_event(Event::SessionLocked(false));
+    h.roundtrip(&mut client);
+
+    let source = client
+        .data
+        .data_device_manager
+        .as_ref()
+        .unwrap()
+        .create_data_source(&client.qh, ());
+    source.offer("text/plain".to_string());
+    client.data_device.set_selection(Some(&source), 1);
+    h.roundtrip(&mut client);
+    client.data.events.clear();
+
+    h.send_event(Event::SessionLocked(true));
+    h.roundtrip(&mut client);
+    assert!(
+        !client.data.events.contains(&RecordedEvent::SourceCancelled),
+        "SessionLocked(true) must not cancel a remote-app-owned clipboard selection.",
+    );
+    assert!(
+        !client
+            .data
+            .events
+            .contains(&RecordedEvent::DeviceSelection(false)),
+        "Remote-app-owned clipboard offer must remain intact on SessionLocked(true).",
+    );
+}

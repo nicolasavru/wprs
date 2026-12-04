@@ -98,7 +98,6 @@ use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::KeyboardEvent;
 use crate::serialization::wayland::Output;
 use crate::serialization::wayland::OutputEvent;
-use crate::serialization::wayland::SourceMetadata;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload::OutputsChanged;
 use crate::serialization::wayland::WlSurfaceId;
@@ -480,6 +479,10 @@ impl KeyboardHandler for WprsClientState {
         raw: &[u32],
         keysyms: &[Keysym],
     ) {
+        if self.is_session_locked() {
+            self.input.sent_pressed_keys.clear();
+            return;
+        }
         let Some(&(_, surface_id)) = self.object_bimap.get_by_right(&surface.id()) else {
             // TODO: unwrap is wrong, we can enter before surface exists.
             // Currently we're just returning in that case, but should we create
@@ -538,7 +541,7 @@ impl KeyboardHandler for WprsClientState {
         serial: u32,
         event: KeyEvent,
     ) {
-        if self.is_input_stalled(Instant::now()) {
+        if self.is_session_locked() || self.is_input_stalled(Instant::now()) {
             return;
         }
         self.input.last_implicit_grab_serial = Some(serial);
@@ -571,7 +574,7 @@ impl KeyboardHandler for WprsClientState {
         serial: u32,
         event: KeyEvent,
     ) {
-        if self.is_input_stalled(Instant::now()) {
+        if self.is_session_locked() || self.is_input_stalled(Instant::now()) {
             return;
         }
         if args::get_log_priv_data() {
@@ -603,7 +606,7 @@ impl KeyboardHandler for WprsClientState {
         event: KeyEvent,
     ) {
         let was_sent = self.input.sent_pressed_keys.remove(&event.raw_code);
-        if self.is_input_stalled(Instant::now()) && !was_sent {
+        if (self.is_session_locked() || self.is_input_stalled(Instant::now())) && !was_sent {
             return;
         }
         if args::get_log_priv_data() {
@@ -661,6 +664,9 @@ impl KeyboardHandler for WprsClientState {
         raw_modifiers: RawModifiers,
         variant: u32,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(
@@ -682,7 +688,7 @@ impl PointerHandler for WprsClientState {
         _pointer: &WlPointer,
         events: &[PointerEvent],
     ) {
-        let stalled = self.is_input_stalled(Instant::now());
+        let suppress = self.is_session_locked() || self.is_input_stalled(Instant::now());
         let has_enter = events
             .iter()
             .any(|event| matches!(event.kind, PointerEventKind::Enter { .. }));
@@ -696,7 +702,7 @@ impl PointerHandler for WprsClientState {
                 PointerEventKind::Enter { serial } => {
                     self.input.last_enter_serial = serial;
                     self.apply_current_cursor_image().log_and_ignore(loc!());
-                    !stalled
+                    !suppress
                 },
                 PointerEventKind::Leave { .. } => {
                     if !self.selection.has_dnd_source() && !has_enter {
@@ -706,11 +712,11 @@ impl PointerHandler for WprsClientState {
                     if !has_enter {
                         self.input.sent_pressed_buttons.clear();
                     }
-                    !stalled || had_sent_buttons
+                    !suppress || had_sent_buttons
                 },
                 PointerEventKind::Press { button, serial, .. } => {
                     self.input.pressed_buttons.insert(button);
-                    if stalled {
+                    if suppress {
                         false
                     } else {
                         self.input.last_mouse_down_serial = Some(serial);
@@ -733,9 +739,9 @@ impl PointerHandler for WprsClientState {
                         )));
                     }
                     let was_sent = self.input.sent_pressed_buttons.remove(&button);
-                    !stalled || was_sent
+                    !suppress || was_sent
                 },
-                _ => !stalled,
+                _ => !suppress,
             };
             if forward {
                 serialized_events.push(wayland::PointerEvent::from_smithay(&surface_id, event));
@@ -776,6 +782,10 @@ impl DataDeviceHandler for WprsClientState {
         }
         // SCTK destroys any previous `drag_offer` when handling `Event::Enter`.
         self.selection.dropped_dnd_offers.clear();
+
+        if self.is_session_locked() {
+            return;
+        }
 
         let data_device = self.input.data_device_for(data_device).unwrap().data();
         let Some(drag_offer) = data_device.drag_offer() else {
@@ -825,6 +835,9 @@ impl DataDeviceHandler for WprsClientState {
         x: f64,
         y: f64,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         let Some((offer_id, _)) = &self.selection.active_dnd_offer else {
             return;
         };
@@ -848,21 +861,18 @@ impl DataDeviceHandler for WprsClientState {
     ) {
         let data_device = self.input.data_device_for(data_device).unwrap().data();
         let Some(offer) = data_device.selection_offer() else {
+            self.selection.clipboard_offer = None;
             return;
         };
         let mime_types = offer.with_mime_types(<[String]>::to_vec);
         if mime_types.iter().any(|m| m == "_wprs_marker") {
+            self.selection.clipboard_offer = None;
             return;
         }
         self.selection.clipboard_offer = Some(offer);
-        self.serializer
-            .writer()
-            .send(SendType::Object(Event::Data(DataEvent::DestinationEvent(
-                DataDestinationEvent::SelectionSet(
-                    DataSource::Selection,
-                    SourceMetadata::from_mime_types(mime_types),
-                ),
-            ))));
+        if !self.is_session_locked() {
+            self.send_selection_set(DataSource::Selection, mime_types);
+        }
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -875,6 +885,12 @@ impl DataDeviceHandler for WprsClientState {
         let Some((offer_id, mut offer)) = self.selection.active_dnd_offer.take() else {
             return;
         };
+        if self.is_session_locked() {
+            self.serializer.writer().send(SendType::Object(Event::Data(
+                DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id }),
+            )));
+            return;
+        }
         if let Some(updated) = self
             .input
             .data_device_for(data_device)
@@ -902,6 +918,9 @@ impl DataOfferHandler for WprsClientState {
         offer: &mut DragOffer,
         actions: DndAction,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         if let Some(offer_id) = self.selection.dnd_offer_id_for(offer) {
             self.serializer.writer().send(SendType::Object(Event::Data(
                 DataEvent::DestinationEvent(DataDestinationEvent::DnDSourceActions {
@@ -920,6 +939,9 @@ impl DataOfferHandler for WprsClientState {
         offer: &mut DragOffer,
         actions: DndAction,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         if let Some(offer_id) = self.selection.dnd_offer_id_for(offer) {
             self.serializer.writer().send(SendType::Object(Event::Data(
                 DataEvent::DestinationEvent(DataDestinationEvent::DnDActionSelected {
@@ -940,6 +962,9 @@ impl DataSourceHandler for WprsClientState {
         source: &WlDataSource,
         mime: Option<String>,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         if let Some(source_id) = self.selection.dnd_source_id_for(source) {
             self.serializer
                 .writer()
@@ -961,6 +986,9 @@ impl DataSourceHandler for WprsClientState {
         mime: String,
         write_pipe: WritePipe,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         let Some(target) = self.selection.transfer_target_for(source) else {
             warn!("request for unknown source");
             return;
@@ -1064,21 +1092,18 @@ impl PrimarySelectionDeviceHandler for WprsClientState {
             .unwrap()
             .data();
         let Some(offer) = primary_selection_device.selection_offer() else {
+            self.selection.primary_offer = None;
             return;
         };
         let mime_types = offer.with_mime_types(<[String]>::to_vec);
         if mime_types.iter().any(|m| m == "_wprs_marker") {
+            self.selection.primary_offer = None;
             return;
         }
         self.selection.primary_offer = Some(offer);
-        self.serializer
-            .writer()
-            .send(SendType::Object(Event::Data(DataEvent::DestinationEvent(
-                DataDestinationEvent::SelectionSet(
-                    DataSource::Primary,
-                    SourceMetadata::from_mime_types(mime_types),
-                ),
-            ))));
+        if !self.is_session_locked() {
+            self.send_selection_set(DataSource::Primary, mime_types);
+        }
     }
 }
 
@@ -1092,6 +1117,9 @@ impl PrimarySelectionSourceHandler for WprsClientState {
         mime: String,
         write_pipe: WritePipe,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         if self
             .selection
             .primary_source

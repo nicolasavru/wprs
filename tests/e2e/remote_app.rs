@@ -1214,19 +1214,23 @@ impl RemoteApp {
         source
     }
 
+    pub fn receive_data_offer(&self, offer: &WlDataOffer, mime_type: &str) -> AsyncPipeReader {
+        let (reader, write_fd) = AsyncPipeReader::pipe();
+        offer.receive(mime_type.to_string(), write_fd.as_fd());
+        drop(write_fd);
+        self.conn
+            .flush()
+            .expect("Failed to flush data offer receive.");
+        reader
+    }
+
     pub fn receive_selection_offer(&self, mime_type: &str) -> AsyncPipeReader {
         let offer = self
             .state
             .selection_offer
             .as_ref()
             .expect("Remote app has no active clipboard selection offer.");
-        let (reader, write_fd) = AsyncPipeReader::pipe();
-        offer.offer.receive(mime_type.to_string(), write_fd.as_fd());
-        drop(write_fd);
-        self.conn
-            .flush()
-            .expect("Failed to flush selection offer receive.");
-        reader
+        self.receive_data_offer(&offer.offer, mime_type)
     }
 
     pub fn accept_dnd_offer(&self, serial: u32, mime_type: &str, action: DndAction) {

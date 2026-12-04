@@ -18,6 +18,8 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -95,8 +97,12 @@ use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
+use crate::serialization::wayland::DataDestinationEvent;
+use crate::serialization::wayland::DataEvent;
+use crate::serialization::wayland::DataSource;
 use crate::serialization::wayland::DataTransferTarget;
 use crate::serialization::wayland::Region;
+use crate::serialization::wayland::SourceMetadata;
 use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
@@ -108,6 +114,7 @@ use crate::utils::PendingDataTransfers;
 
 mod decode_worker;
 pub mod server_handlers;
+pub mod session_lock;
 pub mod shm_pool;
 pub mod smithay_handlers;
 mod subsurface;
@@ -117,6 +124,7 @@ mod xdg_shell;
 
 use decode_worker::DecodePipeline;
 pub use decode_worker::DecodeResult;
+pub use session_lock::SessionLockMonitor;
 use shm_pool::ShmBuffer;
 use shm_pool::ShmSlotPool;
 use smithay_handlers::SubCompositorData;
@@ -554,6 +562,7 @@ pub struct WprsClientState {
     pub object_bimap: ObjectBimap,
 
     pub(crate) heartbeat: ClientHeartbeatState,
+    session_locked: Arc<AtomicBool>,
     timed_out: bool,
     title_prefix: String,
 
@@ -601,6 +610,7 @@ impl WprsClientState {
                 constants::STALE_INPUT_THRESHOLD,
                 constants::STALL_TIMEOUT,
             ),
+            session_locked: Arc::new(AtomicBool::new(false)),
             timed_out: false,
             title_prefix: options.title_prefix,
             decode_pipeline,
@@ -674,6 +684,51 @@ impl WprsClientState {
 
     pub(crate) fn is_input_stalled(&mut self, now: Instant) -> bool {
         self.heartbeat.is_input_stalled(now)
+    }
+
+    pub fn is_session_locked(&self) -> bool {
+        self.session_locked.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn send_selection_set(&self, source: DataSource, mime_types: Vec<String>) {
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::Data(DataEvent::DestinationEvent(
+                DataDestinationEvent::SelectionSet(
+                    source,
+                    SourceMetadata::from_mime_types(mime_types),
+                ),
+            ))));
+    }
+
+    /// Updates host lock-screen state, notifying `wprsd` and immediately
+    /// cutting off clipboard/input exposure while locked.
+    pub fn set_session_locked(&mut self, locked: bool) {
+        if self.session_locked.swap(locked, Ordering::AcqRel) == locked {
+            return;
+        }
+        info!(locked, "Session lock state changed.");
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::SessionLocked(locked)));
+        if locked {
+            self.selection.pending_send_pipes.clear();
+            if let Some((offer_id, _)) = self.selection.active_dnd_offer.take() {
+                self.serializer.writer().send(SendType::Object(Event::Data(
+                    DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id }),
+                )));
+            }
+            self.selection.dropped_dnd_offers.clear();
+        } else {
+            if let Some(offer) = &self.selection.clipboard_offer {
+                let mime_types = offer.with_mime_types(<[String]>::to_vec);
+                self.send_selection_set(DataSource::Selection, mime_types);
+            }
+            if let Some(offer) = &self.selection.primary_offer {
+                let mime_types = offer.with_mime_types(<[String]>::to_vec);
+                self.send_selection_set(DataSource::Primary, mime_types);
+            }
+        }
     }
 
     pub(crate) fn send_surface_paused(&self, surface_id: WlSurfaceId, paused: bool) {
