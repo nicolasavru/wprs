@@ -21,15 +21,20 @@ fn test_frame_backpressure_credits_and_fifo_dedup() {
     let s1 = WlSurfaceId(1);
     let s2 = WlSurfaceId(2);
     let s3 = WlSurfaceId(3);
+    let equal_prio = |_| DeferredPriority {
+        is_focused_tree: false,
+        damage_area_px: 1_000,
+    };
 
-    assert!(bp.has_credit());
+    assert!(bp.has_credit(None));
     assert_eq!(bp.in_flight_count(), 0);
+    assert_eq!(bp.in_flight_wire_bytes(), 0);
 
     let seq1 = bp.allocate_seq(t0);
     let seq2 = bp.allocate_seq(t0 + Duration::from_millis(5));
     let seq3 = bp.allocate_seq(t0 + Duration::from_millis(10));
     assert_eq!((seq1, seq2, seq3), (1, 2, 3));
-    assert!(!bp.has_credit());
+    assert!(!bp.has_credit(None));
     assert_eq!(bp.in_flight_count(), 3);
     assert_eq!(
         bp.oldest_in_flight_age(t0 + Duration::from_millis(25)),
@@ -41,9 +46,9 @@ fn test_frame_backpressure_credits_and_fifo_dedup() {
         bp.ack(999, t0 + Duration::from_millis(15)),
         AckOutcome::Unknown
     );
-    assert!(!bp.has_credit());
+    assert!(!bp.has_credit(None));
 
-    // Deferring deduplicates while preserving fair FIFO arrival order.
+    // Deferring deduplicates while preserving FIFO arrival order on equal priority.
     bp.defer(s1);
     bp.defer(s2);
     bp.defer(s1);
@@ -53,14 +58,15 @@ fn test_frame_backpressure_credits_and_fifo_dedup() {
     assert!(bp.remove_deferred(s2));
     assert!(!bp.remove_deferred(s2));
     assert_eq!(bp.deferred_len(), 2);
-    assert_eq!(bp.pop_deferred(), Some(s1));
-    assert_eq!(bp.pop_deferred(), Some(s3));
-    assert_eq!(bp.pop_deferred(), None);
+    assert_eq!(bp.pop_deferred_prioritized(equal_prio), Some(s1));
+    assert_eq!(bp.pop_deferred_prioritized(equal_prio), Some(s3));
+    assert_eq!(bp.pop_deferred_prioritized(equal_prio), None);
 
     // Ordering A: `EncodeJobDone::wire_bytes` arrives before `FrameAck`,
     // stripping Phase-B encode duration (`encode_done_at`) from delivery RTT.
     let enc2_done = t0 + Duration::from_millis(8);
     assert_eq!(bp.record_wire_bytes(seq2, 42_000, enc2_done), None);
+    assert_eq!(bp.in_flight_wire_bytes(), 42_000);
     let ack2_at = t0 + Duration::from_millis(30);
     assert_eq!(
         bp.ack(seq2, ack2_at),
@@ -71,8 +77,9 @@ fn test_frame_backpressure_credits_and_fifo_dedup() {
             in_flight_before_ack: 3,
         }))
     );
-    assert!(bp.has_credit());
+    assert!(bp.has_credit(None));
     assert_eq!(bp.in_flight_count(), 2);
+    assert_eq!(bp.in_flight_wire_bytes(), 0);
     // Duplicate ack is ignored.
     assert_eq!(bp.ack(seq2, ack2_at), AckOutcome::Unknown);
 
@@ -90,8 +97,177 @@ fn test_frame_backpressure_credits_and_fifo_dedup() {
             in_flight_before_ack: 2,
         })
     );
+    assert_eq!(bp.in_flight_wire_bytes(), 0);
     // Duplicate late wire-bytes report for already-paired seq is ignored.
     assert_eq!(bp.record_wire_bytes(seq1, 88_000, enc1_done), None);
+}
+
+#[test]
+fn test_frame_backpressure_focused_first_smallest_damage_and_fifo() {
+    let mut bp = FrameBackpressure::new(3);
+    let bg_large = WlSurfaceId(1);
+    let bg_small = WlSurfaceId(2);
+    let bg_small_later = WlSurfaceId(3);
+    let fg_large = WlSurfaceId(4);
+    let fg_small = WlSurfaceId(5);
+
+    for sid in [bg_large, bg_small, bg_small_later, fg_large, fg_small] {
+        bp.defer(sid);
+    }
+
+    let prio = |sid: WlSurfaceId| match sid {
+        s if s == bg_large => DeferredPriority {
+            is_focused_tree: false,
+            damage_area_px: 1920 * 1080,
+        },
+        s if s == bg_small => DeferredPriority {
+            is_focused_tree: false,
+            damage_area_px: 64 * 64,
+        },
+        s if s == bg_small_later => DeferredPriority {
+            is_focused_tree: false,
+            damage_area_px: 64 * 64,
+        },
+        s if s == fg_large => DeferredPriority {
+            is_focused_tree: true,
+            damage_area_px: 512 * 512,
+        },
+        s if s == fg_small => DeferredPriority {
+            is_focused_tree: true,
+            damage_area_px: 32 * 32,
+        },
+        _ => unreachable!(),
+    };
+
+    // Focused tree beats unfocused even when unfocused has smaller damage;
+    // within focused tree, smaller damage wins first.
+    assert_eq!(bp.pop_deferred_prioritized(prio), Some(fg_small));
+    assert_eq!(bp.pop_deferred_prioritized(prio), Some(fg_large));
+    // Among unfocused surfaces, smallest damage wins, tie-broken by FIFO order.
+    assert_eq!(bp.pop_deferred_prioritized(prio), Some(bg_small));
+    assert_eq!(bp.pop_deferred_prioritized(prio), Some(bg_small_later));
+    assert_eq!(bp.pop_deferred_prioritized(prio), Some(bg_large));
+    assert_eq!(bp.pop_deferred_prioritized(prio), None);
+}
+
+#[test]
+fn test_frame_backpressure_starvation_prevention() {
+    let mut bp = FrameBackpressure::new(3);
+    let bg_a = WlSurfaceId(10);
+    let bg_b = WlSurfaceId(11);
+    let focused = WlSurfaceId(20);
+
+    let prio = |sid: WlSurfaceId| {
+        if sid == focused {
+            DeferredPriority {
+                is_focused_tree: true,
+                damage_area_px: 32 * 32,
+            }
+        } else {
+            DeferredPriority {
+                is_focused_tree: false,
+                damage_area_px: 1920 * 1080,
+            }
+        }
+    };
+
+    // Continuous focused commits skip `bg_a` up to `MAX_DEFERRED_SKIPS` times,
+    // then `bg_a` is promoted ahead of `focused`.
+    bp.defer(bg_a);
+    for _ in 0..MAX_DEFERRED_SKIPS {
+        bp.defer(focused);
+        assert_eq!(bp.pop_deferred_prioritized(prio), Some(focused));
+        assert!(bp.is_deferred(bg_a));
+    }
+    bp.defer(focused);
+    assert_eq!(bp.pop_deferred_prioritized(prio), Some(bg_a));
+    assert_eq!(bp.pop_deferred_prioritized(prio), Some(focused));
+    assert_eq!(bp.deferred_len(), 0);
+
+    // Two background surfaces queued together both drain in bounded FIFO order
+    // under continuous focused commits.
+    bp.defer(bg_a);
+    bp.defer(bg_b);
+    for _ in 0..MAX_DEFERRED_SKIPS {
+        bp.defer(focused);
+        assert_eq!(bp.pop_deferred_prioritized(prio), Some(focused));
+    }
+    bp.defer(focused);
+    assert_eq!(bp.pop_deferred_prioritized(prio), Some(bg_a));
+    assert_eq!(bp.pop_deferred_prioritized(prio), Some(bg_b));
+    assert_eq!(bp.pop_deferred_prioritized(prio), Some(focused));
+    assert_eq!(bp.deferred_len(), 0);
+}
+
+#[test]
+fn test_frame_backpressure_wire_byte_cap_and_non_deadlock() {
+    let t0 = Instant::now();
+    let mut bp = FrameBackpressure::new(3);
+    let wan_budget = Some(40_000u64); // 10 Mbps * 32 ms
+
+    // Min-1-frame invariant: empty `in_flight` ALWAYS has credit even under a
+    // tiny byte budget so a single 2 MiB frame never deadlocks.
+    assert!(bp.has_credit(Some(1)));
+    assert!(bp.has_credit(wan_budget));
+
+    // Dispatch a 2 MiB frame: once `wire_bytes` is recorded, a 2nd frame is
+    // blocked even though `in_flight_count == 1 < max_in_flight (3)`.
+    let seq1 = bp.allocate_seq(t0);
+    assert_eq!(
+        bp.record_wire_bytes(seq1, 2_000_000, t0 + Duration::from_millis(5)),
+        None
+    );
+    assert_eq!(bp.in_flight_count(), 1);
+    assert_eq!(bp.in_flight_wire_bytes(), 2_000_000);
+    assert!(!bp.has_credit(wan_budget));
+    // Unconstrained (None) or 10 Gbps localhost budget still grants credit.
+    assert!(bp.has_credit(None));
+    assert!(bp.has_credit(Some(40_000_000)));
+
+    // Acking the 2 MiB frame releases credit immediately.
+    assert!(matches!(
+        bp.ack(seq1, t0 + Duration::from_millis(200)),
+        AckOutcome::Acked(Some(_))
+    ));
+    assert_eq!(bp.in_flight_wire_bytes(), 0);
+    assert!(bp.has_credit(wan_budget));
+
+    // Small frames under the byte budget pipeline up to `max_in_flight` (3).
+    let s1 = bp.allocate_seq(t0 + Duration::from_millis(210));
+    let _ = bp.record_wire_bytes(s1, 15_000, t0 + Duration::from_millis(211));
+    assert!(bp.has_credit(wan_budget));
+    let s2 = bp.allocate_seq(t0 + Duration::from_millis(212));
+    let _ = bp.record_wire_bytes(s2, 15_000, t0 + Duration::from_millis(213));
+    assert_eq!(bp.in_flight_wire_bytes(), 30_000);
+    assert!(bp.has_credit(wan_budget));
+    let s3 = bp.allocate_seq(t0 + Duration::from_millis(214));
+    let _ = bp.record_wire_bytes(s3, 5_000, t0 + Duration::from_millis(215));
+    // Still under byte budget (35_000 < 40_000), but `max_in_flight == 3` caps it.
+    assert!(!bp.has_credit(wan_budget));
+
+    // Drain small frames, then verify partial ACK stays blocked if remaining
+    // frame still exceeds budget.
+    for seq in [s1, s2, s3] {
+        assert!(matches!(
+            bp.ack(seq, t0 + Duration::from_millis(230)),
+            AckOutcome::Acked(Some(_))
+        ));
+    }
+    let small = bp.allocate_seq(t0 + Duration::from_millis(240));
+    let _ = bp.record_wire_bytes(small, 15_000, t0 + Duration::from_millis(241));
+    assert!(bp.has_credit(wan_budget));
+    let big = bp.allocate_seq(t0 + Duration::from_millis(242));
+    let _ = bp.record_wire_bytes(big, 60_000, t0 + Duration::from_millis(243));
+    assert_eq!(bp.in_flight_wire_bytes(), 75_000);
+    assert!(!bp.has_credit(wan_budget));
+
+    let _ = bp.ack(small, t0 + Duration::from_millis(260));
+    assert_eq!(bp.in_flight_wire_bytes(), 60_000);
+    assert!(!bp.has_credit(wan_budget));
+
+    let _ = bp.ack(big, t0 + Duration::from_millis(320));
+    assert_eq!(bp.in_flight_wire_bytes(), 0);
+    assert!(bp.has_credit(wan_budget));
 }
 
 #[test]
@@ -114,7 +290,22 @@ fn test_pending_damage_merge_cap_and_full() {
     damage.merge(vec![r1]);
     damage.mark_full();
     damage.merge(vec![r2]);
+    assert_eq!(damage.estimated_area_px(Some((800, 600))), 800 * 600);
+    assert_eq!(damage.estimated_area_px(None), u64::MAX);
     assert_eq!(damage.take_rects(), None);
+
+    // `PendingDamage::None` uses full buffer area (or `u64::MAX` when unknown).
+    assert_eq!(damage.estimated_area_px(Some((320, 240))), 320 * 240);
+    assert_eq!(damage.estimated_area_px(None), u64::MAX);
+
+    // Overlapping partial rects clamp to the full buffer area.
+    damage.merge(vec![
+        Rectangle::new(0, 0, 100, 100),
+        Rectangle::new(0, 0, 100, 100),
+    ]);
+    assert_eq!(damage.estimated_area_px(Some((120, 120))), 120 * 120);
+    assert_eq!(damage.estimated_area_px(Some((500, 500))), 20_000);
+    assert_eq!(damage.estimated_area_px(None), 20_000);
 }
 
 #[test]

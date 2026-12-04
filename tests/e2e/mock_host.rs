@@ -313,6 +313,7 @@ pub struct MockHostState {
 
     created_surfaces: usize,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
+    pub buffer_commit_order: Vec<ObjectId>,
     pub toplevels: Vec<ToplevelSurface>,
     pub popups: Vec<PopupSurface>,
     pub requested_decoration_modes: HashMap<ObjectId, XdgDecorationMode>,
@@ -387,6 +388,7 @@ impl MockHostState {
                 match attrs.buffer.take() {
                     Some(BufferAssignment::NewBuffer(new_buf)) => {
                         record.commit_count += 1;
+                        self.buffer_commit_order.push(surface.id());
                         let snap = snapshot_shm_buffer(&new_buf, record.commit_count);
                         if let Some(prev) = record.active_buffer.replace(new_buf)
                             && Some(&prev) != record.active_buffer.as_ref()
@@ -707,6 +709,7 @@ impl MockHost {
             seat,
             created_surfaces: 0,
             surfaces: HashMap::new(),
+            buffer_commit_order: Vec::new(),
             toplevels: Vec::new(),
             popups: Vec::new(),
             requested_decoration_modes: HashMap::new(),

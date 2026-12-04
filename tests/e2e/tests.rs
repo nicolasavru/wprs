@@ -2953,3 +2953,529 @@ fn e2e_adaptive_hybrid_stepdown_cache_reuse_and_selective_idle_sharp_refresh() {
 
     drop(held_bufs);
 }
+
+/// Generates a `width x height` high-entropy BGRA frame whose lossless wire
+/// size stays close to `width * height * 4` bytes, with independent streams per
+/// `seed` (so successive frames never match via 2D `CopyRect` translation).
+fn make_high_entropy_frame(width: usize, height: usize, seed: u64) -> Vec<u8> {
+    let mut pixels = vec![0u8; width * height * 4];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ seed.wrapping_mul(0xD1B5_4A32_D192_ED03);
+    for chunk in pixels.as_chunks_mut::<8>().0 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes());
+    }
+    pixels
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_focused_surface_jumps_ahead_of_deferred_background_surface() {
+    let options = ClientOptions {
+        compression_mode: CompressionMode::Lossless,
+        tile_cache_l2: TileCacheConfig::DEFAULT,
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::new("focused-first-scheduling", options);
+
+    let (w, h_px) = (512usize, 512usize);
+    let bg_frame0 = make_pattern_frame(w, h_px, 1);
+    let (bg_tl, _bg_buf0) = map_initial_toplevel(
+        &mut h,
+        "Background Bulk Window",
+        "org.wprs.e2e.bg",
+        None,
+        w as i32,
+        h_px as i32,
+        &bg_frame0,
+    );
+    let host_bg_id = h.host.toplevel_surface(0).id();
+
+    let fg_frame0 = make_pattern_frame(w, h_px, 2);
+    let (fg_tl, _fg_buf0) = map_initial_toplevel(
+        &mut h,
+        "Focused Interactive Window",
+        "org.wprs.e2e.fg",
+        None,
+        w as i32,
+        h_px as i32,
+        &fg_frame0,
+    );
+    let host_fg_surface = h.host.toplevel_surface(1);
+    let host_fg_id = host_fg_surface.id();
+
+    // Third small window used solely to fill the `MAX_IN_FLIGHT_FRAMES` (3)
+    // credit slots so `bg_tl`, `fg_tl`, and `fg_sub` each start with an open
+    // host frame callback and emit exactly one host commit in strict wire order.
+    let filler_init = vec![0x11u8; 64 * 64 * 4];
+    let (filler_tl, _filler_buf0) = map_initial_toplevel(
+        &mut h,
+        "Credit Saturation Window",
+        "org.wprs.e2e.filler",
+        None,
+        64,
+        64,
+        &filler_init,
+    );
+
+    // Attach a desynchronized subsurface onto the focused window so we verify
+    // both the focused toplevel AND its subsurface tree jump ahead of `bg_tl`.
+    let fg_sub = h.app.create_subsurface(&fg_tl.surface, 16, 16, false);
+    let fg_sub_frame0 = make_pattern_frame(128, 128, 3);
+    let fg_sub_buf0 = h
+        .app
+        .create_shm_buffer(128, 128, wl_shm::Format::Argb8888, &fg_sub_frame0);
+    fg_sub.surface.attach(Some(&fg_sub_buf0.wl_buffer), 0, 0);
+    fg_sub.surface.damage_buffer(0, 0, 128, 128);
+    fg_sub.surface.commit();
+    fg_tl.surface.commit();
+    h.app.flush();
+
+    h.pump_until(DEFAULT_TIMEOUT, "focused subsurface mapped on host", |h| {
+        let z = h.host.toplevel_z_order(1);
+        z.len() == 2
+            && z.iter().all(|id| {
+                h.host
+                    .surface_record(id)
+                    .is_some_and(|rec| rec.buffer.is_some())
+            })
+            && h.server.state().in_flight_frame_count() == 0
+            && !h.server.state().has_encode_in_flight()
+    });
+    let host_fg_sub_id = h
+        .host
+        .toplevel_z_order(1)
+        .iter()
+        .find(|id| **id != host_fg_id)
+        .expect("Focused subsurface missing from z-order.")
+        .clone();
+
+    // Give keyboard focus to `fg_tl` and wait for `wprsd` + `RemoteApp` to observe it.
+    let app_fg_surface_id = fg_tl.surface.id();
+    h.host.keyboard_focus(Some(&host_fg_surface));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives keyboard focus on fg_tl",
+        |h| {
+            h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_fg_surface_id
+                )
+            })
+        },
+    );
+
+    h.host.state.buffer_commit_order.clear();
+    let bg_commits_before = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let fg_commits_before = h.host.toplevel_buffer(1).unwrap().commit_count;
+    let sub_commits_before = h
+        .host
+        .surface_record(&host_fg_sub_id)
+        .unwrap()
+        .buffer
+        .as_ref()
+        .unwrap()
+        .commit_count;
+
+    // 1. Saturate all `MAX_IN_FLIGHT_FRAMES` (3) credits on `filler_tl` without
+    //    pumping `wprsc` so zero `FrameAck`s arrive.
+    let mut held_bufs = vec![fg_sub_buf0];
+    for step in 1u8..=3u8 {
+        let mut solid = vec![0u8; 64 * 64 * 4];
+        for px in solid.as_chunks_mut::<4>().0 {
+            *px = [step * 30, 0x40, 0x80, 0xFF];
+        }
+        let buf = h
+            .app
+            .create_shm_buffer(64, 64, wl_shm::Format::Argb8888, &solid);
+        filler_tl.surface.attach(Some(&buf.wl_buffer), 0, 0);
+        filler_tl.surface.damage_buffer(0, 0, 64, 64);
+        filler_tl.surface.commit();
+        h.app.flush();
+        h.pump_app_and_server_until(
+            DEFAULT_TIMEOUT,
+            "saturation frame completes Phase B on wprsd",
+            |h| {
+                h.server.state().in_flight_frame_count() == usize::from(step)
+                    && !h.server.state().has_encode_in_flight()
+            },
+        );
+        held_bufs.push(buf);
+    }
+    assert_eq!(h.server.state().deferred_surface_count(), 0);
+
+    // 2. While credits are exhausted, defer `bg_tl` (large full damage) FIRST,
+    //    then `fg_tl` (small 64x64 damage, focused) SECOND, then `fg_sub`
+    //    (128x128 damage, same focused subsurface tree) THIRD.
+    let bg_deferred = make_pattern_frame(w, h_px, 41);
+    let bg_def_buf = h.app.create_shm_buffer(
+        w as i32,
+        h_px as i32,
+        wl_shm::Format::Argb8888,
+        &bg_deferred,
+    );
+    bg_tl.surface.attach(Some(&bg_def_buf.wl_buffer), 0, 0);
+    bg_tl.surface.damage_buffer(0, 0, w as i32, h_px as i32);
+    bg_tl.surface.commit();
+    h.app.flush();
+    h.pump_app_and_server_until(DEFAULT_TIMEOUT, "bg_tl queued as deferred #1", |h| {
+        h.server.state().deferred_surface_count() == 1
+    });
+    held_bufs.push(bg_def_buf);
+
+    let mut fg_deferred = fg_frame0.clone();
+    patch_ui_rect(
+        &mut fg_deferred,
+        w,
+        32,
+        48,
+        64,
+        64,
+        [0x12, 0xA4, 0xE8, 0xFF],
+        [0xF8, 0xF0, 0xDC, 0xFF],
+    );
+    let fg_def_buf = h.app.create_shm_buffer(
+        w as i32,
+        h_px as i32,
+        wl_shm::Format::Argb8888,
+        &fg_deferred,
+    );
+    fg_tl.surface.attach(Some(&fg_def_buf.wl_buffer), 0, 0);
+    fg_tl.surface.damage_buffer(32, 48, 64, 64);
+    fg_tl.surface.commit();
+    h.app.flush();
+    h.pump_app_and_server_until(DEFAULT_TIMEOUT, "fg_tl queued as deferred #2", |h| {
+        h.server.state().deferred_surface_count() == 2
+    });
+    held_bufs.push(fg_def_buf);
+
+    let fg_sub_deferred = make_pattern_frame(128, 128, 42);
+    let fg_sub_def_buf =
+        h.app
+            .create_shm_buffer(128, 128, wl_shm::Format::Argb8888, &fg_sub_deferred);
+    fg_sub.surface.attach(Some(&fg_sub_def_buf.wl_buffer), 0, 0);
+    fg_sub.surface.damage_buffer(0, 0, 128, 128);
+    fg_sub.surface.commit();
+    h.app.flush();
+    h.pump_app_and_server_until(DEFAULT_TIMEOUT, "fg_sub queued as deferred #3", |h| {
+        h.server.state().deferred_surface_count() == 3
+    });
+    held_bufs.push(fg_sub_def_buf);
+
+    // 3. Pump the full stack: `fg_tl` (focused + smallest damage) and `fg_sub`
+    //    (focused tree) MUST both flush ahead of earlier-deferred `bg_tl`.
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "all deferred focused and background frames commit on host",
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|s| s.commit_count > bg_commits_before)
+                && h.host
+                    .toplevel_buffer(1)
+                    .is_some_and(|s| s.commit_count > fg_commits_before)
+                && h.host
+                    .surface_record(&host_fg_sub_id)
+                    .and_then(|r| r.buffer.as_ref())
+                    .is_some_and(|s| s.commit_count > sub_commits_before)
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+                && h.server.state().deferred_surface_count() == 0
+        },
+    );
+
+    let deferred_commit_order: Vec<_> = h
+        .host
+        .state
+        .buffer_commit_order
+        .iter()
+        .filter(|id| **id == host_bg_id || **id == host_fg_id || **id == host_fg_sub_id)
+        .cloned()
+        .collect();
+    assert_eq!(
+        deferred_commit_order,
+        vec![host_fg_id, host_fg_sub_id.clone(), host_bg_id],
+        "Focused toplevel and its subsurface must flush strictly ahead of earlier-deferred background toplevel.",
+    );
+    assert_eq!(
+        h.host.toplevel_buffer(0).unwrap().pixels,
+        bg_deferred,
+        "Background toplevel pixels must remain bit-exact after prioritized flush.",
+    );
+    assert_eq!(
+        h.host.toplevel_buffer(1).unwrap().pixels,
+        fg_deferred,
+        "Focused toplevel pixels must remain bit-exact after prioritized flush.",
+    );
+    assert_eq!(
+        h.host
+            .surface_record(&host_fg_sub_id)
+            .unwrap()
+            .buffer
+            .as_ref()
+            .unwrap()
+            .pixels,
+        fg_sub_deferred,
+        "Focused subsurface pixels must remain bit-exact after prioritized flush.",
+    );
+
+    // 4. Verify connection-wide tile-cache lockstep across both surfaces:
+    //    switch `fg_tl` to `bg_deferred` pixels (cross-surface cache hit!) and
+    //    switch `bg_tl` back to `bg_frame0` (temporal cache hit!).
+    let fg_cross_buf = h.app.create_shm_buffer(
+        w as i32,
+        h_px as i32,
+        wl_shm::Format::Argb8888,
+        &bg_deferred,
+    );
+    fg_tl.surface.attach(Some(&fg_cross_buf.wl_buffer), 0, 0);
+    fg_tl.surface.damage_buffer(0, 0, w as i32, h_px as i32);
+    fg_tl.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "cross-surface tile cache replay on fg_tl",
+        |h| {
+            h.host
+                .toplevel_buffer(1)
+                .is_some_and(|s| s.commit_count >= fg_commits_before + 2)
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+    assert_eq!(
+        h.host.toplevel_buffer(1).unwrap().pixels,
+        bg_deferred,
+        "Cross-surface tile-cache replay on fg_tl must be bit-exact.",
+    );
+    let cross_hit_bytes = h
+        .server
+        .state()
+        .adaptive_hybrid_status()
+        .unwrap()
+        .last_wire_bytes
+        .unwrap();
+    assert!(
+        cross_hit_bytes < 1024,
+        "Cross-surface tile-cache replay should emit only tiny CacheHit refs (got {cross_hit_bytes} B).",
+    );
+
+    let bg_return_buf =
+        h.app
+            .create_shm_buffer(w as i32, h_px as i32, wl_shm::Format::Argb8888, &bg_frame0);
+    bg_tl.surface.attach(Some(&bg_return_buf.wl_buffer), 0, 0);
+    bg_tl.surface.damage_buffer(0, 0, w as i32, h_px as i32);
+    bg_tl.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "temporal tile cache replay on bg_tl",
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|s| s.commit_count >= bg_commits_before + 2)
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+    assert_eq!(
+        h.host.toplevel_buffer(0).unwrap().pixels,
+        bg_frame0,
+        "Temporal tile-cache replay on bg_tl must be bit-exact.",
+    );
+    let temporal_hit_bytes = h
+        .server
+        .state()
+        .adaptive_hybrid_status()
+        .unwrap()
+        .last_wire_bytes
+        .unwrap();
+    assert!(
+        temporal_hit_bytes < 1024,
+        "Temporal tile-cache replay should emit only tiny CacheHit refs (got {temporal_hit_bytes} B).",
+    );
+
+    drop(fg_cross_buf);
+    drop(bg_return_buf);
+    drop(held_bufs);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_byte_capped_backpressure_holds_second_large_frame_until_ack() {
+    let options = ClientOptions {
+        compression_mode: CompressionMode::Lossless,
+        tile_cache_l2: TileCacheConfig::DEFAULT,
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::new("byte-capped-backpressure", options);
+
+    let (w, h_px) = (384usize, 384usize);
+    // Map two toplevels with solid-color buffers (< 1 KiB wire each) so
+    // `min_rtt` settles cleanly while `estimated_bps` remains unset (`None`).
+    let solid_a = vec![0x24u8; w * h_px * 4];
+    let solid_b = vec![0x68u8; w * h_px * 4];
+    let (tl1, _init_buf1) = map_initial_toplevel(
+        &mut h,
+        "Byte Cap Window 1",
+        "org.wprs.e2e.bytecap.1",
+        None,
+        w as i32,
+        h_px as i32,
+        &solid_a,
+    );
+    let (tl2, _init_buf2) = map_initial_toplevel(
+        &mut h,
+        "Byte Cap Window 2",
+        "org.wprs.e2e.bytecap.2",
+        None,
+        w as i32,
+        h_px as i32,
+        &solid_b,
+    );
+    h.pump_until(DEFAULT_TIMEOUT, "initial solid frames acknowledged", |h| {
+        h.server.state().in_flight_frame_count() == 0 && !h.server.state().has_encode_in_flight()
+    });
+    assert_eq!(h.server.state().in_flight_wire_byte_budget(), None);
+
+    // 1. Calibrate a constrained link (~30 Mbps -> ~120 KiB 32 ms budget) in
+    //    `Lossless` mode with one paced ~590 KiB high-entropy frame.
+    let cal_frame = make_high_entropy_frame(w, h_px, 1);
+    let cal_buf =
+        h.app
+            .create_shm_buffer(w as i32, h_px as i32, wl_shm::Format::Argb8888, &cal_frame);
+    tl1.surface.attach(Some(&cal_buf.wl_buffer), 0, 0);
+    tl1.surface.damage_buffer(0, 0, w as i32, h_px as i32);
+    tl1.surface.commit();
+    h.app.flush();
+    h.pump_app_and_server_until(
+        DEFAULT_TIMEOUT,
+        "calibration frame finishes encoding",
+        |h| {
+            h.server.state().in_flight_frame_count() == 1
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+    thread::sleep(Duration::from_millis(150));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "calibration frame lands on host and updates link estimator",
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|s| s.commit_count >= 2)
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+
+    let cal_wire_bytes = h
+        .server
+        .state()
+        .adaptive_hybrid_status()
+        .unwrap()
+        .last_wire_bytes
+        .expect("Calibration frame must record wire bytes.");
+    let byte_budget = h
+        .server
+        .state()
+        .in_flight_wire_byte_budget()
+        .expect("Lossless link estimator must derive an in-flight byte budget.");
+    assert!(
+        cal_wire_bytes > 400_000,
+        "Expected incompressible 384x384 frame > 400 KiB, got {cal_wire_bytes} B.",
+    );
+    assert!(
+        byte_budget < cal_wire_bytes,
+        "Constrained-link 32 ms byte budget ({byte_budget} B) must be smaller than one large frame ({cal_wire_bytes} B).",
+    );
+
+    // 2. Min-1-frame non-deadlock invariant: with 0 frames in flight, Frame A
+    //    (~590 KiB > byte_budget) MUST still encode and transmit onto the wire.
+    let frame_a = make_high_entropy_frame(w, h_px, 2);
+    let buf_a = h
+        .app
+        .create_shm_buffer(w as i32, h_px as i32, wl_shm::Format::Argb8888, &frame_a);
+    tl1.surface.attach(Some(&buf_a.wl_buffer), 0, 0);
+    tl1.surface.damage_buffer(0, 0, w as i32, h_px as i32);
+    tl1.surface.commit();
+    h.app.flush();
+    h.pump_app_and_server_until(
+        DEFAULT_TIMEOUT,
+        "Frame A finishes encoding despite exceeding byte budget",
+        |h| {
+            h.server.state().in_flight_frame_count() == 1
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+    let frame_a_in_flight_bytes = h.server.state().in_flight_wire_bytes();
+    assert!(
+        frame_a_in_flight_bytes >= byte_budget,
+        "Frame A in-flight wire bytes ({frame_a_in_flight_bytes} B) must meet or exceed byte budget ({byte_budget} B).",
+    );
+
+    // 3. While Frame A is unacknowledged (`in_flight == 1 < MAX_IN_FLIGHT_FRAMES == 3`),
+    //    commit Frame B on `tl2`: the byte cap MUST defer Frame B instead of
+    //    filling the remaining frame-count credits.
+    let frame_b = make_high_entropy_frame(w, h_px, 3);
+    let buf_b = h
+        .app
+        .create_shm_buffer(w as i32, h_px as i32, wl_shm::Format::Argb8888, &frame_b);
+    tl2.surface.attach(Some(&buf_b.wl_buffer), 0, 0);
+    tl2.surface.damage_buffer(0, 0, w as i32, h_px as i32);
+    tl2.surface.commit();
+    let sync_done = h.app.start_sync();
+    h.pump_app_and_server_until(
+        DEFAULT_TIMEOUT,
+        "wprsd processes Frame B commit and holds it deferred under byte cap",
+        |_| sync_done.load(Ordering::Acquire),
+    );
+    assert_eq!(
+        h.server.state().in_flight_frame_count(),
+        1,
+        "Byte cap must hold Frame B back while Frame A exceeds budget (even with 2 frame credits free).",
+    );
+    assert!(
+        !h.server.state().has_encode_in_flight(),
+        "No Phase-B encode may start for Frame B while byte budget is exceeded.",
+    );
+    assert_eq!(
+        h.server.state().deferred_surface_count(),
+        1,
+        "Frame B must remain queued in deferred_surfaces until Frame A is ACKed.",
+    );
+
+    // 4. Pump the full stack so `wprsc` ACKs Frame A -> `wprsd` immediately
+    //    flushes Frame B and both surfaces land bit-exact on `MockHost`.
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "Frame A ACK flushes deferred Frame B to host",
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|s| s.commit_count >= 3)
+                && h.host
+                    .toplevel_buffer(1)
+                    .is_some_and(|s| s.commit_count >= 2)
+                && h.server.state().in_flight_frame_count() == 0
+                && h.server.state().in_flight_wire_bytes() == 0
+                && !h.server.state().has_encode_in_flight()
+                && h.server.state().deferred_surface_count() == 0
+        },
+    );
+    assert_eq!(
+        h.host.toplevel_buffer(0).unwrap().pixels,
+        frame_a,
+        "Frame A pixels must match bit-for-bit.",
+    );
+    assert_eq!(
+        h.host.toplevel_buffer(1).unwrap().pixels,
+        frame_b,
+        "Deferred Frame B pixels must match bit-for-bit after byte-cap release.",
+    );
+    drop((cal_buf, buf_a, buf_b));
+}

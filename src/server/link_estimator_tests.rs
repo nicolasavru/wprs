@@ -588,3 +588,59 @@ fn test_degraded_quads_selective_tracking_copy_rect_and_coalescing() {
         }]
     );
 }
+
+#[test]
+fn test_in_flight_wire_byte_budget_across_link_speeds_and_lossless() {
+    let t0 = Instant::now();
+    let cfg = AdaptiveHybridConfig::default();
+
+    // No throughput sample yet -> `None` in both `Hybrid` and `Lossless`.
+    let mut est_hybrid =
+        LinkEstimator::new(cfg.clone(), CompressionMode::hybrid_default(), 8, 60, 3);
+    assert_eq!(est_hybrid.in_flight_wire_byte_budget(), None);
+
+    // Small latency-dominated frames (< 16 KiB) keep budget `None`.
+    est_hybrid.record_delivery(FrameDeliverySample {
+        sent_at: t0,
+        ack_at: t0 + Duration::from_millis(5),
+        wire_bytes: 2_000,
+        in_flight_before_ack: 1,
+    });
+    assert_eq!(est_hybrid.in_flight_wire_byte_budget(), None);
+
+    // Exact ~32 ms bandwidth-delay budgets across 10 Mbps, 50 Mbps, 1 Gbps,
+    // 10 Gbps, and floor-clamped ultra-slow links.
+    let cases = [
+        (100_000u64, Duration::from_millis(80), 40_000u64), // 10 Mbps -> 40_000 B
+        (100_000u64, Duration::from_millis(16), 200_000u64), // 50 Mbps -> 200_000 B
+        (100_000u64, Duration::from_micros(800), 4_000_000u64), // 1 Gbps -> 4_000_000 B
+        (200_000u64, Duration::from_micros(50), 40_000_000u64), // >= 10 Gbps clamped -> 40_000_000 B
+        (100_000u64, Duration::from_millis(1_600), 4_096u64), // 500 kbps -> 2_000 B clamped to 4 KiB
+    ];
+    for (wire_bytes, rtt, expected_budget) in cases {
+        let mut est = LinkEstimator::new(cfg.clone(), CompressionMode::hybrid_default(), 8, 60, 3);
+        est.record_delivery(FrameDeliverySample {
+            sent_at: t0,
+            ack_at: t0 + rtt,
+            wire_bytes,
+            in_flight_before_ack: 1,
+        });
+        assert_eq!(
+            est.in_flight_wire_byte_budget(),
+            Some(expected_budget),
+            "wire_bytes={wire_bytes}, rtt={rtt:?}",
+        );
+    }
+
+    // `Lossless` mode still updates `estimated_bps` and derives the same budget.
+    let mut est_lossless = LinkEstimator::new(cfg, CompressionMode::Lossless, 8, 60, 3);
+    assert!(!est_lossless.is_active());
+    assert_eq!(est_lossless.in_flight_wire_byte_budget(), None);
+    est_lossless.record_delivery(FrameDeliverySample {
+        sent_at: t0,
+        ack_at: t0 + Duration::from_millis(80),
+        wire_bytes: 100_000, // 10 Mbps
+        in_flight_before_ack: 1,
+    });
+    assert_eq!(est_lossless.in_flight_wire_byte_budget(), Some(40_000));
+}
