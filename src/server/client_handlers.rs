@@ -490,6 +490,9 @@ impl WprsServerState {
             let Some(surface_id) = self.session_mut().frame_backpressure.pop_deferred() else {
                 break;
             };
+            if self.session_ref().is_surface_paused(surface_id) {
+                continue;
+            }
             self.flush_deferred_surface(surface_id);
         }
         self.flush_ready_deferred_sync_ancestors();
@@ -1556,6 +1559,36 @@ impl WprsServerState {
                 self.session_mut()
                     .clear_pending_pointer_hint(surface_event.surface_id);
                 self.reset_tile_cache_for_peer();
+                return Ok(());
+            },
+            SurfaceEventPayload::Paused(paused) => {
+                let surface_id = surface_event.surface_id;
+                let was_paused = self.session_mut().set_surface_paused(surface_id, paused);
+                if !paused && was_paused {
+                    let needs_flush = self
+                        .object_client_surface_from_id(&surface_id)
+                        .ok()
+                        .is_some_and(|(_, _, surface)| {
+                            surface.is_alive()
+                                && compositor::with_states(&surface, |surface_data| {
+                                    surface_data
+                                        .data_map
+                                        .get::<LockedSurfaceState>()
+                                        .is_some_and(|locked| {
+                                            let tracked = locked.0.lock().unwrap();
+                                            tracked.has_committed
+                                                && tracked.dirty
+                                                && tracked.state.buffer.is_some()
+                                        })
+                                })
+                        });
+                    if needs_flush {
+                        self.session_mut().frame_backpressure.defer(surface_id);
+                        self.flush_deferred_surfaces();
+                    } else {
+                        self.release_held_frame_callbacks(surface_id);
+                    }
+                }
                 return Ok(());
             },
             SurfaceEventPayload::OutputsChanged(outputs) => outputs,

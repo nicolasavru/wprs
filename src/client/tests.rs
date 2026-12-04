@@ -958,6 +958,99 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
 }
 
 #[test]
+fn test_surface_pause_tracker_suspended_withheld_combined_dedup_and_unmap() {
+    let t0 = Instant::now();
+    let mut tracker = SurfacePauseTracker::default();
+
+    // 1. `Suspended` pauses and resumes instantaneously (`0 ms`) with deduplication.
+    assert_eq!(tracker.on_suspended(false), None);
+    assert_eq!(tracker.on_suspended(true), Some(true));
+    assert_eq!(tracker.on_suspended(true), None);
+    assert_eq!(tracker.on_suspended(false), Some(false));
+    assert_eq!(tracker.on_suspended(false), None);
+
+    // 2. Host `wl_surface.frame` withheld for `< threshold` does not pause;
+    //    at `>= HOST_FRAME_WITHHELD_THRESHOLD` it pauses once and deduplicates.
+    assert_eq!(
+        tracker.check_frame_withheld(t0 + HOST_FRAME_WITHHELD_THRESHOLD),
+        None
+    );
+    tracker.on_frame_requested(t0);
+    // Repeated frame requests while unanswered preserve the earliest timestamp.
+    tracker.on_frame_requested(t0 + Duration::from_millis(100));
+    assert_eq!(
+        tracker.check_frame_withheld(t0 + HOST_FRAME_WITHHELD_THRESHOLD - Duration::from_millis(1)),
+        None
+    );
+    assert_eq!(
+        tracker.check_frame_withheld(t0 + HOST_FRAME_WITHHELD_THRESHOLD),
+        Some(true)
+    );
+    assert_eq!(
+        tracker.check_frame_withheld(t0 + HOST_FRAME_WITHHELD_THRESHOLD + Duration::from_secs(1)),
+        None
+    );
+
+    // 3. Host `wl_surface.frame` completion resumes immediately and clears the timer.
+    assert_eq!(tracker.on_frame_done(), Some(false));
+    assert_eq!(tracker.on_frame_done(), None);
+    assert_eq!(
+        tracker.check_frame_withheld(t0 + Duration::from_secs(5)),
+        None
+    );
+
+    // 4. Combined `Suspended && frame_withheld` stays paused until BOTH clear.
+    let t1 = t0 + Duration::from_secs(10);
+    tracker.on_frame_requested(t1);
+    assert_eq!(tracker.on_suspended(true), Some(true));
+    // Withheld threshold crossed while already suspended emits no duplicate.
+    assert_eq!(
+        tracker.check_frame_withheld(t1 + HOST_FRAME_WITHHELD_THRESHOLD),
+        None
+    );
+    // Clearing `Suspended` while `frame_withheld` is still active stays paused.
+    assert_eq!(tracker.on_suspended(false), None);
+    // Completing the withheld host frame now resumes immediately.
+    assert_eq!(tracker.on_frame_done(), Some(false));
+
+    // Symmetric order: `frame_withheld` clears first while `Suspended` holds pause.
+    let t2 = t1 + Duration::from_secs(2);
+    tracker.on_frame_requested(t2);
+    assert_eq!(
+        tracker.check_frame_withheld(t2 + HOST_FRAME_WITHHELD_THRESHOLD),
+        Some(true)
+    );
+    assert_eq!(tracker.on_suspended(true), None);
+    assert_eq!(tracker.on_frame_done(), None);
+    assert_eq!(tracker.on_suspended(false), Some(false));
+
+    // 5. Unmap clears pending frame wait and `frame_withheld`, resuming if not suspended.
+    let t3 = t2 + Duration::from_secs(2);
+    tracker.on_frame_requested(t3);
+    assert_eq!(
+        tracker.check_frame_withheld(t3 + HOST_FRAME_WITHHELD_THRESHOLD),
+        Some(true)
+    );
+    assert_eq!(tracker.on_unmap(), Some(false));
+    assert_eq!(tracker.on_unmap(), None);
+    assert_eq!(
+        tracker.check_frame_withheld(t3 + Duration::from_secs(5)),
+        None
+    );
+
+    // Unmap while also `Suspended` clears the withheld frame wait without dropping `Suspended`.
+    let t4 = t3 + Duration::from_secs(10);
+    tracker.on_frame_requested(t4);
+    assert_eq!(tracker.on_suspended(true), Some(true));
+    assert_eq!(
+        tracker.check_frame_withheld(t4 + HOST_FRAME_WITHHELD_THRESHOLD),
+        None
+    );
+    assert_eq!(tracker.on_unmap(), None);
+    assert_eq!(tracker.on_suspended(false), Some(false));
+}
+
+#[test]
 #[cfg_attr(miri, ignore)]
 fn test_padded_shm_stride_swapchain_scroll_and_tile_decode() {
     use std::num::NonZeroUsize;

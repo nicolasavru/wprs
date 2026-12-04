@@ -518,6 +518,7 @@ pub fn commit_impl(
     let connected = state.is_connected();
     let surface_id = tracked.state.id;
     let was_committed = connected && state.session_ref().is_surface_committed(surface_id);
+    let is_paused = connected && state.session_ref().is_surface_paused(surface_id);
     let was_dirty = tracked.dirty;
     let prev_without_buffer = connected.then(|| tracked.state.clone_without_buffer());
 
@@ -596,7 +597,8 @@ pub fn commit_impl(
                     Ok(Err(err)) => return Err(err).location(loc!()),
                     Err(err) => return Err(err).location(loc!()),
                 }
-            } else if !state.can_start_encode()
+            } else if is_paused
+                || !state.can_start_encode()
                 || state
                     .session_ref()
                     .frame_backpressure
@@ -649,7 +651,9 @@ pub fn commit_impl(
                 surface_attributes.damage.clear();
                 tracked.has_committed = true;
                 tracked.dirty = true;
-                state.session_mut().frame_backpressure.defer(surface_id);
+                if !is_paused {
+                    state.session_mut().frame_backpressure.defer(surface_id);
+                }
                 state.hold_frame_callbacks(surface, surface_id, frame_callbacks, frame_ready_at);
                 return Ok(CommitOutcome {
                     sent: false,
@@ -690,38 +694,43 @@ pub fn commit_impl(
             state.invalidate_surface_shadow(surface_id);
             let released = state.session.as_mut().and_then(|session| {
                 session.clear_pending_pointer_hint(surface_id);
-                session
-                    .frame_backpressure
-                    .remove_deferred(surface_id)
-                    .then(|| session.take_held_frame_callbacks(surface_id))
-                    .flatten()
+                session.frame_backpressure.remove_deferred(surface_id);
+                session.take_held_frame_callbacks(surface_id)
             });
-            if let Some(held) = released {
+            if is_paused {
+                if let Some(held) = released {
+                    state.fire_frame_callbacks(&held.surface, held.callbacks);
+                }
+                state.fire_frame_callbacks(surface, frame_callbacks);
+            } else {
+                if let Some(held) = released {
+                    state.schedule_or_fire_frame_callbacks(
+                        held.surface,
+                        surface_id,
+                        held.callbacks,
+                        held.ready_at,
+                    );
+                }
                 state.schedule_or_fire_frame_callbacks(
-                    held.surface,
+                    surface.clone(),
                     surface_id,
-                    held.callbacks,
-                    held.ready_at,
+                    frame_callbacks,
+                    frame_ready_at,
                 );
             }
-            state.schedule_or_fire_frame_callbacks(
-                surface.clone(),
-                surface_id,
-                frame_callbacks,
-                frame_ready_at,
-            );
             buffer_to_send = Some(BufferAssignment::Removed);
         },
         // Retain `surface_attributes.damage` across bufferless commits (bounded
         // by `cap_surface_damage`) so damage posted before a subsequent
         // same-size `NewBuffer` commit is included in its incremental row-bands.
         None => {
-            if connected
-                && state
+            let defer_bufferless = connected
+                && (state
                     .session_ref()
                     .frame_backpressure
                     .is_deferred(surface_id)
-            {
+                    || (is_paused && tracked.state.buffer.is_some()));
+            if defer_bufferless {
                 if !surface_attributes.damage.is_empty() {
                     if let Some(BufferAssignment::New(metadata)) = tracked.state.buffer {
                         let rects = compositor_utils::damage_to_buffer_rects(

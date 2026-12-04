@@ -1003,6 +1003,12 @@ impl RemoteApp {
         done
     }
 
+    pub fn request_frame(&self, surface: &WlSurface) -> Arc<AtomicBool> {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = surface.frame(&self.qh, Arc::clone(&done));
+        done
+    }
+
     pub fn create_shm_buffer(
         &self,
         width: i32,

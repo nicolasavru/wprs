@@ -1062,6 +1062,7 @@ pub struct Output {
 pub enum SurfaceEventPayload {
     OutputsChanged(Vec<Output>),
     BufferResyncRequested,
+    Paused(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Deserialize, Serialize)]

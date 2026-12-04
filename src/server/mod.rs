@@ -336,6 +336,10 @@ pub(crate) struct SessionSurfaceState {
     /// more of its effectively-synchronized descendants were deferred, so a
     /// bufferless parent `Commit` is emitted once those descendants flush.
     pub(crate) deferred_sync_ancestor: bool,
+    /// Whether the active `wprsc` has reported this surface as occluded or
+    /// minimized (`SurfaceEventPayload::Paused(true)`), so `wprsd` skips
+    /// encoding buffers and withholds frame callbacks until resumed.
+    pub(crate) paused: bool,
 }
 
 impl SessionSurfaceState {
@@ -347,6 +351,7 @@ impl SessionSurfaceState {
             && !self.committed
             && self.held_frame_callbacks.is_none()
             && !self.deferred_sync_ancestor
+            && !self.paused
     }
 }
 
@@ -594,6 +599,21 @@ impl ClientSession {
         self.clear_surface_field(surface_id, |s| {
             s.deferred_sync_ancestor = false;
         });
+    }
+
+    #[inline]
+    pub(crate) fn is_surface_paused(&self, surface_id: WlSurfaceId) -> bool {
+        self.surfaces.get(&surface_id).is_some_and(|s| s.paused)
+    }
+
+    pub(crate) fn set_surface_paused(&mut self, surface_id: WlSurfaceId, paused: bool) -> bool {
+        if paused {
+            let slot = &mut self.surfaces.entry(surface_id).or_default().paused;
+            mem::replace(slot, true)
+        } else {
+            self.clear_surface_field(surface_id, |s| mem::replace(&mut s.paused, false))
+                .unwrap_or(false)
+        }
     }
 }
 
@@ -864,6 +884,14 @@ impl WprsServerState {
         self.tile_cache_config
     }
 
+    /// Returns the number of surfaces currently marked paused in the active
+    /// `wprsc` session.
+    pub fn paused_surface_count(&self) -> usize {
+        self.session.as_ref().map_or(0, |session| {
+            session.surfaces.values().filter(|s| s.paused).count()
+        })
+    }
+
     pub(crate) fn discard_in_flight_shadow_for(&mut self, surface_id: WlSurfaceId) {
         if let Some(in_flight) = &mut self.encode_in_flight
             && in_flight.surface_id == surface_id
@@ -1020,10 +1048,10 @@ impl WprsServerState {
                 if !surface.is_alive() {
                     return TimeoutAction::Drop;
                 }
-                if state
-                    .active_session()
-                    .is_some_and(|session| session.frame_backpressure.is_deferred(surface_id))
-                {
+                if state.active_session().is_some_and(|session| {
+                    session.frame_backpressure.is_deferred(surface_id)
+                        || session.is_surface_paused(surface_id)
+                }) {
                     state.hold_frame_callbacks(
                         &surface,
                         surface_id,
@@ -1059,7 +1087,8 @@ impl WprsServerState {
         };
         let mut ready = Vec::new();
         session.surfaces.retain(|&surface_id, surface_state| {
-            if !session.frame_backpressure.is_deferred(surface_id)
+            if !surface_state.paused
+                && !session.frame_backpressure.is_deferred(surface_id)
                 && let Some(held) = surface_state.held_frame_callbacks.take()
             {
                 ready.push((surface_id, held));

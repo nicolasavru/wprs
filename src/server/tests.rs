@@ -119,6 +119,8 @@ fn test_client_session_remove_surface_and_pruning() {
         session.mark_dirty_sync(sid);
         session.mark_surface_committed(sid);
         session.mark_deferred_sync_ancestor(sid);
+        assert!(!session.set_surface_paused(sid, true));
+        assert!(session.set_surface_paused(sid, true));
         session.frame_backpressure.defer(sid);
     }
     session.last_pointer_pos = Some((s1, (12.0, 34.0)));
@@ -137,6 +139,7 @@ fn test_client_session_remove_surface_and_pruning() {
     assert!(!session.is_dirty_sync(s1));
     assert!(!session.is_surface_committed(s1));
     assert!(!session.is_deferred_sync_ancestor(s1));
+    assert!(!session.is_surface_paused(s1));
     assert!(!session.frame_backpressure.is_deferred(s1));
     assert_eq!(session.last_pointer_pos, None);
 
@@ -146,6 +149,7 @@ fn test_client_session_remove_surface_and_pruning() {
     assert!(session.is_dirty_sync(s2));
     assert!(session.is_surface_committed(s2));
     assert!(session.is_deferred_sync_ancestor(s2));
+    assert!(session.is_surface_paused(s2));
     assert!(session.frame_backpressure.is_deferred(s2));
 
     // Removing a non-matching surface preserves `last_pointer_pos`.
@@ -156,7 +160,7 @@ fn test_client_session_remove_surface_and_pruning() {
     assert_eq!(session.last_pointer_pos, Some((s2, (5.0, 6.0))));
 
     // Clearing every individual field prunes the empty `SessionSurfaceState`
-    // entry from `session.surfaces`.
+    // entry from `session.surfaces`; `paused = true` alone keeps the entry alive.
     let (synced, hint) = session.take_buffer_encode_inputs(s2);
     assert!(synced.is_some());
     assert!(hint.is_some());
@@ -164,6 +168,13 @@ fn test_client_session_remove_surface_and_pruning() {
     session.clear_dirty_sync(s2);
     session.clear_surface_committed(s2);
     session.clear_deferred_sync_ancestor(s2);
+    assert!(
+        session.surfaces.contains_key(&s2),
+        "paused = true must prevent SessionSurfaceState from being pruned"
+    );
+    assert!(!session.surfaces[&s2].is_empty());
+    assert!(session.set_surface_paused(s2, false));
+    assert!(!session.set_surface_paused(s2, false));
     assert!(
         !session.surfaces.contains_key(&s2),
         "clearing all fields must prune the empty SessionSurfaceState entry"

@@ -70,6 +70,7 @@ impl WprsClientState {
 
         let frame_callback_completed = {
             let client = self.remote_display.client(&client_id);
+            let mut pause_transition = None;
             let remote_surface = match client
                 .surfaces
                 .entry(surface_id)
@@ -83,7 +84,7 @@ impl WprsClientState {
                     )
                 })
                 .and_then(|remote_surface| {
-                    remote_surface
+                    pause_transition = remote_surface
                         .apply_buffer(buffer_assignment.clone())
                         .location(loc!())?;
                     Ok(remote_surface)
@@ -94,6 +95,14 @@ impl WprsClientState {
                     return Err(err).location(loc!());
                 },
             };
+            if let Some(paused) = pause_transition {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::Surface(SurfaceEvent {
+                        surface_id,
+                        payload: SurfaceEventPayload::Paused(paused),
+                    })));
+            }
 
             remote_surface.set_transformation(
                 surface_state.buffer_scale,
@@ -211,6 +220,10 @@ impl WprsClientState {
             }
         }
 
+        let now = Instant::now();
+        let withheld_transition = surfaces
+            .get_mut(&surface_id)
+            .and_then(|remote_surface| remote_surface.pause_tracker.check_frame_withheld(now));
         let next_configure = surfaces
             .get_mut(&surface_id)
             .and_then(|remote_surface| remote_surface.role.as_mut())
@@ -218,8 +231,11 @@ impl WprsClientState {
             .and_then(|toplevel| {
                 toplevel
                     .resize_pacer
-                    .on_commit(buffer_assignment.as_ref(), Instant::now())
+                    .on_commit(buffer_assignment.as_ref(), now)
             });
+        if let Some(paused) = withheld_transition {
+            self.send_surface_paused(surface_id, paused);
+        }
         if let Some(configure) = next_configure {
             self.serializer
                 .writer()

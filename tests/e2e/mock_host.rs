@@ -64,6 +64,7 @@ use smithay::reexports::wayland_server::backend::DisconnectReason;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -315,6 +316,8 @@ pub struct MockHostState {
 
     active_dnd: Option<ActiveHostDnd>,
     active_writers: Vec<AsyncPipeWriter>,
+    withhold_frame_callbacks: bool,
+    held_frame_callbacks: Vec<WlCallback>,
 }
 
 impl MockHostState {
@@ -382,8 +385,12 @@ impl MockHostState {
                     None => {},
                 }
 
-                for callback in attrs.frame_callbacks.drain(..) {
-                    callback.done(now_ms);
+                if self.withhold_frame_callbacks {
+                    self.held_frame_callbacks.append(&mut attrs.frame_callbacks);
+                } else {
+                    for callback in attrs.frame_callbacks.drain(..) {
+                        callback.done(now_ms);
+                    }
                 }
             });
         }
@@ -683,6 +690,8 @@ impl MockHost {
             last_dnd_drop_validated: None,
             active_dnd: None,
             active_writers: Vec::new(),
+            withhold_frame_callbacks: false,
+            held_frame_callbacks: Vec::new(),
         };
 
         Self { display, state }
@@ -1032,5 +1041,23 @@ impl MockHost {
     pub fn dnd_drop(&mut self) {
         const BTN_LEFT: u32 = 0x110;
         self.pointer_button(BTN_LEFT, false);
+    }
+
+    pub fn set_withhold_frame_callbacks(&mut self, withhold: bool) {
+        self.state.withhold_frame_callbacks = withhold;
+    }
+
+    pub fn held_frame_callback_count(&self) -> usize {
+        self.state.held_frame_callbacks.len()
+    }
+
+    pub fn release_held_frame_callbacks(&mut self) {
+        let now_ms = self.state.start_time.elapsed().as_millis() as u32;
+        for callback in self.state.held_frame_callbacks.drain(..) {
+            callback.done(now_ms);
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
     }
 }

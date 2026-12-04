@@ -168,34 +168,52 @@ impl XdgPopupState {
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct WindowState(u16);
 
+impl From<CsdWindowState> for WindowState {
+    fn from(state: CsdWindowState) -> Self {
+        Self(state.bits())
+    }
+}
+
+impl WindowState {
+    pub fn is_suspended(self) -> bool {
+        CsdWindowState::from_bits(self.0)
+            .expect("WindowState contains unknown CsdWindowState bits")
+            .contains(CsdWindowState::SUSPENDED)
+    }
+}
+
 impl From<WindowState> for ToplevelStateSet {
     fn from(window_state: WindowState) -> Self {
         let mut states = Self::default();
-        let window_states = CsdWindowState::from_bits(window_state.0).unwrap();
+        let window_states = CsdWindowState::from_bits(window_state.0)
+            .expect("WindowState contains unknown CsdWindowState bits");
         if window_states.contains(CsdWindowState::MAXIMIZED) {
             states.set(State::Maximized);
-        };
+        }
         if window_states.contains(CsdWindowState::FULLSCREEN) {
             states.set(State::Fullscreen);
-        };
+        }
         if window_states.contains(CsdWindowState::RESIZING) {
             states.set(State::Resizing);
-        };
+        }
         if window_states.contains(CsdWindowState::ACTIVATED) {
             states.set(State::Activated);
-        };
+        }
         if window_states.contains(CsdWindowState::TILED_LEFT) {
             states.set(State::TiledLeft);
-        };
+        }
         if window_states.contains(CsdWindowState::TILED_RIGHT) {
             states.set(State::TiledRight);
-        };
+        }
         if window_states.contains(CsdWindowState::TILED_TOP) {
             states.set(State::TiledTop);
-        };
+        }
         if window_states.contains(CsdWindowState::TILED_BOTTOM) {
             states.set(State::TiledBottom);
-        };
+        }
+        if window_states.contains(CsdWindowState::SUSPENDED) {
+            states.set(State::Suspended);
+        }
         states
     }
 }
@@ -331,3 +349,7 @@ pub enum PopupEvent {
     Configure(PopupConfigure),
     Done(WlSurfaceId),
 }
+
+#[cfg(test)]
+#[path = "xdg_shell_tests.rs"]
+mod tests;

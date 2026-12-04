@@ -98,6 +98,8 @@ use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::DataTransferTarget;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::SubsurfacePosition;
+use crate::serialization::wayland::SurfaceEvent;
+use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
@@ -479,6 +481,64 @@ impl Default for SelectionState {
     }
 }
 
+/// Duration a host `wl_surface.frame` callback may remain unanswered before
+/// `wprsc` treats the surface as occluded and pauses server-side encoding.
+pub const HOST_FRAME_WITHHELD_THRESHOLD: Duration = Duration::from_millis(250);
+
+/// Tracks host occlusion signals (`xdg_toplevel::State::Suspended` and
+/// withheld host `wl_surface.frame` callbacks) for a single [`RemoteSurface`]
+/// and deduplicates wire [`SurfaceEventPayload::Paused`] notifications.
+#[derive(Debug, Default)]
+pub(crate) struct SurfacePauseTracker {
+    suspended: bool,
+    frame_callback_sent_at: Option<Instant>,
+    frame_withheld: bool,
+    paused_sent: bool,
+}
+
+impl SurfacePauseTracker {
+    fn sync_paused(&mut self) -> Option<bool> {
+        let paused = self.suspended || self.frame_withheld;
+        if paused != self.paused_sent {
+            self.paused_sent = paused;
+            Some(paused)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn on_suspended(&mut self, suspended: bool) -> Option<bool> {
+        self.suspended = suspended;
+        self.sync_paused()
+    }
+
+    pub(crate) fn on_frame_requested(&mut self, now: Instant) {
+        self.frame_callback_sent_at.get_or_insert(now);
+    }
+
+    pub(crate) fn on_frame_done(&mut self) -> Option<bool> {
+        self.frame_callback_sent_at = None;
+        self.frame_withheld = false;
+        self.sync_paused()
+    }
+
+    pub(crate) fn check_frame_withheld(&mut self, now: Instant) -> Option<bool> {
+        if let Some(sent_at) = self.frame_callback_sent_at
+            && now.saturating_duration_since(sent_at) >= HOST_FRAME_WITHHELD_THRESHOLD
+        {
+            self.frame_withheld = true;
+            return self.sync_paused();
+        }
+        None
+    }
+
+    pub(crate) fn on_unmap(&mut self) -> Option<bool> {
+        self.frame_callback_sent_at = None;
+        self.frame_withheld = false;
+        self.sync_paused()
+    }
+}
+
 pub struct WprsClientState {
     qh: QueueHandle<Self>,
     conn: Connection,
@@ -616,9 +676,33 @@ impl WprsClientState {
         self.heartbeat.is_input_stalled(now)
     }
 
+    pub(crate) fn send_surface_paused(&self, surface_id: WlSurfaceId, paused: bool) {
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::Surface(SurfaceEvent {
+                surface_id,
+                payload: SurfaceEventPayload::Paused(paused),
+            })));
+    }
+
+    pub fn poll_withheld_frames(&mut self, now: Instant) {
+        let mut transitions = Vec::new();
+        for client in self.remote_display.clients.values_mut() {
+            for (&surface_id, surface) in &mut client.surfaces {
+                if let Some(paused) = surface.pause_tracker.check_frame_withheld(now) {
+                    transitions.push((surface_id, paused));
+                }
+            }
+        }
+        for (surface_id, paused) in transitions {
+            self.send_surface_paused(surface_id, paused);
+        }
+    }
+
     pub fn handle_heartbeat_tick(&mut self, now: Instant) -> HeartbeatTickAction {
         match self.heartbeat.on_tick(now) {
             ClientHeartbeatTick::SendHeartbeat(seq) => {
+                self.poll_withheld_frames(now);
                 self.serializer
                     .writer()
                     .send(SendType::Object(Event::Heartbeat { seq }));
@@ -1125,6 +1209,7 @@ pub struct RemoteSurface {
     pub input_region: Option<Region>,
     pub z_ordered_children: Vec<SubsurfacePosition>,
     pub frame_callback_completed: bool,
+    pub(crate) pause_tracker: SurfacePauseTracker,
     pub frame_damage: FrameDamage,
     pub pending_copy_damage: Vec<Rectangle<i32>>,
     pub pending_buffer_delta: Option<Point<i32>>,
@@ -1161,6 +1246,7 @@ impl RemoteSurface {
                 position: (0, 0).into(),
             }],
             frame_callback_completed: true,
+            pause_tracker: SurfacePauseTracker::default(),
             frame_damage: FrameDamage::Empty,
             pending_copy_damage: Vec::new(),
             pending_buffer_delta: None,
@@ -1207,7 +1293,7 @@ impl RemoteSurface {
     }
 
     #[instrument(skip(self), level = "debug")]
-    fn clear_buffer(&mut self) {
+    fn clear_buffer(&mut self) -> Option<bool> {
         let wl_surface = self.wl_surface().clone();
         self.drop_buffer();
         wl_surface.attach(None, 0, 0);
@@ -1215,10 +1301,11 @@ impl RemoteSurface {
         // callback on the prior frame from ever firing; unblock future commits
         // (including remap commits).
         self.frame_callback_completed = true;
+        self.pause_tracker.on_unmap()
     }
 
     #[instrument(skip(self), level = "debug")]
-    pub fn apply_buffer(&mut self, new_buffer: Option<BufferAssignment>) -> Result<()> {
+    pub fn apply_buffer(&mut self, new_buffer: Option<BufferAssignment>) -> Result<Option<bool>> {
         match new_buffer {
             Some(BufferAssignment::New(new_metadata)) => {
                 let Some(buffer) = &mut self.buffer else {
@@ -1234,19 +1321,18 @@ impl RemoteSurface {
                     );
                 }
                 buffer.state = RemoteBufferState::Dirty;
+                Ok(None)
             },
-            Some(BufferAssignment::Removed) => {
-                self.clear_buffer();
-            },
+            Some(BufferAssignment::Removed) => Ok(self.clear_buffer()),
             None => {
                 if self.has_in_flight_buffer() {
                     bail!(
                         "received non-buffer Commit while a prepared RawBuffer was awaiting Commit"
                     );
                 }
+                Ok(None)
             },
         }
-        Ok(())
     }
 
     fn draw_buffer_impl(&mut self, frame_qh: Option<&QueueHandle<WprsClientState>>) -> Result<()> {
@@ -1298,6 +1384,7 @@ impl RemoteSurface {
         if attached && let Some(qh) = frame_qh {
             self.frame(qh);
             self.frame_callback_completed = false;
+            self.pause_tracker.on_frame_requested(Instant::now());
         }
         self.commit();
         Ok(())

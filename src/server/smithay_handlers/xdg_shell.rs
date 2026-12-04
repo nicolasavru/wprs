@@ -273,6 +273,7 @@ impl WprsServerState {
                             .session_ref()
                             .frame_backpressure
                             .is_deferred(surface_id)
+                        && !self.session_ref().is_surface_paused(surface_id)
                     {
                         tracked.dirty = false;
                     }
@@ -600,6 +601,7 @@ impl XdgShellHandler for WprsServerState {
                         .session_ref()
                         .frame_backpressure
                         .is_deferred(surface_id)
+                    && !self.session_ref().is_surface_paused(surface_id)
                 {
                     tracked.dirty = false;
                 }
