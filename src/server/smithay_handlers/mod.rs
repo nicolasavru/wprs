@@ -23,7 +23,7 @@ mod xdg_shell;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ClientData;
-use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::backend::ClientId as BackendClientId;
 use smithay::reexports::wayland_server::backend::DisconnectReason;
 use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_output;
@@ -48,12 +48,14 @@ pub use xdg_shell::set_xdg_surface_attributes;
 pub use xdg_shell::set_xdg_toplevel_attributes;
 
 use crate::prelude::*;
+use crate::serialization::ClientId;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::SerializerWriter;
 use crate::server::WprsServerState;
 
 pub struct ClientState {
+    id: ClientId,
     compositor_state: CompositorClientState,
     pub writer: SerializerWriter<Request>,
 }
@@ -61,22 +63,25 @@ pub struct ClientState {
 impl ClientState {
     pub fn new(writer: SerializerWriter<Request>) -> Self {
         Self {
+            id: ClientId::next(),
             compositor_state: CompositorClientState::default(),
             writer,
         }
     }
+
+    pub fn id(&self) -> ClientId {
+        self.id
+    }
 }
 
 impl ClientData for ClientState {
-    #[instrument(skip(self), level = "debug")]
-    fn initialized(&self, client_id: ClientId) {}
+    #[instrument(skip(self), fields(id = self.id.0), level = "debug")]
+    fn initialized(&self, client_id: BackendClientId) {}
 
-    #[instrument(skip(self), level = "debug")]
-    fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
+    #[instrument(skip(self), fields(id = self.id.0), level = "debug")]
+    fn disconnected(&self, client_id: BackendClientId, reason: DisconnectReason) {
         self.writer
-            .send(SendType::Object(Request::ClientDisconnected(
-                client_id.into(),
-            )));
+            .send(SendType::Object(Request::ClientDisconnected(self.id)));
     }
 }
 

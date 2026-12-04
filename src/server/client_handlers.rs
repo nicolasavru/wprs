@@ -286,6 +286,7 @@ impl WprsServerState {
         let surface_order = get_surface_z_order(&surface);
         let parent = compositor::get_parent(&surface);
         let sync = parent.is_some() && compositor::is_sync_subsurface(&surface);
+        let parent_id = parent.as_ref().map(WlSurfaceId::new);
         let taken_dirty = if sync {
             Vec::new()
         } else {
@@ -311,7 +312,7 @@ impl WprsServerState {
             sync_subsurface_role(
                 &mut tracked.state,
                 matches!(surface_data.role, Some("subsurface")),
-                parent.as_ref().map(WlSurfaceId::new),
+                parent_id,
             );
             if let Some(Role::SubSurface(subsurface_state)) = &mut tracked.state.role {
                 subsurface_state.sync = sync;

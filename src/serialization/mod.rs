@@ -13,11 +13,8 @@
 // limitations under the License.
 
 use std::collections::VecDeque;
-use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::fmt::Debug;
-use std::hash::Hash;
-use std::hash::Hasher;
 use std::io::BufReader;
 use std::io::BufWriter;
 use std::io::Read;
@@ -33,6 +30,7 @@ use std::str;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -67,11 +65,11 @@ use rkyv::util::AlignedVec;
 use smithay::reexports::calloop::channel;
 use smithay::reexports::calloop::channel::Channel;
 use smithay::reexports::wayland_server::Client;
-use smithay::reexports::wayland_server::backend;
 use sysctl::Ctl;
 use sysctl::Sysctl;
 
 use crate::prelude::*;
+use crate::server::smithay_handlers::ClientState;
 use crate::utils;
 
 pub mod framing;
@@ -96,20 +94,18 @@ pub use framing::TileCacheConfig;
 pub struct ClientId(pub u64);
 
 impl ClientId {
+    pub(crate) fn next() -> Self {
+        static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+        assert!(id != 0, "ClientId counter overflowed u64");
+        Self(id)
+    }
+
     pub fn new(client: &Client) -> Self {
-        Self(hash(&client.id()))
-    }
-}
-
-impl From<backend::ClientId> for ClientId {
-    fn from(client_id: backend::ClientId) -> Self {
-        (&client_id).into()
-    }
-}
-
-impl From<&backend::ClientId> for ClientId {
-    fn from(client_id: &backend::ClientId) -> Self {
-        Self(hash(client_id))
+        client
+            .get_data::<ClientState>()
+            .expect("Wayland client missing ClientState")
+            .id()
     }
 }
 
@@ -145,14 +141,6 @@ pub enum Event {
     SetTileCacheConfig(TileCacheConfig),
     FrameAck { seq: u64 },
     Heartbeat { seq: u64 },
-}
-
-// TODO: test that object ids with same value from different clients hash
-// differently.
-pub fn hash<T: Hash>(t: &T) -> u64 {
-    let mut s = DefaultHasher::new();
-    t.hash(&mut s);
-    s.finish()
 }
 
 const CHANNEL_SIZE: usize = 1024;

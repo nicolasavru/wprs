@@ -215,11 +215,11 @@ impl WprsServerState {
                     tracked.dirty = true;
                 }
             }
-
-            if is_committed {
-                self.send_toplevel_request(surface, payload_to_send);
-            }
         });
+
+        if is_committed {
+            self.send_toplevel_request(surface, payload_to_send);
+        }
 
         if !self.serializer.other_end_connected() && surface.is_initial_configure_sent() {
             self.send_detached_toplevel_configure(surface);
@@ -439,7 +439,6 @@ impl XdgShellHandler for WprsServerState {
 
     fn ack_configure(&mut self, _surface: wl_surface::WlSurface, _configure: Configure) {}
 
-    // TODO: implement ClientId from WLSurface constructor
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         self.update_state_and_send_toplevel_request(
             &surface,

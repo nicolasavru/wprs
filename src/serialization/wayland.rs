@@ -15,6 +15,8 @@
 use std::fmt;
 use std::fmt::Debug;
 use std::num::NonZeroU32;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use anyhow::Error;
 use enum_as_inner::EnumAsInner;
@@ -25,13 +27,14 @@ use smithay::backend::input::AxisRelativeDirection as SmithayAxisRelativeDirecti
 use smithay::backend::input::AxisSource as SmithayAxisSource;
 use smithay::output::Subpixel as SmithaySubpixel;
 use smithay::reexports::wayland_server::Resource;
-use smithay::reexports::wayland_server::backend;
 use smithay::reexports::wayland_server::protocol::wl_output::Transform as SmithayWlTransform;
 use smithay::reexports::wayland_server::protocol::wl_shm::Format as SmithayBufferFormat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Transform as SmithayTransform;
+use smithay::wayland::compositor;
 use smithay::wayland::compositor::RectangleKind as SmithayRectangleKind;
 use smithay::wayland::compositor::RegionAttributes;
+use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::shm::BufferData as SmithayBufferData;
 use smithay::wayland::viewporter::ViewportCachedState;
 use smithay_client_toolkit::compositor::CompositorState;
@@ -52,7 +55,6 @@ use smithay_client_toolkit::seat::pointer::PointerEventKind as SctkPointerEventK
 use super::tuple::Tuple2;
 use crate::args;
 use crate::prelude::*;
-use crate::serialization;
 use crate::serialization::ClientId;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
@@ -63,14 +65,26 @@ use crate::serialization::xdg_shell;
 pub struct WlSurfaceId(pub u64);
 
 impl WlSurfaceId {
-    pub fn new(wl_surface: &WlSurface) -> Self {
-        Self(serialization::hash(&wl_surface.id()))
+    fn next() -> Self {
+        static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed);
+        assert!(id != 0, "WlSurfaceId counter overflowed u64");
+        Self(id)
     }
-}
 
-impl From<&backend::ObjectId> for WlSurfaceId {
-    fn from(object_id: &backend::ObjectId) -> Self {
-        Self(serialization::hash(object_id))
+    /// Returns the collision-free monotonic ID stored in `surface_data`,
+    /// assigning one on first access.
+    ///
+    /// Call this instead of [`Self::new`] when already inside a
+    /// `compositor::with_states` or `compositor::with_surface_tree_*`
+    /// callback for the same surface, because `compositor::with_states`
+    /// locks a non-reentrant per-surface mutex.
+    pub fn from_surface_data(surface_data: &SurfaceData) -> Self {
+        *surface_data.data_map.get_or_insert_threadsafe(Self::next)
+    }
+
+    pub fn new(wl_surface: &WlSurface) -> Self {
+        compositor::with_states(wl_surface, Self::from_surface_data)
     }
 }
 
@@ -94,7 +108,7 @@ pub struct SubSurfaceId(pub u64);
 
 impl SubSurfaceId {
     pub fn new(subsurface_id: &WlSurfaceId) -> Self {
-        Self(serialization::hash(&subsurface_id))
+        Self(subsurface_id.0)
     }
 }
 

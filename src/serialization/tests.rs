@@ -1456,3 +1456,13 @@ fn test_live_write_read_loop_pointer_motion_coalescing_and_batching() {
     // 1 Version handshake write + 1 batched write for all 4 surviving events!
     assert_eq!(write_calls.load(Ordering::Relaxed), 2);
 }
+
+#[test]
+fn test_client_id_next_monotonic_nonzero() {
+    let id1 = ClientId::next();
+    let id2 = ClientId::next();
+    let id3 = ClientId::next();
+    assert!(id1.0 > 0);
+    assert!(id2.0 > id1.0);
+    assert!(id3.0 > id2.0);
+}

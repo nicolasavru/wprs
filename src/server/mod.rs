@@ -454,14 +454,9 @@ pub struct WprsServerState {
     /// `serializer` so teardown closes any active tile stream before joining
     /// the worker.
     pub(crate) encode_pipeline: EncodePipeline,
-    /// Reverse map from WlSurfaceId, which is the hash of ObjectId, back to its
-    /// source ObjectId. We can't put this in SurfaceState because is
-    /// serializable, while this only has meaning locally. We need this for
-    /// finding the local surface associated with a remote pointer/keyboard
-    /// event. Left is the serialized surface id and right is the local, native
-    /// surface id.
-    // object_map:
-    // left: serialized surface id, right: local native surface id
+    /// Reverse map from monotonic `WlSurfaceId` back to its local Wayland
+    /// `ObjectId`, used to look up the local surface for incoming remote
+    /// pointer, keyboard, and drag-and-drop events.
     pub object_map: HashMap<WlSurfaceId, ObjectId>,
     /// Tracks the last synced buffer metadata and shadow pixels sent to the
     /// currently connected client for each surface so `commit_impl` can diff
@@ -878,8 +873,7 @@ impl WprsServerState {
     #[instrument(skip(self), level = "debug")]
     pub fn insert_surface(&mut self, surface: &WlSurface) -> Result<()> {
         let initial_state = SurfaceState::new(surface, None).location(loc!())?;
-        self.object_map
-            .insert(WlSurfaceId::new(surface), surface.id());
+        self.object_map.insert(initial_state.id, surface.id());
 
         let newly_inserted = compositor::with_states(surface, |surface_data| {
             surface_data.data_map.insert_if_missing_threadsafe(|| {

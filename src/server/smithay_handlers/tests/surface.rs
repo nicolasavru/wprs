@@ -15,17 +15,32 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use smithay::reexports::wayland_server::Display;
+use smithay::reexports::wayland_server::backend::ClientData;
+use smithay::reexports::wayland_server::backend::ClientId as BackendClientId;
+use smithay::reexports::wayland_server::backend::DisconnectReason;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
+use smithay::wayland::compositor;
+use smithay_client_toolkit::reexports::client::Connection;
+use smithay_client_toolkit::reexports::client::EventQueue;
+use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm;
 
 use super::WaylandTestHarness;
+use super::WireClientData;
 use crate::constants;
 use crate::filtering;
 use crate::serialization::ClientId as WireClientId;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SubSurfaceState;
 use crate::serialization::wayland::SubsurfacePosition;
@@ -33,6 +48,7 @@ use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::server::smithay_handlers::ClientState;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::smithay_handlers::take_dirty_sync_descendants;
 
@@ -1007,4 +1023,243 @@ fn test_wl_surface_frame_pacing_deferred_detached_and_disconnect_wire() {
         !h.client_data.frame_callbacks_done.is_empty()
     });
     assert_eq!(h.client_data.frame_callbacks_done, vec![400]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_monotonic_client_and_surface_ids_across_clients_and_protocol_reuse() {
+    let mut h = WaylandTestHarness::new(true);
+
+    // Connect a second independent Wayland client to the same `wprsd` display.
+    let (server_sock_b, client_sock_b) = UnixStream::pair().unwrap();
+    h.display
+        .handle()
+        .insert_client(
+            server_sock_b,
+            Arc::new(ClientState::new(h.state.serializer.writer())),
+        )
+        .unwrap();
+    let conn_b = Connection::from_socket(client_sock_b).unwrap();
+    let mut event_queue_b: EventQueue<WireClientData> = conn_b.new_event_queue();
+    let qh_b = event_queue_b.handle();
+    let mut client_data_b = WireClientData::default();
+    let registry_b = conn_b.display().get_registry(&qh_b, ());
+
+    let roundtrip_b = |h: &mut WaylandTestHarness,
+                       conn_b: &Connection,
+                       queue_b: &mut EventQueue<WireClientData>,
+                       data_b: &mut WireClientData| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn_b.display().sync(&queue_b.handle(), Arc::clone(&done));
+        conn_b.flush().unwrap();
+        h.display.dispatch_clients(&mut h.state).unwrap();
+        h.display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            queue_b.blocking_dispatch(data_b).unwrap();
+        }
+        h.drain_pending_encode();
+    };
+    roundtrip_b(&mut h, &conn_b, &mut event_queue_b, &mut client_data_b);
+    roundtrip_b(&mut h, &conn_b, &mut event_queue_b, &mut client_data_b);
+
+    let compositor_a = h.client_data.compositor.clone().unwrap();
+    let xdg_wm_base_a = h.client_data.xdg_wm_base.clone().unwrap();
+    let compositor_b = client_data_b.compositor.clone().unwrap();
+    let xdg_wm_base_b = client_data_b.xdg_wm_base.clone().unwrap();
+
+    // 1. Both clients create a toplevel surface with identical Wayland protocol
+    //    IDs and must receive distinct, non-zero, strictly monotonic
+    //    `ClientId`s and `WlSurfaceId`s.
+    let surf_a1 = compositor_a.create_surface(&h.qh, ());
+    let xdg_a1 = xdg_wm_base_a.get_xdg_surface(&surf_a1, &h.qh, ());
+    let tl_a1 = xdg_a1.get_toplevel(&h.qh, ());
+    let surf_b1 = compositor_b.create_surface(&qh_b, ());
+    let xdg_b1 = xdg_wm_base_b.get_xdg_surface(&surf_b1, &qh_b, ());
+    let tl_b1 = xdg_b1.get_toplevel(&qh_b, ());
+    let shared_proto_id = surf_a1.id().protocol_id();
+    assert_eq!(
+        surf_b1.id().protocol_id(),
+        shared_proto_id,
+        "both clients must allocate the same Wayland protocol object ID"
+    );
+
+    surf_a1.commit();
+    h.roundtrip();
+    let (client_a_id, surf_a1_id) = h
+        .drain_requests()
+        .into_iter()
+        .find_map(|req| match req {
+            Request::Surface(SurfaceRequest {
+                client,
+                surface,
+                payload: SurfaceRequestPayload::Commit(_),
+            }) => Some((client, surface)),
+            _ => None,
+        })
+        .expect("client A commit must emit SurfaceRequest::Commit");
+
+    surf_b1.commit();
+    roundtrip_b(&mut h, &conn_b, &mut event_queue_b, &mut client_data_b);
+    let (client_b_id, surf_b1_id) = h
+        .drain_requests()
+        .into_iter()
+        .find_map(|req| match req {
+            Request::Surface(SurfaceRequest {
+                client,
+                surface,
+                payload: SurfaceRequestPayload::Commit(_),
+            }) => Some((client, surface)),
+            _ => None,
+        })
+        .expect("client B commit must emit SurfaceRequest::Commit");
+
+    assert!(client_a_id.0 > 0);
+    assert!(client_b_id.0 > client_a_id.0);
+    assert!(surf_a1_id.0 > 0);
+    assert!(surf_b1_id.0 > surf_a1_id.0);
+
+    // 2. Repeated `ClientId::new`, `WlSurfaceId::new`, `from_surface_data`, and
+    //    `ClientSurface::new` calls on the same handles return identical IDs.
+    {
+        let oid_a = h.state.object_map[&surf_a1_id].clone();
+        let server_client_a = h.state.dh.get_client(oid_a.clone()).unwrap();
+        let server_surf_a: ServerWlSurface = server_client_a
+            .object_from_protocol_id(&h.state.dh, oid_a.protocol_id())
+            .unwrap();
+        assert_eq!(WireClientId::new(&server_client_a), client_a_id);
+        assert_eq!(WlSurfaceId::new(&server_surf_a), surf_a1_id);
+        assert_eq!(
+            compositor::with_states(&server_surf_a, WlSurfaceId::from_surface_data),
+            surf_a1_id
+        );
+        assert_eq!(
+            ClientSurface::new(&server_surf_a).unwrap(),
+            ClientSurface {
+                client: client_a_id,
+                surface: surf_a1_id,
+            }
+        );
+
+        let oid_b = h.state.object_map[&surf_b1_id].clone();
+        let server_client_b = h.state.dh.get_client(oid_b.clone()).unwrap();
+        let server_surf_b: ServerWlSurface = server_client_b
+            .object_from_protocol_id(&h.state.dh, oid_b.protocol_id())
+            .unwrap();
+        assert_eq!(WireClientId::new(&server_client_b), client_b_id);
+        assert_eq!(WlSurfaceId::new(&server_surf_b), surf_b1_id);
+        assert_eq!(
+            compositor::with_states(&server_surf_b, WlSurfaceId::from_surface_data),
+            surf_b1_id
+        );
+        assert_eq!(
+            ClientSurface::new(&server_surf_b).unwrap(),
+            ClientSurface {
+                client: client_b_id,
+                surface: surf_b1_id,
+            }
+        );
+    }
+
+    // IDs remain stable across `wprsc` disconnect and reconnect sync.
+    h.disconnect_wprsc();
+    h.connect_wprsc();
+    let resynced: HashSet<(WireClientId, WlSurfaceId)> = h
+        .drain_requests()
+        .into_iter()
+        .filter_map(|req| match req {
+            Request::Surface(SurfaceRequest {
+                client,
+                surface,
+                payload: SurfaceRequestPayload::Commit(_),
+            }) => Some((client, surface)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resynced,
+        HashSet::from([(client_a_id, surf_a1_id), (client_b_id, surf_b1_id)])
+    );
+
+    // 3. Destroying `surf_a1` and recreating a new surface on client A reuses
+    //    the Wayland protocol object ID, yet allocates a strictly newer
+    //    monotonic `WlSurfaceId`.
+    tl_a1.destroy();
+    xdg_a1.destroy();
+    surf_a1.destroy();
+    h.roundtrip();
+    assert!(h.drain_requests().iter().any(|req| matches!(
+        req,
+        Request::Surface(SurfaceRequest {
+            client,
+            surface,
+            payload: SurfaceRequestPayload::Destroyed,
+        }) if *client == client_a_id && *surface == surf_a1_id
+    )));
+
+    let surf_a2 = compositor_a.create_surface(&h.qh, ());
+    assert_eq!(
+        surf_a2.id().protocol_id(),
+        shared_proto_id,
+        "client A must reuse the destroyed surface's protocol object ID"
+    );
+    surf_a2.commit();
+    h.roundtrip();
+    let (client_a2_id, surf_a2_id) = h
+        .drain_requests()
+        .into_iter()
+        .find_map(|req| match req {
+            Request::Surface(SurfaceRequest {
+                client,
+                surface,
+                payload: SurfaceRequestPayload::Commit(_),
+            }) => Some((client, surface)),
+            _ => None,
+        })
+        .expect("recreated surface must emit SurfaceRequest::Commit");
+    assert_eq!(client_a2_id, client_a_id);
+    assert!(surf_a2_id.0 > surf_b1_id.0);
+    assert_ne!(surf_a2_id, surf_a1_id);
+
+    // 4. Disconnecting client B emits `Request::ClientDisconnected` with the
+    //    exact monotonic `ClientId` previously reported in its requests.
+    drop(tl_b1);
+    drop(xdg_b1);
+    drop(surf_b1);
+    drop(xdg_wm_base_b);
+    drop(compositor_b);
+    drop(registry_b);
+    drop(qh_b);
+    drop(event_queue_b);
+    drop(client_data_b);
+    drop(conn_b);
+    h.display.dispatch_clients(&mut h.state).unwrap();
+    h.display.flush_clients().unwrap();
+    let disconnected_ids: Vec<WireClientId> = h
+        .drain_requests()
+        .into_iter()
+        .filter_map(|req| match req {
+            Request::ClientDisconnected(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(disconnected_ids, vec![client_b_id]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+#[should_panic(expected = "Wayland client missing ClientState")]
+fn test_client_id_new_panics_without_client_state() {
+    struct NoClientState;
+    impl ClientData for NoClientState {
+        fn initialized(&self, _client_id: BackendClientId) {}
+        fn disconnected(&self, _client_id: BackendClientId, _reason: DisconnectReason) {}
+    }
+
+    let display: Display<()> = Display::new().unwrap();
+    let (server_sock, _client_sock) = UnixStream::pair().unwrap();
+    let client = display
+        .handle()
+        .insert_client(server_sock, Arc::new(NoClientState))
+        .unwrap();
+    let _ = WireClientId::new(&client);
 }

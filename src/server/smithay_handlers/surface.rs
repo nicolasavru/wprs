@@ -403,7 +403,7 @@ pub(crate) fn get_surface_z_order(surface: &WlSurface) -> Vec<SubsurfacePosition
                 TraversalAction::SkipChildren
             }
         },
-        |s, surface_data, &is_root| {
+        |_s, surface_data, &is_root| {
             let position = if is_root {
                 (0, 0).into()
             } else {
@@ -415,7 +415,7 @@ pub(crate) fn get_surface_z_order(surface: &WlSurface) -> Vec<SubsurfacePosition
                     .into()
             };
             surface_order.push(SubsurfacePosition {
-                id: WlSurfaceId::new(s),
+                id: WlSurfaceId::from_surface_data(surface_data),
                 position,
             });
         },
@@ -480,7 +480,7 @@ pub fn commit_impl(
     surface_data: &SurfaceData,
     state: &mut WprsServerState,
     sync: bool,
-    parent: Option<WlSurface>,
+    parent_id: Option<WlSurfaceId>,
     surface_order: Vec<SubsurfacePosition>,
     children_dirty: bool,
 ) -> Result<bool> {
@@ -500,7 +500,7 @@ pub fn commit_impl(
     sync_subsurface_role(
         &mut tracked.state,
         matches!(surface_data.role, Some("subsurface")),
-        parent.as_ref().map(WlSurfaceId::new),
+        parent_id,
     );
 
     tracked.state.z_ordered_children = surface_order;
@@ -767,6 +767,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     // destroyed while clearing `parent`; a parentless surface has no ancestor
     // to flush it.
     let sync = parent.is_some() && compositor::is_sync_subsurface(surface);
+    let parent_id = parent.as_ref().map(WlSurfaceId::new);
     let surface_id = WlSurfaceId::new(surface);
     // Smithay applies a desync root's effectively-sync descendants before the
     // root (and `on_commit_buffer_handler` leaves sync subsurfaces' `NewBuffer`
@@ -798,7 +799,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
                     surface_data,
                     state,
                     sync,
-                    parent,
+                    parent_id,
                     surface_order,
                     children_dirty,
                 )

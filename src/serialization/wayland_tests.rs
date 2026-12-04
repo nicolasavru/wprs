@@ -366,3 +366,25 @@ fn test_data_to_transfer_debug_redacts_by_default() {
     assert!(formatted.contains("eof: false"), "{formatted}");
     assert!(!formatted.contains("115"), "{formatted}");
 }
+
+#[test]
+fn test_subsurface_id_bijective_and_wire_roundtrip() {
+    let s1 = WlSurfaceId(1);
+    let s2 = WlSurfaceId(2);
+    let s_max = WlSurfaceId(u64::MAX);
+
+    let sub1 = SubSurfaceId::new(&s1);
+    let sub2 = SubSurfaceId::new(&s2);
+    let sub_max = SubSurfaceId::new(&s_max);
+
+    assert_eq!(sub1, SubSurfaceId(1));
+    assert_eq!(sub2, SubSurfaceId(2));
+    assert_eq!(sub_max, SubSurfaceId(u64::MAX));
+    assert_eq!(sub1, SubSurfaceId::new(&s1));
+    assert_ne!(sub1, sub2);
+    assert_ne!(sub2, sub_max);
+
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&sub_max).unwrap();
+    let decoded = rkyv::from_bytes::<SubSurfaceId, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, sub_max);
+}
