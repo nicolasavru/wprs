@@ -32,6 +32,7 @@ use crate::client::RemoteBufferState;
 use crate::client::proto_conv::IntoSctk;
 use crate::client::shm_pool::ShmBuffer;
 use crate::client::shm_pool::ShmSlotPool;
+use crate::client_utils::DecodedDamage;
 use crate::filtering;
 use crate::filtering::ValidatedTileStream;
 use crate::prelude::*;
@@ -39,15 +40,13 @@ use crate::serialization::ClientId;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::framing::CompressedTileStream;
-use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
 
 pub(crate) struct DecodedFrame {
     pub(crate) buffer: RemoteBuffer,
-    pub(crate) copy_damage: Vec<Rectangle<i32>>,
-    pub(crate) full_damage: bool,
+    pub(crate) damage: DecodedDamage,
 }
 
 /// Completed frame-decode outcome returned from the `"wprsc-decode"` worker to
@@ -101,13 +100,8 @@ fn decode_frame(
     }
     let validated = ValidatedTileStream::new(buffer_stream).location(loc!())?;
     let metadata = validated.metadata();
-    let copy_damage: Vec<Rectangle<i32>> = validated
-        .copy_rects()
-        .iter()
-        .map(|cr| cr.dst_damage_rect())
-        .collect();
 
-    let (mut buffer, full_damage) = match prev_buffer {
+    let (mut buffer, is_new_buffer) = match prev_buffer {
         Some(mut buffer) if buffer.metadata == metadata => {
             buffer.state = RemoteBufferState::Prepared;
             (buffer, false)
@@ -152,6 +146,14 @@ fn decode_frame(
         },
     };
 
+    let damage = match (!is_new_buffer)
+        .then(|| validated.incremental_tile_rects())
+        .flatten()
+    {
+        Some(tile_rects) => DecodedDamage::from_incremental(validated.copy_rects(), tile_rects),
+        None => DecodedDamage::full(),
+    };
+
     filtering::decompress_and_unfilter_streaming_with_stride(
         validated,
         decompressor,
@@ -161,11 +163,7 @@ fn decode_frame(
     )
     .location(loc!())?;
 
-    Ok(DecodedFrame {
-        buffer,
-        copy_damage,
-        full_damage,
-    })
+    Ok(DecodedFrame { buffer, damage })
 }
 
 #[instrument(skip_all, level = "debug")]

@@ -24,6 +24,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 
 use crate::constants;
 use crate::filtering;
+use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Rectangle;
@@ -449,6 +450,143 @@ pub(crate) fn advance_two_slot_swapchain<P, B, H: Default, C: Copy>(
     let old_active = std::mem::replace(active_buffer, new_buffer);
     *back_buffer = Some((old_active, snapshot(cur)));
     Ok(SwapchainStep::Allocated)
+}
+
+fn rect_list_area(rects: &[Rectangle<i32>]) -> u64 {
+    rects.iter().fold(0u64, |acc, r| {
+        if r.size.w > 0 && r.size.h > 0 {
+            acc.saturating_add((r.size.w as u64) * (r.size.h as u64))
+        } else {
+            acc
+        }
+    })
+}
+
+/// Pixel-exact buffer-space damage computed from a decoded frame stream.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct DecodedDamage {
+    damage: FrameDamage,
+    /// Number of leading [`CopyRect`] destination rects inside `FrameDamage::Rects`.
+    copy_rect_count: usize,
+}
+
+impl DecodedDamage {
+    pub(crate) const fn full() -> Self {
+        Self {
+            damage: FrameDamage::Full,
+            copy_rect_count: 0,
+        }
+    }
+
+    pub(crate) const fn empty() -> Self {
+        Self {
+            damage: FrameDamage::Empty,
+            copy_rect_count: 0,
+        }
+    }
+
+    /// Builds decoded buffer-space damage from an incremental frame's validated
+    /// `copy_rects` and `tile_rects`, omitting any tile already contained inside
+    /// a `copy_rects` destination and promoting directly to [`FrameDamage::Full`]
+    /// at [`constants::SENT_DAMAGE_LIMIT`] without over-allocating.
+    pub(crate) fn from_incremental(copy_rects: &[CopyRect], tile_rects: &[TileRect]) -> Self {
+        let max_rects = constants::SENT_DAMAGE_LIMIT - 1;
+        if copy_rects.is_empty() {
+            if tile_rects.is_empty() {
+                return Self::empty();
+            }
+            if tile_rects.len() > max_rects {
+                return Self::full();
+            }
+        } else if copy_rects.len() > max_rects {
+            return Self::full();
+        }
+
+        let mut rects = Vec::with_capacity(
+            copy_rects
+                .len()
+                .saturating_add(tile_rects.len())
+                .min(max_rects),
+        );
+        for &cr in copy_rects {
+            if cr.w == 0 || cr.h == 0 {
+                continue;
+            }
+            rects.push(cr.dst_damage_rect());
+        }
+        let copy_rect_count = rects.len();
+
+        for &tile in tile_rects {
+            if tile.w == 0 || tile.h == 0 {
+                continue;
+            }
+            if copy_rects
+                .iter()
+                .any(|cr| cr.w > 0 && cr.h > 0 && rect_contains(cr.dst_rect(), tile))
+            {
+                continue;
+            }
+            if rects.len() >= max_rects {
+                return Self::full();
+            }
+            rects.push(Rectangle::new(
+                tile.x as i32,
+                tile.y as i32,
+                tile.w as i32,
+                tile.h as i32,
+            ));
+        }
+
+        if rects.is_empty() {
+            Self::empty()
+        } else {
+            Self {
+                damage: FrameDamage::Rects(rects),
+                copy_rect_count,
+            }
+        }
+    }
+}
+
+impl FrameDamage {
+    /// Merges a buffer commit whose pixel-exact decoded damage is known.
+    ///
+    /// Prefers `decoded` whenever `app_damage` is absent, empty, or at least as
+    /// large in pixel area, while keeping strictly tighter non-empty
+    /// `app_damage` (still ensuring every [`CopyRect`] destination is covered).
+    pub(crate) fn merge_decoded_commit(
+        &mut self,
+        decoded: DecodedDamage,
+        app_damage: Option<Vec<Rectangle<i32>>>,
+    ) {
+        if matches!(self, Self::Full) {
+            return;
+        }
+        match decoded.damage {
+            Self::Full => *self = Self::Full,
+            Self::Empty => {},
+            Self::Rects(dec_rects) => {
+                let existing_len = match self {
+                    Self::Empty => 0,
+                    Self::Rects(existing) => existing.len(),
+                    Self::Full => unreachable!("Full returned early above."),
+                };
+                if let Some(app_rects) = app_damage
+                    && existing_len.saturating_add(app_rects.len()) < constants::SENT_DAMAGE_LIMIT
+                {
+                    let app_area = rect_list_area(&app_rects);
+                    if app_area > 0 && app_area < rect_list_area(&dec_rects) {
+                        self.add_rects(app_rects);
+                        for &copy_rect in &dec_rects[..decoded.copy_rect_count] {
+                            self.ensure_covered(copy_rect);
+                        }
+                        return;
+                    }
+                }
+                self.add_rects(dec_rects);
+            },
+        }
+    }
 }
 
 #[cfg(test)]
