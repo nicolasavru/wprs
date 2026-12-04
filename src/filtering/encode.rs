@@ -828,7 +828,11 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
     } else {
         AlphaChannel::Omitted
     };
-    LeafPayload::Jpeg { data, alpha }
+    LeafPayload::Jpeg {
+        quality,
+        data,
+        alpha,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2084,7 +2088,11 @@ const fn leaf_payload_wire_body_bytes(leaf: &LeafPayload) -> u64 {
         } => {
             predictors.len() as u64 + encoded_bytes_wire_len(color) + alpha_channel_wire_len(alpha)
         },
-        LeafPayload::Jpeg { data, alpha } => 4 + data.len() as u64 + alpha_channel_wire_len(alpha),
+        LeafPayload::Jpeg {
+            quality: _,
+            data,
+            alpha,
+        } => 1 + 4 + data.len() as u64 + alpha_channel_wire_len(alpha),
     }
 }
 

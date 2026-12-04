@@ -252,6 +252,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 alpha: AlphaChannel::Constant(0x80),
             },
             LeafPayload::Jpeg {
+                quality: 90,
                 data: vec![0xFF, 0xD8, 0xFF, 0xD9],
                 alpha: AlphaChannel::Constant(0x80),
             },
@@ -474,6 +475,7 @@ fn test_jpeg_and_split_decoder_errors() {
             compressor,
         );
         let TilePayload::Leaf(LeafPayload::Jpeg {
+            quality: valid_32x32_quality,
             data: valid_32x32_jpeg,
             ..
         }) = &encoded.tiles[0].payload
@@ -498,6 +500,7 @@ fn test_jpeg_and_split_decoder_errors() {
                     tile_idx: 0,
                     cache_put: None,
                     payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                        quality: *valid_32x32_quality,
                         data: valid_32x32_jpeg.clone(),
                         alpha: AlphaChannel::Omitted,
                     }),
@@ -522,6 +525,7 @@ fn test_jpeg_and_split_decoder_errors() {
                     tile_idx: 0,
                     cache_put: None,
                     payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                        quality: 90,
                         data: bad_bytes,
                         alpha: AlphaChannel::Omitted,
                     }),

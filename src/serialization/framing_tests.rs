@@ -385,6 +385,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             tile_idx: 0,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                quality: 90,
                 data: vec![0xFF, 0xD8, 0xFF, 0xD9],
                 alpha: AlphaChannel::Omitted,
             }),
@@ -446,6 +447,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             tile_idx: 0,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                quality: 90,
                 data: vec![0xFF, 0xD8, 0xAA, 0xFF, 0xD9],
                 alpha: AlphaChannel::Constant(0x80),
             }),
@@ -454,6 +456,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             tile_idx: 0,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                quality: 85,
                 data: vec![0xFF, 0xD8, 0xBB, 0xFF, 0xD9],
                 alpha: AlphaChannel::Uncompressed(vec![0x42; 12]),
             }),
@@ -462,6 +465,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             tile_idx: 0,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                quality: 70,
                 data: vec![0xFF, 0xD8, 0xCC, 0xFF, 0xD9],
                 alpha: AlphaChannel::Zstd(vec![7, 8, 9]),
             }),
@@ -1056,6 +1060,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
             SubTile {
                 rect: tr(384, 0, 128, 128),
                 payload: LeafPayload::Jpeg {
+                    quality: 90,
                     data: vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9],
                     alpha: AlphaChannel::Omitted,
                 },
@@ -1071,6 +1076,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
             SubTile {
                 rect: tr(384, 128, 128, 128),
                 payload: LeafPayload::Jpeg {
+                    quality: 85,
                     data: vec![0xFF, 0xD8, 0x02, 0xFF, 0xD9],
                     alpha: AlphaChannel::Constant(0x80),
                 },
@@ -1101,6 +1107,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
             SubTile {
                 rect: tr(128, 256, 128, 128),
                 payload: LeafPayload::Jpeg {
+                    quality: 70,
                     data: vec![0xFF, 0xD8, 0xFF, 0xD9],
                     alpha: AlphaChannel::Omitted,
                 },
@@ -1124,6 +1131,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
     u8::from(PayloadTag::JpegOpaque)
         .framed_write(&mut bad_jpeg_wire)
         .unwrap();
+    90u8.framed_write(&mut bad_jpeg_wire).unwrap();
     over_jpeg.framed_write(&mut bad_jpeg_wire).unwrap();
     let hdr_len = bad_jpeg_wire.len();
     bad_jpeg_wire.resize(hdr_len + 16, 0xCD);
@@ -1136,6 +1144,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
         tile_idx: 0,
         cache_put: None,
         payload: TilePayload::Leaf(LeafPayload::Jpeg {
+            quality: 90,
             data: Vec::new(),
             alpha: AlphaChannel::Omitted,
         }),
@@ -1150,6 +1159,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
     u8::from(PayloadTag::JpegOpaque)
         .framed_write(&mut empty_jpeg_wire)
         .unwrap();
+    90u8.framed_write(&mut empty_jpeg_wire).unwrap();
     0u32.framed_write(&mut empty_jpeg_wire).unwrap();
     assert!(
         CompressedTile::read_framed(&[small_128], false, &mut empty_jpeg_wire.as_slice()).is_err()
@@ -1885,7 +1895,7 @@ fn assert_tile_exact_capacity(tile: &CompressedTile) {
                 },
             }
         },
-        TilePayload::Leaf(LeafPayload::Jpeg { data, alpha }) => {
+        TilePayload::Leaf(LeafPayload::Jpeg { data, alpha, .. }) => {
             assert_eq!(data.capacity(), data.len());
             match alpha {
                 AlphaChannel::Omitted | AlphaChannel::Constant(_) => {},
@@ -1955,6 +1965,7 @@ fn exact_capacity_test_tiles() -> (TileRect, Vec<(CompressedTile, bool)>) {
                 tile_idx: 0,
                 cache_put: None,
                 payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                    quality: 90,
                     data: vec![0x33; 180_000],
                     alpha: AlphaChannel::Omitted,
                 }),
@@ -2150,4 +2161,74 @@ fn test_read_exact_bounded_capacity_unix_stream() {
         assert_tile_exact_capacity(&decoded);
     }
     writer.join().unwrap();
+}
+
+#[test]
+fn test_jpeg_leaf_quality_roundtrip_and_bounds() {
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 16,
+    };
+    let tile_rects = [rect];
+
+    for quality in [MIN_JPEG_QUALITY, 50, 70, 85, 90, 95, MAX_JPEG_QUALITY] {
+        for (alpha, has_alpha) in [
+            (AlphaChannel::Omitted, false),
+            (AlphaChannel::Constant(0x7F), true),
+        ] {
+            let tile = CompressedTile {
+                tile_idx: 0,
+                cache_put: None,
+                payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                    quality,
+                    data: vec![0xFF, 0xD8, quality, 0xFF, 0xD9],
+                    alpha,
+                }),
+            };
+            assert!(tile.payload.validate_put(rect, has_alpha).is_ok());
+            assert_eq!(
+                tile.payload.payload_len(),
+                1 + 5 + if has_alpha { 1 } else { 0 }
+            );
+            let mut wire = Vec::new();
+            tile.write_framed(rect, has_alpha, &mut wire).unwrap();
+            let decoded =
+                CompressedTile::read_framed(&tile_rects, has_alpha, &mut wire.as_slice()).unwrap();
+            assert_eq!(decoded, tile);
+        }
+    }
+
+    // Out-of-range qualities (`0`, `101`, `255`) must fail on `validate_put`,
+    // `write_framed`, and `read_framed` BEFORE reading the payload length.
+    for bad_q in [0u8, MAX_JPEG_QUALITY + 1, 255] {
+        let bad_tile = CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                quality: bad_q,
+                data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                alpha: AlphaChannel::Omitted,
+            }),
+        };
+        assert!(bad_tile.payload.validate_put(rect, false).is_err());
+        assert!(bad_tile.write_framed(rect, false, &mut Vec::new()).is_err());
+
+        for (tag, has_alpha) in [
+            (u8::from(PayloadTag::JpegOpaque), false),
+            (u8::from(PayloadTag::JpegAlpha), true),
+        ] {
+            let mut wire = Vec::new();
+            0u32.framed_write(&mut wire).unwrap();
+            tag.framed_write(&mut wire).unwrap();
+            bad_q.framed_write(&mut wire).unwrap();
+            // Trailing unread sentinel bytes (including a huge length) must not be consumed.
+            u32::MAX.framed_write(&mut wire).unwrap();
+            wire.extend_from_slice(&[0xAB; 8]);
+            let mut rdr = wire.as_slice();
+            assert!(CompressedTile::read_framed(&tile_rects, has_alpha, &mut rdr).is_err());
+            assert_eq!(rdr.len(), 12);
+        }
+    }
 }

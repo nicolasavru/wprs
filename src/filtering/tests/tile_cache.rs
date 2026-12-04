@@ -1627,6 +1627,7 @@ fn test_client_tile_cache_evict_resync_capacity_retention_and_rss_cap() {
                 put: CachePut::small(slot_id),
                 rect,
                 payload: TilePayload::Leaf(LeafPayload::Jpeg {
+                    quality: 90,
                     data: px.to_vec(),
                     alpha: AlphaChannel::Omitted,
                 }),
@@ -2777,6 +2778,7 @@ fn test_uninit_shadow_slot_and_row_scratch_miri_safe() {
     let px = Vec4u8(0x11, 0x22, 0x33, 0xFF);
     let dummy_l1_payload = || {
         TilePayload::Leaf(LeafPayload::Jpeg {
+            quality: 90,
             data: vec![0xFF, 0xD8, 0xFF, 0xD9],
             alpha: AlphaChannel::Omitted,
         })

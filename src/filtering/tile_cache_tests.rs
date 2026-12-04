@@ -38,11 +38,13 @@ fn make_scan(id: u64) -> TileHashResult {
 }
 
 fn make_synthetic_payload(id: u64, raw_len: usize) -> TilePayload {
-    let mut data = vec![0u8; raw_len];
+    assert!(raw_len >= 2);
+    let mut data = vec![0u8; raw_len - 1];
     for (i, b) in data.iter_mut().enumerate() {
         *b = (id as u8).wrapping_add(i as u8);
     }
     TilePayload::Leaf(LeafPayload::Jpeg {
+        quality: 90,
         data,
         alpha: AlphaChannel::Omitted,
     })

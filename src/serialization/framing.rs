@@ -1633,6 +1633,7 @@ pub enum LeafPayload {
         alpha: AlphaChannel,
     },
     Jpeg {
+        quality: u8,
         data: Vec<u8>,
         alpha: AlphaChannel,
     },
@@ -1688,7 +1689,7 @@ impl LeafPayload {
                 color,
                 alpha,
             } => predictors.len() + color.len() + alpha.payload_len(),
-            Self::Jpeg { data, alpha } => data.len() + alpha.payload_len(),
+            Self::Jpeg { data, alpha, .. } => 1 + data.len() + alpha.payload_len(),
         }
     }
 
@@ -1708,7 +1709,7 @@ impl LeafPayload {
                 color.shrink_excess_capacity();
                 alpha.shrink_excess_capacity();
             },
-            Self::Jpeg { data, alpha } => {
+            Self::Jpeg { data, alpha, .. } => {
                 shrink_vec_if_excess(data);
                 alpha.shrink_excess_capacity();
             },
@@ -1755,7 +1756,16 @@ impl LeafPayload {
                 color.validate(pixels * 3).location(loc!())?;
                 alpha.validate(pixels, has_alpha).location(loc!())
             },
-            Self::Jpeg { data, alpha } => {
+            Self::Jpeg {
+                quality,
+                data,
+                alpha,
+            } => {
+                if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(quality) {
+                    bail!(
+                        "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
+                    );
+                }
                 let max_bytes = max_jpeg_bytes(pixels);
                 if data.is_empty() || data.len() > max_bytes {
                     bail!(
@@ -1804,7 +1814,12 @@ impl LeafPayload {
                     alpha.write_framed(pixels, stream).location(loc!())?;
                 }
             },
-            Self::Jpeg { data, alpha } => {
+            Self::Jpeg {
+                quality,
+                data,
+                alpha,
+            } => {
+                quality.framed_write(stream).location(loc!())?;
                 data.framed_write(stream).location(loc!())?;
                 if !matches!(alpha, AlphaChannel::Omitted) {
                     alpha.write_framed(pixels, stream).location(loc!())?;
@@ -1882,6 +1897,12 @@ impl LeafPayload {
                 })
             },
             PayloadTag::JpegOpaque | PayloadTag::JpegAlpha => {
+                let quality = u8::framed_read(stream).location(loc!())?;
+                if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
+                    bail!(
+                        "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
+                    );
+                }
                 let data = read_bounded_vec(stream, max_jpeg_bytes(pixels)).location(loc!())?;
                 if data.is_empty() {
                     bail!("empty JPEG payload");
@@ -1891,7 +1912,11 @@ impl LeafPayload {
                 } else {
                     AlphaChannel::Omitted
                 };
-                Ok(Self::Jpeg { data, alpha })
+                Ok(Self::Jpeg {
+                    quality,
+                    data,
+                    alpha,
+                })
             },
             PayloadTag::Split | PayloadTag::CacheHit => {
                 bail!("invalid nested LeafPayload tag: {tag:?}")
@@ -1934,8 +1959,13 @@ impl fmt::Debug for LeafPayload {
                 .field("color", color)
                 .field("alpha", alpha)
                 .finish(),
-            Self::Jpeg { data, alpha } => f
+            Self::Jpeg {
+                quality,
+                data,
+                alpha,
+            } => f
                 .debug_struct("Jpeg")
+                .field("quality", quality)
                 .field("bytes", &data.len())
                 .field("alpha", alpha)
                 .finish(),
