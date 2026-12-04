@@ -782,6 +782,182 @@ fn test_input_state_clear_cursor_for_surface_and_client() {
 }
 
 #[test]
+fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
+    use std::num::NonZeroU32;
+
+    use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
+    use smithay_client_toolkit::shell::xdg::window::DecorationMode as SctkDecorationMode;
+    use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
+
+    use crate::client::xdg_shell::DragResizePacer;
+    use crate::client::xdg_shell::RESIZE_IN_FLIGHT_TIMEOUT;
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::xdg_shell::ToplevelConfigure;
+
+    let surface_id = WlSurfaceId(7);
+    let make_cfg = |w: u32, h: u32, resizing: bool| -> ToplevelConfigure {
+        let mut state = CsdWindowState::ACTIVATED;
+        if resizing {
+            state |= CsdWindowState::RESIZING;
+        }
+        let mut cfg = WindowConfigure::default();
+        cfg.new_size = (NonZeroU32::new(w), NonZeroU32::new(h));
+        cfg.decoration_mode = SctkDecorationMode::Server;
+        cfg.state = state;
+        ToplevelConfigure::from_smithay(&surface_id, cfg)
+    };
+    let new_buf = |w: i32, h: i32| {
+        BufferAssignment::New(BufferMetadata {
+            width: w,
+            height: h,
+            stride: w * 4,
+            format: BufferFormat::Argb8888,
+        })
+    };
+
+    let t0 = Instant::now();
+    let mut pacer = DragResizePacer::default();
+
+    // 1. Initial non-resizing configure dispatches immediately without starting in-flight pacing.
+    let init = make_cfg(320, 240, false);
+    assert_eq!(pacer.on_configure(init, false, true, t0), Some(init));
+
+    // 2. Rapid burst of resizing configures sends only #1 and coalesces #2..#5 to #5.
+    let r1 = make_cfg(360, 260, true);
+    let r2 = make_cfg(400, 280, true);
+    let r3 = make_cfg(440, 300, true);
+    let r4 = make_cfg(480, 320, true);
+    let r5 = make_cfg(520, 340, true);
+    assert_eq!(pacer.on_configure(r1, true, false, t0), Some(r1));
+    assert_eq!(
+        pacer.on_configure(r2, true, false, t0 + Duration::from_millis(8)),
+        None,
+    );
+    assert_eq!(
+        pacer.on_configure(r3, true, false, t0 + Duration::from_millis(16)),
+        None,
+    );
+    assert_eq!(
+        pacer.on_configure(r4, true, false, t0 + Duration::from_millis(24)),
+        None,
+    );
+    assert_eq!(
+        pacer.on_configure(r5, true, false, t0 + Duration::from_millis(32)),
+        None,
+    );
+
+    // 3. Bufferless commit (`None`) leaves both in-flight and queued pending state untouched.
+    assert_eq!(pacer.on_commit(None, t0 + Duration::from_millis(40)), None);
+
+    // 4. `BufferAssignment::New` flushes the coalesced latest resize (`r5`) and marks it in flight.
+    let t_flush = t0 + Duration::from_millis(50);
+    let buf_r1 = new_buf(360, 260);
+    assert_eq!(pacer.on_commit(Some(&buf_r1), t_flush), Some(r5));
+
+    // Bufferless commit while `r5` is in flight (with empty pending) does not clear `in_flight`.
+    assert_eq!(
+        pacer.on_commit(None, t_flush + Duration::from_millis(5)),
+        None,
+    );
+    let r5_held = make_cfg(530, 345, true);
+    assert_eq!(
+        pacer.on_configure(r5_held, true, false, t_flush + Duration::from_millis(10)),
+        None,
+    );
+
+    // Flush `r5_held` on commit, then clear `in_flight` on the following commit when no resize is pending.
+    let t_flush2 = t_flush + Duration::from_millis(20);
+    let buf_r5 = new_buf(520, 340);
+    assert_eq!(pacer.on_commit(Some(&buf_r5), t_flush2), Some(r5_held));
+    let buf_r5_held = new_buf(530, 345);
+    assert_eq!(
+        pacer.on_commit(Some(&buf_r5_held), t_flush2 + Duration::from_millis(15)),
+        None,
+    );
+
+    // 5. After `in_flight` clears, the next resizing configure dispatches immediately.
+    let t_next = t_flush2 + Duration::from_millis(20);
+    let r6 = make_cfg(560, 360, true);
+    let r7 = make_cfg(600, 380, true);
+    assert_eq!(pacer.on_configure(r6, true, false, t_next), Some(r6));
+    assert_eq!(
+        pacer.on_configure(r7, true, false, t_next + Duration::from_millis(8)),
+        None,
+    );
+
+    // 6. Non-resizing configure (drag release) flushes immediately and drops the older queued resize.
+    let release = make_cfg(620, 400, false);
+    assert_eq!(
+        pacer.on_configure(release, false, false, t_next + Duration::from_millis(16)),
+        Some(release),
+    );
+    // A subsequent buffer commit must NOT resurrect `r7`, and a new drag starts immediately.
+    assert_eq!(
+        pacer.on_commit(Some(&buf_r5_held), t_next + Duration::from_millis(24)),
+        None,
+    );
+
+    // 7. In-flight timeout unblocks clamped/fixed-size apps without waiting for a buffer commit.
+    let t_clamp = t_next + Duration::from_millis(30);
+    let c1 = make_cfg(700, 420, true);
+    let c2 = make_cfg(720, 430, true);
+    let c3 = make_cfg(740, 440, true);
+    let c4 = make_cfg(760, 450, true);
+    assert_eq!(pacer.on_configure(c1, true, false, t_clamp), Some(c1));
+    assert_eq!(
+        pacer.on_configure(
+            c2,
+            true,
+            false,
+            t_clamp + RESIZE_IN_FLIGHT_TIMEOUT - Duration::from_millis(1),
+        ),
+        None,
+    );
+    let t_unblock = t_clamp + RESIZE_IN_FLIGHT_TIMEOUT;
+    assert_eq!(pacer.on_configure(c3, true, false, t_unblock), Some(c3));
+    // Timeout clock resets on dispatch, so `c4` right before the next deadline is coalesced.
+    assert_eq!(
+        pacer.on_configure(
+            c4,
+            true,
+            false,
+            t_unblock + RESIZE_IN_FLIGHT_TIMEOUT - Duration::from_millis(1),
+        ),
+        None,
+    );
+
+    // 8. Surface unmap (`BufferAssignment::Removed`) clears both in-flight and queued state.
+    assert_eq!(
+        pacer.on_commit(
+            Some(&BufferAssignment::Removed),
+            t_unblock + Duration::from_millis(10),
+        ),
+        None,
+    );
+    assert_eq!(
+        pacer.on_commit(Some(&buf_r1), t_unblock + Duration::from_millis(20)),
+        None,
+    );
+
+    // 9. Initial configure with `is_resizing == true` still sends immediately and arms pacing.
+    let t_remap = t_unblock + Duration::from_millis(30);
+    let remap_init = make_cfg(400, 300, true);
+    let remap_next = make_cfg(420, 310, true);
+    assert_eq!(
+        pacer.on_configure(remap_init, true, true, t_remap),
+        Some(remap_init),
+    );
+    assert_eq!(
+        pacer.on_configure(remap_next, true, false, t_remap + Duration::from_millis(5)),
+        None,
+    );
+    assert_eq!(
+        pacer.on_commit(Some(&buf_r1), t_remap + Duration::from_millis(15)),
+        Some(remap_next),
+    );
+}
+
+#[test]
 #[cfg_attr(miri, ignore)]
 fn test_padded_shm_stride_swapchain_scroll_and_tile_decode() {
     use std::num::NonZeroUsize;

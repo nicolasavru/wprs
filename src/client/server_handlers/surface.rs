@@ -14,6 +14,8 @@
 
 //! Surface commit, destruction, and buffer-resync handlers.
 
+use std::time::Instant;
+
 use smithay_client_toolkit::shell::WaylandSurface;
 
 use crate::client::RemoteSurface;
@@ -36,6 +38,7 @@ use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::xdg_shell::ToplevelEvent;
 
 impl WprsClientState {
     pub(super) fn request_buffer_resync(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
@@ -59,11 +62,11 @@ impl WprsClientState {
         surface_id: WlSurfaceId,
         mut surface_state: SurfaceState,
     ) -> Result<()> {
-        let had_new_buffer = surface_state
-            .buffer
+        let buffer_assignment = surface_state.buffer.take();
+        let had_new_buffer = buffer_assignment
             .as_ref()
             .is_some_and(BufferAssignment::is_new);
-        let buffer_removed = matches!(surface_state.buffer, Some(BufferAssignment::Removed));
+        let buffer_removed = matches!(buffer_assignment, Some(BufferAssignment::Removed));
 
         let frame_callback_completed = {
             let client = self.remote_display.client(&client_id);
@@ -81,7 +84,7 @@ impl WprsClientState {
                 })
                 .and_then(|remote_surface| {
                     remote_surface
-                        .apply_buffer(surface_state.buffer.take())
+                        .apply_buffer(buffer_assignment.clone())
                         .location(loc!())?;
                     Ok(remote_surface)
                 }) {
@@ -206,6 +209,23 @@ impl WprsClientState {
                     .draw_buffer_send_frame(&self.qh)
                     .location(loc!())?,
             }
+        }
+
+        let next_configure = surfaces
+            .get_mut(&surface_id)
+            .and_then(|remote_surface| remote_surface.role.as_mut())
+            .and_then(Role::as_xdg_toplevel_mut)
+            .and_then(|toplevel| {
+                toplevel
+                    .resize_pacer
+                    .on_commit(buffer_assignment.as_ref(), Instant::now())
+            });
+        if let Some(configure) = next_configure {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::Toplevel(ToplevelEvent::Configure(
+                    configure,
+                ))));
         }
         Ok(())
     }

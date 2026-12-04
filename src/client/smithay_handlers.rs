@@ -293,15 +293,25 @@ impl WindowHandler for WprsClientState {
         let Some(toplevel) = surface.role.as_mut().and_then(Role::as_xdg_toplevel_mut) else {
             return;
         };
-        if !std::mem::replace(&mut toplevel.configured, true) {
+        let was_configured = std::mem::replace(&mut toplevel.configured, true);
+        let is_resizing = configure.is_resizing();
+        let configure_to_send = toplevel.resize_pacer.on_configure(
+            ToplevelConfigure::from_smithay(&surface_id, configure),
+            is_resizing,
+            !was_configured,
+            Instant::now(),
+        );
+        if !was_configured {
             commit_children_and_draw(client, surface_id, qh);
         }
 
-        self.serializer
-            .writer()
-            .send(SendType::Object(Event::Toplevel(ToplevelEvent::Configure(
-                ToplevelConfigure::from_smithay(&surface_id, configure),
-            ))));
+        if let Some(configure) = configure_to_send {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::Toplevel(ToplevelEvent::Configure(
+                    configure,
+                ))));
+        }
     }
 }
 
