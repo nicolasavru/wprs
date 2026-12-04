@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::num::NonZeroUsize;
-use std::slice;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
@@ -44,7 +43,6 @@ use crate::filtering::filter_and_compress_full_streaming;
 use crate::filtering::filter_and_compress_incremental_streaming;
 use crate::filtering::phase_a::ActiveRowBandCtx;
 use crate::filtering::phase_a::MOTION_BYPASS_STREAK_THRESHOLD;
-use crate::filtering::phase_a::ShadowRows;
 use crate::filtering::phase_a::SlotDirty;
 use crate::filtering::phase_a::copy_and_scan_rect_to_shadow_with;
 use crate::filtering::phase_a::copy_rect_to_shadow;
@@ -58,6 +56,8 @@ use crate::filtering::tile_cache;
 use crate::filtering::tile_cache::SlotScans;
 use crate::filtering::tile_hash;
 use crate::filtering::tile_hash::RectScanMeta;
+use crate::filtering::view::DisjointImageMut;
+use crate::filtering::view::ImagePointer;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
@@ -84,9 +84,8 @@ use crate::sharding_compression::ShardingDecompressor;
 use crate::vec4u8::Vec4u8;
 
 struct TestDiffStrip<'a, const HAS_ALPHA: bool> {
-    aos: BufferPointer<'a, Vec4u8>,
-    shadow: &'a ShadowRows,
-    stride_px: usize,
+    src: ImagePointer<'a, Vec4u8>,
+    shadow: DisjointImageMut<'a, u8>,
     rect: TileRect,
 }
 
@@ -96,13 +95,7 @@ impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for TestDiffStrip<'_, HAS_ALPHA>
     unsafe fn call<K: RowKernel>(self, kernel: K) -> bool {
         // SAFETY: Caller upholds `diff_and_update_strip_with` invariants.
         unsafe {
-            diff_and_update_strip_with::<K, HAS_ALPHA>(
-                kernel,
-                self.aos,
-                self.shadow,
-                self.stride_px,
-                self.rect,
-            )
+            diff_and_update_strip_with::<K, HAS_ALPHA>(kernel, self.src, self.shadow, self.rect)
         }
     }
 }
@@ -124,29 +117,20 @@ impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for TestDiffRowBand2d<'_, HAS_AL
 
 unsafe fn dispatch_diff_strip<const HAS_ALPHA: bool>(
     tier: arch::Tier,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    stride_px: usize,
+    src: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     rect: TileRect,
 ) -> bool {
     // SAFETY: Caller upholds `diff_and_update_strip_with` invariants.
-    unsafe {
-        tier.dispatch_unsafe(TestDiffStrip::<HAS_ALPHA> {
-            aos,
-            shadow,
-            stride_px,
-            rect,
-        })
-    }
+    unsafe { tier.dispatch_unsafe(TestDiffStrip::<HAS_ALPHA> { src, shadow, rect }) }
 }
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn dispatch_diff_row_band_2d<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     data: BufferPointer<u8>,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    width: usize,
+    src: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     stride: usize,
     y0: usize,
     y1: usize,
@@ -154,9 +138,8 @@ unsafe fn dispatch_diff_row_band_2d<const HAS_ALPHA: bool>(
 ) {
     let ctx = ActiveRowBandCtx {
         data,
-        aos,
+        src,
         shadow,
-        width,
         stride,
         y0,
         y1,
@@ -188,13 +171,6 @@ fn test_shadow_diff_and_copy_miri_safe() {
             let mut src = test_vec(len);
             let mut shadow = vec![0xAAu8; len];
 
-            let src_ptr = src.as_ptr();
-            let bp = unsafe { BufferPointer::new(&src_ptr, len) };
-            let aos = unsafe { bp.cast::<Vec4u8>() };
-            let shadow_rows = ShadowRows {
-                base: shadow.as_mut_ptr(),
-                stride,
-            };
             let rect_band = TileRect {
                 x: 0,
                 y: 0,
@@ -208,48 +184,62 @@ fn test_shadow_diff_and_copy_miri_safe() {
                 h: 4,
             };
 
-            unsafe {
-                copy_rect_to_shadow(bp, &shadow_rows, stride, rect_band);
-                copy_rect_to_shadow(bp, &shadow_rows, stride, rect_strip);
-                assert!(!dispatch_diff_strip::<true>(
-                    tier,
-                    aos,
-                    &shadow_rows,
-                    stride_px,
-                    rect_strip
-                ));
-                assert!(!dispatch_diff_strip::<false>(
-                    tier,
-                    aos,
-                    &shadow_rows,
-                    stride_px,
-                    rect_strip
-                ));
+            {
+                let src_ptr = src.as_ptr();
+                // SAFETY: `src` stays live and immutable for this scope.
+                let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+                // SAFETY: `Vec4u8` is `repr(C, packed)` with size 4 and align 1.
+                let aos = unsafe { bp.cast::<Vec4u8>() };
+                let src_img = ImagePointer::new(aos, width, height, stride_px);
+                let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
+                // SAFETY: Single-threaded test owns `shadow`; `copy_rect_to_shadow` only writes initialized bytes.
+                unsafe {
+                    copy_rect_to_shadow(bp, shadow_rows.as_uninit(), stride, rect_band);
+                    copy_rect_to_shadow(bp, shadow_rows.as_uninit(), stride, rect_strip);
+                    assert!(!dispatch_diff_strip::<true>(
+                        tier,
+                        src_img,
+                        shadow_rows,
+                        rect_strip
+                    ));
+                    assert!(!dispatch_diff_strip::<false>(
+                        tier,
+                        src_img,
+                        shadow_rows,
+                        rect_strip
+                    ));
+                }
             }
 
             // Flip only byte 3 (X/alpha) in quadrant 0 of `[0..12)` -> ignored
             // on Xrgb, caught as tight `1x1` crop on Argb.
             let a_off = 5 * stride + 10 * 4 + 3;
             src[a_off] ^= 0xFF;
-            let src_ptr = src.as_ptr();
-            let bp = unsafe { BufferPointer::new(&src_ptr, len) };
-            let aos = unsafe { bp.cast::<Vec4u8>() };
             let slots_xrgb = [
                 AtomicU32::new(SlotDirty::CLEAN_RAW),
                 AtomicU32::new(SlotDirty::CLEAN_RAW),
             ];
-            unsafe {
-                dispatch_diff_row_band_2d::<false>(
-                    tier,
-                    bp,
-                    aos,
-                    &shadow_rows,
-                    width,
-                    stride,
-                    0,
-                    12,
-                    &slots_xrgb,
-                );
+            {
+                let src_ptr = src.as_ptr();
+                // SAFETY: `src` stays live and immutable for this scope.
+                let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+                // SAFETY: `Vec4u8` is `repr(C, packed)` with size 4 and align 1.
+                let aos = unsafe { bp.cast::<Vec4u8>() };
+                let src_img = ImagePointer::new(aos, width, height, stride_px);
+                let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
+                // SAFETY: Single-threaded test owns `[0, 12)` in `shadow`.
+                unsafe {
+                    dispatch_diff_row_band_2d::<false>(
+                        tier,
+                        bp,
+                        src_img,
+                        shadow_rows,
+                        stride,
+                        0,
+                        12,
+                        &slots_xrgb,
+                    );
+                }
             }
             assert_eq!(
                 SlotDirty::decode(slots_xrgb[0].load(Ordering::Relaxed)),
@@ -265,18 +255,27 @@ fn test_shadow_diff_and_copy_miri_safe() {
                 AtomicU32::new(SlotDirty::CLEAN_RAW),
                 AtomicU32::new(SlotDirty::CLEAN_RAW),
             ];
-            unsafe {
-                dispatch_diff_row_band_2d::<true>(
-                    tier,
-                    bp,
-                    aos,
-                    &shadow_rows,
-                    width,
-                    stride,
-                    0,
-                    12,
-                    &slots_argb,
-                );
+            {
+                let src_ptr = src.as_ptr();
+                // SAFETY: `src` stays live and immutable for this scope.
+                let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+                // SAFETY: `Vec4u8` is `repr(C, packed)` with size 4 and align 1.
+                let aos = unsafe { bp.cast::<Vec4u8>() };
+                let src_img = ImagePointer::new(aos, width, height, stride_px);
+                let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
+                // SAFETY: Single-threaded test owns `[0, 12)` in `shadow`.
+                unsafe {
+                    dispatch_diff_row_band_2d::<true>(
+                        tier,
+                        bp,
+                        src_img,
+                        shadow_rows,
+                        stride,
+                        0,
+                        12,
+                        &slots_argb,
+                    );
+                }
             }
             assert_eq!(
                 SlotDirty::decode(slots_argb[0].load(Ordering::Relaxed)),
@@ -307,25 +306,31 @@ fn test_shadow_diff_and_copy_miri_safe() {
             let q1_off = 130 * 4;
             let last_off = 11 * stride + 150 * 4;
             src[last_off] ^= 0x33;
-            let src_ptr = src.as_ptr();
-            let bp = unsafe { BufferPointer::new(&src_ptr, len) };
-            let aos = unsafe { bp.cast::<Vec4u8>() };
             let slots_all = [
                 AtomicU32::new(SlotDirty::CLEAN_RAW),
                 AtomicU32::new(SlotDirty::CLEAN_RAW),
             ];
-            unsafe {
-                dispatch_diff_row_band_2d::<false>(
-                    tier,
-                    bp,
-                    aos,
-                    &shadow_rows,
-                    width,
-                    stride,
-                    0,
-                    12,
-                    &slots_all,
-                );
+            {
+                let src_ptr = src.as_ptr();
+                // SAFETY: `src` stays live and immutable for this scope.
+                let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+                // SAFETY: `Vec4u8` is `repr(C, packed)` with size 4 and align 1.
+                let aos = unsafe { bp.cast::<Vec4u8>() };
+                let src_img = ImagePointer::new(aos, width, height, stride_px);
+                let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
+                // SAFETY: Single-threaded test owns `[0, 12)` in `shadow`.
+                unsafe {
+                    dispatch_diff_row_band_2d::<false>(
+                        tier,
+                        bp,
+                        src_img,
+                        shadow_rows,
+                        stride,
+                        0,
+                        12,
+                        &slots_all,
+                    );
+                }
             }
             assert_eq!(
                 SlotDirty::decode(slots_all[0].load(Ordering::Relaxed)),
@@ -344,17 +349,23 @@ fn test_shadow_diff_and_copy_miri_safe() {
             let strip_last = 15 * stride + 10 * 4;
             src[strip_off] ^= 0x5A;
             src[strip_last] ^= 0x3C;
-            let src_ptr = src.as_ptr();
-            let bp = unsafe { BufferPointer::new(&src_ptr, len) };
-            let aos = unsafe { bp.cast::<Vec4u8>() };
-            unsafe {
-                assert!(dispatch_diff_strip::<false>(
-                    tier,
-                    aos,
-                    &shadow_rows,
-                    stride_px,
-                    rect_strip
-                ));
+            {
+                let src_ptr = src.as_ptr();
+                // SAFETY: `src` stays live and immutable for this scope.
+                let bp = unsafe { BufferPointer::new(&src_ptr, len) };
+                // SAFETY: `Vec4u8` is `repr(C, packed)` with size 4 and align 1.
+                let aos = unsafe { bp.cast::<Vec4u8>() };
+                let src_img = ImagePointer::new(aos, width, height, stride_px);
+                let shadow_rows = DisjointImageMut::from_slice(&mut shadow, stride);
+                // SAFETY: Single-threaded test owns `rect_strip` in `shadow`.
+                unsafe {
+                    assert!(dispatch_diff_strip::<false>(
+                        tier,
+                        src_img,
+                        shadow_rows,
+                        rect_strip
+                    ));
+                }
             }
             assert_eq!(shadow[strip_off], src[strip_off]);
             assert_eq!(shadow[strip_last], src[strip_last]);
@@ -393,17 +404,19 @@ fn test_uninit_shadow_slot_and_row_scratch_miri_safe() {
             let (_, base_entries, _) = plan_incremental_scan(&meta, None).unwrap();
 
             let mut shadow = Vec::with_capacity(byte_len);
-            let shadow_rows = ShadowRows {
-                base: shadow.as_mut_ptr(),
-                stride,
-            };
-            for entry in &base_entries {
-                let rect = entry.rect();
-                // SAFETY: `base_entries` partitions `[0, width) x [0, height)`
-                // strictly in-bounds and disjointly.
-                unsafe {
-                    copy_rect_to_shadow(bp, &shadow_rows, stride, rect);
-                    zero_shadow_row_padding(&shadow_rows, width_bytes, rect);
+            {
+                let shadow_rows = DisjointImageMut::from_uninit_slice(
+                    &mut shadow.spare_capacity_mut()[..byte_len],
+                    stride,
+                );
+                for entry in &base_entries {
+                    let rect = entry.rect();
+                    // SAFETY: `base_entries` partitions `[0, width) x [0, height)`
+                    // strictly in-bounds and disjointly.
+                    unsafe {
+                        copy_rect_to_shadow(bp, shadow_rows, stride, rect);
+                        zero_shadow_row_padding(shadow_rows, width_bytes, rect);
+                    }
                 }
             }
             // SAFETY: Every pixel byte and right-edge stride padding byte
@@ -475,25 +488,18 @@ fn test_uninit_shadow_slot_and_row_scratch_miri_safe() {
     let job = plan.l1_promote_jobs[0];
     {
         let (sync_l1, _) = cli.step2_views();
-        let slot_rect = TileRect {
-            x: 0,
-            y: 0,
-            w: job.slot_w,
-            h: job.slot_h,
-        };
         // SAFETY: Single-threaded exclusive ownership of `job.l1_idx`.
-        let slot_frame = unsafe {
-            ClientTileCache::prepare_l1_target_uninit(&sync_l1, 0, job.l1_idx, slot_rect)
-        };
-        for ry in 0..rect.h as usize {
-            // SAFETY: Row lies strictly inside `slot_frame` (`12x6`).
-            let row =
-                unsafe { slice::from_raw_parts_mut(slot_frame.row_ptr(ry, 0), rect.w as usize) };
-            // SAFETY: `STREAM = false` has no alignment requirement.
-            unsafe { ScalarKernel.splat_row::<false>(row, px) };
+        let mut claimed = unsafe { sync_l1.claim_l1_slot(0, job) };
+        {
+            let mut slot_view = claimed.pixels_spare_view_mut();
+            for ry in 0..slot_view.height() {
+                let row = slot_view.row_mut(ry);
+                // SAFETY: `STREAM = false` has no alignment requirement.
+                unsafe { ScalarKernel.splat_row::<false>(row, px) };
+            }
         }
         // SAFETY: All `12 * 6` pixels were initialized above.
-        let committed = unsafe { ClientTileCache::commit_l1_slot(&sync_l1, job.l1_idx, slot_rect) };
+        let committed = unsafe { claimed.commit() };
         assert_eq!(committed.len(), (rect.w * rect.h) as usize);
         assert!(committed.iter().all(|&p| p == px));
     }
@@ -545,18 +551,10 @@ fn test_uninit_shadow_slot_and_row_scratch_miri_safe() {
     {
         let (sync_l1, _) = cli.step2_views();
         let job_err = plan_err.l1_promote_jobs[0];
-        let slot_rect = TileRect {
-            x: 0,
-            y: 0,
-            w: job_err.slot_w,
-            h: job_err.slot_h,
-        };
         // SAFETY: Single-threaded exclusive ownership of `job_err.l1_idx`.
-        let _slot_frame = unsafe {
-            ClientTileCache::prepare_l1_target_uninit(&sync_l1, 0, job_err.l1_idx, slot_rect)
-        };
-        // Simulate decode error before `commit_l1_slot`.
-        unsafe { ClientTileCache::invalidate_l1_slot(&sync_l1, job_err.l1_idx) };
+        let _claimed = unsafe { sync_l1.claim_l1_slot(0, job_err) };
+        // Dropping `_claimed` without calling `commit` simulates a decode error
+        // and automatically invalidates and releases the L1 slot.
     }
     cli.finalize_step2_promotions(&plan_err.l1_promote_jobs);
     assert_eq!(cli.l1_occupied_slots(), 0);
@@ -971,24 +969,29 @@ fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
                 }
             }
             let mut shadow: Vec<u8> = Vec::with_capacity(byte_len);
-            let sr = ShadowRows {
-                base: shadow.as_mut_ptr(),
-                stride,
-            };
             let p = src.as_ptr();
+            // SAFETY: `src` stays live and immutable for this call.
             let bp = unsafe { BufferPointer::new(&p, byte_len) };
-            let meta = unsafe {
-                let m = copy_and_scan_rect_to_shadow_with::<ScalarKernel, false>(
-                    ScalarKernel,
-                    bp,
-                    &sr,
+            let meta = {
+                let sr = DisjointImageMut::from_uninit_slice(
+                    &mut shadow.spare_capacity_mut()[..byte_len],
                     stride,
-                    rect,
                 );
-                zero_shadow_row_padding(&sr, width_bytes, rect);
-                shadow.set_len(byte_len);
-                m
+                // SAFETY: `sr` covers `byte_len` exclusively owned uninitialized bytes.
+                unsafe {
+                    let m = copy_and_scan_rect_to_shadow_with::<ScalarKernel, false>(
+                        ScalarKernel,
+                        bp,
+                        sr,
+                        stride,
+                        rect,
+                    );
+                    zero_shadow_row_padding(sr, width_bytes, rect);
+                    m
+                }
             };
+            // SAFETY: Every pixel and padding byte in `0..byte_len` was initialized above.
+            unsafe { shadow.set_len(byte_len) };
             assert_eq!(
                 meta,
                 RectScanMeta {
@@ -1015,47 +1018,57 @@ fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
                 }
             }
             let mut shadow2: Vec<u8> = Vec::with_capacity(byte_len);
-            let sr2 = ShadowRows {
-                base: shadow2.as_mut_ptr(),
-                stride,
-            };
             let p2 = src.as_ptr();
+            // SAFETY: `src` stays live and immutable for this call.
             let bp2 = unsafe { BufferPointer::new(&p2, byte_len) };
-            let meta2 = unsafe {
-                let m = copy_and_scan_rect_to_shadow_with::<ScalarKernel, true>(
-                    ScalarKernel,
-                    bp2,
-                    &sr2,
+            let meta2 = {
+                let sr2 = DisjointImageMut::from_uninit_slice(
+                    &mut shadow2.spare_capacity_mut()[..byte_len],
                     stride,
-                    rect,
                 );
-                zero_shadow_row_padding(&sr2, width_bytes, rect);
-                shadow2.set_len(byte_len);
-                m
+                // SAFETY: `sr2` covers `byte_len` exclusively owned uninitialized bytes.
+                unsafe {
+                    let m = copy_and_scan_rect_to_shadow_with::<ScalarKernel, true>(
+                        ScalarKernel,
+                        bp2,
+                        sr2,
+                        stride,
+                        rect,
+                    );
+                    zero_shadow_row_padding(sr2, width_bytes, rect);
+                    m
+                }
             };
+            // SAFETY: Every pixel and padding byte in `0..byte_len` was initialized above.
+            unsafe { shadow2.set_len(byte_len) };
             assert!(meta2.all_opaque);
             assert_eq!(meta2.solid_px.is_some(), width == 1 && height == 1);
 
             src[(height - 1) * stride + (width - 1) * 4 + 3] = 0xFE;
             let mut shadow3: Vec<u8> = Vec::with_capacity(byte_len);
-            let sr3 = ShadowRows {
-                base: shadow3.as_mut_ptr(),
-                stride,
-            };
             let p3 = src.as_ptr();
+            // SAFETY: `src` stays live and immutable for this call.
             let bp3 = unsafe { BufferPointer::new(&p3, byte_len) };
-            let meta3 = unsafe {
-                let m = copy_and_scan_rect_to_shadow_with::<ScalarKernel, true>(
-                    ScalarKernel,
-                    bp3,
-                    &sr3,
+            let meta3 = {
+                let sr3 = DisjointImageMut::from_uninit_slice(
+                    &mut shadow3.spare_capacity_mut()[..byte_len],
                     stride,
-                    rect,
                 );
-                zero_shadow_row_padding(&sr3, width_bytes, rect);
-                shadow3.set_len(byte_len);
-                m
+                // SAFETY: `sr3` covers `byte_len` exclusively owned uninitialized bytes.
+                unsafe {
+                    let m = copy_and_scan_rect_to_shadow_with::<ScalarKernel, true>(
+                        ScalarKernel,
+                        bp3,
+                        sr3,
+                        stride,
+                        rect,
+                    );
+                    zero_shadow_row_padding(sr3, width_bytes, rect);
+                    m
+                }
             };
+            // SAFETY: Every pixel and padding byte in `0..byte_len` was initialized above.
+            unsafe { shadow3.set_len(byte_len) };
             assert!(!meta3.all_opaque);
             assert_eq!(meta3.solid_px.is_some(), width == 1 && height == 1);
 
@@ -1072,17 +1085,19 @@ fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
                 let fourth_off = (width - 1) * 4;
                 src[fourth_off] ^= 0x01;
                 let mut shadow4: Vec<u8> = Vec::with_capacity(byte_len);
-                let sr4 = ShadowRows {
-                    base: shadow4.as_mut_ptr(),
+                let sr4 = DisjointImageMut::from_uninit_slice(
+                    &mut shadow4.spare_capacity_mut()[..byte_len],
                     stride,
-                };
+                );
                 let p4 = src.as_ptr();
+                // SAFETY: `src` stays live and immutable for this call.
                 let bp4 = unsafe { BufferPointer::new(&p4, byte_len) };
+                // SAFETY: `sr4` covers `byte_len` exclusively owned uninitialized bytes.
                 let meta4_xrgb = unsafe {
                     copy_and_scan_rect_to_shadow_with::<ScalarKernel, false>(
                         ScalarKernel,
                         bp4,
-                        &sr4,
+                        sr4,
                         stride,
                         rect,
                     )
@@ -1097,12 +1112,14 @@ fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
                 src[fourth_off] ^= 0x01;
                 src[fourth_off + 3] = 0xFE;
                 let p5 = src.as_ptr();
+                // SAFETY: `src` stays live and immutable for this call.
                 let bp5 = unsafe { BufferPointer::new(&p5, byte_len) };
+                // SAFETY: `sr4` covers `byte_len` exclusively owned uninitialized bytes.
                 let meta4_argb = unsafe {
                     copy_and_scan_rect_to_shadow_with::<ScalarKernel, true>(
                         ScalarKernel,
                         bp5,
-                        &sr4,
+                        sr4,
                         stride,
                         rect,
                     )
@@ -2274,7 +2291,7 @@ fn test_motion_bypass_triggers_after_k_and_settles_immediately() {
 
             // First calm/settle frame (1 quadrant modified = 6.25% < 80% dirty):
             // immediately clears bypass BEFORE plan_frame and admits into L2.
-            let mut settle = last_frame.clone();
+            let mut settle = last_frame;
             for y in 0..128 {
                 for x in 0..128 {
                     let off = y * stride + x * 4;

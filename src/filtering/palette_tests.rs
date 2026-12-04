@@ -213,30 +213,10 @@ fn test_palette_decode_rejects_malformed_inputs() {
     // Verify OOB index leaves destination frame untouched (zero partial corruption).
     let sentinel = Vec4u8(0xDE, 0xAD, 0xBE, 0xEF);
     let mut canvas = vec![MaybeUninit::new(sentinel); 16 * 4];
-    let frame = FrameRows {
-        base: canvas.as_mut_ptr(),
-        stride_px: 16,
-    };
+    let dst = TileViewMut::from_contiguous_slice(&mut canvas, 16, 4);
     let mut bad_2bpp = vec![0u8; 16]; // 64 pixels
     bad_2bpp[15] = 0b1100_0000; // last pixel OOB for 3-color palette
-    assert!(
-        unsafe {
-            decode_palette_tile(
-                ScalarKernel,
-                false,
-                &pal3,
-                3,
-                &bad_2bpp,
-                &frame,
-                0,
-                0,
-                16,
-                4,
-                false,
-            )
-        }
-        .is_err()
-    );
+    assert!(decode_palette_tile(ScalarKernel, false, &pal3, 3, &bad_2bpp, dst, false).is_err());
     for slot in &canvas {
         // SAFETY: Every element was initialized to `sentinel`.
         assert_eq!(unsafe { slot.assume_init() }, sentinel);

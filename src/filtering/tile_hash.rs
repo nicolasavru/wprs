@@ -1829,7 +1829,10 @@ pub(crate) mod x86_aes {
         slot_base: usize,
         scans: &SlotScans,
     ) {
-        for (qx, (&act, slot_h)) in actions.iter().zip(hashers.iter()).enumerate() {
+        let n = actions.len().min(hashers.len());
+        // SAFETY: Caller guarantees exclusive ownership of `slot_base..slot_base + n`.
+        let mut band_scans = unsafe { scans.band_mut(slot_base, n) };
+        for (qx, (&act, slot_h)) in actions[..n].iter().zip(&hashers[..n]).enumerate() {
             if act == BandRowAction::Skip {
                 continue;
             }
@@ -1846,8 +1849,7 @@ pub(crate) mod x86_aes {
                     all_opaque: h.still_opaque,
                 },
             };
-            // SAFETY: `slot_base + qx` is exclusively owned by this worker.
-            unsafe { scans.write(slot_base + qx, res) };
+            band_scans.write(qx, res);
         }
     }
 
@@ -3160,7 +3162,10 @@ pub(crate) mod x86_vaes {
         slot_base: usize,
         scans: &SlotScans,
     ) {
-        for (qx, (&act, slot_h)) in actions.iter().zip(hashers.iter()).enumerate() {
+        let n = actions.len().min(hashers.len());
+        // SAFETY: Caller guarantees exclusive ownership of `slot_base..slot_base + n`.
+        let mut band_scans = unsafe { scans.band_mut(slot_base, n) };
+        for (qx, (&act, slot_h)) in actions[..n].iter().zip(&hashers[..n]).enumerate() {
             if act == BandRowAction::Skip {
                 continue;
             }
@@ -3177,8 +3182,7 @@ pub(crate) mod x86_vaes {
                     all_opaque: h.still_opaque,
                 },
             };
-            // SAFETY: `slot_base + qx` is exclusively owned by this worker.
-            unsafe { scans.write(slot_base + qx, res) };
+            band_scans.write(qx, res);
         }
     }
 
@@ -4580,7 +4584,10 @@ mod aarch64_aes {
         slot_base: usize,
         scans: &SlotScans,
     ) {
-        for (qx, (&act, slot_h)) in actions.iter().zip(hashers.iter()).enumerate() {
+        let n = actions.len().min(hashers.len());
+        // SAFETY: Caller guarantees exclusive ownership of `slot_base..slot_base + n`.
+        let mut band_scans = unsafe { scans.band_mut(slot_base, n) };
+        for (qx, (&act, slot_h)) in actions[..n].iter().zip(&hashers[..n]).enumerate() {
             if act == BandRowAction::Skip {
                 continue;
             }
@@ -4597,8 +4604,7 @@ mod aarch64_aes {
                     all_opaque: h.still_opaque,
                 },
             };
-            // SAFETY: `slot_base + qx` is exclusively owned by this worker.
-            unsafe { scans.write(slot_base + qx, res) };
+            band_scans.write(qx, res);
         }
     }
 
@@ -5520,7 +5526,10 @@ mod portable {
         slot_base: usize,
         scans: &SlotScans,
     ) {
-        for (qx, (&act, slot_h)) in actions.iter().zip(hashers.iter()).enumerate() {
+        let n = actions.len().min(hashers.len());
+        // SAFETY: Caller guarantees exclusive ownership of `slot_base..slot_base + n`.
+        let mut band_scans = unsafe { scans.band_mut(slot_base, n) };
+        for (qx, (&act, slot_h)) in actions[..n].iter().zip(&hashers[..n]).enumerate() {
             if act == BandRowAction::Skip {
                 continue;
             }
@@ -5535,8 +5544,7 @@ mod portable {
                     all_opaque: h.still_opaque,
                 },
             };
-            // SAFETY: `slot_base + qx` is exclusively owned by this worker.
-            unsafe { scans.write(slot_base + qx, res) };
+            band_scans.write(qx, res);
         }
     }
 

@@ -29,7 +29,7 @@ use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
 use crate::filtering::arch::WithRowKernel;
-use crate::filtering::decode::FrameRows;
+use crate::filtering::view::TileViewMut;
 use crate::prelude::*;
 use crate::serialization::framing::SUBTILE_H;
 use crate::serialization::framing::SUBTILE_W;
@@ -1750,42 +1750,35 @@ fn build_palette_lut8(
     lut
 }
 
-/// Validates all palette indices up front (leaving `frame` untouched on error)
-/// and decodes the `tw x th` palette tile into `frame` at `(x0, y0)` via
-/// `kernel`, using non-temporal streaming stores when `allow_stream` is `true`
-/// and every row is aligned to `K::STREAM_ALIGN` with `tw % 16 == 0`.
+/// Validates all palette indices up front (leaving `dst` untouched on error)
+/// and decodes the palette tile into `dst` via `kernel`, using non-temporal
+/// streaming stores when `allow_stream` is `true` and every row is aligned to
+/// `K::STREAM_ALIGN` with `dst.width() % 16 == 0`.
 ///
-/// Returns `Ok(streamed)` where `streamed` is `true` iff non-temporal stores
-/// were issued (caller must call `kernel.fence_stream()`).
-///
-/// # Safety
-/// `(x0, y0, tw, th)` must be non-empty (`tw > 0 && th > 0`), validated
-/// in-bounds within `frame`, and disjoint from all other tiles being decoded
-/// concurrently. `palette_bytes` and `n_colors` must have been validated by
-/// [`parse_palette_header`].
+/// `palette_bytes` and `n_colors` must have been validated by
+/// [`parse_palette_header`]. Returns `Ok(streamed)` where `streamed` is `true`
+/// iff non-temporal stores were issued (caller must call
+/// `kernel.fence_stream()`).
 #[inline(always)]
-pub(crate) unsafe fn decode_palette_tile<K: RowDiffKernel + PaletteKernel>(
+pub(crate) fn decode_palette_tile<K: RowDiffKernel + PaletteKernel>(
     kernel: K,
     pal_has_alpha: bool,
     palette_bytes: &[u8],
     n_colors: usize,
     packed: &[u8],
-    frame: &FrameRows,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     allow_stream: bool,
 ) -> Result<bool> {
+    let tw = dst.width();
+    let th = dst.height();
     let n_px = tw * th;
     validate_palette_packed(kernel, n_colors, packed, n_px).location(loc!())?;
 
-    // SAFETY: Caller guarantees `th > 0` and `(x0, y0, tw, th)` is in-bounds.
     let stream_rows = allow_stream
         && K::STREAM_ALIGN > 1
         && tw.is_multiple_of(16)
-        && (unsafe { frame.row_ptr(y0, x0) } as usize).is_multiple_of(K::STREAM_ALIGN)
-        && (frame.stride_px * 4).is_multiple_of(K::STREAM_ALIGN);
+        && (dst.as_mut_ptr() as usize).is_multiple_of(K::STREAM_ALIGN)
+        && (dst.stride() * 4).is_multiple_of(K::STREAM_ALIGN);
 
     let mut idx_pos = 0usize;
     if n_colors <= 2 {
@@ -1793,16 +1786,16 @@ pub(crate) unsafe fn decode_palette_tile<K: RowDiffKernel + PaletteKernel>(
         let c1 = read_palette_entry(pal_has_alpha, palette_bytes, 1);
         if stream_rows {
             for ry in 0..th {
-                // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and disjoint;
-                // `stream_rows` verified `STREAM_ALIGN`, `tw % 16 == 0`, and `idx_pos % 8 == 0`.
-                let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `stream_rows` verified `STREAM_ALIGN`, `tw % 16 == 0`,
+                // and `idx_pos % 8 == 0`, and `validate_palette_packed` checked `packed`.
                 unsafe { kernel.decode_palette_1bpp_row::<true>(c0, c1, packed, idx_pos, dst_row) };
                 idx_pos += tw;
             }
         } else {
             for ry in 0..th {
-                // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and disjoint.
-                let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `validate_palette_packed` checked `packed` bounds for `tw * th`.
                 unsafe {
                     kernel.decode_palette_1bpp_row::<false>(c0, c1, packed, idx_pos, dst_row);
                 }
@@ -1816,16 +1809,16 @@ pub(crate) unsafe fn decode_palette_tile<K: RowDiffKernel + PaletteKernel>(
         }
         if stream_rows {
             for ry in 0..th {
-                // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and disjoint;
-                // `stream_rows` verified `STREAM_ALIGN`, `tw % 16 == 0`, and `idx_pos % 4 == 0`.
-                let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `stream_rows` verified `STREAM_ALIGN`, `tw % 16 == 0`,
+                // and `idx_pos % 4 == 0`, and `validate_palette_packed` checked `packed`.
                 unsafe { kernel.decode_palette_2bpp_row::<true>(&lut, packed, idx_pos, dst_row) };
                 idx_pos += tw;
             }
         } else {
             for ry in 0..th {
-                // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and disjoint.
-                let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `validate_palette_packed` checked `packed` bounds for `tw * th`.
                 unsafe { kernel.decode_palette_2bpp_row::<false>(&lut, packed, idx_pos, dst_row) };
                 idx_pos += tw;
             }
@@ -1834,16 +1827,16 @@ pub(crate) unsafe fn decode_palette_tile<K: RowDiffKernel + PaletteKernel>(
         let lut = PaletteLut4::from_bytes(pal_has_alpha, palette_bytes, n_colors);
         if stream_rows {
             for ry in 0..th {
-                // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and disjoint;
-                // `stream_rows` verified `STREAM_ALIGN`, `tw % 16 == 0`, and `idx_pos % 2 == 0`.
-                let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `stream_rows` verified `STREAM_ALIGN`, `tw % 16 == 0`,
+                // and `idx_pos % 2 == 0`, and `validate_palette_packed` checked `packed`.
                 unsafe { kernel.decode_palette_4bpp_row::<true>(&lut, packed, idx_pos, dst_row) };
                 idx_pos += tw;
             }
         } else {
             for ry in 0..th {
-                // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and disjoint.
-                let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `validate_palette_packed` checked `packed` bounds for `tw * th`.
                 unsafe { kernel.decode_palette_4bpp_row::<false>(&lut, packed, idx_pos, dst_row) };
                 idx_pos += tw;
             }
@@ -1852,9 +1845,8 @@ pub(crate) unsafe fn decode_palette_tile<K: RowDiffKernel + PaletteKernel>(
         let lut = build_palette_lut8(pal_has_alpha, palette_bytes, n_colors);
         if stream_rows {
             for ry in 0..th {
-                // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and disjoint;
-                // `stream_rows` verified `STREAM_ALIGN` and `tw % 16 == 0`.
-                let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `stream_rows` verified `STREAM_ALIGN` and `tw % 16 == 0`.
                 unsafe {
                     kernel.decode_palette_8bpp_row::<true>(
                         &lut,
@@ -1866,8 +1858,8 @@ pub(crate) unsafe fn decode_palette_tile<K: RowDiffKernel + PaletteKernel>(
             }
         } else {
             for ry in 0..th {
-                // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and disjoint.
-                let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+                let dst_row = dst.row_mut(ry);
+                // SAFETY: `STREAM = false` requires no extra alignment.
                 unsafe {
                     kernel.decode_palette_8bpp_row::<false>(
                         &lut,

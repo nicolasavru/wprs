@@ -39,7 +39,6 @@ use crate::filtering::RowKernel;
 use crate::filtering::ScalarKernel;
 use crate::filtering::ShadowBuffer;
 use crate::filtering::arch;
-use crate::filtering::decode::FrameRows;
 use crate::filtering::decode::unfilter_tiles_parallel_with_tier;
 use crate::filtering::decode::validate_tile_rects;
 use crate::filtering::decompress_and_unfilter;
@@ -49,6 +48,8 @@ use crate::filtering::encode::select_and_filter_row;
 use crate::filtering::palette;
 use crate::filtering::palette::MAX_PALETTE_COLORS;
 use crate::filtering::palette::PaletteLut4;
+use crate::filtering::view::DisjointImageMut;
+use crate::filtering::view::TileViewMut;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::framing::CompressedTile;
@@ -2091,25 +2092,18 @@ fn verify_palette_tile_decode<K: RowKernel>(kernel: K, tier_name: &str) {
                             )
                         };
                         dst_px.fill(MaybeUninit::new(sentinel));
-                        let frame = FrameRows {
-                            base: dst_px.as_mut_ptr(),
-                            stride_px,
-                        };
-                        let streamed = unsafe {
-                            decode_palette_tile(
-                                kernel,
-                                pal_has_alpha,
-                                &pal_bytes,
-                                parsed_n,
-                                packed,
-                                &frame,
-                                x0,
-                                y0,
-                                tw,
-                                th,
-                                allow_stream,
-                            )
-                        }
+                        let frame = DisjointImageMut::from_uninit_slice(dst_px, stride_px);
+                        // SAFETY: `(x0, y0, tw, th)` lies strictly inside `dst_total`.
+                        let dst = unsafe { frame.tile_mut(x0, y0, tw, th) };
+                        let streamed = decode_palette_tile(
+                            kernel,
+                            pal_has_alpha,
+                            &pal_bytes,
+                            parsed_n,
+                            packed,
+                            dst,
+                            allow_stream,
+                        )
                         .unwrap();
                         if streamed {
                             kernel.fence_stream();
@@ -2148,12 +2142,9 @@ fn verify_palette_tile_decode<K: RowKernel>(kernel: K, tier_name: &str) {
     // Upfront OOB rejection across 2/4/8-bpp must leave canvas completely untouched.
     let sentinel = Vec4u8(0xAA, 0x55, 0xCC, 0x33);
     let mut canvas = vec![MaybeUninit::new(sentinel); 64 * 4];
-    let frame = FrameRows {
-        base: canvas.as_mut_ptr(),
-        stride_px: 64,
-    };
     let check_untouched = |canvas: &[MaybeUninit<Vec4u8>]| {
         for slot in canvas {
+            // SAFETY: Every element of `canvas` was initialized to `sentinel`.
             assert_eq!(unsafe { slot.assume_init() }, sentinel);
         }
     };
@@ -2162,11 +2153,9 @@ fn verify_palette_tile_decode<K: RowKernel>(kernel: K, tier_name: &str) {
     for bad_byte in [0usize, 31, 63] {
         let mut bad = vec![0b10_01_00_10u8; 64];
         bad[bad_byte] |= 0b1100_0000;
+        let dst = TileViewMut::from_contiguous_slice(&mut canvas, 64, 4);
         assert!(
-            unsafe {
-                decode_palette_tile(kernel, false, &pal3, 3, &bad, &frame, 0, 0, 64, 4, true)
-            }
-            .is_err(),
+            decode_palette_tile(kernel, false, &pal3, 3, &bad, dst, true).is_err(),
             "[{tier_name}] expected 2-bpp OOB error at byte {bad_byte}"
         );
         check_untouched(&canvas);
@@ -2177,11 +2166,9 @@ fn verify_palette_tile_decode<K: RowKernel>(kernel: K, tier_name: &str) {
         for bad_val in [0x0Fu8, 0xF0u8] {
             let mut bad = vec![0xE3u8; 128];
             bad[bad_byte] = bad_val;
+            let dst = TileViewMut::from_contiguous_slice(&mut canvas, 64, 4);
             assert!(
-                unsafe {
-                    decode_palette_tile(kernel, false, &pal15, 15, &bad, &frame, 0, 0, 64, 4, true)
-                }
-                .is_err(),
+                decode_palette_tile(kernel, false, &pal15, 15, &bad, dst, true).is_err(),
                 "[{tier_name}] expected 4-bpp OOB error at byte {bad_byte} val={bad_val:#x}"
             );
             check_untouched(&canvas);
@@ -2192,11 +2179,9 @@ fn verify_palette_tile_decode<K: RowKernel>(kernel: K, tier_name: &str) {
     for bad_byte in [0usize, 31, 63, 127, 255] {
         let mut bad = vec![254u8; 256];
         bad[bad_byte] = 255;
+        let dst = TileViewMut::from_contiguous_slice(&mut canvas, 64, 4);
         assert!(
-            unsafe {
-                decode_palette_tile(kernel, false, &pal255, 255, &bad, &frame, 0, 0, 64, 4, true)
-            }
-            .is_err(),
+            decode_palette_tile(kernel, false, &pal255, 255, &bad, dst, true).is_err(),
             "[{tier_name}] expected 8-bpp OOB error at byte {bad_byte}"
         );
         check_untouched(&canvas);

@@ -55,6 +55,7 @@ pub(crate) mod scroll;
 mod tests;
 pub(crate) mod tile_cache;
 pub(crate) mod tile_hash;
+pub(crate) mod view;
 
 /// Portable software prefetch hints for strided 2D row traversal across 4 KiB
 /// page boundaries.
@@ -330,28 +331,20 @@ pub(crate) trait RowDiffKernel: Copy {
 
     /// Runs multi-stage 2D copy-rect detection out-of-line from Tier 0 so
     /// unchanged frames never allocate hash tables or trigger stack probes.
-    ///
-    /// # Safety
-    /// Caller must uphold [`scroll::detect_copy_rects_after_tier0_with`] invariants.
     #[inline(never)]
-    unsafe fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
+    fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
         self,
-        aos: BufferPointer<Vec4u8>,
+        curr: view::ImagePointer<'_, Vec4u8>,
         prev: &[Vec4u8],
-        width: usize,
-        stride_px: usize,
         band_y0: usize,
         band_y1: usize,
         grid: &scroll::Tier0Grid,
         hints: &scroll::FrameHints,
         out: &mut Vec<CopyRect>,
     ) {
-        // SAFETY: Caller upholds band and buffer bounds invariants.
-        unsafe {
-            scroll::detect_copy_rects_after_tier0_with::<Self, HAS_ALPHA>(
-                self, aos, prev, width, stride_px, band_y0, band_y1, grid, hints, out,
-            );
-        }
+        scroll::detect_copy_rects_after_tier0_with::<Self, HAS_ALPHA>(
+            self, curr, prev, band_y0, band_y1, grid, hints, out,
+        );
     }
 
     /// Scans a horizontal `<= 128`-row 2D sub-band linearly row-by-row.

@@ -1865,22 +1865,20 @@ impl RowDiffKernel for Kernel {
     }
 
     #[inline(always)]
-    unsafe fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
+    fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
         self,
-        aos: BufferPointer<Vec4u8>,
+        curr: crate::filtering::view::ImagePointer<'_, Vec4u8>,
         prev: &[Vec4u8],
-        width: usize,
-        stride_px: usize,
         band_y0: usize,
         band_y1: usize,
         grid: &crate::filtering::scroll::Tier0Grid,
         hints: &crate::filtering::scroll::FrameHints,
         out: &mut Vec<crate::serialization::framing::CopyRect>,
     ) {
-        // SAFETY: `self` witnesses CPU features; caller upholds band bounds invariants.
+        // SAFETY: `self` witnesses AVX-512BW/VL/VBMI.
         unsafe {
             detect_copy_rects_after_tier0_impl::<HAS_ALPHA>(
-                self, aos, prev, width, stride_px, band_y0, band_y1, grid, hints, out,
+                self, curr, prev, band_y0, band_y1, grid, hints, out,
             );
         }
     }
@@ -2246,11 +2244,11 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
     use crate::filtering::tile_hash::x86_vaes;
     use crate::serialization::framing::SUBTILE_W;
 
-    let width = ctx.width;
+    let width = ctx.src.width();
     let stride = ctx.stride;
-    let stride_px = stride / 4;
     let y0 = ctx.y0;
     let y1 = ctx.y1;
+    assert!(y1 <= ctx.src.height());
     let ch = y1 - y0;
     let n_qx = ctx.dirty_slots.len();
     let key = scans.key();
@@ -2293,7 +2291,7 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
             let h = unsafe {
                 x86_vaes::start_row_hasher_from_shadow::<HAS_ALPHA>(
                     key,
-                    ctx.shadow.base.cast_const(),
+                    ctx.shadow.as_ptr(),
                     stride,
                     x * 4,
                     y0,
@@ -2324,7 +2322,7 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
                 x86_vaes::copy_and_absorb_band_rows::<HAS_ALPHA, false>(
                     key,
                     src_base,
-                    ctx.shadow.base,
+                    ctx.shadow.as_mut_ptr(),
                     stride,
                     width,
                     y,
@@ -2339,10 +2337,9 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
         let row_off = y * stride;
         // SAFETY: `[y0, y1)` bounds validated above; `shadow` is exclusively owned.
         let src_row_base = unsafe { src_base.add(row_off) };
-        let sh_row_base = unsafe { ctx.shadow.base.add(row_off) };
-        let (_, row_after) = ctx.aos.split_at(y * stride_px);
-        let (mut rem_aos, _) = row_after.split_at(width);
-        let dst_row = unsafe { slice::from_raw_parts_mut(sh_row_base.cast::<Vec4u8>(), width) };
+        // SAFETY: `[y0, y1)` bounds validated above; `shadow` is exclusively owned.
+        let sh_row_base = unsafe { ctx.shadow.row_ptr(y, 0) };
+        let mut rem_aos = ctx.src.row(y);
 
         let mut x = 0usize;
         for ((bbox, act), slot_h) in qx_bboxes
@@ -2372,7 +2369,10 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
                     );
                 }
             } else {
-                let dst_chunk = &mut dst_row[x..x + cw];
+                // SAFETY: `sh_row_base + x_bytes` is exclusively owned for `cw` `Vec4u8` pixels.
+                let dst_chunk = unsafe {
+                    slice::from_raw_parts_mut(sh_row_base.add(x_bytes).cast::<Vec4u8>(), cw)
+                };
                 let mut became_full = false;
                 let mut dirty = false;
                 // SAFETY: Caller guarantees AVX-512BW/VL/VBMI is enabled.
@@ -2388,7 +2388,7 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
                 }
                 if *act != BandRowAction::Skip {
                     // SAFETY: Non-`Skip` guarantees `slot_h` is initialized;
-                    // `sh_row_base + x_bytes` is L1d-hot from the diff above.
+                    // `dst_chunk` is L1d-hot from the diff above.
                     let h = unsafe { slot_h.assume_init_mut() };
                     // SAFETY: Caller verified VAES support and exclusive row bounds.
                     unsafe {
@@ -2397,7 +2397,7 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
                             false,
                             false,
                             h,
-                            sh_row_base.cast_const().add(x_bytes),
+                            dst_chunk.as_ptr().cast::<u8>(),
                             ptr::null_mut(),
                             rk,
                             alpha_mask
@@ -2415,7 +2415,7 @@ unsafe fn diff_and_update_active_band_vaes<const HAS_ALPHA: bool>(
                         let h = unsafe {
                             x86_vaes::start_row_hasher_from_shadow::<HAS_ALPHA>(
                                 key,
-                                ctx.shadow.base.cast_const(),
+                                ctx.shadow.as_ptr(),
                                 stride,
                                 x_bytes,
                                 y0,
@@ -2479,7 +2479,7 @@ unsafe fn screen_and_diff_row_band_vaes<const HAS_ALPHA: bool>(
     use crate::serialization::framing::SUBTILE_W;
     use crate::serialization::framing::TileRect;
 
-    let width = ctx.width;
+    let width = ctx.src.width();
     let stride = ctx.stride;
     let y0 = ctx.y0;
     let y1 = ctx.y1;

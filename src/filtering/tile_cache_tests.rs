@@ -1265,3 +1265,163 @@ fn test_plan_frame_admission_bypass_preserves_hits_and_blocks_churn() {
     // Slot 1 untouched -> freq == 0.
     assert_eq!(cli.l2_slot_state(1), Some((0, slot1_bytes, false)));
 }
+
+#[test]
+fn test_claimed_l1_slot_commit_and_drop_auto_invalidation() {
+    let mut cli = ClientTileCache::new();
+    cli.apply_header_ops(Some(TileCacheConfig::DEFAULT))
+        .unwrap();
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 4,
+    };
+    let payload = make_synthetic_payload(42, 64);
+
+    // Admit slot 0 into L2 and trigger an L2->L1 promote job via a hit.
+    cli.commit_frame_s3fifo(
+        &[],
+        vec![Some(FramePut {
+            put: CachePut::small(0),
+            rect,
+            payload,
+        })],
+        false,
+    )
+    .unwrap();
+    let hit_raw = CacheHitRef {
+        slot_id: 0,
+        region: CacheHitRegion::Full,
+    }
+    .to_u24()
+    .unwrap()
+        + 1;
+    let hit_refs = [AtomicU32::new(hit_raw)];
+
+    // 1. Uncommitted drop (e.g. early `?` error during decode) auto-invalidates
+    //    and releases memory without exposing uninitialized pixels.
+    let plan_drop = cli
+        .prepare_step2_hits(&hit_refs, &[rect], &[], false)
+        .unwrap();
+    assert_eq!(plan_drop.l1_promote_jobs.len(), 1);
+    {
+        let (sync_l1, _) = cli.step2_views();
+        let job = plan_drop.l1_promote_jobs[0];
+        // SAFETY: Exclusive single-threaded ownership of `job.l1_idx`.
+        let mut claimed = unsafe { sync_l1.claim_l1_slot(0, job) };
+        let mut view = claimed.pixels_spare_view_mut();
+        assert_eq!(view.width(), 8);
+        assert_eq!(view.height(), 4);
+        // Partially write row 0 only, then drop without committing.
+        view.row_mut(0)[0].write(Vec4u8(9, 8, 7, 255));
+        drop(claimed);
+    }
+    cli.finalize_step2_promotions(&plan_drop.l1_promote_jobs);
+    assert_eq!(cli.l1_occupied_slots(), 0);
+    assert_eq!(cli.l1_used_bytes(), 0);
+    assert_eq!(cli.l1_capacity_bytes(), 0);
+    assert_eq!(cli.l1_slot_buf_info(0), None);
+
+    // 2. Panic unwind before `commit` also auto-invalidates via `Drop`.
+    let plan_panic = cli
+        .prepare_step2_hits(&hit_refs, &[rect], &[], false)
+        .unwrap();
+    assert_eq!(plan_panic.l1_promote_jobs.len(), 1);
+    {
+        let (sync_l1, _) = cli.step2_views();
+        let job = plan_panic.l1_promote_jobs[0];
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Exclusive single-threaded ownership of `job.l1_idx`.
+            let mut claimed = unsafe { sync_l1.claim_l1_slot(0, job) };
+            let mut view = claimed.pixels_spare_view_mut();
+            view.row_mut(0)[0].write(Vec4u8(1, 2, 3, 255));
+            panic!("simulated decode panic");
+        }));
+        assert!(caught.is_err());
+    }
+    cli.finalize_step2_promotions(&plan_panic.l1_promote_jobs);
+    assert_eq!(cli.l1_occupied_slots(), 0);
+    assert_eq!(cli.l1_used_bytes(), 0);
+    assert_eq!(cli.l1_capacity_bytes(), 0);
+    assert_eq!(cli.l1_slot_buf_info(0), None);
+
+    // 3. Successful decode + `commit` publishes initialized pixels and exposes
+    //    them via `SyncL1Slots::hit_src` on the next frame.
+    let plan_ok = cli
+        .prepare_step2_hits(&hit_refs, &[rect], &[], false)
+        .unwrap();
+    assert_eq!(plan_ok.l1_promote_jobs.len(), 1);
+    let expected_row = [Vec4u8(11, 22, 33, 255); 8];
+    {
+        let (sync_l1, _) = cli.step2_views();
+        let job = plan_ok.l1_promote_jobs[0];
+        // SAFETY: Exclusive single-threaded ownership of `job.l1_idx`.
+        let mut claimed = unsafe { sync_l1.claim_l1_slot(0, job) };
+        {
+            let mut view = claimed.pixels_spare_view_mut();
+            for ry in 0..view.height() {
+                view.row_mut(ry).write_copy_of_slice(&expected_row);
+            }
+        }
+        // SAFETY: All `8 * 4` pixels were written above.
+        let committed = unsafe { claimed.commit() };
+        assert_eq!(committed.len(), 32);
+        assert!(committed.iter().all(|&p| p == expected_row[0]));
+    }
+    cli.finalize_step2_promotions(&plan_ok.l1_promote_jobs);
+    assert_eq!(cli.l1_occupied_slots(), 1);
+    assert_eq!(cli.l1_used_bytes(), 32 * 4);
+
+    let plan_warm = cli
+        .prepare_step2_hits(&hit_refs, &[rect], &[], false)
+        .unwrap();
+    assert_eq!(plan_warm.l1_ready_hits.len(), 1);
+    let (sync_l1, _) = cli.step2_views();
+    // SAFETY: `l1_ready_hits[0]` is a validated occupied L1 slot.
+    let (src_px, stride) = unsafe { sync_l1.hit_src(plan_warm.l1_ready_hits[0]) };
+    assert_eq!(stride, 8);
+    assert_eq!(&src_px[..8], &expected_row);
+}
+
+#[test]
+fn test_slot_scans_band_disjoint_parallel_writes() {
+    let mut scans = SlotScans::new(8, TileHashKey::from_seed(99));
+    std::thread::scope(|s| {
+        for band in 0..2usize {
+            let scans_ref = &scans;
+            s.spawn(move || {
+                let base = band * 4;
+                {
+                    // SAFETY: Bands `0..4` and `4..8` are strictly disjoint.
+                    let mut slice = unsafe { scans_ref.band_mut(base, 4) };
+                    for col in 0..4 {
+                        slice.write(
+                            col,
+                            TileHashResult {
+                                hash: make_hash((base + col + 1) as u64),
+                                meta: RectScanMeta::EMPTY,
+                            },
+                        );
+                    }
+                }
+                // SAFETY: This thread owns `base..base + 4` and finished writing.
+                let readback = unsafe { scans_ref.band(base, 4) };
+                for (col, entry) in readback.iter().enumerate() {
+                    assert_eq!(entry.hash, make_hash((base + col + 1) as u64));
+                }
+            });
+        }
+    });
+    for (idx, entry) in scans.as_slice().iter().enumerate() {
+        assert_eq!(entry.hash, make_hash((idx + 1) as u64));
+    }
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn test_slot_scans_band_mut_rejects_oob() {
+    let scans = SlotScans::new(4, TileHashKey::from_seed(1));
+    // SAFETY: Testing bounds assertion before any dereference.
+    let _ = unsafe { scans.band_mut(2, 3) };
+}

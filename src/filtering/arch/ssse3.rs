@@ -1558,22 +1558,20 @@ impl RowDiffKernel for Kernel {
     }
 
     #[inline(always)]
-    unsafe fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
+    fn detect_copy_rects_after_tier0<const HAS_ALPHA: bool>(
         self,
-        aos: BufferPointer<Vec4u8>,
+        curr: crate::filtering::view::ImagePointer<'_, Vec4u8>,
         prev: &[Vec4u8],
-        width: usize,
-        stride_px: usize,
         band_y0: usize,
         band_y1: usize,
         grid: &crate::filtering::scroll::Tier0Grid,
         hints: &crate::filtering::scroll::FrameHints,
         out: &mut Vec<crate::serialization::framing::CopyRect>,
     ) {
-        // SAFETY: `self` witnesses SSSE3; caller upholds band bounds invariants.
+        // SAFETY: `self` witnesses SSSE3.
         unsafe {
             detect_copy_rects_after_tier0_impl::<HAS_ALPHA>(
-                self, aos, prev, width, stride_px, band_y0, band_y1, grid, hints, out,
+                self, curr, prev, band_y0, band_y1, grid, hints, out,
             );
         }
     }

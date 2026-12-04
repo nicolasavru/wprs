@@ -37,7 +37,6 @@ use crate::filtering::ShadowBuffer;
 use crate::filtering::ValidatedTileStream;
 use crate::filtering::apply_copy_rects_in_place;
 use crate::filtering::arch;
-use crate::filtering::decode::FrameRows;
 use crate::filtering::decode::unfilter_aos_zstd_leaf;
 use crate::filtering::decode::unfilter_tiles_parallel_with_tier;
 use crate::filtering::decompress_and_unfilter_streaming;
@@ -56,6 +55,7 @@ use crate::filtering::finalize_full_frame;
 use crate::filtering::finalize_incremental_frame;
 use crate::filtering::snapshot_full_frame;
 use crate::filtering::snapshot_incremental_frame;
+use crate::filtering::view::DisjointImageMut;
 use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::CachePut;
@@ -1518,26 +1518,20 @@ fn test_fused_alpha_aos_and_jpeg_bit_exact_parity() {
                 unreachable!();
             };
             let mut decoded = vec![MaybeUninit::<Vec4u8>::uninit(); th * stride_px];
-            let dst_rows = FrameRows {
-                base: decoded.as_mut_ptr(),
-                stride_px,
-            };
+            let dst_rows = DisjointImageMut::from_uninit_slice(&mut decoded, stride_px);
             decomp.pool.execute(1, |dstate| {
                 // SAFETY: `decoded` has `th * stride_px` slots matching `rect` and `stride_px`.
-                unsafe {
-                    unfilter_aos_zstd_leaf::<true>(
-                        tier,
-                        rect,
-                        (0, 0),
-                        false,
-                        &predictors,
-                        &color,
-                        &alpha,
-                        &dst_rows,
-                        dstate,
-                    )
-                    .unwrap();
-                }
+                let dst = unsafe { dst_rows.tile_mut(0, 0, tw, th) };
+                unfilter_aos_zstd_leaf::<true>(
+                    tier,
+                    false,
+                    &predictors,
+                    &color,
+                    &alpha,
+                    dst,
+                    dstate,
+                )
+                .unwrap();
             });
             for ry in 0..th {
                 for rx in 0..tw {
@@ -1653,26 +1647,20 @@ fn test_fused_alpha_aos_and_jpeg_bit_exact_parity() {
                 unreachable!();
             };
             let mut decoded = vec![MaybeUninit::<Vec4u8>::uninit(); th * stride_px];
-            let dst_rows = FrameRows {
-                base: decoded.as_mut_ptr(),
-                stride_px,
-            };
+            let dst_rows = DisjointImageMut::from_uninit_slice(&mut decoded, stride_px);
             decomp.pool.execute(1, |dstate| {
                 // SAFETY: `decoded` has `th * stride_px` slots matching `rect` and `stride_px`.
-                unsafe {
-                    unfilter_aos_zstd_leaf::<true>(
-                        tier,
-                        rect,
-                        (0, 0),
-                        false,
-                        &predictors,
-                        &color,
-                        &alpha,
-                        &dst_rows,
-                        dstate,
-                    )
-                    .unwrap();
-                }
+                let dst = unsafe { dst_rows.tile_mut(0, 0, tw, th) };
+                unfilter_aos_zstd_leaf::<true>(
+                    tier,
+                    false,
+                    &predictors,
+                    &color,
+                    &alpha,
+                    dst,
+                    dstate,
+                )
+                .unwrap();
             });
             for ry in 0..th {
                 for rx in 0..tw {

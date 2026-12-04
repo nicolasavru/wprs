@@ -259,11 +259,11 @@ macro_rules! impl_finish_active_row_band_aes {
             use crate::serialization::framing::SUBTILE_W;
             use crate::vec4u8::Vec4u8;
 
-            let width = ctx.width;
+            let width = ctx.src.width();
             let stride = ctx.stride;
-            let stride_px = stride / 4;
             let y0 = ctx.y0;
             let y1 = ctx.y1;
+            assert!(y1 <= ctx.src.height());
             let ch = y1 - y0;
             let n_qx = ctx.dirty_slots.len();
             let key = scans.key();
@@ -307,7 +307,7 @@ macro_rules! impl_finish_active_row_band_aes {
                     let h = unsafe {
                         x86_aes::start_row_hasher_from_shadow::<HAS_ALPHA>(
                             key,
-                            ctx.shadow.base.cast_const(),
+                            ctx.shadow.as_ptr(),
                             stride,
                             x * 4,
                             y0,
@@ -338,7 +338,7 @@ macro_rules! impl_finish_active_row_band_aes {
                         x86_aes::copy_and_absorb_band_rows::<HAS_ALPHA, false>(
                             key,
                             src_base,
-                            ctx.shadow.base,
+                            ctx.shadow.as_mut_ptr(),
                             stride,
                             width,
                             y,
@@ -354,12 +354,8 @@ macro_rules! impl_finish_active_row_band_aes {
                 // SAFETY: `[y0, y1)` bounds validated above; `shadow` is exclusively owned.
                 let src_row_base = unsafe { src_base.add(row_off) };
                 // SAFETY: `[y0, y1)` bounds validated above; `shadow` is exclusively owned.
-                let sh_row_base = unsafe { ctx.shadow.base.add(row_off) };
-                let (_, row_after) = ctx.aos.split_at(y * stride_px);
-                let (mut rem_aos, _) = row_after.split_at(width);
-                // SAFETY: `sh_row_base` is valid for `width` exclusively owned `Vec4u8` pixels.
-                let dst_row =
-                    unsafe { slice::from_raw_parts_mut(sh_row_base.cast::<Vec4u8>(), width) };
+                let sh_row_base = unsafe { ctx.shadow.row_ptr(y, 0) };
+                let mut rem_aos = ctx.src.row(y);
 
                 let mut x = 0usize;
                 for ((bbox, act), slot_h) in qx_bboxes
@@ -390,7 +386,10 @@ macro_rules! impl_finish_active_row_band_aes {
                             );
                         }
                     } else {
-                        let dst_chunk = &mut dst_row[x..x + cw];
+                        // SAFETY: `sh_row_base + x_bytes` is exclusively owned for `cw` `Vec4u8` pixels.
+                        let dst_chunk = unsafe {
+                            slice::from_raw_parts_mut(sh_row_base.add(x_bytes).cast::<Vec4u8>(), cw)
+                        };
                         let mut became_full = false;
                         let mut dirty = false;
                         // SAFETY: Caller guarantees this tier's SIMD feature is enabled.
@@ -410,7 +409,7 @@ macro_rules! impl_finish_active_row_band_aes {
                         }
                         if *act != BandRowAction::Skip {
                             // SAFETY: Non-`Skip` guarantees `slot_h` is initialized;
-                            // `sh_row_base + x_bytes` is L1d-hot from the diff above.
+                            // `dst_chunk` is L1d-hot from the diff above.
                             let h = unsafe { slot_h.assume_init_mut() };
                             // SAFETY: Caller verified AES-NI support and exclusive row bounds.
                             unsafe {
@@ -419,7 +418,7 @@ macro_rules! impl_finish_active_row_band_aes {
                                     false,
                                     false,
                                     h,
-                                    sh_row_base.cast_const().add(x_bytes),
+                                    dst_chunk.as_ptr().cast::<u8>(),
                                     ptr::null_mut(),
                                     rk,
                                     alpha_mask
@@ -438,7 +437,7 @@ macro_rules! impl_finish_active_row_band_aes {
                                 let h = unsafe {
                                     x86_aes::start_row_hasher_from_shadow::<HAS_ALPHA>(
                                         key,
-                                        ctx.shadow.base.cast_const(),
+                                        ctx.shadow.as_ptr(),
                                         stride,
                                         x_bytes,
                                         y0,
@@ -536,22 +535,17 @@ macro_rules! impl_finish_active_row_band_aes {
             prev_hashes: &mut [crate::filtering::tile_hash::TileHash],
         ) -> bool {
             use crate::filtering::phase_a::ActiveRowBandCtx;
-            use crate::filtering::phase_a::ShadowRows;
             use crate::serialization::framing::SUBTILE_W;
 
             let x_start = start_qx * SUBTILE_W;
             let (_, shifted_data) = ctx.data.split_at(x_start * 4);
-            let (_, shifted_aos) = ctx.aos.split_at(x_start);
-            // SAFETY: Caller guarantees `start_qx < n_qx`, so `x_start < ctx.width`.
-            let shifted_shadow = ShadowRows {
-                base: unsafe { ctx.shadow.base.add(x_start * 4) },
-                stride: ctx.stride,
-            };
+            let shifted_src = ctx.src.crop_x(x_start);
+            // SAFETY: Caller guarantees `start_qx < n_qx`, so `x_start < ctx.src.width()`.
+            let shifted_shadow = unsafe { ctx.shadow.offset_origin(x_start * 4) };
             let rem_ctx = ActiveRowBandCtx {
                 data: shifted_data,
-                aos: shifted_aos,
-                shadow: &shifted_shadow,
-                width: ctx.width - x_start,
+                src: shifted_src,
+                shadow: shifted_shadow,
                 stride: ctx.stride,
                 y0: ctx.y0,
                 y1: ctx.y1,
@@ -560,7 +554,7 @@ macro_rules! impl_finish_active_row_band_aes {
                 slot_scans: ctx.slot_scans,
                 cache_non_empty: ctx.cache_non_empty,
             };
-            // SAFETY: Shifted `rem_ctx` covers `[x_start, ctx.width) x [ctx.y0, ctx.y1)`
+            // SAFETY: Shifted `rem_ctx` covers `[x_start, ctx.src.width()) x [ctx.y0, ctx.y1)`
             // exclusively owned by this worker.
             unsafe {
                 diff_and_update_row_band_2d_impl::<HAS_ALPHA>(kernel, &rem_ctx);
@@ -596,7 +590,7 @@ macro_rules! impl_finish_active_row_band_aes {
             use crate::serialization::framing::SUBTILE_W;
             use crate::serialization::framing::TileRect;
 
-            let width = ctx.width;
+            let width = ctx.src.width();
             let stride = ctx.stride;
             let y0 = ctx.y0;
             let y1 = ctx.y1;
@@ -698,22 +692,17 @@ macro_rules! impl_finish_active_row_band_aes {
         #[target_feature(enable = $base_feat)]
         unsafe fn detect_copy_rects_after_tier0_impl<const HAS_ALPHA: bool>(
             kernel: Kernel,
-            aos: crate::buffer_pointer::BufferPointer<crate::vec4u8::Vec4u8>,
+            curr: crate::filtering::view::ImagePointer<'_, crate::vec4u8::Vec4u8>,
             prev: &[crate::vec4u8::Vec4u8],
-            width: usize,
-            stride_px: usize,
             band_y0: usize,
             band_y1: usize,
             grid: &crate::filtering::scroll::Tier0Grid,
             hints: &crate::filtering::scroll::FrameHints,
             out: &mut Vec<crate::serialization::framing::CopyRect>,
         ) {
-            // SAFETY: Caller upholds band and buffer bounds invariants.
-            unsafe {
-                crate::filtering::scroll::detect_copy_rects_after_tier0_with::<Kernel, HAS_ALPHA>(
-                    kernel, aos, prev, width, stride_px, band_y0, band_y1, grid, hints, out,
-                );
-            }
+            crate::filtering::scroll::detect_copy_rects_after_tier0_with::<Kernel, HAS_ALPHA>(
+                kernel, curr, prev, band_y0, band_y1, grid, hints, out,
+            );
         }
     };
 }

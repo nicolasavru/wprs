@@ -42,7 +42,6 @@ use crate::filtering::phase_a::PhaseBAffinity;
 use crate::filtering::phase_a::PreparedFrame;
 use crate::filtering::phase_a::SCREEN_1T_MIN_BYTES;
 use crate::filtering::phase_a::ShadowBuffer;
-use crate::filtering::phase_a::ShadowRows;
 use crate::filtering::phase_a::WorkBucket;
 use crate::filtering::phase_a::WorkStealIter;
 use crate::filtering::phase_a::copy_rect_to_shadow;
@@ -66,6 +65,7 @@ use crate::filtering::tile_cache::pack_put_result;
 use crate::filtering::tile_cache::payload_lossless_promotion_mask;
 use crate::filtering::tile_hash;
 use crate::filtering::tile_hash::RectScanMeta;
+use crate::filtering::view::DisjointImageMut;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::framing::AlphaChannel;
@@ -1256,15 +1256,14 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
             });
 
             let (shadow_rows, sync_qh) = if let Some(shadow) = shadow_opt.as_deref_mut() {
-                let rows = ShadowRows {
-                    base: shadow.raw_pixels_mut().as_mut_ptr(),
+                let (raw_pixels, quad_hashes) = shadow.raw_pixels_and_quad_hashes_mut();
+                let rows = DisjointImageMut::from_uninit_slice(
+                    &mut raw_pixels.spare_capacity_mut()[..byte_len],
                     stride,
-                };
+                );
                 let qh = if seed_quad_hashes {
-                    shadow
-                        .quad_hashes
-                        .prepare_for(width, height, stride, has_alpha, &hash_key);
-                    Some(shadow.quad_hashes.sync_view())
+                    quad_hashes.prepare_for(width, height, stride, has_alpha, &hash_key);
+                    Some(quad_hashes.sync_view())
                 } else {
                     None
                 };
@@ -1280,9 +1279,9 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
             let disconnected = AtomicBool::new(false);
             compressor.pool.execute(n_tiles, |state| {
                 let shadow_ptr;
-                let encode_aos = if let Some(shadow) = &shadow_rows {
-                    shadow_ptr = shadow.base.cast_const().cast::<Vec4u8>();
-                    // SAFETY: `shadow.base` points to `total_pixels * 4` bytes of
+                let encode_aos = if let Some(shadow) = shadow_rows {
+                    shadow_ptr = shadow.as_ptr().cast::<Vec4u8>();
+                    // SAFETY: `shadow` points to `total_pixels * 4` bytes of
                     // allocated capacity; this worker exclusively initializes
                     // `rect` in `shadow` immediately before reading `rect` from
                     // `encode_aos`.
@@ -1298,7 +1297,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                     }
                     let entry = base_entries[h];
                     if disconnected.load(Ordering::Relaxed) {
-                        if let Some(shadow) = &shadow_rows {
+                        if let Some(shadow) = shadow_rows {
                             let rect = entry.rect();
                             // SAFETY: `base_entries` are pairwise disjoint and in-bounds,
                             // and each `h` is claimed once.
@@ -1313,14 +1312,14 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
 
                     let (hash, meta, sub_quads) = match entry {
                         BaseScanEntry::Strip1D { rect, .. } => {
-                            let scan = if let Some(shadow) = &shadow_rows {
+                            let scan = if let Some(shadow) = shadow_rows {
                                 // SAFETY: `base_entries` are pairwise disjoint and in-bounds.
                                 unsafe {
                                     let scan = if has_alpha {
                                         tile_hash::copy_and_hash_rect_to_shadow::<true>(
                                             &hash_key,
                                             data,
-                                            shadow.base,
+                                            shadow.as_mut_ptr().cast::<u8>(),
                                             stride,
                                             rect,
                                             0,
@@ -1329,7 +1328,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                         tile_hash::copy_and_hash_rect_to_shadow::<false>(
                                             &hash_key,
                                             data,
-                                            shadow.base,
+                                            shadow.as_mut_ptr().cast::<u8>(),
                                             stride,
                                             rect,
                                             0,
@@ -1354,14 +1353,14 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                             let mut quad_hashes = [[0u8; 16]; 4];
                             let mut quad_metas = [RectScanMeta::UNKNOWN; 4];
                             for q in 0..n_quads {
-                                let scan = if let Some(shadow) = &shadow_rows {
+                                let scan = if let Some(shadow) = shadow_rows {
                                     // SAFETY: `quads[q]` lies inside exclusively owned `rect`.
                                     unsafe {
                                         if has_alpha {
                                             tile_hash::copy_and_hash_rect_to_shadow::<true>(
                                                 &hash_key,
                                                 data,
-                                                shadow.base,
+                                                shadow.as_mut_ptr().cast::<u8>(),
                                                 stride,
                                                 quads[q],
                                                 0,
@@ -1370,7 +1369,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                             tile_hash::copy_and_hash_rect_to_shadow::<false>(
                                                 &hash_key,
                                                 data,
-                                                shadow.base,
+                                                shadow.as_mut_ptr().cast::<u8>(),
                                                 stride,
                                                 quads[q],
                                                 0,
@@ -1399,7 +1398,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                     }
                                 }
                             }
-                            if let Some(shadow) = &shadow_rows {
+                            if let Some(shadow) = shadow_rows {
                                 // SAFETY: `rect` is exclusively owned by this worker and
                                 // disjoint from all other `base_entries`.
                                 unsafe { zero_shadow_row_padding(shadow, width_bytes, rect) };
@@ -1591,19 +1590,14 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
         {
             let _hash_span = debug_span!("tile_cache_hash_full").entered();
             let (shadow_rows, sync_qh) = if let Some(shadow) = shadow_opt.as_deref_mut() {
-                let rows = ShadowRows {
-                    base: shadow.raw_pixels_mut().as_mut_ptr(),
+                let (raw_pixels, quad_hashes) = shadow.raw_pixels_and_quad_hashes_mut();
+                let rows = DisjointImageMut::from_uninit_slice(
+                    &mut raw_pixels.spare_capacity_mut()[..byte_len],
                     stride,
-                };
+                );
                 let qh = if seed_quad_hashes {
-                    shadow.quad_hashes.prepare_for(
-                        width,
-                        height,
-                        stride,
-                        has_alpha,
-                        slot_scans.key(),
-                    );
-                    Some(shadow.quad_hashes.sync_view())
+                    quad_hashes.prepare_for(width, height, stride, has_alpha, slot_scans.key());
+                    Some(quad_hashes.sync_view())
                 } else {
                     None
                 };
@@ -1620,7 +1614,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                         break;
                     }
                     let entry = base_entries[entry_idx];
-                    if let Some(shadow) = &shadow_rows {
+                    if let Some(shadow) = shadow_rows {
                         match entry {
                             BaseScanEntry::Strip1D { rect, slot_idx } => {
                                 // SAFETY: `base_entries` are pairwise disjoint and in-bounds,
@@ -1630,7 +1624,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                         tile_hash::copy_and_hash_rect_to_shadow::<true>(
                                             slot_scans.key(),
                                             data,
-                                            shadow.base,
+                                            shadow.as_mut_ptr().cast::<u8>(),
                                             stride,
                                             rect,
                                             0,
@@ -1639,7 +1633,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                         tile_hash::copy_and_hash_rect_to_shadow::<false>(
                                             slot_scans.key(),
                                             data,
-                                            shadow.base,
+                                            shadow.as_mut_ptr().cast::<u8>(),
                                             stride,
                                             rect,
                                             0,
@@ -1664,7 +1658,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                             tile_hash::copy_and_hash_rect_to_shadow::<true>(
                                                 slot_scans.key(),
                                                 data,
-                                                shadow.base,
+                                                shadow.as_mut_ptr().cast::<u8>(),
                                                 stride,
                                                 quads[q],
                                                 0,
@@ -1673,7 +1667,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                             tile_hash::copy_and_hash_rect_to_shadow::<false>(
                                                 slot_scans.key(),
                                                 data,
-                                                shadow.base,
+                                                shadow.as_mut_ptr().cast::<u8>(),
                                                 stride,
                                                 quads[q],
                                                 0,
@@ -1908,15 +1902,14 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
         .collect();
     let n_tiles = tile_rects.len();
     let (shadow_rows, sync_qh) = if let Some(shadow) = shadow_opt.as_deref_mut() {
-        let rows = ShadowRows {
-            base: shadow.raw_pixels_mut().as_mut_ptr(),
+        let (raw_pixels, quad_hashes) = shadow.raw_pixels_and_quad_hashes_mut();
+        let rows = DisjointImageMut::from_uninit_slice(
+            &mut raw_pixels.spare_capacity_mut()[..byte_len],
             stride,
-        };
+        );
         let qh = if seed_quad_hashes && let Some(hash_key) = disabled_hash_key.as_ref() {
-            shadow
-                .quad_hashes
-                .prepare_for(width, height, stride, has_alpha, hash_key);
-            Some(shadow.quad_hashes.sync_view())
+            quad_hashes.prepare_for(width, height, stride, has_alpha, hash_key);
+            Some(quad_hashes.sync_view())
         } else {
             None
         };
@@ -1924,6 +1917,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
     } else {
         (None, None)
     };
+    let seeded_quad_hashes = sync_qh.is_some();
 
     let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
     let header = RawBufferHeader {
@@ -1953,7 +1947,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
             let entry = base_entries[tile_idx];
             let rect = entry.rect();
             let shadow_ptr;
-            let (encode_aos, meta) = if let Some(shadow) = &shadow_rows {
+            let (encode_aos, meta) = if let Some(shadow) = shadow_rows {
                 if disconnected {
                     // SAFETY: `base_entries` are pairwise disjoint and in-bounds,
                     // and each `tile_idx` is claimed once.
@@ -1976,7 +1970,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                 tile_hash::copy_and_hash_rect_to_shadow::<true>(
                                     hash_key,
                                     data,
-                                    shadow.base,
+                                    shadow.as_mut_ptr().cast::<u8>(),
                                     stride,
                                     quads[q],
                                     0,
@@ -1985,7 +1979,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                                 tile_hash::copy_and_hash_rect_to_shadow::<false>(
                                     hash_key,
                                     data,
-                                    shadow.base,
+                                    shadow.as_mut_ptr().cast::<u8>(),
                                     stride,
                                     quads[q],
                                     0,
@@ -2023,8 +2017,8 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
                         meta
                     }
                 };
-                shadow_ptr = shadow.base.cast_const().cast::<Vec4u8>();
-                // SAFETY: `shadow.base` points to `total_pixels * 4` bytes of
+                shadow_ptr = shadow.as_ptr().cast::<Vec4u8>();
+                // SAFETY: `shadow` points to `total_pixels * 4` bytes of
                 // allocated capacity and this worker holds exclusive access to
                 // `rect`'s initialized pixels after `copy_and_scan_rect_to_shadow`.
                 (
@@ -2081,7 +2075,7 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
         // (even on early stream disconnect) and right-edge tiles zeroed
         // trailing row-stride padding, initializing all `byte_len` bytes.
         unsafe { shadow.raw_pixels_mut().set_len(byte_len) };
-        if sync_qh.is_some() {
+        if seeded_quad_hashes {
             if disconnected_any.load(Ordering::Relaxed) {
                 shadow.quad_hashes.invalidate_all();
             } else {

@@ -701,10 +701,10 @@ mod tests {
             }
 
             let avx2_detect = bin.require_matching(
-                "dispatch_unsafe_avx2_out_of_line::<DetectCopyRectsInBand>",
+                "dispatch_avx2_out_of_line::<DetectCopyRectsInBand>",
                 2,
                 |f| {
-                    f.name.contains("arch::dispatch_unsafe_avx2_out_of_line::<")
+                    f.name.contains("arch::dispatch_avx2_out_of_line::<")
                         && f.name.contains("DetectCopyRectsInBand<")
                 },
             );
@@ -842,11 +842,10 @@ mod tests {
         }
 
         let avx512_detect = bin.require_matching(
-            "dispatch_unsafe_avx512_out_of_line::<DetectCopyRectsInBand>",
+            "dispatch_avx512_out_of_line::<DetectCopyRectsInBand>",
             2,
             |f| {
-                f.name
-                    .contains("arch::dispatch_unsafe_avx512_out_of_line::<")
+                f.name.contains("arch::dispatch_avx512_out_of_line::<")
                     && f.name.contains("DetectCopyRectsInBand<")
             },
         );

@@ -14,7 +14,6 @@
 
 use std::assert_matches;
 use std::num::NonZeroUsize;
-use std::slice;
 use std::sync::atomic::AtomicU32;
 
 use super::assert_canvas_matches_frame;
@@ -261,7 +260,7 @@ fn test_tile_cache_aba_hit_rate_xrgb_argb_stride_edge_and_4k_two_screens() {
                 );
                 run_roundtrip(s_b.unwrap(), decompressor, &mut canvas, &mut client_cache);
 
-                let mut doc_a_alpha = doc_a.clone();
+                let mut doc_a_alpha = doc_a;
                 doc_a_alpha[5 * stride + 5 * 4 + 3] ^= 0x40;
                 let ptr_aa = doc_a_alpha.as_ptr();
                 let bp_aa = unsafe { BufferPointer::new(&ptr_aa, len) };
@@ -2133,27 +2132,18 @@ fn test_client_tile_cache_evict_resync_capacity_retention_and_rss_cap() {
             let job = plan.l1_promote_jobs[0];
             {
                 let (sync_l1, _) = cli.step2_views();
-                let slot_rect = TileRect {
-                    x: 0,
-                    y: 0,
-                    w: job.slot_w,
-                    h: job.slot_h,
-                };
                 // SAFETY: Exclusive single-threaded ownership of `job.l1_idx`.
-                let sf = unsafe {
-                    ClientTileCache::prepare_l1_target_uninit(
-                        &sync_l1, worker_idx, job.l1_idx, slot_rect,
-                    )
-                };
-                for ry in 0..rect.h as usize {
-                    // SAFETY: Row lies strictly inside `sf`.
-                    let row =
-                        unsafe { slice::from_raw_parts_mut(sf.row_ptr(ry, 0), rect.w as usize) };
-                    // SAFETY: `STREAM = false` requires no extra alignment.
-                    unsafe { ScalarKernel.splat_row::<false>(row, px) };
+                let mut claimed = unsafe { sync_l1.claim_l1_slot(worker_idx, job) };
+                {
+                    let mut sv = claimed.pixels_spare_view_mut();
+                    for ry in 0..sv.height() {
+                        let row = sv.row_mut(ry);
+                        // SAFETY: `STREAM = false` requires no extra alignment.
+                        unsafe { ScalarKernel.splat_row::<false>(row, px) };
+                    }
                 }
                 // SAFETY: Every pixel in `rect` was initialized above.
-                let _ = unsafe { ClientTileCache::commit_l1_slot(&sync_l1, job.l1_idx, slot_rect) };
+                let _ = unsafe { claimed.commit() };
             }
             cli.finalize_step2_promotions(&plan.l1_promote_jobs);
         };

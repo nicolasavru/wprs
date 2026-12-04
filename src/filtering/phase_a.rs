@@ -15,6 +15,7 @@
 //! Phase-A shadow buffer storage, row-band/tile planning, parallel SIMD diff &
 //! scroll workers, and Stage A1/A2 frame snapshot & finalization.
 
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::slice;
@@ -44,6 +45,8 @@ use crate::filtering::tile_cache::TileCacheAction;
 use crate::filtering::tile_cache::TileEncodeMeta;
 use crate::filtering::tile_hash;
 use crate::filtering::tile_hash::RectScanMeta;
+use crate::filtering::view::DisjointImageMut;
+use crate::filtering::view::ImagePointer;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::framing::CompressionMode;
@@ -263,42 +266,52 @@ impl ShadowQuadHashes {
     }
 
     #[inline]
-    pub(crate) fn sync_view(&mut self) -> SyncQuadHashes {
+    pub(crate) fn sync_view(&mut self) -> SyncQuadHashes<'_> {
         SyncQuadHashes {
             hashes_base: self.hashes.as_mut_ptr(),
             band_valid_base: self.band_valid.as_mut_ptr(),
             n_qx: self.n_qx,
             n_qy: self.n_qy,
             stride_quads: self.stride_quads,
+            _marker: PhantomData,
         }
     }
 }
 
-/// Raw pointer handle into [`ShadowQuadHashes`] for parallel workers writing
+/// Lifetime-tied handle into [`ShadowQuadHashes`] for parallel workers writing
 /// strictly disjoint `(qy, qx)` quadrant slots or disjoint `qy` bands.
 #[derive(Copy, Clone)]
-pub(crate) struct SyncQuadHashes {
+pub(crate) struct SyncQuadHashes<'a> {
+    // Safety invariant: `hashes_base` points to at least `n_qy * stride_quads`
+    // initialized `TileHash` entries and `band_valid_base` points to at least
+    // `n_qy` initialized `u8` flags owned by the borrowed `ShadowQuadHashes`
+    // for `'a`, with `n_qx <= stride_quads`.
     hashes_base: *mut tile_hash::TileHash,
     band_valid_base: *mut u8,
     n_qx: usize,
     n_qy: usize,
     stride_quads: usize,
+    _marker: PhantomData<&'a mut ShadowQuadHashes>,
 }
 
 // SAFETY: Callers guarantee every parallel worker owns strictly disjoint
 // `(qy, qx)` slots (during full-frame seeding) or strictly disjoint `qy` bands
-// (during Phase-A incremental scanning).
-unsafe impl Send for SyncQuadHashes {}
-unsafe impl Sync for SyncQuadHashes {}
+// (during Phase-A incremental scanning), and `'a` keeps `ShadowQuadHashes`
+// alive and unaliased until workers join.
+unsafe impl Send for SyncQuadHashes<'_> {}
+// SAFETY: Same as `Send`.
+unsafe impl Sync for SyncQuadHashes<'_> {}
 
-impl SyncQuadHashes {
+impl SyncQuadHashes<'_> {
     /// # Safety
-    /// `qy < self.n_qy`, `qx < self.n_qx`, and no other thread may access
-    /// `(qy, qx)` concurrently.
+    /// No other thread may access `(qy, qx)` concurrently.
+    ///
+    /// # Panics
+    /// Panics if `qy >= self.n_qy` or `qx >= self.n_qx`.
     #[inline]
     pub(crate) unsafe fn write_hash(&self, qy: usize, qx: usize, hash: tile_hash::TileHash) {
-        debug_assert!(qy < self.n_qy && qx < self.n_qx);
-        // SAFETY: Caller guarantees in-bounds exclusive access to `(qy, qx)`.
+        assert!(qy < self.n_qy && qx < self.n_qx);
+        // SAFETY: Bounds checked above; caller guarantees exclusive access to `(qy, qx)`.
         unsafe {
             self.hashes_base
                 .add(qy * self.stride_quads + qx)
@@ -307,33 +320,42 @@ impl SyncQuadHashes {
     }
 
     /// # Safety
-    /// `qy < self.n_qy`, and no other thread may access band `qy` concurrently.
+    /// No other thread may access band `qy` concurrently.
+    ///
+    /// # Panics
+    /// Panics if `qy >= self.n_qy`.
     #[inline]
     unsafe fn band_valid(&self, qy: usize) -> bool {
-        debug_assert!(qy < self.n_qy);
-        // SAFETY: Caller guarantees exclusive access to band `qy`.
+        assert!(qy < self.n_qy);
+        // SAFETY: Bounds checked above; caller guarantees exclusive access to band `qy`.
         unsafe { self.band_valid_base.add(qy).read() != 0 }
     }
 
     /// # Safety
-    /// `qy < self.n_qy`, and no other thread may access band `qy` concurrently.
+    /// No other thread may access band `qy` concurrently.
+    ///
+    /// # Panics
+    /// Panics if `qy >= self.n_qy`.
     #[inline]
     unsafe fn set_band_valid(&self, qy: usize, valid: bool) {
-        debug_assert!(qy < self.n_qy);
-        // SAFETY: Caller guarantees exclusive access to band `qy`.
+        assert!(qy < self.n_qy);
+        // SAFETY: Bounds checked above; caller guarantees exclusive access to band `qy`.
         unsafe {
             self.band_valid_base.add(qy).write(u8::from(valid));
         }
     }
 
     /// # Safety
-    /// `qy < self.n_qy`, and no other thread may access band `qy` concurrently.
+    /// No other thread may access band `qy` concurrently.
+    ///
+    /// # Panics
+    /// Panics if `qy >= self.n_qy`.
     #[inline]
     #[allow(clippy::mut_from_ref)]
     unsafe fn band_hashes_mut(&self, qy: usize) -> &mut [tile_hash::TileHash] {
-        debug_assert!(qy < self.n_qy);
-        // SAFETY: Caller guarantees exclusive access to disjoint band `qy` of
-        // length `self.n_qx <= self.stride_quads`.
+        assert!(qy < self.n_qy);
+        // SAFETY: Bounds checked above; caller guarantees exclusive access to
+        // disjoint band `qy` of length `self.n_qx <= self.stride_quads`.
         unsafe {
             slice::from_raw_parts_mut(self.hashes_base.add(qy * self.stride_quads), self.n_qx)
         }
@@ -343,8 +365,8 @@ impl SyncQuadHashes {
 /// Borrowed Phase-A quadrant-hash screening context passed to non-scroll
 /// workers.
 #[derive(Copy, Clone)]
-pub(crate) struct PhaseAQuadHashes {
-    sync: SyncQuadHashes,
+pub(crate) struct PhaseAQuadHashes<'a> {
+    sync: SyncQuadHashes<'a>,
     height: usize,
     dense_dirty_bands: u64,
     full_cand_bands: u64,
@@ -389,25 +411,6 @@ unsafe impl zstd_safe::WriteBuf for UninitWriteBuf<'_> {
     unsafe fn filled_until(&mut self, _n: usize) {}
 }
 
-/// Strict-provenance `Send + Sync` mutable pointer handle for parallel workers
-/// writing strictly disjoint indices or byte ranges.
-struct SyncMutPtr<T>(*mut T);
-
-// SAFETY: Callers partition the underlying buffer into strictly disjoint
-// elements/byte ranges claimed at most once via `AtomicUsize`.
-unsafe impl<T> Send for SyncMutPtr<T> {}
-unsafe impl<T> Sync for SyncMutPtr<T> {}
-
-impl<T> SyncMutPtr<T> {
-    /// # Safety
-    /// Caller must ensure `count` is in bounds of the underlying allocation.
-    #[inline]
-    unsafe fn add(&self, count: usize) -> *mut T {
-        // SAFETY: Caller upholds in-bounds offset invariants.
-        unsafe { self.0.add(count) }
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct CompressedShadow {
     uncompressed_len: usize,
@@ -436,7 +439,7 @@ where
     }
     let n_chunks = byte_len.div_ceil(chunk_size);
     let mut chunk_vecs: Vec<Vec<u8>> = (0..n_chunks).map(|_| Vec::new()).collect();
-    let slots = SyncMutPtr(chunk_vecs.as_mut_ptr());
+    let slots = DisjointImageMut::from_slice(&mut chunk_vecs, 1);
     let next_chunk = AtomicUsize::new(0);
     let total_compressed = AtomicUsize::new(0);
     let aborted = AtomicBool::new(false);
@@ -466,7 +469,7 @@ where
             // SAFETY: `idx < n_chunks` is claimed at most once via `next_chunk`,
             // and `chunk_vecs` is untouched by the caller until `pool.execute` joins.
             unsafe {
-                *slots.add(idx) = chunk_bytes;
+                *slots.row_ptr(idx, 0) = chunk_bytes;
             }
         }
     });
@@ -508,7 +511,7 @@ where
     let chunk_size = compressed.chunk_size;
     let n_chunks = compressed.chunk_ends.len();
     let mut out = Vec::<u8>::with_capacity(total_len);
-    let base = SyncMutPtr(out.as_mut_ptr().cast::<MaybeUninit<u8>>());
+    let base = DisjointImageMut::from_uninit_slice(&mut out.spare_capacity_mut()[..total_len], 1);
     let next_chunk = AtomicUsize::new(0);
     let chunks_ok = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -534,7 +537,7 @@ where
             // SAFETY: Chunk destination ranges `[dst_start .. dst_start + dst_len)`
             // partition `0..total_len <= out.capacity()`, each `idx` is claimed at
             // most once, and `out` is untouched until `pool.execute` joins.
-            let dst = unsafe { slice::from_raw_parts_mut(base.add(dst_start), dst_len) };
+            let dst = unsafe { base.row_mut(0, dst_start, dst_len) };
             match decompress_chunk(state, &compressed.data[src_start..src_end], dst) {
                 Ok(written) if written == dst_len => {
                     chunks_ok.fetch_add(1, Ordering::Relaxed);
@@ -933,6 +936,16 @@ impl ShadowBuffer {
         }
     }
 
+    #[inline]
+    pub(crate) fn raw_pixels_and_quad_hashes_mut(
+        &mut self,
+    ) -> (&mut Vec<u8>, &mut ShadowQuadHashes) {
+        match &mut self.storage {
+            ShadowStorage::Raw(pixels) => (pixels, &mut self.quad_hashes),
+            ShadowStorage::Compressed(_) => unreachable!("ShadowBuffer must be raw here"),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         match &self.storage {
@@ -954,30 +967,6 @@ impl ShadowBuffer {
     }
 }
 
-/// Raw pointer handle to the server's per-surface shadow pixel buffer
-/// preserving provenance for disjoint per-tile mutable writes across workers.
-pub(crate) struct ShadowRows {
-    pub(crate) base: *mut u8,
-    pub(crate) stride: usize,
-}
-
-// SAFETY: Every candidate base tile is strictly in-bounds and pairwise disjoint
-// and claimed at most once via `AtomicUsize`, so concurrent workers write to
-// strictly disjoint pixel rectangles in `base`.
-unsafe impl Send for ShadowRows {}
-unsafe impl Sync for ShadowRows {}
-
-impl ShadowRows {
-    /// # Safety
-    /// Caller must guarantee `(y, x_bytes..x_bytes + row_bytes)` lies within
-    /// the shadow buffer.
-    #[inline]
-    unsafe fn row_ptr(&self, y: usize, x_bytes: usize) -> *mut u8 {
-        // SAFETY: Caller upholds in-bounds invariants.
-        unsafe { self.base.add(y * self.stride + x_bytes) }
-    }
-}
-
 /// Copies `rect` from `src` (`wl_shm` via [`BufferPointer`]) into `shadow`
 /// without reading destination bytes (safe when `shadow` points to
 /// uninitialized spare capacity).
@@ -989,7 +978,7 @@ impl ShadowRows {
 #[inline]
 pub(crate) unsafe fn copy_rect_to_shadow(
     src: BufferPointer<u8>,
-    shadow: &ShadowRows,
+    shadow: DisjointImageMut<'_, MaybeUninit<u8>>,
     stride: usize,
     rect: TileRect,
 ) {
@@ -1010,7 +999,7 @@ pub(crate) unsafe fn copy_rect_to_shadow(
         unsafe {
             ptr::copy_nonoverlapping(
                 src.ptr().add(row_off),
-                shadow.row_ptr(y0 + ry, x_bytes),
+                shadow.row_ptr(y0 + ry, x_bytes).cast::<u8>(),
                 row_bytes,
             );
         }
@@ -1029,7 +1018,7 @@ pub(crate) unsafe fn copy_rect_to_shadow(
 pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     src: BufferPointer<u8>,
-    shadow: &ShadowRows,
+    shadow: DisjointImageMut<'_, MaybeUninit<u8>>,
     stride: usize,
     rect: TileRect,
 ) -> RectScanMeta {
@@ -1048,6 +1037,7 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const H
     // SAFETY: Validated `last_end <= src.len()` and `h > 0 && w > 0`, so
     // `(0, 0)`, `(w / 2, h / 2)`, and `(w - 1, h - 1)` are all strictly in-bounds.
     let base = unsafe { src.ptr().add(base_off) };
+    // SAFETY: Same bounds validated above; unaligned 4-byte reads stay inside `[0..last_end)`.
     let (first_raw, mid_raw) = unsafe {
         (
             base.cast::<u32>().read_unaligned(),
@@ -1057,10 +1047,13 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const H
         )
     };
     let (first_word, mut solid, mut all_opaque) =
-        tile_hash::probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || unsafe {
-            base.add((h - 1) * stride + (w - 1) * 4)
-                .cast::<u32>()
-                .read_unaligned()
+        tile_hash::probe_three_pixels::<HAS_ALPHA>(first_raw, mid_raw, || {
+            // SAFETY: `(w - 1, h - 1)` lies strictly inside `[0..last_end)`.
+            unsafe {
+                base.add((h - 1) * stride + (w - 1) * 4)
+                    .cast::<u32>()
+                    .read_unaligned()
+            }
         });
     let pf_rows = stride > row_bytes && stride >= prefetch::MIN_PAGE_STRIDE_BYTES;
     if !solid && (!HAS_ALPHA || !all_opaque) {
@@ -1080,7 +1073,7 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const H
             unsafe {
                 ptr::copy_nonoverlapping(
                     src.ptr().add(row_off),
-                    shadow.row_ptr(y0 + ry, x_bytes),
+                    shadow.row_ptr(y0 + ry, x_bytes).cast::<u8>(),
                     row_bytes,
                 );
             }
@@ -1108,7 +1101,7 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const H
             unsafe {
                 ptr::copy_nonoverlapping(
                     src.ptr().add(row_off),
-                    shadow.row_ptr(y0 + ry, x_bytes),
+                    shadow.row_ptr(y0 + ry, x_bytes).cast::<u8>(),
                     row_bytes,
                 );
             }
@@ -1120,7 +1113,7 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const H
         let (row_solid, row_opaque) = unsafe {
             kernel.copy_and_scan_row::<HAS_ALPHA>(
                 src.ptr().add(row_off),
-                shadow.row_ptr(y0 + ry, x_bytes),
+                shadow.row_ptr(y0 + ry, x_bytes).cast::<u8>(),
                 w,
                 first_word,
             )
@@ -1136,7 +1129,7 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow_with<K: RowDiffKernel, const H
 
 struct CopyAndScanRectToShadow<'a, const HAS_ALPHA: bool> {
     src: BufferPointer<'a, u8>,
-    shadow: &'a ShadowRows,
+    shadow: DisjointImageMut<'a, MaybeUninit<u8>>,
     stride: usize,
     rect: TileRect,
 }
@@ -1168,7 +1161,7 @@ impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for CopyAndScanRectToShadow<'_, 
 pub(crate) unsafe fn copy_and_scan_rect_to_shadow<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     src: BufferPointer<u8>,
-    shadow: &ShadowRows,
+    shadow: DisjointImageMut<'_, MaybeUninit<u8>>,
     stride: usize,
     rect: TileRect,
 ) -> RectScanMeta {
@@ -1183,29 +1176,33 @@ pub(crate) unsafe fn copy_and_scan_rect_to_shadow<const HAS_ALPHA: bool>(
     }
 }
 
-/// Zero-initializes trailing row-stride padding (`width_bytes..shadow.stride`)
+/// Zero-initializes trailing row-stride padding (`width_bytes..shadow.stride()`)
 /// for rows `rect.y..rect.y + rect.h` when `rect` touches the right edge of the
 /// frame.
 ///
 /// # Safety
-/// `(rect.y + rect.h) * shadow.stride` must lie within `shadow`'s allocated
-/// capacity, `width_bytes <= shadow.stride`, and no other thread may
+/// `(rect.y + rect.h) * shadow.stride()` must lie within `shadow`'s allocated
+/// capacity, `width_bytes <= shadow.stride()`, and no other thread may
 /// concurrently access trailing padding bytes of rows `rect.y..rect.y + rect.h`.
 #[inline]
 pub(crate) unsafe fn zero_shadow_row_padding(
-    shadow: &ShadowRows,
+    shadow: DisjointImageMut<'_, MaybeUninit<u8>>,
     width_bytes: usize,
     rect: TileRect,
 ) {
-    let pad_bytes = shadow.stride - width_bytes;
+    let pad_bytes = shadow.stride() - width_bytes;
     if pad_bytes != 0 && (rect.x + rect.w) as usize * 4 == width_bytes {
         let y0 = rect.y as usize;
         for ry in 0..rect.h as usize {
-            // SAFETY: Caller guarantees `(y0 + ry, width_bytes..shadow.stride)`
+            // SAFETY: Caller guarantees `(y0 + ry, width_bytes..shadow.stride())`
             // lies within `shadow` and is exclusively owned by this right-edge
             // rect.
             unsafe {
-                ptr::write_bytes(shadow.row_ptr(y0 + ry, width_bytes), 0, pad_bytes);
+                ptr::write_bytes(
+                    shadow.row_ptr(y0 + ry, width_bytes).cast::<u8>(),
+                    0,
+                    pad_bytes,
+                );
             }
         }
     }
@@ -1595,7 +1592,7 @@ pub(crate) fn merge_cropped_quad_slots(grid: &mut [Option<(TileRect, RectScanMet
 #[inline(never)]
 unsafe fn finish_full_quadrant<const HAS_ALPHA: bool>(
     data: BufferPointer<u8>,
-    shadow: &ShadowRows,
+    shadow: DisjointImageMut<'_, u8>,
     stride: usize,
     qrect: TileRect,
     copy_from_ry: usize,
@@ -1610,7 +1607,7 @@ unsafe fn finish_full_quadrant<const HAS_ALPHA: bool>(
             tile_hash::copy_and_hash_rect_to_shadow::<HAS_ALPHA>(
                 scans.key(),
                 data,
-                shadow.base,
+                shadow.as_mut_ptr(),
                 stride,
                 qrect,
                 copy_from_ry,
@@ -1625,8 +1622,9 @@ unsafe fn finish_full_quadrant<const HAS_ALPHA: bool>(
             w: qrect.w,
             h: qrect.h - copy_from_ry as u32,
         };
-        // SAFETY: Caller guarantees `qrect` is in-bounds and exclusively owned.
-        unsafe { copy_rect_to_shadow(data, shadow, stride, rem_rect) };
+        // SAFETY: Caller guarantees `qrect` is in-bounds and exclusively owned,
+        // and `copy_rect_to_shadow` only writes initialized `u8` bytes from `data`.
+        unsafe { copy_rect_to_shadow(data, shadow.as_uninit(), stride, rem_rect) };
     }
     slot.store(SlotDirty::FULL_RAW, Ordering::Relaxed);
 }
@@ -1641,9 +1639,8 @@ unsafe fn finish_full_quadrant<const HAS_ALPHA: bool>(
 #[inline(always)]
 unsafe fn diff_and_update_strip_prefix_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    stride_px: usize,
+    src: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     rect: TileRect,
 ) -> Option<usize> {
     let x0 = rect.x as usize;
@@ -1653,8 +1650,7 @@ unsafe fn diff_and_update_strip_prefix_with<K: RowDiffKernel, const HAS_ALPHA: b
     let h = rect.h as usize;
 
     for ry in 0..h {
-        let (_, after) = aos.split_at((y0 + ry) * stride_px + x0);
-        let (src_row, _) = after.split_at(w);
+        let src_row = src.sub_row(y0 + ry, x0, w);
         // SAFETY: Caller guarantees `rect` is in-bounds and disjoint across workers,
         // and `Vec4u8` is `repr(C, packed)` (align 1).
         let dst_row = unsafe {
@@ -1680,14 +1676,14 @@ unsafe fn diff_and_update_strip_prefix_with<K: RowDiffKernel, const HAS_ALPHA: b
 #[inline(always)]
 pub(crate) unsafe fn diff_and_update_strip_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    stride_px: usize,
+    src: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     rect: TileRect,
 ) -> bool {
-    let Some(copy_from_ry) = (unsafe {
-        diff_and_update_strip_prefix_with::<K, HAS_ALPHA>(kernel, aos, shadow, stride_px, rect)
-    }) else {
+    // SAFETY: Caller guarantees `rect` is in-bounds and disjoint across workers.
+    let Some(copy_from_ry) =
+        (unsafe { diff_and_update_strip_prefix_with::<K, HAS_ALPHA>(kernel, src, shadow, rect) })
+    else {
         return false;
     };
     let x0 = rect.x as usize;
@@ -1696,8 +1692,7 @@ pub(crate) unsafe fn diff_and_update_strip_with<K: RowDiffKernel, const HAS_ALPH
     let y0 = rect.y as usize;
     let h = rect.h as usize;
     for rem_ry in copy_from_ry..h {
-        let (_, rem_after) = aos.split_at((y0 + rem_ry) * stride_px + x0);
-        let (rem_src, _) = rem_after.split_at(w);
+        let rem_src = src.sub_row(y0 + rem_ry, x0, w);
         // SAFETY: Caller guarantees `rect` is in-bounds and disjoint across workers.
         let rem_dst = unsafe {
             slice::from_raw_parts_mut(shadow.row_ptr(y0 + rem_ry, x_bytes).cast::<Vec4u8>(), w)
@@ -1718,19 +1713,18 @@ pub(crate) unsafe fn diff_and_update_strip_with<K: RowDiffKernel, const HAS_ALPH
 unsafe fn diff_and_update_strip_slot_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     data: BufferPointer<u8>,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
+    src: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     stride: usize,
-    stride_px: usize,
     rect: TileRect,
     slot_idx: usize,
     slot: &AtomicU32,
     slot_scans: Option<&SlotScans>,
 ) {
     // SAFETY: Caller guarantees `rect` is in-bounds and disjoint across workers.
-    if let Some(copy_from_ry) = unsafe {
-        diff_and_update_strip_prefix_with::<K, HAS_ALPHA>(kernel, aos, shadow, stride_px, rect)
-    } {
+    if let Some(copy_from_ry) =
+        unsafe { diff_and_update_strip_prefix_with::<K, HAS_ALPHA>(kernel, src, shadow, rect) }
+    {
         // SAFETY: Rows `0..copy_from_ry` are updated in `shadow`; `rect` is
         // exclusively owned by this worker.
         unsafe {
@@ -1753,9 +1747,8 @@ unsafe fn diff_and_update_strip_slot_with<K: RowDiffKernel, const HAS_ALPHA: boo
 #[derive(Copy, Clone)]
 pub(crate) struct ActiveRowBandCtx<'a> {
     pub(crate) data: BufferPointer<'a, u8>,
-    pub(crate) aos: BufferPointer<'a, Vec4u8>,
-    pub(crate) shadow: &'a ShadowRows,
-    pub(crate) width: usize,
+    pub(crate) src: ImagePointer<'a, Vec4u8>,
+    pub(crate) shadow: DisjointImageMut<'a, u8>,
     pub(crate) stride: usize,
     pub(crate) y0: usize,
     pub(crate) y1: usize,
@@ -1783,11 +1776,11 @@ pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowDiffKernel, const HAS_
     use tile_hash::BandRowAction;
     use tile_hash::RowTileHasher;
 
-    let width = ctx.width;
+    let width = ctx.src.width();
     let stride = ctx.stride;
-    let stride_px = stride / 4;
     let y0 = ctx.y0;
     let y1 = ctx.y1;
+    assert!(y1 <= ctx.src.height());
     let ch = y1 - y0;
     let n_qx = ctx.dirty_slots.len();
 
@@ -1825,7 +1818,7 @@ pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowDiffKernel, const HAS_
             tile_hash::process_band_row::<HAS_ALPHA>(
                 scans.key(),
                 ctx.data,
-                ctx.shadow.base,
+                ctx.shadow.as_mut_ptr(),
                 stride,
                 width,
                 y0,
@@ -1844,7 +1837,7 @@ pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowDiffKernel, const HAS_
                     tile_hash::copy_and_absorb_band_rows::<HAS_ALPHA, false>(
                         scans.key(),
                         ctx.data,
-                        ctx.shadow.base,
+                        ctx.shadow.as_mut_ptr(),
                         stride,
                         width,
                         y,
@@ -1856,8 +1849,7 @@ pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowDiffKernel, const HAS_
             }
 
             let ry = y - y0;
-            let (_, row_after) = ctx.aos.split_at(y * stride_px);
-            let (mut rem_aos, _) = row_after.split_at(width);
+            let mut rem_aos = ctx.src.row(y);
             // SAFETY: `[y0, y1)` is strictly disjoint across workers and `Vec4u8` has alignment 1.
             let dst_row = unsafe {
                 slice::from_raw_parts_mut(ctx.shadow.row_ptr(y, 0).cast::<Vec4u8>(), width)
@@ -1904,7 +1896,7 @@ pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowDiffKernel, const HAS_
                 tile_hash::process_band_row::<HAS_ALPHA>(
                     scans.key(),
                     ctx.data,
-                    ctx.shadow.base,
+                    ctx.shadow.as_mut_ptr(),
                     stride,
                     width,
                     y0,
@@ -1936,7 +1928,7 @@ pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowDiffKernel, const HAS_
                     let (_, after) = ctx.data.split_at(off);
                     let (chunk, _) = after.split_at(bytes);
                     // SAFETY: `[y0, y1)` is strictly disjoint across workers.
-                    let dst = unsafe { slice::from_raw_parts_mut(ctx.shadow.row_ptr(y, 0), bytes) };
+                    let dst = unsafe { ctx.shadow.row_mut(y, 0, bytes) };
                     chunk.copy_to_nonoverlapping(dst);
                 } else {
                     for ry in y..y1 {
@@ -1944,9 +1936,7 @@ pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowDiffKernel, const HAS_
                         let (_, after) = ctx.data.split_at(off);
                         let (chunk, _) = after.split_at(vis_bytes);
                         // SAFETY: `[y0, y1)` is strictly disjoint across workers.
-                        let dst = unsafe {
-                            slice::from_raw_parts_mut(ctx.shadow.row_ptr(ry, 0), vis_bytes)
-                        };
+                        let dst = unsafe { ctx.shadow.row_mut(ry, 0, vis_bytes) };
                         chunk.copy_to_nonoverlapping(dst);
                     }
                 }
@@ -1954,8 +1944,7 @@ pub(crate) unsafe fn finish_active_row_band_2d_with<K: RowDiffKernel, const HAS_
             }
 
             let ry = y - y0;
-            let (_, row_after) = ctx.aos.split_at(y * stride_px);
-            let (mut rem_aos, _) = row_after.split_at(width);
+            let mut rem_aos = ctx.src.row(y);
             // SAFETY: `[y0, y1)` is strictly disjoint across workers and `Vec4u8` has alignment 1.
             let dst_row = unsafe {
                 slice::from_raw_parts_mut(ctx.shadow.row_ptr(y, 0).cast::<Vec4u8>(), width)
@@ -2021,11 +2010,10 @@ pub(crate) unsafe fn diff_and_update_row_band_2d_with<K: RowDiffKernel, const HA
     kernel: K,
     ctx: &ActiveRowBandCtx<'_>,
 ) {
-    let width = ctx.width;
-    let stride = ctx.stride;
-    let stride_px = stride / 4;
+    let width = ctx.src.width();
     let y0 = ctx.y0;
     let y1 = ctx.y1;
+    assert!(y1 <= ctx.src.height());
     let ch = y1 - y0;
     let n_qx = ctx.dirty_slots.len();
     let mut stack_bboxes = [QuadBbox::CLEAN; STACK_QX_CAP];
@@ -2042,8 +2030,7 @@ pub(crate) unsafe fn diff_and_update_row_band_2d_with<K: RowDiffKernel, const HA
 
     for y in y0..y1 {
         let ry = y - y0;
-        let (_, row_after) = ctx.aos.split_at(y * stride_px);
-        let (mut rem_aos, _) = row_after.split_at(width);
+        let mut rem_aos = ctx.src.row(y);
         // SAFETY: `[y0, y1)` is strictly disjoint across workers and `Vec4u8` has alignment 1.
         let dst_row =
             unsafe { slice::from_raw_parts_mut(ctx.shadow.row_ptr(y, 0).cast::<Vec4u8>(), width) };
@@ -2109,12 +2096,12 @@ pub(crate) unsafe fn diff_and_update_single_quad_with<K: RowDiffKernel, const HA
     prev_hash: &mut tile_hash::TileHash,
 ) -> bool {
     let x0 = qx * SUBTILE_W;
-    let cw = (ctx.width - x0).min(SUBTILE_W);
+    let cw = (ctx.src.width() - x0).min(SUBTILE_W);
     let y0 = ctx.y0;
     let y1 = ctx.y1;
+    assert!(y1 <= ctx.src.height());
     let ch = y1 - y0;
     let stride = ctx.stride;
-    let stride_px = stride / 4;
     let x_bytes = x0 * 4;
     let max_crop_area = (cw * ch * CROP_MAX_AREA_PCT) / 100;
     let qrect = TileRect {
@@ -2127,8 +2114,7 @@ pub(crate) unsafe fn diff_and_update_single_quad_with<K: RowDiffKernel, const HA
     let mut bbox = QuadBbox::CLEAN;
 
     for y in y0..y1 {
-        let (_, row_after) = ctx.aos.split_at(y * stride_px + x0);
-        let (src_chunk, _) = row_after.split_at(cw);
+        let src_chunk = ctx.src.sub_row(y, x0, cw);
         // SAFETY: Quadrant `qx` over `[y0, y1)` is exclusively owned by this worker.
         let dst_chunk = unsafe {
             slice::from_raw_parts_mut(ctx.shadow.row_ptr(y, x_bytes).cast::<Vec4u8>(), cw)
@@ -2166,7 +2152,7 @@ pub(crate) unsafe fn diff_and_update_single_quad_with<K: RowDiffKernel, const HA
         let scan = unsafe {
             tile_hash::hash_rect_from_shadow::<HAS_ALPHA>(
                 scans.key(),
-                ctx.shadow.base.cast_const(),
+                ctx.shadow.as_ptr(),
                 stride,
                 qrect,
             )
@@ -2180,7 +2166,7 @@ pub(crate) unsafe fn diff_and_update_single_quad_with<K: RowDiffKernel, const HA
         *prev_hash = unsafe {
             tile_hash::hash_rect_only_from_shadow::<HAS_ALPHA>(
                 scans.key(),
-                ctx.shadow.base.cast_const(),
+                ctx.shadow.as_ptr(),
                 stride,
                 qrect,
             )
@@ -2224,11 +2210,11 @@ pub(crate) unsafe fn sync_band_quad_hashes<const HAS_ALPHA: bool>(
     allow_reseed: bool,
 ) -> bool {
     let n_qx = ctx.dirty_slots.len();
-    debug_assert_eq!(prev_hashes.len(), n_qx);
+    assert_eq!(prev_hashes.len(), n_qx);
     if !was_valid {
         // Only recover band validity for free when every quadrant in the band
         // already has a fresh hash in `scans` (e.g. a full redraw after scroll).
-        debug_assert_eq!(start_qx, 0);
+        assert_eq!(start_qx, 0);
         for slot in ctx.dirty_slots {
             match SlotDirty::decode(slot.load(Ordering::Relaxed)) {
                 SlotDirty::Full
@@ -2243,9 +2229,11 @@ pub(crate) unsafe fn sync_band_quad_hashes<const HAS_ALPHA: bool>(
                 } => return false,
             }
         }
-        for (qx, dst_h) in prev_hashes.iter_mut().enumerate() {
-            // SAFETY: Checked above that `ctx.slot_base + qx` was written to `scans`.
-            *dst_h = unsafe { scans.read(ctx.slot_base + qx).hash };
+        // SAFETY: Checked above that every slot in `ctx.slot_base..+n_qx` was
+        // populated by this worker and has no concurrent writers.
+        let band_scans = unsafe { scans.band(ctx.slot_base, n_qx) };
+        for (dst_h, scan) in prev_hashes.iter_mut().zip(band_scans) {
+            *dst_h = scan.hash;
         }
         return true;
     }
@@ -2274,10 +2262,15 @@ pub(crate) unsafe fn sync_band_quad_hashes<const HAS_ALPHA: bool>(
         }
     }
 
+    // SAFETY: Columns `start_qx..n_qx` are exclusively owned by this worker
+    // and finished writing before this call.
+    let band_scans = unsafe { scans.band(ctx.slot_base + start_qx, n_qx - start_qx) };
+    let width = ctx.src.width();
     let ch = (ctx.y1 - ctx.y0) as u32;
-    for (offset, (slot, prev_hash)) in ctx.dirty_slots[start_qx..n_qx]
+    for (offset, ((slot, prev_hash), scan)) in ctx.dirty_slots[start_qx..n_qx]
         .iter()
         .zip(&mut prev_hashes[start_qx..n_qx])
+        .zip(band_scans)
         .enumerate()
     {
         let qx = start_qx + offset;
@@ -2288,15 +2281,14 @@ pub(crate) unsafe fn sync_band_quad_hashes<const HAS_ALPHA: bool>(
                 has_quad_hash: true,
                 ..
             } => {
-                // SAFETY: `ctx.slot_base + qx` was written to `scans` by Phase A.
-                *prev_hash = unsafe { scans.read(ctx.slot_base + qx).hash };
+                *prev_hash = scan.hash;
             },
             SlotDirty::Cropped {
                 has_quad_hash: false,
                 ..
             } => {
                 let x0 = qx * SUBTILE_W;
-                let cw = (ctx.width - x0).min(SUBTILE_W);
+                let cw = (width - x0).min(SUBTILE_W);
                 let qrect = TileRect {
                     x: x0 as u32,
                     y: ctx.y0 as u32,
@@ -2307,7 +2299,7 @@ pub(crate) unsafe fn sync_band_quad_hashes<const HAS_ALPHA: bool>(
                 *prev_hash = unsafe {
                     tile_hash::hash_rect_only_from_shadow::<HAS_ALPHA>(
                         scans.key(),
-                        ctx.shadow.base.cast_const(),
+                        ctx.shadow.as_ptr(),
                         ctx.stride,
                         qrect,
                     )
@@ -2323,7 +2315,7 @@ pub(crate) unsafe fn sync_band_quad_hashes<const HAS_ALPHA: bool>(
 /// old-shadow pixel diffing.
 ///
 /// Probes 4 evenly spaced rows (`ch/8`, `3*ch/8`, `5*ch/8`, `7*ch/8`) across
-/// `scroll::strip_count(ctx.width)` strips and requires at least `3` of `4`
+/// `scroll::strip_count(ctx.src.width())` strips and requires at least `3` of `4`
 /// rows to have `>= 80%` strips changed when `was_valid` (`100%` when
 /// `!was_valid`), early-exiting on 3 hits or 2 misses. Any contiguous vertical
 /// span hitting 3 of those 4 rows exceeds `50% > CROP_MAX_AREA_PCT (45%)` of
@@ -2331,20 +2323,21 @@ pub(crate) unsafe fn sync_band_quad_hashes<const HAS_ALPHA: bool>(
 /// partial overlays.
 ///
 /// # Safety
-/// `ctx.y0 < ctx.y1`, `ctx.width * 4 <= ctx.stride`,
-/// `ctx.data.len() >= (ctx.y1 - 1) * ctx.stride + ctx.width * 4`, and
+/// `ctx.y0 < ctx.y1`, `ctx.src.width() * 4 <= ctx.stride`,
+/// `ctx.data.len() >= (ctx.y1 - 1) * ctx.stride + ctx.src.width() * 4`, and
 /// `ctx.shadow` must be initialized and readable (with no concurrent writes)
-/// over `[ctx.y0, ctx.y1)` across `ctx.width * 4` bytes per row.
+/// over `[ctx.y0, ctx.y1)` across `ctx.src.width() * 4` bytes per row.
 #[inline(never)]
 unsafe fn confirm_full_overwrite_band<const HAS_ALPHA: bool>(
     ctx: &ActiveRowBandCtx<'_>,
     was_valid: bool,
 ) -> bool {
+    let width = ctx.src.width();
     let ch = ctx.y1 - ctx.y0;
     if ch < 32 {
         return false;
     }
-    let n_strips = scroll::strip_count(ctx.width);
+    let n_strips = scroll::strip_count(width);
     if n_strips < 4 {
         return false;
     }
@@ -2366,9 +2359,9 @@ unsafe fn confirm_full_overwrite_band<const HAS_ALPHA: bool>(
         let row_off = y * ctx.stride + scroll::STRIP_START_X * 4;
         // SAFETY: `ch >= 32` implies `ry < ch`, so `y < ctx.y1`;
         // `scroll::strip_count`'s safety-usable invariant guarantees
-        // `STRIP_START_X + (n_strips - 1) * STRIP_STEP_X + STRIP_W <= ctx.width`,
+        // `STRIP_START_X + (n_strips - 1) * STRIP_STEP_X + STRIP_W <= width`,
         // and caller guarantees `ctx.data` is readable through
-        // `(ctx.y1 - 1) * ctx.stride + ctx.width * 4`.
+        // `(ctx.y1 - 1) * ctx.stride + width * 4`.
         let row_curr = unsafe { ctx.data.ptr().add(row_off) };
         // SAFETY: Same row bounds on initialized, exclusively owned `ctx.shadow`.
         let row_prev = unsafe {
@@ -2382,7 +2375,7 @@ unsafe fn confirm_full_overwrite_band<const HAS_ALPHA: bool>(
             let mut diff = 0u64;
             for k in 0..(scroll::STRIP_W / 2) {
                 // SAFETY: `STRIP_W == 16` pixels (`64` bytes = `8 * 8` bytes),
-                // so `off_b + (k + 1) * 8 <= (ctx.width - STRIP_START_X) * 4`,
+                // so `off_b + (k + 1) * 8 <= (width - STRIP_START_X) * 4`,
                 // keeping both 8-byte unaligned reads within row bounds.
                 let (c, p) = unsafe {
                     (
@@ -2423,11 +2416,11 @@ unsafe fn confirm_full_overwrite_band<const HAS_ALPHA: bool>(
 /// preserving or recovering `band_valid == true`.
 ///
 /// # Safety
-/// `ctx.y0 < ctx.y1`, `ctx.width > 0`, `ctx.width * 4 <= ctx.stride`,
+/// `ctx.y0 < ctx.y1`, `ctx.src.width() > 0`, `ctx.src.width() * 4 <= ctx.stride`,
 /// `ctx.shadow` must be initialized and exclusively writable over
-/// `[ctx.y0, ctx.y1)` across `ctx.width * 4` bytes per row and disjoint from
+/// `[ctx.y0, ctx.y1)` across `ctx.src.width() * 4` bytes per row and disjoint from
 /// `ctx.data`, `prev_hashes.len() == ctx.dirty_slots.len() ==
-/// ctx.width.div_ceil(SUBTILE_W)`, and
+/// ctx.src.width().div_ceil(SUBTILE_W)`, and
 /// `ctx.slot_base..ctx.slot_base + ctx.dirty_slots.len()` in `scans` must be
 /// exclusively owned by this worker.
 #[inline(never)]
@@ -2437,9 +2430,10 @@ unsafe fn try_overwrite_full_band<const HAS_ALPHA: bool>(
     was_valid: bool,
     prev_hashes: &mut [tile_hash::TileHash],
 ) -> bool {
-    assert!((ctx.y1 - 1) * ctx.stride + ctx.width * 4 <= ctx.data.len());
+    let width = ctx.src.width();
+    assert!((ctx.y1 - 1) * ctx.stride + width * 4 <= ctx.data.len());
     // SAFETY: `ctx.data` bounds asserted above; caller guarantees `ctx.y0 < ctx.y1`,
-    // `ctx.width * 4 <= ctx.stride`, and initialized readable `ctx.shadow`.
+    // `width * 4 <= ctx.stride`, and initialized readable `ctx.shadow`.
     if !unsafe { confirm_full_overwrite_band::<HAS_ALPHA>(ctx, was_valid) } {
         return false;
     }
@@ -2449,28 +2443,28 @@ unsafe fn try_overwrite_full_band<const HAS_ALPHA: bool>(
         tile_hash::overwrite_and_hash_band_row_major::<HAS_ALPHA>(
             scans.key(),
             ctx.data,
-            ctx.shadow.base,
+            ctx.shadow.as_mut_ptr(),
             ctx.stride,
-            ctx.width,
+            width,
             ctx.y0,
             ctx.y1,
             ctx.slot_base,
             scans,
         );
     }
-    for (qx, (slot, prev_hash)) in ctx
+    // SAFETY: `overwrite_and_hash_band_row_major` populated
+    // `scans[ctx.slot_base..+ctx.dirty_slots.len()]`, exclusively owned by this worker.
+    let band_scans = unsafe { scans.band(ctx.slot_base, ctx.dirty_slots.len()) };
+    for ((slot, prev_hash), scan) in ctx
         .dirty_slots
         .iter()
         .zip(prev_hashes.iter_mut())
-        .enumerate()
+        .zip(band_scans)
     {
-        // SAFETY: `overwrite_and_hash_band_row_major` populated
-        // `scans[ctx.slot_base + qx]`, which is exclusively owned by this worker.
-        let h = unsafe { scans.read(ctx.slot_base + qx).hash };
-        if was_valid && h == *prev_hash {
+        if was_valid && scan.hash == *prev_hash {
             continue;
         }
-        *prev_hash = h;
+        *prev_hash = scan.hash;
         slot.store(SlotDirty::FULL_RAW, Ordering::Relaxed);
     }
     true
@@ -2488,12 +2482,12 @@ pub(crate) unsafe fn screen_and_diff_row_band_2d_with<K: RowDiffKernel, const HA
     scans: &SlotScans,
     prev_hashes: &mut [tile_hash::TileHash],
 ) -> bool {
-    let width = ctx.width;
+    let width = ctx.src.width();
     let y0 = ctx.y0;
     let y1 = ctx.y1;
     let ch = (y1 - y0) as u32;
     let n_qx = ctx.dirty_slots.len();
-    debug_assert_eq!(prev_hashes.len(), n_qx);
+    assert_eq!(prev_hashes.len(), n_qx);
     let key = scans.key();
     let mut mismatches = 0usize;
 
@@ -2525,17 +2519,13 @@ pub(crate) unsafe fn screen_and_diff_row_band_2d_with<K: RowDiffKernel, const HA
                     let start_qx = qx + 1;
                     let x_start = start_qx * SUBTILE_W;
                     let (_, shifted_data) = ctx.data.split_at(x_start * 4);
-                    let (_, shifted_aos) = ctx.aos.split_at(x_start);
+                    let shifted_src = ctx.src.crop_x(x_start);
                     // SAFETY: `x_start < width`, so `x_start * 4` lies within `shadow`.
-                    let shifted_shadow = ShadowRows {
-                        base: unsafe { ctx.shadow.base.add(x_start * 4) },
-                        stride: ctx.stride,
-                    };
+                    let shifted_shadow = unsafe { ctx.shadow.offset_origin(x_start * 4) };
                     let rem_ctx = ActiveRowBandCtx {
                         data: shifted_data,
-                        aos: shifted_aos,
-                        shadow: &shifted_shadow,
-                        width: width - x_start,
+                        src: shifted_src,
+                        shadow: shifted_shadow,
                         stride: ctx.stride,
                         y0,
                         y1,
@@ -2576,10 +2566,9 @@ pub(crate) unsafe fn screen_and_diff_row_band_2d_with<K: RowDiffKernel, const HA
 unsafe fn diff_and_update_scroll_band_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     data: BufferPointer<u8>,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
+    src: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     stride: usize,
-    stride_px: usize,
     sr_dy: isize,
     sr_dst_y0: usize,
     sr_dst_y1: usize,
@@ -2599,6 +2588,7 @@ unsafe fn diff_and_update_scroll_band_with<K: RowDiffKernel, const HAS_ALPHA: bo
     };
     let y0 = y0 as usize;
     let y1 = y1 as usize;
+    assert!(y1 <= src.height());
     let ch = y1 - y0;
     let cx0_bytes = cx0 * 4;
     let max_crop_area = (cw * ch * CROP_MAX_AREA_PCT) / 100;
@@ -2626,8 +2616,7 @@ unsafe fn diff_and_update_scroll_band_with<K: RowDiffKernel, const HAS_ALPHA: bo
                     );
                 }
             }
-            let (_, row_after) = aos.split_at(y * stride_px + cx0);
-            let (src_chunk, _) = row_after.split_at(cw);
+            let src_chunk = src.sub_row(y, cx0, cw);
             // SAFETY: Created after `ptr::copy_nonoverlapping`; exclusive column stripe.
             let dst_chunk = unsafe {
                 slice::from_raw_parts_mut(shadow.row_ptr(y, cx0_bytes).cast::<Vec4u8>(), cw)
@@ -2669,8 +2658,7 @@ unsafe fn diff_and_update_scroll_band_with<K: RowDiffKernel, const HAS_ALPHA: bo
                     );
                 }
             }
-            let (_, row_after) = aos.split_at(y * stride_px + cx0);
-            let (src_chunk, _) = row_after.split_at(cw);
+            let src_chunk = src.sub_row(y, cx0, cw);
             // SAFETY: Created after `ptr::copy_nonoverlapping`; exclusive column stripe.
             let dst_chunk = unsafe {
                 slice::from_raw_parts_mut(shadow.row_ptr(y, cx0_bytes).cast::<Vec4u8>(), cw)
@@ -2688,15 +2676,16 @@ unsafe fn diff_and_update_scroll_band_with<K: RowDiffKernel, const HAS_ALPHA: bo
                         w: cw as u32,
                         h: (y - y0) as u32,
                     };
-                    // SAFETY: Exclusive column stripe in `shadow`.
-                    unsafe { copy_rect_to_shadow(data, shadow, stride, rem_rect) };
+                    // SAFETY: Exclusive column stripe in `shadow`; `copy_rect_to_shadow`
+                    // only writes initialized `u8` bytes from `data`.
+                    unsafe { copy_rect_to_shadow(data, shadow.as_uninit(), stride, rem_rect) };
                 }
                 if let Some(scans) = slot_scans {
                     // SAFETY: `qrect` is finalized and exclusively owned.
                     let scan = unsafe {
                         tile_hash::hash_rect_from_shadow::<HAS_ALPHA>(
                             scans.key(),
-                            shadow.base.cast_const(),
+                            shadow.as_ptr(),
                             stride,
                             qrect,
                         )
@@ -2720,7 +2709,7 @@ unsafe fn diff_and_update_scroll_band_with<K: RowDiffKernel, const HAS_ALPHA: bo
             let scan = unsafe {
                 tile_hash::hash_rect_from_shadow::<HAS_ALPHA>(
                     scans.key(),
-                    shadow.base.cast_const(),
+                    shadow.as_ptr(),
                     stride,
                     qrect,
                 )
@@ -2755,11 +2744,9 @@ unsafe fn diff_and_update_scroll_band_with<K: RowDiffKernel, const HAS_ALPHA: bo
 unsafe fn diff_and_update_scroll_column_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     data: BufferPointer<u8>,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    width: usize,
+    src: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     stride: usize,
-    stride_px: usize,
     scroll_bands: &[ScanSubBand],
     sr: CopyRect,
     qx: usize,
@@ -2767,7 +2754,8 @@ unsafe fn diff_and_update_scroll_column_with<K: RowDiffKernel, const HAS_ALPHA: 
     slot_scans: Option<&SlotScans>,
     cache_non_empty: bool,
 ) {
-    debug_assert!(sr.is_pure_vertical());
+    assert!(sr.is_pure_vertical());
+    let width = src.width();
     let cx0 = qx * SUBTILE_W;
     let cx1 = (cx0 + SUBTILE_W).min(width);
     let cw = cx1 - cx0;
@@ -2790,10 +2778,9 @@ unsafe fn diff_and_update_scroll_column_with<K: RowDiffKernel, const HAS_ALPHA: 
                 diff_and_update_scroll_band_with::<K, HAS_ALPHA>(
                     kernel,
                     data,
-                    aos,
+                    src,
                     shadow,
                     stride,
-                    stride_px,
                     sr_dy,
                     sr_dst_y0,
                     sr_dst_y1,
@@ -2817,10 +2804,9 @@ unsafe fn diff_and_update_scroll_column_with<K: RowDiffKernel, const HAS_ALPHA: 
                 diff_and_update_scroll_band_with::<K, HAS_ALPHA>(
                     kernel,
                     data,
-                    aos,
+                    src,
                     shadow,
                     stride,
-                    stride_px,
                     sr_dy,
                     sr_dst_y0,
                     sr_dst_y1,
@@ -3125,17 +3111,15 @@ pub(crate) fn phase_b_owner_full_entry(
 pub(crate) unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     data: BufferPointer<u8>,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    width: usize,
+    src: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     stride: usize,
-    stride_px: usize,
     n_qx: usize,
     sub_bands: &[ScanSubBand],
     dirty_slots: &[AtomicU32],
     slot_scans: Option<&SlotScans>,
     cache_non_empty: bool,
-    quad_hashes: Option<&PhaseAQuadHashes>,
+    quad_hashes: Option<&PhaseAQuadHashes<'_>>,
     schedule: &PhaseASchedule<'_>,
     worker_idx: usize,
 ) {
@@ -3148,10 +3132,9 @@ pub(crate) unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALP
                     diff_and_update_strip_slot_with::<K, HAS_ALPHA>(
                         kernel,
                         data,
-                        aos,
+                        src,
                         shadow,
                         stride,
-                        stride_px,
                         rect,
                         slot_idx,
                         &dirty_slots[slot_idx],
@@ -3164,9 +3147,8 @@ pub(crate) unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALP
                 let y1 = y1 as usize;
                 let ctx = ActiveRowBandCtx {
                     data,
-                    aos,
+                    src,
                     shadow,
-                    width,
                     stride,
                     y0,
                     y1,
@@ -3239,17 +3221,15 @@ pub(crate) unsafe fn diff_and_update_worker_with<K: RowDiffKernel, const HAS_ALP
 
 struct DiffAndUpdateWorker<'a, const HAS_ALPHA: bool> {
     data: BufferPointer<'a, u8>,
-    aos: BufferPointer<'a, Vec4u8>,
-    shadow: &'a ShadowRows,
-    width: usize,
+    src: ImagePointer<'a, Vec4u8>,
+    shadow: DisjointImageMut<'a, u8>,
     stride: usize,
-    stride_px: usize,
     n_qx: usize,
     sub_bands: &'a [ScanSubBand],
     dirty_slots: &'a [AtomicU32],
     slot_scans: Option<&'a SlotScans>,
     cache_non_empty: bool,
-    quad_hashes: Option<&'a PhaseAQuadHashes>,
+    quad_hashes: Option<&'a PhaseAQuadHashes<'a>>,
     schedule: &'a PhaseASchedule<'a>,
     worker_idx: usize,
 }
@@ -3265,11 +3245,9 @@ impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DiffAndUpdateWorker<'_, HAS_
             diff_and_update_worker_with::<K, HAS_ALPHA>(
                 kernel,
                 self.data,
-                self.aos,
+                self.src,
                 self.shadow,
-                self.width,
                 self.stride,
-                self.stride_px,
                 self.n_qx,
                 self.sub_bands,
                 self.dirty_slots,
@@ -3293,17 +3271,15 @@ pub(crate) unsafe fn diff_and_update_worker(
     tier: arch::Tier,
     has_alpha: bool,
     data: BufferPointer<u8>,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    width: usize,
+    src: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     stride: usize,
-    stride_px: usize,
     n_qx: usize,
     sub_bands: &[ScanSubBand],
     dirty_slots: &[AtomicU32],
     slot_scans: Option<&SlotScans>,
     cache_non_empty: bool,
-    quad_hashes: Option<&PhaseAQuadHashes>,
+    quad_hashes: Option<&PhaseAQuadHashes<'_>>,
     schedule: &PhaseASchedule<'_>,
     worker_idx: usize,
 ) {
@@ -3312,11 +3288,9 @@ pub(crate) unsafe fn diff_and_update_worker(
         if has_alpha {
             tier.dispatch_unsafe(DiffAndUpdateWorker::<true> {
                 data,
-                aos,
+                src,
                 shadow,
-                width,
                 stride,
-                stride_px,
                 n_qx,
                 sub_bands,
                 dirty_slots,
@@ -3329,11 +3303,9 @@ pub(crate) unsafe fn diff_and_update_worker(
         } else {
             tier.dispatch_unsafe(DiffAndUpdateWorker::<false> {
                 data,
-                aos,
+                src,
                 shadow,
-                width,
                 stride,
-                stride_px,
                 n_qx,
                 sub_bands,
                 dirty_slots,
@@ -3358,11 +3330,9 @@ pub(crate) unsafe fn diff_and_update_worker(
 pub(crate) unsafe fn diff_and_update_scroll_worker_with<K: RowDiffKernel, const HAS_ALPHA: bool>(
     kernel: K,
     data: BufferPointer<u8>,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    width: usize,
+    src: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     stride: usize,
-    stride_px: usize,
     n_qx: usize,
     sub_bands: &[ScanSubBand],
     sr: CopyRect,
@@ -3390,11 +3360,9 @@ pub(crate) unsafe fn diff_and_update_scroll_worker_with<K: RowDiffKernel, const 
                 diff_and_update_scroll_column_with::<K, HAS_ALPHA>(
                     kernel,
                     data,
-                    aos,
+                    src,
                     shadow,
-                    width,
                     stride,
-                    stride_px,
                     scroll_bands,
                     sr,
                     task,
@@ -3417,10 +3385,9 @@ pub(crate) unsafe fn diff_and_update_scroll_worker_with<K: RowDiffKernel, const 
                         diff_and_update_strip_slot_with::<K, HAS_ALPHA>(
                             kernel,
                             data,
-                            aos,
+                            src,
                             shadow,
                             stride,
-                            stride_px,
                             rect,
                             slot_idx,
                             &dirty_slots[slot_idx],
@@ -3431,9 +3398,8 @@ pub(crate) unsafe fn diff_and_update_scroll_worker_with<K: RowDiffKernel, const 
                 ScanSubBand::RowBand2D { y0, y1, slot_base } => {
                     let ctx = ActiveRowBandCtx {
                         data,
-                        aos,
+                        src,
                         shadow,
-                        width,
                         stride,
                         y0: y0 as usize,
                         y1: y1 as usize,
@@ -3454,11 +3420,9 @@ pub(crate) unsafe fn diff_and_update_scroll_worker_with<K: RowDiffKernel, const 
 
 struct DiffAndUpdateScrollWorker<'a, const HAS_ALPHA: bool> {
     data: BufferPointer<'a, u8>,
-    aos: BufferPointer<'a, Vec4u8>,
-    shadow: &'a ShadowRows,
-    width: usize,
+    src: ImagePointer<'a, Vec4u8>,
+    shadow: DisjointImageMut<'a, u8>,
     stride: usize,
-    stride_px: usize,
     n_qx: usize,
     sub_bands: &'a [ScanSubBand],
     sr: CopyRect,
@@ -3479,11 +3443,9 @@ impl<const HAS_ALPHA: bool> UnsafeWithRowKernel for DiffAndUpdateScrollWorker<'_
             diff_and_update_scroll_worker_with::<K, HAS_ALPHA>(
                 kernel,
                 self.data,
-                self.aos,
+                self.src,
                 self.shadow,
-                self.width,
                 self.stride,
-                self.stride_px,
                 self.n_qx,
                 self.sub_bands,
                 self.sr,
@@ -3507,11 +3469,9 @@ pub(crate) unsafe fn diff_and_update_scroll_worker(
     tier: arch::Tier,
     has_alpha: bool,
     data: BufferPointer<u8>,
-    aos: BufferPointer<Vec4u8>,
-    shadow: &ShadowRows,
-    width: usize,
+    src: ImagePointer<'_, Vec4u8>,
+    shadow: DisjointImageMut<'_, u8>,
     stride: usize,
-    stride_px: usize,
     n_qx: usize,
     sub_bands: &[ScanSubBand],
     sr: CopyRect,
@@ -3525,11 +3485,9 @@ pub(crate) unsafe fn diff_and_update_scroll_worker(
         if has_alpha {
             tier.dispatch_unsafe(DiffAndUpdateScrollWorker::<true> {
                 data,
-                aos,
+                src,
                 shadow,
-                width,
                 stride,
-                stride_px,
                 n_qx,
                 sub_bands,
                 sr,
@@ -3541,11 +3499,9 @@ pub(crate) unsafe fn diff_and_update_scroll_worker(
         } else {
             tier.dispatch_unsafe(DiffAndUpdateScrollWorker::<false> {
                 data,
-                aos,
+                src,
                 shadow,
-                width,
                 stride,
-                stride_px,
                 n_qx,
                 sub_bands,
                 sr,
@@ -3611,8 +3567,8 @@ fn try_prescreen_compressed_shadow(
     let mut check_bands = Vec::with_capacity(n_qy);
     match bands {
         None => {
-            for qy in 0..n_qy {
-                if quad_hashes.band_valid[qy] == 0 {
+            for (qy, &valid) in quad_hashes.band_valid.iter().enumerate().take(n_qy) {
+                if valid == 0 {
                     return false;
                 }
                 check_bands.push(qy);
@@ -3911,6 +3867,7 @@ pub(crate) fn snapshot_incremental_frame_impl(
     let cache_non_empty = cache_enabled && tile_cache.is_some_and(|c| c.occupied_slots() > 0);
     // SAFETY: Vec4u8 is a repr(C, packed) wrapper around [u8; 4].
     let aos = unsafe { data.cast::<Vec4u8>() };
+    let src_img = ImagePointer::new(aos, width, height, stride_px);
 
     // Detect 2D copy-rect blits (plus coarse Tier-0 dense-dirty band mask with
     // zero extra memory reads). Single pure-vertical scrolls fuse overlap-safe
@@ -3959,10 +3916,7 @@ pub(crate) fn snapshot_incremental_frame_impl(
     };
     {
         if let Some((sr, (sb_start, sb_end))) = single_vertical_fused {
-            let shadow_rows = ShadowRows {
-                base: shadow.raw_pixels_mut().as_mut_ptr(),
-                stride,
-            };
+            let shadow_rows = DisjointImageMut::from_slice(shadow.raw_pixels_mut(), stride);
             let total_tasks = (n_sub - (sb_end - sb_start)) + n_qx;
             let next_task = AtomicUsize::new(0);
             compressor.pool.execute(total_tasks, |_state| {
@@ -3973,11 +3927,9 @@ pub(crate) fn snapshot_incremental_frame_impl(
                         tier,
                         has_alpha,
                         data,
-                        aos,
-                        &shadow_rows,
-                        width,
+                        src_img,
+                        shadow_rows,
                         stride,
-                        stride_px,
                         n_qx,
                         &sub_bands,
                         sr,
@@ -4044,39 +3996,35 @@ pub(crate) fn snapshot_incremental_frame_impl(
                     false,
                 );
             }
+            let (raw_pixels, quad_hashes) = shadow.raw_pixels_and_quad_hashes_mut();
             let phase_a_qh = if enable_screening
                 && let Some(cache) = tile_cache
-                && shadow
-                    .quad_hashes
-                    .matches(width, height, stride, has_alpha, cache.hash_key())
+                && quad_hashes.matches(width, height, stride, has_alpha, cache.hash_key())
             {
                 // Invalidate any grid band touched by an in-place 2D CopyRect
                 // or overlapping a non-grid-aligned sub-band before launching
                 // workers so untouched bands stay valid while touched bands
                 // fall back to full pixel diffing.
                 for cr in &copy_rects {
-                    shadow
-                        .quad_hashes
-                        .invalidate_y_range(cr.dst_y as usize, (cr.dst_y + cr.h) as usize);
+                    quad_hashes.invalidate_y_range(cr.dst_y as usize, (cr.dst_y + cr.h) as usize);
                 }
                 for sb in &sub_bands {
                     match *sb {
                         ScanSubBand::Strip1D { rect, .. } => {
-                            shadow
-                                .quad_hashes
+                            quad_hashes
                                 .invalidate_y_range(rect.y as usize, (rect.y + rect.h) as usize);
                         },
                         ScanSubBand::RowBand2D { y0, y1, .. } => {
                             let y0 = y0 as usize;
                             let y1 = y1 as usize;
                             if !y0.is_multiple_of(SUBTILE_H) || y1 != (y0 + SUBTILE_H).min(height) {
-                                shadow.quad_hashes.invalidate_y_range(y0, y1);
+                                quad_hashes.invalidate_y_range(y0, y1);
                             }
                         },
                     }
                 }
                 Some(PhaseAQuadHashes {
-                    sync: shadow.quad_hashes.sync_view(),
+                    sync: quad_hashes.sync_view(),
                     height,
                     dense_dirty_bands: copy_outcome.dense_dirty_bands,
                     full_cand_bands: if copy_rects.is_empty() {
@@ -4086,13 +4034,10 @@ pub(crate) fn snapshot_incremental_frame_impl(
                     },
                 })
             } else {
-                shadow.quad_hashes.invalidate_all();
+                quad_hashes.invalidate_all();
                 None
             };
-            let shadow_rows = ShadowRows {
-                base: shadow.raw_pixels_mut().as_mut_ptr(),
-                stride,
-            };
+            let shadow_rows = DisjointImageMut::from_slice(raw_pixels, stride);
             let mut run_non_scroll = |schedule: &PhaseASchedule<'_>| {
                 compressor.pool.execute(n_sub, |state| {
                     // SAFETY: `sub_bands` cover disjoint regions in `shadow`.
@@ -4101,11 +4046,9 @@ pub(crate) fn snapshot_incremental_frame_impl(
                             tier,
                             has_alpha,
                             data,
-                            aos,
-                            &shadow_rows,
-                            width,
+                            src_img,
+                            shadow_rows,
                             stride,
-                            stride_px,
                             n_qx,
                             &sub_bands,
                             &dirty_slots,
@@ -4406,18 +4349,18 @@ fn snapshot_full_frame_with_tier(
     let scan_key = hash_key.unwrap_or_else(tile_hash::TileHashKey::new_random);
     let slot_scans = SlotScans::new(total_slots, scan_key);
 
-    let shadow_rows = ShadowRows {
-        base: shadow.raw_pixels_mut().as_mut_ptr(),
+    let (raw_pixels, quad_hashes) = shadow.raw_pixels_and_quad_hashes_mut();
+    let shadow_rows = DisjointImageMut::from_uninit_slice(
+        &mut raw_pixels.spare_capacity_mut()[..byte_len],
         stride,
-    };
+    );
     let sync_qh = if seed_quad_hashes && let Some(hk) = hash_key.as_ref() {
-        shadow
-            .quad_hashes
-            .prepare_for(width, height, stride, has_alpha, hk);
-        Some(shadow.quad_hashes.sync_view())
+        quad_hashes.prepare_for(width, height, stride, has_alpha, hk);
+        Some(quad_hashes.sync_view())
     } else {
         None
     };
+    let seeded_quad_hashes = sync_qh.is_some();
 
     let n_entries = base_entries.len();
     let p = compressor.pool.parallelism();
@@ -4453,7 +4396,7 @@ fn snapshot_full_frame_with_tier(
                                     tile_hash::copy_and_hash_rect_to_shadow::<true>(
                                         slot_scans.key(),
                                         data,
-                                        shadow_rows.base,
+                                        shadow_rows.as_mut_ptr().cast::<u8>(),
                                         stride,
                                         rect,
                                         0,
@@ -4462,13 +4405,13 @@ fn snapshot_full_frame_with_tier(
                                     tile_hash::copy_and_hash_rect_to_shadow::<false>(
                                         slot_scans.key(),
                                         data,
-                                        shadow_rows.base,
+                                        shadow_rows.as_mut_ptr().cast::<u8>(),
                                         stride,
                                         rect,
                                         0,
                                     )
                                 };
-                                zero_shadow_row_padding(&shadow_rows, width_bytes, rect);
+                                zero_shadow_row_padding(shadow_rows, width_bytes, rect);
                                 scan
                             };
                             // SAFETY: `slot_idx` is exclusively owned by this entry.
@@ -4487,7 +4430,7 @@ fn snapshot_full_frame_with_tier(
                                         tile_hash::copy_and_hash_rect_to_shadow::<true>(
                                             slot_scans.key(),
                                             data,
-                                            shadow_rows.base,
+                                            shadow_rows.as_mut_ptr().cast::<u8>(),
                                             stride,
                                             quads[q],
                                             0,
@@ -4496,7 +4439,7 @@ fn snapshot_full_frame_with_tier(
                                         tile_hash::copy_and_hash_rect_to_shadow::<false>(
                                             slot_scans.key(),
                                             data,
-                                            shadow_rows.base,
+                                            shadow_rows.as_mut_ptr().cast::<u8>(),
                                             stride,
                                             quads[q],
                                             0,
@@ -4518,7 +4461,7 @@ fn snapshot_full_frame_with_tier(
                             }
                             // SAFETY: `rect` is exclusively owned by this worker and
                             // disjoint from all other `base_entries`.
-                            unsafe { zero_shadow_row_padding(&shadow_rows, width_bytes, rect) };
+                            unsafe { zero_shadow_row_padding(shadow_rows, width_bytes, rect) };
                         },
                     }
                 } else {
@@ -4530,7 +4473,7 @@ fn snapshot_full_frame_with_tier(
                             copy_and_scan_rect_to_shadow::<true>(
                                 tier,
                                 data,
-                                &shadow_rows,
+                                shadow_rows,
                                 stride,
                                 rect,
                             )
@@ -4538,12 +4481,12 @@ fn snapshot_full_frame_with_tier(
                             copy_and_scan_rect_to_shadow::<false>(
                                 tier,
                                 data,
-                                &shadow_rows,
+                                shadow_rows,
                                 stride,
                                 rect,
                             )
                         };
-                        zero_shadow_row_padding(&shadow_rows, width_bytes, rect);
+                        zero_shadow_row_padding(shadow_rows, width_bytes, rect);
                         meta
                     };
                     // SAFETY: `entry_idx < base_entries.len() <= total_slots` and each
@@ -4572,7 +4515,7 @@ fn snapshot_full_frame_with_tier(
     // SAFETY: Phase A workers have joined after writing every base tile and
     // zeroing trailing row-stride padding, initializing all `byte_len` bytes.
     unsafe { shadow.raw_pixels_mut().set_len(byte_len) };
-    if sync_qh.is_some() {
+    if seeded_quad_hashes {
         shadow.quad_hashes.mark_all_valid();
     }
 

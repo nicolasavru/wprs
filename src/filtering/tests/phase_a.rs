@@ -54,7 +54,6 @@ use crate::filtering::phase_a::QuadBbox;
 #[cfg(not(miri))]
 use crate::filtering::phase_a::STACK_HASH_CAP;
 use crate::filtering::phase_a::ScanSubBand;
-use crate::filtering::phase_a::ShadowRows;
 use crate::filtering::phase_a::SlotDirty;
 use crate::filtering::phase_a::WorkBucket;
 use crate::filtering::phase_a::WorkStealIter;
@@ -67,6 +66,8 @@ use crate::filtering::phase_a::sub_band_idx_for_rect;
 use crate::filtering::tile_cache;
 use crate::filtering::tile_hash;
 use crate::filtering::tile_hash::RectScanMeta;
+use crate::filtering::view::DisjointImageMut;
+use crate::filtering::view::ImagePointer;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::framing::CompressedTile;
@@ -233,32 +234,31 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
         }
 
         let src_ptr = src.as_ptr();
+        // SAFETY: `src` stays live for the duration of the test loop.
         let bp = unsafe { BufferPointer::new(&src_ptr, src.len()) };
+        // SAFETY: `Vec4u8` is `repr(C, packed)` with size 4 and align 1.
         let aos = unsafe { bp.cast::<Vec4u8>() };
         let stride_px = stride / 4;
+        let src_img = ImagePointer::new(aos, width, height, stride_px);
 
         for &tier in &tiers {
             let mut shadow_buf = base_shadow.to_vec();
-            let shadow = ShadowRows {
-                base: shadow_buf.as_mut_ptr(),
-                stride,
-            };
+            let shadow = DisjointImageMut::from_slice(&mut shadow_buf, stride);
             let dirty_slots: Vec<AtomicU32> = (0..n_qx)
                 .map(|_| AtomicU32::new(SlotDirty::CLEAN_RAW))
                 .collect();
             let mut scans = tile_cache::SlotScans::new(n_qx, key);
             let bucket = WorkBucket::new(0, sub_bands.len());
             let schedule = PhaseASchedule::single(&bucket, None);
+            // SAFETY: Single-threaded test owns all `sub_bands` in `shadow_buf`.
             unsafe {
                 crate::filtering::phase_a::diff_and_update_worker(
                     tier,
                     has_alpha,
                     bp,
-                    aos,
-                    &shadow,
-                    width,
+                    src_img,
+                    shadow,
                     stride,
-                    stride_px,
                     n_qx,
                     &sub_bands,
                     &dirty_slots,
@@ -528,9 +528,12 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
             src[(sh - 1) * s_stride + (2 * SUBTILE_W - 1) * 4 + 2] ^= 0x33;
 
             let sp = src.as_ptr();
+            // SAFETY: `src` stays live for the duration of the test loop.
             let bp = unsafe { BufferPointer::new(&sp, src.len()) };
+            // SAFETY: `Vec4u8` is `repr(C, packed)` with size 4 and align 1.
             let aos = unsafe { bp.cast::<Vec4u8>() };
             let s_stride_px = s_stride / 4;
+            let src_img = ImagePointer::new(aos, sw, sh, s_stride_px);
 
             for cache_non_empty in [false, true] {
                 // Run scalar tier as reference, compare every tier against it.
@@ -539,25 +542,21 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
                 let mut ref_shadow_final = Vec::new();
                 for (t_idx, &tier) in tiers.iter().enumerate() {
                     let mut sh_buf = base.clone();
-                    let shadow = ShadowRows {
-                        base: sh_buf.as_mut_ptr(),
-                        stride: s_stride,
-                    };
+                    let shadow = DisjointImageMut::from_slice(&mut sh_buf, s_stride);
                     let dirty_slots: Vec<AtomicU32> = (0..total_s_slots)
                         .map(|_| AtomicU32::new(SlotDirty::CLEAN_RAW))
                         .collect();
                     let mut scans = tile_cache::SlotScans::new(total_s_slots, key);
                     let next_sub = AtomicUsize::new(0);
+                    // SAFETY: Single-threaded test owns all `s_bands` in `sh_buf`.
                     unsafe {
                         crate::filtering::phase_a::diff_and_update_scroll_worker(
                             tier,
                             has_alpha,
                             bp,
-                            aos,
-                            &shadow,
-                            sw,
+                            src_img,
+                            shadow,
                             s_stride,
-                            s_stride_px,
                             s_n_qx,
                             &s_bands,
                             sr,

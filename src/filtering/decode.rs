@@ -21,8 +21,6 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BinaryHeap;
 use std::mem::MaybeUninit;
-use std::ptr;
-use std::slice;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
@@ -36,6 +34,7 @@ use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
+use crate::filtering::arch::WithRowKernel;
 use crate::filtering::ensure_len;
 use crate::filtering::palette::decode_palette_tile;
 use crate::filtering::palette::parse_palette_header;
@@ -47,6 +46,8 @@ use crate::filtering::tile_cache::L2HitSource;
 use crate::filtering::tile_cache::L2Slot;
 use crate::filtering::tile_cache::SyncL1Slots;
 use crate::filtering::tile_cache::ValidatedCacheHit;
+use crate::filtering::view::DisjointImageMut;
+use crate::filtering::view::TileViewMut;
 use crate::prelude::*;
 use crate::serialization::framing::AlphaChannel;
 use crate::serialization::framing::CacheHitRegion;
@@ -72,32 +73,6 @@ use crate::vec4u8::Vec4u8;
 #[inline]
 fn predictor_at(predictors: &[u8], ry: usize) -> u8 {
     (predictors[ry >> 2] >> ((ry & 3) * 2)) & 3
-}
-
-/// Raw pointer handle to the destination frame buffer (or uninitialized
-/// [`ClientTileCache`] slot spare capacity) preserving pointer provenance for
-/// disjoint per-row mutable writes across parallel workers.
-#[derive(Copy, Clone)]
-pub(crate) struct FrameRows {
-    pub(crate) base: *mut MaybeUninit<Vec4u8>,
-    pub(crate) stride_px: usize,
-}
-
-// SAFETY: `unfilter_tiles_parallel` validates every accepted `TileRect` is
-// strictly in-bounds and pairwise disjoint before any worker calls `row_ptr`,
-// so concurrent workers never alias overlapping pixels.
-unsafe impl Send for FrameRows {}
-unsafe impl Sync for FrameRows {}
-
-impl FrameRows {
-    /// # Safety
-    /// Caller must guarantee `(y, x..x + w)` lies within the validated frame
-    /// bounds.
-    #[inline]
-    pub(crate) unsafe fn row_ptr(&self, y: usize, x: usize) -> *mut MaybeUninit<Vec4u8> {
-        // SAFETY: Caller upholds in-bounds invariants.
-        unsafe { self.base.add(y * self.stride_px + x) }
-    }
 }
 
 #[inline]
@@ -170,10 +145,8 @@ fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
 }
 
 /// # Safety
-/// `(x0, y0, tw, th)` must be validated in-bounds within `frame` and disjoint
-/// from all other tiles being decoded concurrently; when `STREAM` is `true`,
-/// every row pointer `frame.row_ptr(y0 + ry, x0)` must be aligned to
-/// `K::STREAM_ALIGN`.
+/// When `STREAM` is `true`, every row pointer in `dst` must be aligned to
+/// `K::STREAM_ALIGN` and `dst.width().is_multiple_of(16)` must hold.
 #[inline(always)]
 pub(crate) unsafe fn decode_jpeg_alpha_rows_with<
     K: AosKernel,
@@ -184,14 +157,12 @@ pub(crate) unsafe fn decode_jpeg_alpha_rows_with<
     a_filt: &[u8],
     const_alpha: u8,
     jpeg_rows: &[Vec4u8],
-    frame: FrameRows,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     alpha_row_a: &mut Vec<u8>,
     alpha_row_b: &mut Vec<u8>,
 ) {
+    let tw = dst.width();
+    let th = dst.height();
     if !CONST_ALPHA {
         ensure_len(alpha_row_a, tw);
         if th > 1 {
@@ -219,9 +190,9 @@ pub(crate) unsafe fn decode_jpeg_alpha_rows_with<
             a_cur
         };
         let src_row = &jpeg_rows[ry * tw..(ry + 1) * tw];
-        // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and disjoint,
-        // and aligned to `K::STREAM_ALIGN` when `STREAM` is `true`.
-        let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+        let dst_row = dst.row_mut(ry);
+        // SAFETY: Caller guarantees `dst_row` is aligned to `K::STREAM_ALIGN`
+        // when `STREAM` is `true`.
         unsafe {
             kernel.merge_bgrx_alpha_row::<STREAM, CONST_ALPHA>(
                 src_row,
@@ -234,23 +205,17 @@ pub(crate) unsafe fn decode_jpeg_alpha_rows_with<
     }
 }
 
-/// # Safety
-/// `(x0, y0, tw, th)` must be validated in-bounds within `frame`, already
-/// initialized with decoded `BGRX` pixels, and disjoint from all other tiles
-/// being decoded concurrently.
 #[inline(always)]
-pub(crate) unsafe fn decode_jpeg_alpha_rows_in_place_with<K: AosKernel, const CONST_ALPHA: bool>(
+pub(crate) fn decode_jpeg_alpha_rows_in_place_with<K: AosKernel, const CONST_ALPHA: bool>(
     kernel: K,
     a_filt: &[u8],
     const_alpha: u8,
-    frame: FrameRows,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
+    mut dst: TileViewMut<'_, Vec4u8>,
     alpha_row_a: &mut Vec<u8>,
     alpha_row_b: &mut Vec<u8>,
 ) {
+    let tw = dst.width();
+    let th = dst.height();
     if !CONST_ALPHA {
         ensure_len(alpha_row_a, tw);
         if th > 1 {
@@ -277,10 +242,7 @@ pub(crate) unsafe fn decode_jpeg_alpha_rows_in_place_with<K: AosKernel, const CO
             }
             a_cur
         };
-        // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds, disjoint,
-        // and already initialized with `Vec4u8` BGRX pixels by TurboJPEG.
-        let dst_row =
-            unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0).cast::<Vec4u8>(), tw) };
+        let dst_row = dst.row_mut(ry);
         kernel.merge_bgrx_alpha_row_in_place::<CONST_ALPHA>(dst_row, alpha_row, const_alpha);
         use_a = !use_a;
     }
@@ -289,35 +251,24 @@ pub(crate) unsafe fn decode_jpeg_alpha_rows_in_place_with<K: AosKernel, const CO
 struct DecodeJpegAlphaRowsInPlace<'a, const CONST_ALPHA: bool> {
     a_filt: &'a [u8],
     const_alpha: u8,
-    frame: FrameRows,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
+    dst: TileViewMut<'a, Vec4u8>,
     alpha_row_a: &'a mut Vec<u8>,
     alpha_row_b: &'a mut Vec<u8>,
 }
 
-impl<const CONST_ALPHA: bool> UnsafeWithRowKernel for DecodeJpegAlphaRowsInPlace<'_, CONST_ALPHA> {
+impl<const CONST_ALPHA: bool> WithRowKernel for DecodeJpegAlphaRowsInPlace<'_, CONST_ALPHA> {
     type Output = ();
 
     #[inline(always)]
-    unsafe fn call<K: RowKernel>(self, kernel: K) {
-        // SAFETY: Caller upholds `decode_jpeg_alpha_rows_in_place_with` invariants.
-        unsafe {
-            decode_jpeg_alpha_rows_in_place_with::<K, CONST_ALPHA>(
-                kernel,
-                self.a_filt,
-                self.const_alpha,
-                self.frame,
-                self.x0,
-                self.y0,
-                self.tw,
-                self.th,
-                self.alpha_row_a,
-                self.alpha_row_b,
-            );
-        }
+    fn call<K: RowKernel>(self, kernel: K) {
+        decode_jpeg_alpha_rows_in_place_with::<K, CONST_ALPHA>(
+            kernel,
+            self.a_filt,
+            self.const_alpha,
+            self.dst,
+            self.alpha_row_a,
+            self.alpha_row_b,
+        );
     }
 }
 
@@ -325,11 +276,7 @@ struct DecodeJpegAlphaRows<'a, const STREAM: bool, const CONST_ALPHA: bool> {
     a_filt: &'a [u8],
     const_alpha: u8,
     jpeg_rows: &'a [Vec4u8],
-    frame: FrameRows,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
+    dst: TileViewMut<'a, MaybeUninit<Vec4u8>>,
     alpha_row_a: &'a mut Vec<u8>,
     alpha_row_b: &'a mut Vec<u8>,
 }
@@ -342,35 +289,27 @@ impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
     #[inline(always)]
     unsafe fn call<K: RowKernel>(self, kernel: K) {
         if STREAM && K::STREAM_ALIGN == 1 {
-            // SAFETY: Caller upholds `decode_jpeg_alpha_rows_with` invariants.
+            // SAFETY: `STREAM = false` requires no extra alignment.
             unsafe {
                 decode_jpeg_alpha_rows_with::<K, false, CONST_ALPHA>(
                     kernel,
                     self.a_filt,
                     self.const_alpha,
                     self.jpeg_rows,
-                    self.frame,
-                    self.x0,
-                    self.y0,
-                    self.tw,
-                    self.th,
+                    self.dst,
                     self.alpha_row_a,
                     self.alpha_row_b,
                 );
             }
         } else {
-            // SAFETY: Caller upholds `decode_jpeg_alpha_rows_with` invariants.
+            // SAFETY: Caller upholds `decode_jpeg_alpha_rows_with` alignment invariants.
             unsafe {
                 decode_jpeg_alpha_rows_with::<K, STREAM, CONST_ALPHA>(
                     kernel,
                     self.a_filt,
                     self.const_alpha,
                     self.jpeg_rows,
-                    self.frame,
-                    self.x0,
-                    self.y0,
-                    self.tw,
-                    self.th,
+                    self.dst,
                     self.alpha_row_a,
                     self.alpha_row_b,
                 );
@@ -379,24 +318,17 @@ impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
     }
 }
 
-/// # Safety
-/// `rect` shifted by `dst_origin` must already be validated in-bounds within
-/// `frame` and disjoint from all other tiles being decoded concurrently.
 #[inline(never)]
-unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
+fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
-    rect: TileRect,
-    dst_origin: (usize, usize),
     allow_stream: bool,
     data: &[u8],
     alpha: &AlphaChannel,
-    frame: &FrameRows,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
-    let x0 = rect.x as usize - dst_origin.0;
-    let y0 = rect.y as usize - dst_origin.1;
-    let tw = rect.w as usize;
-    let th = rect.h as usize;
+    let tw = dst.width();
+    let th = dst.height();
     let n_px = tw * th;
     if data.is_empty() {
         bail!("empty JPEG payload");
@@ -407,17 +339,17 @@ unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     let is_opaque = matches!(alpha, AlphaChannel::Omitted)
         || (HAS_ALPHA && matches!(alpha, AlphaChannel::Constant(0xFF)));
     if is_opaque {
-        // Zero-copy strided decode directly into `frame` (owned `ClientTileCache`
+        // Zero-copy strided decode directly into `dst` (owned `ClientTileCache`
         // slot or disjoint rect of shared `wl_shm` output) using `TJPF_BGRA`,
         // which unconditionally sets byte 3 to `0xFF` and issues its own `sfence`
         // after any internal streaming stores.
-        // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and disjoint
-        // within `frame`; `decompress_jpeg_into_raw` uses `*mut u8` (no spanning
-        // `&mut [u8]`) and libjpeg-turbo strictly writes `[0..tw * 4]` per row.
+        // SAFETY: `dst` owns exclusive write access to `tw x th` pixels with
+        // stride `dst.stride() * 4` bytes; `decompress_jpeg_into_raw` strictly
+        // writes `[0..tw * 4]` per row via `*mut u8`.
         unsafe {
-            let dst = frame.row_ptr(y0, x0).cast::<u8>();
+            let dst_ptr = dst.as_mut_ptr().cast::<u8>();
             state
-                .decompress_jpeg_into_raw(data, tw, th, dst, frame.stride_px * 4)
+                .decompress_jpeg_into_raw(data, tw, th, dst_ptr, dst.stride() * 4)
                 .location(loc!())?;
         }
         return Ok(false);
@@ -428,13 +360,13 @@ unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
         // decode straight into the exclusively owned slot and merge alpha
         // in-place with SIMD, avoiding `state.jpeg_pixels` allocation/copy and
         // leaving the slot L2-hot for the subsequent `frame` streaming blit.
-        // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and
-        // exclusively owned inside `frame` (cache slot); `decompress_jpeg_into_raw`
+        // SAFETY: `dst` owns exclusive write access to `tw x th` pixels with
+        // stride `dst.stride() * 4` bytes; `decompress_jpeg_into_raw`
         // initializes all `tw * th` pixels before in-place alpha merge reads them.
         unsafe {
-            let dst = frame.row_ptr(y0, x0).cast::<u8>();
+            let dst_ptr = dst.as_mut_ptr().cast::<u8>();
             state
-                .decompress_jpeg_into_raw(data, tw, th, dst, frame.stride_px * 4)
+                .decompress_jpeg_into_raw(data, tw, th, dst_ptr, dst.stride() * 4)
                 .location(loc!())?;
         }
         let (const_alpha, alpha_filt_slice) = prepare_alpha_decode::<HAS_ALPHA>(
@@ -444,35 +376,25 @@ unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
             &mut state.decompressor,
         )
         .location(loc!())?;
-        // SAFETY: `decompress_jpeg_into_raw` initialized all `tw * th` pixels
-        // in `(x0, y0, tw, th)` inside exclusively owned `frame`.
-        unsafe {
-            if let Some(a) = const_alpha {
-                tier.dispatch_unsafe_out_of_line(DecodeJpegAlphaRowsInPlace::<true> {
-                    a_filt: &[],
-                    const_alpha: a,
-                    frame: *frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    alpha_row_a: &mut state.alpha_row_a,
-                    alpha_row_b: &mut state.alpha_row_b,
-                });
-            } else if HAS_ALPHA {
-                let a_filt = alpha_filt_slice.unwrap();
-                tier.dispatch_unsafe_out_of_line(DecodeJpegAlphaRowsInPlace::<false> {
-                    a_filt,
-                    const_alpha: 0,
-                    frame: *frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    alpha_row_a: &mut state.alpha_row_a,
-                    alpha_row_b: &mut state.alpha_row_b,
-                });
-            }
+        // SAFETY: `decompress_jpeg_into_raw` initialized all `tw * th` pixels of `dst`.
+        let init_dst = unsafe { dst.assume_init() };
+        if let Some(a) = const_alpha {
+            tier.dispatch_out_of_line(DecodeJpegAlphaRowsInPlace::<true> {
+                a_filt: &[],
+                const_alpha: a,
+                dst: init_dst,
+                alpha_row_a: &mut state.alpha_row_a,
+                alpha_row_b: &mut state.alpha_row_b,
+            });
+        } else if HAS_ALPHA {
+            let a_filt = alpha_filt_slice.unwrap();
+            tier.dispatch_out_of_line(DecodeJpegAlphaRowsInPlace::<false> {
+                a_filt,
+                const_alpha: 0,
+                dst: init_dst,
+                alpha_row_a: &mut state.alpha_row_a,
+                alpha_row_b: &mut state.alpha_row_b,
+            });
         }
         return Ok(false);
     }
@@ -495,12 +417,10 @@ unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     let stream_align = tier.stream_align();
     let stream_rows = stream_align > 1
         && tw.is_multiple_of(16)
-        // SAFETY: Caller guarantees `(x0, y0)` is in-bounds within `frame`.
-        && (unsafe { frame.row_ptr(y0, x0) } as usize).is_multiple_of(stream_align)
-        && (frame.stride_px * 4).is_multiple_of(stream_align);
+        && (dst.as_mut_ptr() as usize).is_multiple_of(stream_align)
+        && (dst.stride() * 4).is_multiple_of(stream_align);
 
-    // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and disjoint
-    // within `frame`, and `stream_rows` verified alignment of every row.
+    // SAFETY: `stream_rows` verified row alignment matches `stream_align` and `tw % 16 == 0`.
     unsafe {
         if let Some(a) = const_alpha {
             if stream_rows {
@@ -508,11 +428,7 @@ unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
                     a_filt: &[],
                     const_alpha: a,
                     jpeg_rows,
-                    frame: *frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
+                    dst,
                     alpha_row_a: &mut state.alpha_row_a,
                     alpha_row_b: &mut state.alpha_row_b,
                 });
@@ -521,11 +437,7 @@ unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
                     a_filt: &[],
                     const_alpha: a,
                     jpeg_rows,
-                    frame: *frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
+                    dst,
                     alpha_row_a: &mut state.alpha_row_a,
                     alpha_row_b: &mut state.alpha_row_b,
                 });
@@ -537,11 +449,7 @@ unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
                     a_filt,
                     const_alpha: 0,
                     jpeg_rows,
-                    frame: *frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
+                    dst,
                     alpha_row_a: &mut state.alpha_row_a,
                     alpha_row_b: &mut state.alpha_row_b,
                 });
@@ -550,11 +458,7 @@ unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
                     a_filt,
                     const_alpha: 0,
                     jpeg_rows,
-                    frame: *frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
+                    dst,
                     alpha_row_a: &mut state.alpha_row_a,
                     alpha_row_b: &mut state.alpha_row_b,
                 });
@@ -565,10 +469,8 @@ unsafe fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
 }
 
 /// # Safety
-/// `(x0, y0, tw, th)` must be validated in-bounds within `frame` and disjoint
-/// from all other tiles being decoded concurrently; when `STREAM` is `true`,
-/// every row pointer `frame.row_ptr(y0 + ry, x0)` must be aligned to
-/// `K::STREAM_ALIGN` and `tw.is_multiple_of(16)` must hold.
+/// When `STREAM` is `true`, every row pointer in `dst` must be aligned to
+/// `K::STREAM_ALIGN` and `dst.width().is_multiple_of(16)` must hold.
 #[inline(always)]
 pub(crate) unsafe fn unfilter_aos_zstd_rows_with<
     K: AosKernel,
@@ -580,16 +482,14 @@ pub(crate) unsafe fn unfilter_aos_zstd_rows_with<
     filt_bgr: &[u8],
     alpha_filt: &[u8],
     const_alpha: u8,
-    frame: FrameRows,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     dec_row_a: &mut [u8],
     dec_row_b: &mut [u8],
     alpha_row_a: &mut [u8],
     alpha_row_b: &mut [u8],
 ) {
+    let tw = dst.width();
+    let th = dst.height();
     let row_b = tw * 3;
     let mut use_a = true;
     for ry in 0..th {
@@ -604,8 +504,7 @@ pub(crate) unsafe fn unfilter_aos_zstd_rows_with<
             (dec_row_b, dec_row_a)
         };
 
-        // SAFETY: Caller guarantees `(x0, y0, tw, th)` is in-bounds and disjoint.
-        let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+        let dst_row = dst.row_mut(ry);
 
         let alpha_row: &[u8] = if CONST_ALPHA {
             &[]
@@ -623,10 +522,10 @@ pub(crate) unsafe fn unfilter_aos_zstd_rows_with<
             a_cur
         };
 
-        // SAFETY: Caller verified `dst_row` alignment matches `K::STREAM_ALIGN`
-        // when `STREAM` is `true`, and row 0 rejects `p_mode >= 2` so
-        // `prev_dec.len() == row_b` whenever `p_mode >= 2`.
         if p_mode == 2 {
+            // SAFETY: Caller verified `dst_row` alignment matches `K::STREAM_ALIGN`
+            // when `STREAM` is `true`, and row 0 rejects `p_mode >= 2` so
+            // `prev_dec.len() == row_b` whenever `p_mode >= 2`.
             unsafe {
                 if next_needs_prev {
                     kernel.row_up_subgreen_bgr3_to_bgra::<STREAM, CONST_ALPHA, true>(
@@ -685,11 +584,7 @@ struct UnfilterAosZstdRows<'a, const STREAM: bool, const CONST_ALPHA: bool> {
     filt_bgr: &'a [u8],
     alpha_filt: &'a [u8],
     const_alpha: u8,
-    frame: FrameRows,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
+    dst: TileViewMut<'a, MaybeUninit<Vec4u8>>,
     dec_row_a: &'a mut [u8],
     dec_row_b: &'a mut [u8],
     alpha_row_a: &'a mut [u8],
@@ -704,7 +599,7 @@ impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
     #[inline(always)]
     unsafe fn call<K: RowKernel>(self, kernel: K) {
         if STREAM && K::STREAM_ALIGN == 1 {
-            // SAFETY: Caller upholds `unfilter_aos_zstd_rows_with` invariants.
+            // SAFETY: `STREAM = false` requires no extra alignment.
             unsafe {
                 unfilter_aos_zstd_rows_with::<K, false, CONST_ALPHA>(
                     kernel,
@@ -712,11 +607,7 @@ impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
                     self.filt_bgr,
                     self.alpha_filt,
                     self.const_alpha,
-                    self.frame,
-                    self.x0,
-                    self.y0,
-                    self.tw,
-                    self.th,
+                    self.dst,
                     self.dec_row_a,
                     self.dec_row_b,
                     self.alpha_row_a,
@@ -724,7 +615,7 @@ impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
                 );
             }
         } else {
-            // SAFETY: Caller upholds `unfilter_aos_zstd_rows_with` invariants.
+            // SAFETY: Caller upholds `unfilter_aos_zstd_rows_with` alignment invariants.
             unsafe {
                 unfilter_aos_zstd_rows_with::<K, STREAM, CONST_ALPHA>(
                     kernel,
@@ -732,11 +623,7 @@ impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
                     self.filt_bgr,
                     self.alpha_filt,
                     self.const_alpha,
-                    self.frame,
-                    self.x0,
-                    self.y0,
-                    self.tw,
-                    self.th,
+                    self.dst,
                     self.dec_row_a,
                     self.dec_row_b,
                     self.alpha_row_a,
@@ -747,25 +634,18 @@ impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
     }
 }
 
-/// # Safety
-/// `rect` shifted by `dst_origin` must already be validated in-bounds within
-/// `frame` and disjoint from all other tiles being decoded concurrently.
 #[inline(never)]
-pub(crate) unsafe fn unfilter_aos_zstd_leaf<const HAS_ALPHA: bool>(
+pub(crate) fn unfilter_aos_zstd_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
-    rect: TileRect,
-    dst_origin: (usize, usize),
     allow_stream: bool,
     predictors: &[u8],
     color: &EncodedBytes,
     alpha: &AlphaChannel,
-    frame: &FrameRows,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
-    let x0 = rect.x as usize - dst_origin.0;
-    let y0 = rect.y as usize - dst_origin.1;
-    let tw = rect.w as usize;
-    let th = rect.h as usize;
+    let tw = dst.width();
+    let th = dst.height();
     let n_px = tw * th;
 
     let expected_pred_len = th.div_ceil(4);
@@ -815,12 +695,10 @@ pub(crate) unsafe fn unfilter_aos_zstd_leaf<const HAS_ALPHA: bool>(
     let stream_rows = allow_stream
         && stream_align > 1
         && tw.is_multiple_of(16)
-        // SAFETY: Caller guarantees `(x0, y0)` is in-bounds within `frame`.
-        && (unsafe { frame.row_ptr(y0, x0) } as usize).is_multiple_of(stream_align)
-        && (frame.stride_px * 4).is_multiple_of(stream_align);
+        && (dst.as_mut_ptr() as usize).is_multiple_of(stream_align)
+        && (dst.stride() * 4).is_multiple_of(stream_align);
 
-    // SAFETY: Caller guarantees `rect` is in-bounds and disjoint within `frame`,
-    // and `stream_rows` verified alignment of every row and `tw % 16 == 0`.
+    // SAFETY: `stream_rows` verified row alignment matches `stream_align` and `tw % 16 == 0`.
     unsafe {
         if let Some(a) = const_alpha {
             if stream_rows {
@@ -829,11 +707,7 @@ pub(crate) unsafe fn unfilter_aos_zstd_leaf<const HAS_ALPHA: bool>(
                     filt_bgr,
                     alpha_filt: &[],
                     const_alpha: a,
-                    frame: *frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
+                    dst,
                     dec_row_a,
                     dec_row_b,
                     alpha_row_a: &mut [],
@@ -845,11 +719,7 @@ pub(crate) unsafe fn unfilter_aos_zstd_leaf<const HAS_ALPHA: bool>(
                     filt_bgr,
                     alpha_filt: &[],
                     const_alpha: a,
-                    frame: *frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
+                    dst,
                     dec_row_a,
                     dec_row_b,
                     alpha_row_a: &mut [],
@@ -866,11 +736,7 @@ pub(crate) unsafe fn unfilter_aos_zstd_leaf<const HAS_ALPHA: bool>(
                     filt_bgr,
                     alpha_filt: a_filt,
                     const_alpha: 0,
-                    frame: *frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
+                    dst,
                     dec_row_a,
                     dec_row_b,
                     alpha_row_a,
@@ -882,11 +748,7 @@ pub(crate) unsafe fn unfilter_aos_zstd_leaf<const HAS_ALPHA: bool>(
                     filt_bgr,
                     alpha_filt: a_filt,
                     const_alpha: 0,
-                    frame: *frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
+                    dst,
                     dec_row_a,
                     dec_row_b,
                     alpha_row_a,
@@ -901,26 +763,19 @@ pub(crate) unsafe fn unfilter_aos_zstd_leaf<const HAS_ALPHA: bool>(
     Ok(stream_rows)
 }
 
-/// # Safety
-/// `rect` shifted by `dst_origin` must already be validated in-bounds within
-/// `frame` and disjoint from all other tiles being decoded concurrently.
 #[inline(always)]
-unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
+fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     tier: arch::Tier,
-    rect: TileRect,
-    dst_origin: (usize, usize),
     allow_stream: bool,
     payload: &LeafPayload,
-    frame: FrameRows,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
-    let x0 = rect.x as usize - dst_origin.0;
-    let y0 = rect.y as usize - dst_origin.1;
-    let tw = rect.w as usize;
-    let th = rect.h as usize;
+    let tw = dst.width();
+    let th = dst.height();
     let n_px = tw * th;
-    debug_assert!(n_px > 0 && n_px <= TILE_PIXELS);
+    assert!(n_px > 0 && n_px <= TILE_PIXELS);
 
     match payload {
         LeafPayload::Solid(px) => {
@@ -930,8 +785,7 @@ unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
             let pixel = Vec4u8(px[0], px[1], px[2], px[3]);
             let mut streamed = false;
             for ry in 0..th {
-                // SAFETY: Caller guarantees `rect` is in-bounds and disjoint.
-                let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+                let dst_row = dst.row_mut(ry);
                 if allow_stream
                     && K::STREAM_ALIGN > 1
                     && tw.is_multiple_of(16)
@@ -964,87 +818,55 @@ unsafe fn unfilter_leaf<K: RowKernel, const HAS_ALPHA: bool>(
                 &mut state.decompressor,
             )
             .location(loc!())?;
-            // SAFETY: Caller guarantees `rect` shifted by `dst_origin` is
-            // in-bounds and disjoint within `frame`, and `parse_palette_header`
-            // validated `palette` and `n_colors`.
-            unsafe {
-                decode_palette_tile(
-                    kernel,
-                    *pal_alpha,
-                    palette,
-                    n_colors,
-                    packed,
-                    &frame,
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    allow_stream,
-                )
-                .location(loc!())
-            }
+            decode_palette_tile(
+                kernel,
+                *pal_alpha,
+                palette,
+                n_colors,
+                packed,
+                dst,
+                allow_stream,
+            )
+            .location(loc!())
         },
         LeafPayload::AosZstd {
             predictors,
             color,
             alpha,
-        } => {
-            // SAFETY: Caller guarantees `rect` shifted by `dst_origin` is in-bounds and disjoint.
-            unsafe {
-                unfilter_aos_zstd_leaf::<HAS_ALPHA>(
-                    tier,
-                    rect,
-                    dst_origin,
-                    allow_stream,
-                    predictors,
-                    color,
-                    alpha,
-                    &frame,
-                    state,
-                )
-            }
-        },
+        } => unfilter_aos_zstd_leaf::<HAS_ALPHA>(
+            tier,
+            allow_stream,
+            predictors,
+            color,
+            alpha,
+            dst,
+            state,
+        ),
         LeafPayload::Jpeg { data, alpha } => {
-            // SAFETY: Caller guarantees `rect` shifted by `dst_origin` is in-bounds and disjoint.
-            unsafe {
-                unfilter_jpeg_leaf::<HAS_ALPHA>(
-                    tier,
-                    rect,
-                    dst_origin,
-                    allow_stream,
-                    data,
-                    alpha,
-                    &frame,
-                    state,
-                )
-            }
+            unfilter_jpeg_leaf::<HAS_ALPHA>(tier, allow_stream, data, alpha, dst, state)
         },
     }
 }
 
-/// # Safety
-/// `rect` shifted by `dst_origin` must already be validated in-bounds within
-/// `frame` and disjoint from all other tiles being decoded concurrently.
 #[inline(always)]
-unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
+fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     tier: arch::Tier,
     rect: TileRect,
-    dst_origin: (usize, usize),
     allow_stream: bool,
     payload: &TilePayload,
-    frame: FrameRows,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
     let mut idx = 0usize;
     let mut streamed = false;
     loop {
-        let (leaf_rect, leaf_payload) = match payload {
+        let (leaf_dst, leaf_payload) = match payload {
             TilePayload::Leaf(leaf) => {
                 if idx > 0 {
                     break;
                 }
-                (rect, leaf)
+                (dst.reborrow_mut(), leaf)
             },
             TilePayload::Split(sub_tiles) => {
                 if idx == 0 {
@@ -1053,75 +875,69 @@ unsafe fn unfilter_tile<K: RowKernel, const HAS_ALPHA: bool>(
                 let Some(sub) = sub_tiles.get(idx) else {
                     break;
                 };
-                (sub.rect, &sub.payload)
+                let lx = (sub.rect.x - rect.x) as usize;
+                let ly = (sub.rect.y - rect.y) as usize;
+                (
+                    dst.sub_tile_mut(lx, ly, sub.rect.w as usize, sub.rect.h as usize),
+                    &sub.payload,
+                )
             },
             TilePayload::CacheHit(_) => {
                 bail!("unexpected CacheHit inside unfilter_tile");
             },
         };
-        // SAFETY: Caller guarantees `rect` shifted by `dst_origin` is in-bounds
-        // and disjoint; for `Split`, `validate_split_rects` verified every
-        // `sub.rect` is inside `rect` (so `sub.rect.x >= dst_origin.0` and
-        // `sub.rect.y >= dst_origin.1`) and pairwise disjoint across siblings.
-        streamed |= unsafe {
-            unfilter_leaf::<K, HAS_ALPHA>(
-                kernel,
-                tier,
-                leaf_rect,
-                dst_origin,
-                allow_stream,
-                leaf_payload,
-                frame,
-                state,
-            )
-            .location(loc!())?
-        };
+        streamed |= unfilter_leaf::<K, HAS_ALPHA>(
+            kernel,
+            tier,
+            allow_stream,
+            leaf_payload,
+            leaf_dst,
+            state,
+        )
+        .location(loc!())?;
         idx += 1;
     }
     Ok(streamed)
 }
 
-/// Copies `rect.w x rect.h` pixels from `src` (row stride `src_stride_px`)
-/// into `frame` at `rect`, using non-temporal streaming stores on aligned rows
-/// (`K::STREAM_ALIGN > 1 && tw % 16 == 0`). Returns `true` if any non-temporal
-/// store was issued (caller must execute `kernel.fence_stream()`).
-///
-/// # Safety
-/// Caller must guarantee `src` contains at least
-/// `(rect.h - 1) * src_stride_px + rect.w` pixels and `rect` is in-bounds and
-/// disjoint in `frame`.
+/// Copies `dst.width() x dst.height()` pixels from `src` (row stride
+/// `src_stride_px`) into `dst`, using non-temporal streaming stores on aligned
+/// rows (`K::STREAM_ALIGN > 1 && tw % 16 == 0`). Returns `true` if any
+/// non-temporal store was issued (caller must execute `kernel.fence_stream()`).
 #[inline(always)]
-unsafe fn copy_pixels_to_frame_with<K: RowDiffKernel>(
+fn copy_pixels_to_frame_with<K: RowDiffKernel>(
     kernel: K,
     src: &[Vec4u8],
     src_stride_px: usize,
-    rect: TileRect,
-    frame: FrameRows,
+    mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
 ) -> bool {
-    let x0 = rect.x as usize;
-    let y0 = rect.y as usize;
-    let tw = rect.w as usize;
-    let th = rect.h as usize;
+    let tw = dst.width();
+    let th = dst.height();
+    if th == 0 || tw == 0 {
+        return false;
+    }
+    assert!(
+        tw <= src_stride_px && (th - 1) * src_stride_px + tw <= src.len(),
+        "copy_pixels_to_frame_with src out of bounds"
+    );
     let can_stream_width = K::STREAM_ALIGN > 1 && tw.is_multiple_of(16);
     let mut streamed = false;
     for ry in 0..th {
         let src_start = ry * src_stride_px;
+        // SAFETY: Verified `(th - 1) * src_stride_px + tw <= src.len()` above.
+        unsafe {
+            std::hint::assert_unchecked(src_start <= src.len());
+            std::hint::assert_unchecked(tw <= src.len() - src_start);
+        }
         let src_row = &src[src_start..src_start + tw];
-        // SAFETY: Caller guarantees `rect` is in-bounds and disjoint in `frame`.
-        let dst_row = unsafe { slice::from_raw_parts_mut(frame.row_ptr(y0 + ry, x0), tw) };
+        let dst_row = dst.row_mut(ry);
         if can_stream_width && (dst_row.as_mut_ptr() as usize).is_multiple_of(K::STREAM_ALIGN) {
-            // SAFETY: Verified `dst_row` alignment matches `K::STREAM_ALIGN` and `tw % 16 == 0`.
+            // SAFETY: Verified `dst_row` alignment matches `K::STREAM_ALIGN`,
+            // `src_row.len() == dst_row.len()`, and `tw % 16 == 0`.
             unsafe { kernel.copy_row_stream(src_row, dst_row) };
             streamed = true;
         } else {
-            // SAFETY: `src_row` and `dst_row` have equal length `tw` and do not overlap.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    src_row.as_ptr(),
-                    dst_row.as_mut_ptr().cast::<Vec4u8>(),
-                    tw,
-                );
-            }
+            dst_row.write_copy_of_slice(src_row);
         }
     }
     streamed
@@ -1138,10 +954,10 @@ unsafe fn copy_pixels_to_frame_with<K: RowDiffKernel>(
 #[inline(always)]
 pub(crate) unsafe fn blit_hits_worker_with<K: RowDiffKernel>(
     kernel: K,
-    l1_slots: &SyncL1Slots,
+    l1_slots: &SyncL1Slots<'_>,
     hits: &[ValidatedCacheHit],
     tile_rects: &[TileRect],
-    frame: FrameRows,
+    frame: DisjointImageMut<'_, MaybeUninit<Vec4u8>>,
     next_hit: &AtomicUsize,
 ) {
     let n_hits = hits.len();
@@ -1154,10 +970,17 @@ pub(crate) unsafe fn blit_hits_worker_with<K: RowDiffKernel>(
         let hit = hits[i];
         // SAFETY: Caller guarantees `hit.l1_idx` is occupied and read-only.
         let (src, src_stride_px) = unsafe { l1_slots.hit_src(hit) };
-        // SAFETY: `hit` was validated and `tile_rects` are in-bounds and pairwise disjoint.
-        streamed_any |= unsafe {
-            copy_pixels_to_frame_with(kernel, src, src_stride_px, tile_rects[hit.tile_idx], frame)
+        let rect = tile_rects[hit.tile_idx];
+        // SAFETY: `tile_rects` are validated in-bounds and pairwise disjoint in `frame`.
+        let dst = unsafe {
+            frame.tile_mut(
+                rect.x as usize,
+                rect.y as usize,
+                rect.w as usize,
+                rect.h as usize,
+            )
         };
+        streamed_any |= copy_pixels_to_frame_with(kernel, src, src_stride_px, dst);
     }
     if streamed_any {
         kernel.fence_stream();
@@ -1165,10 +988,10 @@ pub(crate) unsafe fn blit_hits_worker_with<K: RowDiffKernel>(
 }
 
 struct BlitHitsWorker<'a> {
-    l1_slots: &'a SyncL1Slots,
+    l1_slots: &'a SyncL1Slots<'a>,
     hits: &'a [ValidatedCacheHit],
     tile_rects: &'a [TileRect],
-    frame: FrameRows,
+    frame: DisjointImageMut<'a, MaybeUninit<Vec4u8>>,
     next_hit: &'a AtomicUsize,
 }
 
@@ -1194,7 +1017,7 @@ impl UnsafeWithRowKernel for BlitHitsWorker<'_> {
 /// Shared Step-2 state for mixed parallel warm-L1 blits, L2->L1 promotions,
 /// and direct L2 decodes.
 pub(crate) struct Step2HitCtx<'a> {
-    pub(crate) l1_slots: SyncL1Slots,
+    pub(crate) l1_slots: SyncL1Slots<'a>,
     pub(crate) l2_slots: &'a [L2Slot],
     pub(crate) frame_puts: &'a [Option<FramePut>],
     pub(crate) l1_ready_hits: &'a [ValidatedCacheHit],
@@ -1202,140 +1025,84 @@ pub(crate) struct Step2HitCtx<'a> {
     pub(crate) direct_l2_hits: &'a [DirectL2Hit],
 }
 
-/// Decodes a single Step-2 `DirectL2Hit` directly into `frame`, avoiding any
+/// Decodes a single Step-2 `DirectL2Hit` directly into `dst`, avoiding any
 /// L1 allocation (`L1 == 0`, L1 pinned full, or intra-frame `PendingPut` hit).
-///
-/// # Safety
-/// `dst_rect` must be validated in-bounds and disjoint in `frame`, and
-/// `direct` must have been validated against `payload`.
 #[inline(always)]
-unsafe fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
+fn decode_direct_l2_hit<K: RowKernel, const HAS_ALPHA: bool>(
     kernel: K,
     tier: arch::Tier,
     direct: DirectL2Hit,
     payload: &TilePayload,
-    dst_rect: TileRect,
-    frame: FrameRows,
+    dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,
     state: &mut DecompressorWorkerState,
 ) -> Result<bool> {
-    // SAFETY: `dst_rect` is validated in-bounds in `frame`.
-    let sub_frame = FrameRows {
-        base: unsafe { frame.row_ptr(dst_rect.y as usize, dst_rect.x as usize) },
-        stride_px: frame.stride_px,
-    };
     if direct.region == CacheHitRegion::Full {
         let local_rect = TileRect {
             x: 0,
             y: 0,
-            w: dst_rect.w,
-            h: dst_rect.h,
+            w: dst.width() as u32,
+            h: dst.height() as u32,
         };
-        // SAFETY: `local_rect` within `sub_frame` aliases strictly `dst_rect` in `frame`.
-        return unsafe {
-            unfilter_tile::<K, HAS_ALPHA>(
-                kernel,
-                tier,
-                local_rect,
-                (0, 0),
-                true,
-                payload,
-                sub_frame,
-                state,
-            )
-        };
+        return unfilter_tile::<K, HAS_ALPHA>(kernel, tier, local_rect, true, payload, dst, state);
     }
 
     // Quadrant hit fast paths when bypassing L1:
-    // 1. Solid leaf -> splat directly into `dst_rect`.
+    // 1. Solid leaf -> splat directly into `dst`.
     if let TilePayload::Leaf(LeafPayload::Solid(px)) = payload {
-        // SAFETY: `dst_rect` is in-bounds and disjoint in `frame`.
-        return unsafe {
-            unfilter_leaf::<K, HAS_ALPHA>(
-                kernel,
-                tier,
-                dst_rect,
-                (0, 0),
-                true,
-                &LeafPayload::Solid(*px),
-                frame,
-                state,
-            )
-        };
+        return unfilter_leaf::<K, HAS_ALPHA>(
+            kernel,
+            tier,
+            true,
+            &LeafPayload::Solid(*px),
+            dst,
+            state,
+        );
     }
     // 2. Normalized `Split` with an exact matching quadrant sub-tile -> decode
-    //    only that quadrant directly into `sub_frame`.
+    //    only that quadrant directly into `dst`.
     if let TilePayload::Split(subs) = payload {
         let q_rect = TileRect {
             x: direct.src_x as u32,
             y: direct.src_y as u32,
-            w: dst_rect.w,
-            h: dst_rect.h,
+            w: dst.width() as u32,
+            h: dst.height() as u32,
         };
         if let Some(sub) = subs.iter().find(|s| s.rect == q_rect) {
-            // SAFETY: Shifting `sub.rect` by `(sub.rect.x, sub.rect.y)` maps
-            // strictly to `(0, 0)..(dst_rect.w, dst_rect.h)` in `sub_frame`.
-            return unsafe {
-                unfilter_leaf::<K, HAS_ALPHA>(
-                    kernel,
-                    tier,
-                    sub.rect,
-                    (sub.rect.x as usize, sub.rect.y as usize),
-                    true,
-                    &sub.payload,
-                    sub_frame,
-                    state,
-                )
-            };
+            return unfilter_leaf::<K, HAS_ALPHA>(kernel, tier, true, &sub.payload, dst, state);
         }
     }
 
     // General quadrant hit fallback: decode full parent into worker scratch
-    // (moved out of `state` so `&mut *state` never aliases `scratch_frame`),
-    // then stream the requested quadrant into `frame`.
+    // (moved out of `state` so `&mut *state` never aliases `scratch`),
+    // then stream the requested quadrant into `dst`.
     let slot_rect = TileRect {
         x: 0,
         y: 0,
         w: direct.slot_w,
         h: direct.slot_h,
     };
-    let slot_px = direct.slot_w as usize * direct.slot_h as usize;
+    let slot_w = direct.slot_w as usize;
+    let slot_h = direct.slot_h as usize;
+    let slot_px = slot_w * slot_h;
     let mut scratch = std::mem::take(&mut state.quad_scratch_pixels);
     scratch.clear();
     if scratch.capacity() < slot_px {
         scratch.reserve_exact(slot_px);
     }
-    let scratch_frame = FrameRows {
-        base: scratch.as_mut_ptr().cast(),
-        stride_px: direct.slot_w as usize,
-    };
-    // SAFETY: `scratch` owns `>= slot_px` writable pixels and is disjoint from `state`.
-    let decode_res = unsafe {
-        unfilter_tile::<K, HAS_ALPHA>(
-            kernel,
-            tier,
-            slot_rect,
-            (0, 0),
-            false,
-            payload,
-            scratch_frame,
-            state,
-        )
+    let decode_res = {
+        let scratch_dst = TileViewMut::from_contiguous_slice(
+            &mut scratch.spare_capacity_mut()[..slot_px],
+            slot_w,
+            slot_h,
+        );
+        unfilter_tile::<K, HAS_ALPHA>(kernel, tier, slot_rect, false, payload, scratch_dst, state)
     };
     let out = match decode_res {
         Ok(_) => {
             // SAFETY: `unfilter_tile` succeeded and initialized all `slot_px` pixels.
             unsafe { scratch.set_len(slot_px) };
-            let start = direct.src_y * direct.slot_w as usize + direct.src_x;
-            // SAFETY: `direct` was validated and `dst_rect` is in-bounds and disjoint.
-            let streamed = unsafe {
-                copy_pixels_to_frame_with(
-                    kernel,
-                    &scratch[start..],
-                    direct.slot_w as usize,
-                    dst_rect,
-                    frame,
-                )
-            };
+            let start = direct.src_y * slot_w + direct.src_x;
+            let streamed = copy_pixels_to_frame_with(kernel, &scratch[start..], slot_w, dst);
             scratch.clear();
             Ok(streamed)
         },
@@ -1366,7 +1133,7 @@ pub(crate) unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: boo
     tier: arch::Tier,
     ctx: &Step2HitCtx<'_>,
     tile_rects: &[TileRect],
-    frame: FrameRows,
+    frame: DisjointImageMut<'_, MaybeUninit<Vec4u8>>,
     next_job: &AtomicUsize,
     first_err: &Mutex<Option<anyhow::Error>>,
     state: &mut DecompressorWorkerState,
@@ -1393,48 +1160,41 @@ pub(crate) unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: boo
                 h: job.slot_h,
             };
             // SAFETY: `job.l1_idx` is exclusively owned by this promote job.
-            let l1_frame = unsafe {
-                ClientTileCache::prepare_l1_target_uninit(
-                    &ctx.l1_slots,
-                    state.worker_idx,
-                    job.l1_idx,
-                    slot_rect,
-                )
-            };
-            // SAFETY: `l1_frame` has capacity `slot_w * slot_h` and is exclusively owned.
-            let res = unsafe {
-                unfilter_tile::<K, HAS_ALPHA>(
-                    kernel,
-                    tier,
-                    slot_rect,
-                    (0, 0),
-                    false,
-                    &entry.payload,
-                    l1_frame,
-                    state,
-                )
-            };
+            let mut claimed = unsafe { ctx.l1_slots.claim_l1_slot(state.worker_idx, job) };
+            let res = unfilter_tile::<K, HAS_ALPHA>(
+                kernel,
+                tier,
+                slot_rect,
+                false,
+                &entry.payload,
+                claimed.pixels_spare_view_mut(),
+                state,
+            );
             match res {
                 Ok(_) => {
-                    // SAFETY: `unfilter_tile` succeeded, initializing all pixels.
-                    let pixels = unsafe {
-                        ClientTileCache::commit_l1_slot(&ctx.l1_slots, job.l1_idx, slot_rect)
-                    };
+                    // SAFETY: `unfilter_tile` succeeded, initializing all `slot_w * slot_h` pixels.
+                    let pixels = unsafe { claimed.commit() };
                     let start = job.src_y * job.slot_w as usize + job.src_x;
-                    // SAFETY: `job` was validated and `tile_rects` are disjoint.
-                    streamed_any |= unsafe {
-                        copy_pixels_to_frame_with(
-                            kernel,
-                            &pixels[start..],
-                            job.slot_w as usize,
-                            tile_rects[job.tile_idx],
-                            frame,
+                    let rect = tile_rects[job.tile_idx];
+                    // SAFETY: `tile_rects` are validated in-bounds and pairwise disjoint in `frame`.
+                    let dst = unsafe {
+                        frame.tile_mut(
+                            rect.x as usize,
+                            rect.y as usize,
+                            rect.w as usize,
+                            rect.h as usize,
                         )
                     };
+                    streamed_any |= copy_pixels_to_frame_with(
+                        kernel,
+                        &pixels[start..],
+                        job.slot_w as usize,
+                        dst,
+                    );
                 },
                 Err(err) => {
-                    // SAFETY: `job.l1_idx` is exclusively owned by this promote job.
-                    unsafe { ClientTileCache::invalidate_l1_slot(&ctx.l1_slots, job.l1_idx) };
+                    // `claimed` drops here, automatically releasing the L1 slot
+                    // and clearing `occupied`, `w`, and `h`.
                     let mut guard = first_err.lock().unwrap();
                     if guard.is_none() {
                         *guard = Some(err);
@@ -1456,18 +1216,17 @@ pub(crate) unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: boo
                         .payload
                 },
             };
-            // SAFETY: `direct` is validated and `tile_rects[direct.tile_idx]` is disjoint.
-            match unsafe {
-                decode_direct_l2_hit::<K, HAS_ALPHA>(
-                    kernel,
-                    tier,
-                    direct,
-                    payload,
-                    tile_rects[direct.tile_idx],
-                    frame,
-                    state,
+            let rect = tile_rects[direct.tile_idx];
+            // SAFETY: `tile_rects` are validated in-bounds and pairwise disjoint in `frame`.
+            let dst = unsafe {
+                frame.tile_mut(
+                    rect.x as usize,
+                    rect.y as usize,
+                    rect.w as usize,
+                    rect.h as usize,
                 )
-            } {
+            };
+            match decode_direct_l2_hit::<K, HAS_ALPHA>(kernel, tier, direct, payload, dst, state) {
                 Ok(used_stream) => streamed_any |= used_stream,
                 Err(err) => {
                     let mut guard = first_err.lock().unwrap();
@@ -1481,16 +1240,17 @@ pub(crate) unsafe fn resolve_hits_worker_with<K: RowKernel, const HAS_ALPHA: boo
             let hit = ctx.l1_ready_hits[i - n_promote - n_direct];
             // SAFETY: `hit.l1_idx` is occupied and strictly read-only in Step 2.
             let (src, src_stride_px) = unsafe { ctx.l1_slots.hit_src(hit) };
-            // SAFETY: `hit` is validated and `tile_rects` are disjoint.
-            streamed_any |= unsafe {
-                copy_pixels_to_frame_with(
-                    kernel,
-                    src,
-                    src_stride_px,
-                    tile_rects[hit.tile_idx],
-                    frame,
+            let rect = tile_rects[hit.tile_idx];
+            // SAFETY: `tile_rects` are validated in-bounds and pairwise disjoint in `frame`.
+            let dst = unsafe {
+                frame.tile_mut(
+                    rect.x as usize,
+                    rect.y as usize,
+                    rect.w as usize,
+                    rect.h as usize,
                 )
             };
+            streamed_any |= copy_pixels_to_frame_with(kernel, src, src_stride_px, dst);
         }
     }
     if streamed_any {
@@ -1502,7 +1262,7 @@ struct ResolveHitsWorker<'a, const HAS_ALPHA: bool> {
     tier: arch::Tier,
     ctx: &'a Step2HitCtx<'a>,
     tile_rects: &'a [TileRect],
-    frame: FrameRows,
+    frame: DisjointImageMut<'a, MaybeUninit<Vec4u8>>,
     next_job: &'a AtomicUsize,
     first_err: &'a Mutex<Option<anyhow::Error>>,
     state: &'a mut DecompressorWorkerState,
@@ -1546,11 +1306,19 @@ impl SyncFramePuts {
     }
 
     /// # Safety
-    /// Caller must hold exclusive ownership of `tile_idx < self.slots.len()`.
+    /// Caller must hold exclusive ownership of `tile_idx`.
+    ///
+    /// # Panics
+    /// Panics if `tile_idx >= self.slots.len()`.
     #[inline]
     unsafe fn write(&self, tile_idx: usize, fp: FramePut) {
-        // SAFETY: Caller upholds exclusive ownership of `tile_idx`.
-        unsafe { *self.slots[tile_idx].get() = Some(fp) };
+        assert!(
+            tile_idx < self.slots.len(),
+            "SyncFramePuts index {tile_idx} out of bounds for len {}",
+            self.slots.len()
+        );
+        // SAFETY: Bounds checked above; caller upholds exclusive ownership of `tile_idx`.
+        unsafe { self.slots[tile_idx].get().write(Some(fp)) };
     }
 
     fn into_vec(self) -> Vec<Option<FramePut>> {
@@ -1579,7 +1347,7 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
     tier: arch::Tier,
     item: Result<Cow<'a, CompressedTile>>,
     tile_rects: &[TileRect],
-    frame: FrameRows,
+    frame: DisjointImageMut<'_, MaybeUninit<Vec4u8>>,
     claimed: &[AtomicBool],
     cache_ctx: Option<&DecodeCacheCtx>,
     state: &mut DecompressorWorkerState,
@@ -1654,19 +1422,24 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
                     // SAFETY: Caller validated `tile_rects` in-bounds and
                     // pairwise disjoint, and `claimed[idx]` grants exclusive
                     // ownership of `rect`.
-                    unsafe {
-                        unfilter_tile::<K, HAS_ALPHA>(
-                            kernel,
-                            tier,
-                            rect,
-                            (0, 0),
-                            true,
-                            &tile.payload,
-                            frame,
-                            state,
+                    let dst = unsafe {
+                        frame.tile_mut(
+                            rect.x as usize,
+                            rect.y as usize,
+                            rect.w as usize,
+                            rect.h as usize,
                         )
-                        .location(loc!())?
-                    }
+                    };
+                    unfilter_tile::<K, HAS_ALPHA>(
+                        kernel,
+                        tier,
+                        rect,
+                        true,
+                        &tile.payload,
+                        dst,
+                        state,
+                    )
+                    .location(loc!())?
                 };
 
                 let mut owned_payload = tile.into_owned().payload;
@@ -1691,18 +1464,15 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
             }
             // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint, and
             // `claimed[idx]` guarantees exclusive ownership of `rect` for this worker.
-            unsafe {
-                unfilter_tile::<K, HAS_ALPHA>(
-                    kernel,
-                    tier,
-                    rect,
-                    (0, 0),
-                    true,
-                    &tile.payload,
-                    frame,
-                    state,
+            let dst = unsafe {
+                frame.tile_mut(
+                    rect.x as usize,
+                    rect.y as usize,
+                    rect.w as usize,
+                    rect.h as usize,
                 )
-            }
+            };
+            unfilter_tile::<K, HAS_ALPHA>(kernel, tier, rect, true, &tile.payload, dst, state)
         },
     }
 }
@@ -1715,7 +1485,7 @@ pub(crate) unsafe fn unfilter_tiles_worker_with<'a, K: RowKernel, const HAS_ALPH
     kernel: K,
     tier: arch::Tier,
     tile_rects: &[TileRect],
-    frame: FrameRows,
+    frame: DisjointImageMut<'_, MaybeUninit<Vec4u8>>,
     claimed: &[AtomicBool],
     completed: &AtomicUsize,
     first_err: &Mutex<Option<anyhow::Error>>,
@@ -1755,7 +1525,7 @@ pub(crate) unsafe fn unfilter_tiles_worker_with<'a, K: RowKernel, const HAS_ALPH
 struct UnfilterTilesWorker<'a, 'b, const HAS_ALPHA: bool, F> {
     tier: arch::Tier,
     tile_rects: &'b [TileRect],
-    frame: FrameRows,
+    frame: DisjointImageMut<'b, MaybeUninit<Vec4u8>>,
     claimed: &'b [AtomicBool],
     completed: &'b AtomicUsize,
     first_err: &'b Mutex<Option<anyhow::Error>>,
@@ -1897,7 +1667,7 @@ unsafe fn run_step2_hits(
     hit_refs: &[AtomicU32],
     tile_rects: &[TileRect],
     frame_puts: &[Option<FramePut>],
-    frame: FrameRows,
+    frame: DisjointImageMut<'_, MaybeUninit<Vec4u8>>,
     has_alpha: bool,
     hit_count: usize,
 ) -> Result<()> {
@@ -2042,15 +1812,10 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
             }
             let stride_px = output_stride / 4;
             let aos: &mut [Vec4u8] = bytemuck::cast_slice_mut(&mut buf[..output_byte_len]);
-            FrameRows {
-                base: aos.as_mut_ptr().cast(),
-                stride_px,
-            }
+            // SAFETY: Every decode path writes initialized `Vec4u8` pixels only.
+            unsafe { DisjointImageMut::from_slice(aos, stride_px).as_uninit() }
         },
-        None => FrameRows {
-            base: ptr::NonNull::dangling().as_ptr(),
-            stride_px: 0,
-        },
+        None => DisjointImageMut::dangling(),
     };
 
     let n_tiles = tile_rects.len();

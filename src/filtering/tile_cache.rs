@@ -45,6 +45,8 @@ use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::hash::Hasher;
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::slice;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU32;
@@ -55,7 +57,6 @@ use std::sync::atomic::Ordering;
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry as TableEntry;
 
-use crate::filtering::decode::FrameRows;
 use crate::filtering::encode::tile_quadrants;
 use crate::filtering::phase_a::BaseScanEntry;
 use crate::filtering::phase_a::SlotDirty;
@@ -66,6 +67,7 @@ use crate::filtering::tile_hash::TileHash;
 use crate::filtering::tile_hash::TileHashKey;
 use crate::filtering::tile_hash::TileHashResult;
 use crate::filtering::tile_hash::combine_quad_hashes;
+use crate::filtering::view::TileViewMut;
 use crate::prelude::*;
 use crate::serialization::framing::CacheHitRef;
 use crate::serialization::framing::CacheHitRegion;
@@ -254,6 +256,29 @@ impl BuildHasher for TileHashBuildHasher {
     }
 }
 
+/// Exclusively-owned contiguous band slice carved from [`SlotScans`].
+///
+/// Once carved via [`SlotScans::band_mut`], writing individual column entries
+/// in `0..self.len()` is safe without repeated raw `UnsafeCell` dereferences.
+pub(crate) struct SlotScanSlice<'a> {
+    // Safety invariant: the caller of `SlotScans::band_mut` guarantees
+    // exclusive access to every slot in `slots` for the duration of `'a`.
+    slots: &'a [UnsafeCell<TileHashResult>],
+}
+
+impl SlotScanSlice<'_> {
+    /// Writes `scan` into column `col` (`0..self.slots.len()`).
+    ///
+    /// # Panics
+    /// Panics if `col >= self.slots.len()`.
+    #[inline(always)]
+    pub(crate) fn write(&mut self, col: usize, scan: TileHashResult) {
+        // SAFETY: `&mut self` and the contract of `SlotScans::band_mut`
+        // guarantee exclusive access to `self.slots[col]`.
+        unsafe { self.slots[col].get().write(scan) };
+    }
+}
+
 /// Disjoint per-slot hash and scan-metadata output table populated in parallel
 /// during Phase A, carrying the immutable per-connection [`TileHashKey`].
 pub(crate) struct SlotScans {
@@ -281,21 +306,72 @@ impl SlotScans {
         &self.key
     }
 
+    /// Carves an exclusively-owned contiguous band `slot_base..slot_base + len`
+    /// for safe per-column writes.
+    ///
     /// # Safety
-    /// Caller must guarantee exclusive ownership of `slot_idx < self.slots.len()`.
+    /// Caller must guarantee exclusive ownership of all indices in
+    /// `slot_base..slot_base + len` for the lifetime of the returned
+    /// [`SlotScanSlice`].
+    ///
+    /// # Panics
+    /// Panics if `slot_base + len > self.slots.len()`.
     #[inline]
-    pub(crate) unsafe fn write(&self, slot_idx: usize, scan: TileHashResult) {
-        // SAFETY: Caller upholds exclusive ownership of `slot_idx`.
-        unsafe { *self.slots[slot_idx].get() = scan };
+    pub(crate) unsafe fn band_mut(&self, slot_base: usize, len: usize) -> SlotScanSlice<'_> {
+        let end = slot_base.checked_add(len).expect("SlotScans band overflow");
+        assert!(end <= self.slots.len(), "SlotScans band out of bounds");
+        SlotScanSlice {
+            slots: &self.slots[slot_base..end],
+        }
+    }
+
+    /// Returns a read-only slice over a contiguous band `slot_base..slot_base + len`
+    /// that this worker exclusively owns and has already finished populating.
+    ///
+    /// # Safety
+    /// Caller must guarantee no concurrent writer accesses any index in
+    /// `slot_base..slot_base + len` for the duration of the returned slice.
+    ///
+    /// # Panics
+    /// Panics if `slot_base + len > self.slots.len()`.
+    #[inline]
+    pub(crate) unsafe fn band(&self, slot_base: usize, len: usize) -> &[TileHashResult] {
+        let end = slot_base.checked_add(len).expect("SlotScans band overflow");
+        assert!(end <= self.slots.len(), "SlotScans band out of bounds");
+        // SAFETY: Bounds validated above, caller guarantees no concurrent
+        // writes to `slot_base..end`, and `UnsafeCell<TileHashResult>` is
+        // `#[repr(transparent)]` over `TileHashResult`.
+        unsafe {
+            slice::from_raw_parts(
+                self.slots[slot_base..end].as_ptr().cast::<TileHashResult>(),
+                len,
+            )
+        }
     }
 
     /// # Safety
-    /// Caller must guarantee exclusive ownership of `slot_idx < self.slots.len()`
-    /// and that `slot_idx` was already written.
+    /// Caller must guarantee exclusive ownership of `slot_idx`.
+    ///
+    /// # Panics
+    /// Panics if `slot_idx >= self.slots.len()`.
+    #[inline]
+    pub(crate) unsafe fn write(&self, slot_idx: usize, scan: TileHashResult) {
+        assert!(slot_idx < self.slots.len(), "SlotScans index out of bounds");
+        // SAFETY: Bounds checked above; caller upholds exclusive ownership of `slot_idx`.
+        unsafe { self.slots[slot_idx].get().write(scan) };
+    }
+
+    /// # Safety
+    /// Caller must guarantee exclusive ownership of `slot_idx` and that no
+    /// concurrent writer accesses `slot_idx`.
+    ///
+    /// # Panics
+    /// Panics if `slot_idx >= self.slots.len()`.
     #[inline]
     pub(crate) unsafe fn read(&self, slot_idx: usize) -> TileHashResult {
-        // SAFETY: Caller upholds exclusive ownership of `slot_idx`.
-        unsafe { *self.slots[slot_idx].get() }
+        assert!(slot_idx < self.slots.len(), "SlotScans index out of bounds");
+        // SAFETY: Bounds checked above; caller upholds exclusive ownership of `slot_idx`.
+        unsafe { self.slots[slot_idx].get().read() }
     }
 
     /// Returns an immutable view over all populated scans once Phase-A workers
@@ -2650,33 +2726,136 @@ impl L1Entry {
     }
 }
 
-/// Raw pointer handle to [`ClientTileCache::l1_entries`] and its per-worker
+/// Lifetime-tied handle to [`ClientTileCache::l1_entries`] and its per-worker
 /// `256 KiB` recycle shards enabling parallel Step-2 L1 reads (on warm hits)
 /// and L1 writes (on disjoint newly-promoted slots) without creating a
 /// spanning `&[L1Entry]` slice.
-pub(crate) struct SyncL1Slots {
+pub(crate) struct SyncL1Slots<'a> {
+    // Safety invariant: `base` points to `len` initialized `L1Entry` elements
+    // owned by the borrowed `ClientTileCache` for `'a`, and `l1_entries` is
+    // not resized or reallocated while `'a` is active.
     base: *mut L1Entry,
     len: usize,
-    recycled_256k: *const [RecycleShard; RECYCLE_SHARDS],
-    recycled_256k_count: *const AtomicUsize,
+    recycled_256k: &'a [RecycleShard; RECYCLE_SHARDS],
+    recycled_256k_count: &'a AtomicUsize,
+    _marker: PhantomData<&'a mut [L1Entry]>,
 }
 
 // SAFETY: Step 2 partitions `l1_entries` into strictly disjoint read-only
 // (`l1_ready_hits`) and exclusively-owned writable (`l1_promote_jobs`) index
 // sets, `recycled_256k` shards are synchronized by `Mutex`,
-// `recycled_256k_count` is atomic, and `ClientTileCache::l1_entries` is not
-// resized until Step 2's `WorkerPool::execute` joins.
-unsafe impl Send for SyncL1Slots {}
-unsafe impl Sync for SyncL1Slots {}
+// `recycled_256k_count` is atomic, and `'a` prevents `ClientTileCache` from
+// being mutated or dropped until Step 2's `WorkerPool::execute` joins.
+unsafe impl Send for SyncL1Slots<'_> {}
+// SAFETY: Same as `Send`.
+unsafe impl Sync for SyncL1Slots<'_> {}
 
-impl SyncL1Slots {
+/// RAII guard for an exclusively-claimed Step-2 L1 slot undergoing L2->L1
+/// decode.
+///
+/// Created by [`SyncL1Slots::claim_l1_slot`], which clears the entry
+/// (`occupied = false`, `w = 0`, `h = 0`, `pixels.clear()`) and ensures at
+/// least `slot_w * slot_h` pixels of uninitialized backing capacity. Callers
+/// decode directly into [`Self::pixels_spare_view_mut`] and finalize with
+/// [`Self::commit`].
+///
+/// If dropped without calling [`Self::commit`] (for example on an early `?`
+/// decode error or panic unwind), [`Drop`] releases the entry's pixel storage
+/// so uninitialized pixels or stale metadata are never exposed.
+pub(crate) struct ClaimedL1Slot<'a> {
+    // Safety invariant: when `Some(entry)`, `entry.pixels.capacity() >= w * h`,
+    // `entry.pixels.is_empty()`, and `entry` is exclusively owned by this
+    // guard for `'a`.
+    entry: Option<&'a mut L1Entry>,
+    w: u32,
+    h: u32,
+}
+
+impl<'a> ClaimedL1Slot<'a> {
+    /// Returns an exclusively-owned contiguous (`stride == w`) uninitialized
+    /// tile view over the slot's backing storage (`w * h` pixels).
+    #[inline(always)]
+    pub(crate) fn pixels_spare_view_mut(&mut self) -> TileViewMut<'_, MaybeUninit<Vec4u8>> {
+        let entry = self
+            .entry
+            .as_mut()
+            .expect("ClaimedL1Slot accessed after commit");
+        let w = self.w as usize;
+        let h = self.h as usize;
+        let n_px = w * h;
+        TileViewMut::from_contiguous_slice(&mut entry.pixels.spare_capacity_mut()[..n_px], w, h)
+    }
+
+    /// Marks the slot valid after every pixel in `0..w * h` has been
+    /// initialized, returning an immutable slice of the L2-hot pixels for
+    /// immediate non-temporal streaming blit into the frame buffer.
+    ///
+    /// # Safety
+    /// Caller must have initialized all `w * h` pixels via
+    /// [`Self::pixels_spare_view_mut`].
+    #[inline]
+    pub(crate) unsafe fn commit(mut self) -> &'a [Vec4u8] {
+        let entry = self
+            .entry
+            .take()
+            .expect("ClaimedL1Slot::commit called on already-consumed guard");
+        let n_px = self.w as usize * self.h as usize;
+        // SAFETY: `claim_l1_slot` ensured `capacity >= n_px` and cleared
+        // `pixels`, and caller guarantees all `n_px` pixels are initialized.
+        unsafe { entry.pixels.set_len(n_px) };
+        entry.w = self.w;
+        entry.h = self.h;
+        entry.occupied = true;
+        &entry.pixels
+    }
+}
+
+impl Drop for ClaimedL1Slot<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            entry.release_memory();
+        }
+    }
+}
+
+impl SyncL1Slots<'_> {
     /// # Safety
     /// Caller must guarantee `l1_idx < self.len`.
     #[inline]
-    pub(crate) unsafe fn entry_ptr(&self, l1_idx: u32) -> *mut L1Entry {
-        debug_assert!((l1_idx as usize) < self.len);
-        // SAFETY: Caller guarantees `l1_idx < self.len`.
+    unsafe fn entry_ptr(&self, l1_idx: u32) -> *mut L1Entry {
+        assert!((l1_idx as usize) < self.len, "L1 index out of bounds");
+        // SAFETY: Bounds checked above; `base` points to `self.len` entries.
         unsafe { self.base.add(l1_idx as usize) }
+    }
+
+    #[inline(never)]
+    fn pop_recycled_256k(&self, shard_idx: usize) -> Option<Vec<Vec4u8>> {
+        let pop_from = |idx: usize| -> Option<Vec<Vec4u8>> {
+            let mut stack = self.recycled_256k[idx].0.lock().unwrap();
+            let buf = stack.pop()?;
+            self.recycled_256k_count.fetch_sub(1, Ordering::Relaxed);
+            Some(buf)
+        };
+        if let Some(buf) = pop_from(shard_idx) {
+            return Some(buf);
+        }
+        if self.recycled_256k_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        for off in 1..RECYCLE_SHARDS {
+            if let Some(buf) = pop_from((shard_idx + off) & (RECYCLE_SHARDS - 1)) {
+                return Some(buf);
+            }
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn push_recycled_256k(&self, owner_shard: usize, buf: Vec<Vec4u8>) {
+        let mut stack = self.recycled_256k[owner_shard].0.lock().unwrap();
+        stack.push(buf);
+        self.recycled_256k_count.fetch_add(1, Ordering::Release);
     }
 
     /// Returns the source pixel slice starting at `(hit.src_x, hit.src_y)` and
@@ -2695,16 +2874,61 @@ impl SyncL1Slots {
         (&entry.pixels[start..], w)
     }
 
+    /// Claims exclusive ownership of `job.l1_idx` for a Step-2 L2->L1
+    /// promotion, reserving uninitialized backing storage for
+    /// `job.slot_w * job.slot_h` pixels and returning an RAII
+    /// [`ClaimedL1Slot`] guard that auto-invalidates on drop unless
+    /// [`ClaimedL1Slot::commit`] is called.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive ownership of `job.l1_idx < self.len` across
+    /// all concurrent Step-2 workers for the lifetime of the returned guard.
     #[inline]
-    unsafe fn recycled_shards(&self) -> &[RecycleShard; RECYCLE_SHARDS] {
-        // SAFETY: `ClientTileCache` outlives `SyncL1Slots` during Step 2.
-        unsafe { &*self.recycled_256k }
-    }
+    pub(crate) unsafe fn claim_l1_slot(
+        &self,
+        worker_idx: usize,
+        job: L1PromoteJob,
+    ) -> ClaimedL1Slot<'_> {
+        let tw = job.slot_w as usize;
+        let th = job.slot_h as usize;
+        let n_px = tw * th;
+        let shard_idx = worker_idx & (RECYCLE_SHARDS - 1);
 
-    #[inline]
-    unsafe fn recycled_count(&self) -> &AtomicUsize {
-        // SAFETY: `ClientTileCache` outlives `SyncL1Slots` during Step 2.
-        unsafe { &*self.recycled_256k_count }
+        // SAFETY: Caller holds exclusive ownership of `job.l1_idx`.
+        let entry = unsafe { &mut *self.entry_ptr(job.l1_idx) };
+        entry.occupied = false;
+        entry.w = 0;
+        entry.h = 0;
+        entry.pixels.clear();
+
+        if n_px == TILE_PIXELS {
+            if entry.pixels.capacity() < TILE_PIXELS {
+                if self.recycled_256k_count.load(Ordering::Acquire) != 0
+                    && let Some(buf) = self.pop_recycled_256k(shard_idx)
+                {
+                    entry.pixels = buf;
+                } else {
+                    entry.pixels.reserve_exact(TILE_PIXELS);
+                }
+            }
+        } else {
+            if entry.pixels.capacity() == TILE_PIXELS {
+                let owner = entry.owner_shard as usize;
+                let buf = std::mem::take(&mut entry.pixels);
+                self.push_recycled_256k(owner, buf);
+            }
+            if entry.pixels.capacity() < n_px {
+                entry.pixels.reserve_exact(n_px);
+            } else if entry.pixels.capacity() > n_px.saturating_mul(2) {
+                entry.pixels.shrink_to(n_px);
+            }
+        }
+        entry.owner_shard = shard_idx as u8;
+        ClaimedL1Slot {
+            entry: Some(entry),
+            w: job.slot_w,
+            h: job.slot_h,
+        }
     }
 }
 
@@ -3351,135 +3575,6 @@ impl ClientTileCache {
         }
     }
 
-    #[inline(never)]
-    unsafe fn pop_recycled_256k(slots: &SyncL1Slots, shard_idx: usize) -> Option<Vec<Vec4u8>> {
-        // SAFETY: `ClientTileCache` outlives `SyncL1Slots` during Step 2.
-        let count = unsafe { slots.recycled_count() };
-        // SAFETY: `ClientTileCache` outlives `SyncL1Slots` during Step 2.
-        let shards = unsafe { slots.recycled_shards() };
-        let pop_from = |idx: usize| -> Option<Vec<Vec4u8>> {
-            let mut stack = shards[idx].0.lock().unwrap();
-            let buf = stack.pop()?;
-            count.fetch_sub(1, Ordering::Relaxed);
-            Some(buf)
-        };
-        if let Some(buf) = pop_from(shard_idx) {
-            return Some(buf);
-        }
-        if count.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        for off in 1..RECYCLE_SHARDS {
-            if let Some(buf) = pop_from((shard_idx + off) & (RECYCLE_SHARDS - 1)) {
-                return Some(buf);
-            }
-        }
-        None
-    }
-
-    #[inline(never)]
-    unsafe fn push_recycled_256k(slots: &SyncL1Slots, owner_shard: usize, buf: Vec<Vec4u8>) {
-        // SAFETY: `ClientTileCache` outlives `SyncL1Slots` during Step 2.
-        let shards = unsafe { slots.recycled_shards() };
-        // SAFETY: `ClientTileCache` outlives `SyncL1Slots` during Step 2.
-        let count = unsafe { slots.recycled_count() };
-        let mut stack = shards[owner_shard].0.lock().unwrap();
-        stack.push(buf);
-        count.fetch_add(1, Ordering::Release);
-    }
-
-    /// Reserves uninitialized backing storage for `rect.w * rect.h` pixels in
-    /// `l1_entries[l1_idx]` for a Step-2 L2->L1 promotion and returns a tightly
-    /// packed [`FrameRows`] (`stride_px = rect.w`).
-    ///
-    /// # Safety
-    /// Caller must hold exclusive ownership of `l1_idx < slots.len` and drop
-    /// the returned [`FrameRows`] before calling [`Self::commit_l1_slot`] or
-    /// [`Self::invalidate_l1_slot`].
-    #[inline]
-    pub(crate) unsafe fn prepare_l1_target_uninit(
-        slots: &SyncL1Slots,
-        worker_idx: usize,
-        l1_idx: u32,
-        rect: TileRect,
-    ) -> FrameRows {
-        let tw = rect.w as usize;
-        let th = rect.h as usize;
-        let n_px = tw * th;
-        let shard_idx = worker_idx & (RECYCLE_SHARDS - 1);
-
-        // SAFETY: Caller holds exclusive ownership of `l1_idx`.
-        let entry = unsafe { &mut *slots.entry_ptr(l1_idx) };
-        entry.occupied = false;
-        entry.pixels.clear();
-
-        if n_px == TILE_PIXELS {
-            if entry.pixels.capacity() < TILE_PIXELS {
-                // SAFETY: `ClientTileCache` outlives `SyncL1Slots` during Step 2.
-                if unsafe { slots.recycled_count() }.load(Ordering::Acquire) != 0
-                    && let Some(buf) = unsafe { Self::pop_recycled_256k(slots, shard_idx) }
-                {
-                    entry.pixels = buf;
-                } else {
-                    entry.pixels.reserve_exact(TILE_PIXELS);
-                }
-            }
-        } else {
-            if entry.pixels.capacity() == TILE_PIXELS {
-                let owner = entry.owner_shard as usize;
-                let buf = std::mem::take(&mut entry.pixels);
-                // SAFETY: `ClientTileCache` outlives `SyncL1Slots` during Step 2.
-                unsafe { Self::push_recycled_256k(slots, owner, buf) };
-            }
-            if entry.pixels.capacity() < n_px {
-                entry.pixels.reserve_exact(n_px);
-            } else if entry.pixels.capacity() > n_px.saturating_mul(2) {
-                entry.pixels.shrink_to(n_px);
-            }
-        }
-        entry.owner_shard = shard_idx as u8;
-        FrameRows {
-            base: entry.pixels.as_mut_ptr().cast(),
-            stride_px: tw,
-        }
-    }
-
-    /// Finalizes `l1_entries[l1_idx]` after every pixel in `0..rect.w * rect.h`
-    /// has been initialized, returning an immutable slice of the L2-hot pixels
-    /// for immediate non-temporal streaming blit into `wl_shm`.
-    ///
-    /// # Safety
-    /// Caller must hold exclusive ownership of `l1_idx < slots.len` and have
-    /// initialized all `rect.w * rect.h` pixels in `entry.pixels`.
-    #[inline]
-    pub(crate) unsafe fn commit_l1_slot(
-        slots: &SyncL1Slots,
-        l1_idx: u32,
-        rect: TileRect,
-    ) -> &[Vec4u8] {
-        let n_px = rect.w as usize * rect.h as usize;
-        // SAFETY: Caller holds exclusive ownership of `l1_idx` and initialized
-        // all `n_px` pixels.
-        let entry = unsafe { &mut *slots.entry_ptr(l1_idx) };
-        unsafe { entry.pixels.set_len(n_px) };
-        entry.w = rect.w;
-        entry.h = rect.h;
-        entry.occupied = true;
-        &entry.pixels
-    }
-
-    /// Releases `l1_entries[l1_idx]` after a failed L2->L1 decode so no stale
-    /// pixels survive.
-    ///
-    /// # Safety
-    /// Caller must hold exclusive ownership of `l1_idx < slots.len`.
-    #[inline]
-    pub(crate) unsafe fn invalidate_l1_slot(slots: &SyncL1Slots, l1_idx: u32) {
-        // SAFETY: Caller holds exclusive ownership of `l1_idx`.
-        let entry = unsafe { &mut *slots.entry_ptr(l1_idx) };
-        entry.release_memory();
-    }
-
     /// Installs temporary [`L2Slot::PendingPut`] markers for every `FramePut`.
     /// Returns the list of installed `slot_id`s (to be cleared via
     /// [`Self::clear_pending_puts`] on both normal completion and error paths).
@@ -3721,12 +3816,13 @@ impl ClientTileCache {
     /// Returns disjoint references to `(SyncL1Slots, &[L2Slot])` for parallel
     /// Step-2 workers without aliasing `l1_entries` and `l2_slots`.
     #[inline]
-    pub(crate) fn step2_views(&mut self) -> (SyncL1Slots, &[L2Slot]) {
+    pub(crate) fn step2_views(&mut self) -> (SyncL1Slots<'_>, &[L2Slot]) {
         let sync_l1 = SyncL1Slots {
             base: self.l1_entries.as_mut_ptr(),
             len: self.l1_entries.len(),
-            recycled_256k: &raw const *self.recycled_256k,
-            recycled_256k_count: &raw const self.recycled_256k_count,
+            recycled_256k: &self.recycled_256k,
+            recycled_256k_count: &self.recycled_256k_count,
+            _marker: PhantomData,
         };
         (sync_l1, &self.l2_slots)
     }
@@ -3746,7 +3842,7 @@ impl ClientTileCache {
                 }
             } else {
                 // Roll back reserved L1 entry after a Step-2 decode error.
-                // `invalidate_l1_slot` zeroes `entry.{w, h}`, so compute the
+                // `ClaimedL1Slot::drop` zeroes `entry.{w, h}`, so compute the
                 // reserved byte count from `job.{slot_w, slot_h}`.
                 let bytes = job.slot_w as usize * job.slot_h as usize * 4;
                 self.l1_lru_unlink(job.l1_idx);
