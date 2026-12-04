@@ -179,8 +179,7 @@ impl CompositorHandler for MiniServer {
 
 impl OutputHandler for MiniServer {}
 
-smithay::delegate_compositor!(MiniServer);
-smithay::delegate_output!(MiniServer);
+smithay::delegate_dispatch2!(MiniServer);
 
 #[derive(Debug, Default)]
 struct ObservedOutput {
@@ -516,7 +515,7 @@ fn test_surface_destruction_hook_removes_entry_wire() {
         fn commit(&mut self, _surface: &ServerWlSurface) {}
     }
 
-    smithay::delegate_compositor!(HookServer);
+    smithay::delegate_dispatch2!(HookServer);
 
     let mut display: Display<HookServer> = Display::new().unwrap();
     let mut dh = display.handle();

@@ -33,6 +33,7 @@ use smithay::wayland::compositor::CompositorClientState;
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::shm::ShmHandler;
 use smithay::wayland::shm::ShmState;
+pub use surface::CommitOutcome;
 pub(crate) use surface::EncodeBufferOutcome;
 pub(crate) use surface::ScanDamage;
 pub use surface::commit;
@@ -118,5 +119,4 @@ impl WprsServerState {
 
 impl OutputHandler for WprsServerState {}
 
-smithay::delegate_shm!(WprsServerState);
-smithay::delegate_output!(WprsServerState);
+smithay::delegate_dispatch2!(WprsServerState);

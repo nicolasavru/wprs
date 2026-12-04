@@ -26,6 +26,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use smithay::backend::input::ButtonState;
+use smithay::backend::input::InputTime;
 use smithay::input::Seat;
 use smithay::input::SeatHandler;
 use smithay::input::pointer::AxisFrame;
@@ -682,7 +683,7 @@ impl PointerGrab<WprsServerState> for InternalDndGrab {
             } else {
                 data.data_device_state
                     .for_client_devices(&surface.id(), |device| {
-                        device.motion(event.time, x, y);
+                        device.motion(event.time.millis(), x, y);
                     });
             }
         }
@@ -1008,7 +1009,7 @@ impl WprsServerState {
             self.data_device_state.proxy_dnd_grab_active = false;
             return;
         };
-        let time = self.start_time.elapsed().as_millis() as u32;
+        let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
         for button in pressed_buttons {
             pointer.button(
                 self,

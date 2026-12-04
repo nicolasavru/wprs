@@ -118,6 +118,8 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
 
     // 3. `attach(buffer)` -> `attach(NULL)` unmap -> bufferless remap commit
     // must NOT be deduplicated away.
+    // Deliver and ack the initial configure before attaching a buffer per xdg-shell.
+    h.configure_toplevel(surface_id);
     let shm_path = std::env::temp_dir().join(format!(
         "wprs_shm_test_{}_{}.bin",
         std::process::id(),
@@ -1107,7 +1109,6 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
             .unwrap()
             .current_server_state()
             .fullscreen_output
-            .clone()
     });
     assert_eq!(
         configured_fs_out
@@ -1133,7 +1134,6 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
             .unwrap()
             .current_server_state()
             .fullscreen_output
-            .clone()
     });
     assert!(cleared_fs_out.is_none());
 
@@ -1175,4 +1175,86 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
             ..
         }) if *surface == sid
     )));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_xdg_decoration_v2_destroy_commits_switch_to_csd_wire() {
+    let mut h = WaylandTestHarness::new(true);
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let xdg_wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+    let dec_mgr = h.client_data.xdg_decoration_manager.clone().unwrap();
+
+    let surface = compositor.create_surface(&h.qh, ());
+    let xdg_surf = xdg_wm_base.get_xdg_surface(&surface, &h.qh, ());
+    let toplevel = xdg_surf.get_toplevel(&h.qh, ());
+    let dec = dec_mgr.get_toplevel_decoration(&toplevel, &h.qh, ());
+    dec.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    surface.commit();
+    h.roundtrip();
+    let surface_id = h.server_surface_id(&surface);
+    h.configure_toplevel(surface_id);
+    h.drain_requests();
+
+    // Destroying `zxdg_toplevel_decoration_v1` is double-buffered in v2 and
+    // must not emit a premature commit before `wl_surface.commit()`.
+    dec.destroy();
+    h.roundtrip();
+    assert!(
+        h.drain_requests().is_empty(),
+        "destroying xdg_toplevel_decoration must wait for wl_surface.commit()"
+    );
+
+    // Committing applies the destruction and forwards a single atomic `Commit`
+    // switching the host window back to CSD (`DecorationMode::Client`).
+    surface.commit();
+    h.roundtrip();
+    let commit_reqs: Vec<_> = h
+        .drain_requests()
+        .into_iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Request::Surface(SurfaceRequest {
+                    surface,
+                    payload: SurfaceRequestPayload::Commit(_),
+                    ..
+                }) if *surface == surface_id
+            )
+        })
+        .collect();
+    assert_eq!(
+        commit_reqs.len(),
+        1,
+        "expected exactly one atomic commit on decoration destroy, got {commit_reqs:?}"
+    );
+    assert!(matches!(
+        &commit_reqs[0],
+        Request::Surface(SurfaceRequest {
+            payload: SurfaceRequestPayload::Commit(st),
+            ..
+        }) if matches!(
+            &st.role,
+            Some(Role::XdgToplevel(tl)) if tl.decoration_mode == Some(DecorationMode::Client)
+        )
+    ));
+
+    // Recreating a decoration object after committed destroy works cleanly and
+    // emits its initial `zxdg_toplevel_decoration_v1.configure`.
+    h.client_data.configures.clear();
+    let _dec2 = dec_mgr.get_toplevel_decoration(&toplevel, &h.qh, ());
+    h.roundtrip();
+    assert_eq!(
+        h.client_data.configures,
+        vec![
+            ClientConfigureEvent::Decoration(zxdg_toplevel_decoration_v1::Mode::ClientSide),
+            ClientConfigureEvent::Toplevel {
+                width: 0,
+                height: 0,
+                maximized: false,
+                activated: false,
+            },
+            ClientConfigureEvent::SurfaceConfigure,
+        ]
+    );
 }

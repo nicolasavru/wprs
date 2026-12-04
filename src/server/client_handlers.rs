@@ -24,6 +24,7 @@ use std::time::Instant;
 use nix::fcntl::OFlag;
 use nix::unistd;
 use smithay::backend::input::ButtonState;
+use smithay::backend::input::InputTime;
 use smithay::backend::input::KeyState as SmithayKeyState;
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::input::keyboard::FilterResult;
@@ -660,7 +661,7 @@ impl WprsServerState {
                 },
             };
 
-            let time = self.start_time.elapsed().as_millis() as u32;
+            let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
 
             match event.kind {
                 PointerEventKind::Enter { serial } => {
@@ -845,7 +846,7 @@ impl WprsServerState {
             .checked_add(8)
             .context(loc!(), "keycode overflow")?
             .into();
-        let time = self.start_time.elapsed().as_millis() as u32;
+        let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
         keyboard.input::<(), _>(self, x11_keycode, state, serial, time, filter);
         Ok(())
     }
@@ -878,8 +879,8 @@ impl WprsServerState {
                 self.send_key_input(keycode, SmithayKeyState::Released, serial)?;
             },
             KeyState::Repeated => {
-                // Map repeated to released + pressed since Smithay 0.7
-                // keystates do not support repetition.
+                // Map repeated to released + pressed since Smithay keystates
+                // do not support repetition.
                 if self.session_ref().pressed_keys.contains(&keycode) {
                     self.send_key_input(keycode, SmithayKeyState::Released, serial)?;
                 }
@@ -917,16 +918,10 @@ impl WprsServerState {
         self.release_pressed_keys(pressed_keys)
             .log_and_ignore(loc!());
         let seat = self.seat.clone();
-        compositor_utils::sync_keyboard_modifiers(
-            &seat,
-            self,
-            RawModifiers::default(),
-            0,
-            SERIAL_COUNTER.next_serial(),
-        );
+        compositor_utils::sync_keyboard_modifiers(&seat, self, RawModifiers::default(), 0);
 
         if let Some(pointer) = self.seat.get_pointer() {
-            let time = self.start_time.elapsed().as_millis() as u32;
+            let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
             for button in pressed_buttons {
                 pointer.button(
                     self,
@@ -1045,19 +1040,12 @@ impl WprsServerState {
                 .set_keymap_from_string(self, keymap)
                 .location(loc!())?,
             KeyboardEvent::Modifiers {
-                serial,
+                serial: _,
                 raw_modifiers,
                 layout_index,
             } => {
-                let serial = self.session_mut().serial_map.insert(serial);
                 let seat = self.seat.clone();
-                compositor_utils::sync_keyboard_modifiers(
-                    &seat,
-                    self,
-                    raw_modifiers,
-                    layout_index,
-                    serial,
-                );
+                compositor_utils::sync_keyboard_modifiers(&seat, self, raw_modifiers, layout_index);
             },
         }
 
@@ -1257,6 +1245,7 @@ impl WprsServerState {
                                 subpixel: output.subpixel.into(),
                                 make: output.make.clone(),
                                 model: output.model.clone(),
+                                serial_number: String::new(),
                             },
                         );
                         compositor_utils::update_output(&mut new_output, output);

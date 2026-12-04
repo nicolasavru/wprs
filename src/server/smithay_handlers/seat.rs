@@ -21,6 +21,7 @@ use smithay::input::SeatHandler;
 use smithay::input::SeatState;
 use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::selection::SelectionSource;
 use smithay::wayland::selection::SelectionTarget;
@@ -52,6 +53,8 @@ impl SeatHandler for WprsServerState {
         self.send_cursor_status(&image);
     }
 }
+
+impl PointerConstraintsHandler for WprsServerState {}
 
 impl SelectionHandler for WprsServerState {
     type SelectionUserData = ();
@@ -96,10 +99,7 @@ impl SelectionHandler for WprsServerState {
 }
 
 impl PrimarySelectionHandler for WprsServerState {
-    fn primary_selection_state(&self) -> &PrimarySelectionState {
-        &self.primary_selection_state
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.primary_selection_state
     }
 }
-
-smithay::delegate_seat!(WprsServerState);
-smithay::delegate_primary_selection!(WprsServerState);

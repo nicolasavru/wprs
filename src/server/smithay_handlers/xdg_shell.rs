@@ -669,6 +669,27 @@ impl XdgDecorationHandler for WprsServerState {
             self.send_post_commit_decoration_configure(&toplevel);
         }
     }
+
+    #[instrument(skip(self), level = "debug")]
+    fn decoration_destroyed(&mut self, toplevel: ToplevelSurface) {
+        // Called in Smithay's post-commit hook right before
+        // `CompositorHandler::commit`; record the switch back to CSD on the
+        // tracked state so the immediately following commit forwards it
+        // atomically without emitting a duplicate bufferless commit.
+        compositor::with_states(toplevel.wl_surface(), |surface_data| {
+            let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
+                return;
+            };
+            let tracked = &mut locked_state.0.lock().unwrap();
+            let Some(Role::XdgToplevel(toplevel_state)) = &mut tracked.state.role else {
+                return;
+            };
+            if toplevel_state.decoration_mode != Some(DecorationMode::Client) {
+                toplevel_state.decoration_mode = Some(DecorationMode::Client);
+                tracked.dirty = true;
+            }
+        });
+    }
 }
 
 impl KdeDecorationHandler for WprsServerState {
@@ -702,7 +723,3 @@ impl KdeDecorationHandler for WprsServerState {
         self.set_decoration_mode(surface, None);
     }
 }
-
-smithay::delegate_xdg_shell!(WprsServerState);
-smithay::delegate_xdg_decoration!(WprsServerState);
-smithay::delegate_kde_decoration!(WprsServerState);

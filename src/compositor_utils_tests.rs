@@ -498,8 +498,7 @@ mod sigbus_tests {
         }
     }
 
-    smithay::delegate_compositor!(ShmTestServer);
-    smithay::delegate_shm!(ShmTestServer);
+    smithay::delegate_dispatch2!(ShmTestServer);
 
     #[derive(Default)]
     struct ShmTestClient {
@@ -1040,7 +1039,7 @@ mod sigbus_tests {
 fn test_build_axis_frame() {
     // `wl_pointer` v8+ vertical wheel scroll (`value120 = 120`, `discrete = 0`).
     let wheel_frame = build_axis_frame(
-        42,
+        InputTime::from_millis(42),
         AxisScroll::default(),
         SctkAxisScroll {
             absolute: 15.0,
@@ -1052,7 +1051,7 @@ fn test_build_axis_frame() {
         .into(),
         Some(AxisSource::Wheel),
     );
-    assert_eq!(wheel_frame.time, 42);
+    assert_eq!(wheel_frame.time, InputTime::from_millis(42));
     assert_eq!(wheel_frame.source, Some(SmithayAxisSource::Wheel));
     assert_eq!(wheel_frame.axis, (0.0, 15.0));
     assert_eq!(wheel_frame.v120, Some((0, 120)));
@@ -1067,7 +1066,7 @@ fn test_build_axis_frame() {
 
     // High-resolution two-axis scroll combined with legacy v5-v7 `discrete`.
     let mixed_frame = build_axis_frame(
-        99,
+        InputTime::from_millis(99),
         SctkAxisScroll {
             absolute: -7.5,
             discrete: 0,
@@ -1092,7 +1091,7 @@ fn test_build_axis_frame() {
 
     // Continuous touchpad scroll leaves `v120 == None`.
     let touchpad_frame = build_axis_frame(
-        123,
+        InputTime::from_millis(123),
         AxisScroll {
             absolute: 3.5,
             v120: 0,
@@ -1121,7 +1120,7 @@ fn test_build_axis_frame() {
 
     // `source: None` with asymmetric `stop` flags and zero deltas.
     let stop_h = build_axis_frame(
-        456,
+        InputTime::from_millis(456),
         AxisScroll {
             stop: true,
             ..AxisScroll::default()
@@ -1129,14 +1128,14 @@ fn test_build_axis_frame() {
         AxisScroll::default(),
         None,
     );
-    assert_eq!(stop_h.time, 456);
+    assert_eq!(stop_h.time, InputTime::from_millis(456));
     assert_eq!(stop_h.source, None);
     assert_eq!(stop_h.axis, (0.0, 0.0));
     assert_eq!(stop_h.v120, None);
     assert_eq!(stop_h.stop, (true, false));
 
     let stop_v = build_axis_frame(
-        789,
+        InputTime::from_millis(789),
         AxisScroll::default(),
         AxisScroll {
             stop: true,
@@ -1144,7 +1143,7 @@ fn test_build_axis_frame() {
         },
         Some(AxisSource::Continuous),
     );
-    assert_eq!(stop_v.time, 789);
+    assert_eq!(stop_v.time, InputTime::from_millis(789));
     assert_eq!(stop_v.source, Some(SmithayAxisSource::Continuous));
     assert_eq!(stop_v.axis, (0.0, 0.0));
     assert_eq!(stop_v.v120, None);
@@ -1194,6 +1193,7 @@ fn test_update_output_logical_position_and_fractional_scale() {
             subpixel: Subpixel::None,
             make: "TestMake".to_string(),
             model: "TestModel".to_string(),
+            serial_number: String::new(),
         },
     );
 

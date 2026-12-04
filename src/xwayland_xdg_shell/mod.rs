@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use bimap::BiMap;
 use calloop::RegistrationToken;
+use smithay::backend::input::InputTime;
 use smithay::backend::input::KeyState as SmithayKeyState;
 use smithay::input::keyboard::FilterResult;
 use smithay::input::keyboard::KeysymHandle;
@@ -106,13 +107,17 @@ pub(crate) fn classify_wayland_window_type(
     });
 
     match resolved_type {
-        WmWindowType::DropdownMenu
+        WmWindowType::Combo
+        | WmWindowType::Dnd
+        | WmWindowType::DropdownMenu
         | WmWindowType::Menu
         | WmWindowType::Notification
         | WmWindowType::PopupMenu
         | WmWindowType::Toolbar
         | WmWindowType::Tooltip => WaylandWindowType::Popup,
-        WmWindowType::Dialog
+        WmWindowType::Desktop
+        | WmWindowType::Dialog
+        | WmWindowType::Dock
         | WmWindowType::Normal
         | WmWindowType::Splash
         | WmWindowType::Utility => {
@@ -516,7 +521,8 @@ impl WprsState {
             .checked_add(8)
             .context(loc!(), "keycode overflow")?
             .into();
-        let time = self.compositor_state.start_time.elapsed().as_millis() as u32;
+        let time =
+            InputTime::from_millis(self.compositor_state.start_time.elapsed().as_millis() as u32);
         match state {
             KeyState::Pressed => {
                 if !self.compositor_state.pressed_keys.insert(keycode) {
@@ -545,8 +551,8 @@ impl WprsState {
                 );
             },
             KeyState::Repeated => {
-                // Map repeated to released + pressed
-                // Smithay 0.7 keystates don't support repetition
+                // Map repeated to released + pressed since Smithay keystates
+                // don't support repetition.
                 if self.compositor_state.pressed_keys.contains(&keycode) {
                     keyboard.input::<(), _>(
                         self,

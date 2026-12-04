@@ -434,12 +434,12 @@ fn test_xdg_decoration_move_resize_and_selection_wire() {
     use smithay::wayland::compositor::CompositorClientState;
     use smithay::wayland::compositor::CompositorHandler as ServerCompositorHandler;
     use smithay::wayland::compositor::CompositorState as ServerCompositorState;
+    use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
     use smithay::wayland::selection::SelectionHandler as ServerSelectionHandler;
     use smithay::wayland::selection::SelectionSource;
-    use smithay::wayland::selection::data_device::ClientDndGrabHandler;
     use smithay::wayland::selection::data_device::DataDeviceHandler as ServerDataDeviceHandler;
     use smithay::wayland::selection::data_device::DataDeviceState as ServerDataDeviceState;
-    use smithay::wayland::selection::data_device::ServerDndGrabHandler;
+    use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
     use smithay::wayland::selection::primary_selection::PrimarySelectionHandler as ServerPrimarySelectionHandler;
     use smithay::wayland::selection::primary_selection::PrimarySelectionState as ServerPrimarySelectionState;
     use smithay::wayland::shell::xdg::PopupSurface;
@@ -552,6 +552,7 @@ fn test_xdg_decoration_move_resize_and_selection_wire() {
         fn unset_mode(&mut self, _toplevel: ToplevelSurface) {
             self.deco_requests.push(None);
         }
+        fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
     }
 
     impl ServerSeatHandler for TestHostServer {
@@ -562,6 +563,8 @@ fn test_xdg_decoration_move_resize_and_selection_wire() {
             &mut self.seat_state
         }
     }
+
+    impl PointerConstraintsHandler for TestHostServer {}
 
     impl ServerSelectionHandler for TestHostServer {
         type SelectionUserData = ();
@@ -585,25 +588,19 @@ fn test_xdg_decoration_move_resize_and_selection_wire() {
     }
 
     impl ServerDataDeviceHandler for TestHostServer {
-        fn data_device_state(&self) -> &ServerDataDeviceState {
-            &self.data_device_state
+        fn data_device_state(&mut self) -> &mut ServerDataDeviceState {
+            &mut self.data_device_state
         }
     }
-    impl ClientDndGrabHandler for TestHostServer {}
-    impl ServerDndGrabHandler for TestHostServer {}
+    impl WaylandDndGrabHandler for TestHostServer {}
 
     impl ServerPrimarySelectionHandler for TestHostServer {
-        fn primary_selection_state(&self) -> &ServerPrimarySelectionState {
-            &self.primary_selection_state
+        fn primary_selection_state(&mut self) -> &mut ServerPrimarySelectionState {
+            &mut self.primary_selection_state
         }
     }
 
-    smithay::delegate_compositor!(TestHostServer);
-    smithay::delegate_xdg_shell!(TestHostServer);
-    smithay::delegate_xdg_decoration!(TestHostServer);
-    smithay::delegate_seat!(TestHostServer);
-    smithay::delegate_data_device!(TestHostServer);
-    smithay::delegate_primary_selection!(TestHostServer);
+    smithay::delegate_dispatch2!(TestHostServer);
 
     struct TestClient {
         registry_state: RegistryState,

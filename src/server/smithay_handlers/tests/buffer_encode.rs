@@ -809,6 +809,7 @@ fn test_wprsd_pointer_translation_hint_consumed_and_2d_copy_rect_wire() {
     surface.commit();
     h.roundtrip();
     let sid = h.server_surface_id(&surface);
+    h.configure_toplevel(sid);
     h.drain_messages();
 
     let width = 1024usize;

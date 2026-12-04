@@ -64,6 +64,8 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::xdg_shell::ToplevelConfigure;
+use crate::serialization::xdg_shell::ToplevelEvent;
 use crate::server::WprsServerState;
 use crate::server::smithay_handlers::ClientState;
 
@@ -163,7 +165,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                     state.xdg_decoration_manager =
                         Some(registry.bind::<ZxdgDecorationManagerV1, _, _>(
                             name,
-                            version.min(1),
+                            version.min(2),
                             qh,
                             (),
                         ));
@@ -790,6 +792,20 @@ impl WaylandTestHarness {
                 SendType::RawBuffer(_) => None,
             })
             .collect()
+    }
+
+    pub(super) fn configure_toplevel(&mut self, surface_id: WlSurfaceId) {
+        let conn_id = self
+            .conn_id
+            .expect("configure_toplevel requires a connected wprsc");
+        let configure = smithay_client_toolkit::shell::xdg::window::WindowConfigure::default();
+        self.state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+                ToplevelConfigure::from_smithay(&surface_id, configure),
+            ))),
+        );
+        self.roundtrip();
     }
 
     pub(super) fn server_surface_id(&self, surface: &ClientWlSurface) -> WlSurfaceId {

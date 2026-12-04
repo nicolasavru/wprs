@@ -492,6 +492,12 @@ pub fn set_viewport_state(viewport_state: &ViewportCachedState, surface_state: &
     surface_state.viewport_state = Some(viewport_state.into());
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct CommitOutcome {
+    pub sent: bool,
+    pub unmapped_xdg_surface: bool,
+}
+
 #[instrument(skip(state), level = "debug")]
 pub fn commit_impl(
     surface: &WlSurface,
@@ -501,7 +507,7 @@ pub fn commit_impl(
     parent_id: Option<WlSurfaceId>,
     surface_order: Vec<SubsurfacePosition>,
     children_dirty: bool,
-) -> Result<bool> {
+) -> Result<CommitOutcome> {
     let tracked = &mut surface_data
         .data_map
         .get::<LockedSurfaceState>()
@@ -567,6 +573,7 @@ pub fn commit_impl(
     }
 
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
+    let had_buffer_before = tracked.state.buffer.is_some();
     let mut damage_to_send = None;
     let mut buffer_to_send = None;
 
@@ -644,7 +651,10 @@ pub fn commit_impl(
                 tracked.dirty = true;
                 state.session_mut().frame_backpressure.defer(surface_id);
                 state.hold_frame_callbacks(surface, surface_id, frame_callbacks, frame_ready_at);
-                return Ok(false);
+                return Ok(CommitOutcome {
+                    sent: false,
+                    unmapped_xdg_surface: false,
+                });
             } else {
                 state.schedule_or_fire_frame_callbacks(
                     surface.clone(),
@@ -734,7 +744,10 @@ pub fn commit_impl(
                 tracked.has_committed = true;
                 tracked.dirty = true;
                 state.hold_frame_callbacks(surface, surface_id, frame_callbacks, frame_ready_at);
-                return Ok(false);
+                return Ok(CommitOutcome {
+                    sent: false,
+                    unmapped_xdg_surface: false,
+                });
             }
             state.schedule_or_fire_frame_callbacks(
                 surface.clone(),
@@ -745,7 +758,8 @@ pub fn commit_impl(
         },
     }
 
-    let unmapped_xdg_surface = matches!(buffer_to_send, Some(BufferAssignment::Removed))
+    let unmapped_xdg_surface = had_buffer_before
+        && matches!(buffer_to_send, Some(BufferAssignment::Removed))
         && matches!(
             tracked.state.role,
             Some(Role::XdgToplevel(_) | Role::XdgPopup(_))
@@ -759,7 +773,10 @@ pub fn commit_impl(
         if unmapped_xdg_surface {
             tracked.dirty = true;
         }
-        return Ok(false);
+        return Ok(CommitOutcome {
+            sent: false,
+            unmapped_xdg_surface,
+        });
     };
 
     let mut surface_state_to_send = tracked.state.clone_without_buffer();
@@ -771,7 +788,10 @@ pub fn commit_impl(
         && surface_state_to_send == prev_without_buffer
         && !children_dirty
     {
-        return Ok(false);
+        return Ok(CommitOutcome {
+            sent: false,
+            unmapped_xdg_surface,
+        });
     }
 
     surface_state_to_send.damage = damage_to_send;
@@ -793,7 +813,10 @@ pub fn commit_impl(
     // Keep `dirty = true` after an `xdg_shell` unmap (`attach(NULL)`) so the
     // subsequent bufferless remap commit is not deduplicated away.
     tracked.dirty = unmapped_xdg_surface;
-    Ok(true)
+    Ok(CommitOutcome {
+        sent: true,
+        unmapped_xdg_surface,
+    })
 }
 
 #[instrument(skip_all, level = "debug")]
@@ -849,8 +872,8 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
             })
             .location(loc!())
         });
-    let sent = match res {
-        Ok(sent) => sent,
+    let outcome = match res {
+        Ok(outcome) => outcome,
         Err(err) => {
             // Restore drained descendant marks so an errored parent commit does
             // not leave already-applied sync children unflushed.
@@ -864,7 +887,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     };
     if let Some(session) = state.session.as_mut() {
         if sync {
-            if sent {
+            if outcome.sent {
                 session.mark_dirty_sync(surface_id);
             }
         } else {
@@ -889,8 +912,11 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     }
     // When no `wprsc` is connected to supply a host configure, answer the
     // initial (or post-unmap remap) xdg-shell commit directly so applications
-    // receive their initial configure instead of blocking indefinitely.
-    if !state.is_connected() {
+    // receive their initial configure instead of blocking indefinitely. Skip
+    // the unmap (`attach(NULL)`) commit itself: Smithay resets
+    // `initial_configure_sent` in its pre-commit hook on unmap, and the fresh
+    // configure belongs on the subsequent bufferless remap commit.
+    if !state.is_connected() && !outcome.unmapped_xdg_surface {
         if let Some(toplevel) = state
             .xdg_shell_state
             .toplevel_surfaces()
@@ -928,6 +954,3 @@ impl CompositorHandler for WprsServerState {
         commit(surface, self).log_and_ignore(loc!());
     }
 }
-
-smithay::delegate_compositor!(WprsServerState);
-smithay::delegate_viewporter!(WprsServerState);

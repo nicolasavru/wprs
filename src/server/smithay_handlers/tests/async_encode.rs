@@ -662,6 +662,7 @@ fn test_wprsd_async_encode_mid_flight_invalidations_config_and_reconnect_lockste
     sc.commit();
     h.roundtrip();
     let sid_c = h.server_surface_id(&sc);
+    h.configure_toplevel(sid_c);
     h.drain_messages();
 
     for (i, b) in pxc.iter_mut().enumerate() {

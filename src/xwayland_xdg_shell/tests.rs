@@ -38,6 +38,8 @@ fn test_classify_wayland_window_type() {
 
     // EWMH popup types also always map to Popup even when non-OR + transient.
     for window_type in [
+        WmWindowType::Combo,
+        WmWindowType::Dnd,
         WmWindowType::DropdownMenu,
         WmWindowType::Menu,
         WmWindowType::Notification,
@@ -54,14 +56,16 @@ fn test_classify_wayland_window_type() {
         }
     }
 
-    // Non-override-redirect normal/dialog/utility/splash windows become
-    // SubSurface only when explicitly transient, otherwise Toplevel.
+    // Non-override-redirect normal/dialog/utility/splash/desktop/dock windows
+    // become SubSurface only when explicitly transient, otherwise Toplevel.
     for window_type in [
         None,
-        Some(WmWindowType::Normal),
+        Some(WmWindowType::Desktop),
         Some(WmWindowType::Dialog),
-        Some(WmWindowType::Utility),
+        Some(WmWindowType::Dock),
+        Some(WmWindowType::Normal),
         Some(WmWindowType::Splash),
+        Some(WmWindowType::Utility),
     ] {
         assert_eq!(
             classify_wayland_window_type(window_type, false, true),

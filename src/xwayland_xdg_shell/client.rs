@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use enum_as_inner::EnumAsInner;
 use smithay::backend::input::ButtonState;
+use smithay::backend::input::InputTime;
 use smithay::input::pointer::ButtonEvent;
 use smithay::input::pointer::MotionEvent;
 use smithay::input::pointer::PointerTarget;
@@ -1036,20 +1037,13 @@ impl KeyboardHandler for WprsState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _keyboard: &WlKeyboard,
-        serial: u32,
+        _serial: u32,
         _modifiers: Modifiers,
         raw_modifiers: RawModifiers,
         variant: u32,
     ) {
-        let serial = self.compositor_state.serial_map.insert(serial);
         let seat = self.compositor_state.seat.clone();
-        compositor_utils::sync_keyboard_modifiers(
-            &seat,
-            self,
-            raw_modifiers.into(),
-            variant,
-            serial,
-        );
+        compositor_utils::sync_keyboard_modifiers(&seat, self, raw_modifiers.into(), variant);
     }
 }
 
@@ -1112,14 +1106,16 @@ impl PointerHandler for WprsState {
                         &MotionEvent {
                             location: global_loc,
                             serial,
-                            time: 0, // unused
+                            time: InputTime::from_millis(0), // unused
                         },
                     );
                 },
                 PointerEventKind::Leave { serial } => {
                     let serial = self.compositor_state.serial_map.insert(serial);
                     if !has_xwayland_enter && !self.compositor_state.pressed_buttons.is_empty() {
-                        let time = self.compositor_state.start_time.elapsed().as_millis() as u32;
+                        let time = InputTime::from_millis(
+                            self.compositor_state.start_time.elapsed().as_millis() as u32,
+                        );
                         let buttons: Vec<u32> =
                             self.compositor_state.pressed_buttons.drain().collect();
                         for button in buttons {
@@ -1140,7 +1136,7 @@ impl PointerHandler for WprsState {
                         &MotionEvent {
                             location: global_loc,
                             serial,
-                            time: 0, // unused
+                            time: InputTime::from_millis(0), // unused
                         },
                     );
                 },
@@ -1151,7 +1147,7 @@ impl PointerHandler for WprsState {
                         &MotionEvent {
                             location: global_loc,
                             serial: 0.into(), // unused
-                            time,
+                            time: InputTime::from_millis(time),
                         },
                     );
                 },
@@ -1171,7 +1167,7 @@ impl PointerHandler for WprsState {
                     compositor_pointer.button(
                         self,
                         &ButtonEvent {
-                            time,
+                            time: InputTime::from_millis(time),
                             button,
                             serial,
                             state: ButtonState::Pressed,
@@ -1183,6 +1179,7 @@ impl PointerHandler for WprsState {
                     button,
                     serial,
                 } => {
+                    let time = InputTime::from_millis(time);
                     self.compositor_state.pressed_buttons.remove(&button);
                     let serial = self.compositor_state.serial_map.insert(serial);
                     compositor_pointer.button(
@@ -1217,7 +1214,7 @@ impl PointerHandler for WprsState {
                     &compositor_seat,
                     self,
                     compositor_utils::build_axis_frame(
-                        time,
+                        InputTime::from_millis(time),
                         horizontal.into(),
                         vertical.into(),
                         source.map(Into::into),
@@ -1960,8 +1957,6 @@ impl XdgSurface for XWaylandXdgPopup {
 }
 
 impl DataDeviceHandler for WprsState {
-    // Smithay 0.7's `X11Wm` does not implement the Xdnd protocol (`XdndAware`,
-    // `XdndEnter`/`Position`/`Status`/`Drop`/`Finished`, `XdndSelection`), so
     // Wayland <-> X11 drag-and-drop bridging is not yet wired here.
     fn enter(
         &mut self,
@@ -2096,13 +2091,8 @@ impl DataSourceHandler for WprsState {
             return;
         }
         if let Some(xwm) = &mut self.compositor_state.xwm {
-            xwm.send_selection(
-                SelectionTarget::Clipboard,
-                mime,
-                write_pipe.into(),
-                self.event_loop_handle.clone(),
-            )
-            .log_and_ignore(loc!());
+            xwm.send_selection(SelectionTarget::Clipboard, mime, write_pipe.into())
+                .log_and_ignore(loc!());
         }
     }
 
@@ -2198,13 +2188,8 @@ impl PrimarySelectionSourceHandler for WprsState {
             return;
         }
         if let Some(xwm) = &mut self.compositor_state.xwm {
-            xwm.send_selection(
-                SelectionTarget::Primary,
-                mime,
-                write_pipe.into(),
-                self.event_loop_handle.clone(),
-            )
-            .log_and_ignore(loc!());
+            xwm.send_selection(SelectionTarget::Primary, mime, write_pipe.into())
+                .log_and_ignore(loc!());
         }
     }
 
