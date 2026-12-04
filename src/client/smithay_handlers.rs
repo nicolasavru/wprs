@@ -221,7 +221,7 @@ impl CompositorHandler for WprsClientState {
 
 impl OutputHandler for WprsClientState {
     fn output_state(&mut self) -> &mut OutputState {
-        &mut self.output_state
+        &mut self.globals.output_state
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
@@ -352,7 +352,7 @@ impl popup::PopupHandler for WprsClientState {
 
 impl SeatHandler for WprsClientState {
     fn seat_state(&mut self) -> &mut SeatState {
-        &mut self.seat_state
+        &mut self.globals.seat_state
     }
 
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
@@ -364,33 +364,37 @@ impl SeatHandler for WprsClientState {
         seat: WlSeat,
         capability: Capability,
     ) {
-        let seat_obj = if let Some(seat_obj) = self.seat_objects.iter_mut().find(|s| s.seat == seat)
-        {
-            seat_obj
-        } else {
-            // create the data device here for this seat
-            let data_device_manager = &self.data_device_manager_state;
-            let data_device = data_device_manager.get_data_device(qh, &seat);
+        let seat_obj =
+            if let Some(seat_obj) = self.input.seat_objects.iter_mut().find(|s| s.seat == seat) {
+                seat_obj
+            } else {
+                // Create the data device here for this seat.
+                let data_device = self
+                    .globals
+                    .data_device_manager_state
+                    .get_data_device(qh, &seat);
 
-            let primary_selection_device = self.primary_selection_manager_state.as_ref().map(
-                |primary_selection_manager_state| {
-                    primary_selection_manager_state.get_selection_device(qh, &seat)
-                },
-            );
+                let primary_selection_device =
+                    self.globals.primary_selection_manager_state.as_ref().map(
+                        |primary_selection_manager_state| {
+                            primary_selection_manager_state.get_selection_device(qh, &seat)
+                        },
+                    );
 
-            self.seat_objects.push(SeatObject {
-                seat: seat.clone(),
-                keyboard: None,
-                pointer: None,
-                data_device,
-                primary_selection_device,
-            });
-            self.seat_objects.last_mut().unwrap()
-        };
+                self.input.seat_objects.push(SeatObject {
+                    seat: seat.clone(),
+                    keyboard: None,
+                    pointer: None,
+                    data_device,
+                    primary_selection_device,
+                });
+                self.input.seat_objects.last_mut().unwrap()
+            };
 
         if capability == Capability::Keyboard && seat_obj.keyboard.is_none() {
             debug!("set keyboard capability");
             let keyboard = self
+                .globals
                 .seat_state
                 .get_keyboard(qh, &seat, None)
                 .expect("Failed to create keyboard");
@@ -400,12 +404,13 @@ impl SeatHandler for WprsClientState {
         if capability == Capability::Pointer && seat_obj.pointer.is_none() {
             debug!("set pointer capability");
             let themed_pointer = self
+                .globals
                 .seat_state
                 .get_pointer_with_theme::<_, ()>(
                     qh,
                     &seat,
-                    self.shm_state.wl_shm(),
-                    self.compositor_state.create_surface(qh),
+                    self.globals.shm_state.wl_shm(),
+                    self.globals.compositor_state.create_surface(qh),
                     ThemeSpec::default(),
                 )
                 .expect("Failed to create pointer");
@@ -420,7 +425,7 @@ impl SeatHandler for WprsClientState {
         seat: WlSeat,
         capability: Capability,
     ) {
-        if let Some(seat_obj) = self.seat_objects.iter_mut().find(|s| s.seat == seat) {
+        if let Some(seat_obj) = self.input.seat_objects.iter_mut().find(|s| s.seat == seat) {
             match capability {
                 Capability::Keyboard if let Some(k) = seat_obj.keyboard.take() => {
                     k.release();
@@ -456,10 +461,10 @@ impl KeyboardHandler for WprsClientState {
         };
 
         let (keycodes, keysyms) = if self.is_input_stalled(Instant::now()) {
-            self.sent_pressed_keys.clear();
+            self.input.sent_pressed_keys.clear();
             (Vec::new(), Vec::new())
         } else {
-            self.sent_pressed_keys = raw.iter().copied().collect();
+            self.input.sent_pressed_keys = raw.iter().copied().collect();
             (raw.into(), keysyms.iter().map(|k| k.raw()).collect())
         };
 
@@ -484,7 +489,7 @@ impl KeyboardHandler for WprsClientState {
         surface: &WlSurface,
         serial: u32,
     ) {
-        self.sent_pressed_keys.clear();
+        self.input.sent_pressed_keys.clear();
         self.serializer
             .writer()
             .send(SendType::Object(Event::KeyboardEvent(
@@ -509,8 +514,8 @@ impl KeyboardHandler for WprsClientState {
         if self.is_input_stalled(Instant::now()) {
             return;
         }
-        self.last_implicit_grab_serial = Some(serial);
-        self.sent_pressed_keys.insert(event.raw_code);
+        self.input.last_implicit_grab_serial = Some(serial);
+        self.input.sent_pressed_keys.insert(event.raw_code);
         if args::get_log_priv_data() {
             Span::current().record("event", field::debug(&event));
         }
@@ -570,7 +575,7 @@ impl KeyboardHandler for WprsClientState {
         serial: u32,
         event: KeyEvent,
     ) {
-        let was_sent = self.sent_pressed_keys.remove(&event.raw_code);
+        let was_sent = self.input.sent_pressed_keys.remove(&event.raw_code);
         if self.is_input_stalled(Instant::now()) && !was_sent {
             return;
         }
@@ -662,46 +667,45 @@ impl PointerHandler for WprsClientState {
 
             let forward = match event.kind {
                 PointerEventKind::Enter { serial } => {
-                    self.last_enter_serial = serial;
+                    self.input.last_enter_serial = serial;
                     self.apply_current_cursor_image().log_and_ignore(loc!());
                     !stalled
                 },
                 PointerEventKind::Leave { .. } => {
-                    if self.dnd_source.is_none() && !has_enter {
-                        self.pressed_buttons.clear();
+                    if !self.selection.has_dnd_source() && !has_enter {
+                        self.input.pressed_buttons.clear();
                     }
-                    let had_sent_buttons = !self.sent_pressed_buttons.is_empty();
+                    let had_sent_buttons = !self.input.sent_pressed_buttons.is_empty();
                     if !has_enter {
-                        self.sent_pressed_buttons.clear();
+                        self.input.sent_pressed_buttons.clear();
                     }
                     !stalled || had_sent_buttons
                 },
                 PointerEventKind::Press { button, serial, .. } => {
-                    self.pressed_buttons.insert(button);
+                    self.input.pressed_buttons.insert(button);
                     if stalled {
                         false
                     } else {
-                        self.last_mouse_down_serial = Some(serial);
-                        self.sent_pressed_buttons.insert(button);
+                        self.input.last_mouse_down_serial = Some(serial);
+                        self.input.sent_pressed_buttons.insert(button);
                         true
                     }
                 },
                 PointerEventKind::Release { button, .. } => {
-                    self.pressed_buttons.remove(&button);
+                    self.input.pressed_buttons.remove(&button);
                     // A host compositor accepting `start_drag` grabs the
                     // pointer and sends `wl_pointer.leave` instead of button
                     // release events. Seeing the final release while
                     // `dnd_source` is undropped means the host denied
                     // `start_drag` (e.g., button released in flight).
-                    if self.pressed_buttons.is_empty()
-                        && !self.dnd_source_dropped
-                        && let Some((source_id, _)) = self.dnd_source.take()
+                    if self.input.pressed_buttons.is_empty()
+                        && let Some(source_id) = self.selection.take_undropped_dnd_source()
                     {
                         self.serializer.writer().send(SendType::Object(Event::Data(
                             DataEvent::SourceEvent(DataSourceEvent::DnDCancelled { source_id }),
                         )));
                     }
-                    let was_sent = self.sent_pressed_buttons.remove(&button);
+                    let was_sent = self.input.sent_pressed_buttons.remove(&button);
                     !stalled || was_sent
                 },
                 _ => !stalled,
@@ -721,7 +725,7 @@ impl PointerHandler for WprsClientState {
 
 impl ShmHandler for WprsClientState {
     fn shm_state(&mut self) -> &mut Shm {
-        &mut self.shm_state
+        &mut self.globals.shm_state
     }
 }
 
@@ -736,7 +740,7 @@ impl DataDeviceHandler for WprsClientState {
         _y: f64,
         _wl_surface: &WlSurface,
     ) {
-        if let Some((old_offer_id, _)) = self.active_dnd_offer.take() {
+        if let Some((old_offer_id, _)) = self.selection.active_dnd_offer.take() {
             self.serializer.writer().send(SendType::Object(Event::Data(
                 DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave {
                     offer_id: old_offer_id,
@@ -744,15 +748,9 @@ impl DataDeviceHandler for WprsClientState {
             )));
         }
         // SCTK destroys any previous `drag_offer` when handling `Event::Enter`.
-        self.dropped_dnd_offers.clear();
+        self.selection.dropped_dnd_offers.clear();
 
-        let data_device = &self
-            .seat_objects
-            .iter()
-            .find(|seat| seat.data_device.inner() == data_device)
-            .unwrap()
-            .data_device
-            .data();
+        let data_device = self.input.data_device_for(data_device).unwrap().data();
         let Some(drag_offer) = data_device.drag_offer() else {
             return;
         };
@@ -765,9 +763,7 @@ impl DataDeviceHandler for WprsClientState {
         else {
             return;
         };
-        let offer_id = self.next_dnd_offer_id;
-        self.next_dnd_offer_id += 1;
-        self.active_dnd_offer = Some((offer_id, drag_offer.clone()));
+        let offer_id = self.selection.set_active_dnd_offer(drag_offer.clone());
         self.serializer
             .writer()
             .send(SendType::Object(Event::Data(DataEvent::DestinationEvent(
@@ -786,7 +782,7 @@ impl DataDeviceHandler for WprsClientState {
     #[instrument(skip_all, level = "debug")]
     fn leave(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _data_device: &WlDataDevice) {
         debug!("data offer left");
-        if let Some((offer_id, _)) = self.active_dnd_offer.take() {
+        if let Some((offer_id, _)) = self.selection.active_dnd_offer.take() {
             self.serializer.writer().send(SendType::Object(Event::Data(
                 DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id }),
             )));
@@ -802,7 +798,7 @@ impl DataDeviceHandler for WprsClientState {
         x: f64,
         y: f64,
     ) {
-        let Some((offer_id, _)) = &self.active_dnd_offer else {
+        let Some((offer_id, _)) = &self.selection.active_dnd_offer else {
             return;
         };
         debug!("data offer motion x: {:.2} y: {:.2}", x, y);
@@ -823,13 +819,7 @@ impl DataDeviceHandler for WprsClientState {
         _qh: &QueueHandle<Self>,
         data_device: &WlDataDevice,
     ) {
-        let data_device = &self
-            .seat_objects
-            .iter()
-            .find(|seat| seat.data_device.inner() == data_device)
-            .unwrap()
-            .data_device
-            .data();
+        let data_device = self.input.data_device_for(data_device).unwrap().data();
         let Some(offer) = data_device.selection_offer() else {
             return;
         };
@@ -837,7 +827,7 @@ impl DataDeviceHandler for WprsClientState {
         if mime_types.iter().any(|m| m == "_wprs_marker") {
             return;
         }
-        self.selection_offer = Some(offer);
+        self.selection.clipboard_offer = Some(offer);
         self.serializer
             .writer()
             .send(SendType::Object(Event::Data(DataEvent::DestinationEvent(
@@ -855,20 +845,19 @@ impl DataDeviceHandler for WprsClientState {
         _qh: &QueueHandle<Self>,
         data_device: &WlDataDevice,
     ) {
-        let Some((offer_id, mut offer)) = self.active_dnd_offer.take() else {
+        let Some((offer_id, mut offer)) = self.selection.active_dnd_offer.take() else {
             return;
         };
         if let Some(updated) = self
-            .seat_objects
-            .iter()
-            .find(|seat| seat.data_device.inner() == data_device)
-            .and_then(|seat| seat.data_device.data().drag_offer())
+            .input
+            .data_device_for(data_device)
+            .and_then(|dd| dd.data().drag_offer())
         {
             offer = updated;
         } else {
             offer.dropped = true;
         }
-        self.dropped_dnd_offers.insert(offer_id, offer);
+        self.selection.dropped_dnd_offers.insert(offer_id, offer);
         self.serializer
             .writer()
             .send(SendType::Object(Event::Data(DataEvent::DestinationEvent(
@@ -886,7 +875,7 @@ impl DataOfferHandler for WprsClientState {
         offer: &mut DragOffer,
         actions: DndAction,
     ) {
-        if let Some(offer_id) = self.dnd_offer_id_for(offer) {
+        if let Some(offer_id) = self.selection.dnd_offer_id_for(offer) {
             self.serializer.writer().send(SendType::Object(Event::Data(
                 DataEvent::DestinationEvent(DataDestinationEvent::DnDSourceActions {
                     offer_id,
@@ -904,7 +893,7 @@ impl DataOfferHandler for WprsClientState {
         offer: &mut DragOffer,
         actions: DndAction,
     ) {
-        if let Some(offer_id) = self.dnd_offer_id_for(offer) {
+        if let Some(offer_id) = self.selection.dnd_offer_id_for(offer) {
             self.serializer.writer().send(SendType::Object(Event::Data(
                 DataEvent::DestinationEvent(DataDestinationEvent::DnDActionSelected {
                     offer_id,
@@ -924,14 +913,12 @@ impl DataSourceHandler for WprsClientState {
         source: &WlDataSource,
         mime: Option<String>,
     ) {
-        if let Some((source_id, dnd_source)) = &self.dnd_source
-            && source == dnd_source.inner()
-        {
+        if let Some(source_id) = self.selection.dnd_source_id_for(source) {
             self.serializer
                 .writer()
                 .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
                     DataSourceEvent::DnDMimeTypeAcceptedByDestination {
-                        source_id: *source_id,
+                        source_id,
                         mime_type: mime,
                     },
                 ))));
@@ -947,21 +934,11 @@ impl DataSourceHandler for WprsClientState {
         mime: String,
         write_pipe: WritePipe,
     ) {
-        let target = match (&self.selection_source, &self.dnd_source) {
-            (Some(selection_source), _) if source == selection_source.inner() => {
-                DataTransferTarget::Selection
-            },
-            (_, Some((source_id, dnd_source))) if source == dnd_source.inner() => {
-                DataTransferTarget::DnD(*source_id)
-            },
-            _ => {
-                warn!("request for unknown source");
-                return;
-            },
+        let Some(target) = self.selection.transfer_target_for(source) else {
+            warn!("request for unknown source");
+            return;
         };
-        let transfer_id = self.allocate_transfer_id();
-        self.pending_send_pipes
-            .insert(transfer_id, OwnedFd::from(write_pipe));
+        let transfer_id = self.selection.register_send_pipe(OwnedFd::from(write_pipe));
         self.serializer
             .writer()
             .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
@@ -976,20 +953,14 @@ impl DataSourceHandler for WprsClientState {
     #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn cancelled(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, source: &WlDataSource) {
         if self
-            .selection_source
-            .as_ref()
-            .is_some_and(|s| s.inner() == source)
+            .selection
+            .clipboard_source
+            .take_if(|s| s.inner() == source)
+            .is_some()
         {
             // Dropping `CopyPasteSource` destroys the underlying `WlDataSource`.
-            self.selection_source = None;
-        } else if self
-            .dnd_source
-            .as_ref()
-            .is_some_and(|(_, s)| s.inner() == source)
-        {
-            let (source_id, _) = self.dnd_source.take().unwrap();
-            self.dnd_source_dropped = false;
-            self.pressed_buttons.clear();
+        } else if let Some(source_id) = self.selection.take_dnd_source_matching(source) {
+            self.input.pressed_buttons.clear();
             self.serializer
                 .writer()
                 .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
@@ -1003,12 +974,8 @@ impl DataSourceHandler for WprsClientState {
 
     #[instrument(skip_all, level = "debug")]
     fn dnd_dropped(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, source: &WlDataSource) {
-        if let Some((source_id, dnd_source)) = &self.dnd_source
-            && source == dnd_source.inner()
-        {
-            let source_id = *source_id;
-            self.dnd_source_dropped = true;
-            self.pressed_buttons.clear();
+        if let Some(source_id) = self.selection.mark_dnd_source_dropped(source) {
+            self.input.pressed_buttons.clear();
             self.serializer
                 .writer()
                 .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
@@ -1019,14 +986,8 @@ impl DataSourceHandler for WprsClientState {
 
     #[instrument(skip_all, level = "debug")]
     fn dnd_finished(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, source: &WlDataSource) {
-        if self
-            .dnd_source
-            .as_ref()
-            .is_some_and(|(_, s)| s.inner() == source)
-        {
-            let (source_id, _) = self.dnd_source.take().unwrap();
-            self.dnd_source_dropped = false;
-            self.pressed_buttons.clear();
+        if let Some(source_id) = self.selection.take_dnd_source_matching(source) {
+            self.input.pressed_buttons.clear();
             self.serializer
                 .writer()
                 .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
@@ -1043,14 +1004,12 @@ impl DataSourceHandler for WprsClientState {
         source: &WlDataSource,
         action: DndAction,
     ) {
-        if let Some((source_id, dnd_source)) = &self.dnd_source
-            && source == dnd_source.inner()
-        {
+        if let Some(source_id) = self.selection.dnd_source_id_for(source) {
             self.serializer
                 .writer()
                 .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
                     DataSourceEvent::DnDActionSelected {
-                        source_id: *source_id,
+                        source_id,
                         action: action.into(),
                     },
                 ))));
@@ -1066,10 +1025,11 @@ impl PrimarySelectionDeviceHandler for WprsClientState {
         _qh: &QueueHandle<Self>,
         primary_selection_device: &ZwpPrimarySelectionDeviceV1,
     ) {
-        if self.primary_selection_manager_state.is_none() {
+        if self.globals.primary_selection_manager_state.is_none() {
             return;
         }
         let primary_selection_device = &self
+            .input
             .seat_objects
             .iter()
             .filter_map(|seat| seat.primary_selection_device.as_ref())
@@ -1083,7 +1043,7 @@ impl PrimarySelectionDeviceHandler for WprsClientState {
         if mime_types.iter().any(|m| m == "_wprs_marker") {
             return;
         }
-        self.primary_selection_offer = Some(offer);
+        self.selection.primary_offer = Some(offer);
         self.serializer
             .writer()
             .send(SendType::Object(Event::Data(DataEvent::DestinationEvent(
@@ -1106,13 +1066,12 @@ impl PrimarySelectionSourceHandler for WprsClientState {
         write_pipe: WritePipe,
     ) {
         if self
-            .primary_selection_source
+            .selection
+            .primary_source
             .as_ref()
             .is_some_and(|s| s.inner() == source)
         {
-            let transfer_id = self.allocate_transfer_id();
-            self.pending_send_pipes
-                .insert(transfer_id, OwnedFd::from(write_pipe));
+            let transfer_id = self.selection.register_send_pipe(OwnedFd::from(write_pipe));
             self.serializer
                 .writer()
                 .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
@@ -1134,13 +1093,9 @@ impl PrimarySelectionSourceHandler for WprsClientState {
         _qh: &QueueHandle<Self>,
         source: &ZwpPrimarySelectionSourceV1,
     ) {
-        if self
-            .primary_selection_source
-            .as_ref()
-            .is_some_and(|s| s.inner() == source)
-        {
-            self.primary_selection_source = None;
-        }
+        self.selection
+            .primary_source
+            .take_if(|s| s.inner() == source);
     }
 }
 
@@ -1150,7 +1105,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpVie
 
 impl ProvidesRegistryState for WprsClientState {
     fn registry(&mut self) -> &mut RegistryState {
-        &mut self.registry_state
+        &mut self.globals.registry_state
     }
     registry_handlers![OutputState, SeatState,];
 }

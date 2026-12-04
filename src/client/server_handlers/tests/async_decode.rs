@@ -296,7 +296,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
     host_ptr.enter(10, &host_surf, 4.0, 4.0);
     host_ptr.frame();
     host_kbd.enter(11, &host_surf, Vec::new());
-    client.last_implicit_grab_serial = Some(12);
+    client.input.last_implicit_grab_serial = Some(12);
     reader_tx
         .send((
             1,
@@ -422,7 +422,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
     reader_tx.send((1, RecvType::RawBuffer(stream2))).unwrap();
     reader_tx.send((1, make_commit(sid))).unwrap();
     let in_flight_deadline = Instant::now() + Duration::from_secs(5);
-    while !client.decode_in_flight {
+    while !client.decode_pipeline.is_in_flight() {
         assert!(
             Instant::now() < in_flight_deadline,
             "Frame 2 must enter async decode off the main thread"
@@ -565,8 +565,8 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
             && sent_hb_ack
             && client.heartbeat.oldest_unacked_sent_at.is_none()
             && !host.cursor_set_has_surface.is_empty()
-            && client.current_cursor_image.as_ref() == Some(&named_cursor_during)
-            && client.pending_send_pipes.is_empty()
+            && client.input.current_cursor_image.as_ref() == Some(&named_cursor_during)
+            && client.selection.pending_send_pipes.is_empty()
             && client
                 .remote_display
                 .clients
@@ -587,7 +587,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
 
     // Everything above MUST have dispatched while Frame 2 was STILL in flight!
     assert!(
-        client.decode_in_flight,
+        client.decode_pipeline.is_in_flight(),
         "all responsive checks must complete before slow WAN tiles finish"
     );
     assert!(
@@ -628,7 +628,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
         host.cursor_set_has_surface
     );
     assert_eq!(
-        client.current_cursor_image,
+        client.input.current_cursor_image,
         Some(named_cursor_during),
         "CursorImage(Named) must apply during decode"
     );
@@ -663,7 +663,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
     tx2.send(Ok(tile2)).unwrap();
     drop(tx2);
     let finish_deadline = Instant::now() + Duration::from_secs(10);
-    while client.decode_in_flight || host.held_buffers.is_empty() {
+    while client.decode_pipeline.is_in_flight() || host.held_buffers.is_empty() {
         assert!(
             Instant::now() < finish_deadline,
             "Frame 2 did not finish and commit"
@@ -809,8 +809,8 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
             payload: SurfaceRequestPayload::Commit(commit2),
         })));
 
-    assert!(h.client.decode_in_flight);
-    assert_eq!(h.client.pending_ordered_requests.len(), 3);
+    assert!(h.client.decode_pipeline.is_in_flight());
+    assert_eq!(h.client.decode_pipeline.pending_ordered_len(), 3);
     assert!(h.drain_events().is_empty());
 
     // Release Frame 1 -> drains Commit(1), dispatches Frame 2 (which hits
@@ -1049,12 +1049,12 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
     };
     h.client
         .handle_request(RecvType::Object(Request::CursorImage(stale_surface_cursor)));
-    assert_eq!(h.client.current_cursor_image, None);
+    assert_eq!(h.client.input.current_cursor_image, None);
 
     h.client
         .handle_request(RecvType::Object(Request::CursorImage(named_cursor.clone())));
     assert_eq!(
-        h.client.current_cursor_image,
+        h.client.input.current_cursor_image,
         Some(named_cursor.clone()),
         "Named cursor must bypass in-flight decode immediately"
     );
@@ -1069,7 +1069,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
     h.client.drain_pending_decode();
     assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 1 }]);
     assert_eq!(
-        h.client.current_cursor_image,
+        h.client.input.current_cursor_image,
         Some(named_cursor),
         "queued stale Surface cursor must not clobber newer Named cursor"
     );
@@ -1106,7 +1106,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
             newer_surface_cursor.clone(),
         )));
     assert_ne!(
-        h.client.current_cursor_image,
+        h.client.input.current_cursor_image,
         Some(newer_surface_cursor.clone())
     );
     tx1b.send(Ok(CompressedTile {
@@ -1119,7 +1119,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
     h.client.drain_pending_decode();
     assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 10 }]);
     assert_eq!(
-        h.client.current_cursor_image,
+        h.client.input.current_cursor_image,
         Some(newer_surface_cursor),
         "newer queued Surface cursor must apply once decode finishes"
     );
@@ -1477,7 +1477,7 @@ fn test_drop_wprs_client_state_mid_decode_unblocks_stalled_socket() {
     let (_, raw_msg) = client_rx.recv().unwrap();
     assert!(matches!(raw_msg, RecvType::RawBuffer(_)));
     client.handle_request(raw_msg);
-    assert!(client.decode_in_flight);
+    assert!(client.decode_pipeline.is_in_flight());
 
     // Dropping `client` while `tiles_tx` and `server` remain alive must
     // shut down the active UnixStream and join `"wprsc-decode"` promptly
@@ -1495,4 +1495,85 @@ fn test_drop_wprs_client_state_mid_decode_unblocks_stalled_socket() {
     drop(tiles_tx);
     drop(server);
     let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_drop_wprs_client_state_drops_queued_raw_buffer_before_joining_worker() {
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::TileRect;
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::wayland::BufferMetadata;
+
+    let mut h = ClientDndHarness::new();
+    let client_id = ClientId(9);
+    let surface_id = WlSurfaceId(90);
+    let meta = BufferMetadata {
+        width: 16,
+        height: 16,
+        stride: 64,
+        format: BufferFormat::Xrgb8888,
+    };
+    let make_header = |frame_seq| RawBufferHeader {
+        frame_seq,
+        client: client_id,
+        surface: surface_id,
+        metadata: meta,
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        tile_rects: vec![TileRect {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 16,
+        }],
+    };
+
+    // Frame 1 stays blocked inside `"wprsc-decode"` on `rx1`; Frame 2 queues
+    // inside `DecodePipeline::pending_ordered_requests` holding `rx2`.
+    let (tx1, rx1) = crossbeam_channel::unbounded();
+    let (tx2, rx2) = crossbeam_channel::bounded(0);
+    h.client
+        .handle_request(RecvType::RawBuffer(CompressedTileStream {
+            header: make_header(1),
+            tiles: rx1,
+        }));
+    h.client
+        .handle_request(RecvType::RawBuffer(CompressedTileStream {
+            header: make_header(2),
+            tiles: rx2,
+        }));
+    assert!(h.client.decode_pipeline.is_in_flight());
+    assert_eq!(h.client.decode_pipeline.pending_ordered_len(), 1);
+
+    // Only release Frame 1 AFTER `rx2` is dropped. If `DecodePipeline::drop`
+    // tried to join `"wprsc-decode"` before clearing `pending_ordered_requests`,
+    // `drop(client)` would deadlock until timeout.
+    let unblock_thread = thread::spawn(move || {
+        let res = tx2.send_timeout(
+            Err(anyhow::anyhow!("expected drop disconnect")),
+            Duration::from_secs(10),
+        );
+        assert!(
+            matches!(
+                res,
+                Err(crossbeam_channel::SendTimeoutError::Disconnected(_))
+            ),
+            "queued RawBuffer receiver must drop before worker join: {res:?}",
+        );
+        drop(tx1);
+    });
+
+    let client = h.client;
+    let (dropped_tx, dropped_rx) = crossbeam_channel::bounded(1);
+    let drop_thread = thread::spawn(move || {
+        drop(client);
+        let _ = dropped_tx.send(());
+    });
+    dropped_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("DecodePipeline::drop must clear pending_ordered_requests before joining worker");
+    drop_thread.join().unwrap();
+    unblock_thread.join().unwrap();
 }

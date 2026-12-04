@@ -19,6 +19,7 @@
 //! frame decodes never stall `wprsc`'s main Wayland `calloop` thread while
 //! preserving strict wire commit order and connection-wide tile-cache lockstep.
 
+use std::collections::VecDeque;
 use std::thread;
 
 use crossbeam_channel::Receiver;
@@ -33,6 +34,8 @@ use crate::filtering;
 use crate::filtering::ValidatedTileStream;
 use crate::prelude::*;
 use crate::serialization::ClientId;
+use crate::serialization::RecvType;
+use crate::serialization::Request;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::WlSurfaceId;
@@ -203,6 +206,11 @@ fn decode_worker_loop(
 }
 
 pub(crate) struct DecodePipeline {
+    in_flight: bool,
+    // Declared before `cmd_tx`/`result_rx`/`worker` and cleared first in
+    // `Drop` so queued `RawBuffer` tile receivers drop before closing the
+    // command channel and joining `"wprsc-decode"`.
+    pending_ordered_requests: VecDeque<RecvType<Request>>,
     cmd_tx: Option<Sender<DecodeCommand>>,
     result_rx: Option<Channel<DecodeResult>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -224,6 +232,8 @@ impl DecodePipeline {
             .context(loc!(), "failed to spawn wprsc-decode worker thread")?;
 
         Ok(Self {
+            in_flight: false,
+            pending_ordered_requests: VecDeque::new(),
             cmd_tx: Some(cmd_tx),
             result_rx: Some(result_rx),
             worker: Some(worker),
@@ -234,14 +244,54 @@ impl DecodePipeline {
         self.result_rx.take()
     }
 
+    pub(crate) fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    /// Queues `request` behind an in-flight decode, or returns `Some(request)`
+    /// when the pipeline is idle so the caller can dispatch it immediately.
+    pub(crate) fn enqueue_if_in_flight(
+        &mut self,
+        request: RecvType<Request>,
+    ) -> Option<RecvType<Request>> {
+        if self.in_flight {
+            self.pending_ordered_requests.push_back(request);
+            return None;
+        }
+        assert!(
+            self.pending_ordered_requests.is_empty(),
+            "Ordered requests must not remain queued while decode pipeline is idle.",
+        );
+        Some(request)
+    }
+
+    /// Pops the next queued ordered request when no decode is in flight.
+    pub(crate) fn next_ready_ordered_request(&mut self) -> Option<RecvType<Request>> {
+        (!self.in_flight)
+            .then(|| self.pending_ordered_requests.pop_front())
+            .flatten()
+    }
+
+    pub(crate) fn finish_in_flight(&mut self) {
+        assert!(
+            self.in_flight,
+            "Received DecodeResult while no decode was in flight.",
+        );
+        self.in_flight = false;
+    }
+
     pub(crate) fn decode_frame(
-        &self,
+        &mut self,
         client_id: ClientId,
         surface_id: WlSurfaceId,
         frame_seq: u64,
         buffer_stream: CompressedTileStream,
         prev_buffer: Option<RemoteBuffer>,
     ) -> Result<()> {
+        assert!(
+            !self.in_flight,
+            "Cannot dispatch a second DecodeFrame while one is already in flight.",
+        );
         self.cmd_tx
             .as_ref()
             .context(loc!(), "decode worker command channel closed")?
@@ -253,16 +303,27 @@ impl DecodePipeline {
                 prev_buffer,
             })
             .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
-            .location(loc!())
+            .location(loc!())?;
+        self.in_flight = true;
+        Ok(())
     }
 
     pub(crate) fn clear_tile_cache(&self) -> Result<()> {
+        assert!(
+            !self.in_flight,
+            "Cannot clear tile cache while a decode is in flight.",
+        );
         self.cmd_tx
             .as_ref()
             .context(loc!(), "decode worker command channel closed")?
             .send(DecodeCommand::ClearTileCache)
             .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
             .location(loc!())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_ordered_len(&self) -> usize {
+        self.pending_ordered_requests.len()
     }
 
     #[cfg(test)]
@@ -314,6 +375,9 @@ impl DecodePipeline {
 
 impl Drop for DecodePipeline {
     fn drop(&mut self) {
+        // Drop queued `RawBuffer` tile receivers before closing the command
+        // channel and joining `"wprsc-decode"`.
+        self.pending_ordered_requests.clear();
         drop(self.cmd_tx.take());
         drop(self.result_rx.take());
         if let Some(worker) = self.worker.take() {

@@ -968,7 +968,7 @@ impl ClientDndHarness {
         let remote = RemoteSurface::new(
             client_id,
             surface_id,
-            &self.client.compositor_state,
+            &self.client.globals.compositor_state,
             &self.client.qh,
             &mut self.client.object_bimap,
         )

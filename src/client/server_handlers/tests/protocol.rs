@@ -693,12 +693,15 @@ fn test_wprsc_stale_cursor_surface_cannot_revert_preempting_named_cursor() {
     // older Normal-lane Surface cursor (seq 1).
     h.client
         .handle_request(RecvType::Object(Request::CursorImage(named_cursor.clone())));
-    assert_eq!(h.client.current_cursor_image, Some(named_cursor.clone()));
+    assert_eq!(
+        h.client.input.current_cursor_image,
+        Some(named_cursor.clone())
+    );
 
     h.client
         .handle_request(RecvType::Object(Request::CursorImage(stale_surface_cursor)));
     assert_eq!(
-        h.client.current_cursor_image,
+        h.client.input.current_cursor_image,
         Some(named_cursor),
         "stale Normal-lane CursorImage(Surface) must not revert newer High-priority cursor"
     );
@@ -708,5 +711,8 @@ fn test_wprsc_stale_cursor_surface_cannot_revert_preempting_named_cursor() {
         .handle_request(RecvType::Object(Request::CursorImage(
             newer_surface_cursor.clone(),
         )));
-    assert_eq!(h.client.current_cursor_image, Some(newer_surface_cursor));
+    assert_eq!(
+        h.client.input.current_cursor_image,
+        Some(newer_surface_cursor)
+    );
 }

@@ -171,7 +171,7 @@ fn test_wprsc_heartbeat_stale_input_suppression_and_timeout_wire() {
         .unwrap()
         .wl_surface()
         .clone();
-    let client_kbd = h.client.seat_objects[0]
+    let client_kbd = h.client.input.seat_objects[0]
         .keyboard
         .as_ref()
         .expect("seat must have keyboard")

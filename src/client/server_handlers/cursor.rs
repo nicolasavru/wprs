@@ -35,7 +35,7 @@ impl WprsClientState {
                 RemoteSurface::new(
                     client.id,
                     client_surface.surface,
-                    &self.compositor_state,
+                    &self.globals.compositor_state,
                     &self.qh,
                     &mut self.object_bimap,
                 )
@@ -45,11 +45,11 @@ impl WprsClientState {
         Ok(())
     }
 
-    pub(crate) fn apply_current_cursor_image(&mut self) -> Result<()> {
-        let Some(cursor_image) = self.current_cursor_image.clone() else {
+    pub(crate) fn apply_current_cursor_image(&self) -> Result<()> {
+        let Some(cursor_image) = self.input.current_cursor_image.as_ref() else {
             return Ok(());
         };
-        let Some(seat_obj) = self.seat_objects.last() else {
+        let Some(seat_obj) = self.input.seat_objects.last() else {
             return Ok(());
         };
         let Some(themed_pointer) = seat_obj.pointer.as_ref() else {
@@ -57,7 +57,7 @@ impl WprsClientState {
             return Ok(());
         };
 
-        match cursor_image.status {
+        match &cursor_image.status {
             CursorImageStatus::Named(name) => {
                 themed_pointer
                     .set_cursor(
@@ -76,11 +76,11 @@ impl WprsClientState {
                     .clients
                     .get(&client_surface.client)
                     .and_then(|client| client.surfaces.get(&client_surface.surface))
-                    .map(|surface| surface.wl_surface().clone())
+                    .map(WaylandSurface::wl_surface)
                     .context(loc!(), "current_cursor_image references unknown surface")?;
                 themed_pointer.pointer().set_cursor(
-                    self.last_enter_serial,
-                    Some(&cursor_wl_surface),
+                    self.input.last_enter_serial,
+                    Some(cursor_wl_surface),
                     hotspot.x,
                     hotspot.y,
                 );
@@ -94,19 +94,19 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     pub(super) fn handle_cursor_image(&mut self, cursor_image: CursorImage) -> Result<()> {
-        if cursor_image.seq < self.last_cursor_seq {
+        if cursor_image.seq < self.input.last_cursor_seq {
             debug!(
                 "ignoring stale cursor image seq {} < {}",
-                cursor_image.seq, self.last_cursor_seq
+                cursor_image.seq, self.input.last_cursor_seq
             );
             return Ok(());
         }
-        self.last_cursor_seq = cursor_image.seq;
+        self.input.last_cursor_seq = cursor_image.seq;
         if let CursorImageStatus::Surface { client_surface, .. } = cursor_image.status {
             self.ensure_cursor_surface(client_surface)
                 .location(loc!())?;
         }
-        self.current_cursor_image = Some(cursor_image);
+        self.input.current_cursor_image = Some(cursor_image);
         self.apply_current_cursor_image()
     }
 }

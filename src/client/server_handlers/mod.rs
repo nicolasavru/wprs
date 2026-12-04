@@ -42,13 +42,7 @@ use crate::serialization::wayland::DataRequest;
 impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
     fn handle_client_disconnected(&mut self, client: ClientId) -> Result<()> {
-        self.current_cursor_image.take_if(|img| {
-            matches!(
-                &img.status,
-                CursorImageStatus::Surface { client_surface, .. }
-                    if client_surface.client == client
-            )
-        });
+        self.input.clear_cursor_for_client(client);
         if let Some(mut remote_client) = self.remote_display.clients.remove(&client) {
             subsurface::detach_all_subsurfaces(&mut remote_client.surfaces);
         }
@@ -103,7 +97,6 @@ impl WprsClientState {
                 .send(SendType::Object(Event::FrameAck { seq: frame_seq }));
             return Err(err).location(loc!());
         }
-        self.decode_in_flight = true;
         Ok(())
     }
 
@@ -133,7 +126,10 @@ impl WprsClientState {
     }
 
     fn dispatch_ordered_request(&mut self, request: RecvType<Request>) -> Result<()> {
-        debug_assert!(!self.decode_in_flight);
+        assert!(
+            !self.decode_pipeline.is_in_flight(),
+            "Ordered request dispatched while decode is in flight.",
+        );
         match request {
             RecvType::Connected => unreachable!("client never receives RecvType::Connected"),
             RecvType::Disconnected => unreachable!("client never receives RecvType::Disconnected"),
@@ -154,9 +150,7 @@ impl WprsClientState {
     }
 
     fn drain_pending_ordered_requests(&mut self) {
-        while !self.decode_in_flight
-            && let Some(request) = self.pending_ordered_requests.pop_front()
-        {
+        while let Some(request) = self.decode_pipeline.next_ready_ordered_request() {
             self.dispatch_ordered_request(request)
                 .log_and_ignore(loc!());
         }
@@ -172,7 +166,7 @@ impl WprsClientState {
         level = "debug"
     )]
     pub fn handle_decode_result(&mut self, result: DecodeResult) {
-        self.decode_in_flight = false;
+        self.decode_pipeline.finish_in_flight();
         let DecodeResult {
             client_id,
             surface_id,
@@ -190,7 +184,7 @@ impl WprsClientState {
                         RemoteSurface::new(
                             client.id,
                             surface_id,
-                            &self.compositor_state,
+                            &self.globals.compositor_state,
                             &self.qh,
                             &mut self.object_bimap,
                         )
@@ -236,11 +230,9 @@ impl WprsClientState {
                 .log_and_ignore(loc!());
             return;
         }
-        if self.decode_in_flight {
-            self.pending_ordered_requests.push_back(request);
+        let Some(request) = self.decode_pipeline.enqueue_if_in_flight(request) else {
             return;
-        }
-        debug_assert!(self.pending_ordered_requests.is_empty());
+        };
         self.dispatch_ordered_request(request)
             .log_and_ignore(loc!());
         // TODO: maybe send errors back to the server.
@@ -248,7 +240,7 @@ impl WprsClientState {
 
     #[cfg(test)]
     pub(crate) fn drain_pending_decode(&mut self) {
-        while self.decode_in_flight {
+        while self.decode_pipeline.is_in_flight() {
             let result = self
                 .decode_pipeline
                 .recv_result_for_test()

@@ -30,7 +30,6 @@ use crate::serialization::Event;
 use crate::serialization::SendType;
 use crate::serialization::wayland;
 use crate::serialization::wayland::BufferAssignment;
-use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::SurfaceRequest;
@@ -75,7 +74,7 @@ impl WprsClientState {
                     RemoteSurface::new(
                         client.id,
                         surface_id,
-                        &self.compositor_state,
+                        &self.globals.compositor_state,
                         &self.qh,
                         &mut self.object_bimap,
                     )
@@ -100,15 +99,21 @@ impl WprsClientState {
 
             remote_surface.set_viewport_state(
                 surface_state.viewport_state,
-                &self.wp_viewporter,
+                &self.globals.wp_viewporter,
                 &self.qh,
             );
 
             remote_surface
-                .set_input_region(surface_state.input_region.take(), &self.compositor_state)
+                .set_input_region(
+                    surface_state.input_region.take(),
+                    &self.globals.compositor_state,
+                )
                 .location(loc!())?;
             remote_surface
-                .set_opaque_region(surface_state.opaque_region.take(), &self.compositor_state)
+                .set_opaque_region(
+                    surface_state.opaque_region.take(),
+                    &self.globals.compositor_state,
+                )
                 .location(loc!())?;
 
             remote_surface
@@ -133,8 +138,8 @@ impl WprsClientState {
             surface_id,
             &surface_state.z_ordered_children,
             surfaces,
-            &self.compositor_state,
-            &self.subcompositor,
+            &self.globals.compositor_state,
+            &self.globals.subcompositor,
             &self.qh,
             &mut self.object_bimap,
         )
@@ -148,8 +153,8 @@ impl WprsClientState {
                 surface_state,
                 surface_id,
                 surfaces,
-                &self.compositor_state,
-                &self.subcompositor,
+                &self.globals.compositor_state,
+                &self.globals.subcompositor,
                 &self.qh,
                 &mut self.object_bimap,
             )
@@ -158,8 +163,8 @@ impl WprsClientState {
                 surface_state,
                 surface_id,
                 surfaces,
-                &self.xdg_shell_state,
-                &self.output_state,
+                &self.globals.xdg_shell_state,
+                &self.globals.output_state,
                 &self.qh,
                 &self.title_prefix,
             )
@@ -168,7 +173,7 @@ impl WprsClientState {
                 surface_state,
                 surface_id,
                 surfaces,
-                &self.xdg_shell_state,
+                &self.globals.xdg_shell_state,
                 primary_seat.as_ref(),
                 &self.qh,
             )
@@ -207,14 +212,7 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     pub(super) fn handle_surface_destroy(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
-        self.current_cursor_image.take_if(|img| {
-            matches!(
-                &img.status,
-                CursorImageStatus::Surface { client_surface, .. }
-                    if client_surface.client == client_id
-                        && client_surface.surface == surface_id
-            )
-        });
+        self.input.clear_cursor_for_surface(client_id, surface_id);
         self.object_bimap.remove_by_left(&(client_id, surface_id));
         if let Some(client) = self.remote_display.clients.get_mut(&client_id) {
             subsurface::destroy_surface(surface_id, &mut client.surfaces);

@@ -98,7 +98,7 @@ fn test_wprsc_dnd_offer_leave_and_post_drop_ask() {
             },
         ))]
     );
-    assert!(h.client.active_dnd_offer.is_none());
+    assert!(h.client.selection.active_dnd_offer.is_none());
 
     // 2. Drop followed by leave preserves the offer in `dropped_dnd_offers`
     // so post-drop Ask accept/set_actions/receive/finish all reach the host
@@ -489,7 +489,7 @@ fn test_wprsc_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
 
     // 2. Receive side (`DataRequest::TransferData`): 0 B, exact 64 KiB,
     // 1 MiB multi-chunk streaming, and BrokenPipe early close.
-    h.client.last_implicit_grab_serial = Some(11);
+    h.client.input.last_implicit_grab_serial = Some(11);
 
     h.client
         .handle_request(RecvType::Object(Request::Data(DataRequest::SourceRequest(
@@ -548,7 +548,7 @@ fn test_wprsc_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
                 ))));
         }
         assert_eq!(reader_thread.join().unwrap(), expected);
-        assert!(h.client.pending_send_pipes.is_empty());
+        assert!(h.client.selection.pending_send_pipes.is_empty());
     }
 
     // BrokenPipe: host destination drops read end immediately; multi-chunk
@@ -584,7 +584,7 @@ fn test_wprsc_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
             bp_tid,
             DataToTransfer::empty_eof(),
         ))));
-    assert!(h.client.pending_send_pipes.is_empty());
+    assert!(h.client.selection.pending_send_pipes.is_empty());
 
     // 3. Disconnect stops an active send-side reader thread cleanly so it
     // drops the read pipe and causes the host source write to fail with EPIPE.

@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::VecDeque;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -30,6 +30,7 @@ use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::compositor::FrameCallbackData;
 use smithay_client_toolkit::compositor::Surface;
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
+use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
 use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
 use smithay_client_toolkit::data_device_manager::data_offer::SelectionOffer;
 use smithay_client_toolkit::data_device_manager::data_source::CopyPasteSource;
@@ -44,6 +45,8 @@ use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::backend::ObjectId as SctkObjectId;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
@@ -79,7 +82,6 @@ use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
-use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
@@ -92,6 +94,8 @@ use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::CursorImage;
+use crate::serialization::wayland::CursorImageStatus;
+use crate::serialization::wayland::DataTransferTarget;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::ViewportState;
@@ -240,58 +244,262 @@ impl ClientHeartbeatState {
     }
 }
 
+/// Host Wayland compositor globals bound by `wprsc`.
+pub(crate) struct WaylandGlobals {
+    pub(crate) registry_state: RegistryState,
+    pub(crate) seat_state: SeatState,
+    pub(crate) output_state: OutputState,
+    pub(crate) compositor_state: CompositorState,
+    pub(crate) subcompositor: WlSubcompositor,
+    pub(crate) shm_state: Shm,
+    pub(crate) xdg_shell_state: XdgShell,
+    pub(crate) wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
+    pub(crate) data_device_manager_state: DataDeviceManagerState,
+    pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
+}
+
+impl WaylandGlobals {
+    fn bind(globals: &GlobalList, qh: &QueueHandle<WprsClientState>) -> Result<Self> {
+        Ok(Self {
+            registry_state: RegistryState::new(globals),
+            seat_state: SeatState::new(globals, qh),
+            output_state: OutputState::new(globals, qh),
+            compositor_state: CompositorState::bind(globals, qh)
+                .context(loc!(), "wl_compositor is not available")?,
+            subcompositor: globals
+                .bind(qh, 1..=1, SubCompositorData)
+                .context(loc!(), "wl_subcompositor is not available")?,
+            shm_state: Shm::bind(globals, qh).context(loc!(), "wl_shm is not available")?,
+            xdg_shell_state: XdgShell::bind(globals, qh)
+                .context(loc!(), "xdg shell is not available")?,
+            wp_viewporter: SimpleGlobal::<WpViewporter, 1>::bind(globals, qh)
+                .context(loc!(), "wp_viewporter is not available")
+                .warn(loc!())
+                .ok(),
+            data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
+                .context(loc!(), "data device manager is not available")?,
+            primary_selection_manager_state: PrimarySelectionManagerState::bind(globals, qh)
+                .context(loc!(), "primary selection manager is not available")
+                .warn(loc!())
+                .ok(),
+        })
+    }
+}
+
+/// Host seat objects, input serials, pressed key/button state, and cursor state.
+#[derive(Default)]
+pub(crate) struct InputState {
+    pub(crate) seat_objects: Vec<SeatObject<ThemedPointer>>,
+    pub(crate) last_enter_serial: u32,
+    pub(crate) last_implicit_grab_serial: Option<u32>,
+    pub(crate) last_mouse_down_serial: Option<u32>,
+    pub(crate) pressed_buttons: HashSet<u32>,
+    pub(crate) sent_pressed_keys: HashSet<u32>,
+    pub(crate) sent_pressed_buttons: HashSet<u32>,
+    pub(crate) current_cursor_image: Option<CursorImage>,
+    pub(crate) last_cursor_seq: u64,
+}
+
+impl InputState {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn data_device_for(&self, data_device: &WlDataDevice) -> Option<&DataDevice> {
+        self.seat_objects
+            .iter()
+            .find(|seat| seat.data_device.inner() == data_device)
+            .map(|seat| &seat.data_device)
+    }
+
+    pub(crate) fn clear_cursor_for_client(&mut self, client_id: ClientId) {
+        self.current_cursor_image.take_if(|img| {
+            matches!(
+                &img.status,
+                CursorImageStatus::Surface { client_surface, .. }
+                    if client_surface.client == client_id
+            )
+        });
+    }
+
+    pub(crate) fn clear_cursor_for_surface(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) {
+        self.current_cursor_image.take_if(|img| {
+            matches!(
+                &img.status,
+                CursorImageStatus::Surface { client_surface, .. }
+                    if client_surface.client == client_id
+                        && client_surface.surface == surface_id
+            )
+        });
+    }
+}
+
+/// Clipboard, primary selection, drag-and-drop, and in-flight data transfer state.
+pub(crate) struct SelectionState {
+    pub(crate) clipboard_source: Option<CopyPasteSource>,
+    pub(crate) clipboard_offer: Option<SelectionOffer>,
+    dnd_source: Option<(u64, DragSource)>,
+    dnd_source_dropped: bool,
+    next_dnd_offer_id: u64,
+    pub(crate) active_dnd_offer: Option<(u64, DragOffer)>,
+    pub(crate) dropped_dnd_offers: HashMap<u64, DragOffer>,
+    next_transfer_id: u64,
+    pub(crate) pending_send_pipes: PendingDataTransfers,
+    pub(crate) primary_source: Option<PrimarySelectionSource>,
+    pub(crate) primary_offer: Option<PrimarySelectionOffer>,
+}
+
+impl SelectionState {
+    pub(crate) fn new() -> Self {
+        Self {
+            clipboard_source: None,
+            clipboard_offer: None,
+            dnd_source: None,
+            dnd_source_dropped: false,
+            next_dnd_offer_id: 1,
+            active_dnd_offer: None,
+            dropped_dnd_offers: HashMap::new(),
+            next_transfer_id: 1,
+            pending_send_pipes: PendingDataTransfers::new(),
+            primary_source: None,
+            primary_offer: None,
+        }
+    }
+
+    pub(crate) fn has_dnd_source(&self) -> bool {
+        self.dnd_source.is_some()
+    }
+
+    pub(crate) fn transfer_target_for(&self, source: &WlDataSource) -> Option<DataTransferTarget> {
+        match (&self.clipboard_source, &self.dnd_source) {
+            (Some(clipboard_source), _) if source == clipboard_source.inner() => {
+                Some(DataTransferTarget::Selection)
+            },
+            (_, Some((source_id, dnd_source))) if source == dnd_source.inner() => {
+                Some(DataTransferTarget::DnD(*source_id))
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn register_send_pipe(&mut self, fd: OwnedFd) -> u64 {
+        let transfer_id = self.next_transfer_id;
+        self.next_transfer_id += 1;
+        self.pending_send_pipes.insert(transfer_id, fd);
+        transfer_id
+    }
+
+    pub(crate) fn set_dnd_source(&mut self, source_id: u64, source: DragSource) {
+        self.dnd_source = Some((source_id, source));
+        self.dnd_source_dropped = false;
+    }
+
+    pub(crate) fn cancel_dnd_source_by_id(&mut self, source_id: u64) -> bool {
+        if self
+            .dnd_source
+            .take_if(|(id, _)| *id == source_id)
+            .is_some()
+        {
+            self.dnd_source_dropped = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn dnd_source_id_for(&self, source: &WlDataSource) -> Option<u64> {
+        self.dnd_source
+            .as_ref()
+            .and_then(|(id, dnd_source)| (dnd_source.inner() == source).then_some(*id))
+    }
+
+    pub(crate) fn mark_dnd_source_dropped(&mut self, source: &WlDataSource) -> Option<u64> {
+        let source_id = self.dnd_source_id_for(source)?;
+        self.dnd_source_dropped = true;
+        Some(source_id)
+    }
+
+    pub(crate) fn take_dnd_source_matching(&mut self, source: &WlDataSource) -> Option<u64> {
+        let (source_id, _) = self
+            .dnd_source
+            .take_if(|(_, dnd_source)| dnd_source.inner() == source)?;
+        self.dnd_source_dropped = false;
+        Some(source_id)
+    }
+
+    pub(crate) fn take_undropped_dnd_source(&mut self) -> Option<u64> {
+        if self.dnd_source_dropped {
+            return None;
+        }
+        self.dnd_source.take().map(|(source_id, _)| source_id)
+    }
+
+    pub(crate) fn set_active_dnd_offer(&mut self, offer: DragOffer) -> u64 {
+        let offer_id = self.next_dnd_offer_id;
+        self.next_dnd_offer_id += 1;
+        self.active_dnd_offer = Some((offer_id, offer));
+        offer_id
+    }
+
+    pub(crate) fn dnd_offer_by_id(&self, offer_id: u64) -> Option<&DragOffer> {
+        if let Some((active_id, offer)) = &self.active_dnd_offer
+            && *active_id == offer_id
+        {
+            return Some(offer);
+        }
+        self.dropped_dnd_offers.get(&offer_id)
+    }
+
+    pub(crate) fn take_dnd_offer_by_id(&mut self, offer_id: u64) -> Option<DragOffer> {
+        if let Some((_, offer)) = self.active_dnd_offer.take_if(|(id, _)| *id == offer_id) {
+            return Some(offer);
+        }
+        self.dropped_dnd_offers.remove(&offer_id)
+    }
+
+    pub(crate) fn dnd_offer_id_for(&self, offer: &DragOffer) -> Option<u64> {
+        if let Some((active_id, active_offer)) = &self.active_dnd_offer
+            && active_offer.inner() == offer.inner()
+        {
+            return Some(*active_id);
+        }
+        self.dropped_dnd_offers
+            .iter()
+            .find_map(|(&id, dropped)| (dropped.inner() == offer.inner()).then_some(id))
+    }
+}
+
+impl Default for SelectionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct WprsClientState {
     qh: QueueHandle<Self>,
     conn: Connection,
     pub capabilities: Arc<CapabilitiesLatch>,
 
-    registry_state: RegistryState,
-    seat_state: SeatState,
-    output_state: OutputState,
-    compositor_state: CompositorState,
-    subcompositor: WlSubcompositor,
-    shm_state: Shm,
-    xdg_shell_state: XdgShell,
-    wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
-
-    data_device_manager_state: DataDeviceManagerState,
-    primary_selection_manager_state: Option<PrimarySelectionManagerState>,
-
-    seat_objects: Vec<SeatObject<ThemedPointer>>,
-    selection_source: Option<CopyPasteSource>,
-    selection_offer: Option<SelectionOffer>,
-    dnd_source: Option<(u64, DragSource)>,
-    dnd_source_dropped: bool,
-    next_dnd_offer_id: u64,
-    active_dnd_offer: Option<(u64, DragOffer)>,
-    dropped_dnd_offers: HashMap<u64, DragOffer>,
-    next_transfer_id: u64,
-    pending_send_pipes: PendingDataTransfers,
-    primary_selection_source: Option<PrimarySelectionSource>,
-    primary_selection_offer: Option<PrimarySelectionOffer>,
+    globals: WaylandGlobals,
+    input: InputState,
+    selection: SelectionState,
 
     serializer: Serializer<Event, Request>,
     remote_display: RemoteDisplay,
-    // left: remote object IDs, right: local "native" object IDs
+    // Left: remote object IDs; right: local "native" object IDs.
     pub object_bimap: ObjectBimap,
 
-    last_enter_serial: u32,
-    last_implicit_grab_serial: Option<u32>,
-    last_mouse_down_serial: Option<u32>,
-    pressed_buttons: HashSet<u32>,
-    sent_pressed_keys: HashSet<u32>,
-    sent_pressed_buttons: HashSet<u32>,
-    current_cursor_image: Option<CursorImage>,
-    last_cursor_seq: u64,
     pub(crate) heartbeat: ClientHeartbeatState,
     timed_out: bool,
-
     title_prefix: String,
 
-    decode_in_flight: bool,
-    pending_ordered_requests: VecDeque<RecvType<Request>>,
-    // Declared after `remote_display` and `pending_ordered_requests` so all
-    // `ShmBuffer`s and queued tile channels drop before joining `"wprsc-decode"`.
+    // Declared after `serializer` and `remote_display` so the active socket
+    // shuts down and all `ShmBuffer`s drop before `DecodePipeline::drop` clears
+    // queued tile channels and joins `"wprsc-decode"`.
     decode_pipeline: DecodePipeline,
 }
 
@@ -305,12 +513,11 @@ impl WprsClientState {
     ) -> Result<Self> {
         options.compression_mode.validate().location(loc!())?;
         options.tile_cache_l2.validate().location(loc!())?;
-        let shm_state = Shm::bind(&globals, &qh).context(loc!(), "wl_shm is not available")?;
+        let globals = WaylandGlobals::bind(&globals, &qh).location(loc!())?;
 
-        // size doesn't really matter, the pool will be automatically grown as
-        // necessary.
-        let pool =
-            ShmSlotPool::new(3840 * 2160, &shm_state).context(loc!(), "failed to create pool")?;
+        // Size doesn't really matter; the pool grows automatically as needed.
+        let pool = ShmSlotPool::new(3840 * 2160, &globals.shm_state)
+            .context(loc!(), "failed to create pool")?;
 
         let decompressor = ShardingDecompressor::new(default_worker_count()).location(loc!())?;
         let tile_cache = filtering::ClientTileCache::with_budgets(
@@ -321,64 +528,21 @@ impl WprsClientState {
             DecodePipeline::new(pool, decompressor, tile_cache).location(loc!())?;
 
         let state = Self {
-            qh: qh.clone(),
+            qh,
             conn,
             capabilities: Arc::default(),
-            registry_state: RegistryState::new(&globals),
-            seat_state: SeatState::new(&globals, &qh),
-            output_state: OutputState::new(&globals, &qh),
-            compositor_state: CompositorState::bind(&globals, &qh)
-                .context(loc!(), "wl_compositor is not available")?,
-            subcompositor: globals
-                .bind(&qh, 1..=1, SubCompositorData)
-                .context(loc!(), "wl_subcompositor is not available")?,
-            shm_state,
-            xdg_shell_state: XdgShell::bind(&globals, &qh)
-                .context(loc!(), "xdg shell is not available")?,
-            wp_viewporter: SimpleGlobal::<WpViewporter, 1>::bind(&globals, &qh)
-                .context(loc!(), "wp_viewporter is not available")
-                .warn(loc!())
-                .ok(),
-            data_device_manager_state: DataDeviceManagerState::bind(&globals, &qh)
-                .context(loc!(), "data device manager is not available")?,
-            primary_selection_manager_state: PrimarySelectionManagerState::bind(&globals, &qh)
-                .context(loc!(), "primary selection manager is not available")
-                .warn(loc!())
-                .ok(),
-
-            seat_objects: Vec::new(),
-            selection_source: None,
-            selection_offer: None,
-            dnd_source: None,
-            dnd_source_dropped: false,
-            next_dnd_offer_id: 1,
-            active_dnd_offer: None,
-            dropped_dnd_offers: HashMap::new(),
-            next_transfer_id: 1,
-            pending_send_pipes: PendingDataTransfers::new(),
-            primary_selection_source: None,
-            primary_selection_offer: None,
-
+            globals,
+            input: InputState::new(),
+            selection: SelectionState::new(),
             serializer,
             remote_display: RemoteDisplay::new(),
             object_bimap: BiMap::new(),
-
-            last_enter_serial: 0,
-            last_implicit_grab_serial: None,
-            last_mouse_down_serial: None,
-            pressed_buttons: HashSet::new(),
-            sent_pressed_keys: HashSet::new(),
-            sent_pressed_buttons: HashSet::new(),
-            current_cursor_image: None,
-            last_cursor_seq: 0,
             heartbeat: ClientHeartbeatState::new(
                 constants::STALE_INPUT_THRESHOLD,
                 constants::STALL_TIMEOUT,
             ),
             timed_out: false,
             title_prefix: options.title_prefix,
-            decode_in_flight: false,
-            pending_ordered_requests: VecDeque::new(),
             decode_pipeline,
         };
         state
@@ -477,43 +641,11 @@ impl WprsClientState {
     }
 
     pub(crate) fn primary_seat(&self) -> Option<WlSeat> {
-        self.seat_objects
+        self.input
+            .seat_objects
             .last()
             .map(|seat_obj| seat_obj.seat.clone())
-            .or_else(|| self.seat_state.seats().next())
-    }
-
-    pub(crate) fn allocate_transfer_id(&mut self) -> u64 {
-        let id = self.next_transfer_id;
-        self.next_transfer_id += 1;
-        id
-    }
-
-    pub(crate) fn dnd_offer_by_id(&self, offer_id: u64) -> Option<&DragOffer> {
-        if let Some((active_id, offer)) = &self.active_dnd_offer
-            && *active_id == offer_id
-        {
-            return Some(offer);
-        }
-        self.dropped_dnd_offers.get(&offer_id)
-    }
-
-    pub(crate) fn take_dnd_offer_by_id(&mut self, offer_id: u64) -> Option<DragOffer> {
-        if let Some((_, offer)) = self.active_dnd_offer.take_if(|(id, _)| *id == offer_id) {
-            return Some(offer);
-        }
-        self.dropped_dnd_offers.remove(&offer_id)
-    }
-
-    pub(crate) fn dnd_offer_id_for(&self, offer: &DragOffer) -> Option<u64> {
-        if let Some((active_id, active_offer)) = &self.active_dnd_offer
-            && active_offer.inner() == offer.inner()
-        {
-            return Some(*active_id);
-        }
-        self.dropped_dnd_offers
-            .iter()
-            .find_map(|(&id, dropped)| (dropped.inner() == offer.inner()).then_some(id))
+            .or_else(|| self.globals.seat_state.seats().next())
     }
 }
 
