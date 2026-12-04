@@ -1,0 +1,453 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! End-to-end test harness wiring `RemoteApp <-> wprsd <-> Unix socket <-> wprsc <-> MockHost`
+//! in a single process with deterministic `pump_once` / `pump_until` stepping.
+
+use std::env;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+
+use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::calloop::channel::Event as ChannelEvent;
+use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::Display;
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::reexports::client::Connection;
+use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
+use wprs::client::ClientOptions;
+use wprs::client::WprsClientState;
+use wprs::serialization::CompressionMode;
+use wprs::serialization::Event;
+use wprs::serialization::Request;
+use wprs::serialization::Serializer;
+use wprs::serialization::TileCacheConfig;
+use wprs::server::WprsServerState;
+use wprs::server::smithay_handlers::ClientState;
+
+use crate::mock_host::MockHost;
+use crate::pipe_io::AsyncPipeReader;
+use crate::remote_app::RemoteApp;
+
+/// Generous ceiling for deterministic `pump_until` predicates so tests never
+/// flake under CPU contention while exiting immediately on predicate match.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Serializes `TempSocketDir::new` and `Serializer::new_server` because
+/// `wprs::utils::bind_user_socket` temporarily mutates process-wide `umask`
+/// (stripping `S_IXUSR`) around `UnixListener::bind`, which would otherwise race
+/// with concurrent `fs::create_dir` calls in parallel test threads.
+static UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+struct TempSocketDir {
+    path: PathBuf,
+}
+
+impl TempSocketDir {
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+        let _guard = UMASK_LOCK.lock().unwrap();
+        let base = env::temp_dir();
+        let pid = process::id();
+        loop {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("wprs-e2e-{pid}-{id}-{tag}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self { path },
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("Failed to create temp E2E dir {}: {err}", path.display()),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempSocketDir {
+    fn drop(&mut self) {
+        // Best-effort cleanup of temp socket dir on teardown.
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Real `wprsd` instance running in-process over a real Unix domain socket.
+pub struct WprsdNode {
+    event_loop: Option<EventLoop<'static, WprsServerState>>,
+    display: Option<Display<WprsServerState>>,
+    state: Option<WprsServerState>,
+    socket_path: PathBuf,
+}
+
+impl WprsdNode {
+    fn new(socket_path: PathBuf) -> Self {
+        let mut serializer: Serializer<Request, Event> = {
+            let _guard = UMASK_LOCK.lock().unwrap();
+            Serializer::new_server(&socket_path).expect("Failed to start wprsd Serializer.")
+        };
+        let reader = serializer
+            .reader()
+            .expect("wprsd Serializer missing reader channel.");
+
+        let event_loop: EventLoop<WprsServerState> =
+            EventLoop::try_new().expect("Failed to create wprsd EventLoop.");
+        let display: Display<WprsServerState> =
+            Display::new().expect("Failed to create wprsd Wayland Display.");
+
+        let mut state = WprsServerState::new(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            false,
+            Duration::from_millis(16),
+            false,
+        );
+        state
+            .seat
+            .add_keyboard(Default::default(), 200, 200)
+            .expect("Failed to add keyboard to wprsd seat.");
+        state.seat.add_pointer();
+
+        event_loop
+            .handle()
+            .insert_source(reader, |event, _metadata, state| match event {
+                ChannelEvent::Msg((conn_id, msg)) => state.handle_event(conn_id, msg),
+                ChannelEvent::Closed => {
+                    unreachable!("wprsd serializer reader channel closed unexpectedly.");
+                },
+            })
+            .expect("Failed to register wprsd serializer reader on EventLoop.");
+
+        Self {
+            event_loop: Some(event_loop),
+            display: Some(display),
+            state: Some(state),
+            socket_path,
+        }
+    }
+
+    pub fn state(&self) -> &WprsServerState {
+        self.state
+            .as_ref()
+            .expect("WprsdNode state already dropped.")
+    }
+
+    fn insert_app_client(&self, stream: UnixStream) {
+        let writer = self.state().serializer.writer();
+        self.display
+            .as_ref()
+            .expect("WprsdNode display already dropped.")
+            .handle()
+            .insert_client(stream, Arc::new(ClientState::new(writer)))
+            .expect("Failed to insert remote app client into wprsd Display.");
+    }
+
+    fn pump(&mut self) {
+        let display = self.display.as_mut().expect("WprsdNode display dropped.");
+        let event_loop = self
+            .event_loop
+            .as_mut()
+            .expect("WprsdNode event_loop dropped.");
+        let state = self.state.as_mut().expect("WprsdNode state dropped.");
+
+        display
+            .dispatch_clients(state)
+            .expect("wprsd dispatch_clients failed.");
+        event_loop
+            .dispatch(Some(Duration::ZERO), state)
+            .expect("wprsd event_loop dispatch failed.");
+        display
+            .flush_clients()
+            .expect("wprsd flush_clients failed.");
+    }
+}
+
+impl Drop for WprsdNode {
+    fn drop(&mut self) {
+        // Drop the calloop `EventLoop` (which owns `reader_rx`) before waking
+        // `accept_loop` so `accept_loop` immediately observes channel closure
+        // and exits cleanly instead of leaking a thread blocked in `accept()`.
+        self.event_loop.take();
+        self.state.take();
+        self.display.take();
+        let _ = UnixStream::connect(&self.socket_path);
+    }
+}
+
+/// Real `wprsc` instance connected to `wprsd` over a Unix domain socket and to
+/// `MockHost` over a `UnixStream::pair`.
+pub struct WprscNode {
+    // Declared FIRST so `WprsClientState::drop` runs `disconnect_active_connection()`
+    // before `event_loop` or `conn` drops, guaranteeing `client_loop` observes
+    // `local_disconnect == true` and returns cleanly instead of calling `exit(1)`.
+    pub state: WprsClientState,
+    event_loop: EventLoop<'static, WprsClientState>,
+    conn: Connection,
+}
+
+impl WprscNode {
+    fn connect(socket_path: &Path, host: &mut MockHost, options: ClientOptions) -> (Self, Client) {
+        let (host_sock, client_sock) =
+            UnixStream::pair().expect("Failed to create UnixStream pair for wprsc <-> host.");
+        let host_client = host.insert_client(host_sock);
+        let conn = Connection::from_socket(client_sock)
+            .expect("Failed to wrap client UnixStream in Connection.");
+
+        // `registry_queue_init` performs a synchronous Wayland roundtrip against
+        // `MockHost`, so pump `MockHost` on the test thread while it runs in a
+        // short-lived scoped thread.
+        let (globals, event_queue) = thread::scope(|scope| {
+            let init = scope.spawn(|| {
+                registry_queue_init::<WprsClientState>(&conn)
+                    .expect("wprsc registry_queue_init against MockHost failed.")
+            });
+            while !init.is_finished() {
+                host.dispatch();
+                thread::yield_now();
+            }
+            init.join().expect("registry_queue_init thread panicked.")
+        });
+
+        let mut serializer: Serializer<Event, Request> =
+            Serializer::new_client(socket_path).expect("wprsc Serializer::new_client failed.");
+        let reader = serializer
+            .reader()
+            .expect("wprsc Serializer missing reader channel.");
+
+        let mut state = WprsClientState::new(
+            event_queue.handle(),
+            globals,
+            conn.clone(),
+            serializer,
+            options,
+        )
+        .expect("WprsClientState::new failed.");
+        let decode_results = state
+            .take_decode_result_channel()
+            .expect("WprsClientState missing decode result channel.");
+
+        let event_loop: EventLoop<WprsClientState> =
+            EventLoop::try_new().expect("Failed to create wprsc EventLoop.");
+
+        event_loop
+            .handle()
+            .insert_source(reader, |event, _metadata, state: &mut WprsClientState| {
+                if let ChannelEvent::Msg((_, msg)) = event {
+                    state.handle_request(msg);
+                }
+            })
+            .expect("Failed to register wprsc reader on EventLoop.");
+
+        event_loop
+            .handle()
+            .insert_source(
+                decode_results,
+                |event, _metadata, state: &mut WprsClientState| {
+                    if let ChannelEvent::Msg(result) = event {
+                        state.handle_decode_result(result);
+                    }
+                },
+            )
+            .expect("Failed to register wprsc decode_results on EventLoop.");
+
+        WaylandSource::new(conn.clone(), event_queue)
+            .insert(event_loop.handle())
+            .expect("Failed to insert wprsc WaylandSource into EventLoop.");
+
+        (
+            Self {
+                state,
+                event_loop,
+                conn,
+            },
+            host_client,
+        )
+    }
+
+    fn pump(&mut self) {
+        self.conn.flush().expect("wprsc Wayland flush failed.");
+        self.event_loop
+            .dispatch(Some(Duration::ZERO), &mut self.state)
+            .expect("wprsc event_loop dispatch failed.");
+        self.conn
+            .flush()
+            .expect("wprsc Wayland post-dispatch flush failed.");
+    }
+}
+
+/// Complete in-process E2E stack: `RemoteApp <-> wprsd <-> Unix socket <-> wprsc <-> MockHost`.
+pub struct E2eHarness {
+    // Field declaration order defines drop order (even on test panic unwind):
+    // 1. `client` drops FIRST while `server` is still alive so `wprsc`'s
+    //    `client_loop` sees `local_disconnect == true` and exits cleanly.
+    // 2. `app` closes its Wayland socket to `wprsd`.
+    // 3. `server` tears down `wprsd` and wakes `accept_loop`.
+    // 4. `host` tears down `MockHost`.
+    // 5. `temp_dir` removes the temp socket directory last.
+    pub client: Option<WprscNode>,
+    pub app: RemoteApp,
+    pub server: WprsdNode,
+    pub host: MockHost,
+    host_client: Option<Client>,
+    temp_dir: TempSocketDir,
+}
+
+impl E2eHarness {
+    pub fn new(tag: &str, options: ClientOptions) -> Self {
+        let expected_mode = options.compression_mode;
+        let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
+
+        let temp_dir = TempSocketDir::new(tag);
+        let socket_path = temp_dir.path().join("wprs.sock");
+        let server = WprsdNode::new(socket_path.clone());
+
+        let (server_app_sock, client_app_sock) =
+            UnixStream::pair().expect("Failed to create UnixStream pair for app <-> wprsd.");
+        server.insert_app_client(server_app_sock);
+        let app = RemoteApp::from_socket(client_app_sock, temp_dir.path().to_path_buf());
+
+        let mut host = MockHost::new();
+        let (client, host_client) = WprscNode::connect(&socket_path, &mut host, options);
+
+        let mut harness = Self {
+            client: Some(client),
+            app,
+            server,
+            host,
+            host_client: Some(host_client),
+            temp_dir,
+        };
+        harness.wait_for_session_ready(expected_mode, expected_tile_cache_l2);
+        harness.pump_until(DEFAULT_TIMEOUT, "remote app initial globals", |h| {
+            h.app.state.is_ready()
+        });
+        harness.roundtrip_app();
+        harness
+    }
+
+    pub fn with_default_options(tag: &str) -> Self {
+        Self::new(tag, ClientOptions::default())
+    }
+
+    fn wait_for_session_ready(
+        &mut self,
+        expected_mode: CompressionMode,
+        expected_tile_cache_l2: TileCacheConfig,
+    ) {
+        self.pump_until(
+            DEFAULT_TIMEOUT,
+            "wprsc <-> wprsd handshake and host seat/output sync",
+            |h| {
+                let client = h.client.as_ref().expect("wprsc must be connected.");
+                h.server.state().serializer.other_end_connected()
+                    && h.server.state().compression_mode == expected_mode
+                    && h.server.state().current_tile_cache_config() == expected_tile_cache_l2
+                    && !h.server.state().outputs.is_empty()
+                    && client.state.capabilities.get(Duration::ZERO).is_some()
+                    && h.host.client_has_bound_seat_devices()
+            },
+        );
+        let host_client = self.host_client.clone();
+        self.host.set_data_device_focus(host_client);
+        self.pump_once();
+    }
+
+    pub fn pump_once(&mut self) {
+        self.app.pump();
+        self.server.pump();
+        if let Some(client) = &mut self.client {
+            client.pump();
+        }
+        self.host.dispatch();
+        if let Some(client) = &mut self.client {
+            client.pump();
+        }
+        self.server.pump();
+        self.app.pump();
+    }
+
+    pub fn pump_until(
+        &mut self,
+        timeout: Duration,
+        description: &str,
+        mut predicate: impl FnMut(&Self) -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        let mut spins = 0u32;
+        loop {
+            self.pump_once();
+            if predicate(self) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Timed out after {timeout:?} waiting for: {description}",
+            );
+            spins += 1;
+            if spins < 8 {
+                thread::yield_now();
+            } else {
+                // Brief yield so background encode/decode/socket threads make
+                // prompt progress even under `taskset -c 0-1` CPU contention.
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    pub fn roundtrip_app(&mut self) {
+        let done = self.app.start_sync();
+        self.pump_until(DEFAULT_TIMEOUT, "remote app wl_display.sync", |_| {
+            done.load(Ordering::Acquire)
+        });
+    }
+
+    pub fn read_pipe_to_end(&mut self, reader: &mut AsyncPipeReader, description: &str) -> Vec<u8> {
+        self.pump_until(DEFAULT_TIMEOUT, description, |_| reader.poll());
+        reader.data().to_vec()
+    }
+
+    pub fn disconnect_client(&mut self) {
+        self.client = None;
+        self.host_client = None;
+    }
+
+    pub fn reconnect_client_on_fresh_host(&mut self, options: ClientOptions) {
+        assert!(
+            self.client.is_none(),
+            "disconnect_client() must be called before reconnect_client_on_fresh_host().",
+        );
+        let expected_mode = options.compression_mode;
+        let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
+        let socket_path = self.temp_dir.path().join("wprs.sock");
+
+        self.host = MockHost::new();
+        let (client, host_client) = WprscNode::connect(&socket_path, &mut self.host, options);
+        self.client = Some(client);
+        self.host_client = Some(host_client);
+        self.wait_for_session_ready(expected_mode, expected_tile_cache_l2);
+    }
+}
