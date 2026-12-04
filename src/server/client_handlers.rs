@@ -48,6 +48,7 @@ use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
@@ -128,6 +129,7 @@ use crate::serialization::xdg_shell::ToplevelEvent;
 use crate::server::AckOutcome;
 use crate::server::ActivePointerGesture;
 use crate::server::ClientSession;
+use crate::server::DeferredPriority;
 use crate::server::DrainedDirtySync;
 use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
@@ -220,6 +222,108 @@ pub(crate) enum UnknownSurfaceErr {
     Surface(Client),
 }
 
+fn object_client_surface_from_map(
+    dh: &DisplayHandle,
+    object_map: &HashMap<WlSurfaceId, ObjectId>,
+    surface_id: &WlSurfaceId,
+) -> Result<(ObjectId, Client, WlSurface), UnknownSurfaceErr> {
+    let object_id = match object_map.get(surface_id) {
+        Some(object_id) => object_id.clone(),
+        None => {
+            return Err(UnknownSurfaceErr::ObjectId(*surface_id));
+        },
+    };
+    let Ok(client) = dh.get_client(object_id.clone()) else {
+        return Err(UnknownSurfaceErr::Client(object_id));
+    };
+
+    let Ok(surface) = client.object_from_protocol_id(dh, object_id.protocol_id()) else {
+        return Err(UnknownSurfaceErr::Surface(client));
+    };
+
+    Ok((object_id, client, surface))
+}
+
+/// Resolves the root window/toplevel `WlSurfaceId` for `surface` by walking
+/// subsurface (`compositor::get_parent`) and `xdg_popup` parent links.
+///
+/// Must be called outside any `compositor::with_states` callback because
+/// Smithay's per-surface state mutex is non-reentrant.
+fn window_root_surface_id(
+    dh: &DisplayHandle,
+    object_map: &HashMap<WlSurfaceId, ObjectId>,
+    surface: &WlSurface,
+) -> WlSurfaceId {
+    const MAX_POPUP_DEPTH: usize = 16;
+    let mut cur = surface.clone();
+    for _ in 0..MAX_POPUP_DEPTH {
+        while let Some(parent) = compositor::get_parent(&cur) {
+            cur = parent;
+        }
+        let (cur_id, popup_parent_id) = compositor::with_states(&cur, |surface_data| {
+            let id = WlSurfaceId::from_surface_data(surface_data);
+            let popup_parent =
+                surface_data
+                    .data_map
+                    .get::<LockedSurfaceState>()
+                    .and_then(|locked| match &locked.0.lock().unwrap().state.role {
+                        Some(Role::XdgPopup(popup)) => Some(popup.parent_surface_id),
+                        _ => None,
+                    });
+            (id, popup_parent)
+        });
+        let Some(parent_id) = popup_parent_id else {
+            return cur_id;
+        };
+        if parent_id == cur_id {
+            return cur_id;
+        }
+        let Ok((_, _, parent_surface)) = object_client_surface_from_map(dh, object_map, &parent_id)
+        else {
+            return cur_id;
+        };
+        if !parent_surface.is_alive() {
+            return cur_id;
+        }
+        cur = parent_surface;
+    }
+    WlSurfaceId::from_surface(&cur)
+}
+
+fn deferred_surface_priority(
+    dh: &DisplayHandle,
+    object_map: &HashMap<WlSurfaceId, ObjectId>,
+    surface_id: WlSurfaceId,
+    focused_root: Option<WlSurfaceId>,
+) -> DeferredPriority {
+    let Ok((_, _, surface)) = object_client_surface_from_map(dh, object_map, &surface_id) else {
+        return DeferredPriority {
+            is_focused_tree: false,
+            damage_area_px: u64::MAX,
+        };
+    };
+    if !surface.is_alive() {
+        return DeferredPriority {
+            is_focused_tree: false,
+            damage_area_px: u64::MAX,
+        };
+    }
+    let is_focused_tree =
+        focused_root.is_some_and(|root| window_root_surface_id(dh, object_map, &surface) == root);
+    let damage_area_px = compositor::with_states(&surface, |surface_data| {
+        surface_data
+            .data_map
+            .get::<LockedSurfaceState>()
+            .map_or(u64::MAX, |locked| {
+                locked.0.lock().unwrap().pending_damage_area_px()
+            })
+    });
+    DeferredPriority {
+        is_focused_tree,
+        damage_area_px,
+    }
+}
+
 fn apply_fallback_fractional_scale(
     surface_data: &SurfaceData,
     surface_id: WlSurfaceId,
@@ -245,21 +349,7 @@ impl WprsServerState {
         &self,
         surface_id: &WlSurfaceId,
     ) -> Result<(ObjectId, Client, WlSurface), UnknownSurfaceErr> {
-        let object_id = match self.object_map.get(surface_id) {
-            Some(object_id) => object_id.clone(),
-            None => {
-                return Err(UnknownSurfaceErr::ObjectId(*surface_id));
-            },
-        };
-        let Ok(client) = self.dh.get_client(object_id.clone()) else {
-            return Err(UnknownSurfaceErr::Client(object_id));
-        };
-
-        let Ok(surface) = client.object_from_protocol_id(&self.dh, object_id.protocol_id()) else {
-            return Err(UnknownSurfaceErr::Surface(client));
-        };
-
-        Ok((object_id, client, surface))
+        object_client_surface_from_map(&self.dh, &self.object_map, surface_id)
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -1842,10 +1932,35 @@ impl WprsServerState {
         }
     }
 
+    fn focused_window_root_id(&self) -> Option<WlSurfaceId> {
+        let focused = self.seat.get_keyboard()?.current_focus()?;
+        if !focused.is_alive() {
+            return None;
+        }
+        Some(window_root_surface_id(&self.dh, &self.object_map, &focused))
+    }
+
+    fn pop_next_deferred_surface(&mut self) -> Option<WlSurfaceId> {
+        let focused_root = if self.session_ref().frame_backpressure.needs_priority_pop() {
+            self.focused_window_root_id()
+        } else {
+            None
+        };
+        let dh = &self.dh;
+        let object_map = &self.object_map;
+        self.session
+            .as_mut()
+            .expect("active wprsc session must exist")
+            .frame_backpressure
+            .pop_deferred_prioritized(|surface_id| {
+                deferred_surface_priority(dh, object_map, surface_id, focused_root)
+            })
+    }
+
     #[instrument(skip_all, level = "debug")]
     pub(crate) fn flush_deferred_surfaces(&mut self) {
         while self.is_connected() && self.can_start_encode() {
-            let Some(surface_id) = self.session_mut().frame_backpressure.pop_deferred() else {
+            let Some(surface_id) = self.pop_next_deferred_surface() else {
                 break;
             };
             if self.session_ref().is_surface_paused(surface_id) {

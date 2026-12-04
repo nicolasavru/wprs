@@ -77,6 +77,7 @@ use crate::serialization::Serializer;
 use crate::serialization::TileCacheConfig;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
+use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::PointerGestureKind;
 use crate::serialization::wayland::SurfaceRequest;
@@ -168,6 +169,31 @@ impl PendingDamage {
             Self::None | Self::Rects(_) | Self::Full => None,
         }
     }
+
+    /// Estimates the pending damaged pixel area for deferred-surface
+    /// scheduling, clamping accumulated rects to the full buffer area when
+    /// known and falling back to `u64::MAX` when buffer dimensions are absent.
+    pub(crate) fn estimated_area_px(&self, buffer_dims: Option<(i32, i32)>) -> u64 {
+        let full_area = buffer_dims.and_then(|(w, h)| {
+            let w = u64::try_from(w).ok()?;
+            let h = u64::try_from(h).ok()?;
+            (w > 0 && h > 0).then(|| w.saturating_mul(h))
+        });
+        match self {
+            Self::Rects(rects) if !rects.is_empty() => {
+                let sum = rects.iter().fold(0u64, |acc, rect| {
+                    let w = u64::try_from(rect.size.w).unwrap_or(0);
+                    let h = u64::try_from(rect.size.h).unwrap_or(0);
+                    acc.saturating_add(w.saturating_mul(h))
+                });
+                match full_area {
+                    Some(full) => sum.min(full),
+                    None => sum,
+                }
+            },
+            Self::None | Self::Rects(_) | Self::Full => full_area.unwrap_or(u64::MAX),
+        }
+    }
 }
 
 pub(crate) struct TrackedSurfaceState {
@@ -195,6 +221,15 @@ pub(crate) struct TrackedSurfaceState {
 }
 
 impl TrackedSurfaceState {
+    pub(crate) fn pending_damage_area_px(&self) -> u64 {
+        let dims = match self.state.buffer {
+            Some(BufferAssignment::New(meta)) => Some((meta.width, meta.height)),
+            Some(BufferAssignment::SinglePixel(_)) => Some((1, 1)),
+            Some(BufferAssignment::Removed) | None => None,
+        };
+        self.pending_damage.estimated_area_px(dims)
+    }
+
     pub(crate) fn add_buffer_delta(&mut self, delta: Option<Point<i32>>) {
         let Some(delta) = delta else {
             return;
@@ -268,15 +303,37 @@ pub(crate) enum AckOutcome {
     Acked(Option<FrameDeliverySample>),
 }
 
-/// End-to-end in-flight `RawBuffer` credit cap, per-frame RTT/wire-byte pairing,
-/// and fair FIFO deferred surface queue for the active `wprsc` connection.
+/// Maximum number of times a deferred surface may be skipped by higher-priority
+/// picks before starvation prevention promotes it ahead of newer surfaces.
+const MAX_DEFERRED_SKIPS: u32 = 4;
+
+/// Priority metadata used to choose the next deferred surface to encode.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct DeferredPriority {
+    /// Whether the surface belongs to the currently keyboard-focused
+    /// window/subsurface tree.
+    pub(crate) is_focused_tree: bool,
+    /// Estimated pending buffer-space damage pixel area.
+    pub(crate) damage_area_px: u64,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+struct DeferredEntry {
+    surface_id: WlSurfaceId,
+    skipped: u32,
+}
+
+/// End-to-end in-flight `RawBuffer` credit cap (frame count + estimator-driven
+/// wire-byte budget), per-frame RTT/wire-byte pairing, and priority-aware
+/// deferred surface queue with starvation prevention for the active `wprsc`
+/// connection.
 #[derive(Debug)]
 pub(crate) struct FrameBackpressure {
     next_frame_seq: u64,
     max_in_flight: usize,
     in_flight: HashMap<u64, InFlightFrame>,
     awaiting_wire_bytes: VecDeque<(u64, AwaitingWireBytes)>,
-    deferred_queue: VecDeque<WlSurfaceId>,
+    deferred_queue: VecDeque<DeferredEntry>,
     deferred_set: HashSet<WlSurfaceId>,
 }
 
@@ -292,12 +349,35 @@ impl FrameBackpressure {
         }
     }
 
-    pub(crate) fn has_credit(&self) -> bool {
-        self.in_flight.len() < self.max_in_flight
+    /// Returns whether another frame may be dispatched under both the
+    /// `max_in_flight` frame-count limit and optional estimator-driven
+    /// `max_in_flight_wire_bytes` budget.
+    ///
+    /// Always grants credit when `in_flight` is empty (provided
+    /// `max_in_flight > 0`) so a single large frame exceeding the wire-byte
+    /// budget can never deadlock the connection.
+    pub(crate) fn has_credit(&self, max_in_flight_wire_bytes: Option<u64>) -> bool {
+        if self.in_flight.len() >= self.max_in_flight {
+            return false;
+        }
+        if self.in_flight.is_empty() {
+            return true;
+        }
+        match max_in_flight_wire_bytes {
+            Some(budget) => self.in_flight_wire_bytes() < budget,
+            None => true,
+        }
     }
 
     pub(crate) fn in_flight_count(&self) -> usize {
         self.in_flight.len()
+    }
+
+    pub(crate) fn in_flight_wire_bytes(&self) -> u64 {
+        self.in_flight
+            .values()
+            .filter_map(|frame| frame.encoded.map(|(bytes, _)| bytes))
+            .fold(0u64, u64::saturating_add)
     }
 
     pub(crate) fn oldest_in_flight_age(&self, now: Instant) -> Option<Duration> {
@@ -376,7 +456,10 @@ impl FrameBackpressure {
 
     pub(crate) fn defer(&mut self, surface_id: WlSurfaceId) {
         if self.deferred_set.insert(surface_id) {
-            self.deferred_queue.push_back(surface_id);
+            self.deferred_queue.push_back(DeferredEntry {
+                surface_id,
+                skipped: 0,
+            });
         }
     }
 
@@ -386,20 +469,55 @@ impl FrameBackpressure {
 
     pub(crate) fn remove_deferred(&mut self, surface_id: WlSurfaceId) -> bool {
         if self.deferred_set.remove(&surface_id) {
-            self.deferred_queue.retain(|id| *id != surface_id);
+            self.deferred_queue
+                .retain(|entry| entry.surface_id != surface_id);
             true
         } else {
             false
         }
     }
 
-    pub(crate) fn pop_deferred(&mut self) -> Option<WlSurfaceId> {
-        while let Some(id) = self.deferred_queue.pop_front() {
-            if self.deferred_set.remove(&id) {
-                return Some(id);
-            }
+    /// Returns whether selecting the next deferred surface needs priority
+    /// inspection (more than one queued entry and the oldest entry has not
+    /// reached the starvation-prevention skip cap).
+    pub(crate) fn needs_priority_pop(&self) -> bool {
+        self.deferred_queue.len() > 1 && self.deferred_queue[0].skipped < MAX_DEFERRED_SKIPS
+    }
+
+    /// Pops the next deferred surface using focused-first, smallest-damage,
+    /// FIFO arrival ordering with bounded-skip starvation prevention.
+    pub(crate) fn pop_deferred_prioritized(
+        &mut self,
+        mut priority: impl FnMut(WlSurfaceId) -> DeferredPriority,
+    ) -> Option<WlSurfaceId> {
+        if !self.needs_priority_pop() {
+            let entry = self.deferred_queue.pop_front()?;
+            let removed = self.deferred_set.remove(&entry.surface_id);
+            assert!(removed, "deferred_queue and deferred_set diverged");
+            return Some(entry.surface_id);
         }
-        None
+
+        let chosen_idx = self
+            .deferred_queue
+            .iter()
+            .enumerate()
+            .min_by_key(|&(idx, entry)| {
+                let prio = priority(entry.surface_id);
+                (u8::from(!prio.is_focused_tree), prio.damage_area_px, idx)
+            })
+            .map(|(idx, _)| idx)
+            .expect("deferred_queue is non-empty");
+
+        for entry in self.deferred_queue.iter_mut().take(chosen_idx) {
+            entry.skipped = entry.skipped.saturating_add(1);
+        }
+        let entry = self
+            .deferred_queue
+            .remove(chosen_idx)
+            .expect("chosen_idx is in bounds");
+        let removed = self.deferred_set.remove(&entry.surface_id);
+        assert!(removed, "deferred_queue and deferred_set diverged");
+        Some(entry.surface_id)
     }
 
     pub(crate) fn deferred_len(&self) -> usize {
@@ -623,6 +741,12 @@ impl ClientSession {
             session_locked: false,
             compression_mode: base_mode,
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_frame_credit(&self) -> bool {
+        self.frame_backpressure
+            .has_credit(self.link_estimator.in_flight_wire_byte_budget())
     }
 
     pub(crate) fn clear_all_degraded_quads(&mut self) {
@@ -1257,6 +1381,29 @@ impl WprsServerState {
             .map_or(0, |session| session.frame_backpressure.in_flight_count())
     }
 
+    /// Returns the serialized wire bytes currently in flight to `wprsc` for
+    /// encoded frames awaiting `FrameAck`.
+    pub fn in_flight_wire_bytes(&self) -> u64 {
+        self.session.as_ref().map_or(0, |session| {
+            session.frame_backpressure.in_flight_wire_bytes()
+        })
+    }
+
+    /// Returns the estimator-driven in-flight wire-byte budget for the active
+    /// session, or `None` while detached or before a throughput sample arrives.
+    pub fn in_flight_wire_byte_budget(&self) -> Option<u64> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.link_estimator.in_flight_wire_byte_budget())
+    }
+
+    /// Returns the number of surfaces currently queued in `deferred_surfaces`.
+    pub fn deferred_surface_count(&self) -> usize {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.frame_backpressure.deferred_len())
+    }
+
     /// Returns whether an off-main-thread Phase-B encode job is currently running.
     pub fn has_encode_in_flight(&self) -> bool {
         self.encode_in_flight.is_some()
@@ -1266,7 +1413,7 @@ impl WprsServerState {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if !session.frame_backpressure.has_credit()
+        if !session.has_frame_credit()
             && let Some(oldest_age) = session.frame_backpressure.oldest_in_flight_age(now)
         {
             session
@@ -1331,7 +1478,7 @@ impl WprsServerState {
             && self
                 .session
                 .as_ref()
-                .is_some_and(|session| session.frame_backpressure.has_credit())
+                .is_some_and(ClientSession::has_frame_credit)
     }
 
     /// Returns the logical negotiated [`TileCacheConfig`], even while

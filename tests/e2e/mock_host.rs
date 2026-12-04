@@ -854,6 +854,7 @@ pub struct MockHostState {
     pub last_pointer_button_serial: Option<u32>,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
+    pub buffer_commit_order: Vec<ObjectId>,
     pub toplevels: Vec<ToplevelSurface>,
     pub popups: Vec<PopupSurface>,
     pub requested_decoration_modes: HashMap<ObjectId, XdgDecorationMode>,
@@ -971,6 +972,7 @@ impl MockHostState {
                 match attrs.buffer.take() {
                     Some(BufferAssignment::NewBuffer(new_buf)) => {
                         record.commit_count += 1;
+                        self.buffer_commit_order.push(surface.id());
                         let buffer_damage = attrs
                             .damage
                             .drain(..)
@@ -4087,6 +4089,7 @@ impl MockHost {
             last_pointer_button_serial: None,
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
+            buffer_commit_order: Vec::new(),
             toplevels: Vec::new(),
             popups: Vec::new(),
             requested_decoration_modes: HashMap::new(),

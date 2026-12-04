@@ -8828,8 +8828,10 @@ fn test_wprsd_async_encode_defers_coalesces_pipelines_3_frames_and_unchanged_ski
         "deferred frame callbacks must stay held until flush"
     );
 
-    // 3. Release gate with ZERO FrameAcks: all 3 frames (`A1`, `B1`,
-    //    coalesced `A2+3`) pipeline up to `MAX_IN_FLIGHT_FRAMES == 3`.
+    // 3. Release gate with ZERO FrameAcks: all 3 frames (`A1`, coalesced
+    //    smaller-damage `A2+3`, and full-frame `B1`) pipeline up to
+    //    `MAX_IN_FLIGHT_FRAMES == 3`, with smaller-damage `A2+3` flushing
+    //    ahead of full-frame `B1`!
     let _ = release_tx.send(());
     h.drain_pending_encode();
     h.roundtrip_async();
@@ -8839,7 +8841,7 @@ fn test_wprsd_async_encode_defers_coalesces_pipelines_3_frames_and_unchanged_ski
         constants::MAX_IN_FLIGHT_FRAMES
     );
     assert_eq!(h.state.session_ref().frame_backpressure.deferred_len(), 0);
-    assert_eq!(h.client_data.frame_callbacks_done, vec![101, 102, 103]);
+    assert_eq!(h.client_data.frame_callbacks_done, vec![102, 103, 101]);
 
     let mut seqs = Vec::new();
     let mut rbs = Vec::new();
@@ -8851,13 +8853,13 @@ fn test_wprsd_async_encode_defers_coalesces_pipelines_3_frames_and_unchanged_ski
     assert_eq!(rbs.len(), 3);
     assert_eq!(rbs[0].header.surface, sid_a);
     assert!(rbs[0].header.incremental);
-    assert_eq!(rbs[1].header.surface, sid_b);
-    assert!(!rbs[1].header.incremental);
-    assert_eq!(rbs[2].header.surface, sid_a);
+    assert_eq!(rbs[1].header.surface, sid_a);
     assert!(
-        rbs[2].header.incremental,
+        rbs[1].header.incremental,
         "coalesced A2+3 must diff incrementally against A1's returned shadow"
     );
+    assert_eq!(rbs[2].header.surface, sid_b);
+    assert!(!rbs[2].header.incremental);
     for rb in rbs {
         let dst = if rb.header.surface == sid_a {
             &mut canvas_a
