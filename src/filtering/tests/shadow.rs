@@ -81,6 +81,7 @@ use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::ShardingDecompressor;
+use crate::sharding_compression::WorkerPool;
 use crate::vec4u8::Vec4u8;
 
 struct TestDiffStrip<'a, const HAS_ALPHA: bool> {
@@ -386,7 +387,12 @@ fn test_shadow_diff_and_copy_miri_safe() {
 fn test_uninit_shadow_slot_and_row_scratch_miri_safe() {
     // 1. Uninitialized shadow spare-capacity population across packed and
     //    padded strides (`Strip1D` and `Tile2D` partitions).
-    for (width, height) in [(300usize, 5usize), (300usize, 20usize)] {
+    let shadow_dims: &[(usize, usize)] = if cfg!(miri) {
+        &[(140, 5), (140, 12)]
+    } else {
+        &[(300, 5), (300, 20)]
+    };
+    for &(width, height) in shadow_dims {
         for pad_bytes in [0usize, 12usize] {
             let width_bytes = width * 4;
             let stride = width_bytes + pad_bytes;
@@ -1136,6 +1142,7 @@ fn test_miri_copy_and_scan_rect_to_shadow_uninit() {
     }
 }
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_half_dram_hash_screening_correctness_and_invalidation() {
     let mut comp = ShardingCompressor::new(
         NonZeroUsize::new(if cfg!(miri) { 1 } else { 4 }).unwrap(),
@@ -1472,6 +1479,7 @@ fn test_half_dram_hash_screening_correctness_and_invalidation() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_zero_shadow_read_full_band_overwrite() {
     let mut comp_1t = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
     let mut comp_mt = ShardingCompressor::new(
@@ -1786,9 +1794,9 @@ fn test_dormant_shadow_parallel_chunks_miri_sound() {
     // Pure-Rust codec exercising the exact parallel disjoint-slot compress
     // and uninitialized `Vec<u8>` decompress paths under both native and
     // `--cfg miri` builds.
-    let mut comp = ShardingCompressor::new(
+    let mut pool = WorkerPool::new(
         NonZeroUsize::new(if cfg!(miri) { 2 } else { 4 }).unwrap(),
-        1,
+        || Ok(()),
     )
     .unwrap();
 
@@ -1802,7 +1810,7 @@ fn test_dormant_shadow_parallel_chunks_miri_sound() {
             &input,
             chunk_size,
             (len / 4) * 3 + 1,
-            &mut comp.pool,
+            &mut pool,
             |_state, chunk, scratch| {
                 scratch.clear();
                 for &b in chunk {
@@ -1821,7 +1829,7 @@ fn test_dormant_shadow_parallel_chunks_miri_sound() {
             &input,
             chunk_size,
             len + 1,
-            &mut comp.pool,
+            &mut pool,
             |_state, chunk, scratch| {
                 scratch.clear();
                 scratch.extend(chunk.iter().map(|&b| b ^ 0xA5));
@@ -1830,40 +1838,33 @@ fn test_dormant_shadow_parallel_chunks_miri_sound() {
         )
         .expect("expected mock compression to succeed under generous threshold");
 
-        let restored = parallel_decompress_chunks_uninit_with(
-            &compressed,
-            &mut comp.pool,
-            |_state, src, dst| {
+        let restored =
+            parallel_decompress_chunks_uninit_with(&compressed, &mut pool, |_state, src, dst| {
                 assert_eq!(src.len(), dst.len());
                 for (&b, slot) in src.iter().zip(dst.iter_mut()) {
                     slot.write(b ^ 0xA5);
                 }
                 Ok(src.len())
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         assert_eq!(restored, input);
 
         // Error & short-write paths must drop uninit `Vec<u8>` cleanly without
         // calling `set_len` (sound under Miri).
-        let short_err = parallel_decompress_chunks_uninit_with(
-            &compressed,
-            &mut comp.pool,
-            |_state, src, dst| {
+        let short_err =
+            parallel_decompress_chunks_uninit_with(&compressed, &mut pool, |_state, src, dst| {
                 let half = src.len() / 2;
                 for (&b, slot) in src[..half].iter().zip(dst[..half].iter_mut()) {
                     slot.write(b ^ 0xA5);
                 }
                 Ok(half)
-            },
-        );
+            });
         assert!(short_err.is_err());
 
-        let explicit_err = parallel_decompress_chunks_uninit_with(
-            &compressed,
-            &mut comp.pool,
-            |_state, _src, _dst| bail!("synthetic decode error"),
-        );
+        let explicit_err =
+            parallel_decompress_chunks_uninit_with(&compressed, &mut pool, |_state, _src, _dst| {
+                bail!("synthetic decode error")
+            });
         assert!(explicit_err.is_err());
     }
 }
@@ -2108,6 +2109,7 @@ fn test_dormant_shadow_zstd_roundtrip_hashes_prescreen_incompressible_and_resize
     }
 }
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_motion_bypass_triggers_after_k_and_settles_immediately() {
     with_test_codec(|compressor, decompressor| {
         let w = 512usize;
@@ -2350,6 +2352,7 @@ fn test_motion_bypass_triggers_after_k_and_settles_immediately() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_motion_bypass_protects_background_tab_mixed_overlay_and_8tab_switching() {
     with_test_codec(|compressor, decompressor| {
         // 512x768 surface: 128px top static chrome (16.7%) + 640px animated
@@ -2671,6 +2674,7 @@ fn test_motion_bypass_protects_background_tab_mixed_overlay_and_8tab_switching()
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_motion_bypass_guards_padded_stride_and_lifecycle_resets() {
     with_test_codec(|compressor, _decompressor| {
         // Over-padded stride (`2 * width * 4`) to verify dirty ratio uses

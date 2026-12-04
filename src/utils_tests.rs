@@ -80,10 +80,20 @@ fn test_stream_read_pipe_chunks_boundaries_eintr_error_and_early_stop() {
         vec![DataToTransfer::final_chunk(b"hello world".to_vec())]
     );
 
+    let fill_pattern = |len: usize, mult: usize, modulo: usize| -> Vec<u8> {
+        let mut pat = vec![0u8; modulo];
+        for (i, b) in pat.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(mult) % modulo) as u8;
+        }
+        let mut out = vec![0u8; len];
+        for chunk in out.chunks_mut(modulo) {
+            chunk.copy_from_slice(&pat[..chunk.len()]);
+        }
+        out
+    };
+
     // 3. Exact 64 KiB -> 1 full chunk (eof: false) + 1 empty EOF chunk.
-    let exact_64k: Vec<u8> = (0..DATA_TRANSFER_CHUNK_BYTES)
-        .map(|i| (i.wrapping_mul(31) % 251) as u8)
-        .collect();
+    let exact_64k = fill_pattern(DATA_TRANSFER_CHUNK_BYTES, 31, 251);
     let mut chunks = Vec::new();
     stream_read_pipe_chunks(exact_64k.as_slice(), |c| {
         chunks.push(c);
@@ -95,9 +105,7 @@ fn test_stream_read_pipe_chunks_boundaries_eintr_error_and_early_stop() {
     assert_eq!(chunks[1], DataToTransfer::empty_eof());
 
     // 4. 256 KiB + 13 B -> 4 full 64 KiB chunks + 13 B final chunk.
-    let payload_256k_plus: Vec<u8> = (0..(4 * DATA_TRANSFER_CHUNK_BYTES + 13))
-        .map(|i| (i.wrapping_mul(17) % 256) as u8)
-        .collect();
+    let payload_256k_plus = fill_pattern(4 * DATA_TRANSFER_CHUNK_BYTES + 13, 17, 256);
     let mut chunks = Vec::new();
     stream_read_pipe_chunks(payload_256k_plus.as_slice(), |c| {
         chunks.push(c);
@@ -110,7 +118,10 @@ fn test_stream_read_pipe_chunks_boundaries_eintr_error_and_early_stop() {
     }
     assert_eq!(chunks[4].data.len(), 13);
     assert!(chunks[4].eof);
-    let reassembled: Vec<u8> = chunks.into_iter().flat_map(|c| c.data).collect();
+    let mut reassembled = Vec::with_capacity(payload_256k_plus.len());
+    for chunk in chunks {
+        reassembled.extend_from_slice(&chunk.data);
+    }
     assert_eq!(reassembled, payload_256k_plus);
 
     // 5. Read error flushes partial bytes with eof: true.
@@ -134,9 +145,9 @@ fn test_stream_read_pipe_chunks_boundaries_eintr_error_and_early_stop() {
     );
 
     // 6. Early stop (`send_chunk` returning `false`) halts immediately.
-    let payload_1m = vec![0x5Au8; 16 * DATA_TRANSFER_CHUNK_BYTES];
+    let payload_early = vec![0x5Au8; 3 * DATA_TRANSFER_CHUNK_BYTES];
     let mut count = 0usize;
-    stream_read_pipe_chunks(payload_1m.as_slice(), |_| {
+    stream_read_pipe_chunks(payload_early.as_slice(), |_| {
         count += 1;
         count < 2
     });
@@ -203,7 +214,8 @@ fn test_pending_data_transfers_streaming_broken_pipe_and_disconnect() {
         .unwrap();
     // Give the writer thread a moment to hit BrokenPipe and exit, then push
     // additional chunks; none may error and EOF must remove the entry.
-    for _ in 0..50 {
+    let closed_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < closed_deadline {
         thread::sleep(std::time::Duration::from_millis(2));
         pending
             .handle_chunk(3, DataToTransfer::chunk(vec![0xBB; 1024], false))

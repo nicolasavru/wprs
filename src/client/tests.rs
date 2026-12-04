@@ -20,6 +20,52 @@ fn tr(x: u32, y: u32, w: u32, h: u32) -> TileRect {
     TileRect { x, y, w, h }
 }
 
+fn make_patterned_bytes(byte_len: usize, seed: u8, mult: u8) -> Vec<u8> {
+    let base = seed.wrapping_mul(mult);
+    let mut pat = [0u8; 251];
+    for (i, b) in pat.iter_mut().enumerate() {
+        *b = base.wrapping_add(i as u8);
+    }
+    let mut out = vec![0u8; byte_len];
+    for chunk in out.chunks_mut(pat.len()) {
+        chunk.copy_from_slice(&pat[..chunk.len()]);
+    }
+    out
+}
+
+/// Builds a `height x width` BGRA buffer (stride `stride`) where every row and
+/// horizontal position has unique bytes using fast slice copies instead of
+/// nested per-pixel loops.
+fn make_unique_rows(width: usize, height: usize, stride: usize, seed: u8) -> Vec<u8> {
+    let mut base_row = vec![0u8; width * 4];
+    for x in 0..width {
+        let off = x * 4;
+        base_row[off] = ((x * 7 + seed as usize * 17) & 0xFF) as u8;
+        base_row[off + 1] = ((x * 3 + seed as usize * 29 + 55) & 0xFF) as u8;
+        base_row[off + 2] = ((x * 11 + seed as usize * 43 + 111) & 0xFF) as u8;
+        base_row[off + 3] = 0xFF;
+    }
+    let mut out = vec![0u8; height * stride];
+    for y in 0..height {
+        let row = &mut out[y * stride..y * stride + width * 4];
+        row.copy_from_slice(&base_row);
+        let stamp = [
+            (y & 0xFF) as u8,
+            ((y >> 8) & 0xFF) as u8,
+            seed.wrapping_add((y.wrapping_mul(37)) as u8),
+            0xFF,
+        ];
+        // Stamp every 16 pixels so every 64 B horizontal slice is unique per row.
+        for px in (0..width).step_by(16) {
+            let off = px * 4;
+            row[off] ^= stamp[0];
+            row[off + 1] ^= stamp[1];
+            row[off + 2] ^= stamp[2];
+        }
+    }
+    out
+}
+
 fn patch_rect(dst: &mut [u8], src: &[u8], stride: usize, rect: TileRect) {
     let x_bytes = rect.x as usize * 4;
     let row_bytes = rect.w as usize * 4;
@@ -118,7 +164,7 @@ fn test_copy_slot_region_multi_chunk_full_and_rect() {
     let height = 260usize;
     let stride = width * 4 + 16;
     let byte_len = height * stride;
-    let src: Vec<u8> = (0..byte_len).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+    let src = make_patterned_bytes(byte_len, 1, 29);
     let mut slots = vec![src.clone(), vec![0xCCu8; byte_len]];
     let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
 
@@ -135,22 +181,20 @@ fn test_copy_slot_region_multi_chunk_full_and_rect() {
         )
     };
     assert_eq!(copied, 256 * 200 * 4);
+    let pad_row = vec![0xCCu8; stride];
     for y in 0..height {
-        for x in 0..width {
-            let off = y * stride + x * 4;
-            let inside = (16..272).contains(&x) && (10..210).contains(&y);
-            let exp = if inside {
-                &src[off..off + 4]
-            } else {
-                &[0xCC; 4]
-            };
-            assert_eq!(&slots[1][off..off + 4], exp, "px ({x},{y})");
+        let row = &slots[1][y * stride..(y + 1) * stride];
+        if (10..210).contains(&y) {
+            assert_eq!(&row[..16 * 4], &pad_row[..16 * 4], "left border row {y}");
+            assert_eq!(
+                &row[16 * 4..272 * 4],
+                &src[y * stride + 16 * 4..y * stride + 272 * 4],
+                "inside rect row {y}"
+            );
+            assert_eq!(&row[272 * 4..], &pad_row[272 * 4..], "right+pad row {y}");
+        } else {
+            assert_eq!(row, pad_row.as_slice(), "outside rect row {y}");
         }
-        assert_eq!(
-            &slots[1][y * stride + width * 4..(y + 1) * stride],
-            &[0xCC; 16],
-            "stride padding touched on row {y}"
-        );
     }
 
     slots[1].fill(0x55);
@@ -171,16 +215,14 @@ fn test_copy_slot_region_multi_chunk_full_and_rect() {
 
 #[test]
 fn test_remote_buffer_swapchain_2d_rect_sync() {
-    let width = 512usize;
-    let height = 384usize;
+    let scale = if cfg!(miri) { 1usize } else { 4usize };
+    let width = 128 * scale;
+    let height = 96 * scale;
     let stride = width * 4 + 16; // padded stride
     let byte_len = height * stride;
+    let u = (32 * scale) as u32;
 
-    let make_frame = |seed: u8| -> Vec<u8> {
-        (0..byte_len)
-            .map(|i| seed.wrapping_mul(37).wrapping_add((i % 251) as u8))
-            .collect()
-    };
+    let make_frame = |seed: u8| -> Vec<u8> { make_patterned_bytes(byte_len, seed, 37) };
     let patch = |frame: &mut [u8], seed: u8, rects: &[TileRect]| {
         let src = make_frame(seed);
         for &rect in rects {
@@ -188,10 +230,11 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
         }
     };
 
-    let q_left = tr(0, 0, 128, 128);
-    let q_right_same_band = tr(256, 0, 128, 128);
-    let q_parent_left = tr(0, 0, 256, 256);
-    let q_bottom = tr(128, 256, 128, 128);
+    let q_left = tr(0, 0, u, u);
+    let q_right_same_band = tr(2 * u, 0, u, u);
+    let q_parent_left = tr(0, 0, 2 * u, 2 * u);
+    let q_bottom = tr(u, 2 * u, u, u);
+    let quad_bytes = (u as usize) * (u as usize) * 4;
 
     let mut frame = make_frame(1);
     let mut slots = vec![frame.clone()];
@@ -262,7 +305,7 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
     );
     assert_eq!(
         (active, slots.len(), copied, alloc),
-        (0, 2, 128 * 128 * 4, None)
+        (0, 2, quad_bytes, None)
     );
     assert_eq!(back, Some((1, Some(vec![q_right_same_band]))));
     assert_visible_eq(&slots[active], &frame, width, height, stride);
@@ -322,7 +365,7 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
     );
     assert_eq!(
         (active, slots.len(), copied, alloc),
-        (0, 2, 128 * 128 * 4, None)
+        (0, 2, quad_bytes, None)
     );
     assert_eq!(back, Some((1, Some(vec![q_parent_left]))));
     assert_visible_eq(&slots[active], &frame, width, height, stride);
@@ -429,41 +472,29 @@ fn test_remote_buffer_swapchain_2d_rect_sync() {
 
 #[test]
 fn test_remote_buffer_swapchain_smooth_scroll_sequence() {
-    let width = 640usize;
-    let height = 512usize;
+    let scale = if cfg!(miri) { 1usize } else { 4usize };
+    let width = 160 * scale;
+    let height = 128 * scale;
     let stride = width * 4 + 16; // padded stride
-    let byte_len = height * stride;
 
-    // Split-pane layout: fixed left sidebar `[0..160)`, fixed top bar `[0..48)`,
-    // scrolling right pane `[160..640) x [48..512)`.
-    let pane_x = 160usize;
-    let pane_y = 48usize;
+    // Split-pane layout: fixed left sidebar `[0..pane_x)`, fixed top bar `[0..pane_y)`,
+    // scrolling right pane `[pane_x..width) x [pane_y..height)`.
+    let pane_x = 40 * scale;
+    let pane_y = 12 * scale;
     let pane_w = width - pane_x;
     let pane_h = height - pane_y;
-    let doc_h = pane_h + 400;
+    let doc_h = pane_h + 100 * scale;
 
-    let mut doc = vec![0u8; doc_h * stride];
-    for y in 0..doc_h {
-        for x in 0..width {
-            let off = y * stride + x * 4;
-            doc[off] = ((x * 7 + y * 13) & 0xFF) as u8;
-            doc[off + 1] = ((x * 3 + y * 19 + 55) & 0xFF) as u8;
-            doc[off + 2] = ((x * 11 + y * 5 + 111) & 0xFF) as u8;
-            doc[off + 3] = 0xFF;
-        }
-    }
+    let doc = make_unique_rows(width, doc_h, stride, 1);
+    let bg_seed_1 = make_unique_rows(width, height, stride, 11);
+    let bg_seed_99 = make_unique_rows(width, height, stride, 99);
 
     let render_frame = |scroll_y: usize, sidebar_seed: u8| -> Vec<u8> {
-        let mut out = vec![0xDDu8; byte_len];
-        for y in 0..height {
-            for x in 0..width {
-                let off = y * stride + x * 4;
-                out[off] = sidebar_seed.wrapping_add((x * 5 + y) as u8);
-                out[off + 1] = sidebar_seed.wrapping_mul(3).wrapping_add((y * 7) as u8);
-                out[off + 2] = (x ^ y) as u8;
-                out[off + 3] = 0xFF;
-            }
-        }
+        let mut out = if sidebar_seed == 1 {
+            bg_seed_1.clone()
+        } else {
+            bg_seed_99.clone()
+        };
         for ry in 0..pane_h {
             let src = (scroll_y + ry) * stride + pane_x * 4;
             let dst = (pane_y + ry) * stride + pane_x * 4;
@@ -472,7 +503,7 @@ fn test_remote_buffer_swapchain_smooth_scroll_sequence() {
         out
     };
 
-    let mut scroll_y = 120usize;
+    let mut scroll_y = 30 * scale;
     let mut frame = render_frame(scroll_y, 1);
     let mut slots = vec![frame.clone()];
     let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
@@ -621,8 +652,19 @@ fn test_reorder_children_list_deduplicates_and_never_moves_self() {
     }
     assert_eq!(perms.len(), 24);
 
-    for start in &perms {
-        for target in &perms {
+    let start_perms: Vec<&Vec<WlSurfaceId>> = if cfg!(miri) {
+        // Cover representative parent positions against target orderings.
+        perms.iter().step_by(12).collect()
+    } else {
+        perms.iter().collect()
+    };
+    let target_perms: Vec<&Vec<WlSurfaceId>> = if cfg!(miri) {
+        perms.iter().step_by(2).collect()
+    } else {
+        perms.iter().collect()
+    };
+    for start in start_perms {
+        for &target in &target_perms {
             let mut cur: Vec<_> = start.iter().map(|&id| pos(id, 0, 0)).collect();
             let desired: Vec<_> = target
                 .iter()
@@ -693,6 +735,7 @@ fn test_client_heartbeat_state_thresholds_and_recovery() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_padded_shm_stride_swapchain_scroll_and_tile_decode() {
     use std::num::NonZeroUsize;
 
@@ -895,24 +938,14 @@ fn test_padded_shm_stride_swapchain_scroll_and_tile_decode() {
 
 #[test]
 fn test_remote_buffer_swapchain_2d_copy_rects_and_multipane() {
-    let width = 800usize;
-    let height = 512usize;
+    let div = if cfg!(miri) { 4u32 } else { 1u32 };
+    let sc = |v: u32| v / div;
+    let width = sc(800) as usize;
+    let height = sc(512) as usize;
     let stride = width * 4 + 24; // padded stride
-    let byte_len = height * stride;
 
-    let make_frame = |seed: usize| -> Vec<u8> {
-        let mut f = vec![0u8; byte_len];
-        for y in 0..height {
-            for x in 0..width {
-                let off = y * stride + x * 4;
-                f[off] = ((x * 5 + y * 3 + seed * 17) & 0xFF) as u8;
-                f[off + 1] = ((x * 11 + y * 7 + seed * 29) & 0xFF) as u8;
-                f[off + 2] = ((x * 13 + y * 19 + seed * 43) & 0xFF) as u8;
-                f[off + 3] = 0xFF;
-            }
-        }
-        f
-    };
+    let make_frame =
+        |seed: usize| -> Vec<u8> { make_unique_rows(width, height, stride, seed as u8) };
 
     let mut frame = make_frame(1);
     let mut slots = vec![frame.clone()];
@@ -927,89 +960,95 @@ fn test_remote_buffer_swapchain_2d_copy_rects_and_multipane() {
         // 1. Horizontal shift left (same-row overlapping), in-place reuse on slot 0.
         (
             vec![CopyRect {
-                src_x: 112,
-                src_y: 48,
-                dst_x: 32,
-                dst_y: 48,
-                w: 640,
-                h: 400,
+                src_x: sc(112),
+                src_y: sc(48),
+                dst_x: sc(32),
+                dst_y: sc(48),
+                w: sc(640),
+                h: sc(400),
             }],
-            vec![tr(672, 48, 80, 400)],
+            vec![tr(sc(672), sc(48), sc(80), sc(400))],
             vec![true],
         ),
         // 2. Horizontal shift right (same-row overlapping), swap allocates slot 1.
         (
             vec![CopyRect {
-                src_x: 32,
-                src_y: 48,
-                dst_x: 96,
-                dst_y: 48,
-                w: 656,
-                h: 400,
+                src_x: sc(32),
+                src_y: sc(48),
+                dst_x: sc(96),
+                dst_y: sc(48),
+                w: sc(656),
+                h: sc(400),
             }],
-            vec![tr(32, 48, 64, 400)],
+            vec![tr(sc(32), sc(48), sc(64), sc(400))],
             vec![false],
         ),
         // 3. 2D diagonal pan (`dx = -48, dy = -32`), ping-pong back to slot 0.
         (
             vec![CopyRect {
-                src_x: 80,
-                src_y: 64,
-                dst_x: 32,
-                dst_y: 32,
-                w: 680,
-                h: 416,
+                src_x: sc(80),
+                src_y: sc(64),
+                dst_x: sc(32),
+                dst_y: sc(32),
+                w: sc(680),
+                h: sc(416),
             }],
-            vec![tr(712, 32, 48, 448), tr(32, 448, 680, 32)],
+            vec![
+                tr(sc(712), sc(32), sc(48), sc(448)),
+                tr(sc(32), sc(448), sc(680), sc(32)),
+            ],
             vec![true, false],
         ),
         // 4. Simultaneous 2-pane: left pane vertical + right pane horizontal, ping-pong to slot 1.
         (
             vec![
                 CopyRect {
-                    src_x: 16,
-                    src_y: 64,
-                    dst_x: 16,
-                    dst_y: 32,
-                    w: 320,
-                    h: 400,
+                    src_x: sc(16),
+                    src_y: sc(64),
+                    dst_x: sc(16),
+                    dst_y: sc(32),
+                    w: sc(320),
+                    h: sc(400),
                 },
                 CopyRect {
-                    src_x: 416,
-                    src_y: 32,
-                    dst_x: 368,
-                    dst_y: 32,
-                    w: 320,
-                    h: 400,
+                    src_x: sc(416),
+                    src_y: sc(32),
+                    dst_x: sc(368),
+                    dst_y: sc(32),
+                    w: sc(320),
+                    h: sc(400),
                 },
             ],
-            vec![tr(16, 432, 320, 32), tr(688, 32, 48, 400)],
+            vec![
+                tr(sc(16), sc(432), sc(320), sc(32)),
+                tr(sc(688), sc(32), sc(48), sc(400)),
+            ],
             vec![false, true],
         ),
         // 5. Same 2-pane in-place on slot 1 + disjoint floating panel drag on triple-buffer slot 2.
         (
             vec![CopyRect {
-                src_x: 20,
-                src_y: 20,
-                dst_x: 420,
-                dst_y: 220,
-                w: 320,
-                h: 260,
+                src_x: sc(20),
+                src_y: sc(20),
+                dst_x: sc(420),
+                dst_y: sc(220),
+                w: sc(320),
+                h: sc(260),
             }],
-            vec![tr(20, 20, 320, 260)],
+            vec![tr(sc(20), sc(20), sc(320), sc(260))],
             vec![false, false],
         ),
         // 6. Disjoint drag in-place on slot 2.
         (
             vec![CopyRect {
-                src_x: 420,
-                src_y: 220,
-                dst_x: 40,
-                dst_y: 30,
-                w: 320,
-                h: 260,
+                src_x: sc(420),
+                src_y: sc(220),
+                dst_x: sc(40),
+                dst_y: sc(28),
+                w: sc(320),
+                h: sc(260),
             }],
-            vec![tr(420, 220, 320, 260)],
+            vec![tr(sc(420), sc(220), sc(320), sc(260))],
             vec![false, false, true],
         ),
     ];
@@ -1018,16 +1057,14 @@ fn test_remote_buffer_swapchain_2d_copy_rects_and_multipane() {
         // Compute exact reference frame by applying `crs` in place then writing fresh
         // exposed tile pixels.
         filtering::apply_copy_rects_in_place(&mut frame, stride, &crs);
+        let fresh = make_unique_rows(
+            width,
+            height,
+            stride,
+            (idx as u8).wrapping_mul(37).wrapping_add(5),
+        );
         for &tile in &exposed_tiles {
-            for y in tile.y as usize..(tile.y + tile.h) as usize {
-                for x in tile.x as usize..(tile.x + tile.w) as usize {
-                    let off = y * stride + x * 4;
-                    frame[off] = ((x * 7 + y * 13 + idx * 37 + 5) & 0xFF) as u8;
-                    frame[off + 1] = ((x * 3 + y * 23 + idx * 53 + 9) & 0xFF) as u8;
-                    frame[off + 2] = ((x * 17 + y * 11 + idx * 61 + 13) & 0xFF) as u8;
-                    frame[off + 3] = 0xFF;
-                }
-            }
+            patch_rect(&mut frame, &fresh, stride, tile);
         }
 
         apply_remote_frame(
@@ -1049,16 +1086,15 @@ fn test_remote_buffer_swapchain_2d_copy_rects_and_multipane() {
 
 #[test]
 fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
-    let width = 512usize;
-    let height = 384usize;
+    let scale = if cfg!(miri) { 1usize } else { 4usize };
+    let width = 128 * scale;
+    let height = 96 * scale;
     let stride = width * 4 + 16;
     let byte_len = height * stride;
+    let q = (32 * scale) as u32;
+    let p = (64 * scale) as u32;
 
-    let make_frame = |seed: u8| -> Vec<u8> {
-        (0..byte_len)
-            .map(|i| seed.wrapping_mul(41).wrapping_add((i % 251) as u8))
-            .collect()
-    };
+    let make_frame = |seed: u8| -> Vec<u8> { make_patterned_bytes(byte_len, seed, 41) };
     let patch = |frame: &mut [u8], seed: u8, rects: &[TileRect]| {
         let src = make_frame(seed);
         for &rect in rects {
@@ -1081,8 +1117,8 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         out
     };
 
-    let full_256 = make_grid(256);
-    let full_128 = make_grid(128);
+    let full_256 = make_grid(p);
+    let full_128 = make_grid(q);
     let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(2).unwrap()).unwrap();
 
     // 1. `Allocated` 2nd slot + 100% disjoint `cur` coverage -> 0 bytes copied,
@@ -1136,10 +1172,11 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         let top_75: Vec<TileRect> = full_128
             .iter()
             .copied()
-            .filter(|r| r.y < 256 || r.x < 256)
+            .filter(|r| r.y < p || r.x < p)
             .collect();
         patch(&mut frame, 4, &top_75);
-        let expected_uncov_bytes = (width * height - 256 * 512 - 128 * 256) * 4;
+        let expected_uncov_bytes =
+            (width * height - (p as usize) * width - (q as usize) * (p as usize)) * 4;
         let (copied, alloc) = apply_remote_frame(
             &mut active,
             &mut back,
@@ -1162,7 +1199,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         // 4. `prev_rects == Some(prev)` (from step 3, 10 tiles covering ~83% > 75%)
         // followed by small 1-tile edit (< 25%) upgrades to `SlotCopyRegion::Full`
         // while remaining bit-exact.
-        let tiny = [tr(0, 0, 64, 64)];
+        let tiny = [tr(0, 0, q / 2, q / 2)];
         patch(&mut frame, 5, &tiny);
         let (copied, alloc) = apply_remote_frame(
             &mut active,
@@ -1182,7 +1219,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
 
         // 5. `prev_rects == Some(prev)` + 100% `cur` coverage (with finer tiles
         // than `prev` so single-rect containment alone would miss) -> 0 bytes copied.
-        let coarse = [tr(0, 0, 256, 256)];
+        let coarse = [tr(0, 0, p, p)];
         patch(&mut frame, 6, &coarse);
         let _ = apply_remote_frame(
             &mut active,
@@ -1226,9 +1263,9 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         let mut active = 0usize;
         let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
 
-        let mid_band: Vec<TileRect> = full_128.iter().copied().filter(|r| r.y < 256).collect();
+        let mid_band: Vec<TileRect> = full_128.iter().copied().filter(|r| r.y < p).collect();
         patch(&mut frame, 11, &mid_band);
-        let expected_uncov_bytes = width * (height - 256) * 4;
+        let expected_uncov_bytes = width * (height - p as usize) * 4;
         let (copied, alloc) = apply_remote_frame(
             &mut active,
             &mut back,
@@ -1250,7 +1287,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
 
         // 7. `prev_rects == Some([coarse 256x256])` partially overwritten by 3 of
         // its 4 `128x128` quadrants -> copies only the single uncovered quadrant!
-        let coarse = [tr(0, 0, 256, 256)];
+        let coarse = [tr(0, 0, p, p)];
         patch(&mut frame, 12, &coarse);
         let _ = apply_remote_frame(
             &mut active,
@@ -1265,11 +1302,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
             height,
             stride,
         );
-        let three_quads = [
-            tr(0, 0, 128, 128),
-            tr(128, 0, 128, 128),
-            tr(0, 128, 128, 128),
-        ];
+        let three_quads = [tr(0, 0, q, q), tr(q, 0, q, q), tr(0, q, q, q)];
         patch(&mut frame, 13, &three_quads);
         let (copied, _) = apply_remote_frame(
             &mut active,
@@ -1284,7 +1317,7 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
             height,
             stride,
         );
-        assert_eq!(copied, 128 * 128 * 4);
+        assert_eq!(copied, (q as usize) * (q as usize) * 4);
         assert_visible_eq(&slots[active], &frame, width, height, stride);
     }
 
@@ -1296,14 +1329,20 @@ fn test_remote_buffer_swapchain_skip_and_subtract_covered_copy() {
         let mut active = 0usize;
         let mut back: Option<(usize, Option<Vec<TileRect>>)> = None;
 
-        // 16x12 grid of 32x32 cells with staggered 20x20 holes covering ~37% of
-        // the canvas whose unaligned rows fragment past `MAX_COMPLEMENT_RECTS`.
+        // 16x12 grid of staggered holes covering ~37% of the canvas whose
+        // unaligned rows fragment past `MAX_COMPLEMENT_RECTS`.
         let mut fragmented = Vec::new();
         for ty in 0..12u32 {
             for tx in 0..16u32 {
-                let ox = 2 + ((ty * 3 + tx) % 5) * 2;
-                let oy = 2 + ((tx * 5 + ty) % 5) * 2;
-                fragmented.push(tr(tx * 32 + ox, ty * 32 + oy, 20, 20));
+                if cfg!(miri) {
+                    let ox = 1 + (ty * 3 + tx) % 2;
+                    let oy = 1 + (tx * 5 + ty) % 2;
+                    fragmented.push(tr(tx * 8 + ox, ty * 8 + oy, 5, 5));
+                } else {
+                    let ox = 2 + ((ty * 3 + tx) % 5) * 2;
+                    let oy = 2 + ((tx * 5 + ty) % 5) * 2;
+                    fragmented.push(tr(tx * 32 + ox, ty * 32 + oy, 20, 20));
+                }
             }
         }
         assert!(
@@ -1345,16 +1384,7 @@ fn test_remote_buffer_swapchain_variable_dy_scroll_no_double_copy() {
     let stride = width * 4 + 16;
     let byte_len = height * stride;
     let doc_h = height + 300;
-    let mut doc = vec![0u8; doc_h * stride];
-    for y in 0..doc_h {
-        for x in 0..width {
-            let off = y * stride + x * 4;
-            doc[off] = ((x * 3 + y * 7) & 0xFF) as u8;
-            doc[off + 1] = ((x * 5 + y * 11) & 0xFF) as u8;
-            doc[off + 2] = ((x ^ y) & 0xFF) as u8;
-            doc[off + 3] = 0xFF;
-        }
-    }
+    let doc = make_unique_rows(width, doc_h, stride, 3);
     let slice_frame = |scroll_y: usize| -> Vec<u8> {
         doc[scroll_y * stride..(scroll_y + height) * stride].to_vec()
     };

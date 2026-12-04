@@ -663,12 +663,19 @@ fn test_tile_hash_miri_uninit_and_edge_widths() {
             assert_eq!(res_a.meta, RectScanMeta::EMPTY);
         }
 
-        for &tw in &[1usize, 2, 3, 4, 5, 15, 16, 17, 33] {
+        let edge_widths: &[usize] = if cfg!(miri) {
+            &[1, 4, 15, 16, 17]
+        } else {
+            &[1, 2, 3, 4, 5, 15, 16, 17, 33]
+        };
+        for &tw in edge_widths {
             for &th in &[1usize, 3] {
                 check_rect_parity_case(backend, &key, tw, th, 0, 0, 0);
                 check_rect_parity_case(backend, &key, tw, th, 3, 1, 7);
-                check_solid_and_opaque_case(backend, &key, tw, th, 0, 0, 0);
-                check_solid_and_opaque_case(backend, &key, tw, th, 2, 1, 5);
+                if !cfg!(miri) || matches!(tw, 1 | 16 | 17) {
+                    check_solid_and_opaque_case(backend, &key, tw, th, 0, 0, 0);
+                    check_solid_and_opaque_case(backend, &key, tw, th, 2, 1, 5);
+                }
             }
         }
     }

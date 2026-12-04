@@ -730,7 +730,27 @@ impl WaylandTestHarness {
                 .unwrap();
             self.display.flush_clients().unwrap();
         }
+        // Final non-blocking dispatch ensures any timer that expired while
+        // preempted past `deadline` still runs before the roundtrip.
+        self.event_loop
+            .dispatch(Some(Duration::ZERO), &mut self.state)
+            .unwrap();
+        self.display.flush_clients().unwrap();
         self.roundtrip();
+    }
+
+    pub(super) fn pump_timers_until(&mut self, timeout: Duration, cond: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.event_loop
+                .dispatch(Some(Duration::from_millis(5)), &mut self.state)
+                .unwrap();
+            self.display.flush_clients().unwrap();
+            self.roundtrip();
+            if cond(self) || Instant::now() >= deadline {
+                return;
+            }
+        }
     }
 
     pub(super) fn roundtrip_async(&mut self) {

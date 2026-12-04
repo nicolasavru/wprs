@@ -2518,7 +2518,7 @@ unsafe fn screen_and_diff_row_band_vaes<const HAS_ALPHA: bool>(
                         }
                         state = _mm512_aesenc_epi128(_mm512_xor_si512(state, v), rk);
                     }
-                    row_ptr = row_ptr.add(stride);
+                    row_ptr = row_ptr.wrapping_add(stride);
                 }
             }
             x86_vaes::finalize(key, state, meta)

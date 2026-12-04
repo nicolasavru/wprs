@@ -872,18 +872,58 @@ fn test_scroll_probes_and_row_blit_cross_tier_parity() {
     //    for scrolling (`Xrgb8888`/`Argb8888`, up/down, split-pane) and
     //    non-scrolling (unchanged, alpha-only XRGB, typing, solid fill, tab
     //    switch) frames.
-    let width = 512usize;
-    let height = 400usize;
+    //    Under Miri, only `Scalar` is compiled (`tiers.len() == 1`); run a
+    //    compact 304x288 subset (`>= MIN_COPY_DIM` with 16px-aligned interior
+    //    split pane) using fast block-stamped unique rows so Miri exercises the
+    //    full detector in a few seconds.
+    let (width, height, extra_h) = if cfg!(miri) {
+        (304usize, 288usize, 32usize)
+    } else {
+        (512usize, 400usize, 160usize)
+    };
     let stride = width * 4 + 16;
-    let doc = make_textured_document(width, height + 160, stride, BufferFormat::Argb8888);
+    let doc = if cfg!(miri) {
+        let mut buf = vec![0xAAu8; (height + extra_h) * stride];
+        // 17 prime row templates guarantee every pixel differs across
+        // shifts `12`/`16` (`% 17 != 0`), while per-64B tags keep every row's
+        // 16px strip hash unique without generating 100k pixels one by one.
+        let templates: Vec<Vec<u8>> = (0..17usize)
+            .map(|t| {
+                (0..width * 4)
+                    .map(|i| {
+                        ((i.wrapping_mul(37) ^ t.wrapping_mul(97) ^ (i >> 3).wrapping_mul(131))
+                            & 0xFF) as u8
+                    })
+                    .collect()
+            })
+            .collect();
+        for y in 0..(height + extra_h) {
+            let row = &mut buf[y * stride..y * stride + width * 4];
+            row.copy_from_slice(&templates[y % templates.len()]);
+            let mut bx = 0usize;
+            while bx < width * 4 {
+                let h = (y as u64)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add((bx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                let tag = (h ^ (h >> 30)).to_ne_bytes();
+                let n = tag.len().min(width * 4 - bx);
+                row[bx..bx + n].copy_from_slice(&tag[..n]);
+                bx += 64;
+            }
+        }
+        buf
+    } else {
+        make_textured_document(width, height + extra_h, stride, BufferFormat::Argb8888)
+    };
     let prev = doc[..height * stride].to_vec();
 
     let make_split_scroll = |base: &[u8], dy: i32| -> Vec<u8> {
         let mut curr = base.to_vec();
-        let sx = 69usize;
-        let sw = 365usize;
-        let sy0 = 24usize;
-        let sh = 352usize;
+        let (sx, sw, sy0, sh) = if cfg!(miri) {
+            (16usize, 272usize, 8usize, 272usize)
+        } else {
+            (69usize, 365usize, 24usize, 352usize)
+        };
         let shift = dy.unsigned_abs() as usize;
         let copy_h = sh - shift;
         if dy < 0 {
@@ -912,47 +952,89 @@ fn test_scroll_probes_and_row_blit_cross_tier_parity() {
         curr
     };
 
+    let (up_dy, down_dy, split_up_dy, split_down_dy) = if cfg!(miri) {
+        (16usize, 16usize, -12i32, 12i32)
+    } else {
+        (48usize, 52usize, -37i32, 43i32)
+    };
     let mut curr_up = vec![0u8; height * stride];
-    curr_up.copy_from_slice(&doc[48 * stride..(height + 48) * stride]);
+    curr_up.copy_from_slice(&doc[up_dy * stride..(height + up_dy) * stride]);
     let mut curr_down = prev.clone();
-    curr_down[52 * stride..height * stride].copy_from_slice(&prev[..(height - 52) * stride]);
-    curr_down[..52 * stride].copy_from_slice(&doc[height * stride..(height + 52) * stride]);
-    let curr_split_up = make_split_scroll(&prev, -37);
-    let curr_split_down = make_split_scroll(&prev, 43);
+    curr_down[down_dy * stride..height * stride]
+        .copy_from_slice(&prev[..(height - down_dy) * stride]);
+    curr_down[..down_dy * stride]
+        .copy_from_slice(&doc[height * stride..(height + down_dy) * stride]);
+    let curr_split_up = make_split_scroll(&prev, split_up_dy);
+    let curr_split_down = if cfg!(miri) {
+        Vec::new()
+    } else {
+        make_split_scroll(&prev, split_down_dy)
+    };
 
-    let mut curr_alpha_only = prev.clone();
-    for y in 0..height {
-        for x in 0..width {
-            curr_alpha_only[y * stride + x * 4 + 3] ^= 0x77;
+    let curr_alpha_only = if cfg!(miri) {
+        Vec::new()
+    } else {
+        let mut buf = prev.clone();
+        for y in 0..height {
+            for x in 0..width {
+                buf[y * stride + x * 4 + 3] ^= 0x77;
+            }
         }
-    }
-    let mut curr_typing = prev.clone();
-    for y in 100..118 {
-        for x in 80..220 {
-            curr_typing[y * stride + x * 4] ^= 0x5A;
+        buf
+    };
+    let curr_typing = if cfg!(miri) {
+        Vec::new()
+    } else {
+        let mut buf = prev.clone();
+        for y in 100..118 {
+            for x in 80..220 {
+                buf[y * stride + x * 4] ^= 0x5A;
+            }
         }
-    }
-    let curr_solid = vec![0x42u8; height * stride];
-    let curr_tab_switch: Vec<u8> = prev.iter().map(|&b| b.wrapping_add(0x6D) ^ 0x3C).collect();
+        buf
+    };
+    let curr_solid = if cfg!(miri) {
+        Vec::new()
+    } else {
+        vec![0x42u8; height * stride]
+    };
+    let curr_tab_switch: Vec<u8> = if cfg!(miri) {
+        Vec::new()
+    } else {
+        prev.iter().map(|&b| b.wrapping_add(0x6D) ^ 0x3C).collect()
+    };
 
-    for format in [BufferFormat::Xrgb8888, BufferFormat::Argb8888] {
+    let formats: &[BufferFormat] = if cfg!(miri) {
+        &[BufferFormat::Argb8888]
+    } else {
+        &[BufferFormat::Xrgb8888, BufferFormat::Argb8888]
+    };
+    for &format in formats {
         let meta = BufferMetadata {
             width: width as i32,
             height: height as i32,
             stride: stride as i32,
             format,
         };
-        let cases: [(&str, &[u8], Option<i32>); 9] = [
-            ("full_up", &curr_up, Some(-48)),
-            ("full_down", &curr_down, Some(52)),
-            ("split_up", &curr_split_up, Some(-37)),
-            ("split_down", &curr_split_down, Some(43)),
-            ("unchanged", &prev, None),
-            ("alpha_only", &curr_alpha_only, None),
-            ("typing", &curr_typing, None),
-            ("solid", &curr_solid, None),
-            ("tab_switch", &curr_tab_switch, None),
-        ];
+        let cases: Vec<(&str, &[u8], Option<i32>)> = if cfg!(miri) {
+            vec![
+                ("full_up", &curr_up, Some(-(up_dy as i32))),
+                ("split_up", &curr_split_up, Some(split_up_dy)),
+                ("unchanged", &prev, None),
+            ]
+        } else {
+            vec![
+                ("full_up", &curr_up, Some(-(up_dy as i32))),
+                ("full_down", &curr_down, Some(down_dy as i32)),
+                ("split_up", &curr_split_up, Some(split_up_dy)),
+                ("split_down", &curr_split_down, Some(split_down_dy)),
+                ("unchanged", &prev, None),
+                ("alpha_only", &curr_alpha_only, None),
+                ("typing", &curr_typing, None),
+                ("solid", &curr_solid, None),
+                ("tab_switch", &curr_tab_switch, None),
+            ]
+        };
         for (name, curr_bytes, expected_dy) in cases {
             let p = curr_bytes.as_ptr();
             let bp = unsafe { BufferPointer::new(&p, curr_bytes.len()) };
@@ -1006,25 +1088,30 @@ fn test_scroll_probes_and_row_blit_cross_tier_parity() {
     //    supported tiers, odd widths, aligned/unaligned `rect.x`, padded
     //    strides, and every `dy` overlap/disjoint boundary.
     let rect_xs: &[u32] = if cfg!(miri) {
-        &[0, 1, 7, 16, 17]
+        &[0, 16]
     } else {
         &[0, 1, 3, 7, 8, 15, 16, 17]
     };
     let widths: Vec<u32> = if cfg!(miri) {
-        vec![1, 2, 7, 15, 16, 17, 33, 64, 65]
+        vec![1, 16, 33]
     } else {
         (1u32..=65).chain([127, 128, 129, 255, 256]).collect()
     };
-    let scroll_h = 36u32;
-    let dys: &[i32] = &[
-        -1, 1, -7, 7, -12, // `|dy| == copy_h / 2` (`12 == 24 / 2`)
-        12, -15, // `|dy| > copy_h / 2` yet still overlapping (`15 < 21`)
-        15, -18, // `|dy| == copy_h` (exact disjoint boundary)
-        18, -25, // `|dy| > copy_h` (strictly disjoint)
-        25, -35, // `|dy| == height - 1` (`copy_h == 1`)
-        35,
-    ];
-    for &stride_pad in &[0usize, 4, 20, 64] {
+    let scroll_h = if cfg!(miri) { 20u32 } else { 36u32 };
+    let dys: &[i32] = if cfg!(miri) {
+        &[-1, 1, -10, 10, -19]
+    } else {
+        &[
+            -1, 1, -7, 7, -12, // `|dy| == copy_h / 2` (`12 == 24 / 2`)
+            12, -15, // `|dy| > copy_h / 2` yet still overlapping (`15 < 21`)
+            15, -18, // `|dy| == copy_h` (exact disjoint boundary)
+            18, -25, // `|dy| > copy_h` (strictly disjoint)
+            25, -35, // `|dy| == height - 1` (`copy_h == 1`)
+            35,
+        ]
+    };
+    let stride_pads: &[usize] = if cfg!(miri) { &[0, 4] } else { &[0, 4, 20, 64] };
+    for &stride_pad in stride_pads {
         for &rx in rect_xs {
             for &rw in &widths {
                 let frame_w = rx as usize + rw as usize + 3;

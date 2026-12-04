@@ -640,7 +640,7 @@ macro_rules! impl_finish_active_row_band_aes {
                                 lanes[2] = _mm_aesenc_si128(_mm_xor_si128(lanes[2], v2), rk);
                                 lanes[3] = _mm_aesenc_si128(_mm_xor_si128(lanes[3], v3), rk);
                             }
-                            row_ptr = row_ptr.add(stride);
+                            row_ptr = row_ptr.wrapping_add(stride);
                         }
                     }
                     x86_aes::finalize(key, lanes, meta)

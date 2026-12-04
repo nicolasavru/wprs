@@ -2527,17 +2527,22 @@ fn test_s3fifo_step2_l1_zero_and_deferred_hits_miri_safe() {
     // `deferred_same_slot_hits` when multiple tiles hit the same newly
     // promoted L2 slot in one frame.
     let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+    // Under Miri, use minimal 4-quadrant splittable dimensions (`132x132` ->
+    // `128x128`, `4x128`, `128x4`, `4x4`) to exercise the exact same Step-2
+    // `L1 = 0` and deferred same-slot promotion paths ~4x faster.
+    let dim = if cfg!(miri) { 132usize } else { 256usize };
+    let rem_dim = dim - 128;
     let meta = BufferMetadata {
-        width: 256,
-        height: 256,
-        stride: 256 * 4,
+        width: dim as i32,
+        height: dim as i32,
+        stride: (dim * 4) as i32,
         format: BufferFormat::Xrgb8888,
     };
     let full_rect = TileRect {
         x: 0,
         y: 0,
-        w: 256,
-        h: 256,
+        w: dim as u32,
+        h: dim as u32,
     };
     let q0 = TileRect {
         x: 0,
@@ -2548,20 +2553,20 @@ fn test_s3fifo_step2_l1_zero_and_deferred_hits_miri_safe() {
     let q1 = TileRect {
         x: 128,
         y: 0,
-        w: 128,
+        w: rem_dim as u32,
         h: 128,
     };
     let q2 = TileRect {
         x: 0,
         y: 128,
         w: 128,
-        h: 128,
+        h: rem_dim as u32,
     };
     let q3 = TileRect {
         x: 128,
         y: 128,
-        w: 128,
-        h: 128,
+        w: rem_dim as u32,
+        h: rem_dim as u32,
     };
     let px_leaf = [0x12, 0x34, 0x56, 0xFF];
     let px_q = [
@@ -2620,7 +2625,7 @@ fn test_s3fifo_step2_l1_zero_and_deferred_hits_miri_safe() {
     //    then hit full slot 0 + all 4 quadrants (2 from Split slot 1, 2 from Leaf slot 0).
     let cfg = TileCacheConfig::new(1024 * 1024, 64).unwrap();
     let mut cli_l1_zero = ClientTileCache::with_budgets(0, cfg);
-    let mut out = vec![0u8; 256 * 256 * 4];
+    let mut out = vec![0u8; dim * dim * 4];
     decode_frame(
         &mut decomp,
         &mut cli_l1_zero,
@@ -2691,17 +2696,19 @@ fn test_s3fifo_step2_l1_zero_and_deferred_hits_miri_safe() {
     assert_eq!(cli_l1_zero.l1_occupied_slots(), 0);
     assert_eq!(cli_l1_zero.l1_used_bytes(), 0);
     assert_eq!(cli_l1_zero.l1_capacity_bytes(), 0);
-    for y in 0..256 {
-        for x in 0..256 {
-            let expected = match (x >= 128, y >= 128) {
-                (false, false) => px_q[0],
-                (true, false) => px_leaf,
-                (false, true) => px_q[2],
-                (true, true) => px_leaf,
-            };
-            let off = (y * 256 + x) * 4;
-            assert_eq!(&out[off..off + 4], &expected);
-        }
+    let mut exp_top_row = vec![0u8; dim * 4];
+    for x in 0..dim {
+        let px = if x < 128 { px_q[0] } else { px_leaf };
+        exp_top_row[x * 4..x * 4 + 4].copy_from_slice(&px);
+    }
+    let mut exp_bot_row = vec![0u8; dim * 4];
+    for x in 0..dim {
+        let px = if x < 128 { px_q[2] } else { px_leaf };
+        exp_bot_row[x * 4..x * 4 + 4].copy_from_slice(&px);
+    }
+    for y in 0..dim {
+        let exp = if y < 128 { &exp_top_row } else { &exp_bot_row };
+        assert_eq!(&out[y * dim * 4..(y + 1) * dim * 4], exp.as_slice());
     }
 
     // 2. L1 > 0: two distinct quadrant hits targeting the SAME cold-L1 slot 0
@@ -2709,15 +2716,16 @@ fn test_s3fifo_step2_l1_zero_and_deferred_hits_miri_safe() {
     //    and promote slot 0 once cleanly (using a pure-Rust Miri-safe raw
     //    `AosZstd` payload so L1 admission is exercised).
     let mut cli_l1 = ClientTileCache::with_budgets(1024 * 1024, cfg);
-    let raw_bgr: Vec<u8> = [
+    let bgr_px = [
         px_leaf[0].wrapping_sub(px_leaf[1]),
         px_leaf[1],
         px_leaf[2].wrapping_sub(px_leaf[1]),
-    ]
-    .into_iter()
-    .cycle()
-    .take(256 * 256 * 3)
-    .collect();
+    ];
+    let bgr_row = bgr_px.repeat(dim);
+    let mut raw_bgr = vec![0u8; dim * dim * 3];
+    for row in raw_bgr.chunks_exact_mut(dim * 3) {
+        row.copy_from_slice(&bgr_row);
+    }
     decode_frame(
         &mut decomp,
         &mut cli_l1,
@@ -2726,7 +2734,7 @@ fn test_s3fifo_step2_l1_zero_and_deferred_hits_miri_safe() {
             tile_idx: 0,
             cache_put: Some(CachePut::small(0)),
             payload: TilePayload::Leaf(LeafPayload::AosZstd {
-                predictors: vec![0u8; 256 / 4],
+                predictors: vec![0u8; dim.div_ceil(4)],
                 color: EncodedBytes::Uncompressed(raw_bgr),
                 alpha: AlphaChannel::Omitted,
             }),
@@ -2760,9 +2768,9 @@ fn test_s3fifo_step2_l1_zero_and_deferred_hits_miri_safe() {
         &mut out,
     );
     assert_eq!(cli_l1.l1_occupied_slots(), 1);
-    assert_eq!(cli_l1.l1_used_bytes(), 256 * 256 * 4);
+    assert_eq!(cli_l1.l1_used_bytes(), dim * dim * 4);
     assert_eq!(&out[0..4], &px_leaf);
-    let q3_off = (128 * 256 + 128) * 4;
+    let q3_off = (128 * dim + 128) * 4;
     assert_eq!(&out[q3_off..q3_off + 4], &px_leaf);
 }
 
@@ -2779,17 +2787,22 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
     // 4. Under tight L1 (1 x 256 KiB slot), warm `AosZstd` stays resident in L1
     //    while repeated `Palette` hits decode directly without evicting it.
     let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
+    // Under Miri, use minimal 4-quadrant splittable dimensions (`132x132` ->
+    // `128x128`, `4x128`, `128x4`, `4x4`) to exercise the exact same Step-2
+    // `L1 = 0` and deferred same-slot promotion paths ~4x faster.
+    let dim = if cfg!(miri) { 132usize } else { 256usize };
+    let rem_dim = dim - 128;
     let meta = BufferMetadata {
-        width: 256,
-        height: 256,
-        stride: 256 * 4,
+        width: dim as i32,
+        height: dim as i32,
+        stride: (dim * 4) as i32,
         format: BufferFormat::Xrgb8888,
     };
     let full_rect = TileRect {
         x: 0,
         y: 0,
-        w: 256,
-        h: 256,
+        w: dim as u32,
+        h: dim as u32,
     };
     let q0 = TileRect {
         x: 0,
@@ -2800,20 +2813,20 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
     let q1 = TileRect {
         x: 128,
         y: 0,
-        w: 128,
+        w: rem_dim as u32,
         h: 128,
     };
     let q2 = TileRect {
         x: 0,
         y: 128,
         w: 128,
-        h: 128,
+        h: rem_dim as u32,
     };
     let q3 = TileRect {
         x: 128,
         y: 128,
-        w: 128,
-        h: 128,
+        w: rem_dim as u32,
+        h: rem_dim as u32,
     };
 
     let decode_frame = |decomp: &mut ShardingDecompressor,
@@ -2854,23 +2867,25 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
             data: EncodedBytes::Uncompressed(vec![byte_pat; (w * h).div_ceil(8)]),
         }
     };
-    let make_raw_aos = |c: [u8; 3], w: usize, h: usize| LeafPayload::AosZstd {
-        predictors: vec![0u8; h.div_ceil(4)],
-        color: EncodedBytes::Uncompressed(
-            [c[0].wrapping_sub(c[1]), c[1], c[2].wrapping_sub(c[1])]
-                .into_iter()
-                .cycle()
-                .take(w * h * 3)
-                .collect(),
-        ),
-        alpha: AlphaChannel::Omitted,
+    let make_raw_aos = |c: [u8; 3], w: usize, h: usize| {
+        let px = [c[0].wrapping_sub(c[1]), c[1], c[2].wrapping_sub(c[1])];
+        let row = px.repeat(w);
+        let mut color = vec![0u8; w * h * 3];
+        for dst_row in color.chunks_exact_mut(w * 3) {
+            dst_row.copy_from_slice(&row);
+        }
+        LeafPayload::AosZstd {
+            predictors: vec![0u8; h.div_ceil(4)],
+            color: EncodedBytes::Uncompressed(color),
+            alpha: AlphaChannel::Omitted,
+        }
     };
 
-    // Tight 256 KiB L1 budget: holds at most ONE 256x256 tile.
-    let l1_one_tile = 256 * 256 * 4;
+    // Tight 1-tile L1 budget: holds at most ONE `dim x dim` tile.
+    let l1_one_tile = dim * dim * 4;
     let cfg = TileCacheConfig::new(8 * 1024 * 1024, 64).unwrap();
     let mut cli = ClientTileCache::with_budgets(l1_one_tile, cfg);
-    let mut out = vec![0u8; 256 * 256 * 4];
+    let mut out = vec![0u8; dim * dim * 4];
 
     let pal_c0 = [0x10, 0x20, 0x30];
     let pal_c1 = [0xE0, 0xD0, 0xC0];
@@ -2883,15 +2898,19 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
     let put_slots: [(u32, TilePayload); 5] = [
         (
             0,
-            TilePayload::Leaf(make_pal1_leaf(pal_c0, pal_c1, 256, 256, 0xAA)),
+            TilePayload::Leaf(make_pal1_leaf(pal_c0, pal_c1, dim, dim, 0xAA)),
         ),
-        (1, TilePayload::Leaf(make_raw_aos(aos_c, 256, 256))),
+        (1, TilePayload::Leaf(make_raw_aos(aos_c, dim, dim))),
         (
             2,
             TilePayload::Split(vec![
                 SubTile {
                     rect: q0,
-                    payload: make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0x00),
+                    payload: if cfg!(miri) {
+                        LeafPayload::Solid([pal_c0[0], pal_c0[1], pal_c0[2], 0xFF])
+                    } else {
+                        make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0x00)
+                    },
                 },
                 SubTile {
                     rect: q1,
@@ -2899,7 +2918,7 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
                 },
                 SubTile {
                     rect: q2,
-                    payload: make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0xFF),
+                    payload: make_pal1_leaf(pal_c0, pal_c1, 128, rem_dim, 0xFF),
                 },
                 SubTile {
                     rect: q3,
@@ -2912,11 +2931,15 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
             TilePayload::Split(vec![
                 SubTile {
                     rect: q0,
-                    payload: make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0x00),
+                    payload: if cfg!(miri) {
+                        LeafPayload::Solid([pal_c0[0], pal_c0[1], pal_c0[2], 0xFF])
+                    } else {
+                        make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0x00)
+                    },
                 },
                 SubTile {
                     rect: q1,
-                    payload: make_raw_aos(aos_c, 128, 128),
+                    payload: make_raw_aos(aos_c, rem_dim, 128),
                 },
                 SubTile {
                     rect: q2,
@@ -2924,7 +2947,7 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
                 },
                 SubTile {
                     rect: q3,
-                    payload: make_pal1_leaf(pal_c0, pal_c1, 128, 128, 0xFF),
+                    payload: make_pal1_leaf(pal_c0, pal_c1, rem_dim, rem_dim, 0xFF),
                 },
             ]),
         ),
@@ -3023,7 +3046,7 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
     assert_eq!(&out[0..4], &[0x10, 0x20, 0x30, 0xFF]);
     assert_eq!(&out[128 * 4..128 * 4 + 4], &solid_px);
     assert_eq!(
-        &out[(128 * 256) * 4..(128 * 256) * 4 + 4],
+        &out[(128 * dim) * 4..(128 * dim) * 4 + 4],
         &[0xE0, 0xD0, 0xC0, 0xFF]
     );
 
@@ -3048,7 +3071,7 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
     );
     assert!(cli.l2_slot_state(1).unwrap().2);
     assert_eq!(
-        &out[(128 * 256) * 4..(128 * 256) * 4 + 4],
+        &out[(128 * dim) * 4..(128 * dim) * 4 + 4],
         &[0xE0, 0xD0, 0xC0, 0xFF]
     );
 
@@ -3096,7 +3119,7 @@ fn test_client_l1_skip_palette_quadrant_split_and_budget_miri_safe() {
         "quadrant hit on Leaf(Palette) promotes to L1"
     );
     assert!(!cli.l2_slot_state(1).unwrap().2);
-    let q3_off = (128 * 256 + 128) * 4;
+    let q3_off = (128 * dim + 128) * 4;
     assert_eq!(&out[q3_off..q3_off + 4], &[0x10, 0x20, 0x30, 0xFF]);
     assert_eq!(&out[q3_off + 4..q3_off + 8], &[0xE0, 0xD0, 0xC0, 0xFF]);
 

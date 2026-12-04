@@ -80,7 +80,7 @@ fn decode_encoded_bytes<'a>(
     encoded: &'a EncodedBytes,
     expected_len: usize,
     scratch: &'a mut [u8],
-    decompressor: &mut Decompressor<'static>,
+    decompressor: &mut Option<Decompressor<'static>>,
 ) -> Result<&'a [u8]> {
     match encoded {
         EncodedBytes::Uncompressed(data) => {
@@ -93,10 +93,12 @@ fn decode_encoded_bytes<'a>(
             Ok(data.as_slice())
         },
         EncodedBytes::Zstd(data) => {
+            let decomp = match decompressor {
+                Some(d) => d,
+                None => decompressor.insert(Decompressor::new().location(loc!())?),
+            };
             let out = &mut scratch[..expected_len];
-            let written = decompressor
-                .decompress_to_buffer(data, out)
-                .location(loc!())?;
+            let written = decomp.decompress_to_buffer(data, out).location(loc!())?;
             if written != expected_len {
                 bail!("decompressed payload len {written} != expected {expected_len}");
             }
@@ -109,7 +111,7 @@ fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
     alpha: &'a AlphaChannel,
     n_px: usize,
     alpha_filt: &'a mut Vec<u8>,
-    decompressor: &mut Decompressor<'static>,
+    decompressor: &mut Option<Decompressor<'static>>,
 ) -> Result<(Option<u8>, Option<&'a [u8]>)> {
     match alpha {
         AlphaChannel::Omitted => Ok((Some(0xFF), None)),
@@ -132,8 +134,12 @@ fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
             if !HAS_ALPHA {
                 bail!("AlphaChannel::Zstd on Xrgb8888 buffer");
             }
+            let decomp = match decompressor {
+                Some(d) => d,
+                None => decompressor.insert(Decompressor::new().location(loc!())?),
+            };
             ensure_len(alpha_filt, TILE_PIXELS);
-            let written = decompressor
+            let written = decomp
                 .decompress_to_buffer(bytes, &mut alpha_filt[..n_px])
                 .location(loc!())?;
             if written != n_px {

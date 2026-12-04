@@ -270,20 +270,12 @@ fn roundtrip_app(
 ) {
     let done = Arc::new(AtomicBool::new(false));
     let _cb = conn.display().sync(&queue.handle(), done.clone());
-    for _ in 0..32 {
-        conn.flush().unwrap();
-        display.dispatch_clients(server).unwrap();
-        display.flush_clients().unwrap();
-        if let Some(guard) = queue.prepare_read() {
-            _ = guard.read();
-        }
-        queue.dispatch_pending(app).unwrap();
-        if done.load(Ordering::Acquire) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
+    conn.flush().unwrap();
+    display.dispatch_clients(server).unwrap();
+    display.flush_clients().unwrap();
+    while !done.load(Ordering::Acquire) {
+        queue.blocking_dispatch(app).unwrap();
     }
-    panic!("roundtrip_app timed out");
 }
 
 fn server_surface_id(state: &WprsServerState, surface: &ClientWlSurface) -> WlSurfaceId {

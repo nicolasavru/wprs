@@ -834,7 +834,7 @@ impl DataDeviceHandler for WprsClientState {
             return;
         };
         let mime_types = offer.with_mime_types(<[String]>::to_vec);
-        if mime_types.contains(&"_wprs_marker".to_string()) {
+        if mime_types.iter().any(|m| m == "_wprs_marker") {
             return;
         }
         self.selection_offer = Some(offer);
@@ -1080,7 +1080,7 @@ impl PrimarySelectionDeviceHandler for WprsClientState {
             return;
         };
         let mime_types = offer.with_mime_types(<[String]>::to_vec);
-        if mime_types.contains(&"_wprs_marker".to_string()) {
+        if mime_types.iter().any(|m| m == "_wprs_marker") {
             return;
         }
         self.primary_selection_offer = Some(offer);

@@ -91,14 +91,22 @@ fn test_palette_1_2_4_8_bpp_and_overflow_bailout() {
     // Test exact boundary color counts: 1, 2 (1bpp), 3, 4 (2bpp), 5, 15, 16 (4bpp),
     // 17, 128, 255, 256 (8bpp), with odd and SIMD-crossing dimensions across all
     // supported tiers.
+    let counts: &[usize] = if cfg!(miri) {
+        &[1, 2, 3, 4, 5, 16, 17, 256]
+    } else {
+        &[1, 2, 3, 4, 5, 15, 16, 17, 128, 255, 256]
+    };
     for tier in Tier::supported_tiers() {
-        for n in [1usize, 2, 3, 4, 5, 15, 16, 17, 128, 255, 256] {
+        for &n in counts {
             let colors: Vec<Vec4u8> = (0..n)
                 .map(|i| Vec4u8(i as u8, (i * 3) as u8, (i * 7) as u8, 0xFF))
                 .collect();
-            encode_decode_palette_case(tier, &colors, false, 19, 17, 24);
-            encode_decode_palette_case(tier, &colors, true, 19, 17, 24);
-            encode_decode_palette_case(tier, &colors, false, 65, 5, 72);
+            let h1 = if cfg!(miri) && n <= 16 { 9 } else { 17 };
+            encode_decode_palette_case(tier, &colors, false, 19, h1, 24);
+            encode_decode_palette_case(tier, &colors, true, 19, h1, 24);
+            if !cfg!(miri) || matches!(n, 2 | 4 | 16 | 256) {
+                encode_decode_palette_case(tier, &colors, false, 65, 5, 72);
+            }
         }
 
         // Translucent palette entries (same RGB, different alpha).
@@ -224,20 +232,33 @@ fn test_palette_decode_rejects_malformed_inputs() {
 }
 
 fn oracle_is_text_safe(frame: &[Vec4u8], stride_px: usize, rect: TileRect) -> bool {
-    let mut counts = std::collections::HashMap::<u32, usize>::new();
     let n_px = rect.w as usize * rect.h as usize;
-    for ry in 0..rect.h as usize {
-        for rx in 0..rect.w as usize {
-            let px = frame[(rect.y as usize + ry) * stride_px + rect.x as usize + rx];
-            let rgb = u32::from_le_bytes([px.0, px.1, px.2, 0xFF]);
-            *counts.entry(rgb).or_insert(0) += 1;
-        }
-    }
-    if counts.len() <= MAX_PALETTE_COLORS {
+    if n_px == 0 {
         return true;
     }
-    let max_cnt = counts.values().copied().max().unwrap_or(0);
-    max_cnt * 100 >= n_px * TEXT_SAFE_DOMINANT_BG_PCT
+    let mut rgbs = Vec::with_capacity(n_px);
+    for ry in 0..rect.h as usize {
+        let start = (rect.y as usize + ry) * stride_px + rect.x as usize;
+        let row = &frame[start..start + rect.w as usize];
+        rgbs.extend(
+            row.iter()
+                .map(|px| u32::from_le_bytes([px.0, px.1, px.2, 0xFF])),
+        );
+    }
+    rgbs.sort_unstable();
+    let mut unique = 1usize;
+    let mut max_cnt = 1usize;
+    let mut cur_cnt = 1usize;
+    for pair in rgbs.windows(2) {
+        if pair[0] == pair[1] {
+            cur_cnt += 1;
+            max_cnt = max_cnt.max(cur_cnt);
+        } else {
+            unique += 1;
+            cur_cnt = 1;
+        }
+    }
+    unique <= MAX_PALETTE_COLORS || max_cnt * 100 >= n_px * TEXT_SAFE_DOMINANT_BG_PCT
 }
 
 fn assert_scan_matches_oracle(
@@ -246,92 +267,99 @@ fn assert_scan_matches_oracle(
     stride_px: usize,
     rect: TileRect,
     track_alpha: bool,
-) {
+) -> HybridScan {
+    thread_local! {
+        static REF_SCRATCH: std::cell::RefCell<PaletteScratch> =
+            std::cell::RefCell::new(PaletteScratch::new());
+    }
     let ptr = frame.as_ptr();
     let bp = unsafe { BufferPointer::new(&ptr, frame.len()) };
     let exp_text_safe = oracle_is_text_safe(frame, stride_px, rect);
     let tier = Tier::detect();
-    let mut ref_scratch = PaletteScratch::new();
-    let ref_pal = if track_alpha {
-        ref_scratch.try_encode_2d::<true>(bp, stride_px, rect)
-    } else {
-        ref_scratch.try_encode_2d::<false>(bp, stride_px, rect)
-    };
-    if let Ok(ref_n) = ref_pal {
-        ref_scratch.pack_indices_range(tier, 0, rect.w as usize * rect.h as usize, ref_n);
-    }
-
-    let n_px = rect.w as usize * rect.h as usize;
-    for tier in Tier::supported_tiers() {
-        let scan = if track_alpha {
-            scratch.scan_hybrid_leaf::<true>(tier, bp, stride_px, rect)
+    REF_SCRATCH.with(|cell| {
+        let mut ref_scratch = cell.borrow_mut();
+        let ref_pal = if track_alpha {
+            ref_scratch.try_encode_2d::<true>(bp, stride_px, rect)
         } else {
-            scratch.scan_hybrid_leaf::<false>(tier, bp, stride_px, rect)
+            ref_scratch.try_encode_2d::<false>(bp, stride_px, rect)
         };
-        assert_eq!(scan.is_text_safe(), exp_text_safe);
-        match (scan, ref_pal) {
-            (HybridScan::Solid(px), Ok(1)) => {
-                assert_eq!(px, ref_scratch.palette[0].to_le_bytes());
-            },
-            (HybridScan::Palette { n_colors }, Ok(ref_n)) => {
-                assert_eq!(n_colors, ref_n);
-                assert_eq!(
-                    scratch.palette[..n_colors],
-                    ref_scratch.palette[..ref_n],
-                    "palette table mismatch"
-                );
-                scratch.pack_indices_range(tier, 0, n_px, n_colors);
-                assert_eq!(
-                    scratch.packed_indices(0, n_px, n_colors),
-                    ref_scratch.packed_indices(0, n_px, ref_n),
-                    "packed indices mismatch"
-                );
-            },
-            (HybridScan::TextSafeNoPalette, Err(_)) => assert!(exp_text_safe),
-            (HybridScan::Photo, Err(_)) => assert!(!exp_text_safe),
-            (got, expected) => panic!(
-                "scan_hybrid_leaf mismatch ({tier:?}): got={got:?}, ref_pal={expected:?}, oracle_text_safe={exp_text_safe}"
-            ),
+        if let Ok(ref_n) = ref_pal {
+            ref_scratch.pack_indices_range(tier, 0, rect.w as usize * rect.h as usize, ref_n);
         }
 
-        if n_px <= SUBTILE_PIXELS {
-            for q in 0..4 {
-                let qscan = if track_alpha {
-                    scratch.scan_hybrid_quadrant::<true>(tier, q, bp, stride_px, rect)
-                } else {
-                    scratch.scan_hybrid_quadrant::<false>(tier, q, bp, stride_px, rect)
-                };
-                assert_eq!(qscan, scan, "quadrant {q} scan differs from leaf scan");
-                if let HybridScan::Palette { n_colors } = qscan {
+        let n_px = rect.w as usize * rect.h as usize;
+        let mut last_scan = HybridScan::Photo;
+        for tier in Tier::supported_tiers() {
+            let scan = if track_alpha {
+                scratch.scan_hybrid_leaf::<true>(tier, bp, stride_px, rect)
+            } else {
+                scratch.scan_hybrid_leaf::<false>(tier, bp, stride_px, rect)
+            };
+            last_scan = scan;
+            assert_eq!(scan.is_text_safe(), exp_text_safe);
+            match (scan, ref_pal) {
+                (HybridScan::Solid(px), Ok(1)) => {
+                    assert_eq!(px, ref_scratch.palette[0].to_le_bytes());
+                },
+                (HybridScan::Palette { n_colors }, Ok(ref_n)) => {
+                    assert_eq!(n_colors, ref_n);
                     assert_eq!(
-                        scratch.quad_palette(q)[..n_colors],
-                        ref_scratch.palette[..n_colors]
+                        scratch.palette[..n_colors],
+                        ref_scratch.palette[..ref_n],
+                        "palette table mismatch"
                     );
-                    let start = q * SUBTILE_PIXELS;
-                    scratch.pack_indices_range(tier, start, n_px, n_colors);
+                    scratch.pack_indices_range(tier, 0, n_px, n_colors);
                     assert_eq!(
-                        scratch.packed_indices(start, n_px, n_colors),
-                        ref_scratch.packed_indices(0, n_px, n_colors)
+                        scratch.packed_indices(0, n_px, n_colors),
+                        ref_scratch.packed_indices(0, n_px, ref_n),
+                        "packed indices mismatch"
                     );
+                },
+                (HybridScan::TextSafeNoPalette, Err(_)) => assert!(exp_text_safe),
+                (HybridScan::Photo, Err(_)) => assert!(!exp_text_safe),
+                (got, expected) => panic!(
+                    "scan_hybrid_leaf mismatch ({tier:?}): got={got:?}, ref_pal={expected:?}, oracle_text_safe={exp_text_safe}"
+                ),
+            }
+
+            if n_px <= SUBTILE_PIXELS && (!cfg!(miri) || n_px <= 512) {
+                let quads: &[usize] = if cfg!(miri) { &[0] } else { &[0, 1, 2, 3] };
+                for &q in quads {
+                    let qscan = if track_alpha {
+                        scratch.scan_hybrid_quadrant::<true>(tier, q, bp, stride_px, rect)
+                    } else {
+                        scratch.scan_hybrid_quadrant::<false>(tier, q, bp, stride_px, rect)
+                    };
+                    assert_eq!(qscan, scan, "quadrant {q} scan differs from leaf scan");
+                    if let HybridScan::Palette { n_colors } = qscan {
+                        assert_eq!(
+                            scratch.quad_palette(q)[..n_colors],
+                            ref_scratch.palette[..n_colors]
+                        );
+                        let start = q * SUBTILE_PIXELS;
+                        scratch.pack_indices_range(tier, start, n_px, n_colors);
+                        assert_eq!(
+                            scratch.packed_indices(start, n_px, n_colors),
+                            ref_scratch.packed_indices(0, n_px, n_colors)
+                        );
+                    }
                 }
             }
         }
-    }
+        last_scan
+    })
 }
 
 #[test]
 fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
     let mut scratch = PaletteScratch::new();
-    let tier = Tier::detect();
     let run = |scratch: &mut PaletteScratch, pixels: &[Vec4u8], w: u32, h: u32| -> bool {
         let r = TileRect { x: 0, y: 0, w, h };
-        assert_scan_matches_oracle(scratch, pixels, w as usize, r, false);
-        assert_scan_matches_oracle(scratch, pixels, w as usize, r, true);
-        let ptr = pixels.as_ptr();
-        let bp = unsafe { BufferPointer::new(&ptr, pixels.len()) };
-        scratch
-            .scan_hybrid_leaf::<false>(tier, bp, w as usize, r)
-            .is_text_safe()
+        let scan = assert_scan_matches_oracle(scratch, pixels, w as usize, r, false);
+        if !cfg!(miri) {
+            assert_scan_matches_oracle(scratch, pixels, w as usize, r, true);
+        }
+        scan.is_text_safe()
     };
     let unique_color = |i: usize| -> Vec4u8 {
         Vec4u8(
@@ -343,28 +371,40 @@ fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
     };
 
     // 1. Exactly 256 unique RGB colors (even with > 256 unique BGRA via varying alpha) -> true.
-    let mut px256: Vec<Vec4u8> = (0..1000)
+    let (w1, h1) = if cfg!(miri) {
+        (20u32, 20u32)
+    } else {
+        (40u32, 25u32)
+    };
+    let n1 = (w1 * h1) as usize;
+    let mut px256: Vec<Vec4u8> = (0..n1)
         .map(|i| {
             let mut c = unique_color(i % 256);
             c.3 = (i % 251) as u8;
             c
         })
         .collect();
-    assert!(run(&mut scratch, &px256, 40, 25));
+    assert!(run(&mut scratch, &px256, w1, h1));
 
-    // 2. 257 unique RGB colors uniformly distributed (~0.4% each) -> false.
-    px256[999] = unique_color(256);
-    assert!(!run(&mut scratch, &px256, 40, 25));
+    // 2. 257 unique RGB colors uniformly distributed (< 35% each) -> false.
+    px256[n1 - 1] = unique_color(256);
+    assert!(!run(&mut scratch, &px256, w1, h1));
 
     // 3. Exact 35% boundary (`n_px = 1000`: 349 -> false, 350 -> true;
     //    `n_px = 1001`: 350 -> false, 351 -> true; also width < 24 and >= 24).
     let dom = Vec4u8(250, 251, 252, 0xFF);
-    for (w, h, below, at_thresh) in [
-        (40u32, 25u32, 349usize, 350usize),
-        (77, 13, 350, 351),
-        (20, 50, 349, 350),
-        (128, 8, 358, 359),
-    ] {
+    let threshold_geoms: &[(u32, u32, usize, usize)] = if cfg!(miri) {
+        // `500 - 174 = 326 > 256` unique colors so overflow triggers reliably.
+        &[(25, 20, 174, 175)]
+    } else {
+        &[
+            (40, 25, 349, 350),
+            (77, 13, 350, 351),
+            (20, 50, 349, 350),
+            (128, 8, 358, 359),
+        ]
+    };
+    for &(w, h, below, at_thresh) in threshold_geoms {
         let n = (w * h) as usize;
         // Dominant color placed at the end (worst case for naive front-sampling).
         let mut tail_below: Vec<Vec4u8> = (0..n).map(|i| unique_color(i + 1)).collect();
@@ -395,13 +435,18 @@ fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
 
     // 4. Misra-Gries adversarial cancellation orderings: interleave `[u_a, u_b, dom]`
     //    repeatedly so both slots constantly cancel out. `dom` still survives!
-    for (dom_cnt, expected) in [(349usize, false), (350, true)] {
-        let n = 1000usize;
-        let mut adv = Vec::with_capacity(n);
+    let (adv_w, adv_h, adv_below, adv_at) = if cfg!(miri) {
+        (25u32, 20u32, 174usize, 175usize)
+    } else {
+        (40u32, 25u32, 349usize, 350usize)
+    };
+    let adv_n = (adv_w * adv_h) as usize;
+    for (dom_cnt, expected) in [(adv_below, false), (adv_at, true)] {
+        let mut adv = Vec::with_capacity(adv_n);
         let mut next_u = 1usize;
         let mut dom_left = dom_cnt;
-        while adv.len() < n {
-            if (dom_left > 0 && adv.len() % 3 == 2) || n - adv.len() <= dom_left {
+        while adv.len() < adv_n {
+            if (dom_left > 0 && adv.len() % 3 == 2) || adv_n - adv.len() <= dom_left {
                 adv.push(dom);
                 dom_left -= 1;
             } else {
@@ -409,39 +454,45 @@ fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
                 next_u += 1;
             }
         }
-        assert_eq!(run(&mut scratch, &adv, 40, 25), expected);
+        assert_eq!(run(&mut scratch, &adv, adv_w, adv_h), expected);
         assert_eq!(
             expected,
             oracle_is_text_safe(
                 &adv,
-                40,
+                adv_w as usize,
                 TileRect {
                     x: 0,
                     y: 0,
-                    w: 40,
-                    h: 25
+                    w: adv_w,
+                    h: adv_h,
                 }
             )
         );
     }
 
-    // 5. Two competing ~35% colors (`350` of A, `350` of B, `300` unique) -> true;
-    //    `349` of A, `349` of B, `302` unique -> false.
-    for (cnt, expected) in [(349usize, false), (350, true)] {
-        let mut dual = Vec::with_capacity(1000);
+    // 5. Two competing ~35% colors (`900 - 2*314 = 272 > 256` unique filler
+    //    colors so `314` stays `Photo` while `315` reaches 35% `TextSafe`).
+    let (dual_w, dual_h, dual_below, dual_at) = if cfg!(miri) {
+        (30u32, 30u32, 314usize, 315usize)
+    } else {
+        (40u32, 25u32, 349usize, 350usize)
+    };
+    let dual_n = (dual_w * dual_h) as usize;
+    for (cnt, expected) in [(dual_below, false), (dual_at, true)] {
+        let mut dual = Vec::with_capacity(dual_n);
         let a = Vec4u8(1, 2, 3, 0xFF);
         let b = Vec4u8(4, 5, 6, 0xFF);
         for i in 0..cnt {
             dual.push(a);
             dual.push(b);
-            if i < 1000 - 2 * cnt {
+            if i < dual_n - 2 * cnt {
                 dual.push(unique_color(1000 + i));
             }
         }
-        while dual.len() < 1000 {
+        while dual.len() < dual_n {
             dual.push(unique_color(5000 + dual.len()));
         }
-        assert_eq!(run(&mut scratch, &dual, 40, 25), expected);
+        assert_eq!(run(&mut scratch, &dual, dual_w, dual_h), expected);
     }
 
     // 6. Padded stride and non-zero `(x0, y0)`: outer solid background must not leak into rect.
@@ -459,19 +510,24 @@ fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
                 unique_color(ry * 30 + rx + 1);
         }
     }
-    assert_scan_matches_oracle(&mut scratch, &padded, stride_px, rect, false);
+    let got_padded = assert_scan_matches_oracle(&mut scratch, &padded, stride_px, rect, false);
     assert_scan_matches_oracle(&mut scratch, &padded, stride_px, rect, true);
-    let ptr = padded.as_ptr();
-    let bp = unsafe { BufferPointer::new(&ptr, padded.len()) };
-    assert_eq!(
-        scratch.scan_hybrid_leaf::<false>(tier, bp, stride_px, rect),
-        HybridScan::Photo
-    );
+    assert_eq!(got_padded, HybridScan::Photo);
 
     // 7. Solid, small palette (2/4/16/256 colors), and garbage X bytes on Xrgb8888.
-    for n_col in [1usize, 2, 4, 16, 256] {
-        let mut buf = Vec::with_capacity(32 * 24);
-        for i in 0..(32 * 24) {
+    let small_cols: &[usize] = if cfg!(miri) {
+        &[1, 4, 256]
+    } else {
+        &[1, 2, 4, 16, 256]
+    };
+    let (sw7, sh7) = if cfg!(miri) {
+        (16usize, 16usize)
+    } else {
+        (32usize, 24usize)
+    };
+    for &n_col in small_cols {
+        let mut buf = Vec::with_capacity(sw7 * sh7);
+        for i in 0..(sw7 * sh7) {
             let mut c = unique_color(i % n_col);
             c.3 = ((i * 19 + 7) & 0xFF) as u8; // garbage X / varying alpha
             buf.push(c);
@@ -479,17 +535,18 @@ fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
         let r = TileRect {
             x: 0,
             y: 0,
-            w: 32,
-            h: 24,
+            w: sw7 as u32,
+            h: sh7 as u32,
         };
-        assert_scan_matches_oracle(&mut scratch, &buf, 32, r, false);
-        assert_scan_matches_oracle(&mut scratch, &buf, 32, r, true);
+        assert_scan_matches_oracle(&mut scratch, &buf, sw7, r, false);
+        assert_scan_matches_oracle(&mut scratch, &buf, sw7, r, true);
     }
 
     // 8. Oracle cross-check across diverse pseudo-random and bimodal tiles
     //    (covering widths < 24 and >= 24, opaque and translucent).
     let mut rng = 0x5EED_CAFE_1234_5678u64;
-    for case in 0..60usize {
+    let rand_cases = if cfg!(miri) { 2usize } else { 60usize };
+    for case in 0..rand_cases {
         let w = 16 + (case * 5) % 41;
         let h = 16 + (case * 3) % 21;
         let n = w * h;
@@ -520,14 +577,15 @@ fn test_is_text_safe_thresholds_and_misra_gries_adversarial() {
             h: h as u32,
         };
         assert_scan_matches_oracle(&mut scratch, &buf, w, r, false);
-        assert_scan_matches_oracle(&mut scratch, &buf, w, r, true);
+        if !cfg!(miri) || case == 0 {
+            assert_scan_matches_oracle(&mut scratch, &buf, w, r, true);
+        }
     }
 }
 
 #[test]
 fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
     let mut scratch = PaletteScratch::new();
-    let tier = Tier::detect();
     let unique_color = |i: usize| -> Vec4u8 {
         Vec4u8(
             (i & 0xFF) as u8,
@@ -543,7 +601,11 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
     //    `threshold`, and `threshold + 1`: concentrates `dom` into 8 stripes
     //    starting at `(col + k) % 16` after an overflow prefix so all 16
     //    AVX2 lanes are exercised as leading, interior, and trailing lanes.
-    let (sw, sh) = (32usize, 40usize);
+    let (sw, sh) = if cfg!(miri) {
+        (32usize, 32usize)
+    } else {
+        (32usize, 40usize)
+    };
     let sn = sw * sh;
     let sth = threshold_for(sn);
     let srect = TileRect {
@@ -552,8 +614,18 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
         w: sw as u32,
         h: sh as u32,
     };
-    for col in 0..16usize {
-        for (cnt, expected) in [(sth - 1, false), (sth, true), (sth + 1, true)] {
+    let stripe_cols: Vec<usize> = if cfg!(miri) {
+        vec![0]
+    } else {
+        (0..16).collect()
+    };
+    let stripe_counts: &[(usize, bool)] = if cfg!(miri) {
+        &[(sth - 1, false), (sth, true)]
+    } else {
+        &[(sth - 1, false), (sth, true), (sth + 1, true)]
+    };
+    for col in stripe_cols {
+        for &(cnt, expected) in stripe_counts {
             let mut buf: Vec<Vec4u8> = (0..sn).map(|i| unique_color(i + 1)).collect();
             let mut placed = 0usize;
             for y in 9..sh {
@@ -565,24 +637,23 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
                 }
             }
             assert_eq!(placed, cnt);
-            assert_scan_matches_oracle(&mut scratch, &buf, sw, srect, false);
-            assert_scan_matches_oracle(&mut scratch, &buf, sw, srect, true);
-            let p = buf.as_ptr();
-            let bp = unsafe { BufferPointer::new(&p, buf.len()) };
-            assert_eq!(
-                scratch
-                    .scan_hybrid_leaf::<false>(tier, bp, sw, srect)
-                    .is_text_safe(),
-                expected,
-                "stripe col={col} cnt={cnt}"
-            );
+            let got = assert_scan_matches_oracle(&mut scratch, &buf, sw, srect, false);
+            if !cfg!(miri) {
+                assert_scan_matches_oracle(&mut scratch, &buf, sw, srect, true);
+            }
+            assert_eq!(got.is_text_safe(), expected, "stripe col={col} cnt={cnt}");
         }
     }
 
     // 2. Single-lane suffix heavy hitter + prefix merge (`col in 0..16`):
     //    forces `MgState::merge_weighted` to combine prefix counts with a
     //    single surviving AVX2 lane `col` without self-cancellation.
-    for col in 0..16usize {
+    let single_lane_cols: Vec<usize> = if cfg!(miri) {
+        vec![0]
+    } else {
+        (0..16).collect()
+    };
+    for col in single_lane_cols {
         let (w, h) = (16usize, 48usize);
         let n = w * h;
         let th = threshold_for(n);
@@ -606,13 +677,9 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
             for ry in (h - suf_dom)..h {
                 buf[ry * w + col] = dom;
             }
-            assert_scan_matches_oracle(&mut scratch, &buf, w, rect, false);
-            let p = buf.as_ptr();
-            let bp = unsafe { BufferPointer::new(&p, buf.len()) };
+            let got = assert_scan_matches_oracle(&mut scratch, &buf, w, rect, false);
             assert_eq!(
-                scratch
-                    .scan_hybrid_leaf::<false>(tier, bp, w, rect)
-                    .is_text_safe(),
+                got.is_text_safe(),
                 expected,
                 "single-lane merge col={col} cnt={cnt}"
             );
@@ -621,8 +688,16 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
 
     // 3. All boundary/odd tile widths `tw = 1..=33` with padded stride,
     //    non-zero `(x0, y0)`, and non-zero `ovf_x` across row boundaries.
-    for tw in 1..=33usize {
-        let th = (520usize).div_ceil(tw).max(12);
+    let odd_widths: Vec<usize> = if cfg!(miri) {
+        vec![1, 17]
+    } else {
+        (1..=33).collect()
+    };
+    for tw in odd_widths {
+        // Must satisfy `n - thresh >= 257` (`0.65 * n >= 257` -> `n >= 420`)
+        // so `thresh - 1` overflows the 256-color palette into `Photo`.
+        let min_px = if cfg!(miri) { 420usize } else { 520usize };
+        let th = min_px.div_ceil(tw).max(12);
         let n = tw * th;
         let thresh = threshold_for(n);
         let stride = tw + 13;
@@ -648,16 +723,8 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
                     idx += 1;
                 }
             }
-            assert_scan_matches_oracle(&mut scratch, &padded, stride, rect, false);
-            let p = padded.as_ptr();
-            let bp = unsafe { BufferPointer::new(&p, padded.len()) };
-            assert_eq!(
-                scratch
-                    .scan_hybrid_leaf::<false>(tier, bp, stride, rect)
-                    .is_text_safe(),
-                expected,
-                "tw={tw} th={th} cnt={cnt}"
-            );
+            let got = assert_scan_matches_oracle(&mut scratch, &padded, stride, rect, false);
+            assert_eq!(got.is_text_safe(), expected, "tw={tw} th={th} cnt={cnt}");
         }
     }
 
@@ -668,7 +735,11 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
     //    (c) Translucent `finish_translucent_rgb -> finish_misra_gries_from_counts`
     //        handoff with dominant RGB split across 16 alpha values.
     {
-        let (w, h) = (64usize, 24usize);
+        let (w, h) = if cfg!(miri) {
+            (32usize, 18usize)
+        } else {
+            (64usize, 24usize)
+        };
         let n = w * h;
         let th = threshold_for(n);
         let rect = TileRect {
@@ -710,11 +781,8 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
                 }
             }
         }
-        assert_scan_matches_oracle(&mut scratch, &stale, w, rect, false);
-        let p = stale.as_ptr();
-        let bp = unsafe { BufferPointer::new(&p, stale.len()) };
         assert_eq!(
-            scratch.scan_hybrid_leaf::<false>(tier, bp, w, rect),
+            assert_scan_matches_oracle(&mut scratch, &stale, w, rect, false),
             HybridScan::Photo
         );
 
@@ -732,44 +800,40 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
                 c.3 = 0x40 + (i & 15) as u8;
                 tr[n - 1 - i] = c;
             }
-            assert_scan_matches_oracle(&mut scratch, &tr, w, rect, true);
-            let p = tr.as_ptr();
-            let bp = unsafe { BufferPointer::new(&p, tr.len()) };
-            assert_eq!(
-                scratch
-                    .scan_hybrid_leaf::<true>(tier, bp, w, rect)
-                    .is_text_safe(),
-                expected
-            );
+            let got = assert_scan_matches_oracle(&mut scratch, &tr, w, rect, true);
+            assert_eq!(got.is_text_safe(), expected);
         }
     }
 
     // 5. Full `128x128` and `256x256` (`TILE_PIXELS = 65536`) boundary sweep
     //    (skipped under Miri to keep Miri runtime bounded).
     #[cfg(not(miri))]
-    for side in [128usize, 256usize] {
-        let n = side * side;
-        let th = threshold_for(n);
-        let rect = TileRect {
-            x: 0,
-            y: 0,
-            w: side as u32,
-            h: side as u32,
-        };
-        for (cnt, expected) in [(th - 1, false), (th, true), (th + 1, true)] {
-            let mut buf: Vec<Vec4u8> = (0..n).map(|i| unique_color(i + 1)).collect();
-            for px in &mut buf[n - cnt..] {
-                *px = dom;
+    {
+        let tier = Tier::detect();
+        for side in [128usize, 256usize] {
+            let n = side * side;
+            let th = threshold_for(n);
+            let rect = TileRect {
+                x: 0,
+                y: 0,
+                w: side as u32,
+                h: side as u32,
+            };
+            for (cnt, expected) in [(th - 1, false), (th, true), (th + 1, true)] {
+                let mut buf: Vec<Vec4u8> = (0..n).map(|i| unique_color(i + 1)).collect();
+                for px in &mut buf[n - cnt..] {
+                    *px = dom;
+                }
+                let p = buf.as_ptr();
+                let bp = unsafe { BufferPointer::new(&p, buf.len()) };
+                assert_eq!(
+                    scratch
+                        .scan_hybrid_leaf::<false>(tier, bp, side, rect)
+                        .is_text_safe(),
+                    expected,
+                    "side={side} cnt={cnt}"
+                );
             }
-            let p = buf.as_ptr();
-            let bp = unsafe { BufferPointer::new(&p, buf.len()) };
-            assert_eq!(
-                scratch
-                    .scan_hybrid_leaf::<false>(tier, bp, side, rect)
-                    .is_text_safe(),
-                expected,
-                "side={side} cnt={cnt}"
-            );
         }
     }
 
@@ -1072,7 +1136,7 @@ fn test_color_table_hash_collisions_and_slot_511_wraparound() {
         let mut next = 0u32;
         while ovf.len() < 256 {
             let px = Vec4u8((next & 0xFF) as u8, ((next >> 8) & 0xFF) as u8, 0x77, alpha);
-            if !ovf.contains(&px) {
+            if !colliding.contains(&px) {
                 ovf.push(px);
             }
             next += 1;
@@ -1133,9 +1197,19 @@ fn test_two_color_alternating_and_run_drain_edge_cases() {
         ),
     ];
     let mut scratch = PaletteScratch::new();
+    let tws: &[usize] = if cfg!(miri) {
+        &[1, 7, 8, 9, 16, 17]
+    } else {
+        &[1, 2, 7, 8, 9, 15, 16, 17, 33]
+    };
+    let run_lens: &[usize] = if cfg!(miri) {
+        &[1, 7, 8, 9]
+    } else {
+        &[1, 2, 3, 7, 8, 9, 17]
+    };
+    let th = if cfg!(miri) { 4usize } else { 6usize };
     for (bg, fg, has_alpha) in pairs {
-        for &tw in &[1usize, 2, 7, 8, 9, 15, 16, 17, 33] {
-            let th = 6usize;
+        for &tw in tws {
             let stride_px = tw + 5;
             let x0 = 3usize;
             let y0 = 1usize;
@@ -1145,7 +1219,7 @@ fn test_two_color_alternating_and_run_drain_edge_cases() {
                 w: tw as u32,
                 h: th as u32,
             };
-            for run_len in [1usize, 2, 3, 7, 8, 9, 17] {
+            for &run_len in run_lens {
                 let mut frame = vec![Vec4u8(0x55, 0x66, 0x77, 0xFF); stride_px * (th + 2)];
                 for ry in 0..th {
                     for rx in 0..tw {
@@ -1304,12 +1378,14 @@ fn test_is_bimodal_text_safe_thresholds_and_scenarios() {
             exp,
             "scalar mismatch on {label}"
         );
-        for tier in Tier::supported_tiers() {
-            assert_eq!(
-                is_bimodal_text_safe(tier, bp, stride_px, rect),
-                exp,
-                "tier {tier:?} mismatch on {label}"
-            );
+        if !cfg!(miri) {
+            for tier in Tier::supported_tiers() {
+                assert_eq!(
+                    is_bimodal_text_safe(tier, bp, stride_px, rect),
+                    exp,
+                    "tier {tier:?} mismatch on {label}"
+                );
+            }
         }
     };
 
@@ -1368,7 +1444,8 @@ fn test_is_bimodal_text_safe_thresholds_and_scenarios() {
         }
         buf
     };
-    for ch in 0..3usize {
+    let channels: &[usize] = if cfg!(miri) { &[0] } else { &[0, 1, 2] };
+    for &ch in channels {
         // `6` rows x `6` runs, smooth step `3`, sharp delta `40` -> true!
         check(
             "exact_pass_ch",
@@ -1448,15 +1525,16 @@ fn test_is_bimodal_text_safe_thresholds_and_scenarios() {
     check("mid_exact_60_of_500", &build_mid_case(60), bw, brect, true);
     check("mid_61_of_500_fail", &build_mid_case(61), bw, brect, false);
 
-    // 4. Glossy specular ribbon / silhouette (`2` runs/row across all 64 rows) -> false.
-    let mut ribbon = vec![Vec4u8(20, 40, 70, 0xFF); 64 * 64];
-    for ry in 0..64 {
-        for rx in 0..64 {
+    // 4. Glossy specular ribbon / silhouette (`2` runs/row across all rows) -> false.
+    let r_side = if cfg!(miri) { 24usize } else { 64usize };
+    let mut ribbon = vec![Vec4u8(20, 40, 70, 0xFF); r_side * r_side];
+    for ry in 0..r_side {
+        for rx in 0..r_side {
             let b = (20 + rx) as u8;
             let g = (40 + ry) as u8;
             let r = (70 + (rx + ry) / 2) as u8;
-            let cx = 20 + ry / 3;
-            ribbon[ry * 64 + rx] = if rx >= cx && rx <= cx + 3 {
+            let cx = (r_side / 3) + ry / 3;
+            ribbon[ry * r_side + rx] = if rx >= cx && rx <= cx + 3 {
                 Vec4u8(250, 250, 250, 0xFF)
             } else {
                 Vec4u8(b, g, r, 0xFF)
@@ -1466,12 +1544,12 @@ fn test_is_bimodal_text_safe_thresholds_and_scenarios() {
     check(
         "glossy_ribbon_2_runs",
         &ribbon,
-        64,
+        r_side,
         TileRect {
             x: 0,
             y: 0,
-            w: 64,
-            h: 64,
+            w: r_side as u32,
+            h: r_side as u32,
         },
         false,
     );
@@ -1479,21 +1557,37 @@ fn test_is_bimodal_text_safe_thresholds_and_scenarios() {
     // 5. Padded stride + non-zero `(x0, y0)` isolation: hostile mid-texture
     //    outside `rect` must not poison an inner bimodal text rect, and
     //    bimodal text outside `rect` must not leak into an inner photo rect.
-    let stride_px = 80usize;
-    let mut padded = vec![Vec4u8(0, 0, 0, 0xFF); stride_px * 40];
-    for y in 0..40 {
+    let (stride_px, pad_h, inner) = if cfg!(miri) {
+        (
+            48usize,
+            24usize,
+            TileRect {
+                x: 5,
+                y: 3,
+                w: 33,
+                h: 16,
+            },
+        )
+    } else {
+        (
+            80usize,
+            40usize,
+            TileRect {
+                x: 11,
+                y: 7,
+                w: 40,
+                h: 20,
+            },
+        )
+    };
+    let mut padded = vec![Vec4u8(0, 0, 0, 0xFF); stride_px * pad_h];
+    for y in 0..pad_h {
         for x in 0..stride_px {
             // Mid-range broadband texture outside.
             let v = ((x * 13 + y * 19) % 200) as u8;
             padded[y * stride_px + x] = Vec4u8(v, v.wrapping_add(17), v.wrapping_add(37), 0xFF);
         }
     }
-    let inner = TileRect {
-        x: 11,
-        y: 7,
-        w: 40,
-        h: 20,
-    };
     let good = build_strokes(6, 6, 2, 50, 1);
     for ry in 0..inner.h as usize {
         for rx in 0..inner.w as usize {
@@ -1510,7 +1604,8 @@ fn test_is_bimodal_text_safe_thresholds_and_scenarios() {
     // 6. Randomized early-bailout vs full-oracle equivalence across widths
     //    spanning scalar, SSSE3 (4), AVX2 (8), and AVX-512 (16) seams.
     let mut rng = 0xD00D_F00D_CAFE_BABEu64;
-    for case in 0..32usize {
+    let rand_cases = if cfg!(miri) { 3usize } else { 32usize };
+    for case in 0..rand_cases {
         let rw = 10 + (case * 7) % 55;
         let rh = 6 + (case * 3) % 18;
         let mut buf = Vec::with_capacity(rw * rh);
@@ -1535,6 +1630,21 @@ fn test_is_bimodal_text_safe_thresholds_and_scenarios() {
             h: rh as u32,
         };
         let exp = oracle_is_bimodal_text_safe(&buf, rw, r);
-        check("rand_oracle_parity", &buf, rw, r, exp);
+        let ptr = buf.as_ptr();
+        let bp = unsafe { BufferPointer::new(&ptr, buf.len()) };
+        assert_eq!(
+            is_bimodal_text_safe_with(ScalarKernel, bp, rw, r),
+            exp,
+            "rand_oracle_parity scalar mismatch"
+        );
+        if !cfg!(miri) {
+            for tier in Tier::supported_tiers() {
+                assert_eq!(
+                    is_bimodal_text_safe(tier, bp, rw, r),
+                    exp,
+                    "rand_oracle_parity tier {tier:?} mismatch"
+                );
+            }
+        }
     }
 }

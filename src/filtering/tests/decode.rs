@@ -822,6 +822,7 @@ fn test_padded_stride_bytes_and_shm_stride() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_padded_stride_decode_roundtrip_scroll_cache_and_validation() {
     #[repr(C, align(64))]
     #[derive(Copy, Clone)]

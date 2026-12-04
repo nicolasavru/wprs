@@ -181,7 +181,11 @@ fn test_axis_scroll_from_sctk() {
     assert_eq!(decoded, event);
 }
 
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`/`ArchivedVec`
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag (passes under
+// `-Zmiri-tree-borrows`).
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_dnd_wire_roundtrip() {
     let requests = vec![
         DataRequest::SourceRequest(DataSourceRequest::StartDrag(StartDrag {
@@ -282,7 +286,11 @@ fn test_dnd_wire_roundtrip() {
     assert_eq!(decoded, events);
 }
 
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`/`ArchivedVec`
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag (passes under
+// `-Zmiri-tree-borrows`).
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_output_info_wire_roundtrip() {
     let with_xdg = OutputInfo {
         id: 42,

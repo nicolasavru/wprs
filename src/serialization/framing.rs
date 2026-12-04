@@ -1216,6 +1216,33 @@ fn shrink_vec_if_excess(v: &mut Vec<u8>) {
     }
 }
 
+#[inline]
+fn zstd_compress_bound(src_size: usize) -> usize {
+    #[cfg(not(miri))]
+    {
+        zstd_safe::compress_bound(src_size)
+    }
+    #[cfg(miri)]
+    {
+        // Pure-arithmetic equivalent of libzstd's `ZSTD_COMPRESSBOUND` macro
+        // so framing bounds tests run under Miri without calling C FFI.
+        #[cfg(target_pointer_width = "64")]
+        const ZSTD_MAX_INPUT_SIZE: usize = 0xFF00_FF00_FF00_FF00;
+        #[cfg(not(target_pointer_width = "64"))]
+        const ZSTD_MAX_INPUT_SIZE: usize = 0xFF00_FF00;
+        if src_size >= ZSTD_MAX_INPUT_SIZE {
+            0
+        } else {
+            let margin = if src_size < (128 << 10) {
+                ((128 << 10) - src_size) >> 11
+            } else {
+                0
+            };
+            src_size + (src_size >> 8) + margin
+        }
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub enum EncodedBytes {
     Uncompressed(Vec<u8>),
@@ -1252,7 +1279,7 @@ impl EncodedBytes {
                 }
             },
             Self::Zstd(data) => {
-                let max_len = zstd_safe::compress_bound(expected_uncompressed_len);
+                let max_len = zstd_compress_bound(expected_uncompressed_len);
                 if data.len() > max_len {
                     bail!(
                         "zstd payload len {} exceeds compress_bound {max_len}",
@@ -1300,7 +1327,7 @@ impl EncodedBytes {
                 ))
             },
             1 => {
-                let max_len = zstd_safe::compress_bound(expected_uncompressed_len);
+                let max_len = zstd_compress_bound(expected_uncompressed_len);
                 Ok(Self::Zstd(
                     read_bounded_vec(stream, max_len).location(loc!())?,
                 ))
@@ -1368,7 +1395,7 @@ impl AlphaChannel {
                 if !has_alpha {
                     bail!("non-omitted AlphaChannel on Xrgb8888 buffer");
                 }
-                let max_len = zstd_safe::compress_bound(expected_pixels);
+                let max_len = zstd_compress_bound(expected_pixels);
                 if data.len() > max_len {
                     bail!(
                         "zstd alpha len {} exceeds compress_bound {max_len}",
@@ -1418,7 +1445,7 @@ impl AlphaChannel {
                 ))
             },
             2 => {
-                let max_len = zstd_safe::compress_bound(expected_pixels);
+                let max_len = zstd_compress_bound(expected_pixels);
                 Ok(Self::Zstd(
                     read_bounded_vec(stream, max_len).location(loc!())?,
                 ))

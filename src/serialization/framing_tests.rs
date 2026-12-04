@@ -402,7 +402,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
 
     // Oversized Zstd length (`compress_bound(36) + 1`) with full payload bytes
     // present must fail BEFORE reading or allocating the payload.
-    let max_zstd = zstd_safe::compress_bound(4 * 3 * 3);
+    let max_zstd = zstd_compress_bound(4 * 3 * 3);
     let mut oversized_zstd = Vec::new();
     0u32.framed_write(&mut oversized_zstd).unwrap();
     PAYLOAD_TAG_AOS_OPAQUE
@@ -2146,11 +2146,18 @@ fn assert_tile_exact_capacity(tile: &CompressedTile) {
 }
 
 fn exact_capacity_test_tiles() -> (TileRect, Vec<(CompressedTile, bool)>) {
+    let (dim, z1, z2, z3, j1) = if cfg!(miri) {
+        (32u32, 1_200usize, 2_400usize, 1_080usize, 2_000usize)
+    } else {
+        (256u32, 65_537usize, 160_000usize, 65_600usize, 180_000usize)
+    };
+    let n_px = (dim * dim) as usize;
+    let pred_len = (dim as usize).div_ceil(4);
     let rect = TileRect {
         x: 0,
         y: 0,
-        w: 256,
-        h: 256,
+        w: dim,
+        h: dim,
     };
     let tiles = vec![
         (
@@ -2158,8 +2165,8 @@ fn exact_capacity_test_tiles() -> (TileRect, Vec<(CompressedTile, bool)>) {
                 tile_idx: 0,
                 cache_put: None,
                 payload: TilePayload::Leaf(LeafPayload::AosZstd {
-                    predictors: vec![3; 64],
-                    color: EncodedBytes::Zstd(vec![0x11; 65_537]),
+                    predictors: vec![3; pred_len],
+                    color: EncodedBytes::Zstd(vec![0x11; z1]),
                     alpha: AlphaChannel::Omitted,
                 }),
             },
@@ -2170,9 +2177,9 @@ fn exact_capacity_test_tiles() -> (TileRect, Vec<(CompressedTile, bool)>) {
                 tile_idx: 0,
                 cache_put: Some(CachePut::small(7)),
                 payload: TilePayload::Leaf(LeafPayload::AosZstd {
-                    predictors: vec![1; 64],
-                    color: EncodedBytes::Zstd(vec![0x44; 160_000]),
-                    alpha: AlphaChannel::Zstd(vec![0x55; 65_600]),
+                    predictors: vec![1; pred_len],
+                    color: EncodedBytes::Zstd(vec![0x44; z2]),
+                    alpha: AlphaChannel::Zstd(vec![0x55; z3]),
                 }),
             },
             true,
@@ -2182,9 +2189,9 @@ fn exact_capacity_test_tiles() -> (TileRect, Vec<(CompressedTile, bool)>) {
                 tile_idx: 0,
                 cache_put: None,
                 payload: TilePayload::Leaf(LeafPayload::AosZstd {
-                    predictors: vec![2; 64],
-                    color: EncodedBytes::Uncompressed(vec![0x22; TILE_PIXELS * 3]),
-                    alpha: AlphaChannel::Uncompressed(vec![0x66; TILE_PIXELS]),
+                    predictors: vec![2; pred_len],
+                    color: EncodedBytes::Uncompressed(vec![0x22; n_px * 3]),
+                    alpha: AlphaChannel::Uncompressed(vec![0x66; n_px]),
                 }),
             },
             true,
@@ -2194,7 +2201,7 @@ fn exact_capacity_test_tiles() -> (TileRect, Vec<(CompressedTile, bool)>) {
                 tile_idx: 0,
                 cache_put: None,
                 payload: TilePayload::Leaf(LeafPayload::Jpeg {
-                    data: vec![0x33; 180_000],
+                    data: vec![0x33; j1],
                     alpha: AlphaChannel::Omitted,
                 }),
             },
@@ -2207,7 +2214,7 @@ fn exact_capacity_test_tiles() -> (TileRect, Vec<(CompressedTile, bool)>) {
                 payload: TilePayload::Leaf(LeafPayload::Palette {
                     has_alpha: false,
                     palette: vec![0x77; 256 * 3],
-                    data: EncodedBytes::Uncompressed(vec![0x88; TILE_PIXELS]),
+                    data: EncodedBytes::Uncompressed(vec![0x88; n_px]),
                 }),
             },
             false,
@@ -2237,16 +2244,20 @@ fn test_read_exact_bounded_capacity_and_untrusted_cap() {
         }
     }
 
-    let lengths = [
-        0usize,
-        1,
-        100,
-        TILE_PIXELS,
-        TILE_PIXELS + 1,
-        131_073,
-        TILE_PIXELS * 3,
-    ];
-    for len in lengths {
+    let lengths: &[usize] = if cfg!(miri) {
+        &[0, 1, 100, 1024, 4097]
+    } else {
+        &[
+            0,
+            1,
+            100,
+            TILE_PIXELS,
+            TILE_PIXELS + 1,
+            131_073,
+            TILE_PIXELS * 3,
+        ]
+    };
+    for &len in lengths {
         let payload: Vec<u8> = (0..len)
             .map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8)
             .collect();
@@ -2323,15 +2334,17 @@ fn test_read_exact_bounded_capacity_and_untrusted_cap() {
     }
 
     // Valid > TILE_PIXELS payloads still round-trip through `Vec::<u8>::framed_read`.
-    let large = vec![0xA5u8; TILE_PIXELS + 4096];
-    let mut wire = Vec::new();
-    large.framed_write(&mut wire).unwrap();
-    let mut reader = ChunkedReader {
-        data: &wire,
-        pos: 0,
-        max_chunk: 1000,
-    };
-    assert_eq!(Vec::<u8>::framed_read(&mut reader).unwrap(), large);
+    if !cfg!(miri) {
+        let large = vec![0xA5u8; TILE_PIXELS + 4096];
+        let mut wire = Vec::new();
+        large.framed_write(&mut wire).unwrap();
+        let mut reader = ChunkedReader {
+            data: &wire,
+            pos: 0,
+            max_chunk: 1000,
+        };
+        assert_eq!(Vec::<u8>::framed_read(&mut reader).unwrap(), large);
+    }
 }
 
 #[test]

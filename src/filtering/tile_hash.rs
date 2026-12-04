@@ -868,9 +868,9 @@ pub(crate) mod x86_aes {
                         &mut aand0,
                         &mut aand1,
                     );
-                    src_ptr = src_ptr.add($stride);
+                    src_ptr = src_ptr.wrapping_add($stride);
                     if $copy {
-                        dst_ptr = dst_ptr.add($stride);
+                        dst_ptr = dst_ptr.wrapping_add($stride);
                     }
                 }
                 alpha_lanes_all_opaque(aand0, aand1)
@@ -900,9 +900,9 @@ pub(crate) mod x86_aes {
                         &mut dummy_a0,
                         &mut dummy_a1,
                     );
-                    src_ptr = src_ptr.add($stride);
+                    src_ptr = src_ptr.wrapping_add($stride);
                     if $copy {
-                        dst_ptr = dst_ptr.add($stride);
+                        dst_ptr = dst_ptr.wrapping_add($stride);
                     }
                 }
                 !$has_alpha
@@ -949,9 +949,9 @@ pub(crate) mod x86_aes {
                     &mut aand0,
                     &mut aand1,
                 );
-                src_ptr = src_ptr.add($stride);
+                src_ptr = src_ptr.wrapping_add($stride);
                 if $copy {
-                    dst_ptr = dst_ptr.add($stride);
+                    dst_ptr = dst_ptr.wrapping_add($stride);
                 }
                 ry += 1;
                 if _mm_movemask_epi8(_mm_cmpeq_epi8(dacc, _mm_setzero_si128())) != 0xFFFF {
@@ -1901,7 +1901,7 @@ pub(crate) mod x86_aes {
                     &mut dummy1,
                     &mut dummy2,
                 );
-                row_ptr = row_ptr.add(stride);
+                row_ptr = row_ptr.wrapping_add(stride);
             }
         }
         finalize(key, lanes, meta)
@@ -2244,9 +2244,9 @@ pub(crate) mod x86_vaes {
                         &mut dummy_dacc,
                         &mut aand,
                     );
-                    src_ptr = src_ptr.add($stride);
+                    src_ptr = src_ptr.wrapping_add($stride);
                     if $copy {
-                        dst_ptr = dst_ptr.add($stride);
+                        dst_ptr = dst_ptr.wrapping_add($stride);
                     }
                 }
                 zmm_all_opaque(aand)
@@ -2273,9 +2273,9 @@ pub(crate) mod x86_vaes {
                         &mut dummy_dacc,
                         &mut dummy_aand,
                     );
-                    src_ptr = src_ptr.add($stride);
+                    src_ptr = src_ptr.wrapping_add($stride);
                     if $copy {
-                        dst_ptr = dst_ptr.add($stride);
+                        dst_ptr = dst_ptr.wrapping_add($stride);
                     }
                 }
                 !$has_alpha
@@ -2313,9 +2313,9 @@ pub(crate) mod x86_vaes {
                     &mut dacc,
                     &mut aand,
                 );
-                src_ptr = src_ptr.add($stride);
+                src_ptr = src_ptr.wrapping_add($stride);
                 if $copy {
-                    dst_ptr = dst_ptr.add($stride);
+                    dst_ptr = dst_ptr.wrapping_add($stride);
                 }
                 ry += 1;
                 if _mm512_test_epi32_mask(dacc, dacc) != 0 {
@@ -3233,7 +3233,7 @@ pub(crate) mod x86_vaes {
                     &mut dummy0,
                     &mut dummy1,
                 );
-                row_ptr = row_ptr.add(stride);
+                row_ptr = row_ptr.wrapping_add(stride);
             }
         }
         finalize(key, state, meta)
@@ -3674,9 +3674,9 @@ mod aarch64_aes {
                         &mut aand0,
                         &mut aand1,
                     );
-                    src_ptr = src_ptr.add($stride);
+                    src_ptr = src_ptr.wrapping_add($stride);
                     if $copy {
-                        dst_ptr = dst_ptr.add($stride);
+                        dst_ptr = dst_ptr.wrapping_add($stride);
                     }
                 }
                 alpha_lanes_all_opaque(aand0, aand1, $alpha_mask)
@@ -3706,9 +3706,9 @@ mod aarch64_aes {
                         &mut dummy_a0,
                         &mut dummy_a1,
                     );
-                    src_ptr = src_ptr.add($stride);
+                    src_ptr = src_ptr.wrapping_add($stride);
                     if $copy {
-                        dst_ptr = dst_ptr.add($stride);
+                        dst_ptr = dst_ptr.wrapping_add($stride);
                     }
                 }
                 !$has_alpha
@@ -3749,9 +3749,9 @@ mod aarch64_aes {
                     &mut aand0,
                     &mut aand1,
                 );
-                src_ptr = src_ptr.add($stride);
+                src_ptr = src_ptr.wrapping_add($stride);
                 if $copy {
-                    dst_ptr = dst_ptr.add($stride);
+                    dst_ptr = dst_ptr.wrapping_add($stride);
                 }
                 ry += 1;
                 if vmaxvq_u8(dacc) != 0 {
@@ -4653,7 +4653,7 @@ mod aarch64_aes {
                     &mut dummy1,
                     &mut dummy2,
                 );
-                row_ptr = row_ptr.add(stride);
+                row_ptr = row_ptr.wrapping_add(stride);
             }
         }
         finalize(key, lanes, meta)
@@ -4778,15 +4778,18 @@ mod portable {
 
     #[inline(always)]
     unsafe fn load_and_maybe_copy_16<const HAS_ALPHA: bool, const COPY: bool>(
-        src: *const u8,
-        dst: *mut u8,
+        src_row: *const u8,
+        dst_row: *mut u8,
+        off: usize,
     ) -> (u64, u64) {
-        // SAFETY: Caller guarantees `src` is readable for 16 bytes, and when
-        // `COPY` is `true`, `dst` is writable for 16 bytes.
+        // SAFETY: Caller guarantees `src_row.add(off)` is readable for 16 bytes,
+        // and when `COPY` is `true`, `dst_row.add(off)` is writable for 16 bytes.
         let (r0, r1) = unsafe {
+            let src = src_row.add(off);
             let r0 = src.cast::<u64>().read_unaligned();
             let r1 = src.add(8).cast::<u64>().read_unaligned();
             if COPY {
+                let dst = dst_row.add(off);
                 dst.cast::<u64>().write_unaligned(r0);
                 dst.add(8).cast::<u64>().write_unaligned(r1);
             }
@@ -4829,20 +4832,13 @@ mod portable {
         while off < full64 {
             // SAFETY: `off + 64 <= full64`, within caller-validated row bounds.
             unsafe {
-                let (m0l, m0h) =
-                    load_and_maybe_copy_16::<HAS_ALPHA, COPY>(src_row.add(off), dst_row.add(off));
-                let (m1l, m1h) = load_and_maybe_copy_16::<HAS_ALPHA, COPY>(
-                    src_row.add(off + 16),
-                    dst_row.add(off + 16),
-                );
-                let (m2l, m2h) = load_and_maybe_copy_16::<HAS_ALPHA, COPY>(
-                    src_row.add(off + 32),
-                    dst_row.add(off + 32),
-                );
-                let (m3l, m3h) = load_and_maybe_copy_16::<HAS_ALPHA, COPY>(
-                    src_row.add(off + 48),
-                    dst_row.add(off + 48),
-                );
+                let (m0l, m0h) = load_and_maybe_copy_16::<HAS_ALPHA, COPY>(src_row, dst_row, off);
+                let (m1l, m1h) =
+                    load_and_maybe_copy_16::<HAS_ALPHA, COPY>(src_row, dst_row, off + 16);
+                let (m2l, m2h) =
+                    load_and_maybe_copy_16::<HAS_ALPHA, COPY>(src_row, dst_row, off + 32);
+                let (m3l, m3h) =
+                    load_and_maybe_copy_16::<HAS_ALPHA, COPY>(src_row, dst_row, off + 48);
                 if TRACK_SOLID {
                     dacc |= (m0l ^ first_pair)
                         | (m0h ^ first_pair)
@@ -4868,9 +4864,8 @@ mod portable {
             let mut left = rem;
             if left >= 16 {
                 // SAFETY: `off + 16 <= full64 + rem`.
-                let (ml, mh) = unsafe {
-                    load_and_maybe_copy_16::<HAS_ALPHA, COPY>(src_row.add(off), dst_row.add(off))
-                };
+                let (ml, mh) =
+                    unsafe { load_and_maybe_copy_16::<HAS_ALPHA, COPY>(src_row, dst_row, off) };
                 if TRACK_SOLID {
                     dacc |= (ml ^ first_pair) | (mh ^ first_pair);
                 }
@@ -4883,12 +4878,8 @@ mod portable {
 
                 if left >= 16 {
                     // SAFETY: `off + 16 <= full64 + rem`.
-                    let (ml, mh) = unsafe {
-                        load_and_maybe_copy_16::<HAS_ALPHA, COPY>(
-                            src_row.add(off),
-                            dst_row.add(off),
-                        )
-                    };
+                    let (ml, mh) =
+                        unsafe { load_and_maybe_copy_16::<HAS_ALPHA, COPY>(src_row, dst_row, off) };
                     if TRACK_SOLID {
                         dacc |= (ml ^ first_pair) | (mh ^ first_pair);
                     }
@@ -4902,10 +4893,7 @@ mod portable {
                     if left >= 16 {
                         // SAFETY: `off + 16 <= full64 + rem`.
                         let (ml, mh) = unsafe {
-                            load_and_maybe_copy_16::<HAS_ALPHA, COPY>(
-                                src_row.add(off),
-                                dst_row.add(off),
-                            )
+                            load_and_maybe_copy_16::<HAS_ALPHA, COPY>(src_row, dst_row, off)
                         };
                         if TRACK_SOLID {
                             dacc |= (ml ^ first_pair) | (mh ^ first_pair);
@@ -5037,9 +5025,9 @@ mod portable {
                         &mut diff_acc,
                         &mut alpha_and,
                     );
-                    src_ptr = src_ptr.add(stride);
+                    src_ptr = src_ptr.wrapping_add(stride);
                     if COPY {
-                        dst_ptr = dst_ptr.add(stride);
+                        dst_ptr = dst_ptr.wrapping_add(stride);
                     }
                 }
                 ry += 1;
@@ -5072,9 +5060,9 @@ mod portable {
                             &mut dummy_diff,
                             &mut alpha_and,
                         );
-                        src_ptr = src_ptr.add(stride);
+                        src_ptr = src_ptr.wrapping_add(stride);
                         if COPY {
-                            dst_ptr = dst_ptr.add(stride);
+                            dst_ptr = dst_ptr.wrapping_add(stride);
                         }
                     }
                     ry += 1;
@@ -5098,9 +5086,9 @@ mod portable {
                             &mut dummy_diff,
                             &mut dummy_alpha,
                         );
-                        src_ptr = src_ptr.add(stride);
+                        src_ptr = src_ptr.wrapping_add(stride);
                         if COPY {
-                            dst_ptr = dst_ptr.add(stride);
+                            dst_ptr = dst_ptr.wrapping_add(stride);
                         }
                     }
                     ry += 1;
@@ -5586,7 +5574,7 @@ mod portable {
                     &mut dummy_diff,
                     &mut dummy_alpha,
                 );
-                row_ptr = row_ptr.add(stride);
+                row_ptr = row_ptr.wrapping_add(stride);
             }
         }
         finalize(key, lanes, meta_lo, meta_hi)

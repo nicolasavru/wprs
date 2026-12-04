@@ -2026,7 +2026,7 @@ impl DataDeviceHandler for WprsState {
             return;
         };
         let mime_types = offer.with_mime_types(<[String]>::to_vec);
-        if mime_types.contains(&"_xwayland_xdg_shell_marker".to_string()) {
+        if mime_types.iter().any(|m| m == "_xwayland_xdg_shell_marker") {
             return;
         }
         self.client_state.selection_offer = Some(offer);
@@ -2168,7 +2168,7 @@ impl PrimarySelectionDeviceHandler for WprsState {
             return;
         };
         let mime_types = offer.with_mime_types(<[String]>::to_vec);
-        if mime_types.contains(&"_xwayland_xdg_shell_marker".to_string()) {
+        if mime_types.iter().any(|m| m == "_xwayland_xdg_shell_marker") {
             return;
         }
         self.client_state.primary_selection_offer = Some(offer);

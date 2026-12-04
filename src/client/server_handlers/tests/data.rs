@@ -601,7 +601,8 @@ fn test_wprsc_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
     let mut src_file = File::from(fd);
     let big = vec![0x77u8; 4 * chunk_sz];
     let mut hit_err = false;
-    for _ in 0..16 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
         if src_file.write_all(&big).is_err() {
             hit_err = true;
             break;

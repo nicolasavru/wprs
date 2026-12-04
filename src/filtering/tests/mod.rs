@@ -266,9 +266,7 @@ pub(crate) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     // (varying & constant alpha, aligned STREAM=true & unaligned STREAM=false)
     // and `merge_bgrx_alpha_row_in_place` against `ScalarKernel`.
     let merge_widths: Vec<usize> = if cfg!(miri) {
-        (0..=33)
-            .chain([63, 64, 65, 127, 128, 129, 255, 256, 300])
-            .collect()
+        vec![0, 1, 7, 16, 33]
     } else {
         (0..=256).chain([300]).collect()
     };
@@ -368,7 +366,11 @@ pub(crate) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
         }
     }
 
-    let widths: Vec<usize> = (1..=65).chain([127, 128, 129, 255, 256, 300]).collect();
+    let widths: Vec<usize> = if cfg!(miri) {
+        vec![1, 7, 16, 17, 33]
+    } else {
+        (1..=65).chain([127, 128, 129, 255, 256, 300]).collect()
+    };
     for tw in widths {
         let row_b = tw * 3;
         let raw0: Vec<Vec4u8> = (0..tw)
@@ -686,9 +688,7 @@ pub(crate) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     #[cfg(not(miri))]
     let diff_widths: Vec<usize> = (0..=256).chain([300]).collect();
     #[cfg(miri)]
-    let diff_widths: Vec<usize> = vec![
-        0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 300,
-    ];
+    let diff_widths: Vec<usize> = vec![0, 1, 7, 16, 17, 33, 65];
     for tw in diff_widths {
         let base: Vec<Vec4u8> = (0..tw)
             .map(|i| {
@@ -838,7 +838,12 @@ pub(crate) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     }
 
     // Preserve `copy_and_scan_row` and palette checks for the original width set.
-    for tw in (1..=65).chain([127, 128, 129, 255, 256, 300]) {
+    let scan_widths: Vec<usize> = if cfg!(miri) {
+        vec![1, 2, 7, 16, 17, 33]
+    } else {
+        (1..=65).chain([127, 128, 129, 255, 256, 300]).collect()
+    };
+    for tw in scan_widths {
         // `copy_and_scan_row` parity with `ScalarKernel` across solid,
         // garbage-X, translucent, and single-pixel diff inputs.
         let first_opq = u32::from_ne_bytes([0x12, 0x34, 0x56, 0xFF]);
@@ -944,7 +949,12 @@ pub(crate) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     // `WRITE_DEC` combinations + aligned/unaligned `dst`).
     let mut sweep_dst_bytes = vec![0xAAu8; (300 + 17) * 4];
     let sweep_aligned_off = (64 - (sweep_dst_bytes.as_ptr() as usize & 63)) & 63;
-    for tw in (0..=256usize).chain([300]) {
+    let sweep_widths: Vec<usize> = if cfg!(miri) {
+        vec![0, 1, 2, 7, 15, 16, 17, 33]
+    } else {
+        (0..=256usize).chain([300]).collect()
+    };
+    for tw in sweep_widths {
         let row_b = tw * 3;
         let raw0: Vec<Vec4u8> = (0..tw)
             .map(|i| {
@@ -1241,9 +1251,16 @@ pub(crate) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
 
     // Verify `row_sub3_inverse` on arbitrary (including non-multiple-of-3) byte lengths
     // across `0..=65` and the `192 B` / `48 B` AVX-512 loop boundaries.
-    for len in (0..=65usize).chain([
-        191, 192, 193, 194, 195, 239, 240, 241, 242, 383, 384, 385, 431, 432, 433,
-    ]) {
+    let inv_lens: Vec<usize> = if cfg!(miri) {
+        vec![0, 1, 2, 3, 7, 15, 16, 17, 48, 65]
+    } else {
+        (0..=65usize)
+            .chain([
+                191, 192, 193, 194, 195, 239, 240, 241, 242, 383, 384, 385, 431, 432, 433,
+            ])
+            .collect()
+    };
+    for len in inv_lens {
         let src: Vec<u8> = (0..len)
             .map(|j| ((j * 37 + len * 13 + 7) & 0xFF) as u8)
             .collect();
@@ -1260,7 +1277,12 @@ pub(crate) fn verify_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &
     // Adversarial `bgra_to_subgreen_bgr3` boundary cases across `64 px`
     // (`192 B`), `16 px` (`48 B`), and `< 16 px` tails: extreme `0x00`/`0xFF`/
     // `0x80` wraparound and zero-RGB + non-zero-alpha leak probes.
-    for tw in [16usize, 48, 64, 85, 128, 192, 205] {
+    let adv_widths: &[usize] = if cfg!(miri) {
+        &[16, 48, 64]
+    } else {
+        &[16, 48, 64, 85, 128, 192, 205]
+    };
+    for &tw in adv_widths {
         let row_b = tw * 3;
         let wrap: Vec<Vec4u8> = (0..tw)
             .map(|i| match i % 4 {
@@ -1335,7 +1357,12 @@ fn verify_bimodal_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str
     // 1. Exhaustive widths `2..=129` across alternating sharp/smooth,
     //    all-smooth, all-sharp, and pseudo-random multi-band rows.
     let mut rng = 0xB10D_A17E_575A_FE01u64;
-    for tw in 2..=129usize {
+    let bimodal_widths: Vec<usize> = if cfg!(miri) {
+        vec![2, 3, 4, 5, 8, 9, 16, 17, 33]
+    } else {
+        (2..=129usize).collect()
+    };
+    for tw in bimodal_widths {
         let mut smooth_row = Vec::with_capacity(tw);
         let mut sharp_row = Vec::with_capacity(tw);
         let mut alt_row = Vec::with_capacity(tw);
@@ -1404,7 +1431,12 @@ fn verify_bimodal_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str
 
     // 3. Sharp edge-run carry across every SIMD chunk boundary (`4, 8, 16, 32, 64`),
     //    both merged (`sharp[k-1] && sharp[k]`) and split (`sharp[k-1] && !sharp[k] && sharp[k+1]`).
-    for seam in [4usize, 5, 8, 9, 16, 17, 32, 33, 64, 65] {
+    let seam_list: &[usize] = if cfg!(miri) {
+        &[4, 8, 17, 33]
+    } else {
+        &[4, 5, 8, 9, 16, 17, 32, 33, 64, 65]
+    };
+    for &seam in seam_list {
         for gap in [0usize, 1] {
             let tw = seam + 19;
             let mut row = vec![Vec4u8(100, 100, 100, 0xFF); tw];
@@ -1539,14 +1571,24 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
         }
     };
 
-    for off in [0usize, 1, 3, 4, 7, 12, 16, 28, 32, 60] {
+    let probe_offs: &[usize] = if cfg!(miri) {
+        &[0, 4, 16, 60]
+    } else {
+        &[0, 1, 3, 4, 7, 12, 16, 28, 32, 60]
+    };
+    for &off in probe_offs {
         check_probes(&textured, &textured, off, "identical_textured");
         check_probes(&solid, &solid, off, "identical_solid");
         check_probes(&solid, &textured, off, "solid_vs_textured");
         check_probes(&textured, &solid, off, "textured_vs_solid");
     }
     // Per-lane alpha-only, single-pixel RGB diff, and single-pixel non-uniformity.
-    for lane in 0..16usize {
+    let probe_lanes: Vec<usize> = if cfg!(miri) {
+        vec![0, 7, 15]
+    } else {
+        (0..16usize).collect()
+    };
+    for lane in probe_lanes {
         let mut alpha_only = textured;
         alpha_only[lane].3 ^= 0x55;
         check_probes(&alpha_only, &textured, lane * 4, "alpha_only_textured");
@@ -1567,7 +1609,17 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
     // `score_strip_row`: sweep matching counts `ok = 0..=16` (including the
     // exact `11` vs `12` boundary), `moved = 0` vs `moved = 1` at each lane,
     // and alpha-only diffs under `HAS_ALPHA = false / true`.
-    for ok in 0..=16usize {
+    let ok_counts: Vec<usize> = if cfg!(miri) {
+        vec![0, 1, 8, 15, 16]
+    } else {
+        (0..=16usize).collect()
+    };
+    let move_lanes: &[usize] = if cfg!(miri) {
+        &[0, 8, 15]
+    } else {
+        &[0, 1, 7, 8, 11, 12, 15]
+    };
+    for ok in ok_counts {
         let mut curr = textured;
         for px in curr.iter_mut().skip(ok) {
             px.0 ^= 0xFF;
@@ -1592,7 +1644,7 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
         assert_eq!(k1, s1, "[{tier_name}] score_strip_row<true> static ok={ok}");
 
         // Moved in a single lane (`0..16`), plus alpha-only move test.
-        for move_lane in [0usize, 1, 7, 8, 11, 12, 15] {
+        for &move_lane in move_lanes {
             let mut pd_rgb = curr;
             pd_rgb[move_lane].2 ^= 0x7F;
             prev_dst_raw[12..76].copy_from_slice(bytemuck::bytes_of(&pd_rgb));
@@ -1635,9 +1687,17 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
     }
     let mut dst_buf = vec![0xA5u8; 640];
     let base_align = (64 - (dst_buf.as_ptr() as usize & 63)) & 63;
-    let lengths: Vec<usize> = (0..=65).chain([127, 128, 129, 255, 256, 300]).collect();
-    let align_offsets = [0usize, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63];
-    for &dst_misalign in &align_offsets {
+    let lengths: Vec<usize> = if cfg!(miri) {
+        vec![0, 1, 7, 15, 16, 17, 32, 33, 64, 65]
+    } else {
+        (0..=65).chain([127, 128, 129, 255, 256, 300]).collect()
+    };
+    let align_offsets: &[usize] = if cfg!(miri) {
+        &[0, 1, 7, 16, 33, 63]
+    } else {
+        &[0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63]
+    };
+    for &dst_misalign in align_offsets {
         let dst_off = 64 + base_align + dst_misalign;
         let src_off = (dst_misalign * 7) % 61;
         for &len in &lengths {
@@ -1670,13 +1730,25 @@ fn verify_scroll_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str)
 
 #[inline(always)]
 fn verify_palette_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str) {
-    let widths: Vec<usize> = (1..=65).chain([127, 128, 129, 255, 256, 300]).collect();
+    let widths: Vec<usize> = if cfg!(miri) {
+        vec![1, 7, 16, 17, 33]
+    } else {
+        (1..=65).chain([127, 128, 129, 255, 256, 300]).collect()
+    };
 
     // 1. `validate_palette_indices` across boundary counts and OOB positions.
-    for n_colors in [2usize, 3, 4, 5, 15, 16, 17, 128, 255, 256] {
-        for len in [
-            0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 131,
-        ] {
+    let val_colors: &[usize] = if cfg!(miri) {
+        &[2, 3, 5, 17, 256]
+    } else {
+        &[2, 3, 4, 5, 15, 16, 17, 128, 255, 256]
+    };
+    let val_lens: &[usize] = if cfg!(miri) {
+        &[0, 1, 16, 33]
+    } else {
+        &[0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 131]
+    };
+    for &n_colors in val_colors {
+        for &len in val_lens {
             let valid_byte: u8 = if n_colors <= 2 {
                 0xAA
             } else if n_colors == 3 {
@@ -1765,10 +1837,15 @@ fn verify_palette_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str
     });
     let lut4 = PaletteLut4::from_bytes(true, &pal256_bytes[..16 * 4], 16);
 
+    let pack_colors: &[usize] = if cfg!(miri) {
+        &[2, 3, 5, 17, 256]
+    } else {
+        &[2, 3, 4, 5, 15, 16, 17, 128, 255, 256]
+    };
     for &tw in &widths {
         let max_off = 15usize;
         let total_px = tw + max_off;
-        for n_colors in [2usize, 3, 4, 5, 15, 16, 17, 128, 255, 256] {
+        for &n_colors in pack_colors {
             let indices: Vec<u8> = (0..total_px)
                 .map(|i| ((i.wrapping_mul(19).wrapping_add(tw * 7 + n_colors)) % n_colors) as u8)
                 .collect();
@@ -1796,7 +1873,9 @@ fn verify_palette_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str
             let aligned_off = (64 - (dst_bytes.as_ptr() as usize & 63)) & 63;
             let mut exp_row = vec![MaybeUninit::uninit(); tw];
 
-            let idx_offsets: &[usize] = if tw.is_multiple_of(16) {
+            let idx_offsets: &[usize] = if cfg!(miri) {
+                &[0, 1, 7]
+            } else if tw.is_multiple_of(16) {
                 &[0, 1, 2, 3, 5, 7, 8]
             } else {
                 &[0, 1, 3, 7]
@@ -1922,7 +2001,12 @@ fn verify_palette_kernel_matches_scalar<K: RowKernel>(kernel: K, tier_name: &str
     // 4. `misra_gries_pass1` invariant and heavy-hitter parity vs `ScalarKernel`.
     let dom = Vec4u8(0xFA, 0xFB, 0xFC, 0xFF);
     let dom_u32 = u32::from_le_bytes([dom.0, dom.1, dom.2, 0xFF]);
-    for &(tw, th) in &[(7usize, 16usize), (16, 16), (33, 20), (64, 16)] {
+    let mg_dims: &[(usize, usize)] = if cfg!(miri) {
+        &[(7, 16), (16, 16)]
+    } else {
+        &[(7, 16), (16, 16), (33, 20), (64, 16)]
+    };
+    for &(tw, th) in mg_dims {
         let n = tw * th;
         let thresh = (n * 35).div_ceil(100);
         for &dom_cnt in &[0usize, thresh - 1, thresh, n] {
@@ -1985,12 +2069,12 @@ fn verify_palette_tile_decode<K: RowKernel>(kernel: K, tier_name: &str) {
     use rkyv::util::AlignedVec;
 
     let color_counts: &[usize] = if cfg!(miri) {
-        &[2, 3, 4, 5, 16, 17, 255, 256]
+        &[2, 3, 5, 17]
     } else {
         &[2, 3, 4, 5, 15, 16, 17, 128, 255, 256]
     };
     let widths: &[usize] = if cfg!(miri) {
-        &[1, 3, 16, 17, 33]
+        &[1, 3, 16]
     } else {
         &[
             1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 256,
@@ -2018,12 +2102,17 @@ fn verify_palette_tile_decode<K: RowKernel>(kernel: K, tier_name: &str) {
             let n_px = tw * th;
             for &n_colors in color_counts {
                 for pal_has_alpha in [false, true] {
-                    for (stride_px, x0, y0, allow_stream) in [
-                        (tw, 0usize, 0usize, true),
-                        (tw.div_ceil(16) * 16 + 16, 0, 1, true),
-                        (tw + 13, 1, 1, true),
-                        (tw + 7, 2, 0, false),
-                    ] {
+                    let stride_cases: Vec<(usize, usize, usize, bool)> = if cfg!(miri) {
+                        vec![(tw, 0, 0, true), (tw + 13, 1, 1, false)]
+                    } else {
+                        vec![
+                            (tw, 0, 0, true),
+                            (tw.div_ceil(16) * 16 + 16, 0, 1, true),
+                            (tw + 13, 1, 1, true),
+                            (tw + 7, 2, 0, false),
+                        ]
+                    };
+                    for (stride_px, x0, y0, allow_stream) in stride_cases {
                         if !cfg!(miri) && th > 5 && x0 != 0 {
                             continue;
                         }

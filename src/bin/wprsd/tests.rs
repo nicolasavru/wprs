@@ -29,6 +29,7 @@ fn command_args(cmd: &Command) -> Vec<&OsStr> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_wprsd_config_xwayland_ron_and_cli() {
     let default_cfg = WprsdConfig::default();
     assert_eq!(default_cfg.xwayland, XwaylandBackend::XwaylandXdgShell);
@@ -145,6 +146,7 @@ fn test_wprsd_config_xwayland_ron_and_cli() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_build_xwayland_command_all_backends() {
     // Disabled -> None (no child process, Capabilities.xwayland == false).
     let disabled = WprsdConfig {

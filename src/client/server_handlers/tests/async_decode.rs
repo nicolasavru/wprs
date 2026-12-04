@@ -228,7 +228,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
     drop(tx1);
     reader_tx.send((1, RecvType::RawBuffer(stream1))).unwrap();
     reader_tx.send((1, make_commit(sid))).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while host.held_buffers.is_empty() || host.pending_frame_callbacks.len() < 2 {
         assert!(Instant::now() < deadline, "initial frames did not commit");
         pump(
@@ -322,7 +322,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
     host_source.send("text/plain".to_string(), clip_w.as_fd());
     drop(clip_w);
     let mut transfer_id = None;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while transfer_id.is_none() {
         assert!(
             Instant::now() < deadline,
@@ -369,7 +369,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
         .send((1, RecvType::RawBuffer(stream_rel2)))
         .unwrap();
     reader_tx.send((1, make_commit(sid_rel))).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while client
         .remote_display
         .clients
@@ -402,7 +402,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
     drop(tx1b);
     reader_tx.send((1, RecvType::RawBuffer(stream1b))).unwrap();
     reader_tx.send((1, make_commit(sid))).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while host.pending_frame_callbacks.len() < 2 {
         assert!(Instant::now() < deadline, "sid frame callback did not arm");
         pump(
@@ -418,26 +418,23 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
     let _ = drain_events();
 
     let (stream2, tx2, tile2) = make_solid_stream(sid, 2, [0xAA, 0xBB, 0xCC, 0xFF]);
-    let slow_start = Instant::now();
-    let hold_duration = Duration::from_millis(100);
-    let slow_sender = thread::spawn(move || {
-        thread::sleep(hold_duration);
-        tx2.send(Ok(tile2)).unwrap();
-    });
 
     reader_tx.send((1, RecvType::RawBuffer(stream2))).unwrap();
     reader_tx.send((1, make_commit(sid))).unwrap();
-    pump(
-        &mut event_loop,
-        &mut client,
-        &mut display,
-        &mut host,
-        Duration::from_millis(2),
-    );
-    assert!(
-        client.decode_in_flight,
-        "Frame 2 must be decoding off the main thread"
-    );
+    let in_flight_deadline = Instant::now() + Duration::from_secs(5);
+    while !client.decode_in_flight {
+        assert!(
+            Instant::now() < in_flight_deadline,
+            "Frame 2 must enter async decode off the main thread"
+        );
+        pump(
+            &mut event_loop,
+            &mut client,
+            &mut display,
+            &mut host,
+            Duration::from_millis(2),
+        );
+    }
     assert!(
         client
             .remote_display
@@ -519,7 +516,9 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
     let mut sent_hb_ack = false;
     let mut saw_frame2_ack = false;
 
-    let check_deadline = slow_start + Duration::from_millis(80);
+    // `tx2` stays held open on this thread so Frame 2 remains deterministically
+    // blocked in decode until every responsive check below completes.
+    let check_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < check_deadline {
         pump(
             &mut event_loop,
@@ -659,10 +658,11 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
         host.xdg_reqs
     );
 
-    // 4. Wait for the slow tile thread to release Frame 2 -> decode finishes,
-    //    FrameAck(2) fires, queued Commit(2) attaches & commits bit-exact pixels!
-    slow_sender.join().unwrap();
-    let finish_deadline = Instant::now() + Duration::from_secs(2);
+    // 4. Release Frame 2's tile -> decode finishes, FrameAck(2) fires,
+    //    queued Commit(2) attaches & commits bit-exact pixels!
+    tx2.send(Ok(tile2)).unwrap();
+    drop(tx2);
+    let finish_deadline = Instant::now() + Duration::from_secs(10);
     while client.decode_in_flight || host.held_buffers.is_empty() {
         assert!(
             Instant::now() < finish_deadline,
@@ -1488,7 +1488,7 @@ fn test_drop_wprs_client_state_mid_decode_unblocks_stalled_socket() {
         let _ = dropped_tx.send(());
     });
     dropped_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(10))
         .expect("WprsClientState::drop hung while RawBuffer decode was stalled on open socket");
     drop_thread.join().unwrap();
 

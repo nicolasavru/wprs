@@ -1283,19 +1283,7 @@ fn test_fused_alpha_row_encoder_and_bgra_parity_miri_safe() {
     }
 
     let dims: &[(usize, usize)] = if cfg!(miri) {
-        &[
-            (1, 1),
-            (1, 4),
-            (2, 3),
-            (7, 4),
-            (15, 3),
-            (16, 4),
-            (33, 3),
-            (65, 2),
-            (256, 3),
-            (300, 1),
-            (300, 2),
-        ]
+        &[(1, 1), (1, 3), (7, 3), (16, 3), (33, 2)]
     } else {
         &[
             (1, 1),
@@ -1316,13 +1304,23 @@ fn test_fused_alpha_row_encoder_and_bgra_parity_miri_safe() {
         ]
     };
 
+    let kinds: &[u8] = if cfg!(miri) {
+        &[0, 3, 5, 7, 8]
+    } else {
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8]
+    };
     let tier = arch::Tier::detect();
+    // Reuse non-constant `filt_alpha` scratch across tiles so Miri doesn't
+    // zero-allocate a fresh `TILE_PIXELS` (64 KiB) buffer on every `(tw, th, kind)`
+    // pair; constant-alpha cases still pass an empty `Vec::new()` to assert
+    // zero allocation.
+    let mut shared_filt_alpha = Vec::new();
     for &(tw, th) in dims {
         let stride_px = tw + 11;
         let x0 = 5usize;
         let y0 = 2usize;
         let total_rows = y0 + th + 2;
-        for kind in 0u8..=8 {
+        for &kind in kinds {
             let raw_a = build_alpha_pattern(tw, th, kind);
             let (exp_const, exp_filt) = ref_filter_alpha(&raw_a, tw, th);
 
@@ -1342,7 +1340,12 @@ fn test_fused_alpha_row_encoder_and_bgra_parity_miri_safe() {
 
             // 1. Direct `ScalarKernel` test via `filter_alpha_from_bgra_with`.
             let mut alpha_rows = Vec::new();
-            let mut filt_alpha = Vec::new();
+            let mut empty_filt_alpha = Vec::new();
+            let filt_alpha_ref = if exp_const.is_some() {
+                &mut empty_filt_alpha
+            } else {
+                &mut shared_filt_alpha
+            };
             // SAFETY: `frame` owns `total_rows * stride_px` initialized `Vec4u8`
             // pixels with `y0 + th <= total_rows` and `x0 + tw <= stride_px`.
             let got_scalar = unsafe {
@@ -1353,7 +1356,7 @@ fn test_fused_alpha_row_encoder_and_bgra_parity_miri_safe() {
                     tw,
                     th,
                     &mut alpha_rows,
-                    &mut filt_alpha,
+                    filt_alpha_ref,
                 )
             };
             assert_eq!(
@@ -1363,40 +1366,43 @@ fn test_fused_alpha_row_encoder_and_bgra_parity_miri_safe() {
             assert!(alpha_rows.len() <= tw * 2);
             if exp_const.is_some() {
                 assert!(
-                    filt_alpha.is_empty(),
+                    empty_filt_alpha.is_empty(),
                     "constant tile allocated filt_alpha on {tw}x{th} kind={kind}"
                 );
             } else {
                 assert_eq!(
-                    &filt_alpha[..tw * th],
+                    &shared_filt_alpha[..tw * th],
                     exp_filt.as_slice(),
                     "scalar filt mismatch {tw}x{th} kind={kind}"
                 );
             }
 
             // 2. Active SIMD tier dispatch (`filter_alpha_from_bgra`).
-            let mut alpha_rows_t = Vec::new();
-            let mut filt_alpha_t = Vec::new();
-            // SAFETY: Same live strided slice bounds as above.
-            let got_tier = unsafe {
-                filter_alpha_from_bgra(
-                    tier,
-                    frame.as_ptr().add(y0 * stride_px + x0),
-                    stride_px,
-                    tw,
-                    th,
-                    &mut alpha_rows_t,
-                    &mut filt_alpha_t,
-                )
-            };
-            assert_eq!(
-                got_tier, exp_const,
-                "tier const mismatch {tw}x{th} kind={kind}"
-            );
-            if exp_const.is_some() {
-                assert!(filt_alpha_t.is_empty());
-            } else {
-                assert_eq!(&filt_alpha_t[..tw * th], exp_filt.as_slice());
+            // Under Miri, `tier` is always `Scalar`, already exercised above.
+            if !cfg!(miri) {
+                let mut alpha_rows_t = Vec::new();
+                let mut filt_alpha_t = Vec::new();
+                // SAFETY: Same live strided slice bounds as above.
+                let got_tier = unsafe {
+                    filter_alpha_from_bgra(
+                        tier,
+                        frame.as_ptr().add(y0 * stride_px + x0),
+                        stride_px,
+                        tw,
+                        th,
+                        &mut alpha_rows_t,
+                        &mut filt_alpha_t,
+                    )
+                };
+                assert_eq!(
+                    got_tier, exp_const,
+                    "tier const mismatch {tw}x{th} kind={kind}"
+                );
+                if exp_const.is_some() {
+                    assert!(filt_alpha_t.is_empty());
+                } else {
+                    assert_eq!(&filt_alpha_t[..tw * th], exp_filt.as_slice());
+                }
             }
         }
     }

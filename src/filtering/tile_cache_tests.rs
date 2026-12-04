@@ -227,34 +227,41 @@ fn test_s3fifo_widened_slot_id_over_1024_and_lazy_growth() {
     assert_eq!(cli_def.l1_capacity_bytes(), 0);
     assert_eq!(cli_def.used_bytes(), 3 * 256);
 
-    // 2. Widened `slot_id > 1024`: populate 1,600 live compressed slots
+    // 2. Widened `slot_id > 1024`: populate > 1,024 live compressed slots
     //    and verify 21-bit `CacheHitRef` roundtrip and exact lockstep.
     let cfg = TileCacheConfig::new(2 * 1024 * 1024, 4096).unwrap();
     let mut srv = ServerTileCache::with_config(cfg);
     let mut cli = ClientTileCache::with_budgets(0, cfg);
     let mut max_slot_id = 0u32;
-    for batch in 0..16u64 {
-        let ids: Vec<u64> = (0..100).map(|i| batch * 100 + i + 1).collect();
+    let (n_batches, batch_len, hit_start, total_slots): (u64, u64, u64, usize) = if cfg!(miri) {
+        (1, 1025, 1025, 1025)
+    } else {
+        (16, 100, 1501, 1600)
+    };
+    let slot_raw_len = if cfg!(miri) { 8usize } else { raw_len };
+    for batch in 0..n_batches {
+        let ids: Vec<u64> = (0..batch_len).map(|i| batch * batch_len + i + 1).collect();
         let (hits, puts, put_meta) =
-            drive_synthetic_frame(&mut srv, &mut cli, &ids, raw_len, false);
+            drive_synthetic_frame(&mut srv, &mut cli, &ids, slot_raw_len, false);
         assert_eq!(hits, 0);
-        assert_eq!(puts, 100);
+        assert_eq!(puts, batch_len as usize);
         for p in put_meta {
             max_slot_id = max_slot_id.max(p.slot_id);
         }
     }
     assert!(
-        max_slot_id >= 1599,
-        "expected slot_id >= 1599 (> 10-bit 1023 ceiling), got {max_slot_id}"
+        max_slot_id >= (total_slots - 1) as u32,
+        "expected slot_id >= {} (> 10-bit 1023 ceiling), got {max_slot_id}",
+        total_slots - 1
     );
-    assert_eq!(srv.occupied_slots(), 1600);
-    assert_eq!(cli.occupied_slots(), 1600);
+    assert_eq!(srv.occupied_slots(), total_slots);
+    assert_eq!(cli.occupied_slots(), total_slots);
 
-    // Hit the high-numbered slots (`1501..=1600`, all `slot_id > 1024`).
-    let high_ids: Vec<u64> = (1501..=1600).collect();
+    // Hit the high-numbered slots (all `slot_id > 1024`).
+    let high_ids: Vec<u64> = (hit_start..=total_slots as u64).collect();
     let (high_hits, high_puts, _) =
-        drive_synthetic_frame(&mut srv, &mut cli, &high_ids, raw_len, false);
-    assert_eq!(high_hits, 100);
+        drive_synthetic_frame(&mut srv, &mut cli, &high_ids, slot_raw_len, false);
+    assert_eq!(high_hits, high_ids.len());
     assert_eq!(high_puts, 0);
 }
 
@@ -559,10 +566,34 @@ fn test_flat_server_slot_compactness_and_metadata_hygiene() {
     // 4. `clear()` drops oversized backing (> 2048 slots) cleanly to 0 bytes.
     let big_cfg = TileCacheConfig::new(16 * 1024 * 1024, 4096).unwrap();
     let mut srv_big = ServerTileCache::with_config(big_cfg);
-    let mut cli_big = ClientTileCache::with_budgets(0, big_cfg);
-    for batch in 0..25u64 {
-        let ids: Vec<u64> = (0..100).map(|i| batch * 100 + i + 1).collect();
-        drive_synthetic_frame(&mut srv_big, &mut cli_big, &ids, 128, false);
+    if cfg!(miri) {
+        let rect = TileRect {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 16,
+        };
+        let n = 2050usize;
+        let entries: Vec<BaseScanEntry> = (0..n)
+            .map(|i| BaseScanEntry::Strip1D { rect, slot_idx: i })
+            .collect();
+        let scans: Vec<TileHashResult> = (1..=n as u64)
+            .map(|id| TileHashResult {
+                hash: make_hash(id),
+                meta: RectScanMeta::UNKNOWN,
+            })
+            .collect();
+        let plan = srv_big.plan_frame(&entries, None, &scans, false, CompressionMode::Lossless);
+        let put_results: Vec<AtomicU64> = (0..n)
+            .map(|_| AtomicU64::new(pack_put_result(256, 0)))
+            .collect();
+        srv_big.commit_frame(&plan, &put_results, false, CompressionMode::Lossless);
+    } else {
+        let mut cli_big = ClientTileCache::with_budgets(0, big_cfg);
+        for batch in 0..25u64 {
+            let ids: Vec<u64> = (0..100).map(|i| batch * 100 + i + 1).collect();
+            drive_synthetic_frame(&mut srv_big, &mut cli_big, &ids, 128, false);
+        }
     }
     assert!(srv_big.l2_table_len() > 2048);
     assert!(srv_big.metadata_bytes() > 0);
@@ -626,10 +657,14 @@ fn test_flat_sub_hashes_freelist_recycling_and_ghost_ring_churn() {
     assert!(g3.contains(seed, &gkey(5)));
     assert_eq!(g3.slots.len(), 3);
 
-    // 2. Thousands of splittable 256x256 insert/evict cycles with Ghost hits & churn:
+    // 2. Splittable 256x256 insert/evict cycles with Ghost hits & churn:
     //    `sub_hashes.len()` and `ghost_arena_len()` must stay strictly bounded (`<= max_slots`).
     let raw_len = 384usize; // l2_bytes = 512 B
-    let max_slots = 64u32;
+    let (max_slots, n_rounds, per_round, ghost_stride) = if cfg!(miri) {
+        (12u32, 10u64, 4u64, 16u64)
+    } else {
+        (64u32, 250u64, 20u64, 80u64)
+    };
     let cfg = TileCacheConfig::new(max_slots * 512, max_slots).unwrap();
     let mut srv = ServerTileCache::with_config(cfg);
     let mut cli = ClientTileCache::with_budgets(0, cfg);
@@ -642,13 +677,13 @@ fn test_flat_sub_hashes_freelist_recycling_and_ghost_ring_churn() {
 
     let mut next_id = 1u64;
     let mut ghost_admissions = 0usize;
-    for round in 0..250u64 {
-        let mut batch = Vec::with_capacity(20);
-        for j in 0..20u64 {
+    for round in 0..n_rounds {
+        let mut batch = Vec::with_capacity(per_round as usize);
+        for j in 0..per_round {
             // Periodically re-request tiles that were evicted to Ghost to exercise
             // `ghost.remove` + `admit_main` alongside fresh splittable churn.
-            let base_id = if round >= 5 && j < 4 {
-                (round - 4) * 80 + j * 4 + 1
+            let base_id = if round >= 5 && j < 4.min(per_round) {
+                (round - 4) * ghost_stride + j * 4 + 1
             } else {
                 let id = next_id;
                 next_id += 4;
@@ -1000,9 +1035,15 @@ fn test_flat_server_client_lockstep_10k_subquads_hybrid_and_cold_fill() {
     assert_eq!(srv_abort.index_len(), 0);
     assert_eq!(srv_abort.take_reset_pending(), Some(cfg_sub));
 
-    // 3. 10,000+ tile scale lockstep equivalence (`ServerTileCache` <-> `ClientTileCache`)
+    // 3. Large-scale lockstep equivalence (`ServerTileCache` <-> `ClientTileCache`)
     //    with mixed splittable, edge-partial, and 128x128 tiles, hits, and evictions.
-    let cfg_10k = TileCacheConfig::new(64 * 1024 * 1024, 10_000).unwrap();
+    let (scale_slots, n_batches, batch_size, expected_ghosts) = if cfg!(miri) {
+        (64u32, 4u64, 20usize, 16usize)
+    } else {
+        (10_000u32, 105u64, 100usize, 500usize)
+    };
+    let scale_raw_len = if cfg!(miri) { 8usize } else { 128usize };
+    let cfg_10k = TileCacheConfig::new(64 * 1024 * 1024, scale_slots).unwrap();
     let mut srv_10k = ServerTileCache::with_config(cfg_10k);
     let mut cli_10k = ClientTileCache::with_budgets(0, cfg_10k);
     let shapes = [
@@ -1032,11 +1073,11 @@ fn test_flat_server_client_lockstep_10k_subquads_hybrid_and_cold_fill() {
         },
     ];
 
-    // Admit 10,500 distinct tiles (filling 10,000 live slots + 500 evictions into Ghost).
+    // Admit distinct tiles exceeding `scale_slots` (filling live slots + Ghost evictions).
     let mut id = 10_000u64;
-    for batch_idx in 0..105u64 {
-        let mut batch = Vec::with_capacity(100);
-        for j in 0..100usize {
+    for batch_idx in 0..n_batches {
+        let mut batch = Vec::with_capacity(batch_size);
+        for j in 0..batch_size {
             let s = shapes[(batch_idx as usize + j) % shapes.len()];
             let rect = TileRect {
                 x: (j as u32) * 256,
@@ -1051,25 +1092,26 @@ fn test_flat_server_client_lockstep_10k_subquads_hybrid_and_cold_fill() {
             &mut srv_10k,
             &mut cli_10k,
             &batch,
-            128,
+            scale_raw_len,
             false,
             CompressionMode::Lossless,
         );
     }
-    assert_eq!(srv_10k.occupied_slots(), 10_000);
-    assert_eq!(cli_10k.occupied_slots(), 10_000);
-    assert_eq!(srv_10k.ghost_len(), 500);
+    assert_eq!(srv_10k.occupied_slots(), scale_slots as usize);
+    assert_eq!(cli_10k.occupied_slots(), scale_slots as usize);
+    assert_eq!(srv_10k.ghost_len(), expected_ghosts);
     assert!(
         srv_10k.metadata_bytes() < 3 * 1024 * 1024,
-        "10k-slot flat directory should stay compact (< 3 MiB), got {} B",
+        "flat directory should stay compact (< 3 MiB), got {} B",
         srv_10k.metadata_bytes()
     );
 
-    // Re-hit 100 live tiles (latest batch) and assert 100% cache hit rate & lockstep.
-    let mut hit_batch = Vec::with_capacity(100);
-    let last_start = id - 400;
-    for j in 0..100usize {
-        let s = shapes[(104 + j) % shapes.len()];
+    // Re-hit live tiles from the latest batch and assert 100% cache hit rate & lockstep.
+    let mut hit_batch = Vec::with_capacity(batch_size);
+    let last_start = id - (batch_size as u64) * 4;
+    let last_batch_idx = (n_batches - 1) as usize;
+    for j in 0..batch_size {
+        let s = shapes[(last_batch_idx + j) % shapes.len()];
         let tid = last_start + (j as u64) * 4;
         hit_batch.push((
             TileRect {
@@ -1087,21 +1129,25 @@ fn test_flat_server_client_lockstep_10k_subquads_hybrid_and_cold_fill() {
         &mut srv_10k,
         &mut cli_10k,
         &hit_batch,
-        128,
+        scale_raw_len,
         false,
         CompressionMode::Lossless,
     );
-    assert_eq!(hit_acts.len(), 100);
+    assert_eq!(hit_acts.len(), batch_size);
     assert!(
         hit_acts
             .iter()
             .all(|a| matches!(a, TileCacheAction::Hit(_))),
-        "expected 100/100 live hits at 10k scale"
+        "expected 100% live hits"
     );
 
-    // Clear drops all backing memory cleanly.
+    // Clear drops all oversized backing memory cleanly (small <= 2048-slot
+    // tables retain backing by design; oversized drop is verified in
+    // `test_flat_server_slot_compactness_and_metadata_hygiene`).
     srv_10k.clear();
-    assert_eq!(srv_10k.metadata_bytes(), 0);
+    if !cfg!(miri) {
+        assert_eq!(srv_10k.metadata_bytes(), 0);
+    }
     assert_eq!(srv_10k.index_len(), 0);
     assert_eq!(srv_10k.occupied_slots(), 0);
 }

@@ -19,6 +19,7 @@ use ron::extensions::Extensions;
 use super::*;
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_wprsc_config_compression_cli_and_ron() {
     let default_cfg = WprscConfig::default();
     assert_eq!(

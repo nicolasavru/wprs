@@ -102,22 +102,37 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
     assert!(!tiers.is_empty());
 
     let fill_frame = |w: usize, h: usize, stride: usize, seed: u32, garbage_x: bool| -> Vec<u8> {
+        let mut base_row = vec![0u8; w * 4];
+        for x in 0..w {
+            let off = x * 4;
+            let v = (x as u32).wrapping_mul(31).wrapping_add(seed);
+            base_row[off] = (v & 0xFF) as u8;
+            base_row[off + 1] = ((v >> 3) & 0xFF) as u8;
+            base_row[off + 2] = ((v >> 7) & 0xFF) as u8;
+            base_row[off + 3] = if garbage_x {
+                ((v >> 11) ^ 0xA5) as u8
+            } else {
+                0xFF
+            };
+        }
         let mut buf = vec![0u8; h * stride];
         for y in 0..h {
-            for x in 0..w {
-                let off = y * stride + x * 4;
-                let v = (x as u32)
-                    .wrapping_mul(31)
-                    .wrapping_add((y as u32).wrapping_mul(17))
-                    .wrapping_add(seed);
-                buf[off] = (v & 0xFF) as u8;
-                buf[off + 1] = ((v >> 3) & 0xFF) as u8;
-                buf[off + 2] = ((v >> 7) & 0xFF) as u8;
-                buf[off + 3] = if garbage_x {
-                    ((v >> 11) ^ 0xA5) as u8
-                } else {
-                    0xFF
-                };
+            let row = &mut buf[y * stride..y * stride + w * 4];
+            row.copy_from_slice(&base_row);
+            let ym = (y as u32).wrapping_mul(17);
+            let stamp = [
+                (ym & 0xFF) as u8,
+                ((ym >> 3) & 0xFF) as u8,
+                ((ym >> 7) & 0xFF) as u8,
+            ];
+            for px in (0..w).step_by(8) {
+                let off = px * 4;
+                row[off] ^= stamp[0];
+                row[off + 1] ^= stamp[1];
+                row[off + 2] ^= stamp[2];
+                if garbage_x {
+                    row[off + 3] ^= (y as u8).wrapping_mul(13);
+                }
             }
         }
         buf
@@ -305,10 +320,16 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
                             "{label}: argb shadow mismatch tier={tier:?} qx={qx} y={y}"
                         );
                     } else {
-                        for px in 0..cw {
+                        for (px, (gp, ep)) in g
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(e.as_chunks::<4>().0.iter())
+                            .enumerate()
+                        {
                             assert_eq!(
-                                &g[px * 4..px * 4 + 3],
-                                &e[px * 4..px * 4 + 3],
+                                &gp[..3],
+                                &ep[..3],
                                 "{label}: xrgb shadow mismatch tier={tier:?} qx={qx} y={y} px={px}"
                             );
                         }
@@ -330,7 +351,7 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
     #[cfg(not(miri))]
     let band_h = 128usize;
     #[cfg(miri)]
-    let band_h = 32usize;
+    let band_h = 20usize;
     let width = 6 * SUBTILE_W + 37;
     let stride = (width + 5) * 4;
     for has_alpha in [false, true] {
@@ -351,8 +372,12 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
             }
         }
 
-        // Q2: large crop (`64 x 20 = 1280 px >= 1024 px`, `< 45%` of quadrant).
-        let q2_h = (band_h / 4).max(20).min(band_h);
+        // Q2: large crop (`64 x 17 = 1088 px >= 1024 px`, `< 45%` of quadrant).
+        let q2_h = if cfg!(miri) {
+            17
+        } else {
+            (band_h / 4).max(20).min(band_h)
+        };
         for y in 2..(2 + q2_h).min(band_h) {
             for x in 4..68 {
                 src[y * stride + (2 * SUBTILE_W + x) * 4 + 1] ^= 0x44;
@@ -369,12 +394,10 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
 
         // Q4: solid opaque target color across entire quadrant (tests
         // `still_solid == true` through `StartAbsorb -> AbsorbShadow -> CopyAndAbsorb`).
-        let solid_opq = [0x22u8, 0x44, 0x66, 0xFF];
+        let solid_opq_row = [0x22u8, 0x44, 0x66, 0xFF].repeat(SUBTILE_W);
         for y in 0..band_h {
-            for x in 0..SUBTILE_W {
-                let off = y * stride + (4 * SUBTILE_W + x) * 4;
-                src[off..off + 4].copy_from_slice(&solid_opq);
-            }
+            let off = y * stride + 4 * SUBTILE_W * 4;
+            src[off..off + SUBTILE_W * 4].copy_from_slice(&solid_opq_row);
         }
 
         // Q5: one dirty pixel on row 0 (`x = 0`) and one dirty pixel on the
@@ -384,35 +407,42 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
         src[(band_h - 1) * stride + (5 * SUBTILE_W + SUBTILE_W - 1) * 4 + 1] ^= 0x2A;
 
         // Q6: clipped right edge (`cw = 37`), solid translucent target color.
-        let solid_tr = [0x10u8, 0x80, 0xC0, if has_alpha { 0x7F } else { 0x33 }];
+        let solid_tr_row = [0x10u8, 0x80, 0xC0, if has_alpha { 0x7F } else { 0x33 }].repeat(37);
         for y in 0..band_h {
-            for x in 0..37 {
-                let off = y * stride + (6 * SUBTILE_W + x) * 4;
-                src[off..off + 4].copy_from_slice(&solid_tr);
-            }
+            let off = y * stride + 6 * SUBTILE_W * 4;
+            src[off..off + 37 * 4].copy_from_slice(&solid_tr_row);
         }
 
-        for cache_non_empty in [false, true] {
-            for with_scans in [false, true] {
-                verify_band(
-                    width,
-                    band_h,
-                    stride,
-                    &base,
-                    &src,
-                    has_alpha,
-                    cache_non_empty,
-                    with_scans,
-                    "mixed_transitions",
-                );
-            }
+        let combos: &[(bool, bool)] = if cfg!(miri) {
+            &[(true, true)]
+        } else {
+            &[(false, false), (false, true), (true, false), (true, true)]
+        };
+        for &(cache_non_empty, with_scans) in combos {
+            verify_band(
+                width,
+                band_h,
+                stride,
+                &base,
+                &src,
+                has_alpha,
+                cache_non_empty,
+                with_scans,
+                "mixed_transitions",
+            );
         }
     }
 
     // Case 2: Row-0 immediate `bbox.full` escalation (`height = 1` band) +
     // all-quadrants-full early exit (`copy_and_absorb_band_rows` on `height = 16`).
-    for (h_case, label) in [(1usize, "row0_full"), (16usize, "all_full_copy_absorb")] {
-        let w_case = 3 * SUBTILE_W + 19;
+    let case2_h = if cfg!(miri) { 4usize } else { 16usize };
+    let w_case = if cfg!(miri) {
+        2 * SUBTILE_W + 19
+    } else {
+        3 * SUBTILE_W + 19
+    };
+    let solid_q1_row = [0xABu8, 0xCD, 0xEF, 0xFF].repeat(SUBTILE_W);
+    for (h_case, label) in [(1usize, "row0_full"), (case2_h, "all_full_copy_absorb")] {
         let st_case = w_case * 4;
         for has_alpha in [false, true] {
             let base = fill_frame(w_case, h_case, st_case, 5, !has_alpha);
@@ -420,17 +450,17 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
             // Make Q1 solid opaque to exercise mixed solid + non-solid in
             // `copy_and_absorb_band_rows`.
             for y in 0..h_case {
-                for x in 0..SUBTILE_W {
-                    let off = y * st_case + (SUBTILE_W + x) * 4;
-                    src[off..off + 4].copy_from_slice(&[0xAB, 0xCD, 0xEF, 0xFF]);
-                }
+                let off = y * st_case + SUBTILE_W * 4;
+                src[off..off + SUBTILE_W * 4].copy_from_slice(&solid_q1_row);
             }
             verify_band(
                 w_case, h_case, st_case, &base, &src, has_alpha, true, true, label,
             );
-            verify_band(
-                w_case, h_case, st_case, &base, &src, has_alpha, false, true, label,
-            );
+            if !cfg!(miri) {
+                verify_band(
+                    w_case, h_case, st_case, &base, &src, has_alpha, false, true, label,
+                );
+            }
         }
     }
 
@@ -469,24 +499,40 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
     // Case 4: Scroll column (`move_up = true` and `false`) where quadrants
     // transition clean -> cropped -> `bbox.full` at row 0, mid-quadrant, and
     // last row across all supported tiers.
-    let sw = 2 * SUBTILE_W + 31;
-    let sh = 2 * SUBTILE_H;
+    let s_band_h = if cfg!(miri) { 16usize } else { SUBTILE_H };
+    let sw = if cfg!(miri) {
+        SUBTILE_W + 19
+    } else {
+        2 * SUBTILE_W + 31
+    };
+    let sh = 2 * s_band_h;
     let s_stride = (sw + 3) * 4;
     let s_n_qx = sw.div_ceil(SUBTILE_W);
     let s_bands = [
         ScanSubBand::RowBand2D {
             y0: 0,
-            y1: SUBTILE_H as u32,
+            y1: s_band_h as u32,
             slot_base: 0,
         },
         ScanSubBand::RowBand2D {
-            y0: SUBTILE_H as u32,
+            y0: s_band_h as u32,
             y1: sh as u32,
             slot_base: s_n_qx,
         },
     ];
     let total_s_slots = 2 * s_n_qx;
-    for &dy in &[-16i32, 16i32] {
+    let s_shift = if cfg!(miri) { 4i32 } else { 16i32 };
+    let scroll_cases: Vec<(i32, bool)> = if cfg!(miri) {
+        vec![(-s_shift, false), (s_shift, true)]
+    } else {
+        vec![
+            (-s_shift, false),
+            (-s_shift, true),
+            (s_shift, false),
+            (s_shift, true),
+        ]
+    };
+    for (dy, has_alpha) in scroll_cases {
         let shift = dy.unsigned_abs();
         let (src_y, dst_y) = if dy < 0 { (shift, 0) } else { (0, shift) };
         let sr = CopyRect {
@@ -497,152 +543,151 @@ fn test_quadrant_bbox_transitions_hash_meta_and_shadow_parity() {
             w: sw as u32,
             h: sh as u32 - shift,
         };
-        for has_alpha in [false, true] {
-            let base = fill_frame(sw, sh, s_stride, 21, !has_alpha);
-            let mut expected_shadow = base.clone();
-            // Apply reference scroll blit to `expected_shadow` first.
-            let shift = dy.unsigned_abs() as usize;
-            let copy_h = sh - shift;
-            if dy < 0 {
-                for y in 0..copy_h {
-                    let dst_off = y * s_stride;
-                    let src_off = (y + shift) * s_stride;
-                    expected_shadow.copy_within(src_off..src_off + sw * 4, dst_off);
-                }
-            } else {
-                for y in (shift..sh).rev() {
-                    let dst_off = y * s_stride;
-                    let src_off = (y - shift) * s_stride;
-                    expected_shadow.copy_within(src_off..src_off + sw * 4, dst_off);
-                }
+        let base = fill_frame(sw, sh, s_stride, 21, !has_alpha);
+        let mut expected_shadow = base.clone();
+        // Apply reference scroll blit to `expected_shadow` first.
+        let shift = dy.unsigned_abs() as usize;
+        let copy_h = sh - shift;
+        if dy < 0 {
+            for y in 0..copy_h {
+                let dst_off = y * s_stride;
+                let src_off = (y + shift) * s_stride;
+                expected_shadow.copy_within(src_off..src_off + sw * 4, dst_off);
             }
-            // Build `src` as exact scrolled image + mid-quadrant full diff
-            // in Q0 (top band) + last-row full diff in Q1 (bottom band).
-            let mut src = expected_shadow.clone();
-            for y in 0..SUBTILE_H {
-                for x in 0..SUBTILE_W {
-                    src[y * s_stride + x * 4] ^= 0x41;
-                }
+        } else {
+            for y in (shift..sh).rev() {
+                let dst_off = y * s_stride;
+                let src_off = (y - shift) * s_stride;
+                expected_shadow.copy_within(src_off..src_off + sw * 4, dst_off);
             }
-            src[SUBTILE_H * s_stride + SUBTILE_W * 4] ^= 0x22;
-            src[(sh - 1) * s_stride + (2 * SUBTILE_W - 1) * 4 + 2] ^= 0x33;
+        }
+        // Build `src` as exact scrolled image + mid-quadrant full diff
+        // in Q0 (top band) + last-row full diff in Q1 (bottom band).
+        let mut src = expected_shadow.clone();
+        for y in 0..s_band_h {
+            for x in 0..SUBTILE_W {
+                src[y * s_stride + x * 4] ^= 0x41;
+            }
+        }
+        src[s_band_h * s_stride + SUBTILE_W * 4] ^= 0x22;
+        src[(sh - 1) * s_stride + (sw - 1) * 4 + 2] ^= 0x33;
 
-            let sp = src.as_ptr();
-            // SAFETY: `src` stays live for the duration of the test loop.
-            let bp = unsafe { BufferPointer::new(&sp, src.len()) };
-            // SAFETY: `Vec4u8` is `repr(C, packed)` with size 4 and align 1.
-            let aos = unsafe { bp.cast::<Vec4u8>() };
-            let s_stride_px = s_stride / 4;
-            let src_img = ImagePointer::new(aos, sw, sh, s_stride_px);
+        let sp = src.as_ptr();
+        // SAFETY: `src` stays live for the duration of the test loop.
+        let bp = unsafe { BufferPointer::new(&sp, src.len()) };
+        // SAFETY: `Vec4u8` is `repr(C, packed)` with size 4 and align 1.
+        let aos = unsafe { bp.cast::<Vec4u8>() };
+        let s_stride_px = s_stride / 4;
+        let src_img = ImagePointer::new(aos, sw, sh, s_stride_px);
 
-            for cache_non_empty in [false, true] {
-                // Run scalar tier as reference, compare every tier against it.
-                let mut ref_slots_raw = Vec::new();
-                let mut ref_scans_vec = Vec::new();
-                let mut ref_shadow_final = Vec::new();
-                for (t_idx, &tier) in tiers.iter().enumerate() {
-                    let mut sh_buf = base.clone();
-                    let shadow = DisjointImageMut::from_slice(&mut sh_buf, s_stride);
-                    let dirty_slots: Vec<AtomicU32> = (0..total_s_slots)
-                        .map(|_| AtomicU32::new(SlotDirty::CLEAN_RAW))
-                        .collect();
-                    let mut scans = tile_cache::SlotScans::new(total_s_slots, key);
-                    let next_sub = AtomicUsize::new(0);
-                    // SAFETY: Single-threaded test owns all `s_bands` in `sh_buf`.
-                    unsafe {
-                        crate::filtering::phase_a::diff_and_update_scroll_worker(
-                            tier,
-                            has_alpha,
-                            bp,
-                            src_img,
-                            shadow,
-                            s_stride,
-                            s_n_qx,
-                            &s_bands,
-                            sr,
-                            &dirty_slots,
-                            Some(&scans),
-                            cache_non_empty,
-                            &next_sub,
-                        );
-                    }
-                    let raw_slots: Vec<u32> = dirty_slots
-                        .iter()
-                        .map(|s| s.load(Ordering::Relaxed))
-                        .collect();
-                    let scans_slice = scans.as_slice();
-                    let mut got_scans = Vec::with_capacity(total_s_slots);
-                    for (slot_idx, &raw) in raw_slots.iter().enumerate() {
-                        let decoded = SlotDirty::decode(raw);
-                        let needs_hash = matches!(
-                            decoded,
-                            SlotDirty::Full
-                                | SlotDirty::Cropped {
-                                    has_quad_hash: true,
-                                    ..
-                                }
-                        );
-                        if needs_hash {
-                            let by = (slot_idx / s_n_qx) * SUBTILE_H;
-                            let qx = slot_idx % s_n_qx;
-                            let x0 = qx * SUBTILE_W;
-                            let cw = (sw - x0).min(SUBTILE_W);
-                            let qrect = TileRect {
-                                x: x0 as u32,
-                                y: by as u32,
-                                w: cw as u32,
-                                h: SUBTILE_H as u32,
-                            };
-                            let expected_hash = if has_alpha {
-                                unsafe {
-                                    tile_hash::hash_rect_from_shadow::<true>(
-                                        &key,
-                                        sh_buf.as_ptr(),
-                                        s_stride,
-                                        qrect,
-                                    )
-                                }
-                            } else {
-                                unsafe {
-                                    tile_hash::hash_rect_from_shadow::<false>(
-                                        &key,
-                                        sh_buf.as_ptr(),
-                                        s_stride,
-                                        qrect,
-                                    )
-                                }
-                            };
-                            let got = scans_slice[slot_idx];
-                            assert_eq!(
-                                got, expected_hash,
-                                "scroll dy={dy} tier={tier:?} slot={slot_idx} has_alpha={has_alpha} cache={cache_non_empty}"
-                            );
-                            got_scans.push(Some(got));
+        let cache_modes: &[bool] = if cfg!(miri) { &[true] } else { &[false, true] };
+        for &cache_non_empty in cache_modes {
+            // Run scalar tier as reference, compare every tier against it.
+            let mut ref_slots_raw = Vec::new();
+            let mut ref_scans_vec = Vec::new();
+            let mut ref_shadow_final = Vec::new();
+            for (t_idx, &tier) in tiers.iter().enumerate() {
+                let mut sh_buf = base.clone();
+                let shadow = DisjointImageMut::from_slice(&mut sh_buf, s_stride);
+                let dirty_slots: Vec<AtomicU32> = (0..total_s_slots)
+                    .map(|_| AtomicU32::new(SlotDirty::CLEAN_RAW))
+                    .collect();
+                let mut scans = tile_cache::SlotScans::new(total_s_slots, key);
+                let next_sub = AtomicUsize::new(0);
+                // SAFETY: Single-threaded test owns all `s_bands` in `sh_buf`.
+                unsafe {
+                    crate::filtering::phase_a::diff_and_update_scroll_worker(
+                        tier,
+                        has_alpha,
+                        bp,
+                        src_img,
+                        shadow,
+                        s_stride,
+                        s_n_qx,
+                        &s_bands,
+                        sr,
+                        &dirty_slots,
+                        Some(&scans),
+                        cache_non_empty,
+                        &next_sub,
+                    );
+                }
+                let raw_slots: Vec<u32> = dirty_slots
+                    .iter()
+                    .map(|s| s.load(Ordering::Relaxed))
+                    .collect();
+                let scans_slice = scans.as_slice();
+                let mut got_scans = Vec::with_capacity(total_s_slots);
+                for (slot_idx, &raw) in raw_slots.iter().enumerate() {
+                    let decoded = SlotDirty::decode(raw);
+                    let needs_hash = matches!(
+                        decoded,
+                        SlotDirty::Full
+                            | SlotDirty::Cropped {
+                                has_quad_hash: true,
+                                ..
+                            }
+                    );
+                    if needs_hash {
+                        let by = (slot_idx / s_n_qx) * s_band_h;
+                        let qx = slot_idx % s_n_qx;
+                        let x0 = qx * SUBTILE_W;
+                        let cw = (sw - x0).min(SUBTILE_W);
+                        let qrect = TileRect {
+                            x: x0 as u32,
+                            y: by as u32,
+                            w: cw as u32,
+                            h: s_band_h as u32,
+                        };
+                        let expected_hash = if has_alpha {
+                            unsafe {
+                                tile_hash::hash_rect_from_shadow::<true>(
+                                    &key,
+                                    sh_buf.as_ptr(),
+                                    s_stride,
+                                    qrect,
+                                )
+                            }
                         } else {
-                            got_scans.push(None);
-                        }
-                    }
-                    if t_idx == 0 {
-                        ref_slots_raw = raw_slots;
-                        ref_scans_vec = got_scans;
-                        ref_shadow_final = sh_buf;
+                            unsafe {
+                                tile_hash::hash_rect_from_shadow::<false>(
+                                    &key,
+                                    sh_buf.as_ptr(),
+                                    s_stride,
+                                    qrect,
+                                )
+                            }
+                        };
+                        let got = scans_slice[slot_idx];
+                        assert_eq!(
+                            got, expected_hash,
+                            "scroll dy={dy} tier={tier:?} slot={slot_idx} has_alpha={has_alpha} cache={cache_non_empty}"
+                        );
+                        got_scans.push(Some(got));
                     } else {
-                        assert_eq!(raw_slots, ref_slots_raw, "scroll slots tier={tier:?}");
-                        assert_eq!(got_scans, ref_scans_vec, "scroll scans tier={tier:?}");
-                        for y in 0..sh {
-                            let off = y * s_stride;
-                            if has_alpha {
+                        got_scans.push(None);
+                    }
+                }
+                if t_idx == 0 {
+                    ref_slots_raw = raw_slots;
+                    ref_scans_vec = got_scans;
+                    ref_shadow_final = sh_buf;
+                } else {
+                    assert_eq!(raw_slots, ref_slots_raw, "scroll slots tier={tier:?}");
+                    assert_eq!(got_scans, ref_scans_vec, "scroll scans tier={tier:?}");
+                    for y in 0..sh {
+                        let off = y * s_stride;
+                        if has_alpha {
+                            assert_eq!(
+                                &sh_buf[off..off + sw * 4],
+                                &ref_shadow_final[off..off + sw * 4]
+                            );
+                        } else {
+                            for x in 0..sw {
                                 assert_eq!(
-                                    &sh_buf[off..off + sw * 4],
-                                    &ref_shadow_final[off..off + sw * 4]
+                                    &sh_buf[off + x * 4..off + x * 4 + 3],
+                                    &ref_shadow_final[off + x * 4..off + x * 4 + 3]
                                 );
-                            } else {
-                                for x in 0..sw {
-                                    assert_eq!(
-                                        &sh_buf[off + x * 4..off + x * 4 + 3],
-                                        &ref_shadow_final[off + x * 4..off + x * 4 + 3]
-                                    );
-                                }
                             }
                         }
                     }

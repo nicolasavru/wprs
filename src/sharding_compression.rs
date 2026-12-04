@@ -593,7 +593,7 @@ pub(crate) struct WorkerPool<S> {
 }
 
 impl<S: Send + 'static> WorkerPool<S> {
-    fn new(
+    pub(crate) fn new(
         total_parallelism: NonZeroUsize,
         mut make_state: impl FnMut() -> Result<S>,
     ) -> Result<Self> {
@@ -1544,7 +1544,7 @@ const MAX_JPEG_PROGRESSIVE_SCANS: u32 = 100;
 
 pub(crate) struct DecompressorWorkerState {
     pub(crate) worker_idx: usize,
-    pub(crate) decompressor: Decompressor<'static>,
+    pub(crate) decompressor: Option<Decompressor<'static>>,
     pub(crate) filt_bgr: Vec<u8>,
     pub(crate) dec_row_a: Vec<u8>,
     pub(crate) dec_row_b: Vec<u8>,
@@ -1560,7 +1560,7 @@ impl DecompressorWorkerState {
     fn new(worker_idx: usize) -> Result<Self> {
         Ok(Self {
             worker_idx,
-            decompressor: Decompressor::new().location(loc!())?,
+            decompressor: None,
             filt_bgr: vec![0u8; TILE_PIXELS * 3],
             dec_row_a: vec![0u8; TILE_W * 3],
             dec_row_b: vec![0u8; TILE_W * 3],

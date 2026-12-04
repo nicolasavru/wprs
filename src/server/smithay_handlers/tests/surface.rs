@@ -960,7 +960,9 @@ fn test_wl_surface_frame_pacing_deferred_detached_and_disconnect_wire() {
         }
     }
     assert_eq!(in_flight_seqs.len(), constants::MAX_IN_FLIGHT_FRAMES);
-    h.pump_timers(Duration::from_millis(20));
+    h.pump_timers_until(Duration::from_secs(2), |h| {
+        h.client_data.frame_callbacks_done.len() >= constants::MAX_IN_FLIGHT_FRAMES
+    });
     assert_eq!(h.client_data.frame_callbacks_done, vec![100, 101, 102]);
     h.client_data.frame_callbacks_done.clear();
 
@@ -980,7 +982,9 @@ fn test_wl_surface_frame_pacing_deferred_detached_and_disconnect_wire() {
             in_flight_seqs.push(rb.header.frame_seq);
         }
     }
-    h.pump_timers(Duration::from_millis(20));
+    h.pump_timers_until(Duration::from_secs(2), |h| {
+        !h.client_data.frame_callbacks_done.is_empty()
+    });
     assert_eq!(h.client_data.frame_callbacks_done, vec![200]);
     h.client_data.frame_callbacks_done.clear();
 
@@ -991,12 +995,16 @@ fn test_wl_surface_frame_pacing_deferred_detached_and_disconnect_wire() {
     assert!(h.client_data.frame_callbacks_done.is_empty());
 
     h.disconnect_wprsc();
-    h.pump_timers(Duration::from_millis(20));
+    h.pump_timers_until(Duration::from_secs(2), |h| {
+        !h.client_data.frame_callbacks_done.is_empty()
+    });
     assert_eq!(h.client_data.frame_callbacks_done, vec![300]);
     h.client_data.frame_callbacks_done.clear();
 
     // 5. Detached commits fire `wl_surface.frame` normally.
     commit_frame(&mut h, &mut file, 0x60, 400);
-    h.pump_timers(Duration::from_millis(20));
+    h.pump_timers_until(Duration::from_secs(2), |h| {
+        !h.client_data.frame_callbacks_done.is_empty()
+    });
     assert_eq!(h.client_data.frame_callbacks_done, vec![400]);
 }

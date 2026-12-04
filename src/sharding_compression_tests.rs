@@ -671,7 +671,8 @@ fn test_worker_pool_parks_when_idle() {
     // park cleanly (0% idle CPU).
     let expected_parked = THREADS - 1;
     let mut all_parked = false;
-    for _ in 0..200 {
+    let park_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < park_deadline {
         #[cfg(all(target_os = "linux", not(miri)))]
         let parked = pool.shared.park.parked_workers.load(Ordering::SeqCst) as usize;
         #[cfg(not(all(target_os = "linux", not(miri))))]
