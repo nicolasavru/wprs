@@ -18,6 +18,7 @@ mod seat;
 mod surface;
 #[cfg(test)]
 mod tests;
+pub(crate) mod toplevel_icon;
 mod xdg_shell;
 
 use smithay::output::Output;
@@ -46,6 +47,7 @@ pub use surface::set_transformation;
 pub use surface::set_viewport_state;
 pub(crate) use surface::sync_subsurface_role;
 pub(crate) use surface::take_dirty_sync_descendants;
+pub use toplevel_icon::XdgToplevelIconManagerState;
 pub use xdg_shell::set_xdg_surface_attributes;
 pub use xdg_shell::set_xdg_toplevel_attributes;
 
@@ -89,7 +91,9 @@ impl ClientData for ClientState {
 
 impl BufferHandler for WprsServerState {
     #[instrument(skip(self), level = "debug")]
-    fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {}
+    fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
+        self.toplevel_icon_manager_state.on_buffer_destroyed(buffer);
+    }
 }
 
 impl ShmHandler for WprsServerState {

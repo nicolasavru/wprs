@@ -48,8 +48,12 @@ use wprs::selection::DataControlProtocol;
 use wprs::serialization::CompressionMode;
 use wprs::serialization::JpegSubsamp;
 use wprs::serialization::TileCacheConfig;
+use wprs::serialization::wayland::BufferFormat;
 use wprs::serialization::wayland::ContentType;
+use wprs::serialization::wayland::DEFAULT_TOPLEVEL_ICON_SIZES;
 use wprs::serialization::wayland::SinglePixelBuffer;
+use wprs::serialization::wayland::ToplevelIcon;
+use wprs::serialization::wayland::ToplevelIconBuffer;
 
 use crate::harness::DEFAULT_TIMEOUT;
 use crate::harness::E2eHarness;
@@ -6162,4 +6166,243 @@ fn e2e_wp_single_pixel_buffer_v1_shm_fallback_when_host_lacks_global() {
     );
     h.roundtrip_app();
     drop(shm_buf);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_toplevel_icon_v1_forwarding_update_reconnect_and_clear() {
+    let mut h = E2eHarness::with_mock_host(
+        "toplevel-icon-forwarding",
+        ClientOptions::default(),
+        MockHost::with_toplevel_icon(Some(vec![24, 48])),
+    );
+
+    // 1. Remote app binds `xdg_toplevel_icon_manager_v1` and receives host
+    //    preferred sizes `[24, 48]` + `done`.
+    h.app.bind_toplevel_icon_manager();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives host preferred toplevel icon sizes and done",
+        |h| h.app.state.toplevel_icon_sizes_done,
+    );
+    assert_eq!(h.app.state.toplevel_icon_sizes, vec![24, 48]);
+
+    let frame = make_pattern_frame(160, 120, 121);
+    let (toplevel, _frame_buf) = map_initial_toplevel(
+        &mut h,
+        "Icon Window",
+        "org.wprs.e2e.toplevel_icon",
+        None,
+        160,
+        120,
+        &frame,
+    );
+
+    // 2. Set icon1 with name `"org.example.app"` + 32x32 @ scale 1 ARGB8888 +
+    //    64x64 @ scale 2 XRGB8888, destroy icon + buffers immediately after
+    //    `set_icon`, then commit.
+    let icon1_32 = make_pattern_frame(32, 32, 11);
+    let icon1_64 = make_pattern_frame(64, 64, 22);
+    let expected_icon1 = ToplevelIcon {
+        name: Some("org.example.app".to_string()),
+        buffers: vec![
+            ToplevelIconBuffer {
+                size: 32,
+                scale: 1,
+                format: BufferFormat::Argb8888,
+                data: icon1_32.clone(),
+            },
+            ToplevelIconBuffer {
+                size: 64,
+                scale: 2,
+                format: BufferFormat::Xrgb8888,
+                data: icon1_64.clone(),
+            },
+        ],
+    };
+    {
+        let buf32 = h
+            .app
+            .create_shm_buffer(32, 32, wl_shm::Format::Argb8888, &icon1_32);
+        let buf64 = h
+            .app
+            .create_shm_buffer(64, 64, wl_shm::Format::Xrgb8888, &icon1_64);
+        let icon1 = h.app.create_toplevel_icon();
+        icon1.set_name("org.example.app".to_string());
+        icon1.add_buffer(&buf32.wl_buffer, 1);
+        icon1.add_buffer(&buf64.wl_buffer, 2);
+        h.app.set_toplevel_icon(&toplevel, Some(&icon1));
+        icon1.destroy();
+    }
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives exact icon1 name and pixel buffers at scale 1 and 2",
+        |h| h.host.toplevel_icon(0) == Some(&expected_icon1),
+    );
+    assert_eq!(h.host.state.toplevel_icon_created, 1);
+    assert_eq!(h.host.state.toplevel_icon_buffer_destroyed_before_icon, 0);
+
+    // 3. Update to icon2 -> MockHost receives exact icon2 and destroys icon1
+    //    strictly before its backing `wl_buffer`s.
+    let icon2_16 = make_pattern_frame(16, 16, 33);
+    let expected_icon2 = ToplevelIcon {
+        name: Some("org.example.updated".to_string()),
+        buffers: vec![ToplevelIconBuffer {
+            size: 16,
+            scale: 1,
+            format: BufferFormat::Argb8888,
+            data: icon2_16.clone(),
+        }],
+    };
+    {
+        let buf16 = h
+            .app
+            .create_shm_buffer(16, 16, wl_shm::Format::Argb8888, &icon2_16);
+        let icon2 = h.app.create_toplevel_icon();
+        icon2.set_name("org.example.updated".to_string());
+        icon2.add_buffer(&buf16.wl_buffer, 1);
+        h.app.set_toplevel_icon(&toplevel, Some(&icon2));
+        icon2.destroy();
+    }
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost updates to exact icon2 and destroys previous host icon cleanly",
+        |h| {
+            h.host.toplevel_icon(0) == Some(&expected_icon2)
+                && h.host.state.toplevel_icon_destroyed >= 1
+        },
+    );
+    assert_eq!(h.host.state.toplevel_icon_buffer_destroyed_before_icon, 0);
+
+    // 4. Reconnect onto a fresh host advertising `[24, 48]` -> icon2 replays
+    //    automatically with exact name and pixels.
+    h.disconnect_client();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd observes disconnect", |h| {
+        !h.server.state().serializer.other_end_connected()
+    });
+    h.roundtrip_app();
+
+    h.reconnect_client_on_host(
+        ClientOptions::default(),
+        MockHost::with_toplevel_icon(Some(vec![24, 48])),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host replays icon2 on reconnect",
+        |h| h.host.toplevel_count() == 1 && h.host.toplevel_icon(0) == Some(&expected_icon2),
+    );
+    assert_eq!(h.host.state.toplevel_icon_buffer_destroyed_before_icon, 0);
+
+    // 5. Clear icon via `set_icon(None)` -> host resets toplevel icon to `None`
+    //    and destroys the active host icon cleanly.
+    h.app.set_toplevel_icon(&toplevel, None);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost clears toplevel icon after set_icon(None)",
+        |h| h.host.toplevel_icon(0).is_none() && h.host.state.toplevel_icon_destroyed >= 1,
+    );
+    assert_eq!(h.host.state.toplevel_icon_buffer_destroyed_before_icon, 0);
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost tears down toplevel cleanly",
+        |h| h.host.toplevel_count() == 0,
+    );
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_toplevel_icon_v1_noop_when_host_lacks_global() {
+    let mut h = E2eHarness::with_mock_host(
+        "toplevel-icon-noop",
+        ClientOptions::default(),
+        MockHost::with_toplevel_icon(None),
+    );
+
+    // Remote app still receives default sizes + `done` from `wprsd`.
+    h.app.bind_toplevel_icon_manager();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives default toplevel icon sizes and done",
+        |h| h.app.state.toplevel_icon_sizes_done,
+    );
+    assert_eq!(
+        h.app.state.toplevel_icon_sizes,
+        DEFAULT_TOPLEVEL_ICON_SIZES
+            .into_iter()
+            .map(|s| s as i32)
+            .collect::<Vec<_>>(),
+    );
+
+    let frame1 = make_pattern_frame(160, 120, 131);
+    let (toplevel, _frame_buf1) = map_initial_toplevel(
+        &mut h,
+        "No-Op Icon Window",
+        "org.wprs.e2e.toplevel_icon.noop",
+        None,
+        160,
+        120,
+        &frame1,
+    );
+
+    // Setting an icon when the host omits `xdg_toplevel_icon_manager_v1` is a
+    // clean no-op on `wprsc` with zero errors.
+    let icon_pixels = make_pattern_frame(32, 32, 44);
+    {
+        let icon_buf = h
+            .app
+            .create_shm_buffer(32, 32, wl_shm::Format::Argb8888, &icon_pixels);
+        let icon = h.app.create_toplevel_icon();
+        icon.set_name("org.example.noop".to_string());
+        icon.add_buffer(&icon_buf.wl_buffer, 1);
+        h.app.set_toplevel_icon(&toplevel, Some(&icon));
+        icon.destroy();
+    }
+    toplevel.surface.commit();
+    h.app.flush();
+    h.roundtrip_app();
+
+    // Subsequent frame renders bit-exactly, confirming zero protocol disruption.
+    let frame2 = make_pattern_frame(160, 120, 137);
+    let frame_buf2 = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame2);
+    toplevel.surface.attach(Some(&frame_buf2.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 160, 120);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host renders second frame bit-exactly after no-op icon update",
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|snap| snap.commit_count >= 2 && snap.pixels == frame2)
+        },
+    );
+    assert_eq!(h.host.state.toplevel_icon_created, 0);
+    assert_eq!(h.host.state.toplevel_icon_set_count, 0);
+    assert!(h.host.toplevel_icon(0).is_none());
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host tears down no-op icon toplevel cleanly",
+        |h| h.host.toplevel_count() == 0,
+    );
+    h.roundtrip_app();
 }

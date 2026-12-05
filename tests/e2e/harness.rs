@@ -424,6 +424,8 @@ impl E2eHarness {
                     && h.server.state().compression_mode == expected_mode
                     && h.server.state().current_tile_cache_config() == expected_tile_cache_l2
                     && !h.server.state().outputs.is_empty()
+                    && (!h.host.advertises_toplevel_icon()
+                        || h.server.state().host_toplevel_icon_sizes().is_some())
                     && client.state.capabilities.get(Duration::ZERO).is_some()
                     && h.host.client_has_bound_seat_devices(host_client)
             },

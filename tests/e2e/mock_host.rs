@@ -66,6 +66,10 @@ use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_da
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1;
+use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1;
+use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1::XdgToplevelIconV1;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1;
@@ -146,9 +150,12 @@ use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::viewporter::ViewportCachedState;
 use smithay::wayland::viewporter::ViewporterState;
 use wprs::compositor_utils;
+use wprs::serialization::wayland::BufferFormat;
 use wprs::serialization::wayland::ContentType;
 use wprs::serialization::wayland::SelectionKind;
 use wprs::serialization::wayland::SinglePixelBuffer;
+use wprs::serialization::wayland::ToplevelIcon;
+use wprs::serialization::wayland::ToplevelIconBuffer;
 use wprs::serialization::wayland::fractional_scale_to_f64;
 
 use crate::pipe_io::AsyncPipeReader;
@@ -215,6 +222,7 @@ pub struct HostSurfaceRecord {
     pub content_type: ContentType,
     pub has_content_type_state: bool,
     pub has_fractional_scale: bool,
+    pub toplevel_icon: Option<ToplevelIcon>,
 }
 
 #[derive(Default)]
@@ -472,6 +480,13 @@ impl MockHostDcSelection {
     }
 }
 
+#[derive(Default)]
+struct MockHostToplevelIconData {
+    name: Option<String>,
+    buffers: Vec<(ObjectId, ToplevelIconBuffer)>,
+    immutable: bool,
+}
+
 /// Inner state driven by Smithay's `Display<MockHostState>`.
 pub struct MockHostState {
     dh: DisplayHandle,
@@ -492,12 +507,20 @@ pub struct MockHostState {
     _cursor_shape_manager_state: Option<CursorShapeManagerState>,
     _fractional_scale_manager_state: Option<FractionalScaleManagerState>,
     _single_pixel_buffer_state: Option<SinglePixelBufferState>,
+    toplevel_icon_global: Option<GlobalId>,
     initial_fractional_scale: Option<f64>,
     pub seat: Seat<Self>,
 
     pub created_surfaces: usize,
     pub fractional_scale_created_count: usize,
     pub single_pixel_buffers_destroyed: usize,
+    pub toplevel_icon_created: usize,
+    pub toplevel_icon_destroyed: usize,
+    pub toplevel_icon_manager_destroyed: usize,
+    pub toplevel_icon_set_count: usize,
+    pub toplevel_icon_buffer_destroyed_before_icon: usize,
+    pending_toplevel_icons: HashMap<ObjectId, Option<ToplevelIcon>>,
+    active_icon_buffers: HashMap<ObjectId, usize>,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
     pub buffer_commit_order: Vec<ObjectId>,
@@ -547,6 +570,9 @@ impl MockHostState {
             let sync = is_subsurface.then(|| compositor::is_sync_subsurface(surface));
             compositor::with_states(surface, |surface_data| {
                 let record = self.surfaces.entry(surface.id()).or_default();
+                if let Some(pending_icon) = self.pending_toplevel_icons.remove(&surface.id()) {
+                    record.toplevel_icon = pending_icon;
+                }
                 record.z_order = z_order;
                 record.subsurface_sync = sync;
 
@@ -831,6 +857,7 @@ impl CompositorHandler for MockHostState {
     fn destroyed(&mut self, surface: &WlSurface) {
         self.surfaces.remove(&surface.id());
         self.requested_decoration_modes.remove(&surface.id());
+        self.pending_toplevel_icons.remove(&surface.id());
     }
 }
 
@@ -838,6 +865,15 @@ impl BufferHandler for MockHostState {
     fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
         if single_pixel_buffer::get_single_pixel_buffer(buffer).is_ok() {
             self.single_pixel_buffers_destroyed += 1;
+        }
+        if self
+            .active_icon_buffers
+            .get(&buffer.id())
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            self.toplevel_icon_buffer_destroyed_before_icon += 1;
         }
     }
 }
@@ -1306,6 +1342,154 @@ impl Dispatch<ZwlrDataControlOfferV1, MockHostDcOfferData> for MockHostState {
     }
 }
 
+impl GlobalDispatch<XdgToplevelIconManagerV1, Vec<i32>> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<XdgToplevelIconManagerV1>,
+        sizes: &Vec<i32>,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        for &size in sizes {
+            mgr.icon_size(size);
+        }
+        mgr.done();
+    }
+}
+
+impl Dispatch<XdgToplevelIconManagerV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &XdgToplevelIconManagerV1,
+        request: xdg_toplevel_icon_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_toplevel_icon_manager_v1::Request::CreateIcon { id } => {
+                state.toplevel_icon_created += 1;
+                data_init.init(id, Mutex::new(MockHostToplevelIconData::default()));
+            },
+            xdg_toplevel_icon_manager_v1::Request::SetIcon { toplevel, icon } => {
+                let surface_id = state
+                    .xdg_shell_state
+                    .get_toplevel(&toplevel)
+                    .expect("MockHost set_icon received unknown xdg_toplevel.")
+                    .wl_surface()
+                    .id();
+                let snapshot = icon.and_then(|icon| {
+                    let mut guard = icon
+                        .data::<Mutex<MockHostToplevelIconData>>()
+                        .expect("Missing MockHostToplevelIconData.")
+                        .lock()
+                        .unwrap();
+                    guard.immutable = true;
+                    let icon = ToplevelIcon {
+                        name: guard.name.clone(),
+                        buffers: guard.buffers.iter().map(|(_, b)| b.clone()).collect(),
+                    };
+                    (!icon.is_empty()).then_some(icon)
+                });
+                state.toplevel_icon_set_count += 1;
+                state.pending_toplevel_icons.insert(surface_id, snapshot);
+            },
+            xdg_toplevel_icon_manager_v1::Request::Destroy => {
+                state.toplevel_icon_manager_destroyed += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<XdgToplevelIconV1, Mutex<MockHostToplevelIconData>> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &XdgToplevelIconV1,
+        request: xdg_toplevel_icon_v1::Request,
+        data: &Mutex<MockHostToplevelIconData>,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_toplevel_icon_v1::Request::SetName { icon_name } => {
+                let mut guard = data.lock().unwrap();
+                assert!(
+                    !guard.immutable,
+                    "MockHost received set_name on immutable icon."
+                );
+                guard.name = Some(icon_name);
+            },
+            xdg_toplevel_icon_v1::Request::AddBuffer { buffer, scale } => {
+                let icon_buf = compositor_utils::with_buffer_contents(&buffer, |ptr, spec| {
+                    assert!(
+                        spec.width > 0 && spec.width == spec.height,
+                        "MockHost icon buffer must be a positive square: {spec:?}",
+                    );
+                    assert!(
+                        scale > 0 && spec.width % scale == 0,
+                        "MockHost icon scale {scale} must evenly divide width {}",
+                        spec.width,
+                    );
+                    let size = usize::try_from(spec.width).expect("Positive icon size.");
+                    let stride = usize::try_from(spec.stride).expect("Non-negative stride.");
+                    let row_bytes = size * 4;
+                    let mut raw = vec![0u8; ptr.len()];
+                    ptr.copy_to_nonoverlapping(&mut raw);
+                    let mut packed = Vec::with_capacity(size * row_bytes);
+                    for y in 0..size {
+                        let start = y * stride;
+                        packed.extend_from_slice(&raw[start..start + row_bytes]);
+                    }
+                    let format = BufferFormat::try_from(spec.format)
+                        .expect("MockHost icon buffer must use ARGB8888 or XRGB8888.");
+                    ToplevelIconBuffer {
+                        size: spec.width as u32,
+                        scale: scale as u32,
+                        format,
+                        data: packed,
+                    }
+                })
+                .expect("MockHost failed to read wl_shm icon buffer.");
+
+                let buf_id = buffer.id();
+                let mut guard = data.lock().unwrap();
+                assert!(
+                    !guard.immutable,
+                    "MockHost received add_buffer on immutable icon."
+                );
+                if let Some(existing) = guard
+                    .buffers
+                    .iter_mut()
+                    .find(|(_, b)| b.size == icon_buf.size && b.scale == icon_buf.scale)
+                {
+                    let old_id = mem::replace(&mut existing.0, buf_id.clone());
+                    existing.1 = icon_buf;
+                    if let Some(count) = state.active_icon_buffers.get_mut(&old_id) {
+                        *count = count.saturating_sub(1);
+                    }
+                } else {
+                    guard.buffers.push((buf_id.clone(), icon_buf));
+                }
+                *state.active_icon_buffers.entry(buf_id).or_default() += 1;
+            },
+            xdg_toplevel_icon_v1::Request::Destroy => {
+                state.toplevel_icon_destroyed += 1;
+                for (buf_id, _) in data.lock().unwrap().buffers.drain(..) {
+                    if let Some(count) = state.active_icon_buffers.get_mut(&buf_id) {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
 smithay::delegate_dispatch2!(MockHostState);
 
 /// Minimal Smithay mock host compositor driving the host end of `wprsc`.
@@ -1316,7 +1500,15 @@ pub struct MockHost {
 
 impl MockHost {
     pub fn new() -> Self {
-        Self::with_config(true, true, true, true, None, MockHostDataControl::None)
+        Self::with_config(
+            true,
+            true,
+            true,
+            true,
+            Some(vec![24, 48]),
+            None,
+            MockHostDataControl::None,
+        )
     }
 
     pub fn with_content_type(advertise_content_type: bool) -> Self {
@@ -1325,6 +1517,7 @@ impl MockHost {
             true,
             true,
             true,
+            Some(vec![24, 48]),
             None,
             MockHostDataControl::None,
         )
@@ -1336,6 +1529,7 @@ impl MockHost {
             advertise_cursor_shape,
             true,
             true,
+            Some(vec![24, 48]),
             None,
             MockHostDataControl::None,
         )
@@ -1350,6 +1544,7 @@ impl MockHost {
             true,
             advertise_fractional_scale,
             true,
+            Some(vec![24, 48]),
             initial_scale120,
             MockHostDataControl::None,
         )
@@ -1361,13 +1556,34 @@ impl MockHost {
             true,
             true,
             advertise_single_pixel_buffer,
+            Some(vec![24, 48]),
+            None,
+            MockHostDataControl::None,
+        )
+    }
+
+    pub fn with_toplevel_icon(toplevel_icon_sizes: Option<Vec<i32>>) -> Self {
+        Self::with_config(
+            true,
+            true,
+            true,
+            true,
+            toplevel_icon_sizes,
             None,
             MockHostDataControl::None,
         )
     }
 
     pub fn with_data_control(data_control: MockHostDataControl) -> Self {
-        Self::with_config(true, true, true, true, None, data_control)
+        Self::with_config(
+            true,
+            true,
+            true,
+            true,
+            Some(vec![24, 48]),
+            None,
+            data_control,
+        )
     }
 
     pub fn with_config(
@@ -1375,6 +1591,7 @@ impl MockHost {
         advertise_cursor_shape: bool,
         advertise_fractional_scale: bool,
         advertise_single_pixel_buffer: bool,
+        toplevel_icon_sizes: Option<Vec<i32>>,
         initial_fractional_scale120: Option<u32>,
         data_control: MockHostDataControl,
     ) -> Self {
@@ -1455,6 +1672,9 @@ impl MockHost {
                 .then(|| FractionalScaleManagerState::new::<MockHostState>(&dh)),
             _single_pixel_buffer_state: advertise_single_pixel_buffer
                 .then(|| SinglePixelBufferState::new::<MockHostState>(&dh)),
+            toplevel_icon_global: toplevel_icon_sizes.map(|sizes| {
+                dh.create_global::<MockHostState, XdgToplevelIconManagerV1, _>(1, sizes)
+            }),
             initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
                 fractional_scale_to_f64(scale120).expect("Non-zero initial fractional scale.")
             }),
@@ -1462,6 +1682,13 @@ impl MockHost {
             created_surfaces: 0,
             fractional_scale_created_count: 0,
             single_pixel_buffers_destroyed: 0,
+            toplevel_icon_created: 0,
+            toplevel_icon_destroyed: 0,
+            toplevel_icon_manager_destroyed: 0,
+            toplevel_icon_set_count: 0,
+            toplevel_icon_buffer_destroyed_before_icon: 0,
+            pending_toplevel_icons: HashMap::new(),
+            active_icon_buffers: HashMap::new(),
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
             buffer_commit_order: Vec::new(),
@@ -1576,6 +1803,15 @@ impl MockHost {
     pub fn toplevel_single_pixel_buffer(&self, idx: usize) -> Option<&HostSinglePixelSnapshot> {
         let id = self.state.toplevels[idx].wl_surface().id();
         self.state.surfaces.get(&id)?.single_pixel_buffer.as_ref()
+    }
+
+    pub fn advertises_toplevel_icon(&self) -> bool {
+        self.state.toplevel_icon_global.is_some()
+    }
+
+    pub fn toplevel_icon(&self, idx: usize) -> Option<&ToplevelIcon> {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state.surfaces.get(&id)?.toplevel_icon.as_ref()
     }
 
     pub fn toplevel_window_geometry(&self, idx: usize) -> Option<Rectangle<i32, Logical>> {

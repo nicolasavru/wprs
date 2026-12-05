@@ -318,6 +318,8 @@ impl WprsServerState {
             tracked.dirty = true;
             tracked.pending_buffer_delta = None;
             tracked.pending_damage = PendingDamage::None;
+            tracked.pending_toplevel_icon = None;
+            tracked.toplevel_icon = None;
         });
         removed
     }
@@ -346,6 +348,8 @@ impl XdgShellHandler for WprsServerState {
             tracked.state.role = Some(Role::XdgToplevel(Default::default()));
             tracked.has_committed = false;
             tracked.dirty = true;
+            tracked.pending_toplevel_icon = None;
+            tracked.toplevel_icon = None;
         });
         // Defer the initial configure until the client performs its initial
         // commit (per `xdg-shell` and `xdg-decoration-unstable-v1`): when

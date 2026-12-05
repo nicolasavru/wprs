@@ -35,6 +35,7 @@ use crate::serialization::ClientId;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
+use crate::serialization::wayland::ToplevelIconUpdate;
 use crate::serialization::wayland::WlSurfaceId;
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -144,6 +145,7 @@ pub struct XdgToplevelState {
     pub decoration_mode: Option<DecorationMode>,
     pub maximized: Option<bool>,
     pub fullscreen: Option<FullscreenState>,
+    pub icon: ToplevelIconUpdate,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]

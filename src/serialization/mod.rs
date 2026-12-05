@@ -148,6 +148,7 @@ pub enum Event {
     FrameAck { seq: u64 },
     Heartbeat { seq: u64 },
     SessionLocked(bool),
+    ToplevelIconSizes(Vec<u32>),
 }
 
 const CHANNEL_SIZE: usize = 1024;
@@ -261,7 +262,8 @@ impl Serializable for Event {
             | Self::SetTileCacheConfig(_)
             | Self::FrameAck { .. }
             | Self::Heartbeat { .. }
-            | Self::SessionLocked(_) => OutboundPriority::Normal,
+            | Self::SessionLocked(_)
+            | Self::ToplevelIconSizes(_) => OutboundPriority::Normal,
         }
     }
 

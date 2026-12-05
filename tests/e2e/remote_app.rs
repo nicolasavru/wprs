@@ -107,6 +107,9 @@ use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplev
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
 
 use crate::pipe_io::AsyncPipeReader;
 use crate::pipe_io::AsyncPipeWriter;
@@ -262,6 +265,7 @@ pub struct AppWlrDcOffer {
 
 #[derive(Default)]
 pub struct AppClientState {
+    registry: Option<wl_registry::WlRegistry>,
     compositor: Option<WlCompositor>,
     subcompositor: Option<WlSubcompositor>,
     shm: Option<WlShm>,
@@ -278,6 +282,10 @@ pub struct AppClientState {
     wlr_dc_device: Option<ZwlrDataControlDeviceV1>,
     xdg_wm_base: Option<XdgWmBase>,
     xdg_decoration_manager: Option<ZxdgDecorationManagerV1>,
+    toplevel_icon_global: Option<(u32, u32)>,
+    toplevel_icon_manager: Option<XdgToplevelIconManagerV1>,
+    pub toplevel_icon_sizes: Vec<i32>,
+    pub toplevel_icon_sizes_done: bool,
     content_type_manager: Option<WpContentTypeManagerV1>,
     cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
@@ -353,6 +361,7 @@ impl AppClientState {
             && self.wlr_dc_device.is_some()
             && self.xdg_wm_base.is_some()
             && self.xdg_decoration_manager.is_some()
+            && self.toplevel_icon_global.is_some()
             && self.content_type_manager.is_some()
             && self.cursor_shape_manager.is_some()
             && self.fractional_scale_manager.is_some()
@@ -412,6 +421,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 "zxdg_decoration_manager_v1" => {
                     state.xdg_decoration_manager =
                         Some(registry.bind(name, version.min(2), qh, ()));
+                },
+                "xdg_toplevel_icon_manager_v1" => {
+                    state.toplevel_icon_global = Some((name, version));
                 },
                 "wp_content_type_manager_v1" => {
                     state.content_type_manager = Some(registry.bind(name, version.min(1), qh, ()));
@@ -548,6 +560,39 @@ impl Dispatch<WlOutput, ()> for AppClientState {
         _state: &mut Self,
         _proxy: &WlOutput,
         _event: <WlOutput as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgToplevelIconManagerV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &XdgToplevelIconManagerV1,
+        event: xdg_toplevel_icon_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel_icon_manager_v1::Event::IconSize { size } => {
+                state.toplevel_icon_sizes.push(size);
+            },
+            xdg_toplevel_icon_manager_v1::Event::Done => {
+                state.toplevel_icon_sizes_done = true;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<XdgToplevelIconV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgToplevelIconV1,
+        _event: <XdgToplevelIconV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -1485,13 +1530,16 @@ impl RemoteApp {
             .expect("Failed to wrap UnixStream in wayland-client Connection.");
         let event_queue: EventQueue<AppClientState> = conn.new_event_queue();
         let qh = event_queue.handle();
-        let _registry = conn.display().get_registry(&qh, ());
+        let registry = conn.display().get_registry(&qh, ());
         conn.flush().expect("Failed to flush initial get_registry.");
         Self {
             conn,
             event_queue,
             qh,
-            state: AppClientState::default(),
+            state: AppClientState {
+                registry: Some(registry),
+                ..AppClientState::default()
+            },
             shm_dir,
         }
     }
@@ -1638,6 +1686,50 @@ impl RemoteApp {
         let released = Arc::new(AtomicBool::new(false));
         let wl_buffer = mgr.create_u32_rgba_buffer(r, g, b, a, &self.qh, Arc::clone(&released));
         (wl_buffer, released)
+    }
+
+    pub fn bind_toplevel_icon_manager(&mut self) {
+        if let Some(manager) = self.state.toplevel_icon_manager.take() {
+            manager.destroy();
+        }
+        self.state.toplevel_icon_sizes.clear();
+        self.state.toplevel_icon_sizes_done = false;
+        let (name, version) = self
+            .state
+            .toplevel_icon_global
+            .expect("wprsd must advertise xdg_toplevel_icon_manager_v1.");
+        let registry = self
+            .state
+            .registry
+            .as_ref()
+            .expect("Remote app missing wl_registry.");
+        self.state.toplevel_icon_manager = Some(registry.bind::<XdgToplevelIconManagerV1, _, _>(
+            name,
+            version.min(1),
+            &self.qh,
+            (),
+        ));
+        self.conn
+            .flush()
+            .expect("Failed to flush xdg_toplevel_icon_manager_v1 bind.");
+    }
+
+    pub fn create_toplevel_icon(&self) -> XdgToplevelIconV1 {
+        let mgr = self
+            .state
+            .toplevel_icon_manager
+            .as_ref()
+            .expect("Remote app must call bind_toplevel_icon_manager first.");
+        mgr.create_icon(&self.qh, ())
+    }
+
+    pub fn set_toplevel_icon(&self, toplevel: &AppToplevel, icon: Option<&XdgToplevelIconV1>) {
+        let mgr = self
+            .state
+            .toplevel_icon_manager
+            .as_ref()
+            .expect("Remote app must call bind_toplevel_icon_manager first.");
+        mgr.set_icon(&toplevel.xdg_toplevel, icon);
     }
 
     pub fn create_shm_buffer(

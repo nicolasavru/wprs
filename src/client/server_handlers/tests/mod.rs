@@ -20,9 +20,12 @@ mod protocol;
 mod swapchain;
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -38,6 +41,10 @@ use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_da
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1 as ServerExtDcOffer;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1 as server_ext_dc_source;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1 as ServerExtDcSource;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1 as server_cursor_shape_device;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1 as ServerCursorShapeDevice;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as server_cursor_shape_mgr;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 as ServerCursorShapeManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1 as server_primary_mgr;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ServerPrimaryManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1 as server_primary_device;
@@ -46,6 +53,8 @@ use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::z
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1 as ServerPrimaryOffer;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1 as server_primary_source;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1 as ServerPrimarySource;
+use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1 as server_spb_mgr;
+use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 as ServerSinglePixelManager;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup as server_xdg_popup;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup as ServerXdgPopup;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::XdgPositioner as ServerXdgPositioner;
@@ -55,14 +64,12 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel as s
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel as ServerXdgToplevel;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase as ServerXdgWmBase;
+use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1 as server_icon_mgr;
+use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1 as ServerToplevelIconManager;
+use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1 as server_icon;
+use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1::XdgToplevelIconV1 as ServerToplevelIcon;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1 as server_wlr_dc_device;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1 as ServerWlrDcDevice;
-use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1 as server_cursor_shape_device;
-use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1 as ServerCursorShapeDevice;
-use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as server_cursor_shape_mgr;
-use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 as ServerCursorShapeManager;
-use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1 as server_spb_mgr;
-use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 as ServerSinglePixelManager;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1 as server_wlr_dc_mgr;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1 as ServerWlrDcManager;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_offer_v1 as server_wlr_dc_offer;
@@ -241,6 +248,21 @@ enum HostXdgReq {
     },
 }
 
+struct MockShmBufferData {
+    file: Arc<File>,
+    offset: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    format: wl_shm::Format,
+}
+
+#[derive(Debug, Default)]
+struct MockToplevelIconData {
+    name: Option<String>,
+    buffers: Vec<(u32, wayland::ToplevelIconBuffer)>,
+}
+
 #[derive(Default)]
 struct MockHostState {
     client: Option<ServerClient>,
@@ -254,6 +276,12 @@ struct MockHostState {
     cursor_shape_device_created: usize,
     cursor_shape_device_destroyed: usize,
     cursor_shape_set_shapes: Vec<(u32, wayland::CursorShape)>,
+    toplevel_icon_created: usize,
+    toplevel_icon_destroyed: usize,
+    toplevel_icon_manager_destroyed: usize,
+    toplevel_icon_buffer_destroyed_before_icon: usize,
+    active_icon_buffers: HashMap<u32, usize>,
+    toplevel_icon_sets: Vec<(u32, Option<wayland::ToplevelIcon>)>,
     data_device: Option<ServerWlDataDevice>,
     primary_device: Option<ServerPrimaryDevice>,
     ext_dc_device: Option<ServerExtDcDevice>,
@@ -307,38 +335,184 @@ impl ServerDispatch<ServerWlShm, ()> for MockHostState {
         _dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if let wl_shm::Request::CreatePool { id, .. } = request {
-            data_init.init(id, ());
+        if let wl_shm::Request::CreatePool { id, fd, .. } = request {
+            data_init.init(id, Arc::new(File::from(fd)));
         }
     }
 }
 
-impl ServerDispatch<ServerWlShmPool, ()> for MockHostState {
+impl ServerDispatch<ServerWlShmPool, Arc<File>> for MockHostState {
     fn request(
         _state: &mut Self,
         _client: &ServerClient,
         _resource: &ServerWlShmPool,
         request: wl_shm_pool::Request,
-        _data: &(),
+        file: &Arc<File>,
         _dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if let wl_shm_pool::Request::CreateBuffer { id, .. } = request {
-            data_init.init(id, ());
+        if let wl_shm_pool::Request::CreateBuffer {
+            id,
+            offset,
+            width,
+            height,
+            stride,
+            format,
+        } = request
+        {
+            let format = match format {
+                ServerWEnum::Value(fmt) => fmt,
+                ServerWEnum::Unknown(_) => wl_shm::Format::Argb8888,
+            };
+            data_init.init(
+                id,
+                MockShmBufferData {
+                    file: Arc::clone(file),
+                    offset,
+                    width,
+                    height,
+                    stride,
+                    format,
+                },
+            );
         }
     }
 }
 
-impl ServerDispatch<ServerWlBuffer, ()> for MockHostState {
+impl ServerDispatch<ServerWlBuffer, MockShmBufferData> for MockHostState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &ServerClient,
-        _resource: &ServerWlBuffer,
-        _request: <ServerWlBuffer as Resource>::Request,
-        _data: &(),
+        resource: &ServerWlBuffer,
+        request: server_wl_buffer::Request,
+        _data: &MockShmBufferData,
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        if matches!(request, server_wl_buffer::Request::Destroy)
+            && state
+                .active_icon_buffers
+                .get(&resource.id().protocol_id())
+                .copied()
+                .unwrap_or(0)
+                > 0
+        {
+            state.toplevel_icon_buffer_destroyed_before_icon += 1;
+        }
+    }
+}
+
+impl GlobalDispatch<ServerToplevelIconManager, Vec<i32>> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerToplevelIconManager>,
+        sizes: &Vec<i32>,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        for &size in sizes {
+            mgr.icon_size(size);
+        }
+        mgr.done();
+    }
+}
+
+impl ServerDispatch<ServerToplevelIconManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerToplevelIconManager,
+        request: server_icon_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_icon_mgr::Request::CreateIcon { id } => {
+                state.toplevel_icon_created += 1;
+                data_init.init(id, Mutex::new(MockToplevelIconData::default()));
+            },
+            server_icon_mgr::Request::SetIcon { toplevel, icon } => {
+                let surface_id = *toplevel.data::<u32>().unwrap();
+                let snapshot = icon.and_then(|icon| {
+                    let guard = icon
+                        .data::<Mutex<MockToplevelIconData>>()
+                        .unwrap()
+                        .lock()
+                        .unwrap();
+                    let icon = wayland::ToplevelIcon {
+                        name: guard.name.clone(),
+                        buffers: guard.buffers.iter().map(|(_, b)| b.clone()).collect(),
+                    };
+                    (!icon.is_empty()).then_some(icon)
+                });
+                state.toplevel_icon_sets.push((surface_id, snapshot));
+            },
+            server_icon_mgr::Request::Destroy => {
+                state.toplevel_icon_manager_destroyed += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerToplevelIcon, Mutex<MockToplevelIconData>> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerToplevelIcon,
+        request: server_icon::Request,
+        data: &Mutex<MockToplevelIconData>,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_icon::Request::SetName { icon_name } => {
+                data.lock().unwrap().name = Some(icon_name);
+            },
+            server_icon::Request::AddBuffer { buffer, scale } => {
+                let buf_data = buffer.data::<MockShmBufferData>().unwrap();
+                let size = buf_data.width as usize;
+                assert_eq!(buf_data.width, buf_data.height);
+                let mut raw = vec![0u8; (buf_data.height as usize) * (buf_data.stride as usize)];
+                buf_data
+                    .file
+                    .read_exact_at(&mut raw, buf_data.offset as u64)
+                    .unwrap();
+                let mut packed = Vec::with_capacity(size * size * 4);
+                for row in 0..size {
+                    let start = row * (buf_data.stride as usize);
+                    packed.extend_from_slice(&raw[start..start + size * 4]);
+                }
+                let format = match buf_data.format {
+                    wl_shm::Format::Argb8888 => wayland::BufferFormat::Argb8888,
+                    wl_shm::Format::Xrgb8888 => wayland::BufferFormat::Xrgb8888,
+                    other => panic!("unexpected icon buffer format {other:?}"),
+                };
+                let proto_id = buffer.id().protocol_id();
+                *state.active_icon_buffers.entry(proto_id).or_default() += 1;
+                data.lock().unwrap().buffers.push((
+                    proto_id,
+                    wayland::ToplevelIconBuffer {
+                        size: buf_data.width as u32,
+                        scale: scale as u32,
+                        format,
+                        data: packed,
+                    },
+                ));
+            },
+            server_icon::Request::Destroy => {
+                state.toplevel_icon_destroyed += 1;
+                for (proto_id, _) in data.lock().unwrap().buffers.drain(..) {
+                    if let Some(count) = state.active_icon_buffers.get_mut(&proto_id) {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            },
+            _ => {},
+        }
     }
 }
 
@@ -1423,7 +1597,8 @@ impl ClientDndHarness {
         data_control_mode: HostDataControlMode,
         cursor_shape_version: Option<u32>,
         advertise_single_pixel: bool,
-    ) -> (Self, HashMap<String, u32>) {
+        toplevel_icon_sizes: Option<Vec<i32>>,
+    ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
         dh.create_global::<MockHostState, ServerWlShm, _>(1, ());
@@ -1437,6 +1612,9 @@ impl ClientDndHarness {
         }
         if advertise_single_pixel {
             dh.create_global::<MockHostState, ServerSinglePixelManager, _>(1, ());
+        }
+        if let Some(sizes) = toplevel_icon_sizes {
+            dh.create_global::<MockHostState, ServerToplevelIconManager, _>(1, sizes);
         }
         match data_control_mode {
             HostDataControlMode::None => {},
@@ -1510,32 +1688,59 @@ impl ClientDndHarness {
         harness.sync();
         harness.sync();
         let mut outputs_by_name = HashMap::new();
+        let mut initial_icon_sizes = None;
         for ev in harness.drain_events() {
-            if let Event::Output(wayland::OutputEvent::New(info)) = ev
-                && let Some(name) = info.name
-            {
-                outputs_by_name.insert(name, info.id);
+            match ev {
+                Event::Output(wayland::OutputEvent::New(info)) => {
+                    if let Some(name) = info.name {
+                        outputs_by_name.insert(name, info.id);
+                    }
+                },
+                Event::ToplevelIconSizes(sizes) => {
+                    initial_icon_sizes = Some(sizes);
+                },
+                _ => {},
             }
         }
         harness.host.reqs.clear();
         harness.host.xdg_reqs.clear();
-        (harness, outputs_by_name)
+        (harness, outputs_by_name, initial_icon_sizes)
     }
 
     fn new_with_compositor_version(compositor_version: u32) -> (Self, HashMap<String, u32>) {
-        Self::new_with_config(compositor_version, HostDataControlMode::None, None, false)
+        let (h, outputs, _) = Self::new_with_config(
+            compositor_version,
+            HostDataControlMode::None,
+            None,
+            false,
+            None,
+        );
+        (h, outputs)
     }
 
     fn new_with_data_control(mode: HostDataControlMode) -> Self {
-        Self::new_with_config(5, mode, None, false).0
+        Self::new_with_config(5, mode, None, false, None).0
     }
 
     fn new_with_cursor_shape(version: Option<u32>) -> Self {
-        Self::new_with_config(5, HostDataControlMode::None, version, false).0
+        Self::new_with_config(5, HostDataControlMode::None, version, false, None).0
     }
 
     fn new_with_single_pixel(advertise_single_pixel: bool) -> Self {
-        Self::new_with_config(5, HostDataControlMode::None, None, advertise_single_pixel).0
+        Self::new_with_config(
+            5,
+            HostDataControlMode::None,
+            None,
+            advertise_single_pixel,
+            None,
+        )
+        .0
+    }
+
+    fn new_with_toplevel_icon(sizes: Option<Vec<i32>>) -> (Self, Option<Vec<u32>>) {
+        let (h, _, initial_sizes) =
+            Self::new_with_config(5, HostDataControlMode::None, None, false, sizes);
+        (h, initial_sizes)
     }
 
     fn new() -> Self {

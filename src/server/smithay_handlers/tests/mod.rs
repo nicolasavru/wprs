@@ -34,6 +34,7 @@ use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::EventQueue;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::backend::protocol::ProtocolError;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_callback;
@@ -58,6 +59,9 @@ use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positi
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
 use smithay_client_toolkit::reexports::protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::xdg_output::zv1::client::zxdg_output_v1;
 
@@ -106,6 +110,7 @@ pub(super) struct WireOutputSnapshot {
 
 #[derive(Default)]
 pub(super) struct WireClientData {
+    pub(super) registry: Option<wl_registry::WlRegistry>,
     pub(super) compositor: Option<WlCompositor>,
     pub(super) subcompositor: Option<WlSubcompositor>,
     pub(super) shm: Option<wl_shm::WlShm>,
@@ -118,6 +123,10 @@ pub(super) struct WireClientData {
     pub(super) xdg_wm_base: Option<XdgWmBase>,
     pub(super) xdg_decoration_manager: Option<ZxdgDecorationManagerV1>,
     pub(super) xdg_output_manager: Option<ZxdgOutputManagerV1>,
+    pub(super) toplevel_icon_global: Option<(u32, u32)>,
+    pub(super) toplevel_icon_manager: Option<XdgToplevelIconManagerV1>,
+    pub(super) toplevel_icon_sizes: Vec<i32>,
+    pub(super) toplevel_icon_done: bool,
     pub(super) single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     pub(super) viewporter: Option<WpViewporter>,
     pub(super) wl_outputs: HashMap<u32, wl_output::WlOutput>,
@@ -210,6 +219,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                 "wp_viewporter" => {
                     state.viewporter =
                         Some(registry.bind::<WpViewporter, _, _>(name, version.min(1), qh, ()));
+                },
+                "xdg_toplevel_icon_manager_v1" => {
+                    state.toplevel_icon_global = Some((name, version));
+                    state.toplevel_icon_manager =
+                        Some(registry.bind::<XdgToplevelIconManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
                 },
                 _ => {},
             }
@@ -685,6 +704,39 @@ impl Dispatch<wl_callback::WlCallback, u32> for WireClientData {
     }
 }
 
+impl Dispatch<XdgToplevelIconManagerV1, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &XdgToplevelIconManagerV1,
+        event: xdg_toplevel_icon_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel_icon_manager_v1::Event::IconSize { size } => {
+                state.toplevel_icon_sizes.push(size);
+            },
+            xdg_toplevel_icon_manager_v1::Event::Done => {
+                state.toplevel_icon_done = true;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<XdgToplevelIconV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgToplevelIconV1,
+        _event: <XdgToplevelIconV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 pub(super) struct WaylandTestHarness {
     pub(super) display: Display<WprsServerState>,
     pub(super) event_loop: EventLoop<'static, WprsServerState>,
@@ -728,7 +780,7 @@ impl WaylandTestHarness {
         let conn = Connection::from_socket(client_sock).unwrap();
         let event_queue: EventQueue<WireClientData> = conn.new_event_queue();
         let qh = event_queue.handle();
-        let _registry = conn.display().get_registry(&qh, ());
+        let registry = conn.display().get_registry(&qh, ());
 
         let mut harness = Self {
             display,
@@ -737,7 +789,10 @@ impl WaylandTestHarness {
             conn,
             event_queue,
             qh,
-            client_data: WireClientData::default(),
+            client_data: WireClientData {
+                registry: Some(registry),
+                ..WireClientData::default()
+            },
             rx: None,
             conn_id: None,
         };
@@ -841,6 +896,45 @@ impl WaylandTestHarness {
     pub(super) fn roundtrip(&mut self) {
         self.roundtrip_async();
         self.drain_pending_encode();
+    }
+
+    pub(super) fn rebind_toplevel_icon_manager(&mut self) {
+        if let Some(manager) = self.client_data.toplevel_icon_manager.take() {
+            manager.destroy();
+        }
+        self.client_data.toplevel_icon_sizes.clear();
+        self.client_data.toplevel_icon_done = false;
+        let (name, version) = self
+            .client_data
+            .toplevel_icon_global
+            .expect("xdg_toplevel_icon_manager_v1 global must be advertised");
+        let registry = self
+            .client_data
+            .registry
+            .as_ref()
+            .expect("registry must be bound");
+        self.client_data.toplevel_icon_manager = Some(
+            registry.bind::<XdgToplevelIconManagerV1, _, _>(name, version.min(1), &self.qh, ()),
+        );
+        self.roundtrip();
+    }
+
+    pub(super) fn try_roundtrip(&mut self) -> Option<ProtocolError> {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = self.conn.display().sync(&self.qh, Arc::clone(&done));
+        let _ = self.conn.flush();
+        self.display.dispatch_clients(&mut self.state).unwrap();
+        self.display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            if self
+                .event_queue
+                .blocking_dispatch(&mut self.client_data)
+                .is_err()
+            {
+                return self.conn.protocol_error();
+            }
+        }
+        self.conn.protocol_error()
     }
 
     pub(super) fn drain_messages(&self) -> Vec<SendType<Request>> {

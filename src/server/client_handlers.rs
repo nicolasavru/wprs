@@ -308,6 +308,9 @@ impl WprsServerState {
             // Never replay an explicit grab serial from a prior connection on sync.
             popup_state.grab_serial = None;
         }
+        if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state_to_send.role {
+            toplevel_state.icon = tracked.pending_icon_update(false, false);
+        }
         surface_state_to_send.z_ordered_children = z_ordered_children;
         // `wprsc` treats `damage: None` + `BufferAssignment::New` as full damage
         // (`FrameDamage::merge_commit`).
@@ -475,6 +478,7 @@ impl WprsServerState {
             let pending_damage_rects = tracked.pending_damage.take_rects();
             let pending_buffer_delta = tracked.pending_buffer_delta.take();
             let was_committed = self.session_ref().is_surface_committed(surface_id);
+            let icon_dirty = self.session_ref().is_toplevel_icon_dirty(surface_id);
 
             let mut buffer_to_send = None;
             let mut damage_to_send = None;
@@ -518,6 +522,7 @@ impl WprsServerState {
                 && buffer_to_send.is_none()
                 && pending_buffer_delta.is_none()
                 && !children_dirty
+                && !icon_dirty
             {
                 return Ok(false);
             }
@@ -532,6 +537,9 @@ impl WprsServerState {
             surface_state_to_send.buffer = buffer_to_send;
             surface_state_to_send.buffer_delta = pending_buffer_delta;
             surface_state_to_send.damage = damage_to_send;
+            if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state_to_send.role {
+                toplevel_state.icon = tracked.pending_icon_update(was_committed, icon_dirty);
+            }
 
             let client = surface_state_to_send.client;
             self.serializer
@@ -541,7 +549,11 @@ impl WprsServerState {
                     surface: surface_id,
                     payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                 })));
-            self.session_mut().mark_surface_committed(surface_id);
+            {
+                let session = self.session_mut();
+                session.mark_surface_committed(surface_id);
+                session.clear_toplevel_icon_dirty(surface_id);
+            }
             if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
                 popup_state.grab_serial = None;
             }
@@ -1147,6 +1159,7 @@ impl WprsServerState {
     fn end_session(&mut self) {
         self.idle_refresh_timer_deadline = None;
         self.idle_refresh_timer_gen = self.idle_refresh_timer_gen.wrapping_add(1);
+        self.toplevel_icon_manager_state.clear_host_icon_sizes();
         let Some(mut session) = self.session.take() else {
             return;
         };
@@ -2510,6 +2523,12 @@ impl WprsServerState {
         Ok(())
     }
 
+    #[instrument(skip_all, level = "debug")]
+    fn handle_toplevel_icon_sizes(&mut self, sizes: Vec<u32>) -> Result<()> {
+        self.toplevel_icon_manager_state.set_host_icon_sizes(sizes);
+        Ok(())
+    }
+
     #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, conn_id: u64, event: RecvType<Event>) {
         match event {
@@ -2565,6 +2584,9 @@ impl WprsServerState {
             RecvType::Object(Event::FrameAck { seq }) => self.handle_frame_ack(seq),
             RecvType::Object(Event::Heartbeat { seq }) => self.handle_heartbeat(seq),
             RecvType::Object(Event::SessionLocked(locked)) => self.handle_session_locked(locked),
+            RecvType::Object(Event::ToplevelIconSizes(sizes)) => {
+                self.handle_toplevel_icon_sizes(sizes)
+            },
             RecvType::RawBuffer(_) | RecvType::VideoFrame(_) => unreachable!(),
         }
         .log_and_ignore(loc!());

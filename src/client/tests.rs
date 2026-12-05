@@ -1867,3 +1867,29 @@ fn test_remote_buffer_swapchain_variable_dy_scroll_no_double_copy() {
     }
     assert_eq!(byte_len, height * stride);
 }
+
+#[test]
+fn test_toplevel_icon_size_collector() {
+    let mut collector = ToplevelIconSizeCollector::default();
+    collector.on_icon_size(0);
+    collector.on_icon_size(-16);
+    collector.on_icon_size(48);
+    collector.on_icon_size(24);
+    collector.on_icon_size(48);
+    assert_eq!(collector.on_done(), vec![48, 24]);
+
+    // A subsequent `done` with no preceding sizes yields an empty list.
+    assert_eq!(collector.on_done(), Vec::<u32>::new());
+
+    // Cap at `MAX_TOPLEVEL_ICON_SIZES`.
+    for size in 1..=(MAX_TOPLEVEL_ICON_SIZES as i32 + 8) {
+        collector.on_icon_size(size);
+    }
+    let capped = collector.on_done();
+    assert_eq!(capped.len(), MAX_TOPLEVEL_ICON_SIZES);
+    assert_eq!(capped[0], 1);
+    assert_eq!(
+        capped[MAX_TOPLEVEL_ICON_SIZES - 1],
+        MAX_TOPLEVEL_ICON_SIZES as u32
+    );
+}

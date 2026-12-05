@@ -12,15 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::Write;
 use std::os::fd::AsFd;
 
 use smithay::wayland::compositor;
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1;
 
 use super::ClientConfigureEvent;
 use super::WaylandTestHarness;
@@ -29,9 +33,14 @@ use crate::serialization::Event;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::BufferFormat;
+use crate::serialization::wayland::DEFAULT_TOPLEVEL_ICON_SIZES;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
+use crate::serialization::wayland::ToplevelIcon;
+use crate::serialization::wayland::ToplevelIconBuffer;
+use crate::serialization::wayland::ToplevelIconUpdate;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::DecorationMode;
 use crate::serialization::xdg_shell::FullscreenState;
@@ -1257,4 +1266,441 @@ fn test_xdg_decoration_v2_destroy_commits_switch_to_csd_wire() {
             ClientConfigureEvent::SurfaceConfigure,
         ]
     );
+}
+
+fn create_test_shm_buffer_with_bytes(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<WireClientData>,
+    width: i32,
+    height: i32,
+    stride: i32,
+    format: wl_shm::Format,
+    bytes: &[u8],
+) -> (WlShmPool, WlBuffer) {
+    static NEXT_SHM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_SHM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let shm_path = std::env::temp_dir().join(format!(
+        "wprs_icon_shm_test_{}_{seq}.bin",
+        std::process::id(),
+    ));
+    let mut shm_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&shm_path)
+        .unwrap();
+    let _ = std::fs::remove_file(&shm_path);
+    shm_file.write_all(bytes).unwrap();
+    let pool = shm.create_pool(shm_file.as_fd(), bytes.len() as i32, qh, ());
+    let buffer = pool.create_buffer(0, width, height, stride, format, qh, ());
+    (pool, buffer)
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_xdg_toplevel_icon_sizes_and_double_buffered_forwarding_wire() {
+    let mut h = WaylandTestHarness::new(true);
+    assert!(h.client_data.toplevel_icon_done);
+    assert_eq!(
+        h.client_data.toplevel_icon_sizes,
+        DEFAULT_TOPLEVEL_ICON_SIZES
+            .into_iter()
+            .map(|s| s as i32)
+            .collect::<Vec<_>>(),
+    );
+
+    // Host reports custom preferred sizes; subsequent binds receive them.
+    let conn_id = h.conn_id.unwrap();
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::ToplevelIconSizes(vec![24, 48, 24, 0])),
+    );
+    h.rebind_toplevel_icon_manager();
+    assert!(h.client_data.toplevel_icon_done);
+    assert_eq!(h.client_data.toplevel_icon_sizes, vec![24, 48]);
+
+    // Host reports empty preferred sizes; subsequent binds receive only `done`.
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::ToplevelIconSizes(Vec::new())),
+    );
+    h.rebind_toplevel_icon_manager();
+    assert!(h.client_data.toplevel_icon_done);
+    assert!(h.client_data.toplevel_icon_sizes.is_empty());
+
+    // Disconnect clears host sizes and falls back to defaults.
+    h.disconnect_wprsc();
+    h.rebind_toplevel_icon_manager();
+    assert!(h.client_data.toplevel_icon_done);
+    assert_eq!(
+        h.client_data.toplevel_icon_sizes,
+        DEFAULT_TOPLEVEL_ICON_SIZES
+            .into_iter()
+            .map(|s| s as i32)
+            .collect::<Vec<_>>(),
+    );
+    h.connect_wprsc();
+    h.drain_requests();
+
+    // Create a committed, configured toplevel.
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let shm = h.client_data.shm.clone().unwrap();
+    let xdg_wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+    let icon_mgr = h.client_data.toplevel_icon_manager.clone().unwrap();
+
+    let surface = compositor.create_surface(&h.qh, ());
+    let xdg_surf = xdg_wm_base.get_xdg_surface(&surface, &h.qh, ());
+    let toplevel = xdg_surf.get_toplevel(&h.qh, ());
+    surface.commit();
+    h.roundtrip();
+    let surface_id = h.server_surface_id(&surface);
+    h.configure_toplevel(surface_id);
+    h.drain_requests();
+
+    // 4x4 ARGB8888 with padded stride (24 bytes/row instead of 16).
+    let mut padded_4x4 = Vec::with_capacity(4 * 24);
+    let mut expected_4x4 = Vec::with_capacity(4 * 16);
+    for row in 0..4u8 {
+        for col in 0..4u8 {
+            let px = [row * 16 + col, col * 32, row * 48, 0xCC];
+            padded_4x4.extend_from_slice(&px);
+            expected_4x4.extend_from_slice(&px);
+        }
+        padded_4x4.extend_from_slice(&[0xEE; 8]);
+    }
+    let (_pool_a, buf_a) = create_test_shm_buffer_with_bytes(
+        &shm,
+        &h.qh,
+        4,
+        4,
+        24,
+        wl_shm::Format::Argb8888,
+        &padded_4x4,
+    );
+
+    // 8x8 @ scale 2 XRGB8888: add stale buffer first, then override it and
+    // destroy the superseded buffer before destroying the icon.
+    let stale_8x8 = vec![0x11u8; 8 * 8 * 4];
+    let (_pool_b1, buf_b1) = create_test_shm_buffer_with_bytes(
+        &shm,
+        &h.qh,
+        8,
+        8,
+        32,
+        wl_shm::Format::Xrgb8888,
+        &stale_8x8,
+    );
+    let final_8x8: Vec<u8> = (0..(8 * 8 * 4)).map(|i| (i * 7 + 3) as u8).collect();
+    let (_pool_b2, buf_b2) = create_test_shm_buffer_with_bytes(
+        &shm,
+        &h.qh,
+        8,
+        8,
+        32,
+        wl_shm::Format::Xrgb8888,
+        &final_8x8,
+    );
+
+    let icon = icon_mgr.create_icon(&h.qh, ());
+    icon.set_name("org.example.app".to_string());
+    icon.add_buffer(&buf_a, 1);
+    icon.add_buffer(&buf_b1, 2);
+    icon.add_buffer(&buf_b2, 2);
+    // Superseded buffer can be destroyed while the icon is still alive.
+    buf_b1.destroy();
+    icon_mgr.set_icon(&toplevel, Some(&icon));
+    // Client may destroy the icon and its remaining buffers immediately after
+    // `set_icon`, even before `wl_surface.commit()`.
+    icon.destroy();
+    buf_a.destroy();
+    buf_b2.destroy();
+    h.roundtrip();
+    assert!(
+        h.drain_requests().is_empty(),
+        "set_icon must remain double-buffered until wl_surface.commit()"
+    );
+
+    let expected_icon = ToplevelIcon {
+        name: Some("org.example.app".to_string()),
+        buffers: vec![
+            ToplevelIconBuffer {
+                size: 4,
+                scale: 1,
+                format: BufferFormat::Argb8888,
+                data: expected_4x4,
+            },
+            ToplevelIconBuffer {
+                size: 8,
+                scale: 2,
+                format: BufferFormat::Xrgb8888,
+                data: final_8x8,
+            },
+        ],
+    };
+
+    surface.commit();
+    h.roundtrip();
+    let commit_reqs = h.drain_requests();
+    assert!(
+        commit_reqs.iter().any(|r| matches!(
+            r,
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+                ..
+            }) if *surface == surface_id
+                && matches!(
+                    &st.role,
+                    Some(Role::XdgToplevel(tl)) if tl.icon == ToplevelIconUpdate::Set(expected_icon.clone())
+                )
+        )),
+        "expected Set(icon) commit after wl_surface.commit(), got {commit_reqs:?}"
+    );
+
+    // Subsequent ordinary frame commit carries `Unchanged`, not icon bytes.
+    let frame_bytes = vec![0x42u8; 4 * 4 * 4];
+    let (_pool_frame, buf_frame) = create_test_shm_buffer_with_bytes(
+        &shm,
+        &h.qh,
+        4,
+        4,
+        16,
+        wl_shm::Format::Argb8888,
+        &frame_bytes,
+    );
+    surface.attach(Some(&buf_frame), 0, 0);
+    surface.commit();
+    h.roundtrip();
+    let frame_reqs = h.drain_requests();
+    assert!(
+        frame_reqs.iter().any(|r| matches!(
+            r,
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+                ..
+            }) if *surface == surface_id
+                && matches!(
+                    &st.role,
+                    Some(Role::XdgToplevel(tl)) if tl.icon == ToplevelIconUpdate::Unchanged
+                )
+        )),
+        "ordinary frame commits must emit ToplevelIconUpdate::Unchanged, got {frame_reqs:?}"
+    );
+
+    // Reconnect replays the stored icon via `sync_surface_data`.
+    h.connect_wprsc();
+    let sync_reqs = h.drain_requests();
+    assert!(
+        sync_reqs.iter().any(|r| matches!(
+            r,
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+                ..
+            }) if *surface == surface_id
+                && matches!(
+                    &st.role,
+                    Some(Role::XdgToplevel(tl)) if tl.icon == ToplevelIconUpdate::Set(expected_icon.clone())
+                )
+        )),
+        "reconnect sync must replay the toplevel icon, got {sync_reqs:?}"
+    );
+
+    // Empty icon resets to default (`Clear`).
+    let empty_icon = icon_mgr.create_icon(&h.qh, ());
+    icon_mgr.set_icon(&toplevel, Some(&empty_icon));
+    empty_icon.destroy();
+    surface.commit();
+    h.roundtrip();
+    let empty_clear_reqs = h.drain_requests();
+    assert!(
+        empty_clear_reqs.iter().any(|r| matches!(
+            r,
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+                ..
+            }) if *surface == surface_id
+                && matches!(
+                    &st.role,
+                    Some(Role::XdgToplevel(tl)) if tl.icon == ToplevelIconUpdate::Clear
+                )
+        )),
+        "empty icon must emit ToplevelIconUpdate::Clear, got {empty_clear_reqs:?}"
+    );
+
+    // Name-only icon followed by explicit `set_icon(None)` clear.
+    let named_icon = icon_mgr.create_icon(&h.qh, ());
+    named_icon.set_name("org.example.named".to_string());
+    icon_mgr.set_icon(&toplevel, Some(&named_icon));
+    named_icon.destroy();
+    surface.commit();
+    h.roundtrip();
+    let named_reqs = h.drain_requests();
+    assert!(named_reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+            ..
+        }) if *surface == surface_id
+            && matches!(
+                &st.role,
+                Some(Role::XdgToplevel(tl))
+                    if tl.icon == ToplevelIconUpdate::Set(ToplevelIcon {
+                        name: Some("org.example.named".to_string()),
+                        buffers: Vec::new(),
+                    })
+            )
+    )));
+
+    icon_mgr.set_icon(&toplevel, None);
+    surface.commit();
+    h.roundtrip();
+    let clear_reqs = h.drain_requests();
+    assert!(clear_reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+            ..
+        }) if *surface == surface_id
+            && matches!(
+                &st.role,
+                Some(Role::XdgToplevel(tl)) if tl.icon == ToplevelIconUpdate::Clear
+            )
+    )));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_xdg_toplevel_icon_protocol_errors_wire() {
+    let assert_icon_error =
+        |expected: xdg_toplevel_icon_v1::Error, trigger: &dyn Fn(&mut WaylandTestHarness)| {
+            let mut h = WaylandTestHarness::new(false);
+            trigger(&mut h);
+            let err = h
+                .try_roundtrip()
+                .expect("expected xdg_toplevel_icon_v1 protocol error");
+            assert_eq!(err.object_interface, "xdg_toplevel_icon_v1");
+            assert_eq!(err.code, expected as u32, "unexpected error: {err:?}");
+        };
+
+    // 1. `set_name` after `set_icon` -> `Immutable`.
+    assert_icon_error(xdg_toplevel_icon_v1::Error::Immutable, &|h| {
+        let compositor = h.client_data.compositor.clone().unwrap();
+        let xdg_wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+        let icon_mgr = h.client_data.toplevel_icon_manager.clone().unwrap();
+        let surface = compositor.create_surface(&h.qh, ());
+        let xdg_surf = xdg_wm_base.get_xdg_surface(&surface, &h.qh, ());
+        let toplevel = xdg_surf.get_toplevel(&h.qh, ());
+        let icon = icon_mgr.create_icon(&h.qh, ());
+        icon.set_name("first".to_string());
+        icon_mgr.set_icon(&toplevel, Some(&icon));
+        icon.set_name("second".to_string());
+    });
+
+    // 2. `add_buffer` after `set_icon` -> `Immutable`.
+    assert_icon_error(xdg_toplevel_icon_v1::Error::Immutable, &|h| {
+        let compositor = h.client_data.compositor.clone().unwrap();
+        let shm = h.client_data.shm.clone().unwrap();
+        let xdg_wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+        let icon_mgr = h.client_data.toplevel_icon_manager.clone().unwrap();
+        let surface = compositor.create_surface(&h.qh, ());
+        let xdg_surf = xdg_wm_base.get_xdg_surface(&surface, &h.qh, ());
+        let toplevel = xdg_surf.get_toplevel(&h.qh, ());
+        let (_pool, buf) = create_test_shm_buffer_with_bytes(
+            &shm,
+            &h.qh,
+            4,
+            4,
+            16,
+            wl_shm::Format::Argb8888,
+            &[0u8; 64],
+        );
+        let icon = icon_mgr.create_icon(&h.qh, ());
+        icon_mgr.set_icon(&toplevel, Some(&icon));
+        icon.add_buffer(&buf, 1);
+    });
+
+    // 3. Non-shm buffer (`wp_single_pixel_buffer_v1`) -> `InvalidBuffer`.
+    assert_icon_error(xdg_toplevel_icon_v1::Error::InvalidBuffer, &|h| {
+        let spb_mgr = h.client_data.single_pixel_buffer_manager.clone().unwrap();
+        let icon_mgr = h.client_data.toplevel_icon_manager.clone().unwrap();
+        let spb_buf = spb_mgr.create_u32_rgba_buffer(0, 0, 0, u32::MAX, &h.qh, ());
+        let icon = icon_mgr.create_icon(&h.qh, ());
+        icon.add_buffer(&spb_buf, 1);
+    });
+
+    // 4. Non-square shm buffer -> `InvalidBuffer`.
+    assert_icon_error(xdg_toplevel_icon_v1::Error::InvalidBuffer, &|h| {
+        let shm = h.client_data.shm.clone().unwrap();
+        let icon_mgr = h.client_data.toplevel_icon_manager.clone().unwrap();
+        let (_pool, buf) = create_test_shm_buffer_with_bytes(
+            &shm,
+            &h.qh,
+            8,
+            4,
+            32,
+            wl_shm::Format::Argb8888,
+            &[0u8; 8 * 4 * 4],
+        );
+        let icon = icon_mgr.create_icon(&h.qh, ());
+        icon.add_buffer(&buf, 1);
+    });
+
+    // 5. Non-positive scale (`0` and `-1`) -> `InvalidBuffer`.
+    for bad_scale in [0, -1] {
+        assert_icon_error(xdg_toplevel_icon_v1::Error::InvalidBuffer, &|h| {
+            let shm = h.client_data.shm.clone().unwrap();
+            let icon_mgr = h.client_data.toplevel_icon_manager.clone().unwrap();
+            let (_pool, buf) = create_test_shm_buffer_with_bytes(
+                &shm,
+                &h.qh,
+                4,
+                4,
+                16,
+                wl_shm::Format::Argb8888,
+                &[0u8; 64],
+            );
+            let icon = icon_mgr.create_icon(&h.qh, ());
+            icon.add_buffer(&buf, bad_scale);
+        });
+    }
+
+    // 6. Dimension not divisible by scale -> `InvalidBuffer`.
+    assert_icon_error(xdg_toplevel_icon_v1::Error::InvalidBuffer, &|h| {
+        let shm = h.client_data.shm.clone().unwrap();
+        let icon_mgr = h.client_data.toplevel_icon_manager.clone().unwrap();
+        let (_pool, buf) = create_test_shm_buffer_with_bytes(
+            &shm,
+            &h.qh,
+            6,
+            6,
+            24,
+            wl_shm::Format::Argb8888,
+            &[0u8; 6 * 6 * 4],
+        );
+        let icon = icon_mgr.create_icon(&h.qh, ());
+        icon.add_buffer(&buf, 4);
+    });
+
+    // 7. Destroying a live `wl_buffer` while still attached to a live icon -> `NoBuffer`.
+    assert_icon_error(xdg_toplevel_icon_v1::Error::NoBuffer, &|h| {
+        let shm = h.client_data.shm.clone().unwrap();
+        let icon_mgr = h.client_data.toplevel_icon_manager.clone().unwrap();
+        let (_pool, buf) = create_test_shm_buffer_with_bytes(
+            &shm,
+            &h.qh,
+            4,
+            4,
+            16,
+            wl_shm::Format::Argb8888,
+            &[0u8; 64],
+        );
+        let icon = icon_mgr.create_icon(&h.qh, ());
+        icon.add_buffer(&buf, 1);
+        buf.destroy();
+    });
 }

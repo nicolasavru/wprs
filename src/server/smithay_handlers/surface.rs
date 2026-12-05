@@ -1030,6 +1030,16 @@ pub fn commit_impl(
         None => {},
     }
 
+    if matches!(tracked.state.role, Some(Role::XdgToplevel(_)))
+        && let Some(next_icon) = tracked.pending_toplevel_icon.take()
+        && tracked.toplevel_icon != next_icon
+    {
+        tracked.toplevel_icon = next_icon;
+        if connected {
+            state.session_mut().mark_toplevel_icon_dirty(surface_id);
+        }
+    }
+
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
     let had_buffer_before = tracked.state.buffer.is_some();
     let mut damage_to_send = None;
@@ -1294,6 +1304,10 @@ pub fn commit_impl(
     let mut surface_state_to_send = tracked.state.clone_without_buffer();
     surface_state_to_send.buffer = buffer_to_send;
     surface_state_to_send.buffer_delta = tracked.pending_buffer_delta.take();
+    let icon_dirty = state.session_ref().is_toplevel_icon_dirty(surface_id);
+    if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state_to_send.role {
+        toplevel_state.icon = tracked.pending_icon_update(was_committed, icon_dirty);
+    }
     if was_committed
         && !was_dirty
         && surface_state_to_send.buffer.is_none()
@@ -1318,7 +1332,11 @@ pub fn commit_impl(
             surface,
             payload: SurfaceRequestPayload::Commit(surface_state_to_send),
         })));
-    state.session_mut().mark_surface_committed(surface);
+    {
+        let session = state.session_mut();
+        session.mark_surface_committed(surface);
+        session.clear_toplevel_icon_dirty(surface);
+    }
     if let Some(Role::XdgPopup(popup_state)) = &mut tracked.state.role {
         popup_state.grab_serial = None;
     }

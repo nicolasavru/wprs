@@ -60,6 +60,9 @@ use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::clie
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
 use smithay_client_toolkit::reexports::protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
 use smithay_client_toolkit::registry::ProvidesRegistryState;
 use smithay_client_toolkit::registry::RegistryState;
@@ -91,6 +94,7 @@ use crate::args;
 use crate::client::HostDataControlDevice;
 use crate::client::HostPointer;
 use crate::client::HostSelectionOffer;
+use crate::client::IconShmBufferData;
 use crate::client::RemoteClient;
 use crate::client::Role;
 use crate::client::SinglePixelBufferData;
@@ -1189,6 +1193,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpCon
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFractionalScaleManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpSinglePixelBufferManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelIconV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwlrDataControlManagerV1);
 
@@ -1304,5 +1309,49 @@ impl Dispatch<WpFractionalScaleV1, FractionalScaleData> for WprsClientState {
                     payload: PreferredFractionalScale(scale120),
                 })));
         }
+    }
+}
+
+impl Dispatch<XdgToplevelIconManagerV1, ()> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &XdgToplevelIconManagerV1,
+        event: xdg_toplevel_icon_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let Some(manager) = state.globals.toplevel_icon_manager.as_mut() else {
+            return;
+        };
+        if manager.manager() != proxy {
+            return;
+        }
+        match event {
+            xdg_toplevel_icon_manager_v1::Event::IconSize { size } => {
+                manager.on_icon_size(size);
+            },
+            xdg_toplevel_icon_manager_v1::Event::Done => {
+                let sizes = manager.on_done();
+                state
+                    .serializer
+                    .writer()
+                    .send(SendType::Object(Event::ToplevelIconSizes(sizes)));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WlBuffer, IconShmBufferData> for WprsClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlBuffer,
+        _event: wl_buffer::Event,
+        _data: &IconShmBufferData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
     }
 }

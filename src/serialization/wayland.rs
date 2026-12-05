@@ -300,6 +300,134 @@ impl From<&SmithaySinglePixelBuffer> for SinglePixelBuffer {
     }
 }
 
+/// Maximum pixel edge length accepted for a square `xdg_toplevel_icon_v1` buffer.
+pub const MAX_TOPLEVEL_ICON_DIM: u32 = 512;
+
+/// Maximum number of pixel buffers carried by a single [`ToplevelIcon`].
+pub const MAX_TOPLEVEL_ICON_BUFFERS: usize = 8;
+
+/// Maximum number of preferred icon sizes forwarded via
+/// [`crate::serialization::Event::ToplevelIconSizes`].
+pub const MAX_TOPLEVEL_ICON_SIZES: usize = 32;
+
+/// Default preferred logical icon sizes advertised by `wprsd` before a
+/// connected `wprsc` reports the host compositor's `xdg_toplevel_icon_manager_v1`
+/// sizes.
+pub const DEFAULT_TOPLEVEL_ICON_SIZES: [u32; 6] = [16, 24, 32, 48, 64, 128];
+
+/// Filters out zero entries, deduplicates while preserving order, and caps
+/// preferred `xdg_toplevel_icon_manager_v1` icon sizes at
+/// [`MAX_TOPLEVEL_ICON_SIZES`].
+pub fn sanitize_toplevel_icon_sizes(sizes: impl IntoIterator<Item = u32>) -> Vec<u32> {
+    let mut out = Vec::new();
+    for size in sizes {
+        if size == 0 || size > i32::MAX as u32 {
+            continue;
+        }
+        if out.len() >= MAX_TOPLEVEL_ICON_SIZES {
+            break;
+        }
+        if !out.contains(&size) {
+            out.push(size);
+        }
+    }
+    out
+}
+
+/// Tightly packed square pixel buffer for an `xdg_toplevel_icon_v1` icon.
+#[derive(Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct ToplevelIconBuffer {
+    pub size: u32,
+    pub scale: u32,
+    pub format: BufferFormat,
+    pub data: Vec<u8>,
+}
+
+impl ToplevelIconBuffer {
+    /// Validates `1 <= size <= MAX_TOPLEVEL_ICON_DIM`, `scale >= 1`,
+    /// `size % scale == 0`, and packed byte length `size * size * 4`.
+    pub fn validate(&self) -> Result<()> {
+        if self.size == 0 || self.size > MAX_TOPLEVEL_ICON_DIM {
+            bail!(
+                "Invalid toplevel icon dimension {}: expected 1..={MAX_TOPLEVEL_ICON_DIM}.",
+                self.size
+            );
+        }
+        if self.scale == 0 {
+            bail!("Invalid toplevel icon scale 0: expected >= 1.");
+        }
+        if !self.size.is_multiple_of(self.scale) {
+            bail!(
+                "Invalid toplevel icon dimension {} not divisible by scale {}.",
+                self.size,
+                self.scale
+            );
+        }
+        let expected_len = (self.size as usize) * (self.size as usize) * 4;
+        if self.data.len() != expected_len {
+            bail!(
+                "Invalid toplevel icon byte length {}: expected {expected_len} for {}x{}.",
+                self.data.len(),
+                self.size,
+                self.size
+            );
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for ToplevelIconBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToplevelIconBuffer")
+            .field("size", &self.size)
+            .field("scale", &self.scale)
+            .field("format", &self.format)
+            .field("data_len", &self.data.len())
+            .finish()
+    }
+}
+
+/// Window icon name and packed pixel buffers for `xdg_toplevel_icon_v1`.
+#[derive(Debug, Default, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct ToplevelIcon {
+    pub name: Option<String>,
+    pub buffers: Vec<ToplevelIconBuffer>,
+}
+
+impl ToplevelIcon {
+    /// Returns `true` when neither an icon name nor any pixel buffer is set.
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none() && self.buffers.is_empty()
+    }
+
+    /// Validates the buffer count cap and every contained [`ToplevelIconBuffer`].
+    pub fn validate(&self) -> Result<()> {
+        if self.buffers.len() > MAX_TOPLEVEL_ICON_BUFFERS {
+            bail!(
+                "Toplevel icon buffer count {} exceeds limit {MAX_TOPLEVEL_ICON_BUFFERS}.",
+                self.buffers.len()
+            );
+        }
+        for buffer in &self.buffers {
+            buffer.validate().location(loc!())?;
+        }
+        Ok(())
+    }
+}
+
+/// Incremental update for an `xdg_toplevel`'s `xdg_toplevel_icon_v1` state.
+///
+/// Kept as [`Self::Unchanged`] on ordinary per-frame commits so icon pixel
+/// buffers are neither cloned nor resent when unchanged, and populated only
+/// when the icon changes or on initial/reconnect toplevel sync.
+#[derive(Debug, Default, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum ToplevelIconUpdate {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(ToplevelIcon),
+}
+
 // TODO: consider splitting SurfaceState, this only really makes sense for the
 // surface state we're sending, not the one we're storing.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, EnumAsInner, Archive, Deserialize, Serialize)]

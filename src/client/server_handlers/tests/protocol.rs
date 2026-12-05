@@ -1079,3 +1079,171 @@ fn test_wprsc_single_pixel_shm_fallback_when_host_lacks_global() {
         y: 0,
     }));
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_toplevel_icon_sizes_apply_diff_skip_replace_clear_and_noop() {
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::wayland::ToplevelIcon;
+    use crate::serialization::wayland::ToplevelIconBuffer;
+    use crate::serialization::wayland::ToplevelIconUpdate;
+
+    let (mut h, initial_sizes) =
+        ClientDndHarness::new_with_toplevel_icon(Some(vec![24, 48, 24, 0]));
+    assert_eq!(initial_sizes, Some(vec![24, 48]));
+
+    let client_id = ClientId(1);
+    let sid = WlSurfaceId(700);
+    let icon1 = ToplevelIcon {
+        name: Some("org.example.app".to_string()),
+        buffers: vec![
+            ToplevelIconBuffer {
+                size: 4,
+                scale: 1,
+                format: BufferFormat::Argb8888,
+                data: (0..64u8).collect(),
+            },
+            ToplevelIconBuffer {
+                size: 8,
+                scale: 2,
+                format: BufferFormat::Xrgb8888,
+                data: (0..=255u8).rev().collect(),
+            },
+        ],
+    };
+
+    // 1. Initial toplevel commit sets icon1 with exact name + pixel bytes.
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                sid,
+                Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+                    icon: ToplevelIconUpdate::Set(icon1.clone()),
+                    ..Default::default()
+                })),
+            )),
+        })));
+    h.sync();
+
+    let proto_id = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&sid)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(h.host.toplevel_icon_created, 1);
+    assert_eq!(h.host.toplevel_icon_destroyed, 0);
+    assert_eq!(
+        h.host.toplevel_icon_sets,
+        vec![(proto_id, Some(icon1.clone()))]
+    );
+
+    // 2. Re-sending identical icon is diff-skipped.
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                sid,
+                Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+                    icon: ToplevelIconUpdate::Set(icon1),
+                    ..Default::default()
+                })),
+            )),
+        })));
+    h.sync();
+    assert_eq!(h.host.toplevel_icon_created, 1);
+    assert_eq!(h.host.toplevel_icon_sets.len(), 1);
+
+    // 3. Replacing with a name-only icon destroys icon1 before its wl_buffers.
+    let icon2 = ToplevelIcon {
+        name: Some("org.example.second".to_string()),
+        buffers: Vec::new(),
+    };
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                sid,
+                Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+                    icon: ToplevelIconUpdate::Set(icon2.clone()),
+                    ..Default::default()
+                })),
+            )),
+        })));
+    h.sync();
+    assert_eq!(h.host.toplevel_icon_created, 2);
+    assert_eq!(h.host.toplevel_icon_destroyed, 1);
+    assert_eq!(h.host.toplevel_icon_buffer_destroyed_before_icon, 0);
+    assert_eq!(
+        h.host.toplevel_icon_sets.last(),
+        Some(&(proto_id, Some(icon2)))
+    );
+
+    // 4. Clearing destroys icon2 and sends `set_icon(None)`.
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                sid,
+                Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+                    icon: ToplevelIconUpdate::Clear,
+                    ..Default::default()
+                })),
+            )),
+        })));
+    h.sync();
+    assert_eq!(h.host.toplevel_icon_destroyed, 2);
+    assert_eq!(h.host.toplevel_icon_sets.last(), Some(&(proto_id, None)));
+
+    // 5. Dropping `WprsClientState` destroys the icon manager cleanly.
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    assert_eq!(host.toplevel_icon_manager_destroyed, 1);
+    assert_eq!(host.toplevel_icon_buffer_destroyed_before_icon, 0);
+
+    // 6. Host omitting `xdg_toplevel_icon_manager_v1` is a clean no-op.
+    let (mut h_noop, noop_sizes) = ClientDndHarness::new_with_toplevel_icon(None);
+    assert_eq!(noop_sizes, None);
+    h_noop
+        .client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: WlSurfaceId(701),
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                WlSurfaceId(701),
+                Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+                    icon: ToplevelIconUpdate::Set(ToplevelIcon {
+                        name: Some("org.example.noop".to_string()),
+                        buffers: Vec::new(),
+                    }),
+                    ..Default::default()
+                })),
+            )),
+        })));
+    h_noop.sync();
+    assert_eq!(h_noop.host.toplevel_icon_created, 0);
+    assert!(h_noop.host.toplevel_icon_sets.is_empty());
+}
