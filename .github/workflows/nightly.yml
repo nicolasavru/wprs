@@ -2,10 +2,20 @@ name: nightly
 on:
   schedule:
     - cron: '04 05 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Without this, tracy-client won't build because the github runners don't have
+  # TSCs. We don't care since we're not actually testing tracy functionality but
+  # we still want to test with --all-features.
+  TRACY_NO_INVARIANT_CHECK: 1
 
 jobs:
   deny:
-    name: cargo deny --all-features check
+    name: cargo deny --locked --all-features check
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
@@ -13,7 +23,56 @@ jobs:
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
         with:
           bins: cargo-deny
-      - run: cargo deny --all-features check
+      - run: cargo deny --locked --all-features check
+
+  tsan:
+    name: ThreadSanitizer (--lib)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+        with:
+          components: rust-src
+          channel: nightly
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm llvm
+      # `-Z build-std` instruments `std::sync` primitives to avoid false
+      # positives; `--cfg=rustix_use_libc` routes rustix `mmap`/`munmap`/socket
+      # syscalls through libc so TSan interceptors observe mapping reuse;
+      # `build.rs` compiles both C shims with `-fsanitize=thread`; `--skip
+      # sigbus` skips the 7 intentional SIGBUS `mmap(MAP_FIXED)` nullification
+      # tests whose page replacement TSan models as a racing write.
+      - name: ThreadSanitizer (--lib)
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v3 -Z sanitizer=thread --cfg=rustix_use_libc"
+          TSAN_OPTIONS: "symbolize=1"
+        run: cargo +nightly test --locked -Z build-std --target x86_64-unknown-linux-gnu --lib -- --skip sigbus
+
+  release-lto:
+    name: Release tests & release-lto build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme
+      - run: cargo test --locked --release --all-features
+      - run: cargo build --locked --profile release-lto
+
+  test-nightly:
+    name: cargo +nightly test --locked --all-features
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+        with:
+          channel: nightly
+      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme
+      # Skip trybuild stderr snapshot test (`compile_fail`), whose exact
+      # diagnostic ordering is pinned to rust-toolchain.toml and covered by
+      # presubmit and release-lto.
+      - run: cargo +nightly test --locked --all-features -- --skip compile_fail
 
   postsubmit:
     uses: ./.github/workflows/presubmit.yml

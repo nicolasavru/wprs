@@ -19,6 +19,74 @@ use std::path::PathBuf;
 use merkle_hash::Algorithm;
 use merkle_hash::MerkleTree;
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ShimSanitizer {
+    None,
+    AddressAndUndefined,
+    Thread,
+}
+
+fn detect_shim_sanitizer() -> ShimSanitizer {
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    let encoded = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    let flags: Vec<&str> = encoded.split('\x1f').collect();
+    let mut has_address = false;
+    let mut has_thread = false;
+    let mut i = 0;
+    while i < flags.len() {
+        let rest = if let Some(rest) = flags[i].strip_prefix("-Zsanitizer=") {
+            Some(rest)
+        } else if flags[i] == "-Z"
+            && let Some(next) = flags.get(i + 1)
+            && let Some(rest) = next.strip_prefix("sanitizer=")
+        {
+            i += 1;
+            Some(rest)
+        } else {
+            None
+        };
+        if let Some(sanitizers) = rest {
+            for san in sanitizers.split(',') {
+                match san {
+                    "address" => has_address = true,
+                    "thread" => has_thread = true,
+                    _ => {},
+                }
+            }
+        }
+        i += 1;
+    }
+    if has_address {
+        ShimSanitizer::AddressAndUndefined
+    } else if has_thread {
+        ShimSanitizer::Thread
+    } else {
+        ShimSanitizer::None
+    }
+}
+
+fn apply_shim_sanitizer(build: &mut cc::Build, sanitizer: ShimSanitizer) {
+    match sanitizer {
+        ShimSanitizer::None => {},
+        ShimSanitizer::AddressAndUndefined => {
+            build
+                .flag("-fsanitize=address,undefined")
+                .flag("-fno-sanitize-recover=all")
+                .flag("-fno-omit-frame-pointer");
+            if build.get_compiler().is_like_clang() {
+                // Avoid false positives when calling uninstrumented libjpeg /
+                // SVT-AV1 C function pointers under Clang's `-fsanitize=function`.
+                build.flag("-fno-sanitize=function");
+            }
+        },
+        ShimSanitizer::Thread => {
+            build
+                .flag("-fsanitize=thread")
+                .flag("-fno-omit-frame-pointer");
+        },
+    }
+}
+
 fn link_svt_av1_deps() {
     println!("cargo:rustc-link-lib=static=SvtAv1Enc");
     if env::var("CARGO_CFG_TARGET_FAMILY").as_deref() == Ok("unix") {
@@ -26,7 +94,7 @@ fn link_svt_av1_deps() {
     }
 }
 
-fn build_svt_av1() -> Result<(), Box<dyn Error>> {
+fn build_svt_av1(sanitizer: ShimSanitizer) -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=src/svt_av1_shim.c");
     println!("cargo:rerun-if-env-changed=SVT_AV1_SOURCE");
     println!("cargo:rerun-if-env-changed=SVT_AV1_LIB_DIR");
@@ -50,6 +118,7 @@ fn build_svt_av1() -> Result<(), Box<dyn Error>> {
         .warnings(true)
         .extra_warnings(true)
         .warnings_into_errors(true);
+    apply_shim_sanitizer(&mut shim, sanitizer);
     shim.compile("wprs_svt_av1_shim");
 
     if env::var("SVT_AV1_SOURCE").as_deref() == Ok("explicit") {
@@ -114,6 +183,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
+    let sanitizer = detect_shim_sanitizer();
+
     let mut cc_build = cc::Build::new();
     cc_build
         .file("src/jpeg_dqt_shim.c")
@@ -123,9 +194,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     for dir in &turbojpeg_includes {
         cc_build.include(dir);
     }
+    apply_shim_sanitizer(&mut cc_build, sanitizer);
     cc_build.compile("wprs_jpeg_dqt_shim");
 
-    build_svt_av1()?;
+    build_svt_av1(sanitizer)?;
 
     Ok(())
 }

@@ -810,7 +810,7 @@ impl ShadowBuffer {
     }
 
     /// Compresses raw pixel storage in place with parallel chunked Zstd L1
-    /// while keeping [`ShadowQuadHashes`] intact.
+    /// while keeping `ShadowQuadHashes` intact.
     ///
     /// Returns `true` if raw pixels were replaced with compressed storage, or
     /// `false` if the buffer was already compressed, smaller than
@@ -867,7 +867,7 @@ impl ShadowBuffer {
     }
 
     /// Ensures pixel storage is decompressed in place, preserving
-    /// [`ShadowQuadHashes`], and returns the raw pixel slice.
+    /// `ShadowQuadHashes`, and returns the raw pixel slice.
     #[inline]
     pub fn ensure_raw(&mut self, compressor: &mut ShardingCompressor) -> &[u8] {
         if self.is_compressed() {

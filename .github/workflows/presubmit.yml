@@ -1,6 +1,13 @@
 name: presubmit
 on: [push, pull_request, workflow_call, workflow_dispatch]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # Without this, tracy-client won't build because the github runners don't have
   # TSCs. We don't care since we're not actually testing tracy functionality but
@@ -9,14 +16,31 @@ env:
 
 jobs:
   test:
-    name: cargo test --all-features
+    name: cargo test --locked --all-features
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
       - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme
-      - run: cargo test --all-features
+      - run: cargo test --locked --all-features
+
+  test-x86-simd:
+    name: cargo test x86 SIMD tiers
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
+      # `--no-default-features` disables `default = ["rav1d-asm"]` (rav1d's
+      # NASM/ARM64 assembly kernels, which are unrelated to `src/filtering/`
+      # x86 SIMD tier checks and still covered by `test`, `test-aarch64`,
+      # default `cranky`, `cranky-aarch64`, and the static AVX-512 step below).
+      # Skipping `rav1d-asm` avoids redundant `nasm` builds per RUSTFLAGS
+      # fingerprint and avoids `nasm-rs 0.3.2`'s parallel error-swallowing bug.
+      # If pure-Rust features are later added to `default` in Cargo.toml,
+      # explicitly pass `--features ...` here (and in `miri` / `cranky-simd-x86`).
       - name: Test x86 SIMD tiers & runtime dispatch
         run: |
           for flags in \
@@ -25,47 +49,98 @@ jobs:
             "-C target-cpu=x86-64-v2" \
             "-C target-cpu=x86-64-v2 -C target-feature=+avx"; do
             echo "=== Testing RUSTFLAGS=$flags ==="
-            PROPTEST_CASES=16 RUSTFLAGS="$flags" cargo test --lib filtering
+            PROPTEST_CASES=16 RUSTFLAGS="$flags" cargo test --locked --no-default-features --lib filtering
           done
       - name: Compile-check static AVX-512 x86 SIMD backend
-        run: RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vbmi" cargo test --target x86_64-unknown-linux-gnu --all-features --no-run
+        run: RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vbmi" cargo test --locked --target x86_64-unknown-linux-gnu --all-features --no-run
 
   asm-invariants:
-    name: cargo test --release --test asm_invariants
+    name: cargo test --locked --release --test asm_invariants
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
       - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm binutils
-      - run: cargo test --release --test asm_invariants
+      - run: cargo test --locked --release --test asm_invariants
 
-  miri:
-    name: Miri --lib (Stacked Borrows)
+  asan-ubsan:
+    name: ASan + UBSan (--lib & e2e)
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
         with:
-          components: miri
           channel: nightly
-      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
-      - run: cargo +nightly miri test --lib
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme llvm
+      # build.rs detects `-Z sanitizer=address` in CARGO_ENCODED_RUSTFLAGS and
+      # compiles src/jpeg_dqt_shim.c and src/svt_av1_shim.c with
+      # `-fsanitize=address,undefined -fno-sanitize-recover=all`.
+      # `--cfg=rustix_use_libc` routes rustix syscalls through libc so ASan
+      # syscall interceptors check buffer bounds.
+      # Full `--lib` and `--test e2e` disable LSan because upstream
+      # `wayland-backend`'s Rust backend retains indirect Arc cycles on test
+      # display/queue teardown (zero direct leaks in wprs); the second step
+      # runs LeakSanitizer on all non-Wayland-backend unit tests and C shims.
+      - name: ASan + UBSan (--lib & e2e)
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v3 -Z sanitizer=address --cfg=rustix_use_libc"
+          ASAN_OPTIONS: "detect_leaks=0:allow_user_segv_handler=1:symbolize=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          cargo +nightly test --locked --target x86_64-unknown-linux-gnu --lib
+          cargo +nightly test --locked --target x86_64-unknown-linux-gnu --test e2e -- --test-threads=4
+      - name: LSan (non-Wayland-backend unit tests & C shims)
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v3 -Z sanitizer=address --cfg=rustix_use_libc"
+          ASAN_OPTIONS: "detect_leaks=1:symbolize=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          cargo +nightly test --locked --target x86_64-unknown-linux-gnu --lib -- \
+            --skip server:: \
+            --skip client:: \
+            --skip xwayland_xdg_shell:: \
+            --skip compositor_utils::tests::sigbus_tests::
+          cargo +nightly test --locked --target x86_64-unknown-linux-gnu --lib -- \
+            server::tests:: \
+            server::link_estimator:: \
+            server::encode_worker::
 
-  miri-tree-borrows:
-    name: Miri --lib Tree Borrows (${{ matrix.shard }})
-    runs-on: ubuntu-22.04
-    timeout-minutes: 25
+  miri:
+    name: Miri (${{ matrix.cfg.label }}, ${{ matrix.shard.name }})
+    runs-on: ${{ matrix.cfg.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - shard: core
+        cfg:
+          - label: x86_64-baseline
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            features: ""
+          - label: x86_64-ssse3-aes
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            features: "-C target-feature=+ssse3,+sse4.1,+aes"
+          - label: x86_64-avx2-aes
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            features: "-C target-feature=+avx2,+aes"
+          - label: x86_64-avx512-vaes
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            features: "-C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+vaes"
+          - label: aarch64-neon-aes
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            features: "-C target-feature=+neon,+aes"
+        shard:
+          - name: core
             args: "--lib -- --skip filtering::"
-          - shard: filtering-modules
+          - name: filtering-modules
             args: "--lib filtering:: -- --skip filtering::tests::"
-          - shard: filtering-tests
+          - name: filtering-tests
             args: "--lib filtering::tests::"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -73,87 +148,33 @@ jobs:
         with:
           components: miri
           channel: nightly
-      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
-      - name: "Miri --lib Tree Borrows"
+      # `--no-default-features` disables `default = ["rav1d-asm"]` (rav1d's
+      # NASM/ARM64 assembly kernels cannot execute under Miri, and skipping
+      # them avoids redundant `nasm` builds and `nasm-rs 0.3.2`'s parallel
+      # error-swallowing bug; `rav1d-asm` remains covered by `test`,
+      # `test-aarch64`, `cranky`, `cranky-aarch64`, and static AVX-512).
+      # On x86_64 we still install `nasm` for `turbojpeg-sys`'s `require-simd`
+      # build script. If pure-Rust features are later added to `default` in
+      # Cargo.toml, explicitly enable them with `--features ...` here.
+      - name: Install system dependencies
         run: |
-          MIRIFLAGS="-Zmiri-tree-borrows" RUSTFLAGS="--cfg miri_tree_borrows" cargo +nightly miri test ${{ matrix.args }}
-
-  miri-simd-x86:
-    name: Miri x86 SIMD (${{ matrix.label }}, ${{ matrix.model }})
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: ssse3-sse4.1-aes
-            features: "+ssse3,+sse4.1,+aes"
-            model: stacked-borrows
-            miriflags: ""
-            extra_rustflags: ""
-          - label: ssse3-sse4.1-aes
-            features: "+ssse3,+sse4.1,+aes"
-            model: tree-borrows
-            miriflags: "-Zmiri-tree-borrows"
-            extra_rustflags: " --cfg miri_tree_borrows"
-          - label: avx2-aes
-            features: "+avx2,+aes"
-            model: stacked-borrows
-            miriflags: ""
-            extra_rustflags: ""
-          - label: avx2-aes
-            features: "+avx2,+aes"
-            model: tree-borrows
-            miriflags: "-Zmiri-tree-borrows"
-            extra_rustflags: " --cfg miri_tree_borrows"
-          - label: avx512-vbmi-vaes
-            features: "+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+vaes"
-            model: stacked-borrows
-            miriflags: ""
-            extra_rustflags: ""
-          - label: avx512-vbmi-vaes
-            features: "+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+vaes"
-            model: tree-borrows
-            miriflags: "-Zmiri-tree-borrows"
-            extra_rustflags: " --cfg miri_tree_borrows"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
-        with:
-          components: miri
-          channel: nightly
-      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
-      - name: "Miri filtering:: (${{ matrix.label }}, ${{ matrix.model }})"
-        run: |
-          MIRIFLAGS="${{ matrix.miriflags }}" RUSTFLAGS="-C target-feature=${{ matrix.features }}${{ matrix.extra_rustflags }}" cargo +nightly miri test --target x86_64-unknown-linux-gnu --lib filtering:: -- --skip filtering::tile_cache::tests::
-
-  miri-aarch64:
-    name: Miri AArch64 NEON+AES (${{ matrix.model }})
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - model: stacked-borrows
-            miriflags: ""
-            extra_rustflags: ""
-          - model: tree-borrows
-            miriflags: "-Zmiri-tree-borrows"
-            extra_rustflags: " --cfg miri_tree_borrows"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
-        with:
-          components: miri
-          channel: nightly
-      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake
-      - name: "Miri filtering:: NEON+AES (${{ matrix.model }})"
-        run: |
-          MIRIFLAGS="${{ matrix.miriflags }}" RUSTFLAGS="-C target-feature=+neon,+aes${{ matrix.extra_rustflags }}" cargo +nightly miri test --target aarch64-unknown-linux-gnu --lib filtering:: -- --skip filtering::tile_cache::tests::
+          if [ "${{ matrix.cfg.target }}" = "x86_64-unknown-linux-gnu" ]; then
+            sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
+          else
+            sudo apt-get install libwayland-dev libxkbcommon-dev cmake
+          fi
+      - name: "Miri Stacked Borrows (${{ matrix.cfg.label }}, ${{ matrix.shard.name }})"
+        env:
+          RUSTFLAGS: "${{ matrix.cfg.features }}"
+        run: cargo +nightly miri test --locked --no-default-features --target ${{ matrix.cfg.target }} ${{ matrix.shard.args }}
+      - name: "Miri Tree Borrows (${{ matrix.cfg.label }}, ${{ matrix.shard.name }})"
+        env:
+          MIRIFLAGS: "-Zmiri-tree-borrows"
+          RUSTFLAGS: "${{ matrix.cfg.features }} --cfg miri_tree_borrows"
+        run: cargo +nightly miri test --locked --no-default-features --target ${{ matrix.cfg.target }} ${{ matrix.shard.args }}
 
   rustfmt:
-    name: cargo +nightly fmt -- --check
+    name: cargo +nightly fmt --all -- --check
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
@@ -162,7 +183,7 @@ jobs:
         with:
           components: rustfmt
           channel: nightly
-      - run: cargo +nightly fmt -- --check
+      - run: cargo +nightly fmt --all -- --check
 
   cranky:
     name: cargo +nightly cranky --all-targets -- -D warnings
@@ -176,7 +197,25 @@ jobs:
           bins: cargo-cranky@0.3.0
           channel: nightly
       - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
-      - run: cargo +nightly cranky --all-targets -- -D warnings
+      - run: cargo +nightly cranky --locked --all-targets -- -D warnings
+      - run: cargo +nightly cranky --locked --all-targets --all-features -- -D warnings
+
+  cranky-simd-x86:
+    name: cargo +nightly cranky x86 SIMD tiers
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+        with:
+          components: clippy
+          bins: cargo-cranky@0.3.0
+          channel: nightly
+      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
+      # Skip `default = ["rav1d-asm"]` in the per-tier RUSTFLAGS loop to avoid
+      # redundant `nasm` rebuilds and `nasm-rs 0.3.2`'s parallel bug (`rav1d-asm`
+      # is already linted by `cranky`, `cranky-stable`, and `cranky-aarch64`;
+      # pass `--features ...` if pure-Rust features are later added to `default`).
       - name: Lint non-default x86 SIMD backends
         run: |
           for flags in \
@@ -185,20 +224,36 @@ jobs:
             "-C target-cpu=x86-64-v2" \
             "-C target-cpu=x86-64-v2 -C target-feature=+avx"; do
             echo "=== Linting RUSTFLAGS=$flags ==="
-            RUSTFLAGS="$flags" cargo +nightly cranky --all-targets -- -D warnings
+            RUSTFLAGS="$flags" cargo +nightly cranky --locked --no-default-features --all-targets -- -D warnings
           done
           echo "=== Linting AVX-512 (target-only so host build scripts stay portable) ==="
-          RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vbmi" cargo +nightly cranky --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+          RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vbmi" cargo +nightly cranky --locked --no-default-features --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+
+  cranky-stable:
+    name: cargo cranky & doc (stable)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+        with:
+          components: clippy
+          bins: cargo-cranky@0.3.0
+      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
+      - run: cargo cranky --locked --all-targets -- -D warnings
+      - run: cargo cranky --locked --all-targets --all-features -- -D warnings
+      - name: cargo doc --locked --no-deps --all-features
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
 
   test-aarch64:
-    name: cargo test --all-features (aarch64)
+    name: cargo test --locked --all-features (aarch64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
       - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake dmz-cursor-theme
-      - run: cargo test --all-features
+      - run: cargo test --locked --all-features
 
   cranky-aarch64:
     name: cargo +nightly cranky --all-targets -- -D warnings (aarch64)
@@ -212,10 +267,11 @@ jobs:
           bins: cargo-cranky@0.3.0
           channel: nightly
       - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake
-      - run: cargo +nightly cranky --all-targets -- -D warnings
+      - run: cargo +nightly cranky --locked --all-targets -- -D warnings
+      - run: cargo +nightly cranky --locked --all-targets --all-features -- -D warnings
 
   deny:
-    name: cargo deny --all-features check licenses
+    name: cargo deny --locked --all-features check licenses bans sources
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
@@ -223,4 +279,4 @@ jobs:
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
         with:
           bins: cargo-deny
-      - run: cargo deny --all-features check licenses
+      - run: cargo deny --locked --all-features check licenses bans sources

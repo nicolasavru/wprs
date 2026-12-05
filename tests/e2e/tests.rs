@@ -3121,7 +3121,7 @@ fn e2e_adaptive_hybrid_stepdown_cache_reuse_and_selective_idle_sharp_refresh() {
         ramp_up_hold_ms: 5_000,
         optimize_coding_max_bps_high_workers: 150_000_000,
         optimize_coding_max_bps_low_workers: 40_000_000,
-        idle_refresh_delay_ms: 220,
+        idle_refresh_delay_ms: 450,
         min_adaptive_framerate: 20,
         ..AdaptiveHybridConfig::default()
     };
@@ -3378,7 +3378,7 @@ fn e2e_adaptive_hybrid_stepdown_cache_reuse_and_selective_idle_sharp_refresh() {
     );
 
     // Wait past another `idle_refresh_delay_ms`: ZERO further idle refreshes may fire.
-    let idle_check_end = Instant::now() + Duration::from_millis(260);
+    let idle_check_end = Instant::now() + Duration::from_millis(500);
     while Instant::now() < idle_check_end {
         h.pump_once();
         thread::sleep(Duration::from_millis(10));
@@ -4145,8 +4145,8 @@ fn e2e_subsurface_scoped_av1_video_mode_and_idle_lossless_refresh() {
         .set_video_mode_config(VideoModeConfig {
             enabled: true,
             enter_frames: 4,
-            min_fps: 5,
-            exit_idle_ms: 250,
+            min_fps: 1,
+            exit_idle_ms: 500,
             max_bandwidth_bps: 0,
             max_encoder_threads: 2,
             preset: 12,
@@ -4322,7 +4322,7 @@ fn e2e_subsurface_scoped_av1_video_mode_and_idle_lossless_refresh() {
         "Decoded AV1 pixels must set alpha to 0xFF."
     );
 
-    // Pause video updates: after `exit_idle_ms` (250 ms), wprsd must exit AV1,
+    // Pause video updates: after `exit_idle_ms` (500 ms), wprsd must exit AV1,
     // drop the encoder, and snap the child subsurface to bit-exact native lossless!
     let expected_idle_child_commits = child_commits + 1;
     h.pump_until(

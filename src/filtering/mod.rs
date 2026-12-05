@@ -44,6 +44,15 @@
 //!   below the compile-time target baseline, and folding away runtime dispatch
 //!   completely when compiled statically with AVX-512)
 //! - `neon`: AArch64 NEON structure load/store (`vld4q`/`vst3q`, `vld3q`/`vst4q`)
+//!
+//! [`TilePayload::Leaf`]: crate::serialization::framing::TilePayload::Leaf
+//! [`TilePayload::Split`]: crate::serialization::framing::TilePayload::Split
+//! [`CompressionMode::Hybrid`]: crate::serialization::framing::CompressionMode::Hybrid
+//! [`SubTile`]: crate::serialization::framing::SubTile
+//! [`LeafPayload::Solid`]: crate::serialization::framing::LeafPayload::Solid
+//! [`LeafPayload::Palette`]: crate::serialization::framing::LeafPayload::Palette
+//! [`LeafPayload::AosZstd`]: crate::serialization::framing::LeafPayload::AosZstd
+//! [`LeafPayload::Jpeg`]: crate::serialization::framing::LeafPayload::Jpeg
 
 mod arch;
 mod decode;

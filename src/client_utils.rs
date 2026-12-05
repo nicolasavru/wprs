@@ -41,7 +41,7 @@ pub(crate) struct SeatObject<P, D = (), T = ()> {
 }
 
 /// Accumulated buffer-space surface damage. `Full` stays sticky until
-/// [`Self::apply_and_clear`], and `Rects` promotes to `Full` once its length
+/// `Self::apply_and_clear`, and `Rects` promotes to `Full` once its length
 /// reaches [`constants::SENT_DAMAGE_LIMIT`].
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub enum FrameDamage {
