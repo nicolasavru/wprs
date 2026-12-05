@@ -36,11 +36,11 @@ jobs:
       # `--no-default-features` disables `default = ["rav1d-asm"]` (rav1d's
       # NASM/ARM64 assembly kernels, which are unrelated to `src/filtering/`
       # x86 SIMD tier checks and still covered by `test`, `test-aarch64`,
-      # default `cranky`, `cranky-aarch64`, and the static AVX-512 step below).
+      # default `clippy`, `clippy-aarch64`, and the static AVX-512 step below).
       # Skipping `rav1d-asm` avoids redundant `nasm` builds per RUSTFLAGS
       # fingerprint and avoids `nasm-rs 0.3.2`'s parallel error-swallowing bug.
       # If pure-Rust features are later added to `default` in Cargo.toml,
-      # explicitly pass `--features ...` here (and in `miri` / `cranky-simd-x86`).
+      # explicitly pass `--features ...` here (and in `miri` / `clippy-simd-x86`).
       - name: Test x86 SIMD tiers & runtime dispatch
         run: |
           for flags in \
@@ -152,7 +152,7 @@ jobs:
       # NASM/ARM64 assembly kernels cannot execute under Miri, and skipping
       # them avoids redundant `nasm` builds and `nasm-rs 0.3.2`'s parallel
       # error-swallowing bug; `rav1d-asm` remains covered by `test`,
-      # `test-aarch64`, `cranky`, `cranky-aarch64`, and static AVX-512).
+      # `test-aarch64`, `clippy`, `clippy-aarch64`, and static AVX-512).
       # On x86_64 we still install `nasm` for `turbojpeg-sys`'s `require-simd`
       # build script. If pure-Rust features are later added to `default` in
       # Cargo.toml, explicitly enable them with `--features ...` here.
@@ -185,8 +185,8 @@ jobs:
           channel: nightly
       - run: cargo +nightly fmt --all -- --check
 
-  cranky:
-    name: cargo +nightly cranky --all-targets -- -D warnings
+  clippy:
+    name: cargo +nightly clippy --all-targets -- -D warnings
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
@@ -194,14 +194,13 @@ jobs:
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
         with:
           components: clippy
-          bins: cargo-cranky@0.3.0
           channel: nightly
       - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
-      - run: cargo +nightly cranky --locked --all-targets -- -D warnings
-      - run: cargo +nightly cranky --locked --all-targets --all-features -- -D warnings
+      - run: cargo +nightly clippy --locked --all-targets -- -D warnings
+      - run: cargo +nightly clippy --locked --all-targets --all-features -- -D warnings
 
-  cranky-simd-x86:
-    name: cargo +nightly cranky x86 SIMD tiers
+  clippy-simd-x86:
+    name: cargo +nightly clippy x86 SIMD tiers
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -209,12 +208,11 @@ jobs:
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
         with:
           components: clippy
-          bins: cargo-cranky@0.3.0
           channel: nightly
       - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
       # Skip `default = ["rav1d-asm"]` in the per-tier RUSTFLAGS loop to avoid
       # redundant `nasm` rebuilds and `nasm-rs 0.3.2`'s parallel bug (`rav1d-asm`
-      # is already linted by `cranky`, `cranky-stable`, and `cranky-aarch64`;
+      # is already linted by `clippy`, `clippy-stable`, and `clippy-aarch64`;
       # pass `--features ...` if pure-Rust features are later added to `default`).
       - name: Lint non-default x86 SIMD backends
         run: |
@@ -224,13 +222,13 @@ jobs:
             "-C target-cpu=x86-64-v2" \
             "-C target-cpu=x86-64-v2 -C target-feature=+avx"; do
             echo "=== Linting RUSTFLAGS=$flags ==="
-            RUSTFLAGS="$flags" cargo +nightly cranky --locked --no-default-features --all-targets -- -D warnings
+            RUSTFLAGS="$flags" cargo +nightly clippy --locked --no-default-features --all-targets -- -D warnings
           done
           echo "=== Linting AVX-512 (target-only so host build scripts stay portable) ==="
-          RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vbmi" cargo +nightly cranky --locked --no-default-features --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+          RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vbmi" cargo +nightly clippy --locked --no-default-features --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 
-  cranky-stable:
-    name: cargo cranky & doc (stable)
+  clippy-stable:
+    name: cargo clippy & doc (stable)
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
@@ -238,10 +236,9 @@ jobs:
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
         with:
           components: clippy
-          bins: cargo-cranky@0.3.0
       - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
-      - run: cargo cranky --locked --all-targets -- -D warnings
-      - run: cargo cranky --locked --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: cargo doc --locked --no-deps --all-features
         run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
 
@@ -255,8 +252,8 @@ jobs:
       - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake dmz-cursor-theme
       - run: cargo test --locked --all-features
 
-  cranky-aarch64:
-    name: cargo +nightly cranky --all-targets -- -D warnings (aarch64)
+  clippy-aarch64:
+    name: cargo +nightly clippy --all-targets -- -D warnings (aarch64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
@@ -264,11 +261,10 @@ jobs:
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
         with:
           components: clippy
-          bins: cargo-cranky@0.3.0
           channel: nightly
       - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake
-      - run: cargo +nightly cranky --locked --all-targets -- -D warnings
-      - run: cargo +nightly cranky --locked --all-targets --all-features -- -D warnings
+      - run: cargo +nightly clippy --locked --all-targets -- -D warnings
+      - run: cargo +nightly clippy --locked --all-targets --all-features -- -D warnings
 
   deny:
     name: cargo deny --locked --all-features check licenses bans sources
