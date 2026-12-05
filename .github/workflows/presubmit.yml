@@ -9,6 +9,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
   # Without this, tracy-client won't build because the github runners don't have
   # TSCs. We don't care since we're not actually testing tracy functionality but
   # we still want to test with --all-features.
@@ -17,30 +19,32 @@ env:
 jobs:
   test:
     name: cargo test --locked --all-features
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
-      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme
       - run: cargo test --locked --all-features
 
   test-x86-simd:
     name: cargo test x86 SIMD tiers
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
-      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
-      # `--no-default-features` disables `default = ["rav1d-asm"]` (rav1d's
-      # NASM/ARM64 assembly kernels, which are unrelated to `src/filtering/`
-      # x86 SIMD tier checks and still covered by `test`, `test-aarch64`,
-      # default `clippy`, `clippy-aarch64`, and the static AVX-512 step below).
-      # Skipping `rav1d-asm` avoids redundant `nasm` builds per RUSTFLAGS
-      # fingerprint and avoids `nasm-rs 0.3.2`'s parallel error-swallowing bug.
-      # If pure-Rust features are later added to `default` in Cargo.toml,
-      # explicitly pass `--features ...` here (and in `miri` / `clippy-simd-x86`).
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
+      # `--no-default-features` disables `default = ["rav1d-asm"]`, avoiding
+      # redundant `nasm` builds across the 4 `RUSTFLAGS` tiers and
+      # `nasm-rs 0.3.2`'s parallel error-swallowing bug (`rav1d-asm` is covered
+      # by `test`, `test-aarch64`, `clippy`, `clippy-aarch64`, and the static
+      # AVX-512 step below; pass `--features ...` if pure-Rust features are
+      # later added to `default` in Cargo.toml).
       - name: Test x86 SIMD tiers & runtime dispatch
         run: |
           for flags in \
@@ -56,23 +60,28 @@ jobs:
 
   asm-invariants:
     name: cargo test --locked --release --test asm_invariants
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
-      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm binutils
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm binutils
       - run: cargo test --locked --release --test asm_invariants
 
   asan-ubsan:
     name: ASan + UBSan (--lib & e2e)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master (2026-11-15)
         with:
-          channel: nightly
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme llvm
       # build.rs detects `-Z sanitizer=address` in CARGO_ENCODED_RUSTFLAGS and
       # compiles src/jpeg_dqt_shim.c and src/svt_av1_shim.c with
@@ -111,28 +120,30 @@ jobs:
     name: Miri (${{ matrix.cfg.label }}, ${{ matrix.shard.name }})
     runs-on: ${{ matrix.cfg.os }}
     timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     strategy:
       fail-fast: false
       matrix:
         cfg:
           - label: x86_64-baseline
-            os: ubuntu-22.04
+            os: ubuntu-26.04
             target: x86_64-unknown-linux-gnu
             features: ""
           - label: x86_64-ssse3-aes
-            os: ubuntu-22.04
+            os: ubuntu-26.04
             target: x86_64-unknown-linux-gnu
             features: "-C target-feature=+ssse3,+sse4.1,+aes"
           - label: x86_64-avx2-aes
-            os: ubuntu-22.04
+            os: ubuntu-26.04
             target: x86_64-unknown-linux-gnu
             features: "-C target-feature=+avx2,+aes"
           - label: x86_64-avx512-vaes
-            os: ubuntu-22.04
+            os: ubuntu-26.04
             target: x86_64-unknown-linux-gnu
             features: "-C target-feature=+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+vaes"
           - label: aarch64-neon-aes
-            os: ubuntu-24.04-arm
+            os: ubuntu-26.04-arm
             target: aarch64-unknown-linux-gnu
             features: "-C target-feature=+neon,+aes"
         shard:
@@ -144,24 +155,30 @@ jobs:
             args: "--lib filtering::tests::"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master (2026-11-15)
         with:
+          toolchain: nightly
           components: miri
-          channel: nightly
-      # `--no-default-features` disables `default = ["rav1d-asm"]` (rav1d's
-      # NASM/ARM64 assembly kernels cannot execute under Miri, and skipping
-      # them avoids redundant `nasm` builds and `nasm-rs 0.3.2`'s parallel
-      # error-swallowing bug; `rav1d-asm` remains covered by `test`,
-      # `test-aarch64`, `clippy`, `clippy-aarch64`, and static AVX-512).
-      # On x86_64 we still install `nasm` for `turbojpeg-sys`'s `require-simd`
-      # build script. If pure-Rust features are later added to `default` in
-      # Cargo.toml, explicitly enable them with `--features ...` here.
+      # All 3 shards per target compile the exact same `--lib` test binary and
+      # differ only in runtime test-filter args; share 1 cache per target (5
+      # total instead of 15) and save only from `core` to stay under GitHub's
+      # 10 GiB repo cache cap and avoid parallel save races.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          shared-key: miri-${{ matrix.cfg.label }}
+          save-if: ${{ matrix.shard.name == 'core' }}
+      # `--no-default-features` disables `default = ["rav1d-asm"]` (assembly
+      # kernels cannot run under Miri, and skipping them avoids redundant
+      # `nasm` builds and `nasm-rs 0.3.2`'s parallel error-swallowing bug;
+      # `nasm` is still needed on x86_64 for `turbojpeg-sys`'s `require-simd`
+      # build script; pass `--features ...` if pure-Rust features are later
+      # added to `default` in Cargo.toml).
       - name: Install system dependencies
         run: |
           if [ "${{ matrix.cfg.target }}" = "x86_64-unknown-linux-gnu" ]; then
-            sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
+            sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
           else
-            sudo apt-get install libwayland-dev libxkbcommon-dev cmake
+            sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake
           fi
       - name: "Miri Stacked Borrows (${{ matrix.cfg.label }}, ${{ matrix.shard.name }})"
         env:
@@ -175,45 +192,54 @@ jobs:
 
   rustfmt:
     name: cargo +nightly fmt --all -- --check
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master (2026-11-15)
         with:
+          toolchain: nightly
           components: rustfmt
-          channel: nightly
       - run: cargo +nightly fmt --all -- --check
 
   clippy:
     name: cargo +nightly clippy --all-targets -- -D warnings
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master (2026-11-15)
         with:
+          toolchain: nightly
           components: clippy
-          channel: nightly
-      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
       - run: cargo +nightly clippy --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --locked --all-targets --all-features -- -D warnings
 
   clippy-simd-x86:
     name: cargo +nightly clippy x86 SIMD tiers
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master (2026-11-15)
         with:
+          toolchain: nightly
           components: clippy
-          channel: nightly
-      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
-      # Skip `default = ["rav1d-asm"]` in the per-tier RUSTFLAGS loop to avoid
-      # redundant `nasm` rebuilds and `nasm-rs 0.3.2`'s parallel bug (`rav1d-asm`
-      # is already linted by `clippy`, `clippy-stable`, and `clippy-aarch64`;
-      # pass `--features ...` if pure-Rust features are later added to `default`).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
+      # Skip `default = ["rav1d-asm"]` in the per-tier `RUSTFLAGS` loop to avoid
+      # redundant `nasm` rebuilds and `nasm-rs 0.3.2`'s parallel error-swallowing
+      # bug (`rav1d-asm` is already linted by `clippy`, `clippy-stable`, and
+      # `clippy-aarch64`; pass `--features ...` if pure-Rust features are later
+      # added to `default` in Cargo.toml).
       - name: Lint non-default x86 SIMD backends
         run: |
           for flags in \
@@ -229,14 +255,16 @@ jobs:
 
   clippy-stable:
     name: cargo clippy & doc (stable)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
-        with:
-          components: clippy
-      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
+      - name: Install toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+          rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: cargo doc --locked --no-deps --all-features
@@ -244,42 +272,49 @@ jobs:
 
   test-aarch64:
     name: cargo test --locked --all-features (aarch64)
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
-      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake dmz-cursor-theme
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake dmz-cursor-theme
       - run: cargo test --locked --all-features
 
   clippy-aarch64:
     name: cargo +nightly clippy --all-targets -- -D warnings (aarch64)
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master (2026-11-15)
         with:
+          toolchain: nightly
           components: clippy
-          channel: nightly
-      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake
       - run: cargo +nightly clippy --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --locked --all-targets --all-features -- -D warnings
 
   deny:
     name: cargo deny --locked --all-features check licenses bans sources
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install --no-self-update
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814  # v2.90.14
         with:
-          bins: cargo-deny
+          tool: cargo-deny
       - run: cargo deny --locked --all-features check licenses bans sources
 
   pyrefly:
     name: pyrefly check
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

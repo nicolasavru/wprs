@@ -74,8 +74,11 @@ fn apply_shim_sanitizer(build: &mut cc::Build, sanitizer: ShimSanitizer) {
                 .flag("-fno-sanitize-recover=all")
                 .flag("-fno-omit-frame-pointer");
             if build.get_compiler().is_like_clang() {
-                // Avoid false positives when calling uninstrumented libjpeg /
-                // SVT-AV1 C function pointers under Clang's `-fsanitize=function`.
+                // `cc` automatically injects `-fsanitize=address` (not UBSan)
+                // into `cmake`-built C dependencies under `-Z sanitizer=address`;
+                // disable Clang's `-fsanitize=function` so indirect calls into
+                // libjpeg / SVT-AV1 without UBSan function-type metadata don't
+                // false-positive.
                 build.flag("-fno-sanitize=function");
             }
         },
