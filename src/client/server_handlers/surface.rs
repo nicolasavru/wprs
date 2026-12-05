@@ -32,6 +32,7 @@ use crate::serialization::Event;
 use crate::serialization::SendType;
 use crate::serialization::wayland;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::SurfaceRequest;
@@ -281,6 +282,10 @@ impl WprsClientState {
                     configure,
                 ))));
         }
+        self.materialize_pointer_constraint_for_surface(ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        });
         Ok(())
     }
 
@@ -291,6 +296,7 @@ impl WprsClientState {
             .log_and_ignore(loc!());
         self.cancel_pointer_gestures_for_surface(client_id, surface_id);
         self.clear_relative_pointer_focus_for_surface(client_id, surface_id);
+        self.remove_pointer_constraints_for_surface(client_id, surface_id);
         self.input.clear_cursor_for_surface(client_id, surface_id);
         self.object_bimap.remove_by_left(&(client_id, surface_id));
         if let Some(client) = self.remote_display.clients.get_mut(&client_id) {

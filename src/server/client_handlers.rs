@@ -93,6 +93,7 @@ use crate::serialization::wayland::KeyInner;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::KeyboardEvent;
 use crate::serialization::wayland::OutputEvent;
+use crate::serialization::wayland::PointerConstraintEvent;
 use crate::serialization::wayland::PointerEvent;
 use crate::serialization::wayland::PointerEventKind;
 use crate::serialization::wayland::PointerGestureEvent;
@@ -1252,6 +1253,7 @@ impl WprsServerState {
         self.toplevel_icon_manager_state.clear_host_icon_sizes();
         self.activation_manager_state
             .complete_all_pending_with_fallback();
+        self.deactivate_all_pointer_constraints();
         let Some(mut session) = self.session.take() else {
             return;
         };
@@ -1394,6 +1396,7 @@ impl WprsServerState {
             match event.kind {
                 PointerEventKind::Enter { serial } => {
                     debug!("pointer entered at {:?}", event.position);
+                    self.deactivate_pointer_constraints_other_than(event.surface_id);
                     if self
                         .session_ref()
                         .active_pointer_gesture
@@ -1421,6 +1424,7 @@ impl WprsServerState {
                 PointerEventKind::Leave { serial } => {
                     debug!("pointer left");
                     self.cancel_active_pointer_gesture();
+                    self.deactivate_pointer_constraint_for_surface(event.surface_id);
                     let pressed_buttons = {
                         let proxy_dnd_active = self.data_device_state.is_proxy_dnd_grab_active();
                         let session = self.session_mut();
@@ -2367,6 +2371,7 @@ impl WprsServerState {
         if let Some(cursor_status) = self.cursor_status.clone() {
             self.send_cursor_status(&cursor_status);
         }
+        self.resync_pointer_constraints();
 
         Ok(())
     }
@@ -2847,6 +2852,7 @@ impl WprsServerState {
             self.clear_host_selections();
             self.activation_manager_state
                 .complete_all_pending_with_fallback();
+            self.deactivate_all_pointer_constraints();
         } else {
             let mut surface_ids: Vec<WlSurfaceId> = self.object_map.keys().copied().collect();
             surface_ids.sort_unstable_by_key(|id| id.0);
@@ -2855,6 +2861,7 @@ impl WprsServerState {
             }
             self.flush_deferred_surfaces();
             self.maybe_schedule_or_run_idle_refresh(Instant::now());
+            self.resync_pointer_constraints();
         }
         Ok(())
     }
@@ -2873,6 +2880,12 @@ impl WprsServerState {
     ) -> Result<()> {
         self.activation_manager_state
             .complete_pending_token(request_id, token);
+        Ok(())
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn handle_pointer_constraint(&mut self, event: PointerConstraintEvent) -> Result<()> {
+        self.handle_pointer_constraint_event(event);
         Ok(())
     }
 
@@ -2918,6 +2931,9 @@ impl WprsServerState {
                 self.handle_pointer_relative_motion(event)
             },
             RecvType::Object(Event::PointerGesture(event)) => self.handle_pointer_gesture(event),
+            RecvType::Object(Event::PointerConstraint(event)) => {
+                self.handle_pointer_constraint(event)
+            },
             RecvType::Object(Event::Output(output_event)) => self.handle_output(output_event),
             RecvType::Object(Event::Selection(selection_event)) => {
                 self.handle_selection_event(selection_event)

@@ -14,6 +14,7 @@
 
 //! Handlers for events from Smithay.
 
+pub(crate) mod pointer_constraints;
 mod seat;
 mod surface;
 #[cfg(test)]
@@ -22,6 +23,7 @@ pub(crate) mod toplevel_icon;
 pub(crate) mod xdg_activation;
 mod xdg_shell;
 
+pub use pointer_constraints::PointerConstraintsManagerState;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ClientData;

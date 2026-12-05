@@ -129,6 +129,7 @@ pub enum Request {
     Selection(wayland::SelectionMessage),
     Data(wayland::DataRequest),
     Activation(wayland::ActivationRequest),
+    PointerConstraint(wayland::PointerConstraintRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
     HeartbeatAck { seq: u64 },
@@ -140,6 +141,7 @@ pub enum Event {
     PointerFrame(Vec<wayland::PointerEvent>),
     PointerRelativeMotion(wayland::PointerRelativeMotionEvent),
     PointerGesture(wayland::PointerGestureEvent),
+    PointerConstraint(wayland::PointerConstraintEvent),
     KeyboardEvent(wayland::KeyboardEvent),
     Toplevel(xdg_shell::ToplevelEvent),
     Popup(xdg_shell::PopupEvent),
@@ -243,6 +245,7 @@ impl Serializable for Request {
                 | wayland::DataRequest::DestinationRequest(_),
             )
             | Self::Activation(_)
+            | Self::PointerConstraint(_)
             | Self::ClientDisconnected(_)
             | Self::Capabilities(_) => OutboundPriority::Normal,
         }
@@ -276,6 +279,7 @@ impl Serializable for Event {
             | Self::PointerFrame(_)
             | Self::PointerRelativeMotion(_)
             | Self::PointerGesture(_)
+            | Self::PointerConstraint(_)
             | Self::KeyboardEvent(_)
             | Self::Toplevel(_)
             | Self::Popup(_)

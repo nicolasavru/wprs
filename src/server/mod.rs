@@ -101,6 +101,7 @@ use link_estimator::AdaptiveHybridStatus;
 use link_estimator::DegradedQuads;
 use link_estimator::FrameDeliverySample;
 use link_estimator::LinkEstimator;
+use smithay_handlers::PointerConstraintsManagerState;
 use smithay_handlers::XdgActivationManagerState;
 use smithay_handlers::XdgToplevelIconManagerState;
 
@@ -1087,6 +1088,8 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             .unwrap()
             .state;
 
+        state.on_pointer_constraint_surface_destroyed(surface_state.id);
+
         let writer = state.serializer.writer();
 
         writer.send(SendType::Object(Request::Surface(SurfaceRequest {
@@ -1180,6 +1183,7 @@ pub struct WprsServerState {
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub pointer_gestures_state: PointerGesturesState,
     pub relative_pointer_manager_state: RelativePointerManagerState,
+    pub pointer_constraints_state: PointerConstraintsManagerState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
@@ -1315,6 +1319,7 @@ impl WprsServerState {
             cursor_shape_manager_state: CursorShapeManagerState::new::<Self>(&dh),
             pointer_gestures_state: PointerGesturesState::new::<Self>(&dh),
             relative_pointer_manager_state: RelativePointerManagerState::new::<Self>(&dh),
+            pointer_constraints_state: PointerConstraintsManagerState::new(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
             toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),
@@ -1435,6 +1440,12 @@ impl WprsServerState {
     /// awaiting a host compositor `done` reply from `wprsc`.
     pub fn pending_activation_token_count(&self) -> usize {
         self.activation_manager_state.pending_count()
+    }
+
+    /// Returns the number of live (non-defunct) `zwp_pointer_constraints_v1`
+    /// locks and confinements tracked by `wprsd`.
+    pub fn live_pointer_constraint_count(&self) -> usize {
+        self.pointer_constraints_state.live_count()
     }
 
     /// Returns whether `surface_id` is currently 2x auto-downscaled in AV1 video mode.

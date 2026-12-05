@@ -45,6 +45,12 @@ use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_curs
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1 as ServerCursorShapeDevice;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as server_cursor_shape_mgr;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 as ServerCursorShapeManager;
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1 as server_pc_confined;
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1::ZwpConfinedPointerV1 as ServerPcConfined;
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_locked_pointer_v1 as server_pc_locked;
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_locked_pointer_v1::ZwpLockedPointerV1 as ServerPcLocked;
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_pointer_constraints_v1 as server_pc_mgr;
+use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1 as ServerPcManager;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_hold_v1 as server_pg_hold;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1 as ServerPgHold;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_pinch_v1 as server_pg_pinch;
@@ -125,6 +131,7 @@ use smithay::reexports::wayland_server::protocol::wl_output as server_output;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput as ServerWlOutput;
 use smithay::reexports::wayland_server::protocol::wl_pointer as server_pointer;
 use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer as ServerWlPointer;
+use smithay::reexports::wayland_server::protocol::wl_region as server_region;
 use smithay::reexports::wayland_server::protocol::wl_region::WlRegion as ServerWlRegion;
 use smithay::reexports::wayland_server::protocol::wl_seat as server_seat;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat as ServerWlSeat;
@@ -311,6 +318,52 @@ enum HostPointerLifecycleReq {
     PointerRelease,
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostPointerConstraintLifecycleReq {
+    LockedCreate(u32),
+    LockedDestroy(u32),
+    ConfinedCreate(u32),
+    ConfinedDestroy(u32),
+    ManagerDestroy,
+    PointerRelease,
+    SurfaceDestroy(u32),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct MockPcCreate {
+    surface_id: u32,
+    kind: wayland::PointerConstraintKind,
+    lifetime: wayland::PointerConstraintLifetime,
+    region: Option<wayland::Region>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct MockPcSetRegion {
+    surface_id: u32,
+    region: Option<wayland::Region>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct MockPcCursorHint {
+    surface_id: u32,
+    x: f64,
+    y: f64,
+}
+
+type MockRegionRects = Mutex<
+    Vec<(
+        wayland::RectangleKind,
+        crate::serialization::geometry::Rectangle<i32>,
+    )>,
+>;
+
+fn snapshot_mock_region(region: Option<ServerWlRegion>) -> Option<wayland::Region> {
+    region.map(|r| {
+        let rects = r.data::<MockRegionRects>().unwrap().lock().unwrap().clone();
+        wayland::Region::from_rects(rects)
+    })
+}
+
 #[derive(Default)]
 struct MockHostState {
     client: Option<ServerClient>,
@@ -327,6 +380,15 @@ struct MockHostState {
     rp_global: Option<ServerGlobalId>,
     rp_pointers: Vec<ServerRp>,
     pg_lifecycle: Vec<HostPointerLifecycleReq>,
+    pc_global: Option<ServerGlobalId>,
+    pc_locked: Vec<ServerPcLocked>,
+    pc_confined: Vec<ServerPcConfined>,
+    pc_creates: Vec<MockPcCreate>,
+    pc_set_regions: Vec<MockPcSetRegion>,
+    pc_cursor_hints: Vec<MockPcCursorHint>,
+    pc_lifecycle: Vec<HostPointerConstraintLifecycleReq>,
+    regions_created: usize,
+    regions_destroyed: usize,
     cursor_set_has_surface: Vec<bool>,
     cursor_shape_device_created: usize,
     cursor_shape_device_destroyed: usize,
@@ -757,7 +819,8 @@ impl ServerDispatch<ServerWlCompositor, ()> for MockHostState {
                 state.surfaces.push(s);
             },
             wl_compositor::Request::CreateRegion { id } => {
-                data_init.init(id, ());
+                state.regions_created += 1;
+                data_init.init(id, Mutex::new(Vec::new()));
             },
             _ => {},
         }
@@ -830,6 +893,13 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                     }
                 }
             },
+            server_surface::Request::Destroy => {
+                state
+                    .pc_lifecycle
+                    .push(HostPointerConstraintLifecycleReq::SurfaceDestroy(
+                        surface_id,
+                    ));
+            },
             _ => {},
         }
     }
@@ -893,16 +963,50 @@ impl ServerDispatch<ServerWlOutput, u32> for MockHostState {
     }
 }
 
-impl ServerDispatch<ServerWlRegion, ()> for MockHostState {
+impl ServerDispatch<ServerWlRegion, MockRegionRects> for MockHostState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &ServerClient,
         _resource: &ServerWlRegion,
-        _request: <ServerWlRegion as Resource>::Request,
-        _data: &(),
+        request: server_region::Request,
+        data: &MockRegionRects,
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        match request {
+            server_region::Request::Add {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                data.lock().unwrap().push((
+                    wayland::RectangleKind::Add,
+                    crate::serialization::geometry::Rectangle {
+                        loc: (x, y).into(),
+                        size: (width, height).into(),
+                    },
+                ));
+            },
+            server_region::Request::Subtract {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                data.lock().unwrap().push((
+                    wayland::RectangleKind::Subtract,
+                    crate::serialization::geometry::Rectangle {
+                        loc: (x, y).into(),
+                        size: (width, height).into(),
+                    },
+                ));
+            },
+            server_region::Request::Destroy => {
+                state.regions_destroyed += 1;
+            },
+            _ => {},
+        }
     }
 }
 
@@ -1252,6 +1356,9 @@ impl ServerDispatch<ServerWlPointer, ()> for MockHostState {
                 state
                     .pg_lifecycle
                     .push(HostPointerLifecycleReq::PointerRelease);
+                state
+                    .pc_lifecycle
+                    .push(HostPointerConstraintLifecycleReq::PointerRelease);
             },
             _ => {},
         }
@@ -1416,6 +1523,148 @@ impl ServerDispatch<ServerRp, ()> for MockHostState {
             state
                 .pg_lifecycle
                 .push(HostPointerLifecycleReq::RelativePointerDestroy);
+        }
+    }
+}
+
+impl GlobalDispatch<ServerPcManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerPcManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerPcManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerPcManager,
+        request: server_pc_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_pc_mgr::Request::LockPointer {
+                id,
+                surface,
+                region,
+                lifetime: ServerWEnum::Value(lifetime),
+                ..
+            } => {
+                let surface_id = surface.id().protocol_id();
+                let lifetime = wayland::PointerConstraintLifetime::try_from(lifetime).unwrap();
+                state
+                    .pc_lifecycle
+                    .push(HostPointerConstraintLifecycleReq::LockedCreate(surface_id));
+                state.pc_creates.push(MockPcCreate {
+                    surface_id,
+                    kind: wayland::PointerConstraintKind::Locked,
+                    lifetime,
+                    region: snapshot_mock_region(region),
+                });
+                state.pc_locked.push(data_init.init(id, surface_id));
+            },
+            server_pc_mgr::Request::ConfinePointer {
+                id,
+                surface,
+                region,
+                lifetime: ServerWEnum::Value(lifetime),
+                ..
+            } => {
+                let surface_id = surface.id().protocol_id();
+                let lifetime = wayland::PointerConstraintLifetime::try_from(lifetime).unwrap();
+                state
+                    .pc_lifecycle
+                    .push(HostPointerConstraintLifecycleReq::ConfinedCreate(
+                        surface_id,
+                    ));
+                state.pc_creates.push(MockPcCreate {
+                    surface_id,
+                    kind: wayland::PointerConstraintKind::Confined,
+                    lifetime,
+                    region: snapshot_mock_region(region),
+                });
+                state.pc_confined.push(data_init.init(id, surface_id));
+            },
+            server_pc_mgr::Request::Destroy => {
+                state
+                    .pc_lifecycle
+                    .push(HostPointerConstraintLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerPcLocked, u32> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerPcLocked,
+        request: server_pc_locked::Request,
+        &surface_id: &u32,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_pc_locked::Request::SetRegion { region } => {
+                state.pc_set_regions.push(MockPcSetRegion {
+                    surface_id,
+                    region: snapshot_mock_region(region),
+                });
+            },
+            server_pc_locked::Request::SetCursorPositionHint {
+                surface_x,
+                surface_y,
+            } => {
+                state.pc_cursor_hints.push(MockPcCursorHint {
+                    surface_id,
+                    x: surface_x,
+                    y: surface_y,
+                });
+            },
+            server_pc_locked::Request::Destroy => {
+                state
+                    .pc_lifecycle
+                    .push(HostPointerConstraintLifecycleReq::LockedDestroy(surface_id));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerPcConfined, u32> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerPcConfined,
+        request: server_pc_confined::Request,
+        &surface_id: &u32,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_pc_confined::Request::SetRegion { region } => {
+                state.pc_set_regions.push(MockPcSetRegion {
+                    surface_id,
+                    region: snapshot_mock_region(region),
+                });
+            },
+            server_pc_confined::Request::Destroy => {
+                state
+                    .pc_lifecycle
+                    .push(HostPointerConstraintLifecycleReq::ConfinedDestroy(
+                        surface_id,
+                    ));
+            },
+            _ => {},
         }
     }
 }
@@ -1930,6 +2179,7 @@ impl ClientDndHarness {
         advertise_xdg_activation: bool,
         pointer_gestures_version: Option<u32>,
         advertise_relative_pointer: bool,
+        advertise_pointer_constraints: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -1955,6 +2205,8 @@ impl ClientDndHarness {
             .map(|version| dh.create_global::<MockHostState, ServerPgManager, _>(version, ()));
         let rp_global = advertise_relative_pointer
             .then(|| dh.create_global::<MockHostState, ServerRpManager, _>(1, ()));
+        let pc_global = advertise_pointer_constraints
+            .then(|| dh.create_global::<MockHostState, ServerPcManager, _>(1, ()));
         match data_control_mode {
             HostDataControlMode::None => {},
             HostDataControlMode::ExtV1 => {
@@ -1983,6 +2235,7 @@ impl ClientDndHarness {
             client: Some(server_client),
             pg_global,
             rp_global,
+            pc_global,
             ..Default::default()
         };
 
@@ -2058,12 +2311,13 @@ impl ClientDndHarness {
             false,
             None,
             false,
+            false,
         );
         (h, outputs)
     }
 
     fn new_with_data_control(mode: HostDataControlMode) -> Self {
-        Self::new_with_config(5, mode, None, false, None, false, None, false).0
+        Self::new_with_config(5, mode, None, false, None, false, None, false, false).0
     }
 
     fn new_with_cursor_shape(version: Option<u32>) -> Self {
@@ -2075,6 +2329,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
             false,
         )
         .0
@@ -2090,6 +2345,7 @@ impl ClientDndHarness {
             false,
             None,
             false,
+            false,
         )
         .0
     }
@@ -2103,6 +2359,7 @@ impl ClientDndHarness {
             sizes,
             false,
             None,
+            false,
             false,
         );
         (h, initial_sizes)
@@ -2118,6 +2375,7 @@ impl ClientDndHarness {
             advertise_xdg_activation,
             None,
             false,
+            false,
         )
         .0
     }
@@ -2131,6 +2389,7 @@ impl ClientDndHarness {
             None,
             false,
             version,
+            false,
             false,
         )
         .0
@@ -2149,8 +2408,45 @@ impl ClientDndHarness {
             false,
             None,
             advertise_relative_pointer,
+            false,
         )
         .0
+    }
+
+    fn new_with_pointer_constraints(
+        cursor_shape_version: Option<u32>,
+        advertise_pointer_constraints: bool,
+    ) -> Self {
+        Self::new_with_config(
+            5,
+            HostDataControlMode::None,
+            cursor_shape_version,
+            false,
+            None,
+            false,
+            None,
+            false,
+            advertise_pointer_constraints,
+        )
+        .0
+    }
+
+    fn publish_pointer_constraints_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerPcManager, _>(1, ());
+        self.host.pc_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_pointer_constraints_global(&mut self) {
+        if let Some(global) = self.host.pc_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
     }
 
     fn publish_pointer_gestures_global(&mut self, version: u32) {

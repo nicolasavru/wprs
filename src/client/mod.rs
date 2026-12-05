@@ -33,6 +33,7 @@ use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport::
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::compositor::FrameCallbackData;
+use smithay_client_toolkit::compositor::Region as SctkRegion;
 use smithay_client_toolkit::compositor::Surface;
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
@@ -127,6 +128,7 @@ use crate::serialization::geometry::Point;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
@@ -135,6 +137,9 @@ use crate::serialization::wayland::DataDestinationEvent;
 use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::MAX_PENDING_ACTIVATION_TOKENS;
 use crate::serialization::wayland::MAX_TOPLEVEL_ICON_SIZES;
+use crate::serialization::wayland::PointerConstraintEvent;
+use crate::serialization::wayland::PointerConstraintId;
+use crate::serialization::wayland::PointerConstraintKind;
 use crate::serialization::wayland::PointerGestureEvent;
 use crate::serialization::wayland::PointerRelativeMotionEvent;
 use crate::serialization::wayland::Region;
@@ -151,6 +156,7 @@ use crate::sharding_compression::default_worker_count;
 
 mod data_control;
 mod decode_worker;
+mod pointer_constraints;
 mod pointer_gestures;
 mod relative_pointer;
 pub mod server_handlers;
@@ -168,6 +174,9 @@ use data_control::HostDataControlOffer;
 use data_control::HostDataControlSource;
 use decode_worker::DecodePipeline;
 pub use decode_worker::DecodeResult;
+use pointer_constraints::ClientPointerConstraintState;
+use pointer_constraints::HostPointerConstraint;
+use pointer_constraints::HostPointerConstraintsManager;
 use pointer_gestures::HostPointerGestures;
 use pointer_gestures::HostPointerGesturesManager;
 use pointer_gestures::PointerGestureTracker;
@@ -490,6 +499,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
     pub(crate) pointer_gestures_manager: Option<HostPointerGesturesManager>,
     pub(crate) relative_pointer_manager: Option<HostRelativePointerManager>,
+    pub(crate) pointer_constraints_manager: Option<HostPointerConstraintsManager>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
     pub(crate) data_control_manager: Option<HostDataControlManager>,
@@ -537,6 +547,7 @@ impl WaylandGlobals {
                 .ok(),
             pointer_gestures_manager: HostPointerGesturesManager::bind(globals, qh),
             relative_pointer_manager: HostRelativePointerManager::bind(globals, qh),
+            pointer_constraints_manager: HostPointerConstraintsManager::bind(globals, qh),
             data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
                 .context(loc!(), "data device manager is not available")?,
             primary_selection_manager_state: PrimarySelectionManagerState::bind(globals, qh)
@@ -592,15 +603,17 @@ impl Drop for HostPointerCursor {
 
 /// Host Wayland pointer handle using `wp_cursor_shape_v1` when advertised by
 /// the host compositor, or falling back to SCTK's xcursor-themed pointer,
-/// together with optional `zwp_pointer_gestures_v1` and
-/// `zwp_relative_pointer_v1` proxies.
+/// together with optional `zwp_pointer_gestures_v1`,
+/// `zwp_relative_pointer_v1`, and `zwp_pointer_constraints_v1` proxies.
 #[derive(Debug)]
 pub(crate) struct HostPointer {
-    // Declared ahead of `cursor` so `HostPointerGestures::drop` and
-    // `HostRelativePointer::drop` send `destroy` strictly before `cursor`
-    // drops and releases `wl_pointer`.
+    // Declared ahead of `cursor` so `HostPointerGestures::drop`,
+    // `HostRelativePointer::drop`, and `HostPointerConstraint::drop` send
+    // `destroy` strictly before `cursor` drops and releases `wl_pointer`.
     gestures: Option<HostPointerGestures>,
     relative_pointer: Option<HostRelativePointer>,
+    constraints: HashMap<PointerConstraintId, HostPointerConstraint>,
+    pending_constraint_events: Vec<PointerConstraintEvent>,
     relative_motion_state: RelativePointerFrameState,
     cursor: HostPointerCursor,
 }
@@ -615,6 +628,8 @@ impl HostPointer {
         Self {
             gestures,
             relative_pointer,
+            constraints: HashMap::new(),
+            pending_constraint_events: Vec::new(),
             relative_motion_state: RelativePointerFrameState::default(),
             cursor: HostPointerCursor::Shape {
                 pointer,
@@ -631,6 +646,8 @@ impl HostPointer {
         Self {
             gestures,
             relative_pointer,
+            constraints: HashMap::new(),
+            pending_constraint_events: Vec::new(),
             relative_motion_state: RelativePointerFrameState::default(),
             cursor: HostPointerCursor::Themed(themed),
         }
@@ -680,6 +697,57 @@ impl HostPointer {
     pub(crate) fn clear_relative_pointer(&mut self) {
         self.relative_motion_state.clear_pending();
         self.relative_pointer = None;
+    }
+
+    pub(crate) fn has_constraint(&self, id: PointerConstraintId) -> bool {
+        self.constraints.contains_key(&id)
+    }
+
+    pub(crate) fn insert_constraint(
+        &mut self,
+        id: PointerConstraintId,
+        constraint: HostPointerConstraint,
+    ) {
+        self.constraints.insert(id, constraint);
+    }
+
+    pub(crate) fn constraint(&self, id: PointerConstraintId) -> Option<&HostPointerConstraint> {
+        self.constraints.get(&id)
+    }
+
+    pub(crate) fn remove_constraint(&mut self, id: PointerConstraintId) {
+        self.constraints.remove(&id);
+    }
+
+    pub(crate) fn clear_constraints(&mut self) {
+        self.constraints.clear();
+        self.pending_constraint_events.clear();
+    }
+
+    pub(crate) fn matches_constraint(
+        &self,
+        id: PointerConstraintId,
+        matches: impl FnOnce(&HostPointerConstraint) -> bool,
+    ) -> bool {
+        self.constraints.get(&id).is_some_and(matches)
+    }
+
+    pub(crate) fn is_enter_barrier_open(&self) -> bool {
+        self.relative_motion_state
+            .is_enter_barrier_open(self.latest_enter_serial())
+    }
+
+    pub(crate) fn push_pending_constraint_event(&mut self, event: PointerConstraintEvent) {
+        self.pending_constraint_events.push(event);
+    }
+
+    pub(crate) fn prune_pending_constraint_events(&mut self, id: PointerConstraintId) {
+        self.pending_constraint_events
+            .retain(|event| event.id() != id);
+    }
+
+    pub(crate) fn take_pending_constraint_events(&mut self) -> Vec<PointerConstraintEvent> {
+        std::mem::take(&mut self.pending_constraint_events)
     }
 
     pub(crate) fn latest_enter_serial(&self) -> Option<u32> {
@@ -794,6 +862,7 @@ pub(crate) struct InputState {
     pub(crate) sent_pressed_keys: HashSet<u32>,
     pub(crate) sent_pressed_buttons: HashSet<u32>,
     pub(crate) pointer_gestures: PointerGestureTracker<SctkObjectId>,
+    pub(crate) pointer_constraints: ClientPointerConstraintState<SctkObjectId>,
     pub(crate) current_cursor_image: Option<CursorImage>,
     pub(crate) last_cursor_seq: u64,
 }
@@ -1529,6 +1598,7 @@ impl WprsClientState {
         if locked {
             self.cancel_all_pointer_gestures();
             self.clear_pending_relative_motion();
+            self.deactivate_pointer_constraints_for_lock();
             self.pipe_pump.cancel_all(true);
             if let Some((offer_id, _)) = self.selection.active_dnd_offer.take() {
                 self.serializer.writer().send(SendType::Object(Event::Data(
@@ -1550,6 +1620,7 @@ impl WprsClientState {
             for offer in self.selection.coordinator.resync_local_offers() {
                 self.send_selection_message(offer);
             }
+            self.materialize_all_pointer_constraints();
         }
     }
 
@@ -1794,6 +1865,296 @@ impl WprsClientState {
         self.globals.relative_pointer_manager = None;
     }
 
+    pub(crate) fn send_pointer_constraint_event(&self, event: PointerConstraintEvent) {
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::PointerConstraint(event)));
+    }
+
+    pub(crate) fn destroy_host_constraint_proxies(&mut self, id: PointerConstraintId) {
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                host_pointer.remove_constraint(id);
+            }
+        }
+    }
+
+    pub(crate) fn destroy_host_constraint_proxies_and_pending(&mut self, id: PointerConstraintId) {
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                host_pointer.remove_constraint(id);
+                host_pointer.prune_pending_constraint_events(id);
+            }
+        }
+    }
+
+    fn clear_all_host_constraint_proxies(&mut self) {
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                host_pointer.clear_constraints();
+            }
+        }
+    }
+
+    fn commit_surface_if_safe_for_constraint(&mut self, surface: ClientSurface) {
+        if let Some(client) = self.remote_display.clients.get_mut(&surface.client)
+            && let Some(remote_surface) = client.surfaces.get_mut(&surface.surface)
+            && remote_surface.can_commit_constraint_update()
+        {
+            remote_surface.commit();
+        }
+    }
+
+    pub(crate) fn apply_host_constraint_region(
+        &mut self,
+        id: PointerConstraintId,
+        surface: ClientSurface,
+    ) -> Result<()> {
+        let Some(region) = self
+            .input
+            .pointer_constraints
+            .get(id)
+            .map(|desired| desired.region.clone())
+        else {
+            return Ok(());
+        };
+        let has_proxy = self.input.seat_objects.iter().any(|seat_obj| {
+            seat_obj
+                .pointer
+                .as_ref()
+                .is_some_and(|hp| hp.has_constraint(id))
+        });
+        if !has_proxy {
+            return Ok(());
+        }
+        let host_region = region
+            .as_ref()
+            .map(|r| r.create_compositor_region(&self.globals.compositor_state))
+            .transpose()
+            .location(loc!())?;
+        let wl_region = host_region.as_ref().map(SctkRegion::wl_region);
+        for seat_obj in &self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_ref()
+                && let Some(constraint) = host_pointer.constraint(id)
+            {
+                constraint.set_region(wl_region);
+            }
+        }
+        drop(host_region);
+        self.commit_surface_if_safe_for_constraint(surface);
+        Ok(())
+    }
+
+    pub(crate) fn apply_host_constraint_cursor_hint(
+        &mut self,
+        id: PointerConstraintId,
+        surface: ClientSurface,
+        x: f64,
+        y: f64,
+    ) {
+        let mut updated = false;
+        for seat_obj in &self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_ref()
+                && let Some(constraint) = host_pointer.constraint(id)
+            {
+                constraint.set_cursor_position_hint(x, y);
+                updated = true;
+            }
+        }
+        if updated {
+            self.commit_surface_if_safe_for_constraint(surface);
+        }
+    }
+
+    pub(crate) fn materialize_pointer_constraint(&mut self, id: PointerConstraintId) -> Result<()> {
+        if self.is_session_locked() {
+            return Ok(());
+        }
+        let Some(manager) = self.globals.pointer_constraints_manager.as_ref() else {
+            return Ok(());
+        };
+        let Some(desired) = self.input.pointer_constraints.get(id) else {
+            return Ok(());
+        };
+        let surface = desired.surface;
+        let kind = desired.kind;
+        let lifetime = desired.lifetime;
+        let cursor_hint = desired.cursor_position_hint;
+
+        let Some(wl_surface) = self
+            .remote_display
+            .clients
+            .get(&surface.client)
+            .and_then(|client| client.surfaces.get(&surface.surface))
+            .map(|s| s.wl_surface().clone())
+            .filter(Proxy::is_alive)
+        else {
+            return Ok(());
+        };
+
+        let needs_any = self.input.seat_objects.iter().any(|seat_obj| {
+            seat_obj
+                .pointer
+                .as_ref()
+                .is_some_and(|hp| !hp.has_constraint(id))
+        });
+        if !needs_any {
+            return Ok(());
+        }
+
+        let host_region = desired
+            .region
+            .as_ref()
+            .map(|r| r.create_compositor_region(&self.globals.compositor_state))
+            .transpose()
+            .location(loc!())?;
+        let wl_region = host_region.as_ref().map(SctkRegion::wl_region);
+
+        let mut created_with_hint = false;
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut()
+                && !host_pointer.has_constraint(id)
+            {
+                let pointer = host_pointer.pointer().clone();
+                let constraint = manager.create_constraint(
+                    id,
+                    &wl_surface,
+                    &pointer,
+                    kind,
+                    lifetime,
+                    wl_region,
+                    &self.qh,
+                );
+                if kind == PointerConstraintKind::Locked
+                    && let Some((x, y)) = cursor_hint
+                {
+                    constraint.set_cursor_position_hint(x, y);
+                    created_with_hint = true;
+                }
+                host_pointer.insert_constraint(id, constraint);
+            }
+        }
+        drop(host_region);
+        if created_with_hint {
+            self.commit_surface_if_safe_for_constraint(surface);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn materialize_pointer_constraint_for_surface(&mut self, surface: ClientSurface) {
+        if self.input.pointer_constraints.is_empty() {
+            return;
+        }
+        if let Some(id) = self.input.pointer_constraints.id_for_surface(surface) {
+            self.materialize_pointer_constraint(id)
+                .log_and_ignore(loc!());
+        }
+    }
+
+    pub(crate) fn materialize_all_pointer_constraints(&mut self) {
+        if self.is_session_locked()
+            || self.globals.pointer_constraints_manager.is_none()
+            || self.input.pointer_constraints.is_empty()
+        {
+            return;
+        }
+        for id in self.input.pointer_constraints.live_ids_sorted() {
+            self.materialize_pointer_constraint(id)
+                .log_and_ignore(loc!());
+        }
+    }
+
+    pub(crate) fn deactivate_pointer_constraints_for_lock(&mut self) {
+        self.clear_all_host_constraint_proxies();
+        let deactivated = self
+            .input
+            .pointer_constraints
+            .deactivate_all_for_lock_or_global_removal();
+        for id in deactivated {
+            self.send_pointer_constraint_event(PointerConstraintEvent::Inactive { id });
+        }
+    }
+
+    pub(crate) fn on_pointer_constraints_global_added(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        name: u32,
+    ) {
+        if self.globals.pointer_constraints_manager.is_some() {
+            return;
+        }
+        let Some(manager) =
+            HostPointerConstraintsManager::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        self.globals.pointer_constraints_manager = Some(manager);
+        self.materialize_all_pointer_constraints();
+    }
+
+    pub(crate) fn on_pointer_constraints_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .pointer_constraints_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        self.clear_all_host_constraint_proxies();
+        let deactivated = self
+            .input
+            .pointer_constraints
+            .deactivate_all_for_lock_or_global_removal();
+        for id in deactivated {
+            self.send_pointer_constraint_event(PointerConstraintEvent::Inactive { id });
+        }
+        self.globals.pointer_constraints_manager = None;
+    }
+
+    pub(crate) fn on_host_pointer_removed_constraints(&mut self, pointer_id: &SctkObjectId) {
+        let outcome = self
+            .input
+            .pointer_constraints
+            .on_pointer_removed(pointer_id);
+        for defunct_id in outcome.defunct_ids {
+            self.destroy_host_constraint_proxies_and_pending(defunct_id);
+        }
+        for id in outcome.deactivated_ids {
+            self.send_pointer_constraint_event(PointerConstraintEvent::Inactive { id });
+        }
+    }
+
+    pub(crate) fn remove_pointer_constraints_for_surface(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) {
+        if let Some((id, was_active)) =
+            self.input
+                .pointer_constraints
+                .remove_for_surface(ClientSurface {
+                    client: client_id,
+                    surface: surface_id,
+                })
+        {
+            self.destroy_host_constraint_proxies_and_pending(id);
+            if was_active {
+                self.send_pointer_constraint_event(PointerConstraintEvent::Inactive { id });
+            }
+        }
+    }
+
+    pub(crate) fn remove_pointer_constraints_for_client(&mut self, client_id: ClientId) {
+        let removed = self.input.pointer_constraints.remove_for_client(client_id);
+        for (id, was_active) in removed {
+            self.destroy_host_constraint_proxies_and_pending(id);
+            if was_active {
+                self.send_pointer_constraint_event(PointerConstraintEvent::Inactive { id });
+            }
+        }
+    }
+
     pub fn timed_out(&self) -> bool {
         self.timed_out
     }
@@ -1813,6 +2174,10 @@ impl Drop for WprsClientState {
         // `"wprsc-decode"` so `read_loop` exits and closes any in-flight
         // `CompressedTileStream` tile channel instead of hanging shutdown.
         self.serializer.disconnect_active_connection();
+        // Destroy host pointer-constraint proxies before `globals` (manager),
+        // `input` (`wl_pointer.release`), and `remote_display` (`wl_surface.destroy`)
+        // drop.
+        self.clear_all_host_constraint_proxies();
     }
 }
 
@@ -2560,6 +2925,16 @@ impl RemoteSurface {
             .single_pixel_buffer
             .as_ref()
             .is_some_and(|spb| spb.dirty)
+    }
+
+    /// Returns whether `wl_surface.commit()` can be issued immediately for a
+    /// double-buffered pointer-constraint update (`set_region` /
+    /// `set_cursor_position_hint`) without prematurely committing staged
+    /// buffer attributes ahead of a pending buffer attachment.
+    pub(crate) fn can_commit_constraint_update(&self) -> bool {
+        !self.has_in_flight_buffer()
+            && !self.has_dirty_buffer()
+            && self.pending_buffer_delta.is_none()
     }
 
     pub(crate) fn drop_buffer(&mut self) {

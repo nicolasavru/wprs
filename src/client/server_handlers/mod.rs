@@ -17,6 +17,7 @@
 mod activation;
 mod cursor;
 mod data;
+mod pointer_constraints;
 mod surface;
 #[cfg(test)]
 mod tests;
@@ -49,6 +50,7 @@ impl WprsClientState {
             .log_and_ignore(loc!());
         self.cancel_pointer_gestures_for_client(client);
         self.clear_relative_pointer_focus_for_client(client);
+        self.remove_pointer_constraints_for_client(client);
         self.input.clear_cursor_for_client(client);
         if let Some(mut remote_client) = self.remote_display.clients.remove(&client) {
             subsurface::detach_all_subsurfaces(&mut remote_client.surfaces);
@@ -195,6 +197,9 @@ impl WprsClientState {
             RecvType::Object(Request::Selection(selection)) => self.handle_selection(selection),
             RecvType::Object(Request::Data(data)) => self.handle_data(data),
             RecvType::Object(Request::Activation(activation)) => self.handle_activation(activation),
+            RecvType::Object(Request::PointerConstraint(constraint)) => {
+                self.handle_pointer_constraint(constraint)
+            },
             RecvType::Object(Request::ClientDisconnected(client)) => {
                 self.handle_client_disconnected(client)
             },

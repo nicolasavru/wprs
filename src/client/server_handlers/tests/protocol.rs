@@ -2193,3 +2193,616 @@ fn test_wprsc_relative_pointer_frame_ordering_standalone_churn_lock_stall_and_fi
     h.sync();
     assert!(h.drain_events().is_empty());
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_pointer_constraints_raii_drop_surface_destroy_and_client_disconnect() {
+    use super::HostPointerConstraintLifecycleReq;
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::PointerConstraintEvent;
+    use crate::serialization::wayland::PointerConstraintId;
+    use crate::serialization::wayland::PointerConstraintKind;
+    use crate::serialization::wayland::PointerConstraintLifetime;
+    use crate::serialization::wayland::PointerConstraintRequest;
+
+    // 1. Strict `zwp_*_pointer_v1.destroy` before `wl_pointer.release`,
+    //    `wl_surface.destroy`, and `zwp_pointer_constraints_v1.destroy` on
+    //    `WprsClientState::drop` across BOTH Shape (`Some(2)`) and Themed (`None`).
+    for cursor_shape_version in [Some(2u32), None] {
+        let mut h = ClientDndHarness::new_with_pointer_constraints(cursor_shape_version, true);
+        let surf_a = h.create_remote_surface(1, 970);
+        let surf_b = h.create_remote_surface(1, 971);
+        let proto_a = surf_a.id().protocol_id();
+        let proto_b = surf_b.id().protocol_id();
+        h.host.pc_lifecycle.clear();
+
+        h.client
+            .handle_request(RecvType::Object(Request::PointerConstraint(
+                PointerConstraintRequest::Create {
+                    id: PointerConstraintId(1),
+                    surface: ClientSurface {
+                        client: ClientId(1),
+                        surface: WlSurfaceId(970),
+                    },
+                    kind: PointerConstraintKind::Locked,
+                    lifetime: PointerConstraintLifetime::Persistent,
+                    region: None,
+                },
+            )));
+        h.client
+            .handle_request(RecvType::Object(Request::PointerConstraint(
+                PointerConstraintRequest::Create {
+                    id: PointerConstraintId(2),
+                    surface: ClientSurface {
+                        client: ClientId(1),
+                        surface: WlSurfaceId(971),
+                    },
+                    kind: PointerConstraintKind::Confined,
+                    lifetime: PointerConstraintLifetime::Oneshot,
+                    region: None,
+                },
+            )));
+        h.sync();
+        assert_eq!(h.host.pc_locked.len(), 1);
+        assert_eq!(h.host.pc_confined.len(), 1);
+        h.host.pc_lifecycle.clear();
+
+        let ClientDndHarness {
+            mut display,
+            mut host,
+            conn,
+            client,
+            ..
+        } = h;
+        drop(client);
+        let _ = conn.flush();
+        display.dispatch_clients(&mut host).unwrap();
+        display.flush_clients().unwrap();
+
+        let lock_destroy = host
+            .pc_lifecycle
+            .iter()
+            .position(|r| *r == HostPointerConstraintLifecycleReq::LockedDestroy(proto_a))
+            .expect("zwp_locked_pointer_v1.destroy must be sent on drop");
+        let confine_destroy = host
+            .pc_lifecycle
+            .iter()
+            .position(|r| *r == HostPointerConstraintLifecycleReq::ConfinedDestroy(proto_b))
+            .expect("zwp_confined_pointer_v1.destroy must be sent on drop");
+        let ptr_release = host
+            .pc_lifecycle
+            .iter()
+            .position(|r| *r == HostPointerConstraintLifecycleReq::PointerRelease)
+            .expect("wl_pointer.release must be sent on drop");
+        let surf_a_destroy = host
+            .pc_lifecycle
+            .iter()
+            .position(|r| *r == HostPointerConstraintLifecycleReq::SurfaceDestroy(proto_a))
+            .expect("wl_surface.destroy for surface A must be sent on drop");
+        let surf_b_destroy = host
+            .pc_lifecycle
+            .iter()
+            .position(|r| *r == HostPointerConstraintLifecycleReq::SurfaceDestroy(proto_b))
+            .expect("wl_surface.destroy for surface B must be sent on drop");
+        let mgr_destroy = host
+            .pc_lifecycle
+            .iter()
+            .position(|r| *r == HostPointerConstraintLifecycleReq::ManagerDestroy)
+            .expect("zwp_pointer_constraints_v1.destroy must be sent on drop");
+
+        assert!(lock_destroy < ptr_release, "{:?}", host.pc_lifecycle);
+        assert!(confine_destroy < ptr_release, "{:?}", host.pc_lifecycle);
+        assert!(lock_destroy < surf_a_destroy, "{:?}", host.pc_lifecycle);
+        assert!(confine_destroy < surf_b_destroy, "{:?}", host.pc_lifecycle);
+        assert!(lock_destroy < mgr_destroy, "{:?}", host.pc_lifecycle);
+        assert!(confine_destroy < mgr_destroy, "{:?}", host.pc_lifecycle);
+    }
+
+    // 2. Remote surface destruction and client disconnect MUST destroy host
+    //    constraint proxies strictly BEFORE `wl_surface.destroy`, emit
+    //    `Inactive` if active, and reject stale host proxy events.
+    let mut h = ClientDndHarness::new_with_pointer_constraints(Some(2), true);
+    let surf_a = h.create_remote_surface(1, 972);
+    let surf_b = h.create_remote_surface(2, 973);
+    let proto_a = surf_a.id().protocol_id();
+    let proto_b = surf_b.id().protocol_id();
+
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::Create {
+                id: PointerConstraintId(10),
+                surface: ClientSurface {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(972),
+                },
+                kind: PointerConstraintKind::Locked,
+                lifetime: PointerConstraintLifetime::Persistent,
+                region: None,
+            },
+        )));
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::Create {
+                id: PointerConstraintId(11),
+                surface: ClientSurface {
+                    client: ClientId(2),
+                    surface: WlSurfaceId(973),
+                },
+                kind: PointerConstraintKind::Confined,
+                lifetime: PointerConstraintLifetime::Persistent,
+                region: None,
+            },
+        )));
+    h.sync();
+
+    let locked_proxy = h.host.pc_locked[0].clone();
+    let confined_proxy = h.host.pc_confined[0].clone();
+    locked_proxy.locked();
+    confined_proxy.confined();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::PointerConstraint(PointerConstraintEvent::Active {
+                id: PointerConstraintId(10),
+            }),
+            Event::PointerConstraint(PointerConstraintEvent::Active {
+                id: PointerConstraintId(11),
+            }),
+        ]
+    );
+
+    h.host.pc_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: ClientId(1),
+            surface: WlSurfaceId(972),
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.pc_lifecycle,
+        vec![
+            HostPointerConstraintLifecycleReq::LockedDestroy(proto_a),
+            HostPointerConstraintLifecycleReq::SurfaceDestroy(proto_a),
+        ]
+    );
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerConstraint(PointerConstraintEvent::Inactive {
+            id: PointerConstraintId(10),
+        })]
+    );
+    locked_proxy.locked();
+    locked_proxy.unlocked();
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    h.host.pc_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::ClientDisconnected(ClientId(2))));
+    h.sync();
+    assert_eq!(
+        h.host.pc_lifecycle,
+        vec![
+            HostPointerConstraintLifecycleReq::ConfinedDestroy(proto_b),
+            HostPointerConstraintLifecycleReq::SurfaceDestroy(proto_b),
+        ]
+    );
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerConstraint(PointerConstraintEvent::Inactive {
+            id: PointerConstraintId(11),
+        })]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_pointer_constraints_region_hint_commit_frame_order_lock_churn_and_global() {
+    use smithay::reexports::wayland_server::protocol::wl_seat as server_seat;
+
+    use super::HostPointerConstraintLifecycleReq;
+    use super::HostXdgReq;
+    use super::MockPcCreate;
+    use super::MockPcCursorHint;
+    use super::MockPcSetRegion;
+    use crate::serialization::geometry::Rectangle;
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::PointerConstraintEvent;
+    use crate::serialization::wayland::PointerConstraintId;
+    use crate::serialization::wayland::PointerConstraintKind;
+    use crate::serialization::wayland::PointerConstraintLifetime;
+    use crate::serialization::wayland::PointerConstraintRequest;
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+    use crate::serialization::wayland::RectangleKind;
+    use crate::serialization::wayland::Region;
+
+    // 1. Missing global: Create/SetRegion/SetCursorPositionHint/Destroy are
+    //    clean no-ops; a live Create before the global appears materializes
+    //    automatically when `zwp_pointer_constraints_v1` is published, and
+    //    removing the global destroys proxies before manager and emits Inactive.
+    let mut h_dyn = ClientDndHarness::new_with_pointer_constraints(Some(2), false);
+    let dyn_surf = h_dyn.create_remote_surface(1, 980);
+    let dyn_proto = dyn_surf.id().protocol_id();
+    let dyn_cs = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(980),
+    };
+    let region_a = Region::from_rects(vec![(
+        RectangleKind::Add,
+        Rectangle {
+            loc: (1, 2).into(),
+            size: (30, 40).into(),
+        },
+    )]);
+    h_dyn
+        .client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::Create {
+                id: PointerConstraintId(1),
+                surface: dyn_cs,
+                kind: PointerConstraintKind::Locked,
+                lifetime: PointerConstraintLifetime::Persistent,
+                region: Some(region_a.clone()),
+            },
+        )));
+    h_dyn
+        .client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::SetRegion {
+                id: PointerConstraintId(1),
+                region: None,
+            },
+        )));
+    h_dyn
+        .client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::SetCursorPositionHint {
+                id: PointerConstraintId(1),
+                x: 9.5,
+                y: 10.25,
+            },
+        )));
+    h_dyn
+        .client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::Destroy {
+                id: PointerConstraintId(1),
+            },
+        )));
+    h_dyn.sync();
+    assert!(h_dyn.host.pc_creates.is_empty());
+
+    // Create a second constraint while global is absent, then publish global.
+    h_dyn
+        .client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::Create {
+                id: PointerConstraintId(2),
+                surface: dyn_cs,
+                kind: PointerConstraintKind::Locked,
+                lifetime: PointerConstraintLifetime::Persistent,
+                region: Some(region_a.clone()),
+            },
+        )));
+    h_dyn.sync();
+    assert!(h_dyn.host.pc_creates.is_empty());
+
+    h_dyn.publish_pointer_constraints_global();
+    assert_eq!(
+        h_dyn.host.pc_creates,
+        vec![MockPcCreate {
+            surface_id: dyn_proto,
+            kind: PointerConstraintKind::Locked,
+            lifetime: PointerConstraintLifetime::Persistent,
+            region: Some(region_a.clone()),
+        }]
+    );
+    assert_eq!(h_dyn.host.regions_created, h_dyn.host.regions_destroyed);
+    let dyn_locked = h_dyn.host.pc_locked[0].clone();
+    dyn_locked.locked();
+    h_dyn.sync();
+    assert_eq!(
+        h_dyn.drain_events(),
+        vec![Event::PointerConstraint(PointerConstraintEvent::Active {
+            id: PointerConstraintId(2),
+        })]
+    );
+
+    h_dyn.host.pc_lifecycle.clear();
+    h_dyn.remove_pointer_constraints_global();
+    assert_eq!(
+        h_dyn.host.pc_lifecycle,
+        vec![
+            HostPointerConstraintLifecycleReq::LockedDestroy(dyn_proto),
+            HostPointerConstraintLifecycleReq::ManagerDestroy,
+        ]
+    );
+    assert_eq!(
+        h_dyn.drain_events(),
+        vec![Event::PointerConstraint(PointerConstraintEvent::Inactive {
+            id: PointerConstraintId(2),
+        })]
+    );
+    dyn_locked.locked();
+    h_dyn.sync();
+    assert!(h_dyn.drain_events().is_empty());
+
+    // 2. Full request forwarding, temporary `wl_region` cleanup, conditional
+    //    `wl_surface.commit()` gating, same-frame `enter + locked + frame`
+    //    ordering, Oneshot defunct immediate proxy destruction, seat pointer
+    //    churn, and `SessionLocked` teardown + idempotent resync.
+    let mut h = ClientDndHarness::new_with_pointer_constraints(Some(2), true);
+    let surf_a = h.create_remote_surface(1, 981);
+    let surf_b = h.create_remote_surface(1, 982);
+    let proto_a = surf_a.id().protocol_id();
+    let proto_b = surf_b.id().protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(981),
+    };
+    let cs_b = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(982),
+    };
+
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::Create {
+                id: PointerConstraintId(20),
+                surface: cs_a,
+                kind: PointerConstraintKind::Locked,
+                lifetime: PointerConstraintLifetime::Persistent,
+                region: Some(region_a),
+            },
+        )));
+    h.sync();
+    assert_eq!(h.host.regions_created, h.host.regions_destroyed);
+    assert_eq!(h.host.pc_creates.len(), 1);
+
+    // `SetRegion` + finite `SetCursorPositionHint` issue `wl_surface.commit()`
+    // when no buffer update is pending; non-finite cursor hint is dropped.
+    h.host.xdg_reqs.clear();
+    let region_b = Region::from_rects(vec![(
+        RectangleKind::Add,
+        Rectangle {
+            loc: (4, 5).into(),
+            size: (50, 60).into(),
+        },
+    )]);
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::SetRegion {
+                id: PointerConstraintId(20),
+                region: Some(region_b.clone()),
+            },
+        )));
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::SetCursorPositionHint {
+                id: PointerConstraintId(20),
+                x: f64::NAN,
+                y: 12.0,
+            },
+        )));
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::SetCursorPositionHint {
+                id: PointerConstraintId(20),
+                x: 15.25,
+                y: 25.5,
+            },
+        )));
+    h.sync();
+    assert_eq!(
+        h.host.pc_set_regions,
+        vec![MockPcSetRegion {
+            surface_id: proto_a,
+            region: Some(region_b),
+        }]
+    );
+    assert_eq!(
+        h.host.pc_cursor_hints,
+        vec![MockPcCursorHint {
+            surface_id: proto_a,
+            x: 15.25,
+            y: 25.5,
+        }]
+    );
+    assert_eq!(h.host.regions_created, h.host.regions_destroyed);
+    assert!(
+        h.host.xdg_reqs.contains(&HostXdgReq::SurfaceCommit {
+            surface_id: proto_a
+        }),
+        "SetRegion/SetCursorPositionHint must commit host surface when clean: {:?}",
+        h.host.xdg_reqs
+    );
+
+    // When a surface has pending buffer state (`pending_buffer_delta`),
+    // `SetRegion` must NOT prematurely issue `wl_surface.commit()`.
+    h.host.xdg_reqs.clear();
+    h.client
+        .remote_display
+        .client(&ClientId(1))
+        .surface(&WlSurfaceId(981))
+        .unwrap()
+        .add_buffer_delta(Some((1, 0).into()));
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::SetRegion {
+                id: PointerConstraintId(20),
+                region: None,
+            },
+        )));
+    h.sync();
+    assert_eq!(
+        h.host.pc_set_regions.last(),
+        Some(&MockPcSetRegion {
+            surface_id: proto_a,
+            region: None,
+        })
+    );
+    assert!(
+        !h.host.xdg_reqs.contains(&HostXdgReq::SurfaceCommit {
+            surface_id: proto_a
+        }),
+        "SetRegion must not commit prematurely while buffer delta is pending: {:?}",
+        h.host.xdg_reqs
+    );
+    h.client
+        .remote_display
+        .client(&ClientId(1))
+        .surface(&WlSurfaceId(981))
+        .unwrap()
+        .drop_buffer();
+
+    // Same-frame `wl_pointer.enter` + `zwp_locked_pointer_v1.locked` +
+    // `wl_pointer.frame` MUST emit `PointerFrame([Enter])` strictly BEFORE
+    // `PointerConstraintEvent::Active`.
+    let host_ptr = h.host.pointer.clone().unwrap();
+    let locked_proxy = h.host.pc_locked[0].clone();
+    host_ptr.enter(7, &surf_a, 14.0, 22.0);
+    locked_proxy.locked();
+    host_ptr.frame();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::PointerFrame(vec![PointerEvent {
+                surface_id: WlSurfaceId(981),
+                position: (14.0, 22.0).into(),
+                kind: PointerEventKind::Enter { serial: 7 },
+            }]),
+            Event::PointerConstraint(PointerConstraintEvent::Active {
+                id: PointerConstraintId(20),
+            }),
+        ]
+    );
+
+    // `Oneshot` `Confined` on surface B: `confined` -> `unconfined` emits
+    // Active + Inactive, IMMEDIATELY destroys the defunct host proxy, and
+    // ignores any stale subsequent `confined`.
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::Create {
+                id: PointerConstraintId(21),
+                surface: cs_b,
+                kind: PointerConstraintKind::Confined,
+                lifetime: PointerConstraintLifetime::Oneshot,
+                region: None,
+            },
+        )));
+    h.sync();
+    let confined_proxy = h.host.pc_confined[0].clone();
+    h.host.pc_lifecycle.clear();
+    confined_proxy.confined();
+    confined_proxy.unconfined();
+    confined_proxy.confined();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::PointerConstraint(PointerConstraintEvent::Active {
+                id: PointerConstraintId(21),
+            }),
+            Event::PointerConstraint(PointerConstraintEvent::Inactive {
+                id: PointerConstraintId(21),
+            }),
+        ]
+    );
+    assert_eq!(
+        h.host.pc_lifecycle,
+        vec![HostPointerConstraintLifecycleReq::ConfinedDestroy(proto_b)]
+    );
+
+    // Seat pointer capability churn: destroys host constraint proxy strictly
+    // BEFORE `wl_pointer.release`, emits `Inactive`, and re-materializes ONLY
+    // the live `Persistent` lock when pointer capability returns.
+    h.host.pc_lifecycle.clear();
+    h.host
+        .seat
+        .as_ref()
+        .unwrap()
+        .capabilities(server_seat::Capability::Keyboard);
+    h.sync();
+    assert_eq!(
+        h.host.pc_lifecycle,
+        vec![
+            HostPointerConstraintLifecycleReq::LockedDestroy(proto_a),
+            HostPointerConstraintLifecycleReq::PointerRelease,
+        ]
+    );
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerConstraint(PointerConstraintEvent::Inactive {
+            id: PointerConstraintId(20),
+        })]
+    );
+
+    h.host.pc_lifecycle.clear();
+    h.host
+        .seat
+        .as_ref()
+        .unwrap()
+        .capabilities(server_seat::Capability::Pointer | server_seat::Capability::Keyboard);
+    h.sync();
+    assert_eq!(
+        h.host.pc_lifecycle,
+        vec![HostPointerConstraintLifecycleReq::LockedCreate(proto_a)]
+    );
+
+    // `SessionLocked(true)` destroys host proxy and emits `Inactive`;
+    // `SessionLocked(false)` restores it, and an idempotent resync `Create`
+    // with the same ID does NOT double-create on the host.
+    let locked_proxy2 = h.host.pc_locked.last().unwrap().clone();
+    locked_proxy2.locked();
+    h.sync();
+    let _ = h.drain_events();
+
+    h.host.pc_lifecycle.clear();
+    h.client.set_session_locked(true);
+    h.sync();
+    assert_eq!(
+        h.host.pc_lifecycle,
+        vec![HostPointerConstraintLifecycleReq::LockedDestroy(proto_a)]
+    );
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::SessionLocked(true),
+            Event::PointerConstraint(PointerConstraintEvent::Inactive {
+                id: PointerConstraintId(20),
+            }),
+        ]
+    );
+
+    h.host.pc_lifecycle.clear();
+    h.client.set_session_locked(false);
+    h.sync();
+    assert_eq!(
+        h.host.pc_lifecycle,
+        vec![HostPointerConstraintLifecycleReq::LockedCreate(proto_a)]
+    );
+
+    // Idempotent `wprsd` resync `Create` with the same ID must not create a
+    // second host proxy.
+    h.host.pc_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::PointerConstraint(
+            PointerConstraintRequest::Create {
+                id: PointerConstraintId(20),
+                surface: cs_a,
+                kind: PointerConstraintKind::Locked,
+                lifetime: PointerConstraintLifetime::Persistent,
+                region: None,
+            },
+        )));
+    h.sync();
+    assert!(
+        h.host.pc_lifecycle.is_empty(),
+        "Idempotent resync Create must not recreate live host constraint: {:?}",
+        h.host.pc_lifecycle
+    );
+}

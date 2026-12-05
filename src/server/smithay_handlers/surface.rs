@@ -1432,6 +1432,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
         }
     }
     on_commit_buffer_handler::<WprsServerState>(surface);
+    state.commit_pointer_constraints(surface_id);
     if was_deferred_before
         && !state
             .session

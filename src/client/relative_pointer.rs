@@ -73,6 +73,11 @@ impl RelativePointerFrameState {
         self.pending_frame_events.len()
     }
 
+    #[inline]
+    pub(crate) fn is_enter_barrier_open(&self, latest_enter_serial: Option<u32>) -> bool {
+        latest_enter_serial != self.last_dispatched_enter_serial
+    }
+
     pub(crate) fn on_relative_motion(
         &mut self,
         event: PointerRelativeMotionEvent,

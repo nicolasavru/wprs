@@ -17,6 +17,7 @@
 mod activation;
 mod async_encode;
 mod buffer_encode;
+mod pointer_constraints;
 mod surface;
 mod xdg_shell;
 
@@ -44,6 +45,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompos
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
 use smithay_client_toolkit::reexports::client::protocol::wl_output;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
+use smithay_client_toolkit::reexports::client::protocol::wl_region::WlRegion;
 use smithay_client_toolkit::reexports::client::protocol::wl_registry;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat as client_seat;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm;
@@ -51,6 +53,11 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
@@ -113,6 +120,14 @@ pub(super) struct WireOutputSnapshot {
     pub(super) xdg_name: Option<String>,
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) enum WirePointerConstraintEvent {
+    Locked,
+    Unlocked,
+    Confined,
+    Unconfined,
+}
+
 #[derive(Default)]
 pub(super) struct WireClientData {
     pub(super) registry: Option<wl_registry::WlRegistry>,
@@ -133,6 +148,8 @@ pub(super) struct WireClientData {
     pub(super) toplevel_icon_sizes: Vec<i32>,
     pub(super) toplevel_icon_done: bool,
     pub(super) xdg_activation: Option<XdgActivationV1>,
+    pub(super) pointer_constraints_global: Option<(u32, u32)>,
+    pub(super) pointer_constraints: Option<ZwpPointerConstraintsV1>,
     pub(super) single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     pub(super) viewporter: Option<WpViewporter>,
     pub(super) wl_outputs: HashMap<u32, wl_output::WlOutput>,
@@ -239,6 +256,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                 "xdg_activation_v1" => {
                     state.xdg_activation =
                         Some(registry.bind::<XdgActivationV1, _, _>(name, version.min(1), qh, ()));
+                },
+                "zwp_pointer_constraints_v1" => {
+                    state.pointer_constraints_global = Some((name, version));
+                    state.pointer_constraints =
+                        Some(registry.bind::<ZwpPointerConstraintsV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
                 },
                 _ => {},
             }
@@ -770,6 +797,86 @@ impl Dispatch<XdgActivationTokenV1, Arc<Mutex<Option<String>>>> for WireClientDa
     ) {
         if let xdg_activation_token_v1::Event::Done { token } = event {
             *received.lock().unwrap() = Some(token);
+        }
+    }
+}
+
+impl Dispatch<WlRegion, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlRegion,
+        _event: <WlRegion as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpPointerConstraintsV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpPointerConstraintsV1,
+        _event: <ZwpPointerConstraintsV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpLockedPointerV1, Arc<Mutex<Vec<WirePointerConstraintEvent>>>> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpLockedPointerV1,
+        event: zwp_locked_pointer_v1::Event,
+        events: &Arc<Mutex<Vec<WirePointerConstraintEvent>>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_locked_pointer_v1::Event::Locked => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WirePointerConstraintEvent::Locked);
+            },
+            zwp_locked_pointer_v1::Event::Unlocked => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WirePointerConstraintEvent::Unlocked);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpConfinedPointerV1, Arc<Mutex<Vec<WirePointerConstraintEvent>>>>
+    for WireClientData
+{
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpConfinedPointerV1,
+        event: zwp_confined_pointer_v1::Event,
+        events: &Arc<Mutex<Vec<WirePointerConstraintEvent>>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_confined_pointer_v1::Event::Confined => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WirePointerConstraintEvent::Confined);
+            },
+            zwp_confined_pointer_v1::Event::Unconfined => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WirePointerConstraintEvent::Unconfined);
+            },
+            _ => {},
         }
     }
 }
