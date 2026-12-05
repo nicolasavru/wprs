@@ -288,7 +288,8 @@ impl WprsClientState {
         };
         self.materialize_pointer_constraint_for_surface(target);
         self.materialize_idle_inhibitor_for_surface(target);
-        if !self.idle_inhibit.is_empty()
+        self.materialize_keyboard_shortcuts_inhibitor_for_surface(target);
+        if (!self.idle_inhibit.is_empty() || !self.keyboard_shortcuts_inhibit.is_empty())
             && let Some(children) = self
                 .remote_display
                 .clients
@@ -303,10 +304,12 @@ impl WprsClientState {
                 })
         {
             for child_id in children {
-                self.materialize_idle_inhibitor_for_surface(ClientSurface {
+                let child = ClientSurface {
                     client: client_id,
                     surface: child_id,
-                });
+                };
+                self.materialize_idle_inhibitor_for_surface(child);
+                self.materialize_keyboard_shortcuts_inhibitor_for_surface(child);
             }
         }
         Ok(())
@@ -323,6 +326,7 @@ impl WprsClientState {
         self.remove_pointer_constraints_for_surface(client_id, surface_id);
         self.on_text_input_surface_destroyed(client_id, surface_id);
         self.remove_idle_inhibitor_for_surface(client_id, surface_id);
+        self.remove_keyboard_shortcuts_inhibit_for_surface(client_id, surface_id);
         self.input.clear_cursor_for_surface(client_id, surface_id);
         self.object_bimap.remove_by_left(&(client_id, surface_id));
         if let Some(client) = self.remote_display.clients.get_mut(&client_id) {

@@ -18,6 +18,7 @@ mod activation;
 mod async_encode;
 mod buffer_encode;
 mod idle_inhibit;
+mod keyboard_shortcuts_inhibit;
 mod pointer_constraints;
 mod surface;
 mod system_bell;
@@ -60,6 +61,9 @@ use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface a
 use smithay_client_toolkit::reexports::client::protocol::wl_touch;
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1;
+use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1;
@@ -87,6 +91,8 @@ use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
 use smithay_client_toolkit::reexports::protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::xdg_output::zv1::client::zxdg_output_v1;
+use smithay_client_toolkit::reexports::protocols::xwayland::keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1;
+use smithay_client_toolkit::reexports::protocols::xwayland::keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1;
 
 use crate::serialization::Event;
 use crate::serialization::PriorityReceiver;
@@ -129,6 +135,12 @@ pub(super) struct WireOutputSnapshot {
     pub(super) xdg_logical_position: Option<(i32, i32)>,
     pub(super) xdg_logical_size: Option<(i32, i32)>,
     pub(super) xdg_name: Option<String>,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) enum WireKeyboardShortcutsInhibitEvent {
+    Active,
+    Inactive,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -221,6 +233,10 @@ pub(super) struct WireClientData {
     pub(super) text_input_manager: Option<ZwpTextInputManagerV3>,
     pub(super) idle_inhibit_global: Option<(u32, u32)>,
     pub(super) idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
+    pub(super) keyboard_shortcuts_inhibit_global: Option<(u32, u32)>,
+    pub(super) keyboard_shortcuts_inhibit_manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    pub(super) xwayland_keyboard_grab_global: Option<(u32, u32)>,
+    pub(super) xwayland_keyboard_grab_manager: Option<ZwpXwaylandKeyboardGrabManagerV1>,
     pub(super) system_bell_global: Option<(u32, u32)>,
     pub(super) system_bell: Option<XdgSystemBellV1>,
     pub(super) single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
@@ -359,6 +375,26 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                     state.idle_inhibit_global = Some((name, version));
                     state.idle_inhibit_manager =
                         Some(registry.bind::<ZwpIdleInhibitManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                },
+                "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
+                    state.keyboard_shortcuts_inhibit_global = Some((name, version));
+                    state.keyboard_shortcuts_inhibit_manager =
+                        Some(registry.bind::<ZwpKeyboardShortcutsInhibitManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                },
+                "zwp_xwayland_keyboard_grab_manager_v1" => {
+                    state.xwayland_keyboard_grab_global = Some((name, version));
+                    state.xwayland_keyboard_grab_manager =
+                        Some(registry.bind::<ZwpXwaylandKeyboardGrabManagerV1, _, _>(
                             name,
                             version.min(1),
                             qh,
@@ -1064,6 +1100,71 @@ impl Dispatch<ZwpIdleInhibitorV1, ()> for WireClientData {
         _state: &mut Self,
         _proxy: &ZwpIdleInhibitorV1,
         _event: <ZwpIdleInhibitorV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpKeyboardShortcutsInhibitManagerV1,
+        _event: <ZwpKeyboardShortcutsInhibitManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, Arc<Mutex<Vec<WireKeyboardShortcutsInhibitEvent>>>>
+    for WireClientData
+{
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpKeyboardShortcutsInhibitorV1,
+        event: zwp_keyboard_shortcuts_inhibitor_v1::Event,
+        events: &Arc<Mutex<Vec<WireKeyboardShortcutsInhibitEvent>>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Active => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WireKeyboardShortcutsInhibitEvent::Active);
+            },
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WireKeyboardShortcutsInhibitEvent::Inactive);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpXwaylandKeyboardGrabManagerV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpXwaylandKeyboardGrabManagerV1,
+        _event: <ZwpXwaylandKeyboardGrabManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpXwaylandKeyboardGrabV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpXwaylandKeyboardGrabV1,
+        _event: <ZwpXwaylandKeyboardGrabV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,

@@ -92,6 +92,7 @@ use crate::serialization::wayland::DataToTransfer;
 use crate::serialization::wayland::KeyInner;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::KeyboardEvent;
+use crate::serialization::wayland::KeyboardShortcutsInhibitEvent;
 use crate::serialization::wayland::OutputEvent;
 use crate::serialization::wayland::PointerConstraintEvent;
 use crate::serialization::wayland::PointerEvent;
@@ -1256,6 +1257,7 @@ impl WprsServerState {
         self.activation_manager_state
             .complete_all_pending_with_fallback();
         self.deactivate_all_pointer_constraints();
+        self.deactivate_all_keyboard_shortcuts_inhibitors();
         self.clear_text_input_focus();
         let Some(mut session) = self.session.take() else {
             return;
@@ -2381,6 +2383,7 @@ impl WprsServerState {
         }
         self.resync_pointer_constraints();
         self.resync_idle_inhibitors();
+        self.resync_keyboard_shortcuts_inhibitors();
 
         Ok(())
     }
@@ -2863,6 +2866,7 @@ impl WprsServerState {
             self.activation_manager_state
                 .complete_all_pending_with_fallback();
             self.deactivate_all_pointer_constraints();
+            self.deactivate_all_keyboard_shortcuts_inhibitors();
             self.clear_text_input_focus();
         } else {
             let mut surface_ids: Vec<WlSurfaceId> = self.object_map.keys().copied().collect();
@@ -2903,6 +2907,15 @@ impl WprsServerState {
     #[instrument(skip_all, level = "debug")]
     fn handle_text_input(&mut self, event: TextInputEvent) -> Result<()> {
         self.handle_text_input_event(event);
+        Ok(())
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn handle_keyboard_shortcuts_inhibit(
+        &mut self,
+        event: KeyboardShortcutsInhibitEvent,
+    ) -> Result<()> {
+        self.handle_keyboard_shortcuts_inhibit_event(event);
         Ok(())
     }
 
@@ -2953,6 +2966,9 @@ impl WprsServerState {
             },
             RecvType::Object(Event::Touch(event)) => self.handle_touch_event(event),
             RecvType::Object(Event::TextInput(event)) => self.handle_text_input(event),
+            RecvType::Object(Event::KeyboardShortcutsInhibit(event)) => {
+                self.handle_keyboard_shortcuts_inhibit(event)
+            },
             RecvType::Object(Event::Output(output_event)) => self.handle_output(output_event),
             RecvType::Object(Event::Selection(selection_event)) => {
                 self.handle_selection_event(selection_event)

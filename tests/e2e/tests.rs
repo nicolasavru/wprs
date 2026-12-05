@@ -73,6 +73,8 @@ use crate::mock_host::MockHost;
 use crate::mock_host::MockHostDataControl;
 use crate::remote_app::AppDndEvent;
 use crate::remote_app::AppKeyboardEvent;
+use crate::remote_app::AppKeyboardShortcutsInhibitEvent;
+use crate::remote_app::AppKeyboardShortcutsInhibitEventKind;
 use crate::remote_app::AppPointerConstraintEventKind;
 use crate::remote_app::AppPointerEvent;
 use crate::remote_app::AppPointerGestureEvent;
@@ -9534,6 +9536,389 @@ fn e2e_wl_touch_dynamic_capability_lock_and_reconnect() {
         ] if (*x, *y) == (12.0, 34.0)
     ));
 
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_keyboard_shortcuts_inhibit_v1_roundtrip_lock_and_reconnect() {
+    let mut h = E2eHarness::with_mock_host(
+        "ksi-v1-roundtrip",
+        ClientOptions::default(),
+        MockHost::with_keyboard_shortcuts_inhibit(true),
+    );
+    let frame_a = make_pattern_frame(160, 120, 71);
+    let (tl_a, _buf_a) = map_initial_toplevel(
+        &mut h,
+        "Shortcuts Inhibit A",
+        "org.wprs.e2e.ksi.a",
+        None,
+        160,
+        120,
+        &frame_a,
+    );
+    let frame_b = make_pattern_frame(160, 120, 73);
+    let (tl_b, _buf_b) = map_initial_toplevel(
+        &mut h,
+        "Shortcuts Inhibit B",
+        "org.wprs.e2e.ksi.b",
+        None,
+        160,
+        120,
+        &frame_b,
+    );
+    let host_a = h.host.toplevel_surface(0);
+    let host_b = h.host.toplevel_surface(1);
+
+    // 1. Inhibit on A -> host receives inhibitor -> host activates & deactivates
+    //    -> remote app receives truthful Active / Inactive events.
+    let inh_a = h.app.inhibit_keyboard_shortcuts(&tl_a.surface, 1);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives keyboard shortcuts inhibitor on A",
+        |h| h.host.is_surface_keyboard_shortcuts_inhibited(&host_a),
+    );
+    assert_eq!(h.host.state.ksi_created, 1);
+    assert_eq!(h.host.state.ksi_already_inhibited_errors, 0);
+    assert!(h.app.state.keyboard_shortcuts_inhibit_events.is_empty());
+
+    h.host.activate_keyboard_shortcuts_inhibitor(&host_a);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "RemoteApp receives Active event for inhibitor A",
+        |h| {
+            h.app.state.keyboard_shortcuts_inhibit_events
+                == vec![AppKeyboardShortcutsInhibitEvent {
+                    tag: 1,
+                    kind: AppKeyboardShortcutsInhibitEventKind::Active,
+                }]
+        },
+    );
+
+    h.host.deactivate_keyboard_shortcuts_inhibitor(&host_a);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "RemoteApp receives Inactive event for inhibitor A",
+        |h| h.app.state.keyboard_shortcuts_inhibit_events.len() == 2,
+    );
+    assert_eq!(
+        h.app.state.keyboard_shortcuts_inhibit_events[1],
+        AppKeyboardShortcutsInhibitEvent {
+            tag: 1,
+            kind: AppKeyboardShortcutsInhibitEventKind::Inactive,
+        }
+    );
+
+    h.host.activate_keyboard_shortcuts_inhibitor(&host_a);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "RemoteApp receives second Active event before lock",
+        |h| h.app.state.keyboard_shortcuts_inhibit_events.len() == 3,
+    );
+    h.app.state.keyboard_shortcuts_inhibit_events.clear();
+
+    // 2. `SessionLocked(true)` destroys host inhibitor A, sends Inactive to
+    //    RemoteApp, and defers new inhibitor B until unlock.
+    h.client.as_mut().unwrap().state.set_session_locked(true);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "SessionLocked(true) tears down host inhibitor and sends Inactive to RemoteApp",
+        |h| {
+            h.server.state().is_session_locked()
+                && h.host.active_keyboard_shortcuts_inhibitor_count() == 0
+                && h.app.state.keyboard_shortcuts_inhibit_events
+                    == vec![AppKeyboardShortcutsInhibitEvent {
+                        tag: 1,
+                        kind: AppKeyboardShortcutsInhibitEventKind::Inactive,
+                    }]
+        },
+    );
+    h.app.state.keyboard_shortcuts_inhibit_events.clear();
+
+    let inh_b = h.app.inhibit_keyboard_shortcuts(&tl_b.surface, 2);
+    h.roundtrip_app();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert_eq!(h.host.active_keyboard_shortcuts_inhibitor_count(), 0);
+
+    h.client.as_mut().unwrap().state.set_session_locked(false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "SessionLocked(false) restores host inhibitors for both A and B",
+        |h| {
+            !h.server.state().is_session_locked()
+                && h.host.is_surface_keyboard_shortcuts_inhibited(&host_a)
+                && h.host.is_surface_keyboard_shortcuts_inhibited(&host_b)
+        },
+    );
+    h.host.activate_keyboard_shortcuts_inhibitor(&host_a);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "RemoteApp receives post-unlock Active on A",
+        |h| {
+            h.app.state.keyboard_shortcuts_inhibit_events
+                == vec![AppKeyboardShortcutsInhibitEvent {
+                    tag: 1,
+                    kind: AppKeyboardShortcutsInhibitEventKind::Active,
+                }]
+        },
+    );
+    h.app.state.keyboard_shortcuts_inhibit_events.clear();
+
+    // 3. `wprsc` detach tears down old host inhibitors + manager and sends
+    //    Inactive to RemoteApp; destroying B while detached and reconnecting
+    //    onto a fresh host resyncs ONLY A.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc disconnect tears down old host inhibitors and deactivates RemoteApp",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.host.state.ksi_manager_destroyed == 1
+                && h.host.active_keyboard_shortcuts_inhibitor_count() == 0
+                && h.app.state.keyboard_shortcuts_inhibit_events
+                    == vec![AppKeyboardShortcutsInhibitEvent {
+                        tag: 1,
+                        kind: AppKeyboardShortcutsInhibitEventKind::Inactive,
+                    }]
+        },
+    );
+    assert_eq!(h.host.state.ksi_destroyed_after_surface, 0);
+    h.app.state.keyboard_shortcuts_inhibit_events.clear();
+
+    inh_b.destroy();
+    h.app.flush();
+    h.roundtrip_app();
+
+    h.reconnect_client_on_host(
+        ClientOptions::default(),
+        MockHost::with_keyboard_shortcuts_inhibit(true),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host resyncs toplevels and re-inhibits only A",
+        |h| h.host.toplevel_count() == 2 && h.host.active_keyboard_shortcuts_inhibitor_count() == 1,
+    );
+    let new_host_a = (0..h.host.toplevel_count())
+        .map(|i| h.host.toplevel_surface(i))
+        .find(|s| h.host.is_surface_keyboard_shortcuts_inhibited(s))
+        .expect("fresh host must have inhibitor on resynced A");
+    h.host.activate_keyboard_shortcuts_inhibitor(&new_host_a);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "RemoteApp receives post-reconnect Active on A",
+        |h| {
+            h.app.state.keyboard_shortcuts_inhibit_events
+                == vec![AppKeyboardShortcutsInhibitEvent {
+                    tag: 1,
+                    kind: AppKeyboardShortcutsInhibitEventKind::Active,
+                }]
+        },
+    );
+
+    // 4. Destroying Toplevel A while still inhibited tears down the host
+    //    inhibitor strictly BEFORE destroying the host `wl_surface`.
+    tl_a.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host tears down inhibited toplevel A cleanly",
+        |h| h.host.toplevel_count() == 1 && h.host.active_keyboard_shortcuts_inhibitor_count() == 0,
+    );
+    assert_eq!(h.host.state.ksi_destroyed_after_surface, 0);
+    assert_eq!(h.host.state.ksi_already_inhibited_errors, 0);
+
+    inh_a.destroy();
+    tl_b.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host tears down remaining window cleanly",
+        |h| h.host.toplevel_count() == 0,
+    );
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_xwayland_keyboard_grab_v1_bridge_and_coexistence() {
+    let mut h = E2eHarness::with_mock_host(
+        "xwayland-keyboard-grab-bridge",
+        ClientOptions::default(),
+        MockHost::with_keyboard_shortcuts_inhibit(true),
+    );
+    let frame = make_pattern_frame(160, 120, 79);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "XWayland Grab Bridge Window",
+        "org.wprs.e2e.xwayland_grab",
+        None,
+        160,
+        120,
+        &frame,
+    );
+    let host_surface = h.host.toplevel_surface(0);
+
+    // 1. Two XWayland grabs on the same surface bridge onto ONE host
+    //    `zwp_keyboard_shortcuts_inhibitor_v1`.
+    let grab1 = h.app.grab_xwayland_keyboard(&toplevel.surface);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives bridged shortcuts inhibitor for XWayland grab1",
+        |h| {
+            h.host
+                .is_surface_keyboard_shortcuts_inhibited(&host_surface)
+        },
+    );
+    let grab2 = h.app.grab_xwayland_keyboard(&toplevel.surface);
+    h.roundtrip_app();
+    assert_eq!(h.host.state.ksi_created, 1);
+    assert_eq!(h.host.state.ksi_already_inhibited_errors, 0);
+
+    // 2. Host activates the bridged inhibitor; creating a native
+    //    `zwp_keyboard_shortcuts_inhibitor_v1` on the same surface coexists
+    //    without triggering `already_inhibited` and immediately gets `Active`.
+    h.host.activate_keyboard_shortcuts_inhibitor(&host_surface);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd receives host active event while grab holds surface",
+        |h| {
+            h.server
+                .state()
+                .keyboard_shortcuts_inhibited_surface_count()
+                == 1
+        },
+    );
+    for _ in 0..4 {
+        h.pump_once();
+    }
+
+    let inh = h.app.inhibit_keyboard_shortcuts(&toplevel.surface, 7);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "coexisting shortcut inhibitor immediately receives Active",
+        |h| {
+            h.app.state.keyboard_shortcuts_inhibit_events
+                == vec![AppKeyboardShortcutsInhibitEvent {
+                    tag: 7,
+                    kind: AppKeyboardShortcutsInhibitEventKind::Active,
+                }]
+        },
+    );
+    assert_eq!(h.host.state.ksi_created, 1);
+    assert_eq!(h.host.state.ksi_already_inhibited_errors, 0);
+
+    // 3. Releasing both grabs keeps host inhibitor alive while `inh` is alive.
+    grab1.destroy();
+    grab2.destroy();
+    h.app.flush();
+    h.roundtrip_app();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert!(
+        h.host
+            .is_surface_keyboard_shortcuts_inhibited(&host_surface)
+    );
+    assert_eq!(h.host.state.ksi_destroyed, 0);
+
+    // 4. Adding grab3, then destroying `inh`, keeps host inhibitor alive until
+    //    grab3 is destroyed.
+    let grab3 = h.app.grab_xwayland_keyboard(&toplevel.surface);
+    h.roundtrip_app();
+    inh.destroy();
+    h.app.flush();
+    h.roundtrip_app();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert!(
+        h.host
+            .is_surface_keyboard_shortcuts_inhibited(&host_surface)
+    );
+    assert_eq!(h.host.state.ksi_destroyed, 0);
+
+    grab3.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "releasing final grab tears down host shortcuts inhibitor",
+        |h| h.host.active_keyboard_shortcuts_inhibitor_count() == 0,
+    );
+    assert_eq!(h.host.state.ksi_destroyed, 1);
+    assert_eq!(h.host.state.ksi_destroyed_after_surface, 0);
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_keyboard_shortcuts_inhibit_v1_missing_host_global_degrades_gracefully() {
+    let mut h = E2eHarness::with_mock_host(
+        "ksi-v1-missing-host",
+        ClientOptions::default(),
+        MockHost::with_keyboard_shortcuts_inhibit(false),
+    );
+    let frame1 = make_pattern_frame(160, 120, 83);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "No Shortcuts Inhibit Host",
+        "org.wprs.e2e.ksi.missing",
+        None,
+        160,
+        120,
+        &frame1,
+    );
+
+    // Both shortcut inhibition and XWayland keyboard grab degrade cleanly to
+    // no-ops on a host omitting `zwp_keyboard_shortcuts_inhibit_manager_v1`.
+    let inh = h.app.inhibit_keyboard_shortcuts(&toplevel.surface, 9);
+    let grab = h.app.grab_xwayland_keyboard(&toplevel.surface);
+    h.roundtrip_app();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert_eq!(h.host.state.ksi_created, 0);
+    assert!(h.app.state.keyboard_shortcuts_inhibit_events.is_empty());
+
+    h.client.as_mut().unwrap().state.set_session_locked(true);
+    h.pump_until(DEFAULT_TIMEOUT, "session locked", |h| {
+        h.server.state().is_session_locked()
+    });
+    h.client.as_mut().unwrap().state.set_session_locked(false);
+    h.pump_until(DEFAULT_TIMEOUT, "session unlocked", |h| {
+        !h.server.state().is_session_locked()
+    });
+    assert_eq!(h.host.state.ksi_created, 0);
+
+    // Rendering keeps working cleanly.
+    let frame2 = make_pattern_frame(160, 120, 89);
+    let buf2 = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame2);
+    toplevel.surface.attach(Some(&buf2.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 160, 120);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "second frame rendered cleanly", |h| {
+        h.host
+            .toplevel_buffer(0)
+            .is_some_and(|b| b.pixels == frame2)
+    });
+
+    grab.destroy();
+    inh.destroy();
     toplevel.destroy();
     h.app.flush();
     h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {

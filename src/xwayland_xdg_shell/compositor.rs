@@ -91,6 +91,7 @@ use crate::utils::SerialMap;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
 use crate::xwayland_xdg_shell::client::Role;
+use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabServerState;
 use crate::xwayland_xdg_shell::wmname;
 
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
@@ -255,6 +256,7 @@ pub struct WprsCompositorState {
     pub output_manager_state: OutputManagerState,
     pub data_device_state: DataDeviceState,
     pub xwayland_shell_state: XWaylandShellState,
+    pub xwayland_keyboard_grab_state: XWaylandKeyboardGrabServerState,
     pub primary_selection_state: PrimarySelectionState,
     pub decoration_behavior: DecorationBehavior,
 
@@ -268,7 +270,53 @@ pub struct WprsCompositorState {
     pub xwm: Option<X11Wm>,
 }
 
+#[cfg(all(test, not(miri)))]
+#[derive(Default)]
+pub(crate) struct TestXWaylandClientData {
+    pub(crate) compositor_state: CompositorClientState,
+}
+
+#[cfg(all(test, not(miri)))]
+impl smithay::reexports::wayland_server::backend::ClientData for TestXWaylandClientData {
+    fn initialized(&self, _client_id: smithay::reexports::wayland_server::backend::ClientId) {}
+    fn disconnected(
+        &self,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        _reason: smithay::reexports::wayland_server::backend::DisconnectReason,
+    ) {
+    }
+}
+
 impl WprsCompositorState {
+    fn new_without_xwayland(dh: DisplayHandle, decoration_behavior: DecorationBehavior) -> Self {
+        let mut seat_state = SeatState::new();
+        let seat = seat_state.new_wl_seat(&dh, "wprs");
+        Self {
+            dh: dh.clone(),
+            compositor_state: CompositorState::new::<WprsState>(&dh),
+            start_time: Instant::now(),
+            shm_state: ShmState::new::<WprsState>(&dh, Vec::new()),
+            seat_state,
+            output_manager_state: OutputManagerState::new_with_xdg_output::<WprsState>(&dh),
+            xwayland_shell_state: XWaylandShellState::new::<WprsState>(&dh),
+            xwayland_keyboard_grab_state: XWaylandKeyboardGrabServerState::new(&dh),
+            data_device_state: DataDeviceState::new::<WprsState>(&dh),
+            primary_selection_state: PrimarySelectionState::new::<WprsState>(&dh),
+            decoration_behavior,
+            seat,
+            outputs: HashMap::new(),
+            serial_map: SerialMap::new(),
+            pressed_keys: HashSet::new(),
+            pressed_buttons: HashSet::new(),
+            xwm: None,
+        }
+    }
+
+    #[cfg(all(test, not(miri)))]
+    pub(crate) fn new_for_test(dh: DisplayHandle, decoration_behavior: DecorationBehavior) -> Self {
+        Self::new_without_xwayland(dh, decoration_behavior)
+    }
+
     /// # Panics
     /// On failure launching xwayland.
     pub fn new<K, V, I>(
@@ -283,8 +331,7 @@ impl WprsCompositorState {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        let mut seat_state = SeatState::new();
-        let seat = seat_state.new_wl_seat(&dh, "wprs");
+        let state = Self::new_without_xwayland(dh.clone(), decoration_behavior);
 
         let (xwayland, client) = XWayland::spawn(
             &dh,
@@ -334,24 +381,7 @@ impl WprsCompositorState {
             },
         }
 
-        Self {
-            dh: dh.clone(),
-            compositor_state: CompositorState::new::<WprsState>(&dh),
-            start_time: Instant::now(),
-            shm_state: ShmState::new::<WprsState>(&dh, Vec::new()),
-            seat_state,
-            output_manager_state: OutputManagerState::new_with_xdg_output::<WprsState>(&dh),
-            xwayland_shell_state: XWaylandShellState::new::<WprsState>(&dh),
-            data_device_state: DataDeviceState::new::<WprsState>(&dh),
-            primary_selection_state: PrimarySelectionState::new::<WprsState>(&dh),
-            decoration_behavior,
-            seat,
-            outputs: HashMap::new(),
-            serial_map: SerialMap::new(),
-            pressed_keys: HashSet::new(),
-            pressed_buttons: HashSet::new(),
-            xwm: None,
-        }
+        state
     }
 
     pub(crate) fn output_logical_rects(&self) -> Vec<(u32, Rectangle<i32, Logical>)> {
@@ -461,6 +491,10 @@ impl CompositorHandler for WprsState {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        #[cfg(all(test, not(miri)))]
+        if let Some(data) = client.get_data::<TestXWaylandClientData>() {
+            return &data.compositor_state;
+        }
         &client
             .get_data::<XWaylandClientData>()
             .unwrap()
@@ -469,6 +503,7 @@ impl CompositorHandler for WprsState {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         compositor::add_destruction_hook(surface, |state: &mut Self, surface| {
+            state.on_compositor_surface_destroyed_keyboard_grabs(&surface.id());
             state.remove_surface(&surface.id());
         });
     }
@@ -907,6 +942,8 @@ pub fn associate_x11_surface(
             .location(loc!())?;
         xwayland_surface.parent_id.clone()
     };
+
+    state.materialize_keyboard_shortcuts_inhibitor_for_surface(&surface.id());
 
     if let Some(parent_id) = assigned_parent_id
         && parent_id != surface.id()

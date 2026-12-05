@@ -2098,3 +2098,74 @@ fn test_touch_event_wire_priority_non_coalescing_finite_and_roundtrip() {
         );
     }
 }
+
+#[test]
+fn test_keyboard_shortcuts_inhibit_wire_priority_non_coalescing_and_roundtrip() {
+    use crate::serialization::CoalesceOutcome;
+    use crate::serialization::Event;
+    use crate::serialization::OutboundPriority;
+    use crate::serialization::Request;
+    use crate::serialization::Serializable;
+
+    let surface = ClientSurface {
+        client: ClientId(7),
+        surface: WlSurfaceId(99),
+    };
+    let req_on = Request::KeyboardShortcutsInhibit(KeyboardShortcutsInhibitRequest {
+        surface,
+        inhibit: true,
+    });
+    let req_off = Request::KeyboardShortcutsInhibit(KeyboardShortcutsInhibitRequest {
+        surface,
+        inhibit: false,
+    });
+
+    assert_eq!(req_on.priority(), OutboundPriority::Normal);
+    assert_eq!(req_off.priority(), OutboundPriority::Normal);
+
+    let mut older_req = req_on.clone();
+    assert_eq!(
+        older_req.try_coalesce(req_off.clone()),
+        CoalesceOutcome::KeepSeparate(req_off.clone())
+    );
+    let mut older_same_req = req_on.clone();
+    assert_eq!(
+        older_same_req.try_coalesce(req_on.clone()),
+        CoalesceOutcome::KeepSeparate(req_on.clone())
+    );
+
+    for req in [req_on, req_off] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, req);
+    }
+
+    let ev_active = Event::KeyboardShortcutsInhibit(KeyboardShortcutsInhibitEvent {
+        surface,
+        active: true,
+    });
+    let ev_inactive = Event::KeyboardShortcutsInhibit(KeyboardShortcutsInhibitEvent {
+        surface,
+        active: false,
+    });
+
+    assert_eq!(ev_active.priority(), OutboundPriority::Normal);
+    assert_eq!(ev_inactive.priority(), OutboundPriority::Normal);
+
+    let mut older_ev = ev_active.clone();
+    assert_eq!(
+        older_ev.try_coalesce(ev_inactive.clone()),
+        CoalesceOutcome::KeepSeparate(ev_inactive.clone())
+    );
+    let mut older_same_ev = ev_active.clone();
+    assert_eq!(
+        older_same_ev.try_coalesce(ev_active.clone()),
+        CoalesceOutcome::KeepSeparate(ev_active.clone())
+    );
+
+    for ev in [ev_active, ev_inactive] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&ev).unwrap();
+        let decoded = rkyv::from_bytes::<Event, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, ev);
+    }
+}

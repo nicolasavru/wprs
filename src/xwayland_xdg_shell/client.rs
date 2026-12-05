@@ -25,6 +25,7 @@ use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::z
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::Resource;
+use smithay_client_toolkit::reexports::client::backend::ObjectId as ClientObjectId;
 use smithay::utils::Logical;
 use smithay::utils::Point as SmithayPoint;
 use smithay::utils::Rectangle;
@@ -141,6 +142,9 @@ use crate::xwayland_xdg_shell::compositor::X11ParentForSubsurface;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
 use crate::xwayland_xdg_shell::decoration::SubSurfaceResizeState;
 use crate::xwayland_xdg_shell::decoration::handle_window_frame_pointer_event;
+use crate::xwayland_xdg_shell::keyboard_grab::OuterKeyboardShortcutsInhibitManager;
+use crate::xwayland_xdg_shell::keyboard_grab::OuterKeyboardShortcutsInhibitor;
+use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabBridge;
 use crate::xwayland_xdg_shell::xsurface_from_client_surface;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
@@ -307,6 +311,12 @@ pub struct WprsClientState {
     pub qh: QueueHandle<WprsState>,
     pub(crate) conn: Connection,
 
+    // Declared ahead of `keyboard_shortcuts_inhibit_manager`, `seat_state`,
+    // and `seat_objects` so outer `zwp_keyboard_shortcuts_inhibitor_v1.destroy`
+    // always precedes outer manager `destroy()` and `wl_seat.release()`.
+    pub(crate) keyboard_shortcuts_inhibit_bridge:
+        XWaylandKeyboardGrabBridge<ObjectId, ClientObjectId, OuterKeyboardShortcutsInhibitor>,
+    pub(crate) keyboard_shortcuts_inhibit_manager: Option<OuterKeyboardShortcutsInhibitManager>,
     pub registry_state: RegistryState,
     pub seat_state: SeatState,
     pub output_state: OutputState,
@@ -351,6 +361,10 @@ impl WprsClientState {
         Ok(Self {
             qh: qh.clone(),
             conn,
+            keyboard_shortcuts_inhibit_bridge: XWaylandKeyboardGrabBridge::new(),
+            keyboard_shortcuts_inhibit_manager: OuterKeyboardShortcutsInhibitManager::bind(
+                globals, &qh,
+            ),
             registry_state: RegistryState::new(globals),
             seat_state: SeatState::new(globals, &qh),
             output_state: OutputState::new(globals, &qh),
@@ -697,7 +711,9 @@ impl SeatHandler for WprsState {
         &mut self.client_state.seat_state
     }
 
-    fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: WlSeat) {}
+    fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: WlSeat) {
+        self.materialize_all_outer_keyboard_shortcuts_inhibitors();
+    }
 
     fn new_capability(
         &mut self,
@@ -790,7 +806,13 @@ impl SeatHandler for WprsState {
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
+        // Destroy outer `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly
+        // before releasing `wl_seat`.
+        self.on_outer_seat_removed_keyboard_shortcuts_inhibit(&seat.id());
         self.client_state.seat_objects.retain(|s| s.seat != seat);
+        if seat.version() >= 5 && seat.is_alive() {
+            seat.release();
+        }
         if self
             .client_state
             .last_pointer_press
@@ -2218,7 +2240,7 @@ impl ProvidesRegistryState for WprsState {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.client_state.registry_state
     }
-    registry_handlers![OutputState, SeatState,];
+    registry_handlers![OutputState, SeatState, OuterKeyboardShortcutsInhibitManager,];
 }
 
 struct SubCompositorData;
