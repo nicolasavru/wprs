@@ -2265,17 +2265,67 @@ pub fn tile_wire_bytes(tile: &CompressedTile) -> u64 {
     STREAM_TILE_PREFIX_BYTES + put_bytes + body_bytes
 }
 
-/// Wire-size and optional degraded-JPEG quadrant masks reported by
-/// [`encode_prepared_frame_with_stats`].
+/// Wire-size, video-classification counters, and optional degraded-JPEG
+/// quadrant masks reported by [`encode_prepared_frame_with_stats`].
 #[derive(Debug, Default)]
 pub struct EncodeFrameStats {
     /// Exact serialized wire byte count of all streamed tiles (excluding the
     /// [`RawBufferHeader`], which is measured via [`header_wire_bytes`]).
     pub tiles_wire_bytes: u64,
+    /// Total pixel area covered by streamed dirty tiles (including cache hits
+    /// and solid tiles).
+    pub dirty_pixels: u64,
+    /// Pixel area of streamed tiles encoded as non-`TextSafe` `LeafPayload::Jpeg`
+    /// photo payloads.
+    pub photo_pixels: u64,
+    /// Whether any streamed tile in this `Argb8888` frame carried non-opaque
+    /// alpha (`alpha != 0xFF`).
+    pub has_translucent_alpha: bool,
     /// When `track_lossy` was `true` (a degraded Hybrid tier), one `(rect, mask)`
     /// pair per streamed tile indicating which quadrants carried sub-Tier-0 JPEG
     /// payloads (`LOSSY_MASK_*`) vs. sharp/lossless (`0`). Empty otherwise.
     pub tile_lossy_masks: Vec<(TileRect, u8)>,
+}
+
+#[inline(always)]
+fn alpha_channel_is_translucent(alpha: &AlphaChannel) -> bool {
+    !matches!(alpha, AlphaChannel::Omitted | AlphaChannel::Constant(0xFF))
+}
+
+#[inline(always)]
+fn leaf_video_stats(area: u64, leaf: &LeafPayload, has_alpha: bool) -> (u64, bool) {
+    match leaf {
+        LeafPayload::Solid(px) => (0, has_alpha && px[3] != 0xFF),
+        LeafPayload::Palette {
+            has_alpha: pal_alpha,
+            ..
+        } => (0, has_alpha && *pal_alpha),
+        LeafPayload::AosZstd { alpha, .. } => (0, has_alpha && alpha_channel_is_translucent(alpha)),
+        LeafPayload::Jpeg { alpha, .. } => (area, has_alpha && alpha_channel_is_translucent(alpha)),
+    }
+}
+
+#[inline(always)]
+fn tile_video_stats(rect: TileRect, tile: &CompressedTile, has_alpha: bool) -> (u64, u64, bool) {
+    let area = u64::from(rect.w) * u64::from(rect.h);
+    match &tile.payload {
+        TilePayload::Leaf(leaf) => {
+            let (photo, translucent) = leaf_video_stats(area, leaf, has_alpha);
+            (area, photo, translucent)
+        },
+        TilePayload::Split(subs) => {
+            let mut photo = 0u64;
+            let mut translucent = false;
+            for sub in subs {
+                let sub_area = u64::from(sub.rect.w) * u64::from(sub.rect.h);
+                let (p, t) = leaf_video_stats(sub_area, &sub.payload, has_alpha);
+                photo += p;
+                translucent |= t;
+            }
+            (area, photo, translucent)
+        },
+        TilePayload::CacheHit(_) => (area, 0, false),
+    }
 }
 
 /// Encodes and returns one Phase-B incremental tile from `shadow_aos`.
@@ -2414,6 +2464,9 @@ fn run_phase_b_exact_affinity(
     put_results: &[AtomicU64],
     lossy_masks: &[AtomicU8],
     wire_bytes_total: &AtomicU64,
+    dirty_pixels_total: &AtomicU64,
+    photo_pixels_total: &AtomicU64,
+    translucent_seen: &AtomicBool,
     tiles_tx: &crossbeam_channel::Sender<CompressedTile>,
     disconnected: &AtomicBool,
 ) {
@@ -2492,6 +2545,9 @@ fn run_phase_b_exact_affinity(
     let buckets = unsafe { slice::from_raw_parts(bucket_storage.as_ptr().cast::<WorkBucket>(), p) };
     compressor.pool.execute(n_tiles, |state| {
         let mut local_wire_bytes = 0u64;
+        let mut local_dirty_pixels = 0u64;
+        let mut local_photo_pixels = 0u64;
+        let mut local_translucent = false;
         let mut iter = WorkStealIter::new(buckets, state.worker_idx);
         while let Some(pos) = iter.next_idx() {
             let tile_idx = home[pos] as usize;
@@ -2515,12 +2571,21 @@ fn run_phase_b_exact_affinity(
                 state,
             );
             local_wire_bytes += tile_wire_bytes(&tile);
+            let (dirty_px, photo_px, translucent) = tile_video_stats(rect, &tile, has_alpha);
+            local_dirty_pixels += dirty_px;
+            local_photo_pixels += photo_px;
+            local_translucent |= translucent;
             if tiles_tx.send(tile).is_err() {
                 disconnected.store(true, Ordering::Relaxed);
                 break;
             }
         }
         wire_bytes_total.fetch_add(local_wire_bytes, Ordering::Relaxed);
+        dirty_pixels_total.fetch_add(local_dirty_pixels, Ordering::Relaxed);
+        photo_pixels_total.fetch_add(local_photo_pixels, Ordering::Relaxed);
+        if local_translucent {
+            translucent_seen.store(true, Ordering::Relaxed);
+        }
     });
 }
 
@@ -2567,6 +2632,9 @@ fn encode_prepared_frame_inner(
         Vec::new()
     };
     let wire_bytes_total = AtomicU64::new(0);
+    let dirty_pixels_total = AtomicU64::new(0);
+    let photo_pixels_total = AtomicU64::new(0);
+    let translucent_seen = AtomicBool::new(false);
     let actions = prepared.cache_plan.as_ref().map(|p| p.actions.as_slice());
     let metas: Option<&[TileEncodeMeta]> = match &prepared.cache_plan {
         Some(plan) => Some(plan.metas.as_slice()),
@@ -2591,6 +2659,9 @@ fn encode_prepared_frame_inner(
             &put_results,
             &lossy_masks,
             &wire_bytes_total,
+            &dirty_pixels_total,
+            &photo_pixels_total,
+            &translucent_seen,
             &tiles_tx,
             &disconnected,
         );
@@ -2598,6 +2669,9 @@ fn encode_prepared_frame_inner(
         let next_tile = AtomicUsize::new(0);
         compressor.pool.execute(n_tiles, |state| {
             let mut local_wire_bytes = 0u64;
+            let mut local_dirty_pixels = 0u64;
+            let mut local_photo_pixels = 0u64;
+            let mut local_translucent = false;
             loop {
                 let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
                 if tile_idx >= n_tiles {
@@ -2623,12 +2697,21 @@ fn encode_prepared_frame_inner(
                     state,
                 );
                 local_wire_bytes += tile_wire_bytes(&tile);
+                let (dirty_px, photo_px, translucent) = tile_video_stats(rect, &tile, has_alpha);
+                local_dirty_pixels += dirty_px;
+                local_photo_pixels += photo_px;
+                local_translucent |= translucent;
                 if tiles_tx.send(tile).is_err() {
                     disconnected.store(true, Ordering::Relaxed);
                     break;
                 }
             }
             wire_bytes_total.fetch_add(local_wire_bytes, Ordering::Relaxed);
+            dirty_pixels_total.fetch_add(local_dirty_pixels, Ordering::Relaxed);
+            photo_pixels_total.fetch_add(local_photo_pixels, Ordering::Relaxed);
+            if local_translucent {
+                translucent_seen.store(true, Ordering::Relaxed);
+            }
         });
     }
 
@@ -2695,6 +2778,9 @@ fn encode_prepared_frame_inner(
     };
     let stats = EncodeFrameStats {
         tiles_wire_bytes: wire_bytes_total.into_inner(),
+        dirty_pixels: dirty_pixels_total.into_inner(),
+        photo_pixels: photo_pixels_total.into_inner(),
+        has_translucent_alpha: translucent_seen.into_inner(),
         tile_lossy_masks,
     };
     (tiles, stats)

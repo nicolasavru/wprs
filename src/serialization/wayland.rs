@@ -20,6 +20,8 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Error;
 use enum_as_inner::EnumAsInner;
+use num_enum::IntoPrimitive;
+use num_enum::TryFromPrimitive;
 use rkyv::Archive;
 use rkyv::Deserialize;
 use rkyv::Serialize;
@@ -118,6 +120,50 @@ impl SubSurfaceId {
 pub enum BufferFormat {
     Argb8888,
     Xrgb8888,
+}
+
+/// Wire video codec identifier for [`crate::serialization::framing::VideoFrame`].
+///
+/// Explicit numeric discriminants allow adding hardware-accelerated codecs
+/// (such as H.264/H.265) without altering the surrounding framing layout.
+#[derive(
+    Archive,
+    Deserialize,
+    Serialize,
+    Debug,
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    IntoPrimitive,
+    TryFromPrimitive,
+)]
+#[repr(u8)]
+pub enum VideoCodec {
+    Av1 = 1,
+}
+
+/// Color matrix and quantization range carried by [`crate::serialization::framing::VideoFrame`].
+#[derive(
+    Archive,
+    Deserialize,
+    Serialize,
+    Debug,
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Default,
+    IntoPrimitive,
+    TryFromPrimitive,
+)]
+#[repr(u8)]
+pub enum VideoColorSpace {
+    Bt709Limited = 0,
+    #[default]
+    Bt709Full = 1,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]

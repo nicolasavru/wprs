@@ -555,7 +555,7 @@ impl DndHarness {
                 .expect("timed out waiting for request")
             {
                 SendType::Object(req) => return req,
-                SendType::RawBuffer(_) => {},
+                SendType::RawBuffer(_) | SendType::VideoFrame(_) => {},
             }
         }
     }

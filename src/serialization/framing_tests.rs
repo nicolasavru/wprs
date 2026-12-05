@@ -2484,3 +2484,85 @@ fn test_jpeg_leaf_quality_roundtrip_and_bounds() {
         }
     }
 }
+
+#[test]
+fn test_video_frame_framing_roundtrip_and_bounds() {
+    for format in [BufferFormat::Argb8888, BufferFormat::Xrgb8888] {
+        for color_space in [VideoColorSpace::Bt709Limited, VideoColorSpace::Bt709Full] {
+            for (encoded_w, encoded_h, is_keyframe) in
+                [(1920u32, 1080u32, true), (960u32, 540u32, false)]
+            {
+                let frame = VideoFrame {
+                    frame_seq: 42_001,
+                    client: ClientId(7),
+                    surface: WlSurfaceId(99),
+                    metadata: BufferMetadata {
+                        width: 1920,
+                        height: 1080,
+                        stride: 1920 * 4 + 32,
+                        format,
+                    },
+                    codec: VideoCodec::Av1,
+                    color_space,
+                    encoded_width: encoded_w,
+                    encoded_height: encoded_h,
+                    is_keyframe,
+                    payload: vec![0x12, 0x00, 0x0A, 0xAB, 0xCD, 0xEF],
+                };
+                frame.validate().unwrap();
+                let mut wire = Vec::new();
+                frame.framed_write(&mut wire).unwrap();
+                assert_eq!(wire.len() as u64, frame.wire_bytes());
+                let decoded = VideoFrame::framed_read(&mut wire.as_slice()).unwrap();
+                assert_eq!(decoded, frame);
+                let debug_str = format!("{decoded:?}");
+                assert!(debug_str.contains("payload_len: 6"));
+            }
+        }
+    }
+
+    let make_hdr =
+        |fmt: u8, codec: u8, cs: u8, flags: u8, enc_w: u32, enc_h: u32, payload_len: u32| {
+            let mut hdr = [0u8; VIDEO_FRAME_HEADER_LEN];
+            hdr[24..28].copy_from_slice(&640i32.to_be_bytes());
+            hdr[28..32].copy_from_slice(&360i32.to_be_bytes());
+            hdr[32..36].copy_from_slice(&(640i32 * 4).to_be_bytes());
+            hdr[36] = fmt;
+            hdr[37] = codec;
+            hdr[38] = cs;
+            hdr[39] = flags;
+            hdr[40..44].copy_from_slice(&enc_w.to_be_bytes());
+            hdr[44..48].copy_from_slice(&enc_h.to_be_bytes());
+            hdr[48..52].copy_from_slice(&payload_len.to_be_bytes());
+            hdr
+        };
+
+    // Invalid format, codec, color space, flags, encoded dims, empty payload, and
+    // oversized payload must all fail BEFORE allocating or reading payload bytes.
+    for bad in [
+        make_hdr(2, 1, 1, 0, 640, 360, 4),
+        make_hdr(1, 0, 1, 0, 640, 360, 4),
+        make_hdr(1, 9, 1, 0, 640, 360, 4),
+        make_hdr(1, 1, 2, 0, 640, 360, 4),
+        make_hdr(1, 1, 1, 0x02, 640, 360, 4),
+        make_hdr(1, 1, 1, 0, 0, 360, 4),
+        make_hdr(1, 1, 1, 0, 641, 360, 4),
+        make_hdr(1, 1, 1, 0, 640, 361, 4),
+        make_hdr(1, 1, 1, 0, 640, 360, 0),
+        make_hdr(
+            1,
+            1,
+            1,
+            0,
+            640,
+            360,
+            (MAX_VIDEO_FRAME_PAYLOAD_BYTES as u32) + 1,
+        ),
+    ] {
+        let mut wire = bad.to_vec();
+        wire.extend_from_slice(&[0x55; 8]);
+        let mut rdr = wire.as_slice();
+        assert!(VideoFrame::framed_read(&mut rdr).is_err());
+        assert_eq!(rdr.len(), 8);
+    }
+}

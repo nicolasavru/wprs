@@ -34,6 +34,8 @@ use crate::serialization::ClientId;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
+pub use crate::serialization::wayland::VideoCodec;
+pub use crate::serialization::wayland::VideoColorSpace;
 use crate::serialization::wayland::WlSurfaceId;
 
 const_assert!(mem::size_of::<usize>() >= mem::size_of::<u32>());
@@ -2505,6 +2507,214 @@ impl CompressedTileStream {
         }
         Ok(())
     }
+}
+
+/// Fixed big-endian byte length of a [`VideoFrame`] wire header.
+pub const VIDEO_FRAME_HEADER_LEN: usize = 52;
+
+/// Maximum accepted [`VideoFrame`] encoded bitstream payload size (`16 MiB`).
+pub const MAX_VIDEO_FRAME_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum accepted [`VideoFrame`] encoded width (`16384` px).
+pub const MAX_VIDEO_ENCODED_WIDTH: u32 = 16_384;
+
+/// Maximum accepted [`VideoFrame`] encoded height (`8704` px).
+pub const MAX_VIDEO_ENCODED_HEIGHT: u32 = 8_704;
+
+/// Maximum accepted [`VideoFrame`] encoded pixel count (`33.5M` px, covering 8K).
+pub const MAX_VIDEO_ENCODED_PIXELS: u64 = 33_554_432;
+
+const VIDEO_FRAME_FLAG_KEYFRAME: u8 = 0x01;
+
+/// Wire header and opaque codec bitstream for one video-mode frame belonging to
+/// a single `wl_surface` or `wl_subsurface`.
+#[derive(Clone, Eq, PartialEq)]
+pub struct VideoFrame {
+    pub frame_seq: u64,
+    pub client: ClientId,
+    pub surface: WlSurfaceId,
+    /// Native display `wl_shm` metadata (`(metadata.width, metadata.height)`).
+    pub metadata: BufferMetadata,
+    pub codec: VideoCodec,
+    pub color_space: VideoColorSpace,
+    pub encoded_width: u32,
+    pub encoded_height: u32,
+    pub is_keyframe: bool,
+    /// Opaque codec bitstream payload (e.g., AV1 OBU temporal unit).
+    pub payload: Vec<u8>,
+}
+
+impl fmt::Debug for VideoFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VideoFrame")
+            .field("frame_seq", &self.frame_seq)
+            .field("client", &self.client)
+            .field("surface", &self.surface)
+            .field("metadata", &self.metadata)
+            .field("codec", &self.codec)
+            .field("color_space", &self.color_space)
+            .field("encoded_width", &self.encoded_width)
+            .field("encoded_height", &self.encoded_height)
+            .field("is_keyframe", &self.is_keyframe)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
+}
+
+impl VideoFrame {
+    fn validate_dimensions(
+        metadata: &BufferMetadata,
+        encoded_width: u32,
+        encoded_height: u32,
+        payload_len: usize,
+    ) -> Result<()> {
+        metadata.validate().location(loc!())?;
+        let display_w = metadata.width as u32;
+        let display_h = metadata.height as u32;
+        if encoded_width == 0
+            || encoded_height == 0
+            || encoded_width > MAX_VIDEO_ENCODED_WIDTH
+            || encoded_height > MAX_VIDEO_ENCODED_HEIGHT
+        {
+            bail!("Invalid VideoFrame encoded dimensions: {encoded_width}x{encoded_height}.");
+        }
+        let encoded_pixels = u64::from(encoded_width).saturating_mul(u64::from(encoded_height));
+        if encoded_pixels > MAX_VIDEO_ENCODED_PIXELS {
+            bail!(
+                "VideoFrame encoded pixel count {encoded_pixels} exceeds limit {MAX_VIDEO_ENCODED_PIXELS}."
+            );
+        }
+        if encoded_width > display_w || encoded_height > display_h {
+            bail!(
+                "VideoFrame encoded dimensions {encoded_width}x{encoded_height} exceed display dimensions {display_w}x{display_h}."
+            );
+        }
+        if payload_len == 0 || payload_len > MAX_VIDEO_FRAME_PAYLOAD_BYTES {
+            bail!(
+                "Invalid VideoFrame payload length {payload_len}: expected 1..={MAX_VIDEO_FRAME_PAYLOAD_BYTES}."
+            );
+        }
+        Ok(())
+    }
+
+    /// Validates all header dimensions, metadata bounds, and payload size.
+    pub fn validate(&self) -> Result<()> {
+        Self::validate_dimensions(
+            &self.metadata,
+            self.encoded_width,
+            self.encoded_height,
+            self.payload.len(),
+        )
+    }
+
+    /// Returns total serialized wire bytes (`VIDEO_FRAME_HEADER_LEN + payload.len()`).
+    #[inline]
+    pub fn wire_bytes(&self) -> u64 {
+        (VIDEO_FRAME_HEADER_LEN + self.payload.len()) as u64
+    }
+}
+
+impl Framed for VideoFrame {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        self.validate().location(loc!())?;
+        let payload_len = u32::try_from(self.payload.len())
+            .context(loc!(), "VideoFrame payload length exceeds u32")?;
+        let format_tag: u8 = match self.metadata.format {
+            BufferFormat::Argb8888 => 0,
+            BufferFormat::Xrgb8888 => 1,
+        };
+        let codec_tag: u8 = self.codec.into();
+        let color_space_tag: u8 = self.color_space.into();
+        let flags: u8 = if self.is_keyframe {
+            VIDEO_FRAME_FLAG_KEYFRAME
+        } else {
+            0
+        };
+
+        let mut hdr = [0u8; VIDEO_FRAME_HEADER_LEN];
+        hdr[0..8].copy_from_slice(&self.frame_seq.to_be_bytes());
+        hdr[8..16].copy_from_slice(&self.client.0.to_be_bytes());
+        hdr[16..24].copy_from_slice(&self.surface.0.to_be_bytes());
+        hdr[24..28].copy_from_slice(&self.metadata.width.to_be_bytes());
+        hdr[28..32].copy_from_slice(&self.metadata.height.to_be_bytes());
+        hdr[32..36].copy_from_slice(&self.metadata.stride.to_be_bytes());
+        hdr[36] = format_tag;
+        hdr[37] = codec_tag;
+        hdr[38] = color_space_tag;
+        hdr[39] = flags;
+        hdr[40..44].copy_from_slice(&self.encoded_width.to_be_bytes());
+        hdr[44..48].copy_from_slice(&self.encoded_height.to_be_bytes());
+        hdr[48..52].copy_from_slice(&payload_len.to_be_bytes());
+
+        stream.write_all(&hdr).location(loc!())?;
+        stream.write_all(&self.payload).location(loc!())?;
+        Ok(())
+    }
+
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
+        let mut hdr = [0u8; VIDEO_FRAME_HEADER_LEN];
+        stream.read_exact(&mut hdr).location(loc!())?;
+
+        let frame_seq = u64::from_be_bytes(hdr[0..8].try_into().unwrap());
+        let client = ClientId(u64::from_be_bytes(hdr[8..16].try_into().unwrap()));
+        let surface = WlSurfaceId(u64::from_be_bytes(hdr[16..24].try_into().unwrap()));
+        let width = i32::from_be_bytes(hdr[24..28].try_into().unwrap());
+        let height = i32::from_be_bytes(hdr[28..32].try_into().unwrap());
+        let stride = i32::from_be_bytes(hdr[32..36].try_into().unwrap());
+        let format = match hdr[36] {
+            0 => BufferFormat::Argb8888,
+            1 => BufferFormat::Xrgb8888,
+            other => bail!("Invalid VideoFrame BufferFormat tag: {other}."),
+        };
+        let codec = VideoCodec::try_from(hdr[37]).with_context(loc!(), || {
+            format!("Unsupported VideoCodec tag: {}.", hdr[37])
+        })?;
+        let color_space = VideoColorSpace::try_from(hdr[38]).with_context(loc!(), || {
+            format!("Unsupported VideoColorSpace tag: {}.", hdr[38])
+        })?;
+        let flags = hdr[39];
+        if (flags & !VIDEO_FRAME_FLAG_KEYFRAME) != 0 {
+            bail!("Invalid VideoFrame flags byte: 0x{flags:02x}.");
+        }
+        let is_keyframe = (flags & VIDEO_FRAME_FLAG_KEYFRAME) != 0;
+        let encoded_width = u32::from_be_bytes(hdr[40..44].try_into().unwrap());
+        let encoded_height = u32::from_be_bytes(hdr[44..48].try_into().unwrap());
+        let payload_len = u32::from_be_bytes(hdr[48..52].try_into().unwrap()) as usize;
+
+        let metadata = BufferMetadata {
+            width,
+            height,
+            stride,
+            format,
+        };
+        Self::validate_dimensions(&metadata, encoded_width, encoded_height, payload_len)
+            .location(loc!())?;
+
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).location(loc!())?;
+
+        Ok(Self {
+            frame_seq,
+            client,
+            surface,
+            metadata,
+            codec,
+            color_space,
+            encoded_width,
+            encoded_height,
+            is_keyframe,
+            payload,
+        })
+    }
+}
+
+/// Asynchronous handle for an off-main-thread encoded [`VideoFrame`], mirroring
+/// [`StreamingCompressedTiles`] so `write_loop` preserves strict `Normal`-lane
+/// commit ordering while allowing `High`-priority objects to preempt during
+/// encoding.
+pub struct PendingVideoFrame {
+    pub uncompressed_size: usize,
+    pub frame: Receiver<Option<VideoFrame>>,
 }
 
 #[cfg(test)]

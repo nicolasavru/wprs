@@ -748,7 +748,15 @@ impl WprsServerState {
                 .collect()
         });
         let metadata = synced.metadata;
-        self.dispatch_prepared_frame(header, prepared, synced, tier0_mode, 0, optimize_coding);
+        self.dispatch_prepared_frame(
+            header,
+            prepared,
+            synced,
+            tier0_mode,
+            0,
+            optimize_coding,
+            surface_state_to_send.content_type,
+        );
 
         surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
         surface_state_to_send.buffer_delta = None;
@@ -782,18 +790,181 @@ impl WprsServerState {
         }
     }
 
-    pub(crate) fn maybe_schedule_or_run_idle_refresh(&mut self, now: Instant) {
-        if !self.is_connected()
-            || !self.adaptive_hybrid.enabled
-            || !matches!(self.compression_mode, CompressionMode::Hybrid { .. })
+    fn run_idle_video_lossless_refresh(&mut self, surface_id: WlSurfaceId) {
+        if !self.is_connected() || !self.can_start_encode() {
+            return;
+        }
+        let synced_meta = {
+            let session = self.session_ref();
+            if session.session_locked
+                || session.is_surface_paused(surface_id)
+                || session.frame_backpressure.is_deferred(surface_id)
+            {
+                return;
+            }
+            let Some(surface_state) = session.surfaces.get(&surface_id) else {
+                return;
+            };
+            if !surface_state.video_tracker.is_active()
+                && !surface_state.video_tracker.needs_full_speshka_refresh()
+            {
+                return;
+            }
+            let Some(synced) = surface_state.synced_buffer.as_ref() else {
+                return;
+            };
+            synced.metadata
+        };
+
+        let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
+            self.session_mut().clear_surface_video_state(surface_id);
+            return;
+        };
+        if !surface.is_alive() {
+            self.session_mut().clear_surface_video_state(surface_id);
+            return;
+        }
+
+        let surface_order = get_surface_z_order(&surface);
+        let parent = compositor::get_parent(&surface);
+        let sync = parent.is_some() && compositor::is_sync_subsurface(&surface);
+        let parent_id = parent.as_ref().map(WlSurfaceId::new);
+
+        enum RefreshSurfaceCheck {
+            Ready(SurfaceState),
+            ClearStale,
+            DeferToPendingCommit,
+        }
+
+        let check = compositor::with_states(&surface, |surface_data| {
+            let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
+                return RefreshSurfaceCheck::ClearStale;
+            };
+            let tracked = locked_state.0.lock().unwrap();
+            if !tracked.has_committed
+                || tracked.state.buffer != Some(BufferAssignment::New(synced_meta))
+            {
+                return RefreshSurfaceCheck::ClearStale;
+            }
+            if tracked.dirty {
+                return RefreshSurfaceCheck::DeferToPendingCommit;
+            }
+            let mut surface_state = tracked.state.clone_without_buffer();
+            sync_subsurface_role(
+                &mut surface_state,
+                matches!(surface_data.role, Some("subsurface")),
+                parent_id,
+            );
+            if let Some(Role::SubSurface(subsurface_state)) = &mut surface_state.role {
+                subsurface_state.sync = sync;
+                subsurface_state.location = surface_data
+                    .cached_state
+                    .get::<SubsurfaceCachedState>()
+                    .pending()
+                    .location
+                    .into();
+            }
+            if let Some(Role::XdgPopup(popup_state)) = &mut surface_state.role {
+                popup_state.grab_serial = None;
+            }
+            surface_state.z_ordered_children = surface_order;
+            RefreshSurfaceCheck::Ready(surface_state)
+        });
+
+        let mut surface_state_to_send = match check {
+            RefreshSurfaceCheck::Ready(surface_state) => surface_state,
+            RefreshSurfaceCheck::ClearStale => {
+                self.session_mut().clear_surface_video_state(surface_id);
+                return;
+            },
+            RefreshSurfaceCheck::DeferToPendingCommit => return,
+        };
+
+        // Exit AV1 mode and tear down the per-surface encoder immediately to
+        // reclaim its memory/threads before sending the native-res lossless refresh.
+        self.session_mut().clear_surface_video_state(surface_id);
+        let Some(mut synced) = self
+            .session_mut()
+            .surfaces
+            .get_mut(&surface_id)
+            .and_then(|s| s.synced_buffer.take())
+        else {
+            return;
+        };
+        let compressor = self
+            .compressor
+            .as_mut()
+            .expect("compressor must be owned before video lossless refresh");
+        let tile_cache = self
+            .tile_cache
+            .as_mut()
+            .expect("tile_cache must be owned before video lossless refresh");
+        let (header, prepared) = filtering::prepare_shadow_full_frame(
+            &mut synced.shadow,
+            surface_state_to_send.client,
+            surface_id,
+            synced.metadata,
+            CompressionMode::Lossless,
+            Some(tile_cache),
+            compressor,
+        );
+        let metadata = synced.metadata;
+        self.dispatch_prepared_frame(
+            header,
+            prepared,
+            synced,
+            CompressionMode::Lossless,
+            0,
+            false,
+            surface_state_to_send.content_type,
+        );
+
+        surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
+        surface_state_to_send.buffer_delta = None;
+        surface_state_to_send.damage = None;
+        let client = surface_state_to_send.client;
+        self.serializer
+            .writer()
+            .send(SendType::Object(Request::Surface(SurfaceRequest {
+                client,
+                surface: surface_id,
+                payload: SurfaceRequestPayload::Commit(surface_state_to_send),
+            })));
         {
+            let session = self.session_mut();
+            session.mark_surface_committed(surface_id);
+            session.video_idle_lossless_refreshes += 1;
+        }
+        if sync {
+            self.session_mut().mark_dirty_sync(surface_id);
+            let mut ancestor = parent;
+            while let Some(cur) = ancestor {
+                if !compositor::is_sync_subsurface(&cur) {
+                    self.session_mut()
+                        .mark_deferred_sync_ancestor(WlSurfaceId::new(&cur));
+                    self.flush_ready_deferred_sync_ancestors();
+                    break;
+                }
+                ancestor = compositor::get_parent(&cur);
+            }
+        }
+    }
+
+    pub(crate) fn maybe_schedule_or_run_idle_refresh(&mut self, now: Instant) {
+        #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+        enum IdleRefreshKind {
+            VideoLossless,
+            HybridSharp,
+        }
+
+        if !self.is_connected() {
             self.idle_refresh_timer_deadline = None;
             return;
         }
-        let Some(delay) = self.adaptive_hybrid.idle_refresh_delay() else {
-            self.idle_refresh_timer_deadline = None;
-            return;
-        };
+        let hybrid_delay = (self.adaptive_hybrid.enabled
+            && matches!(self.compression_mode, CompressionMode::Hybrid { .. }))
+        .then(|| self.adaptive_hybrid.idle_refresh_delay())
+        .flatten();
 
         let earliest = {
             let session = self.session_ref();
@@ -808,14 +979,29 @@ impl WprsServerState {
                             return None;
                         }
                         let synced = surface_state.synced_buffer.as_ref()?;
-                        (!synced.degraded_quads.is_empty())
-                            .then_some((synced.last_active + delay, id))
+                        let video_due = surface_state
+                            .video_tracker
+                            .idle_lossless_refresh_due_at(&self.video_mode)
+                            .map(|due_at| (due_at, IdleRefreshKind::VideoLossless, id));
+                        let hybrid_due = hybrid_delay.and_then(|delay| {
+                            (!synced.degraded_quads.is_empty()).then_some((
+                                synced.last_active + delay,
+                                IdleRefreshKind::HybridSharp,
+                                id,
+                            ))
+                        });
+                        match (video_due, hybrid_due) {
+                            (Some(v), Some(h)) => Some(if v.0 <= h.0 { v } else { h }),
+                            (Some(v), None) => Some(v),
+                            (None, Some(h)) => Some(h),
+                            (None, None) => None,
+                        }
                     })
-                    .min_by_key(|&(due_at, id)| (due_at, id.0))
+                    .min_by_key(|&(due_at, kind, id)| (due_at, kind, id.0))
             }
         };
 
-        let Some((due_at, surface_id)) = earliest else {
+        let Some((due_at, kind, surface_id)) = earliest else {
             self.idle_refresh_timer_deadline = None;
             return;
         };
@@ -823,7 +1009,14 @@ impl WprsServerState {
         if due_at <= now {
             if self.can_start_encode() {
                 self.idle_refresh_timer_deadline = None;
-                self.run_idle_sharp_refresh(surface_id);
+                match kind {
+                    IdleRefreshKind::VideoLossless => {
+                        self.run_idle_video_lossless_refresh(surface_id);
+                    },
+                    IdleRefreshKind::HybridSharp => {
+                        self.run_idle_sharp_refresh(surface_id);
+                    },
+                }
             }
             return;
         }
@@ -1997,7 +2190,14 @@ impl WprsServerState {
             SurfaceEventPayload::Paused(paused) => {
                 let surface_id = surface_event.surface_id;
                 let was_paused = self.session_mut().set_surface_paused(surface_id, paused);
-                if !paused && was_paused {
+                if paused {
+                    self.session_mut().drop_surface_video_encoder(surface_id);
+                    if let Some(in_flight) = &mut self.encode_in_flight
+                        && in_flight.surface_id == surface_id
+                    {
+                        in_flight.discard_video_encoder = true;
+                    }
+                } else if was_paused {
                     if self.resume_surface_if_unpaused(surface_id) {
                         self.flush_deferred_surfaces();
                     }
@@ -2052,8 +2252,14 @@ impl WprsServerState {
             let session = self.session_mut();
             session.link_estimator.set_base_mode(mode);
             session.clear_all_degraded_quads();
+            if matches!(mode, CompressionMode::Lossless) {
+                session.reset_all_video_state();
+            }
             if let Some(in_flight) = &mut self.encode_in_flight {
                 in_flight.clear_degraded_on_return = true;
+                if matches!(mode, CompressionMode::Lossless) {
+                    in_flight.discard_video_encoder = true;
+                }
             }
             self.idle_refresh_timer_deadline = None;
         }
@@ -2081,6 +2287,10 @@ impl WprsServerState {
         }
         info!(locked, "Client session lock state changed.");
         if locked {
+            self.session_mut().drop_all_video_encoders();
+            if let Some(in_flight) = &mut self.encode_in_flight {
+                in_flight.discard_video_encoder = true;
+            }
             self.session_mut().pending_receive_pipes.clear();
             self.data_device_state
                 .clear_host_clipboard_selection(&self.dh);
@@ -2153,7 +2363,7 @@ impl WprsServerState {
             RecvType::Object(Event::FrameAck { seq }) => self.handle_frame_ack(seq),
             RecvType::Object(Event::Heartbeat { seq }) => self.handle_heartbeat(seq),
             RecvType::Object(Event::SessionLocked(locked)) => self.handle_session_locked(locked),
-            RecvType::RawBuffer(_) => unreachable!(),
+            RecvType::RawBuffer(_) | RecvType::VideoFrame(_) => unreachable!(),
         }
         .log_and_ignore(loc!());
         // TODO: maybe send errors back to the client.

@@ -1001,7 +1001,7 @@ impl ClientDndHarness {
                 .expect("timed out waiting for event")
             {
                 SendType::Object(ev) => return ev,
-                SendType::RawBuffer(_) => {},
+                SendType::RawBuffer(_) | SendType::VideoFrame(_) => {},
             }
         }
     }

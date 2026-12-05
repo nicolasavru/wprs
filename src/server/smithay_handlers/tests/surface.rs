@@ -920,7 +920,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
         .iter()
         .filter_map(|m| match m {
             SendType::RawBuffer(rb) => Some(rb.header.frame_seq),
-            SendType::Object(_) => None,
+            SendType::Object(_) | SendType::VideoFrame(_) => None,
         })
         .collect();
     assert_eq!(sync_seqs.len(), constants::MAX_IN_FLIGHT_FRAMES);
@@ -938,7 +938,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
             .into_iter()
             .filter_map(|m| match m {
                 SendType::RawBuffer(rb) => Some(rb.header.frame_seq),
-                SendType::Object(_) => None,
+                SendType::Object(_) | SendType::VideoFrame(_) => None,
             })
             .collect();
         assert_eq!(flushed_rbs.len(), 1);

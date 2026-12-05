@@ -86,9 +86,13 @@ use framing::Framed;
 pub use framing::JpegSubsamp;
 use framing::ObjectCompressor;
 use framing::ObjectDecompressor;
+pub use framing::PendingVideoFrame;
 use framing::StreamingCompressedTiles;
 use framing::TILE_STREAM_INTERLEAVED_OBJECT;
 pub use framing::TileCacheConfig;
+pub use framing::VideoCodec;
+pub use framing::VideoColorSpace;
+pub use framing::VideoFrame;
 
 #[derive(Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq)]
 pub struct ClientId(pub u64);
@@ -334,6 +338,7 @@ where
 {
     Object(ST),
     RawBuffer(StreamingCompressedTiles),
+    VideoFrame(PendingVideoFrame),
 }
 
 impl<ST> SendType<ST>
@@ -345,7 +350,7 @@ where
     pub fn priority(&self) -> OutboundPriority {
         match self {
             Self::Object(obj) => obj.priority(),
-            Self::RawBuffer(_) => OutboundPriority::Normal,
+            Self::RawBuffer(_) | Self::VideoFrame(_) => OutboundPriority::Normal,
         }
     }
 }
@@ -362,6 +367,9 @@ where
             Self::RawBuffer(tiles) => {
                 write!(f, "RawBuffer([{:?}])", tiles.uncompressed_size())
             },
+            Self::VideoFrame(pending) => {
+                write!(f, "VideoFrame([{}])", pending.uncompressed_size)
+            },
         }
     }
 }
@@ -376,6 +384,7 @@ where
     Disconnected,
     Object(RT),
     RawBuffer(CompressedTileStream),
+    VideoFrame(VideoFrame),
 }
 
 impl<RT> fmt::Debug for RecvType<RT>
@@ -390,6 +399,7 @@ where
             Self::Disconnected => write!(f, "Disconnected"),
             Self::Object(obj) => write!(f, "Object({obj:?})"),
             Self::RawBuffer(stream) => write!(f, "RawBuffer([{:?}])", stream.header),
+            Self::VideoFrame(frame) => write!(f, "VideoFrame({frame:?})"),
         }
     }
 }
@@ -399,6 +409,7 @@ where
 pub enum MessageType {
     Object,
     RawBuffer,
+    VideoFrame,
 }
 
 impl Framed for MessageType {
@@ -947,6 +958,15 @@ where
                 )
                 .location(loc!())?;
             },
+            MessageType::VideoFrame => {
+                let frame = VideoFrame::framed_read(&mut stream).location(loc!())?;
+                let obj = RecvType::VideoFrame(frame);
+                debug!("read obj: {obj:?}");
+                output_channel
+                    .send((conn_id, obj))
+                    .map_err(|e| anyhow!("{e}"))
+                    .location(loc!())?;
+            },
         }
     }
 }
@@ -988,6 +1008,78 @@ const MAX_BATCHED_OBJECT_BYTES: usize = 64 * 1024;
 /// Minimum framing header overhead per serialized `MessageType::Object`
 /// (`1 B` `MessageType` + `4 B` uncompressed length + `1 B` compression tag).
 const OBJECT_FRAME_OVERHEAD_BYTES: usize = 6;
+
+fn recv_video_frame_or_drain_high<W, ST>(
+    frame_rx: &Receiver<Option<VideoFrame>>,
+    stream: &mut W,
+    input_channel: &PriorityReceiver<SendType<ST>>,
+    serialize_buf: &mut AlignedVec,
+    compressor: &mut ObjectCompressor,
+) -> Result<Option<VideoFrame>>
+where
+    W: Write,
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    let mut high_notify = Some(input_channel.high_notify_rx());
+    let mut drain_high = |stream: &mut W| -> Result<bool> {
+        let mut wrote_any = false;
+        while let Some(high_msg) = input_channel.try_recv_high() {
+            match high_msg {
+                SendType::Object(high_obj) => {
+                    write_serialized_object(
+                        MessageType::Object,
+                        &high_obj,
+                        serialize_buf,
+                        compressor,
+                        stream,
+                    )
+                    .location(loc!())?;
+                    wrote_any = true;
+                },
+                SendType::RawBuffer(_) | SendType::VideoFrame(_) => {
+                    unreachable!("frame streams are always enqueued at Normal priority");
+                },
+            }
+        }
+        Ok(wrote_any)
+    };
+    loop {
+        match frame_rx.try_recv() {
+            Ok(frame) => return Ok(frame),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => return Ok(None),
+            Err(crossbeam_channel::TryRecvError::Empty) => {},
+        }
+        if drain_high(stream).location(loc!())? {
+            stream.flush().location(loc!())?;
+        }
+        let Some(notify_rx) = high_notify else {
+            return Ok(frame_rx.recv().ok().flatten());
+        };
+        match notify_rx.try_recv() {
+            Ok(()) | Err(crossbeam_channel::TryRecvError::Empty) => {},
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                high_notify = None;
+                continue;
+            },
+        }
+        if drain_high(stream).location(loc!())? {
+            stream.flush().location(loc!())?;
+        }
+        crossbeam_channel::select! {
+            recv(frame_rx) -> res => return Ok(res.ok().flatten()),
+            recv(notify_rx) -> notify_res => {
+                if notify_res.is_err() {
+                    high_notify = None;
+                }
+                if drain_high(stream).location(loc!())? {
+                    stream.flush().location(loc!())?;
+                }
+            },
+        }
+    }
+}
 
 fn write_loop<W, ST>(stream: W, input_channel: PriorityReceiver<SendType<ST>>) -> Result<()>
 where
@@ -1084,9 +1176,9 @@ where
                                         interleaved_count += 1;
                                         wrote_any = true;
                                     },
-                                    SendType::RawBuffer(_) => {
+                                    SendType::RawBuffer(_) | SendType::VideoFrame(_) => {
                                         unreachable!(
-                                            "RawBuffer is always enqueued at Normal priority"
+                                            "RawBuffer and VideoFrame are always enqueued at Normal priority"
                                         );
                                     },
                                 }
@@ -1095,6 +1187,29 @@ where
                         },
                     )
                     .location(loc!())?;
+                (uncompressed_size, compressed_size)
+            },
+            SendType::VideoFrame(pending) => {
+                let uncompressed_size = pending.uncompressed_size;
+                let compressed_size = match recv_video_frame_or_drain_high(
+                    &pending.frame,
+                    &mut stream,
+                    &input_channel,
+                    &mut serialize_buf,
+                    &mut compressor,
+                )
+                .location(loc!())?
+                {
+                    Some(frame) => {
+                        let wire_bytes = frame.wire_bytes() as usize;
+                        MessageType::VideoFrame
+                            .framed_write(&mut stream)
+                            .location(loc!())?;
+                        frame.framed_write(&mut stream).location(loc!())?;
+                        wire_bytes
+                    },
+                    None => 0,
+                };
                 (uncompressed_size, compressed_size)
             },
         };

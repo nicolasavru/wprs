@@ -1479,3 +1479,71 @@ fn test_event_session_locked_wire_roundtrip_and_priority() {
         assert_eq!(decoded, event);
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_video_frame_wire_roundtrip_and_high_priority_preemption() {
+    let (write_sock, read_sock) = UnixStream::pair().unwrap();
+    read_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (tx, rx) = priority_channel::<SendType<Request>>();
+    let (read_tx, read_rx): (
+        channel::SyncSender<(u64, RecvType<Request>)>,
+        Channel<(u64, RecvType<Request>)>,
+    ) = channel::sync_channel(CHANNEL_SIZE);
+
+    let write_handle = thread::spawn(move || write_loop(write_sock, rx));
+    let read_handle = thread::spawn(move || read_loop(1, read_sock, read_tx));
+
+    let (video_tx, video_rx) = crossbeam_channel::bounded(1);
+    assert!(tx.send(
+        OutboundPriority::Normal,
+        SendType::VideoFrame(PendingVideoFrame {
+            uncompressed_size: 320 * 240 * 3,
+            frame: video_rx,
+        }),
+    ));
+    let trailing_normal = Request::Capabilities(Capabilities { xwayland: false });
+    assert!(tx.send(
+        trailing_normal.priority(),
+        SendType::Object(trailing_normal.clone()),
+    ));
+
+    // While the off-thread encoder has not yet delivered the VideoFrame, a
+    // High-priority HeartbeatAck must preempt and arrive immediately.
+    let high_hb = Request::HeartbeatAck { seq: 555 };
+    assert!(tx.send(high_hb.priority(), SendType::Object(high_hb.clone())));
+    let (_, msg_high) = read_rx.recv().unwrap();
+    assert_matches!(msg_high, RecvType::Object(req) if req == high_hb);
+
+    // Now deliver the VideoFrame; VideoFrame and trailing Normal object arrive
+    // strictly in order.
+    let frame = VideoFrame {
+        frame_seq: 17,
+        client: ClientId(4),
+        surface: wayland::WlSurfaceId(11),
+        metadata: wayland::BufferMetadata {
+            width: 320,
+            height: 240,
+            stride: 320 * 4,
+            format: wayland::BufferFormat::Xrgb8888,
+        },
+        codec: VideoCodec::Av1,
+        color_space: VideoColorSpace::Bt709Full,
+        encoded_width: 320,
+        encoded_height: 240,
+        is_keyframe: true,
+        payload: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42],
+    };
+    video_tx.send(Some(frame.clone())).unwrap();
+    drop(tx);
+
+    let (_, msg_video) = read_rx.recv().unwrap();
+    assert_matches!(msg_video, RecvType::VideoFrame(v) if v == frame);
+    let (_, msg_normal) = read_rx.recv().unwrap();
+    assert_matches!(msg_normal, RecvType::Object(req) if req == trailing_normal);
+
+    write_handle.join().unwrap().unwrap();
+    assert!(read_handle.join().unwrap().is_err());
+}

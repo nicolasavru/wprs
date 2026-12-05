@@ -789,7 +789,7 @@ impl WaylandTestHarness {
             .into_iter()
             .filter_map(|msg| match msg {
                 SendType::Object(req) => Some(req),
-                SendType::RawBuffer(_) => None,
+                SendType::RawBuffer(_) | SendType::VideoFrame(_) => None,
             })
             .collect()
     }

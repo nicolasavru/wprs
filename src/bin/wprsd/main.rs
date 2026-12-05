@@ -36,6 +36,7 @@ use wprs::args::Config;
 use wprs::args::FramerateSetting;
 use wprs::args::OptionalConfig;
 use wprs::args::SerializableLevel;
+use wprs::args::VideoModeConfig;
 use wprs::args::XwaylandBackend;
 use wprs::prelude::*;
 use wprs::serialization::Serializer;
@@ -56,6 +57,7 @@ pub struct WprsdConfig {
     socket: PathBuf,
     framerate: FramerateSetting,
     adaptive_hybrid: AdaptiveHybridConfig,
+    video_mode: VideoModeConfig,
     // Optional fields don't get wrapped unless we specify it ourselves
     #[optional_wrap]
     log_file: Option<PathBuf>,
@@ -80,6 +82,7 @@ impl Default for WprsdConfig {
             socket: args::default_socket_path(),
             framerate: FramerateSetting::default(),
             adaptive_hybrid: AdaptiveHybridConfig::default(),
+            video_mode: VideoModeConfig::default(),
             log_file: None,
             stderr_log_level: SerializableLevel(Level::INFO),
             file_log_level: SerializableLevel(Level::TRACE),
@@ -144,6 +147,7 @@ impl OptionalWprsdConfig {
         let socket = args::socket();
         let framerate = args::framerate();
         let adaptive_hybrid = bpaf::pure(None);
+        let video_mode = args::video_mode();
         let log_file = args::log_file();
         let stderr_log_level = args::stderr_log_level();
         let file_log_level = args::file_log_level();
@@ -161,6 +165,7 @@ impl OptionalWprsdConfig {
             socket,
             framerate,
             adaptive_hybrid,
+            video_mode,
             log_file,
             stderr_log_level,
             file_log_level,
@@ -270,6 +275,7 @@ fn start_xwayland(config: &WprsdConfig) {
 pub fn main() -> Result<()> {
     let config = args::init_config::<WprsdConfig, OptionalWprsdConfig>();
     config.adaptive_hybrid.validate().location(loc!())?;
+    config.video_mode.validate().location(loc!())?;
     args::set_log_priv_data(config.log_priv_data);
     utils::configure_tracing(
         config.stderr_log_level.0,
@@ -300,6 +306,9 @@ pub fn main() -> Result<()> {
     state.set_framerate_setting(config.framerate);
     state
         .set_adaptive_hybrid_config(config.adaptive_hybrid.clone())
+        .location(loc!())?;
+    state
+        .set_video_mode_config(config.video_mode.clone())
         .location(loc!())?;
 
     init_wayland_listener(&config.wayland_display, display, &mut state, &event_loop)

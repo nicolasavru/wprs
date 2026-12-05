@@ -19,6 +19,73 @@ use std::path::PathBuf;
 use merkle_hash::Algorithm;
 use merkle_hash::MerkleTree;
 
+fn link_svt_av1_deps() {
+    println!("cargo:rustc-link-lib=static=SvtAv1Enc");
+    if env::var("CARGO_CFG_TARGET_FAMILY").as_deref() == Ok("unix") {
+        println!("cargo:rustc-link-lib=m");
+    }
+}
+
+fn build_svt_av1() -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-changed=src/svt_av1_shim.c");
+    println!("cargo:rerun-if-env-changed=SVT_AV1_SOURCE");
+    println!("cargo:rerun-if-env-changed=SVT_AV1_LIB_DIR");
+
+    let svt_src = hwcodec_svt_av1_src::source_dir();
+    let svt_api_dir = svt_src.join("Source/API");
+    if !svt_api_dir.join("EbSvtAv1Enc.h").is_file() {
+        return Err(format!(
+            "missing <EbSvtAv1Enc.h> in bundled SVT-AV1 source ({})",
+            svt_api_dir.display()
+        )
+        .into());
+    }
+
+    // Compile the C shim first so GNU ld resolves its references against
+    // libSvtAv1Enc.a emitted below.
+    let mut shim = cc::Build::new();
+    shim.file("src/svt_av1_shim.c")
+        .include(&svt_api_dir)
+        .define("RTC_BUILD", Some("1"))
+        .warnings(true)
+        .extra_warnings(true)
+        .warnings_into_errors(true);
+    shim.compile("wprs_svt_av1_shim");
+
+    if env::var("SVT_AV1_SOURCE").as_deref() == Ok("explicit") {
+        if let Ok(lib_dir) = env::var("SVT_AV1_LIB_DIR") {
+            println!("cargo:rustc-link-search=native={lib_dir}");
+        }
+        link_svt_av1_deps();
+        return Ok(());
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+    let svt_bin_dir = out_dir.join("svt_bin");
+    let dst = cmake::Config::new(&svt_src)
+        .profile("Release")
+        .define("RTC_BUILD", "ON")
+        .define("BUILD_SHARED_LIBS", "OFF")
+        .define("BUILD_APPS", "OFF")
+        .define("BUILD_TESTING", "OFF")
+        .define("SVT_AV1_LTO", "OFF")
+        .define("EXCLUDE_HASH", "ON")
+        .define("CMAKE_POSITION_INDEPENDENT_CODE", "ON")
+        .define("CMAKE_INSTALL_LIBDIR", "lib")
+        .define("CMAKE_OUTPUT_DIRECTORY", &svt_bin_dir)
+        .define("CMAKE_ARCHIVE_OUTPUT_DIRECTORY", &svt_bin_dir)
+        .define("CMAKE_LIBRARY_OUTPUT_DIRECTORY", &svt_bin_dir)
+        .define("CMAKE_RUNTIME_OUTPUT_DIRECTORY", &svt_bin_dir)
+        .build();
+
+    println!(
+        "cargo:rustc-link-search=native={}",
+        dst.join("lib").display()
+    );
+    link_svt_av1_deps();
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=src/serialization");
     let serialization_tree = MerkleTree::builder("./src/serialization")
@@ -56,6 +123,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         cc_build.include(dir);
     }
     cc_build.compile("wprs_jpeg_dqt_shim");
+
+    build_svt_av1()?;
 
     Ok(())
 }

@@ -394,3 +394,72 @@ fn test_adaptive_hybrid_config_ron_and_validation() {
         );
     }
 }
+
+#[test]
+fn test_video_mode_config_ron_cli_and_validation() {
+    let default_cfg = VideoModeConfig::default();
+    default_cfg.validate().unwrap();
+    assert!(default_cfg.enabled);
+    assert_eq!(default_cfg.preset, DEFAULT_SVT_AV1_RTC_PRESET);
+    assert_eq!(
+        default_cfg.exit_idle_duration(),
+        Duration::from_millis(u64::from(default_cfg.exit_idle_ms))
+    );
+
+    let pretty =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    let parsed: VideoModeConfig = Options::default()
+        .with_default_extension(Extensions::IMPLICIT_SOME)
+        .from_str(&pretty)
+        .unwrap();
+    assert_eq!(parsed, default_cfg);
+
+    let partial: VideoModeConfig =
+        ron::from_str("(enabled: false, preset: 12, max_bandwidth_bps: 0)").unwrap();
+    assert!(!partial.enabled);
+    assert_eq!(partial.preset, 12);
+    assert_eq!(partial.max_bandwidth_bps, 0);
+    assert_eq!(partial.enter_frames, default_cfg.enter_frames);
+
+    for bad in [
+        "(min_area_px: 100)",
+        "(min_dirty_pct: 0)",
+        "(min_dirty_pct: 101)",
+        "(min_photo_pct: 0)",
+        "(min_photo_pct: 101)",
+        "(min_fps: 0)",
+        "(min_fps: 241)",
+        "(enter_frames: 0)",
+        "(enter_frames: 301)",
+        "(exit_idle_ms: 49)",
+        "(exit_idle_ms: 60001)",
+        "(min_queue_delay_ms: 0)",
+        "(max_encode_budget_ms: 0)",
+        "(max_encoder_threads: 0)",
+        "(max_encoder_threads: 65)",
+        "(preset: 8)",
+        "(preset: 14)",
+        "(min_bitrate_kbps: 99)",
+        "(min_bitrate_kbps: 8000, max_bitrate_kbps: 4000)",
+        "(max_bitrate_kbps: 100001)",
+    ] {
+        assert!(
+            ron::from_str::<VideoModeConfig>(bad).is_err(),
+            "expected invalid video_mode RON to fail: {bad}"
+        );
+    }
+
+    let empty: &[&str] = &[];
+    let cli_opts = video_mode().to_options();
+    assert_eq!(cli_opts.run_inner(empty).unwrap(), None);
+    let cli_off = cli_opts
+        .run_inner(&["--video-mode", "false"][..])
+        .unwrap()
+        .unwrap();
+    assert!(!cli_off.enabled);
+    let cli_on = cli_opts
+        .run_inner(&["--video-mode", "true"][..])
+        .unwrap()
+        .unwrap();
+    assert!(cli_on.enabled);
+}

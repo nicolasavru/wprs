@@ -42,6 +42,9 @@ use crate::serialization::xdg_shell::ToplevelEvent;
 
 impl WprsClientState {
     pub(super) fn request_buffer_resync(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
+        self.decode_pipeline
+            .drop_video_decoder(client_id, surface_id)
+            .log_and_ignore(loc!());
         if let Some(client) = self.remote_display.clients.get_mut(&client_id)
             && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
         {
@@ -206,6 +209,11 @@ impl WprsClientState {
             },
         }
 
+        if buffer_removed {
+            self.decode_pipeline
+                .drop_video_decoder(client_id, surface_id)
+                .log_and_ignore(loc!());
+        }
         if buffer_removed && let Some(remote_surface) = surfaces.get_mut(&surface_id) {
             match &mut remote_surface.role {
                 Some(Role::XdgToplevel(toplevel)) => toplevel.configured = false,
@@ -259,6 +267,9 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     pub(super) fn handle_surface_destroy(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
+        self.decode_pipeline
+            .drop_video_decoder(client_id, surface_id)
+            .log_and_ignore(loc!());
         self.input.clear_cursor_for_surface(client_id, surface_id);
         self.object_bimap.remove_by_left(&(client_id, surface_id));
         if let Some(client) = self.remote_display.clients.get_mut(&client_id) {
