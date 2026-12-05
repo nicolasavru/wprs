@@ -3631,3 +3631,204 @@ fn test_wprsc_idle_inhibit_missing_global_and_dynamic_global_lifecycle() {
     );
     assert_eq!(h.client.active_idle_inhibitor_count(), 1);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_system_bell_ring_lock_destroyed_surface_and_drop() {
+    use super::HostSystemBellReq;
+    use super::HostXdgReq;
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::SystemBellRequest;
+
+    let mut h = ClientDndHarness::new_with_system_bell(true);
+    let surf_a = h.create_remote_surface(1, 1020);
+    let proto_a = surf_a.id().protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1020),
+    };
+    let cs_unknown = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1021),
+    };
+    h.host.sb_reqs.clear();
+    h.host.xdg_reqs.clear();
+
+    // 1. `Request::SystemBell` stays ordered through `dispatch_ordered_request`
+    //    so rings never race ahead of surface creation, and forwards both
+    //    `Some(surface)` and `None` without issuing `wl_surface.commit()`.
+    assert!(
+        !WprsClientState::is_immediate_request(&RecvType::Object(Request::SystemBell(
+            SystemBellRequest {
+                surface: Some(cs_a),
+            }
+        ))),
+        "Request::SystemBell must stay ordered with surface create/destroy."
+    );
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: None,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.sb_reqs,
+        vec![
+            HostSystemBellReq::Ring(Some(proto_a)),
+            HostSystemBellReq::Ring(None),
+        ]
+    );
+    assert!(
+        !h.host.xdg_reqs.iter().any(
+            |req| matches!(req, HostXdgReq::SurfaceCommit { surface_id } if *surface_id == proto_a)
+        ),
+        "Ringing the system bell must not issue an unsolicited wl_surface.commit: {:?}",
+        h.host.xdg_reqs
+    );
+
+    // 2. `SessionLocked(true)` suppresses both associated and unassociated
+    //    bells; `SessionLocked(false)` resumes forwarding without replay.
+    h.host.sb_reqs.clear();
+    h.client.set_session_locked(true);
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: None,
+        })));
+    h.sync();
+    assert!(
+        h.host.sb_reqs.is_empty(),
+        "Host system bell must not ring while SessionLocked(true): {:?}",
+        h.host.sb_reqs
+    );
+
+    h.client.set_session_locked(false);
+    h.sync();
+    assert!(
+        h.host.sb_reqs.is_empty(),
+        "Unlocking must not replay suppressed system bells: {:?}",
+        h.host.sb_reqs
+    );
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.sync();
+    assert_eq!(h.host.sb_reqs, vec![HostSystemBellReq::Ring(Some(proto_a))]);
+
+    // 3. Unknown or already-destroyed surface falls back cleanly to
+    //    `ring(None)` without passing a dead proxy.
+    h.host.sb_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_unknown),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: cs_a.client,
+            surface: cs_a.surface,
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.sb_reqs,
+        vec![HostSystemBellReq::Ring(None), HostSystemBellReq::Ring(None)]
+    );
+
+    // 4. `WprsClientState::drop` sends `xdg_system_bell_v1.destroy` via RAII.
+    h.host.sb_reqs.clear();
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    assert_eq!(host.sb_reqs, vec![HostSystemBellReq::Destroy]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_system_bell_missing_global_and_dynamic_global_lifecycle() {
+    use super::HostSystemBellReq;
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::SystemBellRequest;
+
+    // 1. Missing global at startup is a clean no-op.
+    let mut h = ClientDndHarness::new_with_system_bell(false);
+    let surf_a = h.create_remote_surface(1, 1025);
+    let proto_a = surf_a.id().protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1025),
+    };
+    assert!(h.client.globals.system_bell.is_none());
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: None,
+        })));
+    h.sync();
+    assert!(h.host.sb_reqs.is_empty());
+
+    // 2. Dynamic global advertisement binds v1 and enables forwarding.
+    h.publish_system_bell_global();
+    assert!(h.client.globals.system_bell.is_some());
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: None,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.sb_reqs,
+        vec![
+            HostSystemBellReq::Ring(Some(proto_a)),
+            HostSystemBellReq::Ring(None),
+        ]
+    );
+
+    // 3. Dynamic global removal destroys the proxy via RAII and returns to no-op.
+    h.host.sb_reqs.clear();
+    h.remove_system_bell_global();
+    assert!(h.client.globals.system_bell.is_none());
+    assert_eq!(h.host.sb_reqs, vec![HostSystemBellReq::Destroy]);
+
+    h.host.sb_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.sync();
+    assert!(h.host.sb_reqs.is_empty());
+
+    // 4. Re-advertising binds cleanly again and resumes forwarding.
+    h.publish_system_bell_global();
+    assert!(h.client.globals.system_bell.is_some());
+    h.client
+        .handle_request(RecvType::Object(Request::SystemBell(SystemBellRequest {
+            surface: Some(cs_a),
+        })));
+    h.sync();
+    assert_eq!(h.host.sb_reqs, vec![HostSystemBellReq::Ring(Some(proto_a))]);
+}

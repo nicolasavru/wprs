@@ -1892,6 +1892,12 @@ pub struct IdleInhibitRequest {
     pub inhibit: bool,
 }
 
+/// `xdg_system_bell_v1.ring` notification forwarded from `wprsd` to `wprsc`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct SystemBellRequest {
+    pub surface: Option<ClientSurface>,
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum Transform {
     Normal,

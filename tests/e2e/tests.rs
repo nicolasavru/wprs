@@ -8841,3 +8841,192 @@ fn e2e_zwp_idle_inhibit_v1_missing_host_global_degrades_gracefully() {
     });
     h.roundtrip_app();
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_system_bell_v1_ring_lock_and_reconnect() {
+    let mut h = E2eHarness::with_mock_host(
+        "system-bell-v1-roundtrip",
+        ClientOptions::default(),
+        MockHost::with_system_bell(true),
+    );
+
+    // 1. Map a toplevel on `MockHost` and ring with both `Some(&surface)` and `None`.
+    let frame_a = make_pattern_frame(160, 120, 241);
+    let (tl_a, _buf_a) = map_initial_toplevel(
+        &mut h,
+        "System Bell A",
+        "org.wprs.e2e.system_bell.a",
+        None,
+        160,
+        120,
+        &frame_a,
+    );
+    let host_a = h.host.toplevel_surface(0);
+
+    h.app.ring_system_bell(Some(&tl_a.surface));
+    h.app.ring_system_bell(None);
+    h.pump_until(DEFAULT_TIMEOUT, "host receives both system bells", |h| {
+        h.host.state.sb_rings.len() == 2
+    });
+    assert_eq!(h.host.state.sb_rings, vec![Some(host_a.id()), None]);
+
+    // 2. `SessionLocked(true)` suppresses rings on both `wprsd` and `wprsc`;
+    //    unlocking resumes forwarding without replaying suppressed bells.
+    h.host.state.sb_rings.clear();
+    h.client
+        .as_mut()
+        .expect("wprsc must be connected.")
+        .state
+        .set_session_locked(true);
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd observes SessionLocked(true)", |h| {
+        h.server.state().is_session_locked()
+    });
+    h.app.ring_system_bell(Some(&tl_a.surface));
+    h.app.ring_system_bell(None);
+    h.roundtrip_app();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert!(
+        h.host.state.sb_rings.is_empty(),
+        "Host must not receive system bells while locked: {:?}",
+        h.host.state.sb_rings
+    );
+
+    h.client
+        .as_mut()
+        .expect("wprsc must be connected.")
+        .state
+        .set_session_locked(false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd observes SessionLocked(false)",
+        |h| !h.server.state().is_session_locked(),
+    );
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert!(
+        h.host.state.sb_rings.is_empty(),
+        "Unlocking must not replay suppressed system bells: {:?}",
+        h.host.state.sb_rings
+    );
+
+    h.app.ring_system_bell(Some(&tl_a.surface));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives post-unlock system bell",
+        |h| h.host.state.sb_rings.len() == 1,
+    );
+    assert_eq!(h.host.state.sb_rings, vec![Some(host_a.id())]);
+
+    // 3. Disconnect `wprsc` (verifying RAII `destroy()` on old host), ring
+    //    while detached (must be suppressed and not replayed), then reconnect
+    //    onto a fresh `MockHost` and ring again.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "old host observes xdg_system_bell_v1.destroy and wprsd detaches",
+        |h| !h.server.state().serializer.other_end_connected() && h.host.state.sb_destroyed == 1,
+    );
+
+    h.app.ring_system_bell(Some(&tl_a.surface));
+    h.app.ring_system_bell(None);
+    h.roundtrip_app();
+
+    h.reconnect_client_on_host(ClientOptions::default(), MockHost::with_system_bell(true));
+    h.pump_until(DEFAULT_TIMEOUT, "toplevel resyncs on fresh host", |h| {
+        h.host.toplevel_count() == 1 && h.host.toplevel_buffer(0).is_some()
+    });
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert!(
+        h.host.state.sb_rings.is_empty(),
+        "Reconnect must not replay bells rung while detached: {:?}",
+        h.host.state.sb_rings
+    );
+
+    let new_host_a = h.host.toplevel_surface(0);
+    h.app.ring_system_bell(Some(&tl_a.surface));
+    h.app.ring_system_bell(None);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host receives post-reconnect system bells",
+        |h| h.host.state.sb_rings.len() == 2,
+    );
+    assert_eq!(h.host.state.sb_rings, vec![Some(new_host_a.id()), None]);
+
+    tl_a.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_system_bell_v1_missing_host_global_degrades_gracefully() {
+    let mut h = E2eHarness::with_mock_host(
+        "system-bell-v1-missing-host",
+        ClientOptions::default(),
+        MockHost::with_system_bell(false),
+    );
+    let frame1 = make_pattern_frame(160, 120, 251);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "No System Bell Host",
+        "org.wprs.e2e.system_bell.missing",
+        None,
+        160,
+        120,
+        &frame1,
+    );
+
+    // Remote app still sees `xdg_system_bell_v1` on `wprsd`; ringing with or
+    // without a surface and locking/unlocking must be clean no-ops when the
+    // host compositor omits the global.
+    h.app.ring_system_bell(Some(&toplevel.surface));
+    h.app.ring_system_bell(None);
+    h.roundtrip_app();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert!(h.host.state.sb_rings.is_empty());
+
+    h.client.as_mut().unwrap().state.set_session_locked(true);
+    h.pump_until(DEFAULT_TIMEOUT, "session locked", |h| {
+        h.server.state().is_session_locked()
+    });
+    h.app.ring_system_bell(Some(&toplevel.surface));
+    h.roundtrip_app();
+    h.client.as_mut().unwrap().state.set_session_locked(false);
+    h.pump_until(DEFAULT_TIMEOUT, "session unlocked", |h| {
+        !h.server.state().is_session_locked()
+    });
+    assert!(h.host.state.sb_rings.is_empty());
+
+    // Rendering keeps working cleanly.
+    let frame2 = make_pattern_frame(160, 120, 13);
+    let buf2 = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame2);
+    toplevel.surface.attach(Some(&buf2.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 160, 120);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "second frame rendered cleanly", |h| {
+        h.host
+            .toplevel_buffer(0)
+            .is_some_and(|b| b.pixels == frame2)
+    });
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}

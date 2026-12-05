@@ -20,6 +20,7 @@ mod data;
 mod idle_inhibit;
 mod pointer_constraints;
 mod surface;
+mod system_bell;
 #[cfg(test)]
 mod tests;
 mod text_input;
@@ -207,6 +208,9 @@ impl WprsClientState {
             RecvType::Object(Request::TextInput(text_input)) => self.handle_text_input(text_input),
             RecvType::Object(Request::IdleInhibit(idle_inhibit)) => {
                 self.handle_idle_inhibit(idle_inhibit)
+            },
+            RecvType::Object(Request::SystemBell(system_bell)) => {
+                self.handle_system_bell(system_bell)
             },
             RecvType::Object(Request::ClientDisconnected(client)) => {
                 self.handle_client_disconnected(client)

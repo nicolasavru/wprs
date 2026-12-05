@@ -69,6 +69,7 @@ use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::z
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use smithay_client_toolkit::reexports::protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
@@ -108,6 +109,7 @@ use crate::client::HostPointerConstraintsManager;
 use crate::client::HostPointerGesturesManager;
 use crate::client::HostRelativePointerManager;
 use crate::client::HostSelectionOffer;
+use crate::client::HostSystemBell;
 use crate::client::HostTextInputManager;
 use crate::client::IconShmBufferData;
 use crate::client::RemoteClient;
@@ -1306,6 +1308,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpId
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpIdleInhibitorV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelIconV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgActivationV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgSystemBellV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwlrDataControlManagerV1);
 
@@ -1321,6 +1324,7 @@ impl ProvidesRegistryState for WprsClientState {
         HostPointerConstraintsManager,
         HostTextInputManager,
         HostIdleInhibitManager,
+        HostSystemBell,
     ];
 }
 

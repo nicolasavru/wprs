@@ -166,6 +166,7 @@ pub mod session_lock;
 pub mod shm_pool;
 pub mod smithay_handlers;
 mod subsurface;
+mod system_bell;
 #[cfg(test)]
 mod tests;
 mod text_input;
@@ -195,6 +196,7 @@ use shm_pool::ShmSlotPool;
 use smithay_handlers::FractionalScaleData;
 use smithay_handlers::SubCompositorData;
 use subsurface::RemoteSubSurface;
+use system_bell::HostSystemBell;
 use text_input::HostTextInput;
 use text_input::HostTextInputManager;
 use xdg_shell::RemoteXdgPopup;
@@ -510,6 +512,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) pointer_constraints_manager: Option<HostPointerConstraintsManager>,
     pub(crate) text_input_manager: Option<HostTextInputManager>,
     pub(crate) idle_inhibit_manager: Option<HostIdleInhibitManager>,
+    pub(crate) system_bell: Option<HostSystemBell>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
     pub(crate) data_control_manager: Option<HostDataControlManager>,
@@ -560,6 +563,7 @@ impl WaylandGlobals {
             pointer_constraints_manager: HostPointerConstraintsManager::bind(globals, qh),
             text_input_manager: HostTextInputManager::bind(globals, qh),
             idle_inhibit_manager: HostIdleInhibitManager::bind(globals, qh),
+            system_bell: HostSystemBell::bind(globals, qh),
             data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
                 .context(loc!(), "data device manager is not available")?,
             primary_selection_manager_state: PrimarySelectionManagerState::bind(globals, qh)
@@ -2382,6 +2386,26 @@ impl WprsClientState {
         // global while preserving desired surface keys for re-advertisement.
         self.clear_all_host_idle_inhibitors();
         self.globals.idle_inhibit_manager = None;
+    }
+
+    pub(crate) fn on_system_bell_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.system_bell.is_some() {
+            return;
+        }
+        if let Some(bell) = HostSystemBell::bind_runtime(&self.globals.registry_state, qh, name) {
+            self.globals.system_bell = Some(bell);
+        }
+    }
+
+    pub(crate) fn on_system_bell_global_removed(&mut self, name: u32) {
+        if self
+            .globals
+            .system_bell
+            .as_ref()
+            .is_some_and(|bell| bell.global_name() == name)
+        {
+            self.globals.system_bell = None;
+        }
     }
 
     pub fn timed_out(&self) -> bool {

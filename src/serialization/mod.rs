@@ -132,6 +132,7 @@ pub enum Request {
     PointerConstraint(wayland::PointerConstraintRequest),
     TextInput(wayland::TextInputRequest),
     IdleInhibit(wayland::IdleInhibitRequest),
+    SystemBell(wayland::SystemBellRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
     HeartbeatAck { seq: u64 },
@@ -251,6 +252,7 @@ impl Serializable for Request {
             | Self::PointerConstraint(_)
             | Self::TextInput(_)
             | Self::IdleInhibit(_)
+            | Self::SystemBell(_)
             | Self::ClientDisconnected(_)
             | Self::Capabilities(_) => OutboundPriority::Normal,
         }

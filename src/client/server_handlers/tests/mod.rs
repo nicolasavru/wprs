@@ -94,6 +94,8 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel as s
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel as ServerXdgToplevel;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase as ServerXdgWmBase;
+use smithay::reexports::wayland_protocols::xdg::system_bell::v1::server::xdg_system_bell_v1 as server_sb;
+use smithay::reexports::wayland_protocols::xdg::system_bell::v1::server::xdg_system_bell_v1::XdgSystemBellV1 as ServerSystemBell;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1 as server_icon_mgr;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1 as ServerToplevelIconManager;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1 as server_icon;
@@ -353,6 +355,12 @@ enum HostIdleInhibitLifecycleReq {
     SurfaceDestroy(u32),
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostSystemBellReq {
+    Ring(Option<u32>),
+    Destroy,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 enum HostTextInputReq {
     Enable,
@@ -441,6 +449,8 @@ struct MockHostState {
     ti_reqs: Vec<HostTextInputReq>,
     ii_global: Option<ServerGlobalId>,
     ii_lifecycle: Vec<HostIdleInhibitLifecycleReq>,
+    sb_global: Option<ServerGlobalId>,
+    sb_reqs: Vec<HostSystemBellReq>,
     regions_created: usize,
     regions_destroyed: usize,
     cursor_set_has_surface: Vec<bool>,
@@ -1891,6 +1901,42 @@ impl ServerDispatch<ServerIi, u32> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerSystemBell, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerSystemBell>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerSystemBell, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerSystemBell,
+        request: server_sb::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_sb::Request::Ring { surface } => {
+                let surface_id = surface.map(|s| s.id().protocol_id());
+                state.sb_reqs.push(HostSystemBellReq::Ring(surface_id));
+            },
+            server_sb::Request::Destroy => {
+                state.sb_reqs.push(HostSystemBellReq::Destroy);
+            },
+            _ => {},
+        }
+    }
+}
+
 impl GlobalDispatch<ServerWlDataDeviceManager, ()> for MockHostState {
     fn bind(
         _state: &mut Self,
@@ -2404,6 +2450,7 @@ impl ClientDndHarness {
         advertise_pointer_constraints: bool,
         advertise_text_input: bool,
         advertise_idle_inhibit: bool,
+        advertise_system_bell: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -2435,6 +2482,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerTiManager, _>(1, ()));
         let ii_global = advertise_idle_inhibit
             .then(|| dh.create_global::<MockHostState, ServerIiManager, _>(1, ()));
+        let sb_global = advertise_system_bell
+            .then(|| dh.create_global::<MockHostState, ServerSystemBell, _>(1, ()));
         match data_control_mode {
             HostDataControlMode::None => {},
             HostDataControlMode::ExtV1 => {
@@ -2467,6 +2516,7 @@ impl ClientDndHarness {
             pc_global,
             ti_global,
             ii_global,
+            sb_global,
             ..Default::default()
         };
 
@@ -2545,13 +2595,14 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         );
         (h, outputs)
     }
 
     fn new_with_data_control(mode: HostDataControlMode) -> Self {
         Self::new_with_config(
-            5, mode, None, false, None, false, None, false, false, false, false,
+            5, mode, None, false, None, false, None, false, false, false, false, false,
         )
         .0
     }
@@ -2565,6 +2616,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -2586,6 +2638,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2599,6 +2652,7 @@ impl ClientDndHarness {
             sizes,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -2620,6 +2674,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2633,6 +2688,7 @@ impl ClientDndHarness {
             None,
             false,
             version,
+            false,
             false,
             false,
             false,
@@ -2657,6 +2713,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2677,6 +2734,7 @@ impl ClientDndHarness {
             advertise_pointer_constraints,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2693,6 +2751,7 @@ impl ClientDndHarness {
             false,
             false,
             advertise_text_input,
+            false,
             false,
         )
         .0
@@ -2711,8 +2770,45 @@ impl ClientDndHarness {
             false,
             false,
             advertise_idle_inhibit,
+            false,
         )
         .0
+    }
+
+    fn new_with_system_bell(advertise_system_bell: bool) -> Self {
+        Self::new_with_config(
+            5,
+            HostDataControlMode::None,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            advertise_system_bell,
+        )
+        .0
+    }
+
+    fn publish_system_bell_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerSystemBell, _>(1, ());
+        self.host.sb_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_system_bell_global(&mut self) {
+        if let Some(global) = self.host.sb_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
     }
 
     fn publish_idle_inhibit_global(&mut self) {

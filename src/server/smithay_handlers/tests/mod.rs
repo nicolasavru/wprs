@@ -20,6 +20,7 @@ mod buffer_encode;
 mod idle_inhibit;
 mod pointer_constraints;
 mod surface;
+mod system_bell;
 mod text_input;
 mod xdg_shell;
 
@@ -78,6 +79,7 @@ use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positi
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+use smithay_client_toolkit::reexports::protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
@@ -178,6 +180,8 @@ pub(super) struct WireClientData {
     pub(super) text_input_manager: Option<ZwpTextInputManagerV3>,
     pub(super) idle_inhibit_global: Option<(u32, u32)>,
     pub(super) idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
+    pub(super) system_bell_global: Option<(u32, u32)>,
+    pub(super) system_bell: Option<XdgSystemBellV1>,
     pub(super) single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     pub(super) viewporter: Option<WpViewporter>,
     pub(super) wl_outputs: HashMap<u32, wl_output::WlOutput>,
@@ -313,6 +317,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                             qh,
                             (),
                         ));
+                },
+                "xdg_system_bell_v1" => {
+                    state.system_bell_global = Some((name, version));
+                    state.system_bell =
+                        Some(registry.bind::<XdgSystemBellV1, _, _>(name, version.min(1), qh, ()));
                 },
                 _ => {},
             }
@@ -957,6 +966,18 @@ impl Dispatch<ZwpIdleInhibitorV1, ()> for WireClientData {
         _state: &mut Self,
         _proxy: &ZwpIdleInhibitorV1,
         _event: <ZwpIdleInhibitorV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgSystemBellV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgSystemBellV1,
+        _event: <XdgSystemBellV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,

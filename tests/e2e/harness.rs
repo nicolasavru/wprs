@@ -438,6 +438,8 @@ impl E2eHarness {
                         || h.host.client_has_bound_text_input(host_client))
                     && (!h.host.advertises_idle_inhibit()
                         || h.host.client_has_bound_idle_inhibit(host_client))
+                    && (!h.host.advertises_system_bell()
+                        || h.host.client_has_bound_system_bell(host_client))
             },
         );
         if focus_host_data_device {

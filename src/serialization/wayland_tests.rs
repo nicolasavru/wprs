@@ -1930,3 +1930,45 @@ fn test_idle_inhibit_wire_priority_non_coalescing_and_roundtrip() {
         assert_eq!(decoded, req);
     }
 }
+
+#[test]
+fn test_system_bell_wire_priority_non_coalescing_and_roundtrip() {
+    use crate::serialization::CoalesceOutcome;
+    use crate::serialization::OutboundPriority;
+    use crate::serialization::Request;
+    use crate::serialization::Serializable;
+
+    let surface = ClientSurface {
+        client: ClientId(7),
+        surface: WlSurfaceId(42),
+    };
+    let with_surface = Request::SystemBell(SystemBellRequest {
+        surface: Some(surface),
+    });
+    let unassociated = Request::SystemBell(SystemBellRequest { surface: None });
+
+    assert_eq!(with_surface.priority(), OutboundPriority::Normal);
+    assert_eq!(unassociated.priority(), OutboundPriority::Normal);
+
+    let mut older = with_surface.clone();
+    assert_eq!(
+        older.try_coalesce(with_surface.clone()),
+        CoalesceOutcome::KeepSeparate(with_surface.clone())
+    );
+    let mut older_diff = with_surface.clone();
+    assert_eq!(
+        older_diff.try_coalesce(unassociated.clone()),
+        CoalesceOutcome::KeepSeparate(unassociated.clone())
+    );
+    let mut older_none = unassociated.clone();
+    assert_eq!(
+        older_none.try_coalesce(unassociated.clone()),
+        CoalesceOutcome::KeepSeparate(unassociated.clone())
+    );
+
+    for req in [with_surface, unassociated] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, req);
+    }
+}
