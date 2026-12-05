@@ -1660,3 +1660,232 @@ fn test_pointer_constraint_request_rkyv_roundtrip() {
     let decoded = rkyv::from_bytes::<Vec<Request>, rkyv::rancor::Error>(&bytes).unwrap();
     assert_eq!(decoded, requests);
 }
+
+#[test]
+fn test_text_input_wire_sanitization_priority_redaction_and_non_string_rkyv() {
+    use crate::serialization::CoalesceOutcome;
+    use crate::serialization::Event;
+    use crate::serialization::OutboundPriority;
+    use crate::serialization::Request;
+    use crate::serialization::Serializable;
+
+    // Empty strings are valid; exact 4000-byte strings pass; >4000 or NUL fail.
+    assert_eq!(
+        sanitize_text_input_string(String::new()),
+        Some(String::new())
+    );
+    let max_str = "a".repeat(MAX_TEXT_INPUT_STRING_LEN);
+    assert_eq!(sanitize_text_input_string(max_str.clone()), Some(max_str));
+    assert_eq!(
+        sanitize_text_input_string("a".repeat(MAX_TEXT_INPUT_STRING_LEN + 1)),
+        None
+    );
+    assert_eq!(sanitize_text_input_string("abc\0def".to_string()), None);
+
+    // Surrounding text UTF-8 char-boundary and bounds validation.
+    let utf8 = "あa漢".to_string(); // 3 + 1 + 3 = 7 bytes
+    let valid_st = TextInputSurroundingText::sanitize(utf8.clone(), 4, 7).unwrap();
+    assert_eq!(valid_st.cursor, 4);
+    assert_eq!(valid_st.anchor, 7);
+    assert!(valid_st.is_valid());
+    // Empty text with (0, 0) is valid.
+    assert!(TextInputSurroundingText::sanitize(String::new(), 0, 0).is_some());
+    // Negative, out-of-range, mid-UTF-8 codepoint, oversized, and NUL rejected.
+    assert!(TextInputSurroundingText::sanitize(utf8.clone(), -1, 0).is_none());
+    assert!(TextInputSurroundingText::sanitize(utf8.clone(), 0, -1).is_none());
+    assert!(TextInputSurroundingText::sanitize(utf8.clone(), 8, 0).is_none());
+    assert!(TextInputSurroundingText::sanitize(utf8.clone(), 0, 8).is_none());
+    assert!(TextInputSurroundingText::sanitize(utf8.clone(), 1, 4).is_none());
+    assert!(TextInputSurroundingText::sanitize(utf8, 4, 5).is_none());
+    assert!(
+        TextInputSurroundingText::sanitize("x".repeat(MAX_TEXT_INPUT_STRING_LEN + 1), 0, 0)
+            .is_none()
+    );
+    assert!(TextInputSurroundingText::sanitize("ab\0c".to_string(), 0, 0).is_none());
+
+    // Preedit string validation: (-1, -1) hidden cursor, (0, 0) on None/empty,
+    // valid UTF-8 char boundaries pass; mixed -1, out-of-bounds, mid-UTF-8 fail.
+    assert!(TextInputPreedit::sanitize(None, 0, 0).is_some());
+    assert!(TextInputPreedit::sanitize(None, -1, -1).is_some());
+    assert!(TextInputPreedit::sanitize(None, 1, 1).is_none());
+    assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), -1, -1).is_some());
+    assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), 0, 3).is_some());
+    assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), 3, 4).is_some());
+    assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), -1, 0).is_none());
+    assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), 0, -1).is_none());
+    assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), -2, -2).is_none());
+    assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), 1, 3).is_none());
+    assert!(TextInputPreedit::sanitize(Some("漢a".to_string()), 0, 5).is_none());
+    assert!(TextInputPreedit::sanitize(Some("a\0b".to_string()), 0, 0).is_none());
+    assert!(
+        TextInputPreedit::sanitize(Some("z".repeat(MAX_TEXT_INPUT_STRING_LEN + 1)), 0, 0).is_none()
+    );
+
+    // Commit string sanitization.
+    assert_eq!(
+        TextInputCommitString::sanitize(None),
+        Some(TextInputCommitString(None))
+    );
+    assert_eq!(
+        TextInputCommitString::sanitize(Some(String::new())),
+        Some(TextInputCommitString(Some(String::new())))
+    );
+    assert_eq!(
+        TextInputCommitString::sanitize(Some("a\0".to_string())),
+        None
+    );
+    assert_eq!(
+        TextInputCommitString::sanitize(Some("z".repeat(MAX_TEXT_INPUT_STRING_LEN + 1))),
+        None
+    );
+
+    // Content hint masking strips v2/unknown bits above 0x3ff.
+    let ct = TextInputContentType {
+        hint: 0xffff_ffff,
+        purpose: TextInputContentPurpose::Password,
+    };
+    assert_eq!(ct.sanitized().hint, TEXT_INPUT_CONTENT_HINT_V1_MASK);
+    assert_eq!(ct.sctk_hint().bits(), TEXT_INPUT_CONTENT_HINT_V1_MASK);
+
+    // State update cursor rectangle validation.
+    let mut update = TextInputStateUpdate {
+        cursor_rectangle: Some(Rectangle::new(10, 20, 0, 16)),
+        ..TextInputStateUpdate::default()
+    };
+    assert!(update.is_valid());
+    update.cursor_rectangle = Some(Rectangle::new(10, 20, -1, 16));
+    assert!(!update.is_valid());
+    update.cursor_rectangle = Some(Rectangle::new(10, 20, 4, -1));
+    assert!(!update.is_valid());
+
+    // Privacy redaction in Debug output when log_priv_data is off.
+    let secret = "super-secret-password".to_string();
+    let st_dbg = format!(
+        "{:?}",
+        TextInputSurroundingText::sanitize(secret.clone(), 0, 0).unwrap()
+    );
+    assert!(!st_dbg.contains(&secret));
+    let preedit_dbg = format!(
+        "{:?}",
+        TextInputPreedit::sanitize(Some(secret.clone()), 0, 0).unwrap()
+    );
+    assert!(!preedit_dbg.contains(&secret));
+    let commit_dbg = format!("{:?}", TextInputCommitString(Some(secret.clone())));
+    assert!(!commit_dbg.contains(&secret));
+
+    // Priority, non-coalescing, and Miri-safe non-String rkyv roundtrip.
+    let surface = ClientSurface {
+        client: ClientId(2),
+        surface: WlSurfaceId(11),
+    };
+    let req_disable = Request::TextInput(TextInputRequest::Commit {
+        id: TextInputId(5),
+        surface,
+        commit_serial: 7,
+        action: TextInputCommitAction::Disable,
+    });
+    let req_deactivate = Request::TextInput(TextInputRequest::Deactivate { id: TextInputId(5) });
+    assert_eq!(req_disable.priority(), OutboundPriority::Normal);
+    assert_eq!(req_deactivate.priority(), OutboundPriority::Normal);
+
+    let mut older_req = req_disable.clone();
+    assert_eq!(
+        older_req.try_coalesce(req_deactivate.clone()),
+        CoalesceOutcome::KeepSeparate(req_deactivate.clone())
+    );
+    for req in [req_disable, req_deactivate] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, req);
+    }
+
+    let ev_enter = Event::TextInput(TextInputEvent::Enter { surface });
+    let ev_leave = Event::TextInput(TextInputEvent::Leave { surface });
+    let ev_done_empty = Event::TextInput(TextInputEvent::Done(TextInputDone {
+        target_id: TextInputId(5),
+        serial: 7,
+        preedit: None,
+        commit_string: None,
+        delete_surrounding: Some(TextInputDeleteSurrounding {
+            before_length: 3,
+            after_length: 1,
+        }),
+    }));
+    let mut older_ev = ev_enter.clone();
+    assert_eq!(
+        older_ev.try_coalesce(ev_leave.clone()),
+        CoalesceOutcome::KeepSeparate(ev_leave.clone())
+    );
+    for ev in [ev_enter, ev_leave, ev_done_empty] {
+        assert_eq!(ev.priority(), OutboundPriority::Normal);
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&ev).unwrap();
+        let decoded = rkyv::from_bytes::<Event, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, ev);
+    }
+}
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString` dereferences
+// `RelPtr` outside `&self`'s Stacked Borrows tag (passes under
+// `-Zmiri-tree-borrows`).
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_text_input_string_payload_rkyv_roundtrip() {
+    use crate::serialization::Event;
+    use crate::serialization::Request;
+
+    let surface = ClientSurface {
+        client: ClientId(4),
+        surface: WlSurfaceId(29),
+    };
+    let update = TextInputStateUpdate {
+        surrounding_text: TextInputSurroundingText::sanitize("こんにちは世界".to_string(), 9, 15),
+        text_change_cause: Some(TextInputChangeCause::Other),
+        content_type: Some(TextInputContentType {
+            hint: 0x203,
+            purpose: TextInputContentPurpose::Email,
+        }),
+        cursor_rectangle: Some(Rectangle::new(12, 34, 2, 18)),
+    };
+    let reqs = vec![
+        Request::TextInput(TextInputRequest::Commit {
+            id: TextInputId(1),
+            surface,
+            commit_serial: 1,
+            action: TextInputCommitAction::Enable(update.clone()),
+        }),
+        Request::TextInput(TextInputRequest::Commit {
+            id: TextInputId(1),
+            surface,
+            commit_serial: 2,
+            action: TextInputCommitAction::Update(update),
+        }),
+        Request::TextInput(TextInputRequest::Commit {
+            id: TextInputId(1),
+            surface,
+            commit_serial: 3,
+            action: TextInputCommitAction::Disable,
+        }),
+        Request::TextInput(TextInputRequest::Deactivate { id: TextInputId(1) }),
+    ];
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&reqs).unwrap();
+    let decoded = rkyv::from_bytes::<Vec<Request>, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, reqs);
+
+    let events = vec![
+        Event::TextInput(TextInputEvent::Enter { surface }),
+        Event::TextInput(TextInputEvent::Done(TextInputDone {
+            target_id: TextInputId(1),
+            serial: 2,
+            preedit: TextInputPreedit::sanitize(Some("にほん".to_string()), 0, 9),
+            commit_string: TextInputCommitString::sanitize(Some("日本語".to_string())),
+            delete_surrounding: Some(TextInputDeleteSurrounding {
+                before_length: 6,
+                after_length: 0,
+            }),
+        })),
+        Event::TextInput(TextInputEvent::Leave { surface }),
+    ];
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&events).unwrap();
+    let decoded = rkyv::from_bytes::<Vec<Event>, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, events);
+}

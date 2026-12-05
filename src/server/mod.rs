@@ -102,6 +102,7 @@ use link_estimator::DegradedQuads;
 use link_estimator::FrameDeliverySample;
 use link_estimator::LinkEstimator;
 use smithay_handlers::PointerConstraintsManagerState;
+use smithay_handlers::TextInputManagerState;
 use smithay_handlers::XdgActivationManagerState;
 use smithay_handlers::XdgToplevelIconManagerState;
 
@@ -1089,6 +1090,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             .state;
 
         state.on_pointer_constraint_surface_destroyed(surface_state.id);
+        state.on_text_input_surface_destroyed(surface, surface_state.id);
 
         let writer = state.serializer.writer();
 
@@ -1184,6 +1186,7 @@ pub struct WprsServerState {
     pub pointer_gestures_state: PointerGesturesState,
     pub relative_pointer_manager_state: RelativePointerManagerState,
     pub pointer_constraints_state: PointerConstraintsManagerState,
+    pub text_input_manager_state: TextInputManagerState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
@@ -1320,6 +1323,7 @@ impl WprsServerState {
             pointer_gestures_state: PointerGesturesState::new::<Self>(&dh),
             relative_pointer_manager_state: RelativePointerManagerState::new::<Self>(&dh),
             pointer_constraints_state: PointerConstraintsManagerState::new(&dh),
+            text_input_manager_state: TextInputManagerState::new(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
             toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),
@@ -1446,6 +1450,11 @@ impl WprsServerState {
     /// locks and confinements tracked by `wprsd`.
     pub fn live_pointer_constraint_count(&self) -> usize {
         self.pointer_constraints_state.live_count()
+    }
+
+    /// Returns the number of live `zwp_text_input_v3` objects tracked by `wprsd`.
+    pub fn live_text_input_count(&self) -> usize {
+        self.text_input_manager_state.live_count()
     }
 
     /// Returns whether `surface_id` is currently 2x auto-downscaled in AV1 video mode.

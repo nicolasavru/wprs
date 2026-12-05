@@ -19,6 +19,7 @@ mod seat;
 mod surface;
 #[cfg(test)]
 mod tests;
+pub(crate) mod text_input;
 pub(crate) mod toplevel_icon;
 pub(crate) mod xdg_activation;
 mod xdg_shell;
@@ -50,6 +51,7 @@ pub use surface::set_transformation;
 pub use surface::set_viewport_state;
 pub(crate) use surface::sync_subsurface_role;
 pub(crate) use surface::take_dirty_sync_descendants;
+pub use text_input::TextInputManagerState;
 pub use toplevel_icon::XdgToplevelIconManagerState;
 pub use xdg_activation::XdgActivationManagerState;
 pub use xdg_shell::set_xdg_surface_attributes;

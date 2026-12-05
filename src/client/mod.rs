@@ -149,6 +149,7 @@ use crate::serialization::wayland::SinglePixelBuffer;
 use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
+use crate::serialization::wayland::TextInputEvent;
 use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
@@ -166,6 +167,7 @@ pub mod smithay_handlers;
 mod subsurface;
 #[cfg(test)]
 mod tests;
+mod text_input;
 mod xdg_shell;
 
 use data_control::HostDataControlDevice;
@@ -189,6 +191,8 @@ use shm_pool::ShmSlotPool;
 use smithay_handlers::FractionalScaleData;
 use smithay_handlers::SubCompositorData;
 use subsurface::RemoteSubSurface;
+use text_input::HostTextInput;
+use text_input::HostTextInputManager;
 use xdg_shell::RemoteXdgPopup;
 use xdg_shell::RemoteXdgToplevel;
 
@@ -500,6 +504,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) pointer_gestures_manager: Option<HostPointerGesturesManager>,
     pub(crate) relative_pointer_manager: Option<HostRelativePointerManager>,
     pub(crate) pointer_constraints_manager: Option<HostPointerConstraintsManager>,
+    pub(crate) text_input_manager: Option<HostTextInputManager>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
     pub(crate) data_control_manager: Option<HostDataControlManager>,
@@ -548,6 +553,7 @@ impl WaylandGlobals {
             pointer_gestures_manager: HostPointerGesturesManager::bind(globals, qh),
             relative_pointer_manager: HostRelativePointerManager::bind(globals, qh),
             pointer_constraints_manager: HostPointerConstraintsManager::bind(globals, qh),
+            text_input_manager: HostTextInputManager::bind(globals, qh),
             data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
                 .context(loc!(), "data device manager is not available")?,
             primary_selection_manager_state: PrimarySelectionManagerState::bind(globals, qh)
@@ -854,7 +860,7 @@ impl HostPointer {
 /// Host seat objects, input serials, pressed key/button state, and cursor state.
 #[derive(Default)]
 pub(crate) struct InputState {
-    pub(crate) seat_objects: Vec<SeatObject<HostPointer, HostDataControlDevice>>,
+    pub(crate) seat_objects: Vec<SeatObject<HostPointer, HostDataControlDevice, HostTextInput>>,
     pub(crate) last_enter_serial: Option<u32>,
     pub(crate) last_implicit_grab_serial: Option<u32>,
     pub(crate) last_mouse_down_serial: Option<u32>,
@@ -900,6 +906,17 @@ impl InputState {
             seat.pointer
                 .as_mut()
                 .filter(|host_pointer| host_pointer.pointer().id() == *pointer_id)
+        })
+    }
+
+    pub(crate) fn host_text_input_for_mut(
+        &mut self,
+        seat_id: &SctkObjectId,
+    ) -> Option<&mut HostTextInput> {
+        self.seat_objects.iter_mut().find_map(|seat_obj| {
+            (seat_obj.seat.id() == *seat_id)
+                .then_some(seat_obj.text_input.as_mut())
+                .flatten()
         })
     }
 
@@ -1290,13 +1307,19 @@ impl WprsClientState {
             .data_control_manager
             .as_ref()
             .map(|mgr| mgr.get_data_device(&self.qh, &seat));
+        let text_input = self
+            .globals
+            .text_input_manager
+            .as_ref()
+            .map(|mgr| mgr.create_text_input(&seat, &self.qh));
         self.input.seat_objects.push(SeatObject {
-            seat,
             keyboard: None,
             pointer: None,
             data_device,
             primary_selection_device,
             data_control_device,
+            text_input,
+            seat,
         });
         self.input.seat_objects.len() - 1
     }
@@ -1599,6 +1622,7 @@ impl WprsClientState {
             self.cancel_all_pointer_gestures();
             self.clear_pending_relative_motion();
             self.deactivate_pointer_constraints_for_lock();
+            self.on_text_input_session_locked();
             self.pipe_pump.cancel_all(true);
             if let Some((offer_id, _)) = self.selection.active_dnd_offer.take() {
                 self.serializer.writer().send(SendType::Object(Event::Data(
@@ -1621,6 +1645,7 @@ impl WprsClientState {
                 self.send_selection_message(offer);
             }
             self.materialize_all_pointer_constraints();
+            self.on_text_input_session_unlocked();
         }
     }
 
@@ -2155,6 +2180,107 @@ impl WprsClientState {
         }
     }
 
+    pub(crate) fn send_text_input_event(&self, event: TextInputEvent) {
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::TextInput(event)));
+    }
+
+    pub(crate) fn clear_all_host_text_inputs(&mut self) {
+        for seat_obj in &mut self.input.seat_objects {
+            seat_obj.text_input = None;
+        }
+    }
+
+    pub(crate) fn on_text_input_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.text_input_manager.is_some() {
+            return;
+        }
+        let Some(manager) =
+            HostTextInputManager::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        for seat_obj in &mut self.input.seat_objects {
+            if seat_obj.text_input.is_none() {
+                seat_obj.text_input = Some(manager.create_text_input(&seat_obj.seat, qh));
+            }
+        }
+        self.globals.text_input_manager = Some(manager);
+    }
+
+    pub(crate) fn on_text_input_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .text_input_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        let mut leaves = Vec::new();
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(mut host_ti) = seat_obj.text_input.take()
+                && let Some(leave) = host_ti.on_proxy_removed()
+            {
+                leaves.push(leave);
+            }
+        }
+        self.globals.text_input_manager = None;
+        for leave in leaves {
+            self.send_text_input_event(leave);
+        }
+    }
+
+    pub(crate) fn on_text_input_surface_destroyed(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) {
+        let surface = ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        };
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_ti) = seat_obj.text_input.as_mut() {
+                host_ti.on_surface_destroyed(surface);
+            }
+        }
+    }
+
+    pub(crate) fn on_text_input_client_disconnected(&mut self, client_id: ClientId) {
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_ti) = seat_obj.text_input.as_mut() {
+                host_ti.on_client_disconnected(client_id);
+            }
+        }
+    }
+
+    pub(crate) fn on_text_input_session_locked(&mut self) {
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_ti) = seat_obj.text_input.as_mut() {
+                host_ti.on_session_locked();
+            }
+        }
+    }
+
+    pub(crate) fn on_text_input_session_unlocked(&mut self) {
+        let mut enters = Vec::new();
+        let object_bimap = &self.object_bimap;
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_ti) = seat_obj.text_input.as_mut()
+                && let Some(enter) = host_ti.on_session_unlocked(|surface| {
+                    object_bimap.contains_left(&(surface.client, surface.surface))
+                })
+            {
+                enters.push(enter);
+            }
+        }
+        for enter in enters {
+            self.send_text_input_event(enter);
+        }
+    }
+
     pub fn timed_out(&self) -> bool {
         self.timed_out
     }
@@ -2178,6 +2304,21 @@ impl Drop for WprsClientState {
         // `input` (`wl_pointer.release`), and `remote_display` (`wl_surface.destroy`)
         // drop.
         self.clear_all_host_constraint_proxies();
+        // Destroy host `zwp_text_input_v3` proxies strictly before
+        // `wl_seat.release()` and before `globals` destroys
+        // `zwp_text_input_manager_v3`.
+        self.clear_all_host_text_inputs();
+        let seats: Vec<WlSeat> = self
+            .input
+            .seat_objects
+            .drain(..)
+            .map(|seat_obj| seat_obj.seat)
+            .collect();
+        for seat in seats {
+            if seat.version() >= 5 && seat.is_alive() {
+                seat.release();
+            }
+        }
     }
 }
 

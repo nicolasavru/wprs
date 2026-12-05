@@ -21,6 +21,7 @@ mod pointer_constraints;
 mod surface;
 #[cfg(test)]
 mod tests;
+mod text_input;
 mod xdg_shell;
 
 use crate::client::DecodeResult;
@@ -51,6 +52,7 @@ impl WprsClientState {
         self.cancel_pointer_gestures_for_client(client);
         self.clear_relative_pointer_focus_for_client(client);
         self.remove_pointer_constraints_for_client(client);
+        self.on_text_input_client_disconnected(client);
         self.input.clear_cursor_for_client(client);
         if let Some(mut remote_client) = self.remote_display.clients.remove(&client) {
             subsurface::detach_all_subsurfaces(&mut remote_client.surfaces);
@@ -200,6 +202,7 @@ impl WprsClientState {
             RecvType::Object(Request::PointerConstraint(constraint)) => {
                 self.handle_pointer_constraint(constraint)
             },
+            RecvType::Object(Request::TextInput(text_input)) => self.handle_text_input(text_input),
             RecvType::Object(Request::ClientDisconnected(client)) => {
                 self.handle_client_disconnected(client)
             },

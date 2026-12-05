@@ -63,6 +63,7 @@ use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
@@ -104,6 +105,7 @@ use crate::client::HostPointerConstraintsManager;
 use crate::client::HostPointerGesturesManager;
 use crate::client::HostRelativePointerManager;
 use crate::client::HostSelectionOffer;
+use crate::client::HostTextInputManager;
 use crate::client::IconShmBufferData;
 use crate::client::RemoteClient;
 use crate::client::Role;
@@ -519,17 +521,31 @@ impl SeatHandler for WprsClientState {
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
-        let removed_pointer_ids: Vec<_> = self
-            .input
-            .seat_objects
-            .iter()
-            .filter(|s| s.seat == seat)
-            .filter_map(|s| s.pointer.as_ref().map(|p| p.pointer().id()))
-            .collect();
+        let mut removed_pointer_ids = Vec::new();
+        let mut text_input_leaves = Vec::new();
+        for seat_obj in &mut self.input.seat_objects {
+            if seat_obj.seat != seat {
+                continue;
+            }
+            if let Some(pointer) = seat_obj.pointer.as_ref() {
+                removed_pointer_ids.push(pointer.pointer().id());
+            }
+            if let Some(mut host_ti) = seat_obj.text_input.take()
+                && let Some(leave) = host_ti.on_proxy_removed()
+            {
+                text_input_leaves.push(leave);
+            }
+        }
         self.input.seat_objects.retain(|s| s.seat != seat);
+        if seat.version() >= 5 && seat.is_alive() {
+            seat.release();
+        }
         for pointer_id in removed_pointer_ids {
             self.cancel_pointer_gestures_for_pointer(&pointer_id);
             self.on_host_pointer_removed_constraints(&pointer_id);
+        }
+        for leave in text_input_leaves {
+            self.send_text_input_event(leave);
         }
         if self.input.seat_objects.iter().all(|s| s.pointer.is_none()) {
             self.input.last_enter_serial = None;
@@ -1282,6 +1298,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpSin
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpPointerGesturesV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpRelativePointerManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpPointerConstraintsV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpTextInputManagerV3);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelIconV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgActivationV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
@@ -1297,6 +1314,7 @@ impl ProvidesRegistryState for WprsClientState {
         HostPointerGesturesManager,
         HostRelativePointerManager,
         HostPointerConstraintsManager,
+        HostTextInputManager,
     ];
 }
 

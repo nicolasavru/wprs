@@ -112,6 +112,7 @@ use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
+use crate::serialization::wayland::TextInputEvent;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::fractional_scale_to_f64;
 use crate::serialization::xdg_shell::FullscreenState;
@@ -1254,6 +1255,7 @@ impl WprsServerState {
         self.activation_manager_state
             .complete_all_pending_with_fallback();
         self.deactivate_all_pointer_constraints();
+        self.clear_text_input_focus();
         let Some(mut session) = self.session.take() else {
             return;
         };
@@ -2853,6 +2855,7 @@ impl WprsServerState {
             self.activation_manager_state
                 .complete_all_pending_with_fallback();
             self.deactivate_all_pointer_constraints();
+            self.clear_text_input_focus();
         } else {
             let mut surface_ids: Vec<WlSurfaceId> = self.object_map.keys().copied().collect();
             surface_ids.sort_unstable_by_key(|id| id.0);
@@ -2886,6 +2889,12 @@ impl WprsServerState {
     #[instrument(skip_all, level = "debug")]
     fn handle_pointer_constraint(&mut self, event: PointerConstraintEvent) -> Result<()> {
         self.handle_pointer_constraint_event(event);
+        Ok(())
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn handle_text_input(&mut self, event: TextInputEvent) -> Result<()> {
+        self.handle_text_input_event(event);
         Ok(())
     }
 
@@ -2934,6 +2943,7 @@ impl WprsServerState {
             RecvType::Object(Event::PointerConstraint(event)) => {
                 self.handle_pointer_constraint(event)
             },
+            RecvType::Object(Event::TextInput(event)) => self.handle_text_input(event),
             RecvType::Object(Event::Output(output_event)) => self.handle_output(output_event),
             RecvType::Object(Event::Selection(selection_event)) => {
                 self.handle_selection_event(selection_event)

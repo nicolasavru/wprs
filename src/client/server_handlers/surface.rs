@@ -297,6 +297,7 @@ impl WprsClientState {
         self.cancel_pointer_gestures_for_surface(client_id, surface_id);
         self.clear_relative_pointer_focus_for_surface(client_id, surface_id);
         self.remove_pointer_constraints_for_surface(client_id, surface_id);
+        self.on_text_input_surface_destroyed(client_id, surface_id);
         self.input.clear_cursor_for_surface(client_id, surface_id);
         self.object_bimap.remove_by_left(&(client_id, surface_id));
         if let Some(client) = self.remote_display.clients.get_mut(&client_id) {

@@ -73,6 +73,10 @@ use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zw
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1 as ServerRp;
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1 as server_spb_mgr;
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 as ServerSinglePixelManager;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3 as server_ti_mgr;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3 as ServerTiManager;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3 as server_ti;
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ZwpTextInputV3 as ServerTi;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1 as server_activation_token;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1::XdgActivationTokenV1 as ServerXdgActivationToken;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1 as server_activation;
@@ -329,6 +333,37 @@ enum HostPointerConstraintLifecycleReq {
     SurfaceDestroy(u32),
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostTextInputLifecycleReq {
+    Create,
+    Destroy,
+    ManagerDestroy,
+    SeatRelease,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum HostTextInputReq {
+    Enable,
+    Disable,
+    SetSurroundingText {
+        text: String,
+        cursor: i32,
+        anchor: i32,
+    },
+    SetTextChangeCause(u32),
+    SetContentType {
+        hint: u32,
+        purpose: u32,
+    },
+    SetCursorRectangle {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    Commit,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct MockPcCreate {
     surface_id: u32,
@@ -370,6 +405,7 @@ struct MockHostState {
     xdg_wm_base: Option<ServerXdgWmBase>,
     pongs: Vec<u32>,
     seat: Option<ServerWlSeat>,
+    seat_global: Option<ServerGlobalId>,
     keyboard: Option<ServerWlKeyboard>,
     pointer: Option<ServerWlPointer>,
     pointer_released: usize,
@@ -387,6 +423,10 @@ struct MockHostState {
     pc_set_regions: Vec<MockPcSetRegion>,
     pc_cursor_hints: Vec<MockPcCursorHint>,
     pc_lifecycle: Vec<HostPointerConstraintLifecycleReq>,
+    ti_global: Option<ServerGlobalId>,
+    ti_proxies: Vec<ServerTi>,
+    ti_lifecycle: Vec<HostTextInputLifecycleReq>,
+    ti_reqs: Vec<HostTextInputReq>,
     regions_created: usize,
     regions_destroyed: usize,
     cursor_set_has_surface: Vec<bool>,
@@ -1319,6 +1359,11 @@ impl ServerDispatch<ServerWlSeat, ()> for MockHostState {
             server_seat::Request::GetKeyboard { id } => {
                 state.keyboard = Some(data_init.init(id, ()));
             },
+            server_seat::Request::Release => {
+                state
+                    .ti_lifecycle
+                    .push(HostTextInputLifecycleReq::SeatRelease);
+            },
             _ => {},
         }
     }
@@ -1663,6 +1708,107 @@ impl ServerDispatch<ServerPcConfined, u32> for MockHostState {
                     .push(HostPointerConstraintLifecycleReq::ConfinedDestroy(
                         surface_id,
                     ));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<ServerTiManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerTiManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerTiManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerTiManager,
+        request: server_ti_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ti_mgr::Request::GetTextInput { id, .. } => {
+                state.ti_lifecycle.push(HostTextInputLifecycleReq::Create);
+                state.ti_proxies.push(data_init.init(id, ()));
+            },
+            server_ti_mgr::Request::Destroy => {
+                state
+                    .ti_lifecycle
+                    .push(HostTextInputLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerTi, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerTi,
+        request: server_ti::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ti::Request::Enable => {
+                state.ti_reqs.push(HostTextInputReq::Enable);
+            },
+            server_ti::Request::Disable => {
+                state.ti_reqs.push(HostTextInputReq::Disable);
+            },
+            server_ti::Request::SetSurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
+                state.ti_reqs.push(HostTextInputReq::SetSurroundingText {
+                    text,
+                    cursor,
+                    anchor,
+                });
+            },
+            server_ti::Request::SetTextChangeCause { cause } => {
+                state
+                    .ti_reqs
+                    .push(HostTextInputReq::SetTextChangeCause(cause.into()));
+            },
+            server_ti::Request::SetContentType { hint, purpose } => {
+                state.ti_reqs.push(HostTextInputReq::SetContentType {
+                    hint: hint.into(),
+                    purpose: purpose.into(),
+                });
+            },
+            server_ti::Request::SetCursorRectangle {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                state.ti_reqs.push(HostTextInputReq::SetCursorRectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            },
+            server_ti::Request::Commit => {
+                state.ti_reqs.push(HostTextInputReq::Commit);
+            },
+            server_ti::Request::Destroy => {
+                state.ti_lifecycle.push(HostTextInputLifecycleReq::Destroy);
             },
             _ => {},
         }
@@ -2180,6 +2326,7 @@ impl ClientDndHarness {
         pointer_gestures_version: Option<u32>,
         advertise_relative_pointer: bool,
         advertise_pointer_constraints: bool,
+        advertise_text_input: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -2207,6 +2354,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerRpManager, _>(1, ()));
         let pc_global = advertise_pointer_constraints
             .then(|| dh.create_global::<MockHostState, ServerPcManager, _>(1, ()));
+        let ti_global = advertise_text_input
+            .then(|| dh.create_global::<MockHostState, ServerTiManager, _>(1, ()));
         match data_control_mode {
             HostDataControlMode::None => {},
             HostDataControlMode::ExtV1 => {
@@ -2223,7 +2372,7 @@ impl ClientDndHarness {
                 dh.create_global::<MockHostState, ServerExtDcManager, _>(1, ());
             },
         }
-        dh.create_global::<MockHostState, ServerWlSeat, _>(7, ());
+        let seat_global = Some(dh.create_global::<MockHostState, ServerWlSeat, _>(7, ()));
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 1);
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 2);
 
@@ -2233,9 +2382,11 @@ impl ClientDndHarness {
             .unwrap();
         let mut host = MockHostState {
             client: Some(server_client),
+            seat_global,
             pg_global,
             rp_global,
             pc_global,
+            ti_global,
             ..Default::default()
         };
 
@@ -2312,12 +2463,13 @@ impl ClientDndHarness {
             None,
             false,
             false,
+            false,
         );
         (h, outputs)
     }
 
     fn new_with_data_control(mode: HostDataControlMode) -> Self {
-        Self::new_with_config(5, mode, None, false, None, false, None, false, false).0
+        Self::new_with_config(5, mode, None, false, None, false, None, false, false, false).0
     }
 
     fn new_with_cursor_shape(version: Option<u32>) -> Self {
@@ -2329,6 +2481,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
             false,
             false,
         )
@@ -2346,6 +2499,7 @@ impl ClientDndHarness {
             None,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2359,6 +2513,7 @@ impl ClientDndHarness {
             sizes,
             false,
             None,
+            false,
             false,
             false,
         );
@@ -2376,6 +2531,7 @@ impl ClientDndHarness {
             None,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2389,6 +2545,7 @@ impl ClientDndHarness {
             None,
             false,
             version,
+            false,
             false,
             false,
         )
@@ -2409,6 +2566,7 @@ impl ClientDndHarness {
             None,
             advertise_relative_pointer,
             false,
+            false,
         )
         .0
     }
@@ -2427,8 +2585,51 @@ impl ClientDndHarness {
             None,
             false,
             advertise_pointer_constraints,
+            false,
         )
         .0
+    }
+
+    fn new_with_text_input(advertise_text_input: bool) -> Self {
+        Self::new_with_config(
+            5,
+            HostDataControlMode::None,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            advertise_text_input,
+        )
+        .0
+    }
+
+    fn publish_text_input_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerTiManager, _>(1, ());
+        self.host.ti_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_text_input_global(&mut self) {
+        if let Some(global) = self.host.ti_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn remove_seat_global(&mut self) {
+        if let Some(global) = self.host.seat_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
     }
 
     fn publish_pointer_constraints_global(&mut self) {

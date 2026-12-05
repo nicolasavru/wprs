@@ -19,6 +19,7 @@ mod async_encode;
 mod buffer_encode;
 mod pointer_constraints;
 mod surface;
+mod text_input;
 mod xdg_shell;
 
 use std::collections::HashMap;
@@ -59,6 +60,9 @@ use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3;
+use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1;
@@ -128,6 +132,23 @@ pub(super) enum WirePointerConstraintEvent {
     Unconfined,
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(super) enum WireTextInputEvent {
+    Enter(u32),
+    Leave(u32),
+    Preedit {
+        text: Option<String>,
+        cursor_begin: i32,
+        cursor_end: i32,
+    },
+    CommitString(Option<String>),
+    DeleteSurrounding {
+        before: u32,
+        after: u32,
+    },
+    Done(u32),
+}
+
 #[derive(Default)]
 pub(super) struct WireClientData {
     pub(super) registry: Option<wl_registry::WlRegistry>,
@@ -150,6 +171,8 @@ pub(super) struct WireClientData {
     pub(super) xdg_activation: Option<XdgActivationV1>,
     pub(super) pointer_constraints_global: Option<(u32, u32)>,
     pub(super) pointer_constraints: Option<ZwpPointerConstraintsV1>,
+    pub(super) text_input_global: Option<(u32, u32)>,
+    pub(super) text_input_manager: Option<ZwpTextInputManagerV3>,
     pub(super) single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     pub(super) viewporter: Option<WpViewporter>,
     pub(super) wl_outputs: HashMap<u32, wl_output::WlOutput>,
@@ -266,6 +289,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                             qh,
                             (),
                         ));
+                },
+                "zwp_text_input_manager_v3" => {
+                    state.text_input_global = Some((name, version));
+                    state.text_input_manager = Some(registry.bind::<ZwpTextInputManagerV3, _, _>(
+                        name,
+                        version.min(1),
+                        qh,
+                        (),
+                    ));
                 },
                 _ => {},
             }
@@ -881,6 +913,87 @@ impl Dispatch<ZwpConfinedPointerV1, Arc<Mutex<Vec<WirePointerConstraintEvent>>>>
     }
 }
 
+impl Dispatch<ZwpTextInputManagerV3, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpTextInputManagerV3,
+        _event: <ZwpTextInputManagerV3 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, Arc<Mutex<Vec<WireTextInputEvent>>>> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        events: &Arc<Mutex<Vec<WireTextInputEvent>>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WireTextInputEvent::Enter(surface.id().protocol_id()));
+            },
+            zwp_text_input_v3::Event::Leave { surface } => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WireTextInputEvent::Leave(surface.id().protocol_id()));
+            },
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                events.lock().unwrap().push(WireTextInputEvent::Preedit {
+                    text,
+                    cursor_begin,
+                    cursor_end,
+                });
+            },
+            zwp_text_input_v3::Event::CommitString { text } => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WireTextInputEvent::CommitString(text));
+            },
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WireTextInputEvent::DeleteSurrounding {
+                        before: before_length,
+                        after: after_length,
+                    });
+            },
+            zwp_text_input_v3::Event::Done { serial } => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(WireTextInputEvent::Done(serial));
+            },
+            _ => {},
+        }
+    }
+}
+
+pub(super) struct ExtraWireClient {
+    pub(super) conn: Connection,
+    pub(super) event_queue: EventQueue<WireClientData>,
+    pub(super) qh: QueueHandle<WireClientData>,
+    pub(super) client_data: WireClientData,
+}
+
 pub(super) struct WaylandTestHarness {
     pub(super) display: Display<WprsServerState>,
     pub(super) event_loop: EventLoop<'static, WprsServerState>,
@@ -1039,6 +1152,48 @@ impl WaylandTestHarness {
 
     pub(super) fn roundtrip(&mut self) {
         self.roundtrip_async();
+        self.drain_pending_encode();
+    }
+
+    pub(super) fn add_extra_client(&mut self) -> ExtraWireClient {
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        self.display
+            .handle()
+            .insert_client(
+                server_sock,
+                Arc::new(ClientState::new(self.state.serializer.writer())),
+            )
+            .unwrap();
+        let conn = Connection::from_socket(client_sock).unwrap();
+        let event_queue: EventQueue<WireClientData> = conn.new_event_queue();
+        let qh = event_queue.handle();
+        let registry = conn.display().get_registry(&qh, ());
+        let mut extra = ExtraWireClient {
+            conn,
+            event_queue,
+            qh,
+            client_data: WireClientData {
+                registry: Some(registry),
+                ..WireClientData::default()
+            },
+        };
+        self.roundtrip_extra(&mut extra);
+        self.roundtrip_extra(&mut extra);
+        extra
+    }
+
+    pub(super) fn roundtrip_extra(&mut self, extra: &mut ExtraWireClient) {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = extra.conn.display().sync(&extra.qh, Arc::clone(&done));
+        extra.conn.flush().unwrap();
+        self.display.dispatch_clients(&mut self.state).unwrap();
+        self.display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            extra
+                .event_queue
+                .blocking_dispatch(&mut extra.client_data)
+                .unwrap();
+        }
         self.drain_pending_encode();
     }
 

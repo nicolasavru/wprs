@@ -111,6 +111,9 @@ use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::cli
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1;
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3;
+use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1;
@@ -270,6 +273,37 @@ pub struct AppPointerConstraintEvent {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AppTextInputEvent {
+    Enter {
+        tag: u32,
+        surface_id: ObjectId,
+    },
+    Leave {
+        tag: u32,
+        surface_id: ObjectId,
+    },
+    Preedit {
+        tag: u32,
+        text: Option<String>,
+        cursor_begin: i32,
+        cursor_end: i32,
+    },
+    CommitString {
+        tag: u32,
+        text: Option<String>,
+    },
+    DeleteSurrounding {
+        tag: u32,
+        before_length: u32,
+        after_length: u32,
+    },
+    Done {
+        tag: u32,
+        serial: u32,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AppKeyboardEvent {
     Enter {
         surface_id: ObjectId,
@@ -400,6 +434,7 @@ pub struct AppClientState {
     relative_pointer_manager: Option<ZwpRelativePointerManagerV1>,
     relative_pointer: Option<ZwpRelativePointerV1>,
     pointer_constraints: Option<ZwpPointerConstraintsV1>,
+    text_input_manager: Option<ZwpTextInputManagerV3>,
     single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
@@ -415,6 +450,7 @@ pub struct AppClientState {
     pub pointer_gesture_events: Vec<AppPointerGestureEvent>,
     pub relative_pointer_events: Vec<AppRelativePointerEvent>,
     pub pointer_constraint_events: Vec<AppPointerConstraintEvent>,
+    pub text_input_events: Vec<AppTextInputEvent>,
     pub keyboard_events: Vec<AppKeyboardEvent>,
 
     offers: HashMap<ObjectId, OfferRecord>,
@@ -509,6 +545,7 @@ impl AppClientState {
             && self.relative_pointer_manager.is_some()
             && self.relative_pointer.is_some()
             && self.pointer_constraints.is_some()
+            && self.text_input_manager.is_some()
             && self.single_pixel_buffer_manager.is_some()
             && self.viewporter.is_some()
     }
@@ -593,6 +630,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "zwp_pointer_constraints_v1" => {
                     state.pointer_constraints = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "zwp_text_input_manager_v3" => {
+                    state.text_input_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wp_single_pixel_buffer_manager_v1" => {
                     state.single_pixel_buffer_manager =
@@ -1923,6 +1963,79 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for AppClientState {
     ]);
 }
 
+impl Dispatch<ZwpTextInputManagerV3, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpTextInputManagerV3,
+        _event: <ZwpTextInputManagerV3 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, u32> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        &tag: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                state.text_input_events.push(AppTextInputEvent::Enter {
+                    tag,
+                    surface_id: surface.id(),
+                });
+            },
+            zwp_text_input_v3::Event::Leave { surface } => {
+                state.text_input_events.push(AppTextInputEvent::Leave {
+                    tag,
+                    surface_id: surface.id(),
+                });
+            },
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                state.text_input_events.push(AppTextInputEvent::Preedit {
+                    tag,
+                    text,
+                    cursor_begin,
+                    cursor_end,
+                });
+            },
+            zwp_text_input_v3::Event::CommitString { text } => {
+                state
+                    .text_input_events
+                    .push(AppTextInputEvent::CommitString { tag, text });
+            },
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                state
+                    .text_input_events
+                    .push(AppTextInputEvent::DeleteSurrounding {
+                        tag,
+                        before_length,
+                        after_length,
+                    });
+            },
+            zwp_text_input_v3::Event::Done { serial } => {
+                state
+                    .text_input_events
+                    .push(AppTextInputEvent::Done { tag, serial });
+            },
+            _ => {},
+        }
+    }
+}
+
 /// Owned `wl_shm` buffer backed by an unlinked temporary file.
 pub struct AppShmBuffer {
     pub wl_buffer: WlBuffer,
@@ -2140,6 +2253,22 @@ impl RemoteApp {
         let confined = pc.confine_pointer(surface, pointer, region, lifetime, &self.qh, tag);
         self.conn.flush().expect("Failed to flush confine_pointer.");
         confined
+    }
+
+    pub fn get_text_input(&self, tag: u32) -> ZwpTextInputV3 {
+        let mgr = self
+            .state
+            .text_input_manager
+            .as_ref()
+            .expect("Remote app has not bound zwp_text_input_manager_v3.");
+        let seat = self
+            .state
+            .seat
+            .as_ref()
+            .expect("Remote app has not bound wl_seat.");
+        let ti = mgr.get_text_input(seat, &self.qh, tag);
+        self.conn.flush().expect("Failed to flush get_text_input.");
+        ti
     }
 
     pub fn get_cursor_shape_device(&self) -> WpCursorShapeDeviceV1 {
