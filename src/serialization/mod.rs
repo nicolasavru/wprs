@@ -128,6 +128,7 @@ pub enum Request {
     Popup(xdg_shell::PopupRequest),
     Selection(wayland::SelectionMessage),
     Data(wayland::DataRequest),
+    Activation(wayland::ActivationRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
     HeartbeatAck { seq: u64 },
@@ -145,10 +146,18 @@ pub enum Event {
     Surface(wayland::SurfaceEvent),
     SetCompressionMode(CompressionMode),
     SetTileCacheConfig(TileCacheConfig),
-    FrameAck { seq: u64 },
-    Heartbeat { seq: u64 },
+    FrameAck {
+        seq: u64,
+    },
+    Heartbeat {
+        seq: u64,
+    },
     SessionLocked(bool),
     ToplevelIconSizes(Vec<u32>),
+    ActivationTokenDone {
+        request_id: u64,
+        token: Option<String>,
+    },
 }
 
 const CHANNEL_SIZE: usize = 1024;
@@ -217,6 +226,7 @@ impl Serializable for Request {
                 wayland::DataRequest::SourceRequest(_)
                 | wayland::DataRequest::DestinationRequest(_),
             )
+            | Self::Activation(_)
             | Self::ClientDisconnected(_)
             | Self::Capabilities(_) => OutboundPriority::Normal,
         }
@@ -263,7 +273,8 @@ impl Serializable for Event {
             | Self::FrameAck { .. }
             | Self::Heartbeat { .. }
             | Self::SessionLocked(_)
-            | Self::ToplevelIconSizes(_) => OutboundPriority::Normal,
+            | Self::ToplevelIconSizes(_)
+            | Self::ActivationTokenDone { .. } => OutboundPriority::Normal,
         }
     }
 

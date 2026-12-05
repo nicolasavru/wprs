@@ -14,6 +14,7 @@
 
 //! Handlers for events from the wprs server.
 
+mod activation;
 mod cursor;
 mod data;
 mod surface;
@@ -191,6 +192,7 @@ impl WprsClientState {
             },
             RecvType::Object(Request::Selection(selection)) => self.handle_selection(selection),
             RecvType::Object(Request::Data(data)) => self.handle_data(data),
+            RecvType::Object(Request::Activation(activation)) => self.handle_activation(activation),
             RecvType::Object(Request::ClientDisconnected(client)) => {
                 self.handle_client_disconnected(client)
             },

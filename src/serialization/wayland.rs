@@ -428,6 +428,50 @@ pub enum ToplevelIconUpdate {
     Set(ToplevelIcon),
 }
 
+/// Maximum UTF-8 byte length accepted for an `xdg_activation_v1` token.
+///
+/// Kept well below Wayland's 4096-byte single-message wire limit so
+/// `xdg_activation_token_v1.done` and `xdg_activation_v1.activate` messages
+/// always fit in a single Wayland socket frame.
+pub const MAX_ACTIVATION_TOKEN_LEN: usize = 2048;
+
+/// Maximum UTF-8 byte length accepted for an `xdg_activation_token_v1` `app_id`.
+pub const MAX_ACTIVATION_APP_ID_LEN: usize = 512;
+
+/// Maximum number of in-flight `xdg_activation_token_v1` requests awaiting a
+/// host compositor `done` event before `wprsd` completes additional requests
+/// locally with a fallback token.
+pub const MAX_PENDING_ACTIVATION_TOKENS: usize = 64;
+
+/// Returns `Some(token)` when `token` is non-empty, within
+/// [`MAX_ACTIVATION_TOKEN_LEN`], and free of interior NUL bytes.
+pub fn sanitize_activation_token(token: String) -> Option<String> {
+    (!token.is_empty() && token.len() <= MAX_ACTIVATION_TOKEN_LEN && !token.contains('\0'))
+        .then_some(token)
+}
+
+/// Returns `Some(app_id)` when `app_id` is non-empty, within
+/// [`MAX_ACTIVATION_APP_ID_LEN`], and free of interior NUL bytes.
+pub fn sanitize_activation_app_id(app_id: String) -> Option<String> {
+    (!app_id.is_empty() && app_id.len() <= MAX_ACTIVATION_APP_ID_LEN && !app_id.contains('\0'))
+        .then_some(app_id)
+}
+
+/// `xdg_activation_v1` requests forwarded from `wprsd` to `wprsc`.
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum ActivationRequest {
+    CreateToken {
+        request_id: u64,
+        serial: Option<u32>,
+        surface: Option<ClientSurface>,
+        app_id: Option<String>,
+    },
+    Activate {
+        token: String,
+        surface: ClientSurface,
+    },
+}
+
 // TODO: consider splitting SurfaceState, this only really makes sense for the
 // surface state we're sending, not the one we're storing.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, EnumAsInner, Archive, Deserialize, Serialize)]

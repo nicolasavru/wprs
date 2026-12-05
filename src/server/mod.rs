@@ -98,6 +98,7 @@ use link_estimator::AdaptiveHybridStatus;
 use link_estimator::DegradedQuads;
 use link_estimator::FrameDeliverySample;
 use link_estimator::LinkEstimator;
+use smithay_handlers::XdgActivationManagerState;
 use smithay_handlers::XdgToplevelIconManagerState;
 
 /// Buffer-space damage accumulated across deferred buffer commits while a
@@ -1164,6 +1165,7 @@ pub struct WprsServerState {
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
+    pub activation_manager_state: XdgActivationManagerState,
     pub(crate) pipe_pump: PipePump<Self>,
 
     pub seat: Seat<Self>,
@@ -1296,6 +1298,7 @@ impl WprsServerState {
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
             toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),
+            activation_manager_state: XdgActivationManagerState::new(&dh),
             pipe_pump,
             seat,
             serializer,
@@ -1406,6 +1409,12 @@ impl WprsServerState {
     /// no host sizes have been received.
     pub fn host_toplevel_icon_sizes(&self) -> Option<&[u32]> {
         self.toplevel_icon_manager_state.host_icon_sizes()
+    }
+
+    /// Returns the number of `xdg_activation_token_v1` requests currently
+    /// awaiting a host compositor `done` reply from `wprsc`.
+    pub fn pending_activation_token_count(&self) -> usize {
+        self.activation_manager_state.pending_count()
     }
 
     /// Returns whether `surface_id` is currently 2x auto-downscaled in AV1 video mode.

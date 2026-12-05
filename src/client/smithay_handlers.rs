@@ -60,6 +60,9 @@ use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::clie
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
@@ -91,6 +94,7 @@ use smithay_client_toolkit::shm::ShmHandler;
 use tracing::Span;
 
 use crate::args;
+use crate::client::ActivationTokenData;
 use crate::client::HostDataControlDevice;
 use crate::client::HostPointer;
 use crate::client::HostSelectionOffer;
@@ -114,6 +118,7 @@ use crate::serialization::wayland::DragEnter;
 use crate::serialization::wayland::KeyInner;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::KeyboardEvent;
+use crate::serialization::wayland::MAX_ACTIVATION_TOKEN_LEN;
 use crate::serialization::wayland::Output;
 use crate::serialization::wayland::OutputEvent;
 use crate::serialization::wayland::SelectionKind;
@@ -121,6 +126,7 @@ use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload::OutputsChanged;
 use crate::serialization::wayland::SurfaceEventPayload::PreferredFractionalScale;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::serialization::wayland::sanitize_activation_token;
 use crate::serialization::xdg_shell::PopupConfigure;
 use crate::serialization::xdg_shell::PopupEvent;
 use crate::serialization::xdg_shell::ToplevelClose;
@@ -1194,6 +1200,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpCon
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFractionalScaleManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpSinglePixelBufferManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelIconV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgActivationV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwlrDataControlManagerV1);
 
@@ -1353,5 +1360,47 @@ impl Dispatch<WlBuffer, IconShmBufferData> for WprsClientState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<XdgActivationTokenV1, ActivationTokenData> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        data: &ActivationTokenData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let xdg_activation_token_v1::Event::Done { token } = event else {
+            return;
+        };
+        let Some(activation) = state.globals.xdg_activation.as_mut() else {
+            return;
+        };
+        if !activation.complete_token(data.request_id, proxy) {
+            return;
+        }
+        let token = if state.is_session_locked() {
+            None
+        } else {
+            let sanitized = sanitize_activation_token(token);
+            if sanitized.is_none() {
+                warn!(
+                    request_id = data.request_id,
+                    limit = MAX_ACTIVATION_TOKEN_LEN,
+                    "Host xdg_activation_token_v1 returned empty, oversized, or invalid token.",
+                );
+            }
+            sanitized
+        };
+        state
+            .serializer
+            .writer()
+            .send(SendType::Object(Event::ActivationTokenDone {
+                request_id: data.request_id,
+                token,
+            }));
     }
 }

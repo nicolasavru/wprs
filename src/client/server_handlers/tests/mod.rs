@@ -55,6 +55,10 @@ use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::z
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1 as ServerPrimarySource;
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1 as server_spb_mgr;
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 as ServerSinglePixelManager;
+use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1 as server_activation_token;
+use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1::XdgActivationTokenV1 as ServerXdgActivationToken;
+use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1 as server_activation;
+use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1::XdgActivationV1 as ServerXdgActivation;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup as server_xdg_popup;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup as ServerXdgPopup;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::XdgPositioner as ServerXdgPositioner;
@@ -263,6 +267,22 @@ struct MockToplevelIconData {
     buffers: Vec<(u32, wayland::ToplevelIconBuffer)>,
 }
 
+#[derive(Debug, Default)]
+struct MockActivationTokenData {
+    serial: Option<u32>,
+    surface_id: Option<u32>,
+    app_id: Option<String>,
+    committed: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct MockActivationTokenCommit {
+    token: String,
+    serial: Option<u32>,
+    surface_id: Option<u32>,
+    app_id: Option<String>,
+}
+
 #[derive(Default)]
 struct MockHostState {
     client: Option<ServerClient>,
@@ -282,6 +302,14 @@ struct MockHostState {
     toplevel_icon_buffer_destroyed_before_icon: usize,
     active_icon_buffers: HashMap<u32, usize>,
     toplevel_icon_sets: Vec<(u32, Option<wayland::ToplevelIcon>)>,
+    hold_activation_tokens: bool,
+    next_activation_token_seq: u64,
+    activation_tokens_created: usize,
+    activation_tokens_destroyed: usize,
+    activation_manager_destroyed: usize,
+    activation_token_commits: Vec<MockActivationTokenCommit>,
+    pending_activation_tokens: Vec<(ServerXdgActivationToken, String)>,
+    activation_activates: Vec<(String, u32)>,
     data_device: Option<ServerWlDataDevice>,
     primary_device: Option<ServerPrimaryDevice>,
     ext_dc_device: Option<ServerExtDcDevice>,
@@ -510,6 +538,106 @@ impl ServerDispatch<ServerToplevelIcon, Mutex<MockToplevelIconData>> for MockHos
                         *count = count.saturating_sub(1);
                     }
                 }
+            },
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<ServerXdgActivation, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerXdgActivation>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerXdgActivation, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerXdgActivation,
+        request: server_activation::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_activation::Request::GetActivationToken { id } => {
+                state.activation_tokens_created += 1;
+                data_init.init(id, Mutex::new(MockActivationTokenData::default()));
+            },
+            server_activation::Request::Activate { token, surface } => {
+                state
+                    .activation_activates
+                    .push((token, surface.id().protocol_id()));
+            },
+            server_activation::Request::Destroy => {
+                state.activation_manager_destroyed += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerXdgActivationToken, Mutex<MockActivationTokenData>> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerXdgActivationToken,
+        request: server_activation_token::Request,
+        data: &Mutex<MockActivationTokenData>,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_activation_token::Request::SetSerial { serial, .. } => {
+                let mut guard = data.lock().unwrap();
+                assert!(!guard.committed, "set_serial after commit");
+                guard.serial = Some(serial);
+            },
+            server_activation_token::Request::SetSurface { surface } => {
+                let mut guard = data.lock().unwrap();
+                assert!(!guard.committed, "set_surface after commit");
+                guard.surface_id = Some(surface.id().protocol_id());
+            },
+            server_activation_token::Request::SetAppId { app_id } => {
+                let mut guard = data.lock().unwrap();
+                assert!(!guard.committed, "set_app_id after commit");
+                guard.app_id = Some(app_id);
+            },
+            server_activation_token::Request::Commit => {
+                let (serial, surface_id, app_id) = {
+                    let mut guard = data.lock().unwrap();
+                    assert!(!guard.committed, "commit after commit");
+                    guard.committed = true;
+                    (guard.serial, guard.surface_id, guard.app_id.clone())
+                };
+                state.next_activation_token_seq += 1;
+                let token = format!("host-tok-{}", state.next_activation_token_seq);
+                state
+                    .activation_token_commits
+                    .push(MockActivationTokenCommit {
+                        token: token.clone(),
+                        serial,
+                        surface_id,
+                        app_id,
+                    });
+                if state.hold_activation_tokens {
+                    state
+                        .pending_activation_tokens
+                        .push((resource.clone(), token));
+                } else {
+                    resource.done(token);
+                }
+            },
+            server_activation_token::Request::Destroy => {
+                state.activation_tokens_destroyed += 1;
             },
             _ => {},
         }
@@ -1598,6 +1726,7 @@ impl ClientDndHarness {
         cursor_shape_version: Option<u32>,
         advertise_single_pixel: bool,
         toplevel_icon_sizes: Option<Vec<i32>>,
+        advertise_xdg_activation: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -1615,6 +1744,9 @@ impl ClientDndHarness {
         }
         if let Some(sizes) = toplevel_icon_sizes {
             dh.create_global::<MockHostState, ServerToplevelIconManager, _>(1, sizes);
+        }
+        if advertise_xdg_activation {
+            dh.create_global::<MockHostState, ServerXdgActivation, _>(1, ());
         }
         match data_control_mode {
             HostDataControlMode::None => {},
@@ -1714,16 +1846,17 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
         );
         (h, outputs)
     }
 
     fn new_with_data_control(mode: HostDataControlMode) -> Self {
-        Self::new_with_config(5, mode, None, false, None).0
+        Self::new_with_config(5, mode, None, false, None, false).0
     }
 
     fn new_with_cursor_shape(version: Option<u32>) -> Self {
-        Self::new_with_config(5, HostDataControlMode::None, version, false, None).0
+        Self::new_with_config(5, HostDataControlMode::None, version, false, None, false).0
     }
 
     fn new_with_single_pixel(advertise_single_pixel: bool) -> Self {
@@ -1733,14 +1866,27 @@ impl ClientDndHarness {
             None,
             advertise_single_pixel,
             None,
+            false,
         )
         .0
     }
 
     fn new_with_toplevel_icon(sizes: Option<Vec<i32>>) -> (Self, Option<Vec<u32>>) {
         let (h, _, initial_sizes) =
-            Self::new_with_config(5, HostDataControlMode::None, None, false, sizes);
+            Self::new_with_config(5, HostDataControlMode::None, None, false, sizes, false);
         (h, initial_sizes)
+    }
+
+    fn new_with_xdg_activation(advertise_xdg_activation: bool) -> Self {
+        Self::new_with_config(
+            5,
+            HostDataControlMode::None,
+            None,
+            false,
+            None,
+            advertise_xdg_activation,
+        )
+        .0
     }
 
     fn new() -> Self {

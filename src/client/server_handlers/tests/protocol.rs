@@ -1247,3 +1247,220 @@ fn test_wprsc_toplevel_icon_sizes_apply_diff_skip_replace_clear_and_noop() {
     assert_eq!(h_noop.host.toplevel_icon_created, 0);
     assert!(h_noop.host.toplevel_icon_sets.is_empty());
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_xdg_activation_create_activate_lock_drop_and_missing_global_wire() {
+    use super::MockActivationTokenCommit;
+    use crate::serialization::wayland::ActivationRequest;
+    use crate::serialization::wayland::MAX_ACTIVATION_TOKEN_LEN;
+
+    let mut h = ClientDndHarness::new_with_xdg_activation(true);
+    let client_id = ClientId(1);
+    let sid_a = WlSurfaceId(800);
+    let sid_b = WlSurfaceId(801);
+    let host_a = h.create_remote_surface(client_id.0, sid_a.0);
+    let host_b = h.create_remote_surface(client_id.0, sid_b.0);
+    let proto_a = host_a.id().protocol_id();
+    let proto_b = host_b.id().protocol_id();
+    let cs_a = ClientSurface {
+        client: client_id,
+        surface: sid_a,
+    };
+    let cs_b = ClientSurface {
+        client: client_id,
+        surface: sid_b,
+    };
+
+    // 1. `CreateToken` forwards serial/surface/app_id -> host `done` ->
+    //    destroys host token proxy and emits `Event::ActivationTokenDone`.
+    h.client
+        .handle_request(RecvType::Object(Request::Activation(
+            ActivationRequest::CreateToken {
+                request_id: 1,
+                serial: Some(4242),
+                surface: Some(cs_a),
+                app_id: Some("org.example.target".to_string()),
+            },
+        )));
+    h.sync();
+
+    assert_eq!(h.host.activation_tokens_created, 1);
+    assert_eq!(h.host.activation_tokens_destroyed, 1);
+    assert_eq!(
+        h.host.activation_token_commits,
+        vec![MockActivationTokenCommit {
+            token: "host-tok-1".to_string(),
+            serial: Some(4242),
+            surface_id: Some(proto_a),
+            app_id: Some("org.example.target".to_string()),
+        }]
+    );
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::ActivationTokenDone {
+            request_id: 1,
+            token: Some("host-tok-1".to_string()),
+        }]
+    );
+
+    // 2. `Activate` forwards valid token to host surface and ignores invalid tokens.
+    for req in [
+        ActivationRequest::Activate {
+            token: String::new(),
+            surface: cs_b,
+        },
+        ActivationRequest::Activate {
+            token: "x".repeat(MAX_ACTIVATION_TOKEN_LEN + 1),
+            surface: cs_b,
+        },
+        ActivationRequest::Activate {
+            token: "bad\0tok".to_string(),
+            surface: cs_b,
+        },
+        ActivationRequest::Activate {
+            token: "host-tok-1".to_string(),
+            surface: ClientSurface {
+                client: client_id,
+                surface: WlSurfaceId(9999),
+            },
+        },
+        ActivationRequest::Activate {
+            token: "host-tok-1".to_string(),
+            surface: cs_b,
+        },
+    ] {
+        h.client
+            .handle_request(RecvType::Object(Request::Activation(req)));
+    }
+    h.sync();
+    assert_eq!(
+        h.host.activation_activates,
+        vec![("host-tok-1".to_string(), proto_b)]
+    );
+
+    // 3. Locking cancels pending host tokens (destroying their proxy + replying
+    //    `token: None`), suppresses new `CreateToken` (immediate `token: None`),
+    //    and suppresses `Activate`.
+    h.host.hold_activation_tokens = true;
+    h.client
+        .handle_request(RecvType::Object(Request::Activation(
+            ActivationRequest::CreateToken {
+                request_id: 2,
+                serial: None,
+                surface: Some(cs_a),
+                app_id: None,
+            },
+        )));
+    h.sync();
+    assert_eq!(h.host.activation_tokens_created, 2);
+    assert_eq!(h.host.activation_tokens_destroyed, 1);
+    assert!(h.drain_events().is_empty());
+
+    h.client.set_session_locked(true);
+    h.sync();
+    assert_eq!(h.host.activation_tokens_destroyed, 2);
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::SessionLocked(true),
+            Event::ActivationTokenDone {
+                request_id: 2,
+                token: None,
+            },
+        ]
+    );
+
+    h.client
+        .handle_request(RecvType::Object(Request::Activation(
+            ActivationRequest::CreateToken {
+                request_id: 3,
+                serial: Some(4242),
+                surface: Some(cs_a),
+                app_id: Some("org.example.locked".to_string()),
+            },
+        )));
+    h.client
+        .handle_request(RecvType::Object(Request::Activation(
+            ActivationRequest::Activate {
+                token: "host-tok-1".to_string(),
+                surface: cs_b,
+            },
+        )));
+    h.sync();
+    assert_eq!(h.host.activation_tokens_created, 2);
+    assert_eq!(h.host.activation_activates.len(), 1);
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::ActivationTokenDone {
+            request_id: 3,
+            token: None,
+        }]
+    );
+
+    // 4. Dropping `WprsClientState` destroys both uncompleted host tokens and
+    //    the bound `xdg_activation_v1` global cleanly.
+    h.client.set_session_locked(false);
+    h.sync();
+    h.drain_events();
+
+    h.client
+        .handle_request(RecvType::Object(Request::Activation(
+            ActivationRequest::CreateToken {
+                request_id: 4,
+                serial: None,
+                surface: None,
+                app_id: None,
+            },
+        )));
+    h.sync();
+    assert_eq!(h.host.activation_tokens_created, 3);
+    assert_eq!(h.host.activation_tokens_destroyed, 2);
+
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    assert_eq!(host.activation_tokens_destroyed, 3);
+    assert_eq!(host.activation_manager_destroyed, 1);
+
+    // 5. Missing host `xdg_activation_v1` global replies immediately with
+    //    `token: None` and no-ops `Activate` cleanly.
+    let mut h_missing = ClientDndHarness::new_with_xdg_activation(false);
+    let _host_s = h_missing.create_remote_surface(client_id.0, sid_a.0);
+    h_missing
+        .client
+        .handle_request(RecvType::Object(Request::Activation(
+            ActivationRequest::CreateToken {
+                request_id: 10,
+                serial: Some(77),
+                surface: Some(cs_a),
+                app_id: Some("org.example.missing".to_string()),
+            },
+        )));
+    h_missing
+        .client
+        .handle_request(RecvType::Object(Request::Activation(
+            ActivationRequest::Activate {
+                token: "any-token".to_string(),
+                surface: cs_a,
+            },
+        )));
+    h_missing.sync();
+    assert_eq!(
+        h_missing.drain_events(),
+        vec![Event::ActivationTokenDone {
+            request_id: 10,
+            token: None,
+        }]
+    );
+    assert_eq!(h_missing.host.activation_tokens_created, 0);
+    assert!(h_missing.host.activation_activates.is_empty());
+}

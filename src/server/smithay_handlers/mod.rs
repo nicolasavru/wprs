@@ -19,6 +19,7 @@ mod surface;
 #[cfg(test)]
 mod tests;
 pub(crate) mod toplevel_icon;
+pub(crate) mod xdg_activation;
 mod xdg_shell;
 
 use smithay::output::Output;
@@ -48,6 +49,7 @@ pub use surface::set_viewport_state;
 pub(crate) use surface::sync_subsurface_role;
 pub(crate) use surface::take_dirty_sync_descendants;
 pub use toplevel_icon::XdgToplevelIconManagerState;
+pub use xdg_activation::XdgActivationManagerState;
 pub use xdg_shell::set_xdg_surface_attributes;
 pub use xdg_shell::set_xdg_toplevel_attributes;
 

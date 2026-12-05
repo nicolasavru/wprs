@@ -66,6 +66,8 @@ use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::ZwlrDataControlSourceV1;
@@ -128,6 +130,7 @@ use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::CursorShape;
 use crate::serialization::wayland::DataDestinationEvent;
 use crate::serialization::wayland::DataEvent;
+use crate::serialization::wayland::MAX_PENDING_ACTIVATION_TOKENS;
 use crate::serialization::wayland::MAX_TOPLEVEL_ICON_SIZES;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::SelectionKind;
@@ -363,6 +366,98 @@ impl Drop for HostToplevelIconManager {
 /// `xdg_toplevel_icon_v1` (`wl_buffer.release` is unused per protocol spec).
 pub(crate) struct IconShmBufferData;
 
+/// Per-resource user data for an in-flight host `xdg_activation_token_v1`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct ActivationTokenData {
+    pub(crate) request_id: u64,
+}
+
+/// Bound host `xdg_activation_v1` global and in-flight host token proxies with
+/// RAII destroy on drop.
+pub(crate) struct HostXdgActivation {
+    activation: XdgActivationV1,
+    pending_tokens: HashMap<u64, XdgActivationTokenV1>,
+}
+
+impl HostXdgActivation {
+    fn bind(globals: &GlobalList, qh: &QueueHandle<WprsClientState>) -> Option<Self> {
+        match globals.bind::<XdgActivationV1, _, _>(qh, 1..=1, ()) {
+            Ok(activation) => Some(Self {
+                activation,
+                pending_tokens: HashMap::new(),
+            }),
+            Err(err) => {
+                warn!("xdg_activation_v1 is not available: {err}");
+                None
+            },
+        }
+    }
+
+    pub(crate) fn create_token(
+        &mut self,
+        qh: &QueueHandle<WprsClientState>,
+        request_id: u64,
+        serial: Option<(u32, &WlSeat)>,
+        surface: Option<&WlSurface>,
+        app_id: Option<String>,
+    ) -> bool {
+        if self.pending_tokens.len() >= MAX_PENDING_ACTIVATION_TOKENS
+            || self.pending_tokens.contains_key(&request_id)
+        {
+            return false;
+        }
+        let token = self
+            .activation
+            .get_activation_token(qh, ActivationTokenData { request_id });
+        if let Some((serial, seat)) = serial {
+            token.set_serial(serial, seat);
+        }
+        if let Some(surface) = surface {
+            token.set_surface(surface);
+        }
+        if let Some(app_id) = app_id {
+            token.set_app_id(app_id);
+        }
+        token.commit();
+        self.pending_tokens.insert(request_id, token);
+        true
+    }
+
+    pub(crate) fn complete_token(&mut self, request_id: u64, proxy: &XdgActivationTokenV1) -> bool {
+        if self.pending_tokens.get(&request_id) != Some(proxy) {
+            return false;
+        }
+        let Some(token) = self.pending_tokens.remove(&request_id) else {
+            return false;
+        };
+        token.destroy();
+        true
+    }
+
+    pub(crate) fn cancel_all_pending(&mut self) -> Vec<u64> {
+        let mut cancelled = Vec::with_capacity(self.pending_tokens.len());
+        for (request_id, token) in self.pending_tokens.drain() {
+            token.destroy();
+            cancelled.push(request_id);
+        }
+        cancelled.sort_unstable();
+        cancelled
+    }
+
+    pub(crate) fn activate(&self, token: String, surface: &WlSurface) {
+        self.activation.activate(token, surface);
+    }
+}
+
+impl Drop for HostXdgActivation {
+    fn drop(&mut self) {
+        for (_, token) in self.pending_tokens.drain() {
+            token.destroy();
+        }
+        self.activation.destroy();
+    }
+}
+
 /// Host Wayland compositor globals bound by `wprsc`.
 pub(crate) struct WaylandGlobals {
     pub(crate) registry_state: RegistryState,
@@ -378,6 +473,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) wp_single_pixel_buffer_manager:
         Option<SimpleGlobal<WpSinglePixelBufferManagerV1, 1>>,
     pub(crate) toplevel_icon_manager: Option<HostToplevelIconManager>,
+    pub(crate) xdg_activation: Option<HostXdgActivation>,
     pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
@@ -419,6 +515,7 @@ impl WaylandGlobals {
             .warn(loc!())
             .ok(),
             toplevel_icon_manager: HostToplevelIconManager::bind(globals, qh),
+            xdg_activation: HostXdgActivation::bind(globals, qh),
             cursor_shape_manager: CursorShapeManager::bind(globals, qh)
                 .context(loc!(), "wp_cursor_shape_manager_v1 is not available")
                 .warn(loc!())
@@ -1273,6 +1370,16 @@ impl WprsClientState {
                 )));
             }
             self.selection.dropped_dnd_offers.clear();
+            if let Some(activation) = self.globals.xdg_activation.as_mut() {
+                for request_id in activation.cancel_all_pending() {
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Event::ActivationTokenDone {
+                            request_id,
+                            token: None,
+                        }));
+                }
+            }
         } else {
             for offer in self.selection.coordinator.resync_local_offers() {
                 self.send_selection_message(offer);

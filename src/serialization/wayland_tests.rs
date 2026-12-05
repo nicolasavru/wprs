@@ -1248,3 +1248,128 @@ fn test_toplevel_icon_wire_roundtrip() {
         rkyv::from_bytes::<crate::serialization::Event, rkyv::rancor::Error>(&event_bytes).unwrap();
     assert_eq!(decoded_event, event);
 }
+
+#[test]
+fn test_activation_sanitization_priority_and_miri_wire_roundtrip() {
+    use crate::serialization::Event;
+    use crate::serialization::OutboundPriority;
+    use crate::serialization::Request;
+    use crate::serialization::Serializable;
+
+    assert_eq!(sanitize_activation_token(String::new()), None);
+    assert_eq!(sanitize_activation_token("bad\0tok".to_string()), None);
+    assert_eq!(
+        sanitize_activation_token("x".repeat(MAX_ACTIVATION_TOKEN_LEN + 1)),
+        None
+    );
+    let max_tok = "t".repeat(MAX_ACTIVATION_TOKEN_LEN);
+    assert_eq!(sanitize_activation_token(max_tok.clone()), Some(max_tok));
+    assert_eq!(
+        sanitize_activation_token("host-tok-1".to_string()),
+        Some("host-tok-1".to_string())
+    );
+
+    assert_eq!(sanitize_activation_app_id(String::new()), None);
+    assert_eq!(sanitize_activation_app_id("bad\0id".to_string()), None);
+    assert_eq!(
+        sanitize_activation_app_id("a".repeat(MAX_ACTIVATION_APP_ID_LEN + 1)),
+        None
+    );
+    let max_app_id = "a".repeat(MAX_ACTIVATION_APP_ID_LEN);
+    assert_eq!(
+        sanitize_activation_app_id(max_app_id.clone()),
+        Some(max_app_id)
+    );
+    assert_eq!(
+        sanitize_activation_app_id("org.example.app".to_string()),
+        Some("org.example.app".to_string())
+    );
+
+    let surface = ClientSurface {
+        client: ClientId(3),
+        surface: WlSurfaceId(9),
+    };
+    let create_no_str = ActivationRequest::CreateToken {
+        request_id: 7,
+        serial: Some(42),
+        surface: Some(surface),
+        app_id: None,
+    };
+    assert_eq!(
+        Request::Activation(create_no_str.clone()).priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::Activation(ActivationRequest::Activate {
+            token: "tok".to_string(),
+            surface,
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    let done_none = Event::ActivationTokenDone {
+        request_id: 7,
+        token: None,
+    };
+    assert_eq!(done_none.priority(), OutboundPriority::Normal);
+
+    // String-free variants have no `ArchivedString`, so they run under Miri.
+    let req_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&create_no_str).unwrap();
+    let decoded_req =
+        rkyv::from_bytes::<ActivationRequest, rkyv::rancor::Error>(&req_bytes).unwrap();
+    assert_eq!(decoded_req, create_no_str);
+
+    let ev_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&done_none).unwrap();
+    let decoded_ev = rkyv::from_bytes::<Event, rkyv::rancor::Error>(&ev_bytes).unwrap();
+    assert_eq!(decoded_ev, done_none);
+}
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`/`ArchivedVec`
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag (passes under
+// `-Zmiri-tree-borrows`).
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_activation_wire_roundtrip() {
+    use crate::serialization::Event;
+    use crate::serialization::Request;
+
+    let surface = ClientSurface {
+        client: ClientId(5),
+        surface: WlSurfaceId(11),
+    };
+    let requests = vec![
+        Request::Activation(ActivationRequest::CreateToken {
+            request_id: 1,
+            serial: Some(1234),
+            surface: Some(surface),
+            app_id: Some("org.example.launcher".to_string()),
+        }),
+        Request::Activation(ActivationRequest::CreateToken {
+            request_id: 2,
+            serial: None,
+            surface: None,
+            app_id: None,
+        }),
+        Request::Activation(ActivationRequest::Activate {
+            token: "host-tok-99".to_string(),
+            surface,
+        }),
+    ];
+    let req_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&requests).unwrap();
+    let decoded_reqs = rkyv::from_bytes::<Vec<Request>, rkyv::rancor::Error>(&req_bytes).unwrap();
+    assert_eq!(decoded_reqs, requests);
+
+    let events = vec![
+        Event::ActivationTokenDone {
+            request_id: 1,
+            token: Some("host-tok-99".to_string()),
+        },
+        Event::ActivationTokenDone {
+            request_id: 2,
+            token: None,
+        },
+    ];
+    let ev_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&events).unwrap();
+    let decoded_evs = rkyv::from_bytes::<Vec<Event>, rkyv::rancor::Error>(&ev_bytes).unwrap();
+    assert_eq!(decoded_evs, events);
+}

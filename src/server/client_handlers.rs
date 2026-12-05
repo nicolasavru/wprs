@@ -1160,6 +1160,8 @@ impl WprsServerState {
         self.idle_refresh_timer_deadline = None;
         self.idle_refresh_timer_gen = self.idle_refresh_timer_gen.wrapping_add(1);
         self.toplevel_icon_manager_state.clear_host_icon_sizes();
+        self.activation_manager_state
+            .complete_all_pending_with_fallback();
         let Some(mut session) = self.session.take() else {
             return;
         };
@@ -2511,6 +2513,8 @@ impl WprsServerState {
             }
             self.pipe_pump.cancel_all(false);
             self.clear_host_selections();
+            self.activation_manager_state
+                .complete_all_pending_with_fallback();
         } else {
             let mut surface_ids: Vec<WlSurfaceId> = self.object_map.keys().copied().collect();
             surface_ids.sort_unstable_by_key(|id| id.0);
@@ -2526,6 +2530,17 @@ impl WprsServerState {
     #[instrument(skip_all, level = "debug")]
     fn handle_toplevel_icon_sizes(&mut self, sizes: Vec<u32>) -> Result<()> {
         self.toplevel_icon_manager_state.set_host_icon_sizes(sizes);
+        Ok(())
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn handle_activation_token_done(
+        &mut self,
+        request_id: u64,
+        token: Option<String>,
+    ) -> Result<()> {
+        self.activation_manager_state
+            .complete_pending_token(request_id, token);
         Ok(())
     }
 
@@ -2586,6 +2601,9 @@ impl WprsServerState {
             RecvType::Object(Event::SessionLocked(locked)) => self.handle_session_locked(locked),
             RecvType::Object(Event::ToplevelIconSizes(sizes)) => {
                 self.handle_toplevel_icon_sizes(sizes)
+            },
+            RecvType::Object(Event::ActivationTokenDone { request_id, token }) => {
+                self.handle_activation_token_done(request_id, token)
             },
             RecvType::RawBuffer(_) | RecvType::VideoFrame(_) => unreachable!(),
         }

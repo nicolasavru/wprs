@@ -14,6 +14,7 @@
 
 //! Unit tests and shared Wayland wire harness for [`crate::server::smithay_handlers`].
 
+mod activation;
 mod async_encode;
 mod buffer_encode;
 mod surface;
@@ -22,6 +23,7 @@ mod xdg_shell;
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -52,6 +54,9 @@ use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface a
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
@@ -127,6 +132,7 @@ pub(super) struct WireClientData {
     pub(super) toplevel_icon_manager: Option<XdgToplevelIconManagerV1>,
     pub(super) toplevel_icon_sizes: Vec<i32>,
     pub(super) toplevel_icon_done: bool,
+    pub(super) xdg_activation: Option<XdgActivationV1>,
     pub(super) single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     pub(super) viewporter: Option<WpViewporter>,
     pub(super) wl_outputs: HashMap<u32, wl_output::WlOutput>,
@@ -229,6 +235,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                             qh,
                             (),
                         ));
+                },
+                "xdg_activation_v1" => {
+                    state.xdg_activation =
+                        Some(registry.bind::<XdgActivationV1, _, _>(name, version.min(1), qh, ()));
                 },
                 _ => {},
             }
@@ -734,6 +744,33 @@ impl Dispatch<XdgToplevelIconV1, ()> for WireClientData {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<XdgActivationV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgActivationV1,
+        _event: <XdgActivationV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgActivationTokenV1, Arc<Mutex<Option<String>>>> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        received: &Arc<Mutex<Option<String>>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            *received.lock().unwrap() = Some(token);
+        }
     }
 }
 

@@ -24,6 +24,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -94,6 +95,9 @@ use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::clie
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
@@ -286,6 +290,7 @@ pub struct AppClientState {
     toplevel_icon_manager: Option<XdgToplevelIconManagerV1>,
     pub toplevel_icon_sizes: Vec<i32>,
     pub toplevel_icon_sizes_done: bool,
+    xdg_activation: Option<XdgActivationV1>,
     content_type_manager: Option<WpContentTypeManagerV1>,
     cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
@@ -362,6 +367,7 @@ impl AppClientState {
             && self.xdg_wm_base.is_some()
             && self.xdg_decoration_manager.is_some()
             && self.toplevel_icon_global.is_some()
+            && self.xdg_activation.is_some()
             && self.content_type_manager.is_some()
             && self.cursor_shape_manager.is_some()
             && self.fractional_scale_manager.is_some()
@@ -424,6 +430,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "xdg_toplevel_icon_manager_v1" => {
                     state.toplevel_icon_global = Some((name, version));
+                },
+                "xdg_activation_v1" => {
+                    state.xdg_activation = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wp_content_type_manager_v1" => {
                     state.content_type_manager = Some(registry.bind(name, version.min(1), qh, ()));
@@ -597,6 +606,33 @@ impl Dispatch<XdgToplevelIconV1, ()> for AppClientState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<XdgActivationV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgActivationV1,
+        _event: <XdgActivationV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgActivationTokenV1, Arc<Mutex<Option<String>>>> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        received: &Arc<Mutex<Option<String>>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            *received.lock().unwrap() = Some(token);
+        }
     }
 }
 
@@ -1730,6 +1766,52 @@ impl RemoteApp {
             .as_ref()
             .expect("Remote app must call bind_toplevel_icon_manager first.");
         mgr.set_icon(&toplevel.xdg_toplevel, icon);
+    }
+
+    pub fn request_activation_token(
+        &self,
+        serial: Option<u32>,
+        surface: Option<&WlSurface>,
+        app_id: Option<&str>,
+    ) -> (XdgActivationTokenV1, Arc<Mutex<Option<String>>>) {
+        let activation = self
+            .state
+            .xdg_activation
+            .as_ref()
+            .expect("Remote app has not bound xdg_activation_v1.");
+        let received = Arc::new(Mutex::new(None));
+        let token = activation.get_activation_token(&self.qh, Arc::clone(&received));
+        if let Some(serial) = serial {
+            let seat = self
+                .state
+                .seat
+                .as_ref()
+                .expect("Remote app has not bound wl_seat.");
+            token.set_serial(serial, seat);
+        }
+        if let Some(surface) = surface {
+            token.set_surface(surface);
+        }
+        if let Some(app_id) = app_id {
+            token.set_app_id(app_id.to_string());
+        }
+        token.commit();
+        self.conn
+            .flush()
+            .expect("Failed to flush xdg_activation_token_v1 commit.");
+        (token, received)
+    }
+
+    pub fn activate_surface(&self, token: &str, surface: &WlSurface) {
+        let activation = self
+            .state
+            .xdg_activation
+            .as_ref()
+            .expect("Remote app has not bound xdg_activation_v1.");
+        activation.activate(token.to_string(), surface);
+        self.conn
+            .flush()
+            .expect("Failed to flush xdg_activation_v1 activate.");
     }
 
     pub fn create_shm_buffer(

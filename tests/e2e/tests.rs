@@ -6406,3 +6406,271 @@ fn e2e_xdg_toplevel_icon_v1_noop_when_host_lacks_global() {
     );
     h.roundtrip_app();
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_activation_v1_host_token_forwarding_activate_lock_and_disconnect() {
+    use crate::mock_host::MockHostActivationTokenCommit;
+
+    let mut h = E2eHarness::with_mock_host(
+        "xdg-activation-forwarding",
+        ClientOptions::default(),
+        MockHost::with_xdg_activation(true),
+    );
+
+    // 1. Map two toplevel surfaces: initiating window A and target window B.
+    let frame_a = make_pattern_frame(160, 120, 141);
+    let (toplevel_a, _buf_a) = map_initial_toplevel(
+        &mut h,
+        "Activator Window A",
+        "org.wprs.e2e.activation.a",
+        None,
+        160,
+        120,
+        &frame_a,
+    );
+    let frame_b = make_pattern_frame(160, 120, 149);
+    let (toplevel_b, _buf_b) = map_initial_toplevel(
+        &mut h,
+        "Target Window B",
+        "org.wprs.e2e.activation.b",
+        None,
+        160,
+        120,
+        &frame_b,
+    );
+    let host_surface_a = h.host.toplevel_surface(0);
+    let host_surface_b = h.host.toplevel_surface(1);
+    let host_surface_a_id = host_surface_a.id();
+    let host_surface_b_id = host_surface_b.id();
+
+    // 2. Inject a real host pointer click on Window A so `SerialMap` maps the
+    //    remote button serial back to the exact host button serial.
+    h.host.pointer_motion(&host_surface_a, 24.0, 24.0);
+    h.host.pointer_button(0x110, true);
+    let expected_host_serial = h
+        .host
+        .state
+        .last_pointer_button_serial
+        .expect("MockHost must record pointer button serial.");
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives pointer button press on Window A",
+        |h| {
+            h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Button {
+                        button: 0x110,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        },
+    );
+    let remote_button_serial = h
+        .app
+        .state
+        .pointer_events
+        .iter()
+        .find_map(|ev| match *ev {
+            AppPointerEvent::Button {
+                serial,
+                button: 0x110,
+                pressed: true,
+            } => Some(serial),
+            _ => None,
+        })
+        .expect("Remote app must have pointer button press serial.");
+
+    // 3. Remote App A creates a token with mapped serial + surface A + app_id
+    //    and receives the exact host-minted token via `done`.
+    let (tok_a, received_tok_a) = h.app.request_activation_token(
+        Some(remote_button_serial),
+        Some(&toplevel_a.surface),
+        Some("org.wprs.e2e.activation.b"),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives host-minted activation token",
+        |_| received_tok_a.lock().unwrap().is_some(),
+    );
+    let host_token = received_tok_a.lock().unwrap().clone().unwrap();
+    assert_eq!(host_token, "host-tok-1");
+    assert_eq!(
+        h.host.state.activation_token_commits,
+        vec![MockHostActivationTokenCommit {
+            token: "host-tok-1".to_string(),
+            serial: Some(expected_host_serial),
+            surface_id: Some(host_surface_a_id),
+            app_id: Some("org.wprs.e2e.activation.b".to_string()),
+        }]
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc destroys completed host xdg_activation_token_v1 proxy",
+        |h| h.host.state.activation_tokens_destroyed == 1,
+    );
+    tok_a.destroy();
+    h.app.flush();
+
+    // 4. Remote App activates Window B with the host-minted token AND with a
+    //    direct external host token (modeling host -> remote XDG_ACTIVATION_TOKEN).
+    h.app.activate_surface(&host_token, &toplevel_b.surface);
+    h.app
+        .activate_surface("external-host-token-42", &toplevel_b.surface);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives both host-minted and external activate requests",
+        |h| h.host.state.activation_requests.len() == 2,
+    );
+    assert_eq!(
+        h.host.state.activation_requests,
+        vec![
+            ("host-tok-1".to_string(), host_surface_b_id.clone()),
+            ("external-host-token-42".to_string(), host_surface_b_id),
+        ]
+    );
+
+    // 5. While session-locked, `activate` is suppressed and token creation
+    //    completes immediately with a local fallback token without touching the host.
+    h.client.as_mut().unwrap().state.set_session_locked(true);
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd observes SessionLocked(true)", |h| {
+        h.server.state().is_session_locked()
+    });
+
+    let (tok_locked, received_locked) = h.app.request_activation_token(
+        Some(remote_button_serial),
+        Some(&toplevel_a.surface),
+        Some("org.wprs.e2e.locked"),
+    );
+    h.app
+        .activate_surface("suppressed-while-locked", &toplevel_b.surface);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "locked session completes activation token with fallback",
+        |_| received_locked.lock().unwrap().is_some(),
+    );
+    let locked_fallback = received_locked.lock().unwrap().clone().unwrap();
+    assert!(!locked_fallback.is_empty());
+    assert_ne!(locked_fallback, "host-tok-2");
+    tok_locked.destroy();
+    h.roundtrip_app();
+    assert_eq!(h.host.state.activation_tokens_created, 1);
+    assert_eq!(h.host.state.activation_requests.len(), 2);
+
+    h.client.as_mut().unwrap().state.set_session_locked(false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd observes SessionLocked(false)",
+        |h| !h.server.state().is_session_locked(),
+    );
+
+    // 6. Disconnecting `wprsc` while a host token request is pending completes
+    //    the remote app's token with a fallback token instead of hanging.
+    h.host.state.hold_activation_tokens = true;
+    let (tok_pending, received_pending) = h.app.request_activation_token(
+        None,
+        Some(&toplevel_a.surface),
+        Some("org.wprs.e2e.pending"),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost holds pending activation token and wprsd tracks it",
+        |h| {
+            h.host.state.pending_activation_tokens.len() == 1
+                && h.server.state().pending_activation_token_count() == 1
+        },
+    );
+    assert_eq!(*received_pending.lock().unwrap(), None);
+
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "disconnect completes pending remote activation token with fallback",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.server.state().pending_activation_token_count() == 0
+                && received_pending.lock().unwrap().is_some()
+        },
+    );
+    let disconnect_fallback = received_pending.lock().unwrap().clone().unwrap();
+    assert!(!disconnect_fallback.is_empty());
+    assert_ne!(disconnect_fallback, locked_fallback);
+    tok_pending.destroy();
+
+    toplevel_b.destroy();
+    toplevel_a.destroy();
+    h.app.flush();
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_activation_v1_fallback_and_noop_when_host_lacks_global() {
+    let mut h = E2eHarness::with_mock_host(
+        "xdg-activation-missing-global",
+        ClientOptions::default(),
+        MockHost::with_xdg_activation(false),
+    );
+
+    let frame1 = make_pattern_frame(160, 120, 151);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "No-Activation Window",
+        "org.wprs.e2e.activation.missing",
+        None,
+        160,
+        120,
+        &frame1,
+    );
+
+    // 1. Token creation still completes with a non-empty fallback token (never
+    //    hangs!) even when the host lacks `xdg_activation_v1`.
+    let (tok, received_tok) = h.app.request_activation_token(
+        None,
+        Some(&toplevel.surface),
+        Some("org.wprs.e2e.activation.missing"),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives fallback activation token when host omits global",
+        |_| received_tok.lock().unwrap().is_some(),
+    );
+    let fallback_token = received_tok.lock().unwrap().clone().unwrap();
+    assert!(!fallback_token.is_empty());
+    tok.destroy();
+
+    // 2. Calling `activate` is a clean no-op with zero protocol errors.
+    h.app.activate_surface(&fallback_token, &toplevel.surface);
+    h.roundtrip_app();
+
+    // 3. Subsequent frame renders bit-exactly, confirming zero disruption.
+    let frame2 = make_pattern_frame(160, 120, 157);
+    let buf2 = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame2);
+    toplevel.surface.attach(Some(&buf2.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 160, 120);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host renders second frame bit-exactly after no-op activation",
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|snap| snap.commit_count >= 2 && snap.pixels == frame2)
+        },
+    );
+    assert_eq!(h.host.state.activation_tokens_created, 0);
+    assert!(h.host.state.activation_requests.is_empty());
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
