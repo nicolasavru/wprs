@@ -314,8 +314,8 @@ impl WprsServerState {
         surface_state_to_send.damage = None;
 
         let surface = surface_state_to_send.id;
-        if matches!(surface_state_to_send.buffer, Some(BufferAssignment::New(_))) {
-            match committed_wl_buffer(surface_data) {
+        match surface_state_to_send.buffer {
+            Some(BufferAssignment::New(_)) => match committed_wl_buffer(surface_data) {
                 Some(wl_buffer) => {
                     let is_paused = self.session_ref().is_surface_paused(surface);
                     if is_paused || !self.can_start_encode() {
@@ -351,7 +351,14 @@ impl WprsServerState {
                     );
                     surface_state_to_send.buffer = None;
                 },
-            }
+            },
+            Some(BufferAssignment::SinglePixel(_)) => {
+                if self.session_ref().is_surface_paused(surface) {
+                    tracked.dirty = true;
+                    return;
+                }
+            },
+            Some(BufferAssignment::Removed) | None => {},
         }
 
         let client = surface_state_to_send.client;
@@ -472,26 +479,38 @@ impl WprsServerState {
             let mut buffer_to_send = None;
             let mut damage_to_send = None;
 
-            if matches!(tracked.state.buffer, Some(BufferAssignment::New(_))) {
-                if let Some(wl_buffer) = committed_wl_buffer(surface_data) {
-                    let scan_damage = match &pending_damage_rects {
-                        Some(rects) => ScanDamage::BufferRects(rects),
-                        None => ScanDamage::Full,
-                    };
-                    match self.encode_and_send_buffer(&wl_buffer, &mut tracked.state, scan_damage) {
-                        EncodeBufferOutcome::Sent { metadata, damage } => {
-                            buffer_to_send = Some(BufferAssignment::New(metadata));
-                            damage_to_send = damage;
-                        },
-                        EncodeBufferOutcome::Unchanged => {},
-                        EncodeBufferOutcome::Failed(err) => {
-                            warn!("skipping unreadable shm buffer during deferred flush: {err:?}");
-                            return Err(err);
-                        },
+            match tracked.state.buffer {
+                Some(BufferAssignment::New(_)) => {
+                    if let Some(wl_buffer) = committed_wl_buffer(surface_data) {
+                        let scan_damage = match &pending_damage_rects {
+                            Some(rects) => ScanDamage::BufferRects(rects),
+                            None => ScanDamage::Full,
+                        };
+                        match self.encode_and_send_buffer(
+                            &wl_buffer,
+                            &mut tracked.state,
+                            scan_damage,
+                        ) {
+                            EncodeBufferOutcome::Sent { metadata, damage } => {
+                                buffer_to_send = Some(BufferAssignment::New(metadata));
+                                damage_to_send = damage;
+                            },
+                            EncodeBufferOutcome::Unchanged => {},
+                            EncodeBufferOutcome::Failed(err) => {
+                                warn!(
+                                    "skipping unreadable shm buffer during deferred flush: {err:?}"
+                                );
+                                return Err(err);
+                            },
+                        }
+                    } else {
+                        tracked.state.buffer = None;
                     }
-                } else {
-                    tracked.state.buffer = None;
-                }
+                },
+                Some(BufferAssignment::SinglePixel(spb)) => {
+                    buffer_to_send = Some(BufferAssignment::SinglePixel(spb));
+                },
+                Some(BufferAssignment::Removed) | None => {},
             }
 
             if was_committed

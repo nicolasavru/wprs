@@ -61,6 +61,8 @@ use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_curs
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1 as ServerCursorShapeDevice;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as server_cursor_shape_mgr;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 as ServerCursorShapeManager;
+use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1 as server_spb_mgr;
+use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 as ServerSinglePixelManager;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1 as server_wlr_dc_mgr;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1 as ServerWlrDcManager;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_offer_v1 as server_wlr_dc_offer;
@@ -79,6 +81,7 @@ use smithay::reexports::wayland_server::WEnum as ServerWEnum;
 use smithay::reexports::wayland_server::backend::ClientData;
 use smithay::reexports::wayland_server::backend::ClientId as ServerClientId;
 use smithay::reexports::wayland_server::backend::DisconnectReason;
+use smithay::reexports::wayland_server::protocol::wl_buffer as server_wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer as ServerWlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback as ServerWlCallback;
 use smithay::reexports::wayland_server::protocol::wl_compositor;
@@ -259,6 +262,9 @@ struct MockHostState {
     pending_buffers: HashMap<u32, ServerWlBuffer>,
     hold_committed_buffers: bool,
     held_buffers: Vec<ServerWlBuffer>,
+    single_pixel_buffers_created: Vec<wayland::SinglePixelBuffer>,
+    single_pixel_buffers_destroyed: usize,
+    committed_buffers: Vec<(u32, Option<wayland::SinglePixelBuffer>)>,
     damage_buffers: Vec<(u32, i32, i32, i32, i32)>,
     pending_frame_callbacks: Vec<ServerWlCallback>,
     subsurface_stacks: HashMap<u32, Vec<u32>>,
@@ -333,6 +339,53 @@ impl ServerDispatch<ServerWlBuffer, ()> for MockHostState {
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+    }
+}
+
+impl GlobalDispatch<ServerSinglePixelManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerSinglePixelManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerSinglePixelManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerSinglePixelManager,
+        request: server_spb_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_spb_mgr::Request::CreateU32RgbaBuffer { id, r, g, b, a } = request {
+            let spb = wayland::SinglePixelBuffer { r, g, b, a };
+            state.single_pixel_buffers_created.push(spb);
+            data_init.init(id, spb);
+        }
+    }
+}
+
+impl ServerDispatch<ServerWlBuffer, wayland::SinglePixelBuffer> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlBuffer,
+        request: server_wl_buffer::Request,
+        _data: &wayland::SinglePixelBuffer,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, server_wl_buffer::Request::Destroy) {
+            state.single_pixel_buffers_destroyed += 1;
+        }
     }
 }
 
@@ -421,12 +474,18 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                     .xdg_reqs
                     .push(HostXdgReq::SurfaceCommit { surface_id });
                 if let Some(buf) = state.pending_buffers.remove(&surface_id) {
+                    state.committed_buffers.push((
+                        surface_id,
+                        buf.data::<wayland::SinglePixelBuffer>().copied(),
+                    ));
                     if state.hold_committed_buffers {
                         // Hold the newly attached buffer and release any
-                        // previously held buffer (modeling a real 2-slot
-                        // Wayland compositor scanout swap).
+                        // previously held different buffer (modeling a real
+                        // 2-slot Wayland compositor scanout swap).
                         for old in state.held_buffers.drain(..) {
-                            old.release();
+                            if old != buf {
+                                old.release();
+                            }
                         }
                         state.held_buffers.push(buf);
                     } else {
@@ -1363,6 +1422,7 @@ impl ClientDndHarness {
         compositor_version: u32,
         data_control_mode: HostDataControlMode,
         cursor_shape_version: Option<u32>,
+        advertise_single_pixel: bool,
     ) -> (Self, HashMap<String, u32>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -1374,6 +1434,9 @@ impl ClientDndHarness {
         dh.create_global::<MockHostState, ServerPrimaryManager, _>(1, ());
         if let Some(version) = cursor_shape_version {
             dh.create_global::<MockHostState, ServerCursorShapeManager, _>(version, ());
+        }
+        if advertise_single_pixel {
+            dh.create_global::<MockHostState, ServerSinglePixelManager, _>(1, ());
         }
         match data_control_mode {
             HostDataControlMode::None => {},
@@ -1460,15 +1523,19 @@ impl ClientDndHarness {
     }
 
     fn new_with_compositor_version(compositor_version: u32) -> (Self, HashMap<String, u32>) {
-        Self::new_with_config(compositor_version, HostDataControlMode::None, None)
+        Self::new_with_config(compositor_version, HostDataControlMode::None, None, false)
     }
 
     fn new_with_data_control(mode: HostDataControlMode) -> Self {
-        Self::new_with_config(5, mode, None).0
+        Self::new_with_config(5, mode, None, false).0
     }
 
     fn new_with_cursor_shape(version: Option<u32>) -> Self {
-        Self::new_with_config(5, HostDataControlMode::None, version).0
+        Self::new_with_config(5, HostDataControlMode::None, version, false).0
+    }
+
+    fn new_with_single_pixel(advertise_single_pixel: bool) -> Self {
+        Self::new_with_config(5, HostDataControlMode::None, None, advertise_single_pixel).0
     }
 
     fn new() -> Self {

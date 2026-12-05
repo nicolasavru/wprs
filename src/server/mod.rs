@@ -47,6 +47,7 @@ use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::viewporter::ViewporterState;
 
 use crate::args::AdaptiveHybridConfig;
@@ -189,6 +190,7 @@ impl TrackedSurfaceState {
     pub(crate) fn pending_damage_area_px(&self) -> u64 {
         let dims = match self.state.buffer {
             Some(BufferAssignment::New(meta)) => Some((meta.width, meta.height)),
+            Some(BufferAssignment::SinglePixel(_)) => Some((1, 1)),
             Some(BufferAssignment::Removed) | None => None,
         };
         self.pending_damage.estimated_area_px(dims)
@@ -1108,6 +1110,7 @@ pub struct WprsServerState {
     pub content_type_state: ContentTypeState,
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
+    pub single_pixel_buffer_state: SinglePixelBufferState,
     pub(crate) pipe_pump: PipePump<Self>,
 
     pub seat: Seat<Self>,
@@ -1238,6 +1241,7 @@ impl WprsServerState {
             content_type_state: ContentTypeState::new::<Self>(&dh),
             cursor_shape_manager_state: CursorShapeManagerState::new::<Self>(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
+            single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
             pipe_pump,
             seat,
             serializer,

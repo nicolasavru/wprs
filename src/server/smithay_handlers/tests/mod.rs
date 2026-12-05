@@ -34,6 +34,7 @@ use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::EventQueue;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_callback;
 use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
@@ -47,6 +48,9 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
@@ -114,6 +118,8 @@ pub(super) struct WireClientData {
     pub(super) xdg_wm_base: Option<XdgWmBase>,
     pub(super) xdg_decoration_manager: Option<ZxdgDecorationManagerV1>,
     pub(super) xdg_output_manager: Option<ZxdgOutputManagerV1>,
+    pub(super) single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
+    pub(super) viewporter: Option<WpViewporter>,
     pub(super) wl_outputs: HashMap<u32, wl_output::WlOutput>,
     pub(super) xdg_outputs: HashMap<u32, zxdg_output_v1::ZxdgOutputV1>,
     pub(super) output_snapshots: HashMap<u32, WireOutputSnapshot>,
@@ -191,6 +197,19 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                     }
                     state.wl_outputs.insert(name, wl_out);
                     state.output_snapshots.entry(name).or_default();
+                },
+                "wp_single_pixel_buffer_manager_v1" => {
+                    state.single_pixel_buffer_manager =
+                        Some(registry.bind::<WpSinglePixelBufferManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                },
+                "wp_viewporter" => {
+                    state.viewporter =
+                        Some(registry.bind::<WpViewporter, _, _>(name, version.min(1), qh, ()));
                 },
                 _ => {},
             }
@@ -484,6 +503,57 @@ impl Dispatch<WlBuffer, ()> for WireClientData {
         _state: &mut Self,
         _proxy: &WlBuffer,
         _event: <WlBuffer as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlBuffer, Arc<AtomicBool>> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlBuffer,
+        event: wl_buffer::Event,
+        released: &Arc<AtomicBool>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            released.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Dispatch<WpSinglePixelBufferManagerV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpSinglePixelBufferManagerV1,
+        _event: <WpSinglePixelBufferManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpViewporter, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpViewporter,
+        _event: <WpViewporter as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpViewport, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpViewport,
+        _event: <WpViewport as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,

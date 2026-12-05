@@ -89,7 +89,12 @@ impl WprsClientState {
                 })
                 .and_then(|remote_surface| {
                     pause_transition = remote_surface
-                        .apply_buffer(buffer_assignment.clone())
+                        .apply_buffer(
+                            buffer_assignment,
+                            self.globals.single_pixel_buffer_manager(),
+                            &self.qh,
+                            &self.decode_pipeline,
+                        )
                         .location(loc!())?;
                     Ok(remote_surface)
                 }) {

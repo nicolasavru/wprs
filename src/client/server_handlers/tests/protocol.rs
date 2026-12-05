@@ -14,6 +14,7 @@
 
 //! XDG shell, subsurface z-order, buffer delta, and cursor protocol tests.
 
+use smithay::reexports::wayland_server::Resource;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::shell::WaylandSurface;
 
@@ -841,4 +842,240 @@ fn test_wprsc_cursor_shape_v1_and_v2_set_shape_reenter_and_destroy() {
         assert_eq!(h.host.pointer_released, 1);
         assert_eq!(h.client.input.last_enter_serial, None);
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_single_pixel_native_reuse_ordering_and_destroy_no_leaks() {
+    use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::LeafPayload;
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::TilePayload;
+    use crate::serialization::framing::TileRect;
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::wayland::BufferMetadata;
+    use crate::serialization::wayland::SinglePixelBuffer;
+
+    let mut h = ClientDndHarness::new_with_single_pixel(true);
+    h.host.hold_committed_buffers = true;
+    let client_id = ClientId(1);
+    let sid = WlSurfaceId(600);
+    let host_surf = h.create_remote_surface(client_id.0, sid.0);
+    let proto_id = host_surf.id().protocol_id();
+
+    let meta = BufferMetadata {
+        width: 4,
+        height: 4,
+        stride: 16,
+        format: BufferFormat::Argb8888,
+    };
+    let color1 = SinglePixelBuffer {
+        r: 0x8000_0000,
+        g: 0x4000_0000,
+        b: 0x2000_0000,
+        a: 0x8000_0000,
+    };
+    let color2 = SinglePixelBuffer {
+        r: 0,
+        g: u32::MAX,
+        b: 0,
+        a: u32::MAX,
+    };
+
+    // 1. Strict `DecodePipeline` ordering: while a `RawBuffer` decode is in
+    //    flight, both `Commit(New)` AND `Commit(SinglePixel(color1))` stay
+    //    queued in `pending_ordered_requests` so SPB never overtakes `wl_shm`.
+    let (tx, rx) = crossbeam_channel::unbounded();
+    h.client
+        .handle_request(RecvType::RawBuffer(CompressedTileStream {
+            header: RawBufferHeader {
+                frame_seq: 1,
+                client: client_id,
+                surface: sid,
+                metadata: meta,
+                incremental: false,
+                copy_rects: Vec::new(),
+                reset_tile_cache: None,
+                tile_rects: vec![TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 4,
+                    h: 4,
+                }],
+            },
+            tiles: rx,
+        }));
+    let mut shm_commit = make_client_surface_state(client_id, sid, None);
+    shm_commit.buffer = Some(BufferAssignment::New(meta));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid,
+            payload: SurfaceRequestPayload::Commit(shm_commit),
+        })));
+    let mut spb1_commit = make_client_surface_state(client_id, sid, None);
+    spb1_commit.buffer = Some(BufferAssignment::SinglePixel(color1));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid,
+            payload: SurfaceRequestPayload::Commit(spb1_commit.clone()),
+        })));
+
+    assert!(h.client.decode_pipeline.is_in_flight());
+    assert_eq!(h.client.decode_pipeline.pending_ordered_len(), 2);
+    h.sync();
+    assert!(h.host.committed_buffers.is_empty());
+    assert!(h.host.single_pixel_buffers_created.is_empty());
+
+    // Finish `RawBuffer` decode -> `Commit(New)` commits first, then firing
+    // the host frame callback commits the queued `SinglePixel(color1)`.
+    tx.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::Solid([0x11, 0x22, 0x33, 0xFF])),
+    }))
+    .unwrap();
+    drop(tx);
+    h.client.drain_pending_decode();
+    h.sync();
+    assert_eq!(h.host.committed_buffers, vec![(proto_id, None)]);
+    assert_eq!(h.host.single_pixel_buffers_created, vec![color1]);
+
+    h.fire_frame_callbacks();
+    assert_eq!(
+        h.host.committed_buffers,
+        vec![(proto_id, None), (proto_id, Some(color1))]
+    );
+    assert_eq!(h.host.damage_buffers.last(), Some(&(proto_id, 0, 0, 1, 1)));
+    assert_eq!(h.host.single_pixel_buffers_destroyed, 0);
+
+    // 2. Re-committing the SAME `(r, g, b, a)` reuses the cached host `WlBuffer`
+    //    without calling `create_u32_rgba_buffer` again.
+    h.fire_frame_callbacks();
+    h.host.damage_buffers.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid,
+            payload: SurfaceRequestPayload::Commit(spb1_commit),
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.single_pixel_buffers_created,
+        vec![color1],
+        "Identical SinglePixel color must reuse cached host WlBuffer"
+    );
+    assert_eq!(
+        h.host.committed_buffers.last(),
+        Some(&(proto_id, Some(color1)))
+    );
+    assert_eq!(h.host.damage_buffers, vec![(proto_id, 0, 0, 1, 1)]);
+    assert_eq!(h.host.single_pixel_buffers_destroyed, 0);
+
+    // 3. Replacing with `color2` allocates a new host `WlBuffer`; the host
+    //    releases `color1` on swap and `wprsc` destroys `color1` cleanly.
+    h.fire_frame_callbacks();
+    let mut spb2_commit = make_client_surface_state(client_id, sid, None);
+    spb2_commit.buffer = Some(BufferAssignment::SinglePixel(color2));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid,
+            payload: SurfaceRequestPayload::Commit(spb2_commit),
+        })));
+    h.sync();
+    assert_eq!(h.host.single_pixel_buffers_created, vec![color1, color2]);
+    assert_eq!(
+        h.host.committed_buffers.last(),
+        Some(&(proto_id, Some(color2)))
+    );
+    assert_eq!(
+        h.host.single_pixel_buffers_destroyed, 1,
+        "Released previous single-pixel WlBuffer must be destroyed"
+    );
+
+    // 4. Destroying the surface while `color2` is still held by the host
+    //    destroys `color2` cleanly after `wl_surface.destroy` (zero leaks).
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid,
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.single_pixel_buffers_destroyed, 2,
+        "RemoteSurface::drop must destroy active native single-pixel WlBuffer"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_single_pixel_shm_fallback_when_host_lacks_global() {
+    use crate::serialization::wayland::SinglePixelBuffer;
+
+    let mut h = ClientDndHarness::new_with_single_pixel(false);
+    let client_id = ClientId(1);
+    let sid = WlSurfaceId(601);
+    let host_surf = h.create_remote_surface(client_id.0, sid.0);
+    let proto_id = host_surf.id().protocol_id();
+
+    let translucent = SinglePixelBuffer {
+        r: 0x8000_0000,
+        g: 0x7FFF_FFFF,
+        b: 0x4000_0000,
+        a: 0x8000_0000,
+    };
+    let opaque = SinglePixelBuffer {
+        r: u32::MAX,
+        g: 0,
+        b: 0,
+        a: u32::MAX,
+    };
+
+    for color in [translucent, translucent, opaque] {
+        let mut st = make_client_surface_state(client_id, sid, None);
+        st.buffer = Some(BufferAssignment::SinglePixel(color));
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: sid,
+                payload: SurfaceRequestPayload::Commit(st),
+            })));
+        h.sync();
+        h.fire_frame_callbacks();
+    }
+
+    assert!(h.host.single_pixel_buffers_created.is_empty());
+    assert_eq!(
+        h.host.committed_buffers,
+        vec![(proto_id, None), (proto_id, None), (proto_id, None)]
+    );
+    assert_eq!(
+        h.host.damage_buffers,
+        vec![
+            (proto_id, 0, 0, 1, 1),
+            (proto_id, 0, 0, 1, 1),
+            (proto_id, 0, 0, 1, 1),
+        ]
+    );
+
+    // `BufferAssignment::Removed` detaches the fallback buffer cleanly.
+    h.host.xdg_reqs.clear();
+    let mut removed = make_client_surface_state(client_id, sid, None);
+    removed.buffer = Some(BufferAssignment::Removed);
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid,
+            payload: SurfaceRequestPayload::Commit(removed),
+        })));
+    h.sync();
+    assert!(h.host.xdg_reqs.contains(&HostXdgReq::SurfaceAttach {
+        surface_id: proto_id,
+        has_buffer: false,
+        x: 0,
+        y: 0,
+    }));
 }

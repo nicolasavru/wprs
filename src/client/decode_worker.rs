@@ -30,6 +30,7 @@ use smithay::reexports::calloop::channel::Channel;
 
 use crate::client::RemoteBuffer;
 use crate::client::RemoteBufferState;
+use crate::client::shm_pool::ShmBuffer;
 use crate::client::shm_pool::ShmSlotPool;
 use crate::client_utils::DecodedDamage;
 use crate::filtering;
@@ -41,6 +42,7 @@ use crate::serialization::Request;
 use crate::serialization::VideoCodec;
 use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTileStream;
+use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
 use crate::sharding_compression::default_worker_count;
@@ -74,6 +76,14 @@ enum DecodeCommand {
         frame_seq: u64,
         video_frame: VideoFrame,
         prev_buffer: Option<RemoteBuffer>,
+    },
+    FillSinglePixel {
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+        bgra: [u8; 4],
+        format: BufferFormat,
+        prev_buffer: Option<(BufferFormat, [u8; 4], ShmBuffer)>,
+        reply_tx: Sender<Result<ShmBuffer>>,
     },
     DropVideoDecoder {
         client_id: ClientId,
@@ -259,6 +269,34 @@ fn decode_video_frame(
     })
 }
 
+#[instrument(skip_all, level = "debug")]
+fn fill_single_pixel_shm_buffer(
+    bgra: [u8; 4],
+    format: BufferFormat,
+    prev_buffer: Option<(BufferFormat, [u8; 4], ShmBuffer)>,
+    pool: &mut ShmSlotPool,
+) -> Result<ShmBuffer> {
+    let (buf, needs_write) = match prev_buffer {
+        Some((prev_format, prev_bgra, buf)) if prev_format == format && pool.is_released(&buf) => {
+            (buf, prev_bgra != bgra)
+        },
+        other => {
+            drop(other);
+            let buf = pool
+                .create_buffer(1, 1, 4, format.into())
+                .location(loc!())?;
+            (buf, true)
+        },
+    };
+    if needs_write {
+        let canvas = pool
+            .canvas(&buf)
+            .context(loc!(), "single-pixel shm buffer unexpectedly active")?;
+        canvas[..4].copy_from_slice(&bgra);
+    }
+    Ok(buf)
+}
+
 fn decode_worker_loop(
     cmd_rx: Receiver<DecodeCommand>,
     result_tx: channel::Sender<DecodeResult>,
@@ -323,6 +361,18 @@ fn decode_worker_loop(
                 {
                     break;
                 }
+            },
+            DecodeCommand::FillSinglePixel {
+                client_id,
+                surface_id,
+                bgra,
+                format,
+                prev_buffer,
+                reply_tx,
+            } => {
+                video_decoders.remove(&(client_id, surface_id));
+                let outcome = fill_single_pixel_shm_buffer(bgra, format, prev_buffer, &mut pool);
+                let _ = reply_tx.send(outcome);
             },
             DecodeCommand::DropVideoDecoder {
                 client_id,
@@ -474,6 +524,38 @@ impl DecodePipeline {
             .location(loc!())?;
         self.in_flight = true;
         Ok(())
+    }
+
+    pub(crate) fn create_single_pixel_shm_buffer(
+        &self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+        bgra: [u8; 4],
+        format: BufferFormat,
+        prev_buffer: Option<(BufferFormat, [u8; 4], ShmBuffer)>,
+    ) -> Result<ShmBuffer> {
+        assert!(
+            !self.in_flight,
+            "Cannot allocate single-pixel shm buffer while a decode is in flight.",
+        );
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.cmd_tx
+            .as_ref()
+            .context(loc!(), "decode worker command channel closed")?
+            .send(DecodeCommand::FillSinglePixel {
+                client_id,
+                surface_id,
+                bgra,
+                format,
+                prev_buffer,
+                reply_tx,
+            })
+            .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
+            .location(loc!())?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow!("wprsc-decode worker exited before replying"))
+            .location(loc!())?
     }
 
     pub(crate) fn drop_video_decoder(

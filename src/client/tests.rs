@@ -956,6 +956,89 @@ fn test_drag_resize_pacer_coalesces_flushes_times_out_and_resets() {
         pacer.on_commit(Some(&buf_r1), t_remap + Duration::from_millis(15)),
         Some(remap_next),
     );
+
+    // 10. `BufferAssignment::SinglePixel` acts as a rendered commit just like `New`:
+    //     flushes a queued resize and clears `in_flight` when no resize is pending.
+    let spb = BufferAssignment::SinglePixel(SinglePixelBuffer {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: u32::MAX,
+    });
+    let spb_queued = make_cfg(460, 330, true);
+    assert_eq!(
+        pacer.on_configure(spb_queued, true, false, t_remap + Duration::from_millis(20)),
+        None,
+    );
+    assert_eq!(
+        pacer.on_commit(Some(&spb), t_remap + Duration::from_millis(30)),
+        Some(spb_queued),
+    );
+    assert_eq!(
+        pacer.on_commit(Some(&spb), t_remap + Duration::from_millis(40)),
+        None,
+    );
+    let spb_after_clear = make_cfg(480, 350, true);
+    assert_eq!(
+        pacer.on_configure(
+            spb_after_clear,
+            true,
+            false,
+            t_remap + Duration::from_millis(45),
+        ),
+        Some(spb_after_clear),
+    );
+}
+
+#[test]
+fn test_single_pixel_buffer_data_lifecycle_state_machine() {
+    // 1. Dropping an inactive (never-attached) buffer destroys immediately once.
+    let data = SinglePixelBufferData::new();
+    let mut destroys = 0usize;
+    data.on_drop(|| destroys += 1);
+    assert_eq!(destroys, 1);
+    data.on_release(|| destroys += 1);
+    data.on_drop(|| destroys += 1);
+    data.destroy_now(|| destroys += 1);
+    assert_eq!(destroys, 1);
+
+    // 2. Dropping an active buffer defers destruction until `on_release`, and
+    //    duplicate releases never double-destroy.
+    let data = SinglePixelBufferData::new();
+    let mut destroys = 0usize;
+    data.mark_active();
+    data.on_drop(|| destroys += 1);
+    assert_eq!(destroys, 0);
+    data.on_release(|| destroys += 1);
+    assert_eq!(destroys, 1);
+    data.on_release(|| destroys += 1);
+    assert_eq!(destroys, 1);
+
+    // 3. Reusing a buffer across release + re-attach + active re-attach keeps
+    //    it alive until dropped and released.
+    let data = SinglePixelBufferData::new();
+    let mut destroys = 0usize;
+    data.mark_active();
+    data.on_release(|| destroys += 1);
+    assert_eq!(destroys, 0);
+    data.mark_active();
+    data.mark_active();
+    data.on_drop(|| destroys += 1);
+    assert_eq!(destroys, 0);
+    data.on_release(|| destroys += 1);
+    assert_eq!(destroys, 1);
+
+    // 4. `destroy_now` destroys an active buffer immediately once and suppresses
+    //    later `on_release` and `on_drop`.
+    let data = SinglePixelBufferData::new();
+    let mut destroys = 0usize;
+    data.mark_active();
+    data.destroy_now(|| destroys += 1);
+    assert_eq!(destroys, 1);
+    data.on_release(|| destroys += 1);
+    data.on_drop(|| destroys += 1);
+    data.destroy_now(|| destroys += 1);
+    assert_eq!(destroys, 1);
 }
 
 #[test]

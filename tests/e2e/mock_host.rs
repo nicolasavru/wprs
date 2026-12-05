@@ -141,11 +141,14 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmHandler;
 use smithay::wayland::shm::ShmState;
+use smithay::wayland::single_pixel_buffer;
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::viewporter::ViewportCachedState;
 use smithay::wayland::viewporter::ViewporterState;
 use wprs::compositor_utils;
 use wprs::serialization::wayland::ContentType;
 use wprs::serialization::wayland::SelectionKind;
+use wprs::serialization::wayland::SinglePixelBuffer;
 use wprs::serialization::wayland::fractional_scale_to_f64;
 
 use crate::pipe_io::AsyncPipeReader;
@@ -174,6 +177,15 @@ pub struct HostBufferSnapshot {
     pub buffer_damage: Vec<Rectangle<i32, BufferCoords>>,
 }
 
+/// Snapshot of the latest committed `wp_single_pixel_buffer_v1` buffer on a mock host surface.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostSinglePixelSnapshot {
+    pub color: SinglePixelBuffer,
+    pub commit_count: usize,
+    /// Buffer-space `wl_surface.damage_buffer` rects submitted with this commit.
+    pub buffer_damage: Vec<Rectangle<i32, BufferCoords>>,
+}
+
 /// Cursor update observed by the mock host compositor via `wl_pointer.set_cursor`
 /// or `wp_cursor_shape_device_v1.set_shape`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -190,6 +202,7 @@ pub enum HostCursorEvent {
 #[derive(Default)]
 pub struct HostSurfaceRecord {
     pub buffer: Option<HostBufferSnapshot>,
+    pub single_pixel_buffer: Option<HostSinglePixelSnapshot>,
     active_buffer: Option<WlBuffer>,
     pub commit_count: usize,
     pub subsurface_location: Option<(i32, i32)>,
@@ -478,11 +491,13 @@ pub struct MockHostState {
     _content_type_state: Option<ContentTypeState>,
     _cursor_shape_manager_state: Option<CursorShapeManagerState>,
     _fractional_scale_manager_state: Option<FractionalScaleManagerState>,
+    _single_pixel_buffer_state: Option<SinglePixelBufferState>,
     initial_fractional_scale: Option<f64>,
     pub seat: Seat<Self>,
 
     pub created_surfaces: usize,
     pub fractional_scale_created_count: usize,
+    pub single_pixel_buffers_destroyed: usize,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
     pub buffer_commit_order: Vec<ObjectId>,
@@ -588,14 +603,24 @@ impl MockHostState {
                                 Damage::Surface(_) => None,
                             })
                             .collect();
-                        let snap =
-                            snapshot_shm_buffer(&new_buf, record.commit_count, buffer_damage);
+                        if let Ok(spb) = single_pixel_buffer::get_single_pixel_buffer(&new_buf) {
+                            record.single_pixel_buffer = Some(HostSinglePixelSnapshot {
+                                color: SinglePixelBuffer::from(spb),
+                                commit_count: record.commit_count,
+                                buffer_damage,
+                            });
+                            record.buffer = None;
+                        } else {
+                            let snap =
+                                snapshot_shm_buffer(&new_buf, record.commit_count, buffer_damage);
+                            record.buffer = Some(snap);
+                            record.single_pixel_buffer = None;
+                        }
                         if let Some(prev) = record.active_buffer.replace(new_buf)
                             && Some(&prev) != record.active_buffer.as_ref()
                         {
                             prev.release();
                         }
-                        record.buffer = Some(snap);
                     },
                     Some(BufferAssignment::Removed) => {
                         attrs.damage.clear();
@@ -603,6 +628,7 @@ impl MockHostState {
                             prev.release();
                         }
                         record.buffer = None;
+                        record.single_pixel_buffer = None;
                     },
                     None => {},
                 }
@@ -809,7 +835,11 @@ impl CompositorHandler for MockHostState {
 }
 
 impl BufferHandler for MockHostState {
-    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+    fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
+        if single_pixel_buffer::get_single_pixel_buffer(buffer).is_ok() {
+            self.single_pixel_buffers_destroyed += 1;
+        }
+    }
 }
 
 impl FractionalScaleHandler for MockHostState {
@@ -1286,12 +1316,13 @@ pub struct MockHost {
 
 impl MockHost {
     pub fn new() -> Self {
-        Self::with_config(true, true, true, None, MockHostDataControl::None)
+        Self::with_config(true, true, true, true, None, MockHostDataControl::None)
     }
 
     pub fn with_content_type(advertise_content_type: bool) -> Self {
         Self::with_config(
             advertise_content_type,
+            true,
             true,
             true,
             None,
@@ -1303,6 +1334,7 @@ impl MockHost {
         Self::with_config(
             true,
             advertise_cursor_shape,
+            true,
             true,
             None,
             MockHostDataControl::None,
@@ -1317,19 +1349,32 @@ impl MockHost {
             true,
             true,
             advertise_fractional_scale,
+            true,
             initial_scale120,
             MockHostDataControl::None,
         )
     }
 
+    pub fn with_single_pixel_buffer(advertise_single_pixel_buffer: bool) -> Self {
+        Self::with_config(
+            true,
+            true,
+            true,
+            advertise_single_pixel_buffer,
+            None,
+            MockHostDataControl::None,
+        )
+    }
+
     pub fn with_data_control(data_control: MockHostDataControl) -> Self {
-        Self::with_config(true, true, true, None, data_control)
+        Self::with_config(true, true, true, true, None, data_control)
     }
 
     pub fn with_config(
         advertise_content_type: bool,
         advertise_cursor_shape: bool,
         advertise_fractional_scale: bool,
+        advertise_single_pixel_buffer: bool,
         initial_fractional_scale120: Option<u32>,
         data_control: MockHostDataControl,
     ) -> Self {
@@ -1408,12 +1453,15 @@ impl MockHost {
                 .then(|| CursorShapeManagerState::new::<MockHostState>(&dh)),
             _fractional_scale_manager_state: advertise_fractional_scale
                 .then(|| FractionalScaleManagerState::new::<MockHostState>(&dh)),
+            _single_pixel_buffer_state: advertise_single_pixel_buffer
+                .then(|| SinglePixelBufferState::new::<MockHostState>(&dh)),
             initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
                 fractional_scale_to_f64(scale120).expect("Non-zero initial fractional scale.")
             }),
             seat,
             created_surfaces: 0,
             fractional_scale_created_count: 0,
+            single_pixel_buffers_destroyed: 0,
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
             buffer_commit_order: Vec::new(),
@@ -1525,6 +1573,11 @@ impl MockHost {
         self.state.surfaces.get(&id)?.buffer.as_ref()
     }
 
+    pub fn toplevel_single_pixel_buffer(&self, idx: usize) -> Option<&HostSinglePixelSnapshot> {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state.surfaces.get(&id)?.single_pixel_buffer.as_ref()
+    }
+
     pub fn toplevel_window_geometry(&self, idx: usize) -> Option<Rectangle<i32, Logical>> {
         let id = self.state.toplevels[idx].wl_surface().id();
         self.state.surfaces.get(&id)?.window_geometry
@@ -1552,6 +1605,11 @@ impl MockHost {
             .surfaces
             .get(&id)
             .is_some_and(|record| record.has_fractional_scale)
+    }
+
+    pub fn toplevel_viewport_src(&self, idx: usize) -> Option<Rectangle<f64, Logical>> {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state.surfaces.get(&id)?.viewport_src
     }
 
     pub fn toplevel_viewport_dst(&self, idx: usize) -> Option<Size<i32, Logical>> {

@@ -41,6 +41,7 @@ use smithay::wayland::compositor::RectangleKind as SmithayRectangleKind;
 use smithay::wayland::compositor::RegionAttributes;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::shm::BufferData as SmithayBufferData;
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferUserData as SmithaySinglePixelBuffer;
 use smithay::wayland::viewporter::ViewportCachedState;
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::compositor::Region as SctkRegion;
@@ -256,11 +257,55 @@ impl BufferMetadata {
     }
 }
 
+/// Premultiplied 32-bit unsigned normalized RGBA color for
+/// `wp_single_pixel_buffer_v1` (`0` = 0%, `u32::MAX` = 100%).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Archive, Deserialize, Serialize)]
+pub struct SinglePixelBuffer {
+    pub r: u32,
+    pub g: u32,
+    pub b: u32,
+    pub a: u32,
+}
+
+impl SinglePixelBuffer {
+    /// Converts this premultiplied 32-bit RGBA color into a 1x1 `wl_shm` BGRA8
+    /// pixel and format (`Argb8888` when `a < u32::MAX`, otherwise `Xrgb8888`)
+    /// using exact rounded scaling.
+    #[inline]
+    pub const fn to_bgra8(&self) -> ([u8; 4], BufferFormat) {
+        const fn scale(v: u32) -> u8 {
+            ((v as u64 * 255 + (u32::MAX as u64 / 2)) / u32::MAX as u64) as u8
+        }
+
+        let format = if self.a < u32::MAX {
+            BufferFormat::Argb8888
+        } else {
+            BufferFormat::Xrgb8888
+        };
+        (
+            [scale(self.b), scale(self.g), scale(self.r), scale(self.a)],
+            format,
+        )
+    }
+}
+
+impl From<&SmithaySinglePixelBuffer> for SinglePixelBuffer {
+    fn from(spb: &SmithaySinglePixelBuffer) -> Self {
+        Self {
+            r: spb.r,
+            g: spb.g,
+            b: spb.b,
+            a: spb.a,
+        }
+    }
+}
+
 // TODO: consider splitting SurfaceState, this only really makes sense for the
 // surface state we're sending, not the one we're storing.
-#[derive(Debug, Clone, Eq, PartialEq, EnumAsInner, Archive, Deserialize, Serialize)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, EnumAsInner, Archive, Deserialize, Serialize)]
 pub enum BufferAssignment {
     New(BufferMetadata),
+    SinglePixel(SinglePixelBuffer),
     Removed,
 }
 

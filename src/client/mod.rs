@@ -19,6 +19,8 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -48,6 +50,7 @@ use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::backend::ObjectId as SctkObjectId;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
+use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
@@ -62,6 +65,7 @@ use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::reexports::protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::ZwlrDataControlSourceV1;
 use smithay_client_toolkit::registry::RegistryState;
@@ -115,6 +119,7 @@ use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_BYTES;
 use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::CursorImage;
@@ -125,6 +130,7 @@ use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::SelectionKind;
 use crate::serialization::wayland::SelectionMessage;
+use crate::serialization::wayland::SinglePixelBuffer;
 use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
@@ -293,6 +299,8 @@ pub(crate) struct WaylandGlobals {
     pub(crate) wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
     pub(crate) wp_content_type_manager: Option<SimpleGlobal<WpContentTypeManagerV1, 1>>,
     pub(crate) wp_fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
+    pub(crate) wp_single_pixel_buffer_manager:
+        Option<SimpleGlobal<WpSinglePixelBufferManagerV1, 1>>,
     pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
@@ -327,6 +335,12 @@ impl WaylandGlobals {
             .context(loc!(), "wp_fractional_scale_manager_v1 is not available")
             .warn(loc!())
             .ok(),
+            wp_single_pixel_buffer_manager: SimpleGlobal::<WpSinglePixelBufferManagerV1, 1>::bind(
+                globals, qh,
+            )
+            .context(loc!(), "wp_single_pixel_buffer_manager_v1 is not available")
+            .warn(loc!())
+            .ok(),
             cursor_shape_manager: CursorShapeManager::bind(globals, qh)
                 .context(loc!(), "wp_cursor_shape_manager_v1 is not available")
                 .warn(loc!())
@@ -343,6 +357,12 @@ impl WaylandGlobals {
 
     pub(crate) fn fractional_scale_manager(&self) -> Option<&WpFractionalScaleManagerV1> {
         self.wp_fractional_scale_manager
+            .as_ref()
+            .and_then(|global| global.get().ok())
+    }
+
+    pub(crate) fn single_pixel_buffer_manager(&self) -> Option<&WpSinglePixelBufferManagerV1> {
+        self.wp_single_pixel_buffer_manager
             .as_ref()
             .and_then(|global| global.get().ok())
     }
@@ -1450,6 +1470,199 @@ pub enum RemoteBufferState {
     Clean,
 }
 
+/// Tracks the compositor-release lifecycle of a host `wl_buffer` created via
+/// `wp_single_pixel_buffer_manager_v1`.
+#[derive(Debug)]
+pub(crate) struct SinglePixelBufferData {
+    state: AtomicU8,
+}
+
+impl SinglePixelBufferData {
+    const INACTIVE: u8 = 0;
+    const ACTIVE: u8 = 1;
+    const DESTROY_ON_RELEASE: u8 = 2;
+    const DEAD: u8 = 3;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::INACTIVE),
+        }
+    }
+
+    pub(crate) fn mark_active(&self) {
+        let prev = self.state.swap(Self::ACTIVE, Ordering::AcqRel);
+        assert!(
+            prev == Self::INACTIVE || prev == Self::ACTIVE,
+            "invalid SinglePixelBufferData state {prev} on mark_active"
+        );
+    }
+
+    pub(crate) fn on_release(&self, send_destroy: impl FnOnce()) {
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            match current {
+                Self::ACTIVE => {
+                    match self.state.compare_exchange_weak(
+                        Self::ACTIVE,
+                        Self::INACTIVE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return,
+                        Err(actual) => current = actual,
+                    }
+                },
+                Self::DESTROY_ON_RELEASE => {
+                    match self.state.compare_exchange_weak(
+                        Self::DESTROY_ON_RELEASE,
+                        Self::DEAD,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            send_destroy();
+                            return;
+                        },
+                        Err(actual) => current = actual,
+                    }
+                },
+                Self::INACTIVE | Self::DEAD => return,
+                other => unreachable!("invalid SinglePixelBufferData state {other} on release"),
+            }
+        }
+    }
+
+    pub(crate) fn on_drop(&self, send_destroy: impl FnOnce()) {
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            match current {
+                Self::INACTIVE => {
+                    match self.state.compare_exchange_weak(
+                        Self::INACTIVE,
+                        Self::DEAD,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            send_destroy();
+                            return;
+                        },
+                        Err(actual) => current = actual,
+                    }
+                },
+                Self::ACTIVE => {
+                    match self.state.compare_exchange_weak(
+                        Self::ACTIVE,
+                        Self::DESTROY_ON_RELEASE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return,
+                        Err(actual) => current = actual,
+                    }
+                },
+                Self::DEAD => return,
+                other => unreachable!("invalid SinglePixelBufferData state {other} on drop"),
+            }
+        }
+    }
+
+    pub(crate) fn destroy_now(&self, send_destroy: impl FnOnce()) {
+        if self.state.swap(Self::DEAD, Ordering::AcqRel) != Self::DEAD {
+            send_destroy();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SinglePixelWlBuffer {
+    wl_buffer: WlBuffer,
+    spb: SinglePixelBuffer,
+}
+
+impl SinglePixelWlBuffer {
+    fn new(
+        spb: SinglePixelBuffer,
+        manager: &WpSinglePixelBufferManagerV1,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> Self {
+        let wl_buffer = manager.create_u32_rgba_buffer(
+            spb.r,
+            spb.g,
+            spb.b,
+            spb.a,
+            qh,
+            SinglePixelBufferData::new(),
+        );
+        Self { wl_buffer, spb }
+    }
+
+    fn data(&self) -> &SinglePixelBufferData {
+        self.wl_buffer
+            .data::<SinglePixelBufferData>()
+            .expect("single-pixel WlBuffer must carry SinglePixelBufferData")
+    }
+
+    fn attach_to(&self, surface: &WlSurface, dx: i32, dy: i32) {
+        self.data().mark_active();
+        surface.attach(Some(&self.wl_buffer), dx, dy);
+    }
+
+    fn destroy_now(self) {
+        self.data().destroy_now(|| self.wl_buffer.destroy());
+    }
+}
+
+impl Drop for SinglePixelWlBuffer {
+    fn drop(&mut self) {
+        self.data().on_drop(|| self.wl_buffer.destroy());
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SinglePixelShmBuffer {
+    shm_buffer: ShmBuffer,
+    bgra: [u8; 4],
+    format: BufferFormat,
+}
+
+#[derive(Debug)]
+pub(crate) enum SinglePixelBacking {
+    Native(SinglePixelWlBuffer),
+    Shm(SinglePixelShmBuffer),
+}
+
+#[derive(Debug)]
+pub(crate) struct SinglePixelSurfaceBuffer {
+    backing: SinglePixelBacking,
+    dirty: bool,
+}
+
+impl SinglePixelSurfaceBuffer {
+    fn attach_to(&self, surface: &WlSurface, dx: i32, dy: i32) -> Result<()> {
+        match &self.backing {
+            SinglePixelBacking::Native(wl_buf) => {
+                wl_buf.attach_to(surface, dx, dy);
+                Ok(())
+            },
+            SinglePixelBacking::Shm(shm_buf) => {
+                shm_buf
+                    .shm_buffer
+                    .activate()
+                    .context(loc!(), "attaching single-pixel shm fallback buffer failed")?;
+                surface.attach(Some(shm_buf.shm_buffer.wl_buffer()), dx, dy);
+                Ok(())
+            },
+        }
+    }
+
+    fn destroy_now_if_native(self) {
+        if let SinglePixelBacking::Native(wl_buf) = self.backing {
+            wl_buf.destroy_now();
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct RemoteBuffer {
     pub metadata: BufferMetadata,
@@ -1699,6 +1912,7 @@ pub struct RemoteSurface {
     pub client: ClientId,
     pub id: WlSurfaceId,
     pub buffer: Option<RemoteBuffer>,
+    pub(crate) single_pixel_buffer: Option<SinglePixelSurfaceBuffer>,
     /// True while this surface's `RemoteBuffer` is checked out to the
     /// `"wprsc-decode"` worker thread for an in-flight `RawBuffer`.
     pub(crate) decoding: bool,
@@ -1748,6 +1962,7 @@ impl RemoteSurface {
             client: client_id,
             id,
             buffer: None,
+            single_pixel_buffer: None,
             decoding: false,
             local_surface: Some(local_surface),
             role: None,
@@ -1785,6 +2000,7 @@ impl RemoteSurface {
 
     pub(crate) fn drop_buffer(&mut self) {
         self.buffer = None;
+        self.single_pixel_buffer = None;
         self.frame_damage = FrameDamage::Empty;
         self.pending_decoded_damage = None;
         self.pending_buffer_delta = None;
@@ -1820,8 +2036,81 @@ impl RemoteSurface {
         self.pause_tracker.on_unmap()
     }
 
-    #[instrument(skip(self), level = "debug")]
-    pub fn apply_buffer(&mut self, new_buffer: Option<BufferAssignment>) -> Result<Option<bool>> {
+    #[instrument(skip_all, level = "debug")]
+    fn apply_single_pixel_buffer(
+        &mut self,
+        spb: SinglePixelBuffer,
+        single_pixel_manager: Option<&WpSinglePixelBufferManagerV1>,
+        qh: &QueueHandle<WprsClientState>,
+        decode_pipeline: &DecodePipeline,
+    ) -> Result<()> {
+        let had_non_spb = self.buffer.take().is_some() || self.single_pixel_buffer.is_none();
+        self.frame_damage = FrameDamage::Empty;
+        self.pending_decoded_damage = None;
+
+        if let Some(manager) = single_pixel_manager {
+            if had_non_spb {
+                decode_pipeline
+                    .drop_video_decoder(self.client, self.id)
+                    .log_and_ignore(loc!());
+            }
+            if let Some(existing) = &mut self.single_pixel_buffer
+                && matches!(
+                    &existing.backing,
+                    SinglePixelBacking::Native(buf) if buf.spb == spb && buf.wl_buffer.is_alive()
+                )
+            {
+                existing.dirty = true;
+                return Ok(());
+            }
+            let buf = SinglePixelWlBuffer::new(spb, manager, qh);
+            self.single_pixel_buffer = Some(SinglePixelSurfaceBuffer {
+                backing: SinglePixelBacking::Native(buf),
+                dirty: true,
+            });
+            return Ok(());
+        }
+
+        let (bgra, format) = spb.to_bgra8();
+        if let Some(existing) = &mut self.single_pixel_buffer
+            && matches!(
+                &existing.backing,
+                SinglePixelBacking::Shm(buf)
+                    if buf.bgra == bgra && buf.format == format && buf.shm_buffer.is_released()
+            )
+        {
+            existing.dirty = true;
+            return Ok(());
+        }
+        let prev_shm = match self.single_pixel_buffer.take() {
+            Some(SinglePixelSurfaceBuffer {
+                backing: SinglePixelBacking::Shm(prev),
+                ..
+            }) => Some((prev.format, prev.bgra, prev.shm_buffer)),
+            _ => None,
+        };
+        let shm_buffer = decode_pipeline
+            .create_single_pixel_shm_buffer(self.client, self.id, bgra, format, prev_shm)
+            .location(loc!())?;
+        self.single_pixel_buffer = Some(SinglePixelSurfaceBuffer {
+            backing: SinglePixelBacking::Shm(SinglePixelShmBuffer {
+                shm_buffer,
+                bgra,
+                format,
+            }),
+            dirty: true,
+        });
+        Ok(())
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    pub(crate) fn apply_buffer(
+        &mut self,
+        new_buffer: Option<BufferAssignment>,
+        single_pixel_manager: Option<&WpSinglePixelBufferManagerV1>,
+        qh: &QueueHandle<WprsClientState>,
+        decode_pipeline: &DecodePipeline,
+    ) -> Result<Option<bool>> {
         match new_buffer {
             Some(BufferAssignment::New(new_metadata)) => {
                 let Some(buffer) = &mut self.buffer else {
@@ -1837,6 +2126,12 @@ impl RemoteSurface {
                     );
                 }
                 buffer.state = RemoteBufferState::Dirty;
+                self.single_pixel_buffer = None;
+                Ok(None)
+            },
+            Some(BufferAssignment::SinglePixel(spb)) => {
+                self.apply_single_pixel_buffer(spb, single_pixel_manager, qh, decode_pipeline)
+                    .location(loc!())?;
                 Ok(None)
             },
             Some(BufferAssignment::Removed) => Ok(self.clear_buffer()),
@@ -1884,17 +2179,33 @@ impl RemoteSurface {
             self.frame_damage.apply_and_clear(wl_surface);
             buffer.state = RemoteBufferState::Clean;
             true
+        } else if let Some(spb_buf) = &mut self.single_pixel_buffer
+            && spb_buf.dirty
+        {
+            let (dx, dy) = if use_surface_offset {
+                (0, 0)
+            } else {
+                buffer_delta.map_or((0, 0), |delta| (delta.x, delta.y))
+            };
+            spb_buf.attach_to(wl_surface, dx, dy).location(loc!())?;
+            self.frame_damage = FrameDamage::Empty;
+            wl_surface.damage_buffer(0, 0, 1, 1);
+            spb_buf.dirty = false;
+            true
         } else {
             false
         };
         if let Some(delta) = buffer_delta {
             if use_surface_offset {
                 wl_surface.offset(delta.x, delta.y);
-            } else if !attached
-                && let Some(buffer) = &self.buffer
-                && buffer.active_buffer.activate().is_ok()
-            {
-                wl_surface.attach(Some(buffer.active_buffer.wl_buffer()), delta.x, delta.y);
+            } else if !attached {
+                if let Some(buffer) = &self.buffer
+                    && buffer.active_buffer.activate().is_ok()
+                {
+                    wl_surface.attach(Some(buffer.active_buffer.wl_buffer()), delta.x, delta.y);
+                } else if let Some(spb_buf) = &self.single_pixel_buffer {
+                    let _ = spb_buf.attach_to(wl_surface, delta.x, delta.y);
+                }
             }
         }
         if attached && let Some(qh) = frame_qh {
@@ -2101,6 +2412,15 @@ impl Drop for RemoteSurface {
         }
         if let Some(fractional_scale_obj) = &self.fractional_scale_obj {
             fractional_scale_obj.destroy();
+        }
+        // Destroy the host `wl_surface` before sending `wl_buffer.destroy` on
+        // an active native single-pixel buffer so a live surface never
+        // references a destroyed buffer and no host `wl_buffer` leaks when a
+        // compositor omits `wl_buffer.release` after `wl_surface.destroy`.
+        self.role = None;
+        self.local_surface = None;
+        if let Some(spb_buf) = self.single_pixel_buffer.take() {
+            spb_buf.destroy_now_if_native();
         }
     }
 }

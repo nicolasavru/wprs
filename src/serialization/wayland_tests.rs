@@ -942,3 +942,109 @@ fn test_cursor_shape_exhaustive_conversions_v1_fallback_and_wire_roundtrip() {
         assert_eq!(decoded, img);
     }
 }
+
+#[test]
+fn test_single_pixel_buffer_to_bgra8_conversions_and_wire_roundtrip() {
+    let cases = [
+        // (r, g, b, a, expected_bgra, expected_format)
+        (0, 0, 0, 0, [0, 0, 0, 0], BufferFormat::Argb8888),
+        (0, 0, 0, u32::MAX, [0, 0, 0, 255], BufferFormat::Xrgb8888),
+        (
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            [255, 255, 255, 255],
+            BufferFormat::Xrgb8888,
+        ),
+        // Verify BGRA channel order for primary colors.
+        (
+            u32::MAX,
+            0,
+            0,
+            u32::MAX,
+            [0, 0, 255, 255],
+            BufferFormat::Xrgb8888,
+        ),
+        (
+            0,
+            u32::MAX,
+            0,
+            u32::MAX,
+            [0, 255, 0, 255],
+            BufferFormat::Xrgb8888,
+        ),
+        (
+            0,
+            0,
+            u32::MAX,
+            u32::MAX,
+            [255, 0, 0, 255],
+            BufferFormat::Xrgb8888,
+        ),
+        // Exact half-way rounding boundaries (`0x7FFF_FFFF -> 127`, `0x8000_0000 -> 128`).
+        (
+            0x8000_0000,
+            0x7FFF_FFFF,
+            0x4000_0000,
+            0x8000_0000,
+            [64, 127, 128, 128],
+            BufferFormat::Argb8888,
+        ),
+        // Sub-unit step boundary around 0.5/255 (`0x0080_8080 -> 0`, `0x0080_8081 -> 1`).
+        (
+            0x0080_8081,
+            0x0080_8080,
+            1,
+            u32::MAX,
+            [0, 0, 1, 255],
+            BufferFormat::Xrgb8888,
+        ),
+        // `a == u32::MAX - 1` still selects `Argb8888` even though alpha rounds to 255.
+        (
+            u32::MAX - 1,
+            0x8000_0000,
+            0x7FFF_FFFF,
+            u32::MAX - 1,
+            [127, 128, 255, 255],
+            BufferFormat::Argb8888,
+        ),
+    ];
+
+    for (r, g, b, a, expected_bgra, expected_format) in cases {
+        let spb = SinglePixelBuffer { r, g, b, a };
+        assert_eq!(
+            spb.to_bgra8(),
+            (expected_bgra, expected_format),
+            "unexpected to_bgra8() for ({r:#x}, {g:#x}, {b:#x}, {a:#x})"
+        );
+
+        let smithay_spb = SmithaySinglePixelBuffer { r, g, b, a };
+        assert_eq!(SinglePixelBuffer::from(&smithay_spb), spb);
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&spb).unwrap();
+        let decoded = rkyv::from_bytes::<SinglePixelBuffer, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, spb);
+    }
+
+    let assignments = [
+        BufferAssignment::New(BufferMetadata {
+            width: 320,
+            height: 240,
+            stride: 320 * 4,
+            format: BufferFormat::Argb8888,
+        }),
+        BufferAssignment::SinglePixel(SinglePixelBuffer {
+            r: 0x1111_1111,
+            g: 0x2222_2222,
+            b: 0x3333_3333,
+            a: 0x8000_0000,
+        }),
+        BufferAssignment::Removed,
+    ];
+    for assignment in assignments {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&assignment).unwrap();
+        let decoded = rkyv::from_bytes::<BufferAssignment, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, assignment);
+    }
+}

@@ -1521,3 +1521,248 @@ fn test_client_session_remove_surface_returns_held_callbacks_and_disconnect_rese
     assert!(!session.heartbeat.is_stalled(Instant::now()));
     assert!(h.state.pipe_pump.is_empty());
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_single_pixel_buffer_release_shadow_invalidation_pause_and_reconnect_wire() {
+    use std::io::Write;
+
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::wayland::SinglePixelBuffer;
+    use crate::serialization::wayland::SurfaceEvent;
+    use crate::serialization::wayland::SurfaceEventPayload;
+
+    let mut h = WaylandTestHarness::new(true);
+    h.state.frame_interval = Duration::ZERO;
+    let conn_id = h.conn_id.unwrap();
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let shm = h.client_data.shm.clone().unwrap();
+    let wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+    let viewporter = h.client_data.viewporter.clone().unwrap();
+    let spb_mgr = h
+        .client_data
+        .single_pixel_buffer_manager
+        .clone()
+        .expect("wprsd must advertise wp_single_pixel_buffer_manager_v1");
+    assert_eq!(spb_mgr.version(), 1);
+
+    // Create a toplevel with `wp_viewport.set_destination(320, 240)` and an
+    // initial `wl_shm` frame so a shadow buffer exists in `ClientSession`.
+    let surface = compositor.create_surface(&h.qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &h.qh, ());
+    let _xdg_toplevel = xdg_surface.get_toplevel(&h.qh, ());
+    let viewport = viewporter.get_viewport(&surface, &h.qh, ());
+    viewport.set_destination(320, 240);
+    surface.commit();
+    h.roundtrip();
+    let sid = h.server_surface_id(&surface);
+    h.configure_toplevel(sid);
+    h.drain_messages();
+
+    let shm_path = std::env::temp_dir().join(format!(
+        "wprs_spb_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut shm_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&shm_path)
+        .unwrap();
+    shm_file.write_all(&[0x42; 64]).unwrap();
+    _ = std::fs::remove_file(&shm_path);
+    let pool = shm.create_pool(shm_file.as_fd(), 64, &h.qh, ());
+    let shm_buf = pool.create_buffer(0, 4, 4, 16, wl_shm::Format::Argb8888, &h.qh, ());
+
+    surface.attach(Some(&shm_buf), 0, 0);
+    surface.damage_buffer(0, 0, 4, 4);
+    surface.commit();
+    h.roundtrip();
+    let shm_msgs = h.drain_messages();
+    let mut shm_raw_count = 0usize;
+    for msg in shm_msgs {
+        if let SendType::RawBuffer(rb) = msg {
+            shm_raw_count += 1;
+            h.ack_frame(rb.header.frame_seq);
+        }
+    }
+    assert_eq!(shm_raw_count, 1);
+    assert!(h.state.session_ref().has_synced_buffer(sid));
+
+    // 1. Commit a translucent single-pixel buffer: must release `wl_buffer`
+    //    immediately, clear the stale `ShadowBuffer`, emit zero `RawBuffer`s,
+    //    and forward `BufferAssignment::SinglePixel` + `viewport_state`.
+    let color1 = SinglePixelBuffer {
+        r: 0x8000_0000,
+        g: 0x4000_0000,
+        b: 0x2000_0000,
+        a: 0x8000_0000,
+    };
+    let released1 = Arc::new(AtomicBool::new(false));
+    let spb1 = spb_mgr.create_u32_rgba_buffer(
+        color1.r,
+        color1.g,
+        color1.b,
+        color1.a,
+        &h.qh,
+        Arc::clone(&released1),
+    );
+    surface.attach(Some(&spb1), 0, 0);
+    surface.commit();
+    h.roundtrip();
+    assert!(
+        released1.load(Ordering::Acquire),
+        "wprsd must immediately release single-pixel wl_buffer after commit"
+    );
+    assert!(
+        !h.state.session_ref().has_synced_buffer(sid),
+        "Switching from wl_shm to SinglePixel must clear stale ShadowBuffer"
+    );
+    let msgs = h.drain_messages();
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, SendType::RawBuffer(_) | SendType::VideoFrame(_))),
+        "Single-pixel commit must emit zero RawBuffer or VideoFrame messages"
+    );
+    let spb1_commit = msgs
+        .into_iter()
+        .find_map(|m| match m {
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+                ..
+            })) if surface == sid => Some(st),
+            _ => None,
+        })
+        .expect("SinglePixel commit must emit SurfaceRequest::Commit");
+    assert_eq!(
+        spb1_commit.buffer,
+        Some(BufferAssignment::SinglePixel(color1))
+    );
+    assert_eq!(
+        spb1_commit.viewport_state.and_then(|vp| vp.dst),
+        Some((320, 240).into()),
+    );
+
+    // 2. Switching back to the EXACT SAME `wl_shm` bytes must NOT diff against
+    //    a stale shadow (must send a fresh full `RawBuffer`).
+    surface.attach(Some(&shm_buf), 0, 0);
+    surface.damage_buffer(0, 0, 4, 4);
+    surface.commit();
+    h.roundtrip();
+    let mut returned_raw_count = 0usize;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            assert!(
+                !rb.header.incremental,
+                "Returning from SinglePixel to identical wl_shm must send a full frame"
+            );
+            returned_raw_count += 1;
+            h.ack_frame(rb.header.frame_seq);
+        }
+    }
+    assert_eq!(returned_raw_count, 1);
+    assert!(h.state.session_ref().has_synced_buffer(sid));
+
+    // 3. Pause surface (`Paused(true)`), commit a new single-pixel buffer with
+    //    a `wl_surface.frame` callback -> must hold commit + frame callback
+    //    until `Paused(false)` flushes `BufferAssignment::SinglePixel`.
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: sid,
+            payload: SurfaceEventPayload::Paused(true),
+        })),
+    );
+    let color2 = SinglePixelBuffer {
+        r: 0,
+        g: u32::MAX,
+        b: 0,
+        a: u32::MAX,
+    };
+    let released2 = Arc::new(AtomicBool::new(false));
+    let spb2 = spb_mgr.create_u32_rgba_buffer(
+        color2.r,
+        color2.g,
+        color2.b,
+        color2.a,
+        &h.qh,
+        Arc::clone(&released2),
+    );
+    let _cb = surface.frame(&h.qh, 901);
+    surface.attach(Some(&spb2), 0, 0);
+    surface.commit();
+    h.roundtrip();
+    assert!(released2.load(Ordering::Acquire));
+    assert!(
+        h.drain_messages().is_empty(),
+        "Paused SinglePixel commit must not be sent while paused"
+    );
+    assert!(
+        h.client_data.frame_callbacks_done.is_empty(),
+        "Paused SinglePixel commit must hold wl_surface.frame callback"
+    );
+
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Surface(SurfaceEvent {
+            surface_id: sid,
+            payload: SurfaceEventPayload::Paused(false),
+        })),
+    );
+    h.roundtrip();
+    let resumed_msgs = h.drain_messages();
+    assert!(
+        !resumed_msgs
+            .iter()
+            .any(|m| matches!(m, SendType::RawBuffer(_) | SendType::VideoFrame(_)))
+    );
+    assert!(resumed_msgs.iter().any(|m| matches!(
+        m,
+        SendType::Object(Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+            ..
+        })) if *surface == sid && st.buffer == Some(BufferAssignment::SinglePixel(color2))
+    )));
+    assert_eq!(h.client_data.frame_callbacks_done, vec![901]);
+
+    // 4. Reconnect resync replays `BufferAssignment::SinglePixel(color2)` +
+    //    `viewport_state` cleanly with zero `RawBuffer`.
+    h.connect_wprsc();
+    let resync_msgs = h.drain_messages();
+    assert!(
+        !resync_msgs
+            .iter()
+            .any(|m| matches!(m, SendType::RawBuffer(_) | SendType::VideoFrame(_)))
+    );
+    let resync_commit = resync_msgs
+        .into_iter()
+        .find_map(|m| match m {
+            SendType::Object(Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+                ..
+            })) if surface == sid => Some(st),
+            _ => None,
+        })
+        .expect("Reconnect resync must replay SinglePixel surface");
+    assert_eq!(
+        resync_commit.buffer,
+        Some(BufferAssignment::SinglePixel(color2))
+    );
+    assert_eq!(
+        resync_commit.viewport_state.and_then(|vp| vp.dst),
+        Some((320, 240).into()),
+    );
+
+    spb1.destroy();
+    spb2.destroy();
+    viewport.destroy();
+}
