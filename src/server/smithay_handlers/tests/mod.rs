@@ -17,6 +17,7 @@
 mod activation;
 mod async_encode;
 mod buffer_encode;
+mod idle_inhibit;
 mod pointer_constraints;
 mod surface;
 mod text_input;
@@ -54,6 +55,8 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1;
@@ -173,6 +176,8 @@ pub(super) struct WireClientData {
     pub(super) pointer_constraints: Option<ZwpPointerConstraintsV1>,
     pub(super) text_input_global: Option<(u32, u32)>,
     pub(super) text_input_manager: Option<ZwpTextInputManagerV3>,
+    pub(super) idle_inhibit_global: Option<(u32, u32)>,
+    pub(super) idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
     pub(super) single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     pub(super) viewporter: Option<WpViewporter>,
     pub(super) wl_outputs: HashMap<u32, wl_output::WlOutput>,
@@ -298,6 +303,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                         qh,
                         (),
                     ));
+                },
+                "zwp_idle_inhibit_manager_v1" => {
+                    state.idle_inhibit_global = Some((name, version));
+                    state.idle_inhibit_manager =
+                        Some(registry.bind::<ZwpIdleInhibitManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
                 },
                 _ => {},
             }
@@ -918,6 +933,30 @@ impl Dispatch<ZwpTextInputManagerV3, ()> for WireClientData {
         _state: &mut Self,
         _proxy: &ZwpTextInputManagerV3,
         _event: <ZwpTextInputManagerV3 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpIdleInhibitManagerV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpIdleInhibitManagerV1,
+        _event: <ZwpIdleInhibitManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpIdleInhibitorV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpIdleInhibitorV1,
+        _event: <ZwpIdleInhibitorV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,

@@ -94,6 +94,8 @@ use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1;
@@ -435,6 +437,7 @@ pub struct AppClientState {
     relative_pointer: Option<ZwpRelativePointerV1>,
     pointer_constraints: Option<ZwpPointerConstraintsV1>,
     text_input_manager: Option<ZwpTextInputManagerV3>,
+    idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
     single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
@@ -546,6 +549,7 @@ impl AppClientState {
             && self.relative_pointer.is_some()
             && self.pointer_constraints.is_some()
             && self.text_input_manager.is_some()
+            && self.idle_inhibit_manager.is_some()
             && self.single_pixel_buffer_manager.is_some()
             && self.viewporter.is_some()
     }
@@ -633,6 +637,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "zwp_text_input_manager_v3" => {
                     state.text_input_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "zwp_idle_inhibit_manager_v1" => {
+                    state.idle_inhibit_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "wp_single_pixel_buffer_manager_v1" => {
                     state.single_pixel_buffer_manager =
@@ -1975,6 +1982,30 @@ impl Dispatch<ZwpTextInputManagerV3, ()> for AppClientState {
     }
 }
 
+impl Dispatch<ZwpIdleInhibitManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpIdleInhibitManagerV1,
+        _event: <ZwpIdleInhibitManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpIdleInhibitorV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpIdleInhibitorV1,
+        _event: <ZwpIdleInhibitorV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl Dispatch<ZwpTextInputV3, u32> for AppClientState {
     fn event(
         state: &mut Self,
@@ -2322,6 +2353,19 @@ impl RemoteApp {
             .as_ref()
             .expect("Remote app has not bound wp_content_type_manager_v1.");
         mgr.get_surface_content_type(surface, &self.qh, ())
+    }
+
+    pub fn create_idle_inhibitor(&self, surface: &WlSurface) -> ZwpIdleInhibitorV1 {
+        let mgr = self
+            .state
+            .idle_inhibit_manager
+            .as_ref()
+            .expect("Remote app has not bound zwp_idle_inhibit_manager_v1.");
+        let inhibitor = mgr.create_inhibitor(surface, &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush create_inhibitor.");
+        inhibitor
     }
 
     pub fn get_fractional_scale(&self, surface: &WlSurface) -> WpFractionalScaleV1 {

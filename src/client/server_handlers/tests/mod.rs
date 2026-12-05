@@ -45,6 +45,10 @@ use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_curs
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1 as ServerCursorShapeDevice;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as server_cursor_shape_mgr;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 as ServerCursorShapeManager;
+use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibit_manager_v1 as server_ii_mgr;
+use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1 as ServerIiManager;
+use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1 as server_ii;
+use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1 as ServerIi;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1 as server_pc_confined;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1::ZwpConfinedPointerV1 as ServerPcConfined;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_locked_pointer_v1 as server_pc_locked;
@@ -341,6 +345,14 @@ enum HostTextInputLifecycleReq {
     SeatRelease,
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostIdleInhibitLifecycleReq {
+    Create(u32),
+    Destroy(u32),
+    ManagerDestroy,
+    SurfaceDestroy(u32),
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 enum HostTextInputReq {
     Enable,
@@ -427,6 +439,8 @@ struct MockHostState {
     ti_proxies: Vec<ServerTi>,
     ti_lifecycle: Vec<HostTextInputLifecycleReq>,
     ti_reqs: Vec<HostTextInputReq>,
+    ii_global: Option<ServerGlobalId>,
+    ii_lifecycle: Vec<HostIdleInhibitLifecycleReq>,
     regions_created: usize,
     regions_destroyed: usize,
     cursor_set_has_surface: Vec<bool>,
@@ -939,6 +953,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                     .push(HostPointerConstraintLifecycleReq::SurfaceDestroy(
                         surface_id,
                     ));
+                state
+                    .ii_lifecycle
+                    .push(HostIdleInhibitLifecycleReq::SurfaceDestroy(surface_id));
             },
             _ => {},
         }
@@ -1815,6 +1832,65 @@ impl ServerDispatch<ServerTi, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerIiManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerIiManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerIiManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerIiManager,
+        request: server_ii_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ii_mgr::Request::CreateInhibitor { id, surface } => {
+                let surface_id = surface.id().protocol_id();
+                state
+                    .ii_lifecycle
+                    .push(HostIdleInhibitLifecycleReq::Create(surface_id));
+                data_init.init(id, surface_id);
+            },
+            server_ii_mgr::Request::Destroy => {
+                state
+                    .ii_lifecycle
+                    .push(HostIdleInhibitLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerIi, u32> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerIi,
+        request: server_ii::Request,
+        &surface_id: &u32,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_ii::Request::Destroy = request {
+            state
+                .ii_lifecycle
+                .push(HostIdleInhibitLifecycleReq::Destroy(surface_id));
+        }
+    }
+}
+
 impl GlobalDispatch<ServerWlDataDeviceManager, ()> for MockHostState {
     fn bind(
         _state: &mut Self,
@@ -2327,6 +2403,7 @@ impl ClientDndHarness {
         advertise_relative_pointer: bool,
         advertise_pointer_constraints: bool,
         advertise_text_input: bool,
+        advertise_idle_inhibit: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -2356,6 +2433,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerPcManager, _>(1, ()));
         let ti_global = advertise_text_input
             .then(|| dh.create_global::<MockHostState, ServerTiManager, _>(1, ()));
+        let ii_global = advertise_idle_inhibit
+            .then(|| dh.create_global::<MockHostState, ServerIiManager, _>(1, ()));
         match data_control_mode {
             HostDataControlMode::None => {},
             HostDataControlMode::ExtV1 => {
@@ -2387,6 +2466,7 @@ impl ClientDndHarness {
             rp_global,
             pc_global,
             ti_global,
+            ii_global,
             ..Default::default()
         };
 
@@ -2464,12 +2544,16 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         );
         (h, outputs)
     }
 
     fn new_with_data_control(mode: HostDataControlMode) -> Self {
-        Self::new_with_config(5, mode, None, false, None, false, None, false, false, false).0
+        Self::new_with_config(
+            5, mode, None, false, None, false, None, false, false, false, false,
+        )
+        .0
     }
 
     fn new_with_cursor_shape(version: Option<u32>) -> Self {
@@ -2481,6 +2565,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -2500,6 +2585,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2513,6 +2599,7 @@ impl ClientDndHarness {
             sizes,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -2532,6 +2619,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2545,6 +2633,7 @@ impl ClientDndHarness {
             None,
             false,
             version,
+            false,
             false,
             false,
             false,
@@ -2567,6 +2656,7 @@ impl ClientDndHarness {
             advertise_relative_pointer,
             false,
             false,
+            false,
         )
         .0
     }
@@ -2586,6 +2676,7 @@ impl ClientDndHarness {
             false,
             advertise_pointer_constraints,
             false,
+            false,
         )
         .0
     }
@@ -2602,8 +2693,44 @@ impl ClientDndHarness {
             false,
             false,
             advertise_text_input,
+            false,
         )
         .0
+    }
+
+    fn new_with_idle_inhibit(advertise_idle_inhibit: bool) -> Self {
+        Self::new_with_config(
+            5,
+            HostDataControlMode::None,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            advertise_idle_inhibit,
+        )
+        .0
+    }
+
+    fn publish_idle_inhibit_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerIiManager, _>(1, ());
+        self.host.ii_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_idle_inhibit_global(&mut self) {
+        if let Some(global) = self.host.ii_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
     }
 
     fn publish_text_input_global(&mut self) {

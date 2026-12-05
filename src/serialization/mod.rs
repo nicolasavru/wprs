@@ -131,6 +131,7 @@ pub enum Request {
     Activation(wayland::ActivationRequest),
     PointerConstraint(wayland::PointerConstraintRequest),
     TextInput(wayland::TextInputRequest),
+    IdleInhibit(wayland::IdleInhibitRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
     HeartbeatAck { seq: u64 },
@@ -249,6 +250,7 @@ impl Serializable for Request {
             | Self::Activation(_)
             | Self::PointerConstraint(_)
             | Self::TextInput(_)
+            | Self::IdleInhibit(_)
             | Self::ClientDisconnected(_)
             | Self::Capabilities(_) => OutboundPriority::Normal,
         }

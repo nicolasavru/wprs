@@ -59,6 +59,8 @@ use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
@@ -100,6 +102,7 @@ use tracing::Span;
 use crate::args;
 use crate::client::ActivationTokenData;
 use crate::client::HostDataControlDevice;
+use crate::client::HostIdleInhibitManager;
 use crate::client::HostPointer;
 use crate::client::HostPointerConstraintsManager;
 use crate::client::HostPointerGesturesManager;
@@ -1299,6 +1302,8 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpPo
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpRelativePointerManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpPointerConstraintsV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpTextInputManagerV3);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpIdleInhibitManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpIdleInhibitorV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelIconV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgActivationV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
@@ -1315,6 +1320,7 @@ impl ProvidesRegistryState for WprsClientState {
         HostRelativePointerManager,
         HostPointerConstraintsManager,
         HostTextInputManager,
+        HostIdleInhibitManager,
     ];
 }
 

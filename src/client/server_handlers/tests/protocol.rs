@@ -21,6 +21,7 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use super::ClientDndHarness;
 use super::HostXdgReq;
 use super::make_client_surface_state;
+use crate::client::WprsClientState;
 use crate::filtering;
 use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
@@ -3307,4 +3308,326 @@ fn test_wprsc_text_input_serial_translation_double_buffering_lock_and_teardown()
         h.host.ti_reqs,
         vec![HostTextInputReq::Disable, HostTextInputReq::Commit]
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_idle_inhibit_raii_ordering_dedup_pre_commit_and_session_lock() {
+    use super::HostIdleInhibitLifecycleReq;
+    use super::HostXdgReq;
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::IdleInhibitRequest;
+
+    let mut h = ClientDndHarness::new_with_idle_inhibit(true);
+    let surf_a = h.create_remote_surface(1, 1001);
+    let proto_a = surf_a.id().protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1001),
+    };
+    let cs_b = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1002),
+    };
+    let surf_c = h.create_remote_surface(2, 1003);
+    let proto_c = surf_c.id().protocol_id();
+    let cs_c = ClientSurface {
+        client: ClientId(2),
+        surface: WlSurfaceId(1003),
+    };
+    let surf_d = h.create_remote_surface(3, 1004);
+    let proto_d = surf_d.id().protocol_id();
+    let cs_d = ClientSurface {
+        client: ClientId(3),
+        surface: WlSurfaceId(1004),
+    };
+    h.host.ii_lifecycle.clear();
+    h.host.xdg_reqs.clear();
+
+    // 1. Immediate create (no `wl_surface.commit()`), routed through
+    //    `dispatch_ordered_request` (not immediate), duplicate `inhibit = true`
+    //    does NOT create a second proxy, and `inhibit = false` is idempotent.
+    assert!(
+        !WprsClientState::is_immediate_request(&RecvType::Object(Request::IdleInhibit(
+            IdleInhibitRequest {
+                surface: cs_a,
+                inhibit: true,
+            }
+        ))),
+        "Request::IdleInhibit must stay ordered with surface create/destroy."
+    );
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_a,
+            inhibit: true,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_a,
+            inhibit: true,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![HostIdleInhibitLifecycleReq::Create(proto_a)]
+    );
+    assert!(
+        !h.host.xdg_reqs.iter().any(
+            |req| matches!(req, HostXdgReq::SurfaceCommit { surface_id } if *surface_id == proto_a)
+        ),
+        "Creating a host idle inhibitor must not issue an unsolicited wl_surface.commit: {:?}",
+        h.host.xdg_reqs
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 1);
+
+    h.host.ii_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_a,
+            inhibit: false,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_a,
+            inhibit: false,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![HostIdleInhibitLifecycleReq::Destroy(proto_a)]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 0);
+
+    // 2. `inhibit = true` arriving BEFORE `Surface(Commit)` materializes as
+    //    soon as `Commit` creates the host `wl_surface`.
+    h.host.ii_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_b,
+            inhibit: true,
+        })));
+    h.sync();
+    assert!(h.host.ii_lifecycle.is_empty());
+    assert_eq!(h.client.active_idle_inhibitor_count(), 0);
+
+    let commit_b = make_client_surface_state(cs_b.client, cs_b.surface, None);
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: cs_b.client,
+            surface: cs_b.surface,
+            payload: SurfaceRequestPayload::Commit(commit_b),
+        })));
+    h.sync();
+    let proto_b = h
+        .client
+        .remote_display
+        .clients
+        .get(&cs_b.client)
+        .unwrap()
+        .surfaces
+        .get(&cs_b.surface)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![HostIdleInhibitLifecycleReq::Create(proto_b)]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 1);
+
+    // 3. `SessionLocked(true)` destroys all active host inhibitors; requests
+    //    while locked update desired state without touching host proxies;
+    //    `SessionLocked(false)` restores only surfaces still desired.
+    h.host.ii_lifecycle.clear();
+    h.client.set_session_locked(true);
+    h.sync();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![HostIdleInhibitLifecycleReq::Destroy(proto_b)]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 0);
+
+    h.host.ii_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_a,
+            inhibit: true,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_b,
+            inhibit: false,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_c,
+            inhibit: true,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_d,
+            inhibit: true,
+        })));
+    h.sync();
+    assert!(
+        h.host.ii_lifecycle.is_empty(),
+        "Host inhibitors must not be created while SessionLocked(true): {:?}",
+        h.host.ii_lifecycle
+    );
+
+    h.client.set_session_locked(false);
+    h.sync();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![
+            HostIdleInhibitLifecycleReq::Create(proto_a),
+            HostIdleInhibitLifecycleReq::Create(proto_c),
+            HostIdleInhibitLifecycleReq::Create(proto_d),
+        ]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 3);
+
+    // 4. `Surface(Destroyed)` (even without preceding `inhibit = false`)
+    //    destroys host `zwp_idle_inhibitor_v1` strictly BEFORE `wl_surface.destroy`.
+    h.host.ii_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: cs_a.client,
+            surface: cs_a.surface,
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![
+            HostIdleInhibitLifecycleReq::Destroy(proto_a),
+            HostIdleInhibitLifecycleReq::SurfaceDestroy(proto_a),
+        ]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 2);
+
+    // 5. `ClientDisconnected` destroys host `zwp_idle_inhibitor_v1` strictly
+    //    BEFORE `wl_surface.destroy`.
+    h.host.ii_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::ClientDisconnected(cs_c.client)));
+    h.sync();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![
+            HostIdleInhibitLifecycleReq::Destroy(proto_c),
+            HostIdleInhibitLifecycleReq::SurfaceDestroy(proto_c),
+        ]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 1);
+
+    // 6. `WprsClientState::drop` destroys remaining host `zwp_idle_inhibitor_v1`
+    //    strictly BEFORE BOTH `zwp_idle_inhibit_manager_v1.destroy` AND
+    //    `wl_surface.destroy`.
+    h.host.ii_lifecycle.clear();
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+
+    let inh_destroy_idx = host
+        .ii_lifecycle
+        .iter()
+        .position(|r| *r == HostIdleInhibitLifecycleReq::Destroy(proto_d))
+        .expect("zwp_idle_inhibitor_v1.destroy must be sent on drop");
+    let mgr_destroy_idx = host
+        .ii_lifecycle
+        .iter()
+        .position(|r| *r == HostIdleInhibitLifecycleReq::ManagerDestroy)
+        .expect("zwp_idle_inhibit_manager_v1.destroy must be sent on drop");
+    let surf_destroy_idx = host
+        .ii_lifecycle
+        .iter()
+        .position(|r| *r == HostIdleInhibitLifecycleReq::SurfaceDestroy(proto_d))
+        .expect("wl_surface.destroy must be sent on drop");
+    assert!(
+        inh_destroy_idx < mgr_destroy_idx,
+        "zwp_idle_inhibitor_v1.destroy must precede manager destroy: {:?}",
+        host.ii_lifecycle
+    );
+    assert!(
+        inh_destroy_idx < surf_destroy_idx,
+        "zwp_idle_inhibitor_v1.destroy must precede wl_surface.destroy: {:?}",
+        host.ii_lifecycle
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_idle_inhibit_missing_global_and_dynamic_global_lifecycle() {
+    use super::HostIdleInhibitLifecycleReq;
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::IdleInhibitRequest;
+
+    // 1. Missing global at startup is a clean no-op while remembering desired state.
+    let mut h = ClientDndHarness::new_with_idle_inhibit(false);
+    let surf_a = h.create_remote_surface(1, 1010);
+    let proto_a = surf_a.id().protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1010),
+    };
+    h.client
+        .handle_request(RecvType::Object(Request::IdleInhibit(IdleInhibitRequest {
+            surface: cs_a,
+            inhibit: true,
+        })));
+    h.sync();
+    assert!(h.host.ii_lifecycle.is_empty());
+    assert_eq!(h.client.active_idle_inhibitor_count(), 0);
+
+    // 2. Dynamic global advertisement binds v1 and immediately materializes
+    //    inhibitors for already-inhibited surfaces.
+    h.publish_idle_inhibit_global();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![HostIdleInhibitLifecycleReq::Create(proto_a)]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 1);
+
+    // 3. Dynamic global removal destroys host inhibitors strictly BEFORE
+    //    destroying the manager global while preserving desired state.
+    h.host.ii_lifecycle.clear();
+    h.remove_idle_inhibit_global();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![
+            HostIdleInhibitLifecycleReq::Destroy(proto_a),
+            HostIdleInhibitLifecycleReq::ManagerDestroy,
+        ]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 0);
+
+    // 4. Re-advertising while SessionLocked(true) binds the manager without
+    //    materializing inhibitors until unlock.
+    h.host.ii_lifecycle.clear();
+    h.client.set_session_locked(true);
+    h.publish_idle_inhibit_global();
+    assert!(
+        h.host.ii_lifecycle.is_empty(),
+        "Dynamic global add while locked must not create host inhibitors: {:?}",
+        h.host.ii_lifecycle
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 0);
+
+    h.client.set_session_locked(false);
+    h.sync();
+    assert_eq!(
+        h.host.ii_lifecycle,
+        vec![HostIdleInhibitLifecycleReq::Create(proto_a)]
+    );
+    assert_eq!(h.client.active_idle_inhibitor_count(), 1);
 }

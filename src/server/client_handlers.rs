@@ -2374,6 +2374,7 @@ impl WprsServerState {
             self.send_cursor_status(&cursor_status);
         }
         self.resync_pointer_constraints();
+        self.resync_idle_inhibitors();
 
         Ok(())
     }
