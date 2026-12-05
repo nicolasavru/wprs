@@ -289,6 +289,7 @@ impl WprsClientState {
         self.decode_pipeline
             .drop_video_decoder(client_id, surface_id)
             .log_and_ignore(loc!());
+        self.cancel_pointer_gestures_for_surface(client_id, surface_id);
         self.input.clear_cursor_for_surface(client_id, surface_id);
         self.object_bimap.remove_by_left(&(client_id, surface_id));
         if let Some(client) = self.remote_display.clients.get_mut(&client_id) {

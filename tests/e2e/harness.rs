@@ -428,6 +428,8 @@ impl E2eHarness {
                         || h.server.state().host_toplevel_icon_sizes().is_some())
                     && client.state.capabilities.get(Duration::ZERO).is_some()
                     && h.host.client_has_bound_seat_devices(host_client)
+                    && (!h.host.advertises_pointer_gestures()
+                        || h.host.client_has_bound_pointer_gestures(host_client))
             },
         );
         if focus_host_data_device {
@@ -527,7 +529,17 @@ impl E2eHarness {
     }
 
     pub fn disconnect_client(&mut self) {
-        self.client = None;
+        if let Some(WprscNode {
+            state,
+            event_loop,
+            conn,
+        }) = self.client.take()
+        {
+            drop(state);
+            drop(event_loop);
+            let _ = conn.flush();
+            drop(conn);
+        }
         self.host_client = None;
     }
 

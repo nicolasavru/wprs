@@ -46,6 +46,13 @@ use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_hold_v1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 
 use super::*;
 use crate::serialization::JpegSubsamp;
@@ -77,6 +84,55 @@ enum KbdWireEvent {
     },
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum GestureWireEvent {
+    SwipeBegin {
+        serial: u32,
+        time: u32,
+        surface_id: u32,
+        fingers: u32,
+    },
+    SwipeUpdate {
+        time: u32,
+        dx: f64,
+        dy: f64,
+    },
+    SwipeEnd {
+        serial: u32,
+        time: u32,
+        cancelled: i32,
+    },
+    PinchBegin {
+        serial: u32,
+        time: u32,
+        surface_id: u32,
+        fingers: u32,
+    },
+    PinchUpdate {
+        time: u32,
+        dx: f64,
+        dy: f64,
+        scale: f64,
+        rotation: f64,
+    },
+    PinchEnd {
+        serial: u32,
+        time: u32,
+        cancelled: i32,
+    },
+    HoldBegin {
+        serial: u32,
+        time: u32,
+        surface_id: u32,
+        fingers: u32,
+    },
+    HoldEnd {
+        serial: u32,
+        time: u32,
+        cancelled: i32,
+    },
+}
+
 #[derive(Default)]
 struct TestWaylandApp {
     compositor: Option<WlCompositor>,
@@ -85,10 +141,12 @@ struct TestWaylandApp {
     pointer: Option<ClientWlPointer>,
     cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
+    pointer_gestures: Option<ZwpPointerGesturesV1>,
     kbd_events: Vec<KbdWireEvent>,
     pointer_enter_serials: Vec<u32>,
     pointer_leaves: Vec<u32>,
     pointer_button_releases: Vec<u32>,
+    gesture_events: Vec<GestureWireEvent>,
     fractional_scales: HashMap<u32, Vec<u32>>,
 }
 
@@ -129,6 +187,14 @@ impl ClientDispatch<WlRegistry, ()> for TestWaylandApp {
                             qh,
                             (),
                         ));
+                },
+                "zwp_pointer_gestures_v1" => {
+                    state.pointer_gestures = Some(registry.bind::<ZwpPointerGesturesV1, _, _>(
+                        name,
+                        version.min(3),
+                        qh,
+                        (),
+                    ));
                 },
                 _ => {},
             }
@@ -339,6 +405,155 @@ impl ClientDispatch<WpFractionalScaleV1, u32> for TestWaylandApp {
                 .entry(*surface_pid)
                 .or_default()
                 .push(scale);
+        }
+    }
+}
+
+impl ClientDispatch<ZwpPointerGesturesV1, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpPointerGesturesV1,
+        _event: <ZwpPointerGesturesV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ZwpPointerGestureSwipeV1, ()> for TestWaylandApp {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpPointerGestureSwipeV1,
+        event: zwp_pointer_gesture_swipe_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_pointer_gesture_swipe_v1::Event::Begin {
+                serial,
+                time,
+                surface,
+                fingers,
+            } => {
+                state.gesture_events.push(GestureWireEvent::SwipeBegin {
+                    serial,
+                    time,
+                    surface_id: surface.id().protocol_id(),
+                    fingers,
+                });
+            },
+            zwp_pointer_gesture_swipe_v1::Event::Update { time, dx, dy } => {
+                state
+                    .gesture_events
+                    .push(GestureWireEvent::SwipeUpdate { time, dx, dy });
+            },
+            zwp_pointer_gesture_swipe_v1::Event::End {
+                serial,
+                time,
+                cancelled,
+            } => {
+                state.gesture_events.push(GestureWireEvent::SwipeEnd {
+                    serial,
+                    time,
+                    cancelled,
+                });
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ClientDispatch<ZwpPointerGesturePinchV1, ()> for TestWaylandApp {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpPointerGesturePinchV1,
+        event: zwp_pointer_gesture_pinch_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_pointer_gesture_pinch_v1::Event::Begin {
+                serial,
+                time,
+                surface,
+                fingers,
+            } => {
+                state.gesture_events.push(GestureWireEvent::PinchBegin {
+                    serial,
+                    time,
+                    surface_id: surface.id().protocol_id(),
+                    fingers,
+                });
+            },
+            zwp_pointer_gesture_pinch_v1::Event::Update {
+                time,
+                dx,
+                dy,
+                scale,
+                rotation,
+            } => {
+                state.gesture_events.push(GestureWireEvent::PinchUpdate {
+                    time,
+                    dx,
+                    dy,
+                    scale,
+                    rotation,
+                });
+            },
+            zwp_pointer_gesture_pinch_v1::Event::End {
+                serial,
+                time,
+                cancelled,
+            } => {
+                state.gesture_events.push(GestureWireEvent::PinchEnd {
+                    serial,
+                    time,
+                    cancelled,
+                });
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ClientDispatch<ZwpPointerGestureHoldV1, ()> for TestWaylandApp {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpPointerGestureHoldV1,
+        event: zwp_pointer_gesture_hold_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_pointer_gesture_hold_v1::Event::Begin {
+                serial,
+                time,
+                surface,
+                fingers,
+            } => {
+                state.gesture_events.push(GestureWireEvent::HoldBegin {
+                    serial,
+                    time,
+                    surface_id: surface.id().protocol_id(),
+                    fingers,
+                });
+            },
+            zwp_pointer_gesture_hold_v1::Event::End {
+                serial,
+                time,
+                cancelled,
+            } => {
+                state.gesture_events.push(GestureWireEvent::HoldEnd {
+                    serial,
+                    time,
+                    cancelled,
+                });
+            },
+            _ => {},
         }
     }
 }
@@ -1432,5 +1647,416 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
     );
 
     shape_device.destroy();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+    use crate::serialization::wayland::PointerGestureEvent;
+    use crate::serialization::wayland::PointerGestureEventKind;
+
+    let mut serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let (conn1, _rx1) = serializer.connect_test_client();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    );
+    state.seat.add_pointer();
+    state.handle_event(conn1, RecvType::Connected);
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock,
+            Arc::new(ClientState::new(state.serializer.writer())),
+        )
+        .unwrap();
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<TestWaylandApp> = conn.new_event_queue();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut app = TestWaylandApp::default();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let mgr = app
+        .pointer_gestures
+        .clone()
+        .expect("wprsd must advertise zwp_pointer_gestures_v1");
+    assert_eq!(mgr.version(), 3);
+    let ptr = app.pointer.clone().expect("app must receive wl_pointer");
+    let swipe = mgr.get_swipe_gesture(&ptr, &qh, ());
+    let pinch = mgr.get_pinch_gesture(&ptr, &qh, ());
+    let hold = mgr.get_hold_gesture(&ptr, &qh, ());
+
+    let surf_a = app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    surf_a.commit();
+    let surf_b = app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    surf_b.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    let wid_a = server_surface_id(&state, &surf_a);
+    let wid_b = server_surface_id(&state, &surf_b);
+    let pid_a = surf_a.id().protocol_id();
+    let pid_b = surf_b.id().protocol_id();
+
+    // 1. Swipe begin without prior `wl_pointer.enter` ensures focus on `surf_a`,
+    //    registers host serials in `SerialMap`, preserves timestamps, and
+    //    rejects non-finite updates.
+    for ev in [
+        PointerGestureEvent {
+            surface_id: wid_a,
+            time: 1_000,
+            kind: PointerGestureEventKind::SwipeBegin {
+                serial: 500,
+                fingers: 3,
+            },
+        },
+        PointerGestureEvent {
+            surface_id: wid_a,
+            time: 1_005,
+            kind: PointerGestureEventKind::SwipeUpdate {
+                dx: f64::NAN,
+                dy: 1.0,
+            },
+        },
+        PointerGestureEvent {
+            surface_id: wid_a,
+            time: 1_010,
+            kind: PointerGestureEventKind::SwipeUpdate {
+                dx: 12.25,
+                dy: -6.5,
+            },
+        },
+        PointerGestureEvent {
+            surface_id: wid_a,
+            time: 1_020,
+            kind: PointerGestureEventKind::SwipeEnd {
+                serial: Some(501),
+                cancelled: false,
+            },
+        },
+        // Orphan update and end after end must be dropped.
+        PointerGestureEvent {
+            surface_id: wid_a,
+            time: 1_030,
+            kind: PointerGestureEventKind::SwipeUpdate { dx: 1.0, dy: 2.0 },
+        },
+        PointerGestureEvent {
+            surface_id: wid_a,
+            time: 1_040,
+            kind: PointerGestureEventKind::SwipeEnd {
+                serial: Some(502),
+                cancelled: false,
+            },
+        },
+    ] {
+        state.handle_event(conn1, RecvType::Object(Event::PointerGesture(ev)));
+    }
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(app.pointer_enter_serials.len(), 1);
+    assert_eq!(app.gesture_events.len(), 3);
+    let swipe_begin_serial = match &app.gesture_events[0] {
+        GestureWireEvent::SwipeBegin {
+            serial,
+            time: 1_000,
+            surface_id,
+            fingers: 3,
+        } if *surface_id == pid_a => *serial,
+        other => panic!("unexpected SwipeBegin: {other:?}"),
+    };
+    assert_eq!(
+        app.gesture_events[1],
+        GestureWireEvent::SwipeUpdate {
+            time: 1_010,
+            dx: 12.25,
+            dy: -6.5,
+        }
+    );
+    let swipe_end_serial = match &app.gesture_events[2] {
+        GestureWireEvent::SwipeEnd {
+            serial,
+            time: 1_020,
+            cancelled: 0,
+        } => *serial,
+        other => panic!("unexpected SwipeEnd: {other:?}"),
+    };
+    assert_eq!(
+        state
+            .active_session()
+            .unwrap()
+            .serial_map
+            .get(swipe_begin_serial.into()),
+        Some(500),
+    );
+    assert_eq!(
+        state
+            .active_session()
+            .unwrap()
+            .serial_map
+            .get(swipe_end_serial.into()),
+        Some(501),
+    );
+    app.gesture_events.clear();
+
+    // 2. Pinch + Hold roundtrip and mutual exclusion (HoldBegin cancels an
+    //    active Pinch with `cancelled = 1`).
+    for ev in [
+        PointerGestureEvent {
+            surface_id: wid_a,
+            time: 2_000,
+            kind: PointerGestureEventKind::PinchBegin {
+                serial: 600,
+                fingers: 2,
+            },
+        },
+        PointerGestureEvent {
+            surface_id: wid_a,
+            time: 2_010,
+            kind: PointerGestureEventKind::PinchUpdate {
+                dx: 2.0,
+                dy: -3.0,
+                scale: 1.75,
+                rotation: -12.5,
+            },
+        },
+        PointerGestureEvent {
+            surface_id: wid_a,
+            time: 2_020,
+            kind: PointerGestureEventKind::HoldBegin {
+                serial: 601,
+                fingers: 3,
+            },
+        },
+        PointerGestureEvent {
+            surface_id: wid_a,
+            time: 2_050,
+            kind: PointerGestureEventKind::HoldEnd {
+                serial: None,
+                cancelled: true,
+            },
+        },
+    ] {
+        state.handle_event(conn1, RecvType::Object(Event::PointerGesture(ev)));
+    }
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(app.gesture_events.len(), 5);
+    assert!(matches!(
+        app.gesture_events[0],
+        GestureWireEvent::PinchBegin {
+            time: 2_000,
+            surface_id,
+            fingers: 2,
+            ..
+        } if surface_id == pid_a
+    ));
+    assert_eq!(
+        app.gesture_events[1],
+        GestureWireEvent::PinchUpdate {
+            time: 2_010,
+            dx: 2.0,
+            dy: -3.0,
+            scale: 1.75,
+            rotation: -12.5,
+        }
+    );
+    assert!(matches!(
+        app.gesture_events[2],
+        GestureWireEvent::PinchEnd {
+            time: 2_010,
+            cancelled: 1,
+            ..
+        }
+    ));
+    assert!(matches!(
+        app.gesture_events[3],
+        GestureWireEvent::HoldBegin {
+            time: 2_020,
+            surface_id,
+            fingers: 3,
+            ..
+        } if surface_id == pid_a
+    ));
+    let synthetic_hold_end_serial = match &app.gesture_events[4] {
+        GestureWireEvent::HoldEnd {
+            serial,
+            time: 2_050,
+            cancelled: 1,
+        } => *serial,
+        other => panic!("unexpected HoldEnd: {other:?}"),
+    };
+    assert_eq!(
+        state
+            .active_session()
+            .unwrap()
+            .serial_map
+            .get(synthetic_hold_end_serial.into()),
+        None,
+        "synthetic gesture end with serial: None must not pollute SerialMap",
+    );
+    app.gesture_events.clear();
+
+    // 3. `SessionLocked(true)` cancels active gesture once and drops new begins.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerGesture(PointerGestureEvent {
+            surface_id: wid_a,
+            time: 3_000,
+            kind: PointerGestureEventKind::SwipeBegin {
+                serial: 700,
+                fingers: 3,
+            },
+        })),
+    );
+    state.handle_event(conn1, RecvType::Object(Event::SessionLocked(true)));
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerGesture(PointerGestureEvent {
+            surface_id: wid_a,
+            time: 3_010,
+            kind: PointerGestureEventKind::PinchBegin {
+                serial: 701,
+                fingers: 2,
+            },
+        })),
+    );
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(app.gesture_events.len(), 2);
+    assert!(matches!(
+        app.gesture_events[1],
+        GestureWireEvent::SwipeEnd {
+            time: 3_000,
+            cancelled: 1,
+            ..
+        }
+    ));
+    app.gesture_events.clear();
+
+    state.handle_event(conn1, RecvType::Object(Event::SessionLocked(false)));
+
+    // 4. `PointerEventKind::Leave` cancels active gesture with ZERO duplicate `end`.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerGesture(PointerGestureEvent {
+            surface_id: wid_a,
+            time: 4_000,
+            kind: PointerGestureEventKind::PinchBegin {
+                serial: 800,
+                fingers: 2,
+            },
+        })),
+    );
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: wid_a,
+            position: (0.0, 0.0).into(),
+            kind: PointerEventKind::Leave { serial: 801 },
+        }])),
+    );
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(app.gesture_events.len(), 2);
+    assert!(matches!(
+        app.gesture_events[1],
+        GestureWireEvent::PinchEnd {
+            time: 4_000,
+            cancelled: 1,
+            ..
+        }
+    ));
+    app.gesture_events.clear();
+
+    // 5. Destroying the target `wl_surface` mid-gesture cancels cleanly with
+    //    ZERO duplicate `end` when a trailing wire `SwipeEnd` arrives.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerGesture(PointerGestureEvent {
+            surface_id: wid_a,
+            time: 5_000,
+            kind: PointerGestureEventKind::SwipeBegin {
+                serial: 900,
+                fingers: 3,
+            },
+        })),
+    );
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    app.gesture_events.clear();
+
+    surf_a.destroy();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerGesture(PointerGestureEvent {
+            surface_id: wid_a,
+            time: 5_000,
+            kind: PointerGestureEventKind::SwipeEnd {
+                serial: None,
+                cancelled: true,
+            },
+        })),
+    );
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(app.gesture_events.len(), 1);
+    assert!(matches!(
+        app.gesture_events[0],
+        GestureWireEvent::SwipeEnd {
+            time: 5_000,
+            cancelled: 1,
+            ..
+        }
+    ));
+    app.gesture_events.clear();
+
+    // 6. `RecvType::Disconnected` mid-gesture on `surf_b` cancels cleanly with
+    //    ZERO duplicate `end`.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerGesture(PointerGestureEvent {
+            surface_id: wid_b,
+            time: 6_000,
+            kind: PointerGestureEventKind::HoldBegin {
+                serial: 950,
+                fingers: 3,
+            },
+        })),
+    );
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert!(matches!(
+        app.gesture_events.as_slice(),
+        [GestureWireEvent::HoldBegin {
+            time: 6_000,
+            surface_id,
+            fingers: 3,
+            ..
+        }] if *surface_id == pid_b
+    ));
+    app.gesture_events.clear();
+
+    state.handle_event(conn1, RecvType::Disconnected);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert_eq!(app.gesture_events.len(), 1);
+    assert!(matches!(
+        app.gesture_events[0],
+        GestureWireEvent::HoldEnd {
+            time: 6_000,
+            cancelled: 1,
+            ..
+        }
+    ));
+
+    swipe.destroy();
+    pinch.destroy();
+    hold.destroy();
+    mgr.release();
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
 }

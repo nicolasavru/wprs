@@ -43,6 +43,7 @@ use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
+use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
@@ -69,6 +70,7 @@ use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferMetadata;
+use crate::serialization::wayland::PointerGestureKind;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
@@ -645,6 +647,16 @@ pub(crate) struct RemovedSessionSurface {
     pub(crate) held_frame_callbacks: Option<HeldFrameCallbacks>,
 }
 
+/// Active forwarded `zwp_pointer_gestures_v1` gesture tracked by `wprsd` so
+/// session lock, client disconnect, pointer leave, or target surface
+/// destruction can synthesize a cancelled `end` event.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct ActivePointerGesture {
+    pub(crate) kind: PointerGestureKind,
+    pub(crate) surface_id: WlSurfaceId,
+    pub(crate) last_time: u32,
+}
+
 /// Per-connection state for the currently active `wprsc` client session.
 ///
 /// Created on `RecvType::Connected` and dropped atomically on disconnect so no
@@ -666,6 +678,7 @@ pub(crate) struct ClientSession {
     /// Host `wl_pointer.enter` serial for the currently focused pointer
     /// surface in this session, forwarded on `CursorImage` updates.
     pub(crate) last_pointer_enter_serial: Option<u32>,
+    pub(crate) active_pointer_gesture: Option<ActivePointerGesture>,
     pub(crate) serial_map: SerialMap,
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
@@ -699,6 +712,7 @@ impl ClientSession {
             heartbeat: ServerHeartbeatState::new(constants::STALL_TIMEOUT, connected_at),
             last_pointer_pos: None,
             last_pointer_enter_serial: None,
+            active_pointer_gesture: None,
             serial_map: SerialMap::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
@@ -1062,7 +1076,7 @@ fn release_freed_heap_memory() {
 }
 
 fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface) {
-    let was_deferred = compositor::with_states(surface, |surface_data| {
+    let (was_deferred, surface_id) = compositor::with_states(surface, |surface_data| {
         let surface_state = &surface_data
             .data_map
             .get::<LockedSurfaceState>()
@@ -1092,11 +1106,12 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
         ) {
             state.cursor_status = None;
         }
-        was_deferred
+        (was_deferred, surface_state.id)
     });
     if was_deferred {
         state.flush_ready_deferred_sync_ancestors();
     }
+    state.cancel_active_pointer_gesture_for_surface(surface_id);
     state.on_dnd_surface_destroyed(surface);
 }
 
@@ -1162,6 +1177,7 @@ pub struct WprsServerState {
     pub viewporter_state: ViewporterState,
     pub content_type_state: ContentTypeState,
     pub cursor_shape_manager_state: CursorShapeManagerState,
+    pub pointer_gestures_state: PointerGesturesState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
@@ -1295,6 +1311,7 @@ impl WprsServerState {
             viewporter_state: ViewporterState::new::<Self>(&dh),
             content_type_state: ContentTypeState::new::<Self>(&dh),
             cursor_shape_manager_state: CursorShapeManagerState::new::<Self>(&dh),
+            pointer_gestures_state: PointerGesturesState::new::<Self>(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
             toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),

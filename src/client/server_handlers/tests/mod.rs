@@ -45,6 +45,14 @@ use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_curs
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1 as ServerCursorShapeDevice;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as server_cursor_shape_mgr;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 as ServerCursorShapeManager;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_hold_v1 as server_pg_hold;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1 as ServerPgHold;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_pinch_v1 as server_pg_pinch;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1 as ServerPgPinch;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_swipe_v1 as server_pg_swipe;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1 as ServerPgSwipe;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1 as server_pg_mgr;
+use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1::ZwpPointerGesturesV1 as ServerPgManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1 as server_primary_mgr;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ServerPrimaryManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1 as server_primary_device;
@@ -92,6 +100,7 @@ use smithay::reexports::wayland_server::WEnum as ServerWEnum;
 use smithay::reexports::wayland_server::backend::ClientData;
 use smithay::reexports::wayland_server::backend::ClientId as ServerClientId;
 use smithay::reexports::wayland_server::backend::DisconnectReason;
+use smithay::reexports::wayland_server::backend::GlobalId as ServerGlobalId;
 use smithay::reexports::wayland_server::protocol::wl_buffer as server_wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer as ServerWlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback as ServerWlCallback;
@@ -283,6 +292,18 @@ struct MockActivationTokenCommit {
     app_id: Option<String>,
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostPointerLifecycleReq {
+    SwipeCreate,
+    SwipeDestroy,
+    PinchCreate,
+    PinchDestroy,
+    HoldCreate,
+    HoldDestroy,
+    ManagerRelease,
+    PointerRelease,
+}
+
 #[derive(Default)]
 struct MockHostState {
     client: Option<ServerClient>,
@@ -292,6 +313,11 @@ struct MockHostState {
     keyboard: Option<ServerWlKeyboard>,
     pointer: Option<ServerWlPointer>,
     pointer_released: usize,
+    pg_global: Option<ServerGlobalId>,
+    pg_swipes: Vec<ServerPgSwipe>,
+    pg_pinches: Vec<ServerPgPinch>,
+    pg_holds: Vec<ServerPgHold>,
+    pg_lifecycle: Vec<HostPointerLifecycleReq>,
     cursor_set_has_surface: Vec<bool>,
     cursor_shape_device_created: usize,
     cursor_shape_device_destroyed: usize,
@@ -1214,8 +1240,115 @@ impl ServerDispatch<ServerWlPointer, ()> for MockHostState {
             },
             server_pointer::Request::Release => {
                 state.pointer_released += 1;
+                state
+                    .pg_lifecycle
+                    .push(HostPointerLifecycleReq::PointerRelease);
             },
             _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<ServerPgManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerPgManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerPgManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerPgManager,
+        request: server_pg_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_pg_mgr::Request::GetSwipeGesture { id, .. } => {
+                state
+                    .pg_lifecycle
+                    .push(HostPointerLifecycleReq::SwipeCreate);
+                state.pg_swipes.push(data_init.init(id, ()));
+            },
+            server_pg_mgr::Request::GetPinchGesture { id, .. } => {
+                state
+                    .pg_lifecycle
+                    .push(HostPointerLifecycleReq::PinchCreate);
+                state.pg_pinches.push(data_init.init(id, ()));
+            },
+            server_pg_mgr::Request::GetHoldGesture { id, .. } => {
+                state.pg_lifecycle.push(HostPointerLifecycleReq::HoldCreate);
+                state.pg_holds.push(data_init.init(id, ()));
+            },
+            server_pg_mgr::Request::Release => {
+                state
+                    .pg_lifecycle
+                    .push(HostPointerLifecycleReq::ManagerRelease);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerPgSwipe, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerPgSwipe,
+        request: server_pg_swipe::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, server_pg_swipe::Request::Destroy) {
+            state
+                .pg_lifecycle
+                .push(HostPointerLifecycleReq::SwipeDestroy);
+        }
+    }
+}
+
+impl ServerDispatch<ServerPgPinch, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerPgPinch,
+        request: server_pg_pinch::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, server_pg_pinch::Request::Destroy) {
+            state
+                .pg_lifecycle
+                .push(HostPointerLifecycleReq::PinchDestroy);
+        }
+    }
+}
+
+impl ServerDispatch<ServerPgHold, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerPgHold,
+        request: server_pg_hold::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, server_pg_hold::Request::Destroy) {
+            state
+                .pg_lifecycle
+                .push(HostPointerLifecycleReq::HoldDestroy);
         }
     }
 }
@@ -1727,6 +1860,7 @@ impl ClientDndHarness {
         advertise_single_pixel: bool,
         toplevel_icon_sizes: Option<Vec<i32>>,
         advertise_xdg_activation: bool,
+        pointer_gestures_version: Option<u32>,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -1748,6 +1882,8 @@ impl ClientDndHarness {
         if advertise_xdg_activation {
             dh.create_global::<MockHostState, ServerXdgActivation, _>(1, ());
         }
+        let pg_global = pointer_gestures_version
+            .map(|version| dh.create_global::<MockHostState, ServerPgManager, _>(version, ()));
         match data_control_mode {
             HostDataControlMode::None => {},
             HostDataControlMode::ExtV1 => {
@@ -1774,6 +1910,7 @@ impl ClientDndHarness {
             .unwrap();
         let mut host = MockHostState {
             client: Some(server_client),
+            pg_global,
             ..Default::default()
         };
 
@@ -1847,16 +1984,26 @@ impl ClientDndHarness {
             false,
             None,
             false,
+            None,
         );
         (h, outputs)
     }
 
     fn new_with_data_control(mode: HostDataControlMode) -> Self {
-        Self::new_with_config(5, mode, None, false, None, false).0
+        Self::new_with_config(5, mode, None, false, None, false, None).0
     }
 
     fn new_with_cursor_shape(version: Option<u32>) -> Self {
-        Self::new_with_config(5, HostDataControlMode::None, version, false, None, false).0
+        Self::new_with_config(
+            5,
+            HostDataControlMode::None,
+            version,
+            false,
+            None,
+            false,
+            None,
+        )
+        .0
     }
 
     fn new_with_single_pixel(advertise_single_pixel: bool) -> Self {
@@ -1867,13 +2014,21 @@ impl ClientDndHarness {
             advertise_single_pixel,
             None,
             false,
+            None,
         )
         .0
     }
 
     fn new_with_toplevel_icon(sizes: Option<Vec<i32>>) -> (Self, Option<Vec<u32>>) {
-        let (h, _, initial_sizes) =
-            Self::new_with_config(5, HostDataControlMode::None, None, false, sizes, false);
+        let (h, _, initial_sizes) = Self::new_with_config(
+            5,
+            HostDataControlMode::None,
+            None,
+            false,
+            sizes,
+            false,
+            None,
+        );
         (h, initial_sizes)
     }
 
@@ -1885,8 +2040,40 @@ impl ClientDndHarness {
             false,
             None,
             advertise_xdg_activation,
+            None,
         )
         .0
+    }
+
+    fn new_with_pointer_gestures(version: Option<u32>) -> Self {
+        Self::new_with_config(
+            5,
+            HostDataControlMode::None,
+            Some(2),
+            false,
+            None,
+            false,
+            version,
+        )
+        .0
+    }
+
+    fn publish_pointer_gestures_global(&mut self, version: u32) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerPgManager, _>(version, ());
+        self.host.pg_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_pointer_gestures_global(&mut self) {
+        if let Some(global) = self.host.pg_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
     }
 
     fn new() -> Self {

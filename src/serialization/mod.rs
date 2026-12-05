@@ -138,6 +138,7 @@ pub enum Request {
 pub enum Event {
     Output(wayland::OutputEvent),
     PointerFrame(Vec<wayland::PointerEvent>),
+    PointerGesture(wayland::PointerGestureEvent),
     KeyboardEvent(wayland::KeyboardEvent),
     Toplevel(xdg_shell::ToplevelEvent),
     Popup(xdg_shell::PopupEvent),
@@ -258,6 +259,7 @@ impl Serializable for Event {
             // eligible to preempt mid-`RawBuffer` at tile boundaries).
             Self::Output(_)
             | Self::PointerFrame(_)
+            | Self::PointerGesture(_)
             | Self::KeyboardEvent(_)
             | Self::Toplevel(_)
             | Self::Popup(_)

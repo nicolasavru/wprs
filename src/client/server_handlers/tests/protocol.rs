@@ -1464,3 +1464,412 @@ fn test_wprsc_xdg_activation_create_activate_lock_drop_and_missing_global_wire()
     assert_eq!(h_missing.host.activation_tokens_created, 0);
     assert!(h_missing.host.activation_activates.is_empty());
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_pointer_gestures_version_gating_dynamic_global_and_raii_order() {
+    use super::HostPointerLifecycleReq;
+    use crate::serialization::wayland::PointerGestureEvent;
+    use crate::serialization::wayland::PointerGestureEventKind;
+
+    // 1. Version gating across v1, v2, and v3:
+    //    - v1: swipe + pinch, no hold, no manager `release()` on drop.
+    //    - v2: swipe + pinch, no hold, manager `release()` on drop.
+    //    - v3: swipe + pinch + hold, manager `release()` on drop.
+    for version in [1u32, 2u32, 3u32] {
+        let mut h = ClientDndHarness::new_with_pointer_gestures(Some(version));
+        let expected_create = if version >= 3 {
+            vec![
+                HostPointerLifecycleReq::SwipeCreate,
+                HostPointerLifecycleReq::PinchCreate,
+                HostPointerLifecycleReq::HoldCreate,
+            ]
+        } else {
+            vec![
+                HostPointerLifecycleReq::SwipeCreate,
+                HostPointerLifecycleReq::PinchCreate,
+            ]
+        };
+        assert_eq!(h.host.pg_lifecycle, expected_create);
+        h.host.pg_lifecycle.clear();
+
+        let ClientDndHarness {
+            mut display,
+            mut host,
+            conn,
+            client,
+            ..
+        } = h;
+        drop(client);
+        let _ = conn.flush();
+        display.dispatch_clients(&mut host).unwrap();
+        display.flush_clients().unwrap();
+
+        let has_release = host
+            .pg_lifecycle
+            .contains(&HostPointerLifecycleReq::ManagerRelease);
+        assert_eq!(has_release, version >= 2);
+        let pointer_release_idx = host
+            .pg_lifecycle
+            .iter()
+            .position(|r| *r == HostPointerLifecycleReq::PointerRelease)
+            .expect("wl_pointer.release must be sent on drop");
+        for destroy_req in [
+            HostPointerLifecycleReq::SwipeDestroy,
+            HostPointerLifecycleReq::PinchDestroy,
+        ] {
+            let idx = host
+                .pg_lifecycle
+                .iter()
+                .position(|r| *r == destroy_req)
+                .expect("gesture proxy must be destroyed on drop");
+            assert!(
+                idx < pointer_release_idx,
+                "v{version}: {destroy_req:?} must precede wl_pointer.release: {:?}",
+                host.pg_lifecycle,
+            );
+        }
+        if version >= 3 {
+            let hold_idx = host
+                .pg_lifecycle
+                .iter()
+                .position(|r| *r == HostPointerLifecycleReq::HoldDestroy)
+                .expect("v3 hold gesture proxy must be destroyed on drop");
+            assert!(hold_idx < pointer_release_idx);
+        } else {
+            assert!(
+                !host
+                    .pg_lifecycle
+                    .contains(&HostPointerLifecycleReq::HoldDestroy)
+            );
+        }
+    }
+
+    // 2. Pointer-before-global ordering: host omits global initially (no-op),
+    //    then publishes v3 dynamically after `wl_pointer` already exists.
+    let mut h = ClientDndHarness::new_with_pointer_gestures(None);
+    assert!(h.host.pg_lifecycle.is_empty());
+    let host_surf = h.create_remote_surface(1, 900);
+
+    h.publish_pointer_gestures_global(3);
+    assert_eq!(
+        h.host.pg_lifecycle,
+        vec![
+            HostPointerLifecycleReq::SwipeCreate,
+            HostPointerLifecycleReq::PinchCreate,
+            HostPointerLifecycleReq::HoldCreate,
+        ]
+    );
+
+    let hold = h.host.pg_holds.last().unwrap().clone();
+    hold.begin(11, 500, &host_surf, 3);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerGesture(PointerGestureEvent {
+            surface_id: WlSurfaceId(900),
+            time: 500,
+            kind: PointerGestureEventKind::HoldBegin {
+                serial: 11,
+                fingers: 3,
+            },
+        })]
+    );
+
+    // Removing the global mid-gesture synthesizes a cancelled `end`, destroys
+    // gesture proxies, and releases the v3 manager.
+    h.host.pg_lifecycle.clear();
+    h.remove_pointer_gestures_global();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerGesture(PointerGestureEvent {
+            surface_id: WlSurfaceId(900),
+            time: 500,
+            kind: PointerGestureEventKind::HoldEnd {
+                serial: None,
+                cancelled: true,
+            },
+        })]
+    );
+    assert_eq!(
+        h.host.pg_lifecycle,
+        vec![
+            HostPointerLifecycleReq::SwipeDestroy,
+            HostPointerLifecycleReq::PinchDestroy,
+            HostPointerLifecycleReq::HoldDestroy,
+            HostPointerLifecycleReq::ManagerRelease,
+        ]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_pointer_gestures_lifecycle_lock_stall_destroy_and_pointer_churn() {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use smithay::reexports::wayland_server::protocol::wl_seat as server_seat;
+
+    use super::HostPointerLifecycleReq;
+    use crate::client::HeartbeatTickAction;
+    use crate::constants;
+    use crate::serialization::wayland::PointerGestureEvent;
+    use crate::serialization::wayland::PointerGestureEventKind;
+
+    let mut h = ClientDndHarness::new_with_pointer_gestures(Some(3));
+    let client_id = ClientId(1);
+    let sid = WlSurfaceId(910);
+    let host_surf = h.create_remote_surface(client_id.0, sid.0);
+
+    // Create a local non-remote surface (e.g. cursor surface) not in `object_bimap`.
+    let _non_remote = h
+        .client
+        .globals
+        .compositor_state
+        .create_surface(&h.client.qh);
+    h.sync();
+    let unknown_host_surf = h.host.surfaces.last().unwrap().clone();
+    assert_ne!(unknown_host_surf.id(), host_surf.id());
+
+    let swipe = h.host.pg_swipes[0].clone();
+    let pinch = h.host.pg_pinches[0].clone();
+    let hold = h.host.pg_holds[0].clone();
+
+    // 1. Unknown surface gesture and its follow-up update/end are ignored.
+    swipe.begin(1, 10, &unknown_host_surf, 3);
+    swipe.update(11, 2.0, -3.0);
+    swipe.end(2, 12, 0);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    // 2. Full swipe, pinch, and hold forwarding on remote surface.
+    swipe.begin(10, 100, &host_surf, 3);
+    swipe.update(105, 12.5, -4.25);
+    swipe.end(11, 110, 0);
+    pinch.begin(12, 200, &host_surf, 2);
+    pinch.update(205, 1.5, -2.5, 1.375, 15.0);
+    pinch.end(13, 210, 1);
+    hold.begin(14, 300, &host_surf, 2);
+    hold.end(15, 350, 0);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::PointerGesture(PointerGestureEvent {
+                surface_id: sid,
+                time: 100,
+                kind: PointerGestureEventKind::SwipeBegin {
+                    serial: 10,
+                    fingers: 3,
+                },
+            }),
+            Event::PointerGesture(PointerGestureEvent {
+                surface_id: sid,
+                time: 105,
+                kind: PointerGestureEventKind::SwipeUpdate {
+                    dx: 12.5,
+                    dy: -4.25,
+                },
+            }),
+            Event::PointerGesture(PointerGestureEvent {
+                surface_id: sid,
+                time: 110,
+                kind: PointerGestureEventKind::SwipeEnd {
+                    serial: Some(11),
+                    cancelled: false,
+                },
+            }),
+            Event::PointerGesture(PointerGestureEvent {
+                surface_id: sid,
+                time: 200,
+                kind: PointerGestureEventKind::PinchBegin {
+                    serial: 12,
+                    fingers: 2,
+                },
+            }),
+            Event::PointerGesture(PointerGestureEvent {
+                surface_id: sid,
+                time: 205,
+                kind: PointerGestureEventKind::PinchUpdate {
+                    dx: 1.5,
+                    dy: -2.5,
+                    scale: 1.375,
+                    rotation: 15.0,
+                },
+            }),
+            Event::PointerGesture(PointerGestureEvent {
+                surface_id: sid,
+                time: 210,
+                kind: PointerGestureEventKind::PinchEnd {
+                    serial: Some(13),
+                    cancelled: true,
+                },
+            }),
+            Event::PointerGesture(PointerGestureEvent {
+                surface_id: sid,
+                time: 300,
+                kind: PointerGestureEventKind::HoldBegin {
+                    serial: 14,
+                    fingers: 2,
+                },
+            }),
+            Event::PointerGesture(PointerGestureEvent {
+                surface_id: sid,
+                time: 350,
+                kind: PointerGestureEventKind::HoldEnd {
+                    serial: Some(15),
+                    cancelled: false,
+                },
+            }),
+        ]
+    );
+
+    // 3. Pointer capability churn mid-gesture: destroys gesture objects BEFORE
+    //    `wl_pointer.release`, synthesizes cancelled `end`, ignores stale old
+    //    proxy events, and attaches fresh gesture objects when pointer returns.
+    swipe.begin(20, 400, &host_surf, 4);
+    h.sync();
+    let _ = h.drain_events();
+    h.host.pg_lifecycle.clear();
+
+    h.host
+        .seat
+        .as_ref()
+        .unwrap()
+        .capabilities(server_seat::Capability::Keyboard);
+    h.sync();
+    assert_eq!(
+        h.host.pg_lifecycle,
+        vec![
+            HostPointerLifecycleReq::SwipeDestroy,
+            HostPointerLifecycleReq::PinchDestroy,
+            HostPointerLifecycleReq::HoldDestroy,
+            HostPointerLifecycleReq::PointerRelease,
+        ]
+    );
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerGesture(PointerGestureEvent {
+            surface_id: sid,
+            time: 400,
+            kind: PointerGestureEventKind::SwipeEnd {
+                serial: None,
+                cancelled: true,
+            },
+        })]
+    );
+
+    // Re-add pointer capability -> fresh gesture proxies work cleanly.
+    h.host.pg_lifecycle.clear();
+    h.host
+        .seat
+        .as_ref()
+        .unwrap()
+        .capabilities(server_seat::Capability::Pointer | server_seat::Capability::Keyboard);
+    h.sync();
+    assert_eq!(
+        h.host.pg_lifecycle,
+        vec![
+            HostPointerLifecycleReq::SwipeCreate,
+            HostPointerLifecycleReq::PinchCreate,
+            HostPointerLifecycleReq::HoldCreate,
+        ]
+    );
+    let swipe2 = h.host.pg_swipes.last().unwrap().clone();
+    let pinch2 = h.host.pg_pinches.last().unwrap().clone();
+
+    // 4. `set_session_locked(true)` mid-gesture cancels active gesture and
+    //    suppresses new gestures while locked.
+    swipe2.begin(30, 500, &host_surf, 3);
+    h.sync();
+    let _ = h.drain_events();
+
+    h.client.set_session_locked(true);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::SessionLocked(true),
+            Event::PointerGesture(PointerGestureEvent {
+                surface_id: sid,
+                time: 500,
+                kind: PointerGestureEventKind::SwipeEnd {
+                    serial: None,
+                    cancelled: true,
+                },
+            }),
+        ]
+    );
+    pinch2.begin(31, 510, &host_surf, 2);
+    pinch2.update(515, 1.0, 1.0, 1.1, 0.0);
+    pinch2.end(32, 520, 0);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    h.client.set_session_locked(false);
+    h.sync();
+    let _ = h.drain_events();
+
+    // 5. Heartbeat stale-input suppression cancels an in-progress gesture and
+    //    drops new begins until server activity resumes.
+    pinch2.begin(40, 600, &host_surf, 2);
+    h.sync();
+    let _ = h.drain_events();
+
+    let stalled_sent_at =
+        Instant::now() - constants::STALE_INPUT_THRESHOLD - Duration::from_secs(1);
+    assert_eq!(
+        h.client.handle_heartbeat_tick(stalled_sent_at),
+        HeartbeatTickAction::Continue
+    );
+    let _ = h.drain_events();
+    assert_eq!(
+        h.client.handle_heartbeat_tick(Instant::now()),
+        HeartbeatTickAction::Continue
+    );
+    let stall_events = h.drain_events();
+    assert!(
+        stall_events.contains(&Event::PointerGesture(PointerGestureEvent {
+            surface_id: sid,
+            time: 600,
+            kind: PointerGestureEventKind::PinchEnd {
+                serial: None,
+                cancelled: true,
+            },
+        })),
+        "expected cancelled PinchEnd on heartbeat stall: {stall_events:?}",
+    );
+    swipe2.begin(41, 610, &host_surf, 3);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    // Recover from stall via server activity.
+    h.client.record_server_activity();
+
+    // 6. Remote surface destruction mid-gesture cancels the active gesture and
+    //    subsequent host updates/end are ignored.
+    swipe2.begin(50, 700, &host_surf, 3);
+    h.sync();
+    let _ = h.drain_events();
+
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid,
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    swipe2.update(710, 5.0, 5.0);
+    swipe2.end(51, 720, 0);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerGesture(PointerGestureEvent {
+            surface_id: sid,
+            time: 700,
+            kind: PointerGestureEventKind::SwipeEnd {
+                serial: None,
+                cancelled: true,
+            },
+        })]
+    );
+}

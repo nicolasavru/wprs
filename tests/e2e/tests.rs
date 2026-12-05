@@ -63,6 +63,7 @@ use crate::mock_host::MockHostDataControl;
 use crate::remote_app::AppDndEvent;
 use crate::remote_app::AppKeyboardEvent;
 use crate::remote_app::AppPointerEvent;
+use crate::remote_app::AppPointerGestureEvent;
 use crate::remote_app::AppShmBuffer;
 use crate::remote_app::AppToplevel;
 use crate::remote_app::PopupPlacement;
@@ -6673,4 +6674,447 @@ fn e2e_xdg_activation_v1_fallback_and_noop_when_host_lacks_global() {
         h.host.toplevel_count() == 0
     });
     h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_pointer_gestures_v1_v3_swipe_pinch_hold_lock_and_disconnect() {
+    let mut h = E2eHarness::with_mock_host(
+        "pointer-gestures-v3",
+        ClientOptions::default(),
+        MockHost::with_pointer_gestures(Some(3)),
+    );
+    assert_eq!(h.host.state.pg_swipe_created, 1);
+    assert_eq!(h.host.state.pg_pinch_created, 1);
+    assert_eq!(h.host.state.pg_hold_created, 1);
+
+    let frame = make_pattern_frame(160, 120, 163);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Pointer Gestures v3 Window",
+        "org.wprs.e2e.pointer_gestures.v3",
+        None,
+        160,
+        120,
+        &frame,
+    );
+    let host_surface = h.host.toplevel_surface(0);
+    let app_surface_id = toplevel.surface.id();
+
+    // 1. Full swipe (begin -> update -> end), pinch (begin -> update -> end),
+    //    and v3 hold (begin -> end normal & cancelled) roundtrip with exact
+    //    wl_fixed-representable values, timestamps, fingers, surface, and
+    //    SerialMap translation.
+    let host_swipe_serial = h.host.send_swipe_begin(&host_surface, 1_000, 3);
+    h.host.send_swipe_update(&host_surface, 1_016, 14.25, -8.5);
+    h.host.send_swipe_end(&host_surface, 1_032, false);
+
+    h.host.send_pinch_begin(&host_surface, 2_000, 2);
+    h.host
+        .send_pinch_update(&host_surface, 2_016, 3.5, -2.25, 1.375, -22.5);
+    h.host.send_pinch_end(&host_surface, 2_032, false);
+
+    h.host.send_hold_begin(&host_surface, 3_000, 3);
+    h.host.send_hold_end(&host_surface, 3_250, false);
+
+    h.host.send_hold_begin(&host_surface, 3_500, 4);
+    h.host.send_hold_end(&host_surface, 3_600, true);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives full swipe, pinch, and hold v3 gesture sequences",
+        |h| h.app.state.pointer_gesture_events.len() == 10,
+    );
+
+    let events = h.app.state.pointer_gesture_events.clone();
+    let remote_swipe_serial = match &events[0] {
+        AppPointerGestureEvent::SwipeBegin {
+            serial,
+            time: 1_000,
+            surface_id,
+            fingers: 3,
+        } if *surface_id == app_surface_id => *serial,
+        other => panic!("unexpected SwipeBegin: {other:?}"),
+    };
+    assert_eq!(
+        events[1],
+        AppPointerGestureEvent::SwipeUpdate {
+            time: 1_016,
+            dx: 14.25,
+            dy: -8.5,
+        }
+    );
+    assert!(matches!(
+        events[2],
+        AppPointerGestureEvent::SwipeEnd {
+            time: 1_032,
+            cancelled: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[3],
+        AppPointerGestureEvent::PinchBegin {
+            time: 2_000,
+            surface_id,
+            fingers: 2,
+            ..
+        } if *surface_id == app_surface_id
+    ));
+    assert_eq!(
+        events[4],
+        AppPointerGestureEvent::PinchUpdate {
+            time: 2_016,
+            dx: 3.5,
+            dy: -2.25,
+            scale: 1.375,
+            rotation: -22.5,
+        }
+    );
+    assert!(matches!(
+        events[5],
+        AppPointerGestureEvent::PinchEnd {
+            time: 2_032,
+            cancelled: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[6],
+        AppPointerGestureEvent::HoldBegin {
+            time: 3_000,
+            surface_id,
+            fingers: 3,
+            ..
+        } if *surface_id == app_surface_id
+    ));
+    assert!(matches!(
+        events[7],
+        AppPointerGestureEvent::HoldEnd {
+            time: 3_250,
+            cancelled: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[8],
+        AppPointerGestureEvent::HoldBegin {
+            time: 3_500,
+            surface_id,
+            fingers: 4,
+            ..
+        } if *surface_id == app_surface_id
+    ));
+    assert!(matches!(
+        events[9],
+        AppPointerGestureEvent::HoldEnd {
+            time: 3_600,
+            cancelled: true,
+            ..
+        }
+    ));
+
+    // Verify `SerialMap` translated `remote_swipe_serial` back to `host_swipe_serial`
+    // via a real `xdg_activation_token_v1.set_serial` request.
+    let (tok, received_tok) = h.app.request_activation_token(
+        Some(remote_swipe_serial),
+        Some(&toplevel.surface),
+        Some("org.wprs.e2e.pointer_gestures.v3"),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "activation token roundtrip confirms gesture serial translation",
+        |_| received_tok.lock().unwrap().is_some(),
+    );
+    assert_eq!(
+        h.host.state.activation_token_commits[0].serial,
+        Some(host_swipe_serial),
+    );
+    tok.destroy();
+
+    // 2. Active gesture cancellation on `SessionLocked(true)`: remote app
+    //    receives exact single `SwipeEnd { cancelled: true }`, gestures during
+    //    lock are ignored, and gestures resume cleanly after unlock.
+    h.app.state.pointer_gesture_events.clear();
+    h.host.send_swipe_begin(&host_surface, 4_000, 3);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives SwipeBegin before session lock",
+        |h| h.app.state.pointer_gesture_events.len() == 1,
+    );
+
+    h.client.as_mut().unwrap().state.set_session_locked(true);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "session lock cancels active swipe on remote app",
+        |h| h.server.state().is_session_locked() && h.app.state.pointer_gesture_events.len() == 2,
+    );
+    assert!(matches!(
+        h.app.state.pointer_gesture_events[1],
+        AppPointerGestureEvent::SwipeEnd {
+            time: 4_000,
+            cancelled: true,
+            ..
+        }
+    ));
+
+    // Locked-session gesture must not forward.
+    h.host.send_pinch_begin(&host_surface, 4_100, 2);
+    h.host.send_pinch_end(&host_surface, 4_120, false);
+    h.roundtrip_app();
+    assert_eq!(h.app.state.pointer_gesture_events.len(), 2);
+
+    h.client.as_mut().unwrap().state.set_session_locked(false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd observes SessionLocked(false)",
+        |h| !h.server.state().is_session_locked(),
+    );
+
+    // 3. Active gesture cancellation on `wprsc` disconnect: remote app receives
+    //    exact single `PinchEnd { cancelled: true }` and is not wedged after
+    //    reconnect.
+    h.app.state.pointer_gesture_events.clear();
+    h.host.send_pinch_begin(&host_surface, 5_000, 2);
+    h.host
+        .send_pinch_update(&host_surface, 5_010, 1.0, -1.0, 1.25, 5.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives PinchBegin + PinchUpdate before disconnect",
+        |h| h.app.state.pointer_gesture_events.len() == 2,
+    );
+
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc disconnect cancels active pinch on remote app",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.app.state.pointer_gesture_events.len() == 3
+        },
+    );
+    assert!(matches!(
+        h.app.state.pointer_gesture_events[2],
+        AppPointerGestureEvent::PinchEnd {
+            time: 5_010,
+            cancelled: true,
+            ..
+        }
+    ));
+    h.roundtrip_app();
+    assert_eq!(
+        h.app.state.pointer_gesture_events.len(),
+        3,
+        "disconnect must not emit duplicate PinchEnd events",
+    );
+
+    // Reconnect on a fresh v3 host and verify gestures still work cleanly.
+    h.app.state.pointer_gesture_events.clear();
+    h.reconnect_client_on_host(
+        ClientOptions::default(),
+        MockHost::with_pointer_gestures(Some(3)),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host receives resynced toplevel after reconnect",
+        |h| h.host.toplevel_count() == 1 && h.host.toplevel_buffer(0).is_some(),
+    );
+    let host_surface2 = h.host.toplevel_surface(0);
+    h.host.send_hold_begin(&host_surface2, 6_000, 2);
+    h.host.send_hold_end(&host_surface2, 6_050, false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives post-reconnect Hold gesture",
+        |h| h.app.state.pointer_gesture_events.len() == 2,
+    );
+    assert!(matches!(
+        &h.app.state.pointer_gesture_events[0],
+        AppPointerGestureEvent::HoldBegin {
+            time: 6_000,
+            surface_id,
+            fingers: 2,
+            ..
+        } if *surface_id == app_surface_id
+    ));
+    assert!(matches!(
+        h.app.state.pointer_gesture_events[1],
+        AppPointerGestureEvent::HoldEnd {
+            time: 6_050,
+            cancelled: false,
+            ..
+        }
+    ));
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_zwp_pointer_gestures_v1_v2_and_missing_global_degradation() {
+    // 1. Host advertises v2: swipe and pinch forward normally, zero v3 hold
+    //    requests are issued, and teardown releases the v2 manager + destroys
+    //    swipe/pinch cleanly.
+    let mut h_v2 = E2eHarness::with_mock_host(
+        "pointer-gestures-v2",
+        ClientOptions::default(),
+        MockHost::with_pointer_gestures(Some(2)),
+    );
+    assert_eq!(h_v2.host.state.pg_swipe_created, 1);
+    assert_eq!(h_v2.host.state.pg_pinch_created, 1);
+    assert_eq!(h_v2.host.state.pg_hold_created, 0);
+
+    let frame = make_pattern_frame(160, 120, 167);
+    let (toplevel_v2, _buf_v2) = map_initial_toplevel(
+        &mut h_v2,
+        "Pointer Gestures v2 Window",
+        "org.wprs.e2e.pointer_gestures.v2",
+        None,
+        160,
+        120,
+        &frame,
+    );
+    let host_surface_v2 = h_v2.host.toplevel_surface(0);
+    let app_surface_v2 = toplevel_v2.surface.id();
+
+    h_v2.host.send_swipe_begin(&host_surface_v2, 100, 3);
+    h_v2.host
+        .send_swipe_update(&host_surface_v2, 110, -4.5, 6.25);
+    h_v2.host.send_swipe_end(&host_surface_v2, 120, false);
+    h_v2.host.send_pinch_begin(&host_surface_v2, 200, 2);
+    h_v2.host
+        .send_pinch_update(&host_surface_v2, 210, 0.5, 0.5, 0.75, 10.0);
+    h_v2.host.send_pinch_end(&host_surface_v2, 220, true);
+
+    h_v2.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives v2 swipe and pinch gestures",
+        |h| h.app.state.pointer_gesture_events.len() == 6,
+    );
+    assert!(matches!(
+        &h_v2.app.state.pointer_gesture_events[0],
+        AppPointerGestureEvent::SwipeBegin {
+            time: 100,
+            surface_id,
+            fingers: 3,
+            ..
+        } if *surface_id == app_surface_v2
+    ));
+    assert_eq!(
+        h_v2.app.state.pointer_gesture_events[1],
+        AppPointerGestureEvent::SwipeUpdate {
+            time: 110,
+            dx: -4.5,
+            dy: 6.25,
+        }
+    );
+    assert!(matches!(
+        h_v2.app.state.pointer_gesture_events[2],
+        AppPointerGestureEvent::SwipeEnd {
+            time: 120,
+            cancelled: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        h_v2.app.state.pointer_gesture_events[4],
+        AppPointerGestureEvent::PinchUpdate {
+            time: 210,
+            dx: 0.5,
+            dy: 0.5,
+            scale: 0.75,
+            rotation: 10.0,
+        }
+    );
+    assert!(matches!(
+        h_v2.app.state.pointer_gesture_events[5],
+        AppPointerGestureEvent::PinchEnd {
+            time: 220,
+            cancelled: true,
+            ..
+        }
+    ));
+    assert_eq!(h_v2.host.state.pg_hold_created, 0);
+
+    // Dropping `wprsc` flushes gesture `destroy` + v2 manager `release()` cleanly.
+    h_v2.disconnect_client();
+    h_v2.host.dispatch();
+    assert_eq!(h_v2.host.state.pg_gestures_destroyed, 2);
+    assert_eq!(h_v2.host.state.pg_manager_released, 1);
+
+    toplevel_v2.destroy();
+    h_v2.app.flush();
+    h_v2.roundtrip_app();
+
+    // 2. Host omits `zwp_pointer_gestures_v1` entirely: clean no-op with
+    //    normal pointer motion, button, and scroll continuing to work.
+    let mut h_absent = E2eHarness::with_mock_host(
+        "pointer-gestures-absent",
+        ClientOptions::default(),
+        MockHost::with_pointer_gestures(None),
+    );
+    assert_eq!(h_absent.host.state.pg_swipe_created, 0);
+    assert_eq!(h_absent.host.state.pg_pinch_created, 0);
+    assert_eq!(h_absent.host.state.pg_hold_created, 0);
+
+    let (toplevel_absent, _buf_absent) = map_initial_toplevel(
+        &mut h_absent,
+        "No Pointer Gestures Window",
+        "org.wprs.e2e.pointer_gestures.absent",
+        None,
+        160,
+        120,
+        &frame,
+    );
+    let host_surface_absent = h_absent.host.toplevel_surface(0);
+    let app_surface_absent = toplevel_absent.surface.id();
+
+    h_absent
+        .host
+        .pointer_motion(&host_surface_absent, 30.0, 40.0);
+    h_absent.host.pointer_button(0x110, true);
+    h_absent.host.pointer_button(0x110, false);
+    h_absent.host.pointer_axis_v120(Axis::Vertical, 15.0, 120);
+
+    h_absent.pump_until(
+        DEFAULT_TIMEOUT,
+        "normal pointer events work when host omits zwp_pointer_gestures_v1",
+        |h| {
+            h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Enter { surface_id, .. } if *surface_id == app_surface_absent
+                )
+            }) && h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Button {
+                        button: 0x110,
+                        pressed: false,
+                        ..
+                    }
+                )
+            }) && h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::AxisValue120 {
+                        axis: wl_pointer::Axis::VerticalScroll,
+                        value120: 120,
+                    }
+                )
+            })
+        },
+    );
+    assert!(h_absent.app.state.pointer_gesture_events.is_empty());
+
+    toplevel_absent.destroy();
+    h_absent.app.flush();
+    h_absent.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h_absent.roundtrip_app();
 }

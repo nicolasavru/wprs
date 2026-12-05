@@ -65,6 +65,9 @@ use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1;
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
@@ -132,6 +135,7 @@ use crate::serialization::wayland::DataDestinationEvent;
 use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::MAX_PENDING_ACTIVATION_TOKENS;
 use crate::serialization::wayland::MAX_TOPLEVEL_ICON_SIZES;
+use crate::serialization::wayland::PointerGestureEvent;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::SelectionKind;
 use crate::serialization::wayland::SelectionMessage;
@@ -146,6 +150,7 @@ use crate::sharding_compression::default_worker_count;
 
 mod data_control;
 mod decode_worker;
+mod pointer_gestures;
 pub mod server_handlers;
 pub mod session_lock;
 pub mod shm_pool;
@@ -161,6 +166,9 @@ use data_control::HostDataControlOffer;
 use data_control::HostDataControlSource;
 use decode_worker::DecodePipeline;
 pub use decode_worker::DecodeResult;
+use pointer_gestures::HostPointerGestures;
+use pointer_gestures::HostPointerGesturesManager;
+use pointer_gestures::PointerGestureTracker;
 pub use session_lock::SessionLockMonitor;
 use shm_pool::ShmBuffer;
 use shm_pool::ShmSlotPool;
@@ -475,6 +483,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) toplevel_icon_manager: Option<HostToplevelIconManager>,
     pub(crate) xdg_activation: Option<HostXdgActivation>,
     pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
+    pub(crate) pointer_gestures_manager: Option<HostPointerGesturesManager>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
     pub(crate) data_control_manager: Option<HostDataControlManager>,
@@ -520,6 +529,7 @@ impl WaylandGlobals {
                 .context(loc!(), "wp_cursor_shape_manager_v1 is not available")
                 .warn(loc!())
                 .ok(),
+            pointer_gestures_manager: HostPointerGesturesManager::bind(globals, qh),
             data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
                 .context(loc!(), "data device manager is not available")?,
             primary_selection_manager_state: PrimarySelectionManagerState::bind(globals, qh)
@@ -549,10 +559,8 @@ impl WaylandGlobals {
     }
 }
 
-/// Host Wayland pointer handle using `wp_cursor_shape_v1` when advertised by
-/// the host compositor, or falling back to SCTK's xcursor-themed pointer.
 #[derive(Debug)]
-pub(crate) enum HostPointer {
+enum HostPointerCursor {
     Shape {
         pointer: WlPointer,
         shape_device: WpCursorShapeDeviceV1,
@@ -560,12 +568,81 @@ pub(crate) enum HostPointer {
     Themed(ThemedPointer),
 }
 
-impl HostPointer {
-    pub(crate) fn pointer(&self) -> &WlPointer {
-        match self {
-            Self::Shape { pointer, .. } => pointer,
-            Self::Themed(themed) => themed.pointer(),
+impl Drop for HostPointerCursor {
+    fn drop(&mut self) {
+        if let Self::Shape {
+            pointer,
+            shape_device,
+        } = self
+        {
+            shape_device.destroy();
+            if pointer.version() >= 3 {
+                pointer.release();
+            }
         }
+    }
+}
+
+/// Host Wayland pointer handle using `wp_cursor_shape_v1` when advertised by
+/// the host compositor, or falling back to SCTK's xcursor-themed pointer,
+/// together with optional `zwp_pointer_gestures_v1` gesture proxies.
+#[derive(Debug)]
+pub(crate) struct HostPointer {
+    // Declared FIRST so `HostPointerGestures::drop` destroys swipe/pinch/hold
+    // proxies strictly before `cursor` drops and releases `wl_pointer`.
+    gestures: Option<HostPointerGestures>,
+    cursor: HostPointerCursor,
+}
+
+impl HostPointer {
+    pub(crate) fn with_shape(
+        pointer: WlPointer,
+        shape_device: WpCursorShapeDeviceV1,
+        gestures: Option<HostPointerGestures>,
+    ) -> Self {
+        Self {
+            gestures,
+            cursor: HostPointerCursor::Shape {
+                pointer,
+                shape_device,
+            },
+        }
+    }
+
+    pub(crate) fn with_themed(
+        themed: ThemedPointer,
+        gestures: Option<HostPointerGestures>,
+    ) -> Self {
+        Self {
+            gestures,
+            cursor: HostPointerCursor::Themed(themed),
+        }
+    }
+
+    pub(crate) fn pointer(&self) -> &WlPointer {
+        match &self.cursor {
+            HostPointerCursor::Shape { pointer, .. } => pointer,
+            HostPointerCursor::Themed(themed) => themed.pointer(),
+        }
+    }
+
+    pub(crate) fn gestures(&self) -> Option<&HostPointerGestures> {
+        self.gestures.as_ref()
+    }
+
+    pub(crate) fn attach_gestures(
+        &mut self,
+        manager: &HostPointerGesturesManager,
+        qh: &QueueHandle<WprsClientState>,
+    ) {
+        if self.gestures.is_none() {
+            let pointer = self.pointer().clone();
+            self.gestures = Some(manager.create_gestures(&pointer, qh));
+        }
+    }
+
+    pub(crate) fn clear_gestures(&mut self) {
+        self.gestures = None;
     }
 
     pub(crate) fn latest_enter_serial(&self) -> Option<u32> {
@@ -580,12 +657,12 @@ impl HostPointer {
         serial: u32,
         shape: CursorShape,
     ) -> Result<()> {
-        match self {
-            Self::Shape { shape_device, .. } => {
+        match &self.cursor {
+            HostPointerCursor::Shape { shape_device, .. } => {
                 shape_device.set_shape(serial, shape.to_wp_shape(shape_device.version()));
                 Ok(())
             },
-            Self::Themed(themed) => match themed.set_cursor(conn, shape.into()) {
+            HostPointerCursor::Themed(themed) => match themed.set_cursor(conn, shape.into()) {
                 Ok(()) | Err(PointerThemeError::MissingEnterSerial) => Ok(()),
                 Err(PointerThemeError::CursorNotFound) => {
                     if shape != CursorShape::Default {
@@ -616,21 +693,6 @@ impl HostPointer {
     }
 }
 
-impl Drop for HostPointer {
-    fn drop(&mut self) {
-        if let Self::Shape {
-            pointer,
-            shape_device,
-        } = self
-        {
-            shape_device.destroy();
-            if pointer.version() >= 3 {
-                pointer.release();
-            }
-        }
-    }
-}
-
 /// Host seat objects, input serials, pressed key/button state, and cursor state.
 #[derive(Default)]
 pub(crate) struct InputState {
@@ -641,6 +703,7 @@ pub(crate) struct InputState {
     pub(crate) pressed_buttons: HashSet<u32>,
     pub(crate) sent_pressed_keys: HashSet<u32>,
     pub(crate) sent_pressed_buttons: HashSet<u32>,
+    pub(crate) pointer_gestures: PointerGestureTracker<SctkObjectId>,
     pub(crate) current_cursor_image: Option<CursorImage>,
     pub(crate) last_cursor_seq: u64,
 }
@@ -1363,6 +1426,7 @@ impl WprsClientState {
             .writer()
             .send(SendType::Object(Event::SessionLocked(locked)));
         if locked {
+            self.cancel_all_pointer_gestures();
             self.pipe_pump.cancel_all(true);
             if let Some((offer_id, _)) = self.selection.active_dnd_offer.take() {
                 self.serializer.writer().send(SendType::Object(Event::Data(
@@ -1413,6 +1477,9 @@ impl WprsClientState {
     pub fn handle_heartbeat_tick(&mut self, now: Instant) -> HeartbeatTickAction {
         match self.heartbeat.on_tick(now) {
             ClientHeartbeatTick::SendHeartbeat(seq) => {
+                if self.is_input_stalled(now) {
+                    self.cancel_all_pointer_gestures();
+                }
                 self.poll_withheld_frames(now);
                 self.serializer
                     .writer()
@@ -1429,6 +1496,131 @@ impl WprsClientState {
                 HeartbeatTickAction::TimedOut
             },
         }
+    }
+
+    pub(crate) fn send_pointer_gesture_events(&self, events: Vec<PointerGestureEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let writer = self.serializer.writer();
+        for event in events {
+            writer.send(SendType::Object(Event::PointerGesture(event)));
+        }
+    }
+
+    pub(crate) fn cancel_all_pointer_gestures(&mut self) {
+        let events = self.input.pointer_gestures.cancel_all();
+        self.send_pointer_gesture_events(events);
+    }
+
+    pub(crate) fn cancel_pointer_gestures_for_pointer(&mut self, pointer_id: &SctkObjectId) {
+        let events = self.input.pointer_gestures.cancel_for_pointer(pointer_id);
+        self.send_pointer_gesture_events(events);
+    }
+
+    pub(crate) fn cancel_pointer_gestures_for_surface(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) {
+        let events = self
+            .input
+            .pointer_gestures
+            .cancel_for_surface(client_id, surface_id);
+        self.send_pointer_gesture_events(events);
+    }
+
+    pub(crate) fn cancel_pointer_gestures_for_surface_id(&mut self, surface_id: WlSurfaceId) {
+        let events = self
+            .input
+            .pointer_gestures
+            .cancel_for_surface_id(surface_id);
+        self.send_pointer_gesture_events(events);
+    }
+
+    pub(crate) fn cancel_pointer_gestures_for_client(&mut self, client_id: ClientId) {
+        let events = self.input.pointer_gestures.cancel_for_client(client_id);
+        self.send_pointer_gesture_events(events);
+    }
+
+    pub(crate) fn matches_live_swipe_gesture(
+        &self,
+        pointer_id: &SctkObjectId,
+        proxy: &ZwpPointerGestureSwipeV1,
+    ) -> bool {
+        self.input.seat_objects.iter().any(|seat| {
+            seat.pointer.as_ref().is_some_and(|host_pointer| {
+                host_pointer.pointer().id() == *pointer_id
+                    && host_pointer
+                        .gestures()
+                        .is_some_and(|gestures| gestures.matches_swipe(proxy))
+            })
+        })
+    }
+
+    pub(crate) fn matches_live_pinch_gesture(
+        &self,
+        pointer_id: &SctkObjectId,
+        proxy: &ZwpPointerGesturePinchV1,
+    ) -> bool {
+        self.input.seat_objects.iter().any(|seat| {
+            seat.pointer.as_ref().is_some_and(|host_pointer| {
+                host_pointer.pointer().id() == *pointer_id
+                    && host_pointer
+                        .gestures()
+                        .is_some_and(|gestures| gestures.matches_pinch(proxy))
+            })
+        })
+    }
+
+    pub(crate) fn matches_live_hold_gesture(
+        &self,
+        pointer_id: &SctkObjectId,
+        proxy: &ZwpPointerGestureHoldV1,
+    ) -> bool {
+        self.input.seat_objects.iter().any(|seat| {
+            seat.pointer.as_ref().is_some_and(|host_pointer| {
+                host_pointer.pointer().id() == *pointer_id
+                    && host_pointer
+                        .gestures()
+                        .is_some_and(|gestures| gestures.matches_hold(proxy))
+            })
+        })
+    }
+
+    pub(crate) fn on_pointer_gestures_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.pointer_gestures_manager.is_some() {
+            return;
+        }
+        let Some(manager) =
+            HostPointerGesturesManager::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                host_pointer.attach_gestures(&manager, qh);
+            }
+        }
+        self.globals.pointer_gestures_manager = Some(manager);
+    }
+
+    pub(crate) fn on_pointer_gestures_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .pointer_gestures_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        self.cancel_all_pointer_gestures();
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                host_pointer.clear_gestures();
+            }
+        }
+        self.globals.pointer_gestures_manager = None;
     }
 
     pub fn timed_out(&self) -> bool {

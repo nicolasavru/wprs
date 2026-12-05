@@ -47,6 +47,7 @@ impl WprsClientState {
         self.decode_pipeline
             .drop_client_video_decoders(client)
             .log_and_ignore(loc!());
+        self.cancel_pointer_gestures_for_client(client);
         self.input.clear_cursor_for_client(client);
         if let Some(mut remote_client) = self.remote_display.clients.remove(&client) {
             subsurface::detach_all_subsurfaces(&mut remote_client.surfaces);
