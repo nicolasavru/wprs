@@ -28,6 +28,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::ExtDataControlDeviceV1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::ExtDataControlOfferV1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1;
@@ -35,6 +42,13 @@ use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::z
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_device_v1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_offer_v1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_offer_v1::ZwlrDataControlOfferV1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::ZwlrDataControlSourceV1;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::EventQueue;
@@ -228,6 +242,16 @@ pub struct AppPrimaryOffer {
     pub mime_types: Vec<String>,
 }
 
+pub struct AppExtDcOffer {
+    pub offer: ExtDataControlOfferV1,
+    pub mime_types: Vec<String>,
+}
+
+pub struct AppWlrDcOffer {
+    pub offer: ZwlrDataControlOfferV1,
+    pub mime_types: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct AppClientState {
     compositor: Option<WlCompositor>,
@@ -240,6 +264,10 @@ pub struct AppClientState {
     data_device: Option<WlDataDevice>,
     primary_manager: Option<ZwpPrimarySelectionDeviceManagerV1>,
     primary_device: Option<ZwpPrimarySelectionDeviceV1>,
+    ext_dc_manager: Option<ExtDataControlManagerV1>,
+    ext_dc_device: Option<ExtDataControlDeviceV1>,
+    wlr_dc_manager: Option<ZwlrDataControlManagerV1>,
+    wlr_dc_device: Option<ZwlrDataControlDeviceV1>,
     xdg_wm_base: Option<XdgWmBase>,
     xdg_decoration_manager: Option<ZxdgDecorationManagerV1>,
     content_type_manager: Option<WpContentTypeManagerV1>,
@@ -256,12 +284,22 @@ pub struct AppClientState {
 
     offers: HashMap<ObjectId, OfferRecord>,
     primary_offers: HashMap<ObjectId, Vec<String>>,
+    ext_dc_offers: HashMap<ObjectId, Vec<String>>,
+    wlr_dc_offers: HashMap<ObjectId, Vec<String>>,
     pub selection_offer: Option<AppOffer>,
     pub primary_selection_offer: Option<AppPrimaryOffer>,
+    pub ext_dc_clipboard_offer: Option<AppExtDcOffer>,
+    pub ext_dc_primary_offer: Option<AppExtDcOffer>,
+    pub wlr_dc_clipboard_offer: Option<AppWlrDcOffer>,
+    pub wlr_dc_primary_offer: Option<AppWlrDcOffer>,
+    pub ext_dc_cancelled_count: usize,
+    pub wlr_dc_cancelled_count: usize,
     pub dnd_offer: Option<AppOffer>,
     pub dnd_events: Vec<AppDndEvent>,
     source_payloads: HashMap<ObjectId, Vec<u8>>,
     primary_source_payloads: HashMap<ObjectId, Vec<u8>>,
+    ext_dc_source_payloads: HashMap<ObjectId, Vec<u8>>,
+    wlr_dc_source_payloads: HashMap<ObjectId, Vec<u8>>,
     active_writers: Vec<AsyncPipeWriter>,
 }
 
@@ -277,6 +315,16 @@ impl AppClientState {
         {
             self.primary_device = Some(manager.get_device(seat, qh, ()));
         }
+        if self.ext_dc_device.is_none()
+            && let (Some(manager), Some(seat)) = (&self.ext_dc_manager, &self.seat)
+        {
+            self.ext_dc_device = Some(manager.get_data_device(seat, qh, ()));
+        }
+        if self.wlr_dc_device.is_none()
+            && let (Some(manager), Some(seat)) = (&self.wlr_dc_manager, &self.seat)
+        {
+            self.wlr_dc_device = Some(manager.get_data_device(seat, qh, ()));
+        }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -288,6 +336,8 @@ impl AppClientState {
             && self.keyboard.is_some()
             && self.data_device.is_some()
             && self.primary_device.is_some()
+            && self.ext_dc_device.is_some()
+            && self.wlr_dc_device.is_some()
             && self.xdg_wm_base.is_some()
             && self.xdg_decoration_manager.is_some()
             && self.content_type_manager.is_some()
@@ -329,6 +379,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "zwp_primary_selection_device_manager_v1" => {
                     state.primary_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                    state.maybe_create_data_device(qh);
+                },
+                "ext_data_control_manager_v1" => {
+                    state.ext_dc_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                    state.maybe_create_data_device(qh);
+                },
+                "zwlr_data_control_manager_v1" => {
+                    state.wlr_dc_manager = Some(registry.bind(name, version.min(2), qh, ()));
                     state.maybe_create_data_device(qh);
                 },
                 "xdg_wm_base" => {
@@ -1045,6 +1103,192 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for AppClientState {
     ]);
 }
 
+impl Dispatch<ExtDataControlManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtDataControlManagerV1,
+        _event: <ExtDataControlManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        source: &ExtDataControlSourceV1,
+        event: ext_data_control_source_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_source_v1::Event::Send { fd, .. } => {
+                let payload = state
+                    .ext_dc_source_payloads
+                    .get(&source.id())
+                    .expect("Received ext_data_control_source_v1.send for unregistered source.")
+                    .clone();
+                state.active_writers.push(AsyncPipeWriter::new(fd, payload));
+            },
+            ext_data_control_source_v1::Event::Cancelled => {
+                state.ext_dc_cancelled_count += 1;
+                state.ext_dc_source_payloads.remove(&source.id());
+                source.destroy();
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlOfferV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        offer: &ExtDataControlOfferV1,
+        event: ext_data_control_offer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state
+                .ext_dc_offers
+                .entry(offer.id())
+                .or_default()
+                .push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlDeviceV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtDataControlDeviceV1,
+        event: ext_data_control_device_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_device_v1::Event::DataOffer { id } => {
+                state.ext_dc_offers.insert(id.id(), Vec::new());
+            },
+            ext_data_control_device_v1::Event::Selection { id } => {
+                state.ext_dc_clipboard_offer = id.map(|offer| {
+                    let mime_types = state.ext_dc_offers.remove(&offer.id()).unwrap_or_default();
+                    AppExtDcOffer { offer, mime_types }
+                });
+            },
+            ext_data_control_device_v1::Event::PrimarySelection { id } => {
+                state.ext_dc_primary_offer = id.map(|offer| {
+                    let mime_types = state.ext_dc_offers.remove(&offer.id()).unwrap_or_default();
+                    AppExtDcOffer { offer, mime_types }
+                });
+            },
+            _ => {},
+        }
+    }
+
+    event_created_child!(AppClientState, ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrDataControlManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwlrDataControlManagerV1,
+        _event: <ZwlrDataControlManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrDataControlSourceV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        source: &ZwlrDataControlSourceV1,
+        event: zwlr_data_control_source_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_data_control_source_v1::Event::Send { fd, .. } => {
+                let payload = state
+                    .wlr_dc_source_payloads
+                    .get(&source.id())
+                    .expect("Received zwlr_data_control_source_v1.send for unregistered source.")
+                    .clone();
+                state.active_writers.push(AsyncPipeWriter::new(fd, payload));
+            },
+            zwlr_data_control_source_v1::Event::Cancelled => {
+                state.wlr_dc_cancelled_count += 1;
+                state.wlr_dc_source_payloads.remove(&source.id());
+                source.destroy();
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlOfferV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        offer: &ZwlrDataControlOfferV1,
+        event: zwlr_data_control_offer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state
+                .wlr_dc_offers
+                .entry(offer.id())
+                .or_default()
+                .push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlDeviceV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwlrDataControlDeviceV1,
+        event: zwlr_data_control_device_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_data_control_device_v1::Event::DataOffer { id } => {
+                state.wlr_dc_offers.insert(id.id(), Vec::new());
+            },
+            zwlr_data_control_device_v1::Event::Selection { id } => {
+                state.wlr_dc_clipboard_offer = id.map(|offer| {
+                    let mime_types = state.wlr_dc_offers.remove(&offer.id()).unwrap_or_default();
+                    AppWlrDcOffer { offer, mime_types }
+                });
+            },
+            zwlr_data_control_device_v1::Event::PrimarySelection { id } => {
+                state.wlr_dc_primary_offer = id.map(|offer| {
+                    let mime_types = state.wlr_dc_offers.remove(&offer.id()).unwrap_or_default();
+                    AppWlrDcOffer { offer, mime_types }
+                });
+            },
+            _ => {},
+        }
+    }
+
+    event_created_child!(AppClientState, ZwlrDataControlDeviceV1, [
+        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
+    ]);
+}
+
 /// Owned `wl_shm` buffer backed by an unlinked temporary file.
 pub struct AppShmBuffer {
     pub wl_buffer: WlBuffer,
@@ -1461,6 +1705,212 @@ impl RemoteApp {
             .as_ref()
             .expect("Remote app has no active primary selection offer.");
         self.receive_primary_data_offer(&offer.offer, mime_type)
+    }
+
+    pub fn set_ext_dc_clipboard(
+        &mut self,
+        mime_type: &str,
+        payload: Vec<u8>,
+    ) -> ExtDataControlSourceV1 {
+        let mgr = self
+            .state
+            .ext_dc_manager
+            .as_ref()
+            .expect("Remote app has not bound ext_data_control_manager_v1.");
+        let device = self
+            .state
+            .ext_dc_device
+            .as_ref()
+            .expect("Remote app has not created ext_data_control_device_v1.");
+        let source = mgr.create_data_source(&self.qh, ());
+        source.offer(mime_type.to_string());
+        self.state
+            .ext_dc_source_payloads
+            .insert(source.id(), payload);
+        device.set_selection(Some(&source));
+        self.conn
+            .flush()
+            .expect("Failed to flush ext data-control set_selection.");
+        source
+    }
+
+    pub fn clear_ext_dc_clipboard(&self) {
+        let device = self
+            .state
+            .ext_dc_device
+            .as_ref()
+            .expect("Remote app has not created ext_data_control_device_v1.");
+        device.set_selection(None);
+        self.conn
+            .flush()
+            .expect("Failed to flush ext data-control clear clipboard.");
+    }
+
+    pub fn set_ext_dc_primary(
+        &mut self,
+        mime_type: &str,
+        payload: Vec<u8>,
+    ) -> ExtDataControlSourceV1 {
+        let mgr = self
+            .state
+            .ext_dc_manager
+            .as_ref()
+            .expect("Remote app has not bound ext_data_control_manager_v1.");
+        let device = self
+            .state
+            .ext_dc_device
+            .as_ref()
+            .expect("Remote app has not created ext_data_control_device_v1.");
+        let source = mgr.create_data_source(&self.qh, ());
+        source.offer(mime_type.to_string());
+        self.state
+            .ext_dc_source_payloads
+            .insert(source.id(), payload);
+        device.set_primary_selection(Some(&source));
+        self.conn
+            .flush()
+            .expect("Failed to flush ext data-control set_primary_selection.");
+        source
+    }
+
+    pub fn clear_ext_dc_primary(&self) {
+        let device = self
+            .state
+            .ext_dc_device
+            .as_ref()
+            .expect("Remote app has not created ext_data_control_device_v1.");
+        device.set_primary_selection(None);
+        self.conn
+            .flush()
+            .expect("Failed to flush ext data-control clear primary.");
+    }
+
+    pub fn receive_ext_dc_offer(
+        &self,
+        offer: &ExtDataControlOfferV1,
+        mime_type: &str,
+    ) -> AsyncPipeReader {
+        let (reader, write_fd) = AsyncPipeReader::pipe();
+        offer.receive(mime_type.to_string(), write_fd.as_fd());
+        drop(write_fd);
+        self.conn
+            .flush()
+            .expect("Failed to flush ext data-control offer receive.");
+        reader
+    }
+
+    pub fn receive_ext_dc_clipboard(&self, mime_type: &str) -> AsyncPipeReader {
+        let offer = self
+            .state
+            .ext_dc_clipboard_offer
+            .as_ref()
+            .expect("Remote app has no active ext data-control clipboard offer.");
+        self.receive_ext_dc_offer(&offer.offer, mime_type)
+    }
+
+    pub fn receive_ext_dc_primary(&self, mime_type: &str) -> AsyncPipeReader {
+        let offer = self
+            .state
+            .ext_dc_primary_offer
+            .as_ref()
+            .expect("Remote app has no active ext data-control primary offer.");
+        self.receive_ext_dc_offer(&offer.offer, mime_type)
+    }
+
+    pub fn set_wlr_dc_clipboard(
+        &mut self,
+        mime_type: &str,
+        payload: Vec<u8>,
+    ) -> ZwlrDataControlSourceV1 {
+        let mgr = self
+            .state
+            .wlr_dc_manager
+            .as_ref()
+            .expect("Remote app has not bound zwlr_data_control_manager_v1.");
+        let device = self
+            .state
+            .wlr_dc_device
+            .as_ref()
+            .expect("Remote app has not created zwlr_data_control_device_v1.");
+        let source = mgr.create_data_source(&self.qh, ());
+        source.offer(mime_type.to_string());
+        self.state
+            .wlr_dc_source_payloads
+            .insert(source.id(), payload);
+        device.set_selection(Some(&source));
+        self.conn
+            .flush()
+            .expect("Failed to flush wlr data-control set_selection.");
+        source
+    }
+
+    pub fn clear_wlr_dc_clipboard(&self) {
+        let device = self
+            .state
+            .wlr_dc_device
+            .as_ref()
+            .expect("Remote app has not created zwlr_data_control_device_v1.");
+        device.set_selection(None);
+        self.conn
+            .flush()
+            .expect("Failed to flush wlr data-control clear clipboard.");
+    }
+
+    pub fn set_wlr_dc_primary(
+        &mut self,
+        mime_type: &str,
+        payload: Vec<u8>,
+    ) -> ZwlrDataControlSourceV1 {
+        let mgr = self
+            .state
+            .wlr_dc_manager
+            .as_ref()
+            .expect("Remote app has not bound zwlr_data_control_manager_v1.");
+        let device = self
+            .state
+            .wlr_dc_device
+            .as_ref()
+            .expect("Remote app has not created zwlr_data_control_device_v1.");
+        let source = mgr.create_data_source(&self.qh, ());
+        source.offer(mime_type.to_string());
+        self.state
+            .wlr_dc_source_payloads
+            .insert(source.id(), payload);
+        device.set_primary_selection(Some(&source));
+        self.conn
+            .flush()
+            .expect("Failed to flush wlr data-control set_primary_selection.");
+        source
+    }
+
+    pub fn receive_wlr_dc_clipboard(&self, mime_type: &str) -> AsyncPipeReader {
+        let offer = self
+            .state
+            .wlr_dc_clipboard_offer
+            .as_ref()
+            .expect("Remote app has no active wlr data-control clipboard offer.");
+        let (reader, write_fd) = AsyncPipeReader::pipe();
+        offer.offer.receive(mime_type.to_string(), write_fd.as_fd());
+        drop(write_fd);
+        self.conn
+            .flush()
+            .expect("Failed to flush wlr data-control clipboard receive.");
+        reader
+    }
+
+    pub fn receive_wlr_dc_primary(&self, mime_type: &str) -> AsyncPipeReader {
+        let offer = self
+            .state
+            .wlr_dc_primary_offer
+            .as_ref()
+            .expect("Remote app has no active wlr data-control primary offer.");
+        let (reader, write_fd) = AsyncPipeReader::pipe();
+        offer.offer.receive(mime_type.to_string(), write_fd.as_fd());
+        drop(write_fd);
+        self.conn
+            .flush()
+            .expect("Failed to flush wlr data-control primary receive.");
+        reader
     }
 
     pub fn accept_dnd_offer(&self, serial: u32, mime_type: &str, action: DndAction) {

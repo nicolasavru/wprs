@@ -51,8 +51,10 @@ use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
+use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
+use smithay_client_toolkit::reexports::protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
 use smithay_client_toolkit::registry::ProvidesRegistryState;
 use smithay_client_toolkit::registry::RegistryState;
 use smithay_client_toolkit::registry_handlers;
@@ -80,13 +82,15 @@ use smithay_client_toolkit::shm::ShmHandler;
 use tracing::Span;
 
 use crate::args;
+use crate::client::HostDataControlDevice;
 use crate::client::HostSelectionOffer;
 use crate::client::RemoteClient;
 use crate::client::Role;
-use crate::client::SeatObject;
 use crate::client::WprsClientState;
 use crate::client::subsurface;
 use crate::prelude::*;
+use crate::selection;
+use crate::selection::HostSelectionBackend;
 use crate::serialization::Event;
 use crate::serialization::SendType;
 use crate::serialization::wayland;
@@ -383,7 +387,9 @@ impl SeatHandler for WprsClientState {
         &mut self.globals.seat_state
     }
 
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
+        self.ensure_seat_object(seat);
+    }
 
     fn new_capability(
         &mut self,
@@ -392,32 +398,8 @@ impl SeatHandler for WprsClientState {
         seat: WlSeat,
         capability: Capability,
     ) {
-        let seat_obj =
-            if let Some(seat_obj) = self.input.seat_objects.iter_mut().find(|s| s.seat == seat) {
-                seat_obj
-            } else {
-                // Create the data device here for this seat.
-                let data_device = self
-                    .globals
-                    .data_device_manager_state
-                    .get_data_device(qh, &seat);
-
-                let primary_selection_device =
-                    self.globals.primary_selection_manager_state.as_ref().map(
-                        |primary_selection_manager_state| {
-                            primary_selection_manager_state.get_selection_device(qh, &seat)
-                        },
-                    );
-
-                self.input.seat_objects.push(SeatObject {
-                    seat: seat.clone(),
-                    keyboard: None,
-                    pointer: None,
-                    data_device,
-                    primary_selection_device,
-                });
-                self.input.seat_objects.last_mut().unwrap()
-            };
+        let seat_idx = self.ensure_seat_object(seat.clone());
+        let seat_obj = &mut self.input.seat_objects[seat_idx];
 
         if capability == Capability::Keyboard && seat_obj.keyboard.is_none() {
             debug!("set keyboard capability");
@@ -466,7 +448,9 @@ impl SeatHandler for WprsClientState {
         }
     }
 
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
+        self.input.seat_objects.retain(|s| s.seat != seat);
+    }
 }
 
 impl KeyboardHandler for WprsClientState {
@@ -862,14 +846,27 @@ impl DataDeviceHandler for WprsClientState {
         _qh: &QueueHandle<Self>,
         data_device: &WlDataDevice,
     ) {
-        let offer = self
+        let Some(seat_obj) = self
             .input
-            .data_device_for(data_device)
-            .and_then(|dd| dd.data().selection_offer())
-            .map(|offer| {
-                let mime_types = offer.with_mime_types(<[String]>::to_vec);
-                (HostSelectionOffer::Clipboard(offer), mime_types)
-            });
+            .seat_objects
+            .iter()
+            .find(|seat| seat.data_device.inner() == data_device)
+        else {
+            return;
+        };
+        let active_dc = seat_obj
+            .data_control_device
+            .as_ref()
+            .map(HostDataControlDevice::protocol);
+        if selection::active_selection_backend(active_dc, SelectionKind::Clipboard)
+            != HostSelectionBackend::DataDevice
+        {
+            return;
+        }
+        let offer = seat_obj.data_device.data().selection_offer().map(|offer| {
+            let mime_types = offer.with_mime_types(<[String]>::to_vec);
+            (HostSelectionOffer::Clipboard(offer), mime_types)
+        });
         self.on_host_selection_offer(SelectionKind::Clipboard, offer);
     }
 
@@ -988,9 +985,12 @@ impl DataSourceHandler for WprsClientState {
             return;
         }
         let Some(source_id) = self.selection.dnd_source_id_for(source) else {
-            if !self.on_host_source_send_request(SelectionKind::Clipboard, mime, write_pipe, |h| {
-                h.matches_data_source(source)
-            }) {
+            if !self.on_host_source_send_request(
+                SelectionKind::Clipboard,
+                mime,
+                OwnedFd::from(write_pipe),
+                |h| h.matches_data_source(source),
+            ) {
                 debug!("Ignoring send_request for inactive data source.");
             }
             return;
@@ -1086,12 +1086,25 @@ impl PrimarySelectionDeviceHandler for WprsClientState {
         if self.globals.primary_selection_manager_state.is_none() {
             return;
         }
-        let offer = self
-            .input
-            .seat_objects
-            .iter()
-            .filter_map(|seat| seat.primary_selection_device.as_ref())
-            .find(|device| device.inner() == primary_selection_device)
+        let Some(seat_obj) = self.input.seat_objects.iter().find(|seat| {
+            seat.primary_selection_device
+                .as_ref()
+                .is_some_and(|device| device.inner() == primary_selection_device)
+        }) else {
+            return;
+        };
+        let active_dc = seat_obj
+            .data_control_device
+            .as_ref()
+            .map(HostDataControlDevice::protocol);
+        if selection::active_selection_backend(active_dc, SelectionKind::Primary)
+            != HostSelectionBackend::DataDevice
+        {
+            return;
+        }
+        let offer = seat_obj
+            .primary_selection_device
+            .as_ref()
             .and_then(|device| device.data().selection_offer())
             .map(|offer| {
                 let mime_types = offer.with_mime_types(<[String]>::to_vec);
@@ -1111,9 +1124,12 @@ impl PrimarySelectionSourceHandler for WprsClientState {
         mime: String,
         write_pipe: WritePipe,
     ) {
-        if !self.on_host_source_send_request(SelectionKind::Primary, mime, write_pipe, |h| {
-            h.matches_primary_source(source)
-        }) {
+        if !self.on_host_source_send_request(
+            SelectionKind::Primary,
+            mime,
+            OwnedFd::from(write_pipe),
+            |h| h.matches_primary_source(source),
+        ) {
             debug!("Ignoring send_request for inactive primary selection source.");
         }
     }
@@ -1139,6 +1155,8 @@ smithay_client_toolkit::delegate_registry!(WprsClientState);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpViewporter);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwlrDataControlManagerV1);
 
 impl ProvidesRegistryState for WprsClientState {
     fn registry(&mut self) -> &mut RegistryState {

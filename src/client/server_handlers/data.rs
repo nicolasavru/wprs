@@ -21,6 +21,7 @@ use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
 use smithay_client_toolkit::shell::WaylandSurface;
 
+use crate::client::HostDataControlDevice;
 use crate::client::HostSelectionSource;
 use crate::client::RemoteSurface;
 use crate::client::WprsClientState;
@@ -28,6 +29,7 @@ use crate::fallible_entry::FallibleEntryExt;
 use crate::prelude::*;
 use crate::selection;
 use crate::selection::ApplyPeerOutcome;
+use crate::selection::HostSelectionBackend;
 use crate::serialization::Event;
 use crate::serialization::SendType;
 use crate::serialization::wayland::ClientSurface;
@@ -67,25 +69,43 @@ impl WprsClientState {
                     locked,
                     |clean_mimes| {
                         let seat_obj = self.input.seat_objects.last()?;
-                        let serial = resolved_serial?;
                         let marked = selection::with_echo_marker(clean_mimes);
-                        let mime_strs = marked.iter().map(String::as_str);
-                        match kind {
-                            SelectionKind::Clipboard => {
-                                let source = self
-                                    .globals
-                                    .data_device_manager_state
-                                    .create_copy_paste_source(&self.qh, mime_strs);
-                                source.set_selection(&seat_obj.data_device, serial);
-                                Some(HostSelectionSource::Clipboard(source))
+                        let active_dc = seat_obj
+                            .data_control_device
+                            .as_ref()
+                            .map(HostDataControlDevice::protocol);
+                        match selection::active_selection_backend(active_dc, kind) {
+                            HostSelectionBackend::DataControl(_) => {
+                                let manager = self.globals.data_control_manager.as_ref()?;
+                                let device = seat_obj.data_control_device.as_ref()?;
+                                let source = manager.create_data_source(&self.qh, &marked);
+                                device.set_selection(kind, Some(&source));
+                                Some(HostSelectionSource::DataControl(source))
                             },
-                            SelectionKind::Primary => {
-                                let manager =
-                                    self.globals.primary_selection_manager_state.as_ref()?;
-                                let device = seat_obj.primary_selection_device.as_ref()?;
-                                let source = manager.create_selection_source(&self.qh, mime_strs);
-                                source.set_selection(device, serial);
-                                Some(HostSelectionSource::Primary(source))
+                            HostSelectionBackend::DataDevice => {
+                                let serial = resolved_serial?;
+                                let mime_strs = marked.iter().map(String::as_str);
+                                match kind {
+                                    SelectionKind::Clipboard => {
+                                        let source = self
+                                            .globals
+                                            .data_device_manager_state
+                                            .create_copy_paste_source(&self.qh, mime_strs);
+                                        source.set_selection(&seat_obj.data_device, serial);
+                                        Some(HostSelectionSource::Clipboard(source))
+                                    },
+                                    SelectionKind::Primary => {
+                                        let manager = self
+                                            .globals
+                                            .primary_selection_manager_state
+                                            .as_ref()?;
+                                        let device = seat_obj.primary_selection_device.as_ref()?;
+                                        let source =
+                                            manager.create_selection_source(&self.qh, mime_strs);
+                                        source.set_selection(device, serial);
+                                        Some(HostSelectionSource::Primary(source))
+                                    },
+                                }
                             },
                         }
                     },
@@ -107,15 +127,24 @@ impl WprsClientState {
                         );
                     },
                     ApplyPeerOutcome::ClearedPeer { previous } => {
-                        if let (Some(seat_obj), Some(serial)) =
-                            (self.input.seat_objects.last(), resolved_serial)
-                        {
-                            match kind {
-                                SelectionKind::Clipboard => {
-                                    seat_obj.data_device.unset_selection(serial);
+                        if let Some(seat_obj) = self.input.seat_objects.last() {
+                            match &previous {
+                                HostSelectionSource::DataControl(_) => {
+                                    if let Some(device) = &seat_obj.data_control_device
+                                        && device.handles(kind)
+                                    {
+                                        device.set_selection(kind, None);
+                                    }
                                 },
-                                SelectionKind::Primary => {
-                                    if let Some(device) = &seat_obj.primary_selection_device {
+                                HostSelectionSource::Clipboard(_) => {
+                                    if let Some(serial) = resolved_serial {
+                                        seat_obj.data_device.unset_selection(serial);
+                                    }
+                                },
+                                HostSelectionSource::Primary(_) => {
+                                    if let (Some(device), Some(serial)) =
+                                        (&seat_obj.primary_selection_device, resolved_serial)
+                                    {
                                         device.unset_selection(serial);
                                     }
                                 },

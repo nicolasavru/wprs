@@ -30,6 +30,14 @@ use std::time::Duration;
 use std::time::Instant;
 
 use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1 as server_ext_dc_device;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1::ExtDataControlDeviceV1 as ServerExtDcDevice;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1 as server_ext_dc_mgr;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1 as ServerExtDcManager;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1 as server_ext_dc_offer;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1 as ServerExtDcOffer;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1 as server_ext_dc_source;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1 as ServerExtDcSource;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1 as server_primary_mgr;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ServerPrimaryManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1 as server_primary_device;
@@ -47,6 +55,14 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel as s
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel as ServerXdgToplevel;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase as ServerXdgWmBase;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1 as server_wlr_dc_device;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1 as ServerWlrDcDevice;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1 as server_wlr_dc_mgr;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1 as ServerWlrDcManager;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_offer_v1 as server_wlr_dc_offer;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_offer_v1::ZwlrDataControlOfferV1 as ServerWlrDcOffer;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_source_v1 as server_wlr_dc_source;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_source_v1::ZwlrDataControlSourceV1 as ServerWlrDcSource;
 use smithay::reexports::wayland_server::Client as ServerClient;
 use smithay::reexports::wayland_server::DataInit;
 use smithay::reexports::wayland_server::Dispatch as ServerDispatch;
@@ -144,6 +160,35 @@ enum HostRecordedReq {
     OfferReceive(String),
     OfferFinish,
     OfferDestroy,
+    ExtDcSetSelection {
+        has_source: bool,
+    },
+    ExtDcSetPrimarySelection {
+        has_source: bool,
+    },
+    ExtDcSourceOffer(String),
+    ExtDcSourceDestroy,
+    ExtDcOfferDestroy,
+    ExtDcDeviceDestroy,
+    WlrDcSetSelection {
+        has_source: bool,
+    },
+    WlrDcSetPrimarySelection {
+        has_source: bool,
+    },
+    WlrDcSourceOffer(String),
+    WlrDcSourceDestroy,
+    WlrDcOfferDestroy,
+    WlrDcDeviceDestroy,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostDataControlMode {
+    None,
+    ExtV1,
+    WlrV2,
+    WlrV1,
+    BothExtAndWlr,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -199,6 +244,8 @@ struct MockHostState {
     cursor_set_has_surface: Vec<bool>,
     data_device: Option<ServerWlDataDevice>,
     primary_device: Option<ServerPrimaryDevice>,
+    ext_dc_device: Option<ServerExtDcDevice>,
+    wlr_dc_device: Option<ServerWlrDcDevice>,
     surfaces: Vec<ServerWlSurface>,
     pending_buffers: HashMap<u32, ServerWlBuffer>,
     hold_committed_buffers: bool,
@@ -210,8 +257,12 @@ struct MockHostState {
     xdg_popups: HashMap<u32, ServerXdgPopup>,
     last_source: Option<ServerWlDataSource>,
     last_primary_source: Option<ServerPrimarySource>,
+    last_ext_dc_source: Option<ServerExtDcSource>,
+    last_wlr_dc_source: Option<ServerWlrDcSource>,
     receive_fds: Vec<(String, OwnedFd)>,
     primary_receive_fds: Vec<(String, OwnedFd)>,
+    ext_dc_receive_fds: Vec<(String, OwnedFd)>,
+    wlr_dc_receive_fds: Vec<(String, OwnedFd)>,
     reqs: Vec<HostRecordedReq>,
     xdg_reqs: Vec<HostXdgReq>,
 }
@@ -954,6 +1005,226 @@ impl ServerDispatch<ServerWlDataOffer, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerExtDcManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerExtDcManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerExtDcManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerExtDcManager,
+        request: server_ext_dc_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ext_dc_mgr::Request::CreateDataSource { id } => {
+                state.last_ext_dc_source = Some(data_init.init(id, ()));
+            },
+            server_ext_dc_mgr::Request::GetDataDevice { id, .. } => {
+                state.ext_dc_device = Some(data_init.init(id, ()));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerExtDcSource, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerExtDcSource,
+        request: server_ext_dc_source::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ext_dc_source::Request::Offer { mime_type } => {
+                state
+                    .reqs
+                    .push(HostRecordedReq::ExtDcSourceOffer(mime_type));
+            },
+            server_ext_dc_source::Request::Destroy => {
+                state.reqs.push(HostRecordedReq::ExtDcSourceDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerExtDcDevice, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerExtDcDevice,
+        request: server_ext_dc_device::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ext_dc_device::Request::SetSelection { source } => {
+                state.reqs.push(HostRecordedReq::ExtDcSetSelection {
+                    has_source: source.is_some(),
+                });
+            },
+            server_ext_dc_device::Request::SetPrimarySelection { source } => {
+                state.reqs.push(HostRecordedReq::ExtDcSetPrimarySelection {
+                    has_source: source.is_some(),
+                });
+            },
+            server_ext_dc_device::Request::Destroy => {
+                state.reqs.push(HostRecordedReq::ExtDcDeviceDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerExtDcOffer, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerExtDcOffer,
+        request: server_ext_dc_offer::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_ext_dc_offer::Request::Receive { mime_type, fd } => {
+                state.ext_dc_receive_fds.push((mime_type, fd));
+            },
+            server_ext_dc_offer::Request::Destroy => {
+                state.reqs.push(HostRecordedReq::ExtDcOfferDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<ServerWlrDcManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerWlrDcManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerWlrDcManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlrDcManager,
+        request: server_wlr_dc_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_wlr_dc_mgr::Request::CreateDataSource { id } => {
+                state.last_wlr_dc_source = Some(data_init.init(id, ()));
+            },
+            server_wlr_dc_mgr::Request::GetDataDevice { id, .. } => {
+                state.wlr_dc_device = Some(data_init.init(id, ()));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerWlrDcSource, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlrDcSource,
+        request: server_wlr_dc_source::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_wlr_dc_source::Request::Offer { mime_type } => {
+                state
+                    .reqs
+                    .push(HostRecordedReq::WlrDcSourceOffer(mime_type));
+            },
+            server_wlr_dc_source::Request::Destroy => {
+                state.reqs.push(HostRecordedReq::WlrDcSourceDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerWlrDcDevice, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlrDcDevice,
+        request: server_wlr_dc_device::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_wlr_dc_device::Request::SetSelection { source } => {
+                state.reqs.push(HostRecordedReq::WlrDcSetSelection {
+                    has_source: source.is_some(),
+                });
+            },
+            server_wlr_dc_device::Request::SetPrimarySelection { source } => {
+                state.reqs.push(HostRecordedReq::WlrDcSetPrimarySelection {
+                    has_source: source.is_some(),
+                });
+            },
+            server_wlr_dc_device::Request::Destroy => {
+                state.reqs.push(HostRecordedReq::WlrDcDeviceDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerWlrDcOffer, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlrDcOffer,
+        request: server_wlr_dc_offer::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_wlr_dc_offer::Request::Receive { mime_type, fd } => {
+                state.wlr_dc_receive_fds.push((mime_type, fd));
+            },
+            server_wlr_dc_offer::Request::Destroy => {
+                state.reqs.push(HostRecordedReq::WlrDcOfferDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
 struct ClientDndHarness {
     display: Display<MockHostState>,
     host: MockHostState,
@@ -1013,7 +1284,10 @@ impl ClientDndHarness {
         out
     }
 
-    fn new_with_compositor_version(compositor_version: u32) -> (Self, HashMap<String, u32>) {
+    fn new_with_config(
+        compositor_version: u32,
+        data_control_mode: HostDataControlMode,
+    ) -> (Self, HashMap<String, u32>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
         dh.create_global::<MockHostState, ServerWlShm, _>(1, ());
@@ -1022,6 +1296,22 @@ impl ClientDndHarness {
         dh.create_global::<MockHostState, ServerXdgWmBase, _>(5, ());
         dh.create_global::<MockHostState, ServerWlDataDeviceManager, _>(3, ());
         dh.create_global::<MockHostState, ServerPrimaryManager, _>(1, ());
+        match data_control_mode {
+            HostDataControlMode::None => {},
+            HostDataControlMode::ExtV1 => {
+                dh.create_global::<MockHostState, ServerExtDcManager, _>(1, ());
+            },
+            HostDataControlMode::WlrV2 => {
+                dh.create_global::<MockHostState, ServerWlrDcManager, _>(2, ());
+            },
+            HostDataControlMode::WlrV1 => {
+                dh.create_global::<MockHostState, ServerWlrDcManager, _>(1, ());
+            },
+            HostDataControlMode::BothExtAndWlr => {
+                dh.create_global::<MockHostState, ServerWlrDcManager, _>(2, ());
+                dh.create_global::<MockHostState, ServerExtDcManager, _>(1, ());
+            },
+        }
         dh.create_global::<MockHostState, ServerWlSeat, _>(7, ());
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 1);
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 2);
@@ -1090,6 +1380,14 @@ impl ClientDndHarness {
         (harness, outputs_by_name)
     }
 
+    fn new_with_compositor_version(compositor_version: u32) -> (Self, HashMap<String, u32>) {
+        Self::new_with_config(compositor_version, HostDataControlMode::None)
+    }
+
+    fn new_with_data_control(mode: HostDataControlMode) -> Self {
+        Self::new_with_config(5, mode).0
+    }
+
     fn new() -> Self {
         Self::new_with_compositor_version(5).0
     }
@@ -1143,6 +1441,24 @@ impl ClientDndHarness {
             .as_ref()
             .unwrap()
             .data_offer(&offer);
+        offer
+    }
+
+    fn create_host_ext_dc_offer(&self) -> ServerExtDcOffer {
+        let client = self.host.client.as_ref().unwrap();
+        let offer = client
+            .create_resource::<ServerExtDcOffer, _, MockHostState>(&self.display.handle(), 1, ())
+            .unwrap();
+        self.host.ext_dc_device.as_ref().unwrap().data_offer(&offer);
+        offer
+    }
+
+    fn create_host_wlr_dc_offer(&self) -> ServerWlrDcOffer {
+        let client = self.host.client.as_ref().unwrap();
+        let offer = client
+            .create_resource::<ServerWlrDcOffer, _, MockHostState>(&self.display.handle(), 1, ())
+            .unwrap();
+        self.host.wlr_dc_device.as_ref().unwrap().data_offer(&offer);
         offer
     }
 

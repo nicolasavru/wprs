@@ -27,12 +27,13 @@ use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Rectangle;
 
 #[derive(Debug)]
-pub(crate) struct SeatObject<P> {
+pub(crate) struct SeatObject<P, D = ()> {
     pub(crate) seat: WlSeat,
     pub(crate) keyboard: Option<WlKeyboard>,
     pub(crate) pointer: Option<P>,
     pub(crate) data_device: DataDevice,
     pub(crate) primary_selection_device: Option<PrimarySelectionDevice>,
+    pub(crate) data_control_device: Option<D>,
 }
 
 /// Accumulated buffer-space surface damage. `Full` stays sticky until

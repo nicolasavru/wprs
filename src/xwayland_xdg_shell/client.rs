@@ -730,6 +730,7 @@ impl SeatHandler for WprsState {
                 pointer: None,
                 data_device,
                 primary_selection_device,
+                data_control_device: None,
             });
             self.client_state.seat_objects.last_mut().unwrap()
         };

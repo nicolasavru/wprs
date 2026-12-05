@@ -40,6 +40,7 @@ use wprs::args::VideoModeConfig;
 use wprs::client::ClientOptions;
 use wprs::client::HOST_FRAME_WITHHELD_THRESHOLD;
 use wprs::client::HeartbeatTickAction;
+use wprs::selection::DataControlProtocol;
 use wprs::serialization::CompressionMode;
 use wprs::serialization::JpegSubsamp;
 use wprs::serialization::TileCacheConfig;
@@ -48,6 +49,7 @@ use wprs::serialization::wayland::ContentType;
 use crate::harness::DEFAULT_TIMEOUT;
 use crate::harness::E2eHarness;
 use crate::mock_host::MockHost;
+use crate::mock_host::MockHostDataControl;
 use crate::remote_app::AppDndEvent;
 use crate::remote_app::AppKeyboardEvent;
 use crate::remote_app::AppPointerEvent;
@@ -4382,4 +4384,584 @@ fn e2e_subsurface_scoped_av1_video_mode_and_idle_lossless_refresh() {
     );
 
     drop(held_bufs);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_remote_data_control_headless_ext_and_wlr_bidirectional_and_lock_isolation() {
+    const MIME_UTF8: &str = "text/plain;charset=utf-8";
+
+    let mut h = E2eHarness::with_unfocused_mock_host(
+        "remote-data-control-headless",
+        ClientOptions::default(),
+        MockHost::with_data_control(MockHostDataControl::ExtV1),
+    );
+    let wlr_idx = h.add_extra_remote_app();
+
+    // Zero remote or host windows mapped, zero keyboard focus, zero input serials.
+    assert_eq!(h.host.toplevel_count(), 0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc binds host ext_data_control_v1",
+        |h| {
+            h.client
+                .as_ref()
+                .unwrap()
+                .state
+                .active_data_control_protocol()
+                == Some(DataControlProtocol::ExtV1)
+                && h.host.has_bound_data_control_device()
+        },
+    );
+
+    // 1. Headless remote `ext_data_control_v1` sets 150 KiB Clipboard + Primary ->
+    //    syncs to MockHost AND is locally readable by headless `zwlr_data_control_v1`.
+    let ext_clip_payload: Vec<u8> = (0..150 * 1024)
+        .map(|i| b'A' + ((i * 7 + (i >> 6)) % 26) as u8)
+        .collect();
+    let ext_prim_payload: Vec<u8> = (0..90 * 1024)
+        .map(|i| b'a' + ((i * 11 + (i >> 5)) % 26) as u8)
+        .collect();
+    let _ext_clip_src = h
+        .app
+        .set_ext_dc_clipboard(MIME_UTF8, ext_clip_payload.clone());
+    let _ext_prim_src = h
+        .app
+        .set_ext_dc_primary(MIME_UTF8, ext_prim_payload.clone());
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost and headless wlr client receive remote ext_data_control selections",
+        |h| {
+            h.host
+                .client_clipboard_mime_types()
+                .is_some_and(|m| m.iter().any(|s| s == MIME_UTF8))
+                && h.host
+                    .client_primary_mime_types()
+                    .is_some_and(|m| m.iter().any(|s| s == MIME_UTF8))
+                && h.extra_apps[wlr_idx]
+                    .state
+                    .wlr_dc_clipboard_offer
+                    .as_ref()
+                    .is_some_and(|o| o.mime_types.iter().any(|m| m == MIME_UTF8))
+                && h.extra_apps[wlr_idx]
+                    .state
+                    .wlr_dc_primary_offer
+                    .as_ref()
+                    .is_some_and(|o| o.mime_types.iter().any(|m| m == MIME_UTF8))
+        },
+    );
+
+    let mut host_clip_reader = h.host.request_client_clipboard(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(&mut host_clip_reader, "host reads remote ext clipboard"),
+        ext_clip_payload,
+    );
+    let mut host_prim_reader = h.host.request_client_primary(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(&mut host_prim_reader, "host reads remote ext primary"),
+        ext_prim_payload,
+    );
+
+    let mut local_wlr_clip_reader = h.extra_apps[wlr_idx].receive_wlr_dc_clipboard(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(
+            &mut local_wlr_clip_reader,
+            "headless wlr client reads remote ext clipboard locally"
+        ),
+        ext_clip_payload,
+    );
+    let mut local_wlr_prim_reader = h.extra_apps[wlr_idx].receive_wlr_dc_primary(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(
+            &mut local_wlr_prim_reader,
+            "headless wlr client reads remote ext primary locally"
+        ),
+        ext_prim_payload,
+    );
+
+    // 2. Headless `zwlr_data_control_v1` replaces both Clipboard + Primary ->
+    //    cancels `h.app`'s `ext` sources, updates MockHost, and is locally readable
+    //    by `h.app` via `ext_data_control_v1`.
+    h.app.state.ext_dc_clipboard_offer = None;
+    h.app.state.ext_dc_primary_offer = None;
+    let clip_sets_before = h.host.client_clipboard_set_count();
+    let prim_sets_before = h.host.client_primary_set_count();
+    let wlr_clip_payload = b"headless-wlr-clipboard-bytes".to_vec();
+    let wlr_prim_payload = b"headless-wlr-primary-bytes".to_vec();
+    let _wlr_clip_src =
+        h.extra_apps[wlr_idx].set_wlr_dc_clipboard(MIME_UTF8, wlr_clip_payload.clone());
+    let _wlr_prim_src =
+        h.extra_apps[wlr_idx].set_wlr_dc_primary(MIME_UTF8, wlr_prim_payload.clone());
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wlr selections replace ext sources and propagate to host and ext client",
+        |h| {
+            h.app.state.ext_dc_cancelled_count == 2
+                && h.host.client_clipboard_set_count() > clip_sets_before
+                && h.host.client_primary_set_count() > prim_sets_before
+                && h.app
+                    .state
+                    .ext_dc_clipboard_offer
+                    .as_ref()
+                    .is_some_and(|o| o.mime_types.iter().any(|m| m == MIME_UTF8))
+                && h.app
+                    .state
+                    .ext_dc_primary_offer
+                    .as_ref()
+                    .is_some_and(|o| o.mime_types.iter().any(|m| m == MIME_UTF8))
+        },
+    );
+
+    let mut host_clip2 = h.host.request_client_clipboard(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(&mut host_clip2, "host reads remote wlr clipboard"),
+        wlr_clip_payload,
+    );
+    let mut host_prim2 = h.host.request_client_primary(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(&mut host_prim2, "host reads remote wlr primary"),
+        wlr_prim_payload,
+    );
+    let mut local_ext_clip = h.app.receive_ext_dc_clipboard(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(
+            &mut local_ext_clip,
+            "headless ext client reads remote wlr clipboard locally"
+        ),
+        wlr_clip_payload,
+    );
+
+    // 3. Host sets Clipboard + Primary -> both headless `ext` and `wlr` clients
+    //    receive and read bit-exact bytes, then lock-screen clears both and
+    //    blocks pre-lock reads until unlock resyncs the latest host clipboard.
+    h.app.state.ext_dc_clipboard_offer = None;
+    h.app.state.ext_dc_primary_offer = None;
+    h.extra_apps[wlr_idx].state.wlr_dc_clipboard_offer = None;
+    h.extra_apps[wlr_idx].state.wlr_dc_primary_offer = None;
+
+    let host_clip_payload: Vec<u8> = (0..140 * 1024)
+        .map(|i| b'0' + ((i * 13 + (i >> 7)) % 10) as u8)
+        .collect();
+    let host_prim_payload = b"host-primary-to-headless-dc".to_vec();
+    h.host
+        .set_host_clipboard(vec![MIME_UTF8.to_string()], host_clip_payload.clone());
+    h.host
+        .set_host_primary(vec![MIME_UTF8.to_string()], host_prim_payload.clone());
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "headless ext and wlr clients receive host clipboard and primary",
+        |h| {
+            h.app.state.ext_dc_clipboard_offer.is_some()
+                && h.app.state.ext_dc_primary_offer.is_some()
+                && h.extra_apps[wlr_idx]
+                    .state
+                    .wlr_dc_clipboard_offer
+                    .as_ref()
+                    .is_some_and(|o| o.mime_types.iter().any(|m| m == MIME_UTF8))
+                && h.extra_apps[wlr_idx]
+                    .state
+                    .wlr_dc_primary_offer
+                    .as_ref()
+                    .is_some_and(|o| o.mime_types.iter().any(|m| m == MIME_UTF8))
+        },
+    );
+    let pre_lock_ext_offer = h
+        .app
+        .state
+        .ext_dc_clipboard_offer
+        .as_ref()
+        .unwrap()
+        .offer
+        .clone();
+    let mut ext_host_clip = h.app.receive_ext_dc_clipboard(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(&mut ext_host_clip, "headless ext reads host clipboard"),
+        host_clip_payload,
+    );
+    let mut wlr_host_prim = h.extra_apps[wlr_idx].receive_wlr_dc_primary(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(&mut wlr_host_prim, "headless wlr reads host primary"),
+        host_prim_payload,
+    );
+
+    // Lock session: host offers cleared on both headless data-control clients,
+    // pre-lock offer returns EOF, and locked host updates stay hidden.
+    h.client.as_mut().unwrap().state.set_session_locked(true);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "session lock clears host offers on headless ext and wlr clients",
+        |h| {
+            h.server.state().is_session_locked()
+                && h.app.state.ext_dc_clipboard_offer.is_none()
+                && h.app.state.ext_dc_primary_offer.is_none()
+                && h.extra_apps[wlr_idx].state.wlr_dc_clipboard_offer.is_none()
+                && h.extra_apps[wlr_idx].state.wlr_dc_primary_offer.is_none()
+        },
+    );
+    let mut locked_reader = h.app.receive_ext_dc_offer(&pre_lock_ext_offer, MIME_UTF8);
+    assert!(
+        h.read_pipe_to_end(&mut locked_reader, "pre-lock ext offer returns EOF")
+            .is_empty(),
+        "Zero host clipboard bytes may leak to headless data-control client while locked."
+    );
+    let post_unlock_clip = b"updated-while-locked-for-headless-dc".to_vec();
+    h.host
+        .set_host_clipboard(vec![MIME_UTF8.to_string()], post_unlock_clip.clone());
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert!(h.app.state.ext_dc_clipboard_offer.is_none());
+    assert!(h.extra_apps[wlr_idx].state.wlr_dc_clipboard_offer.is_none());
+
+    // Unlock resyncs latest host clipboard to both headless clients.
+    h.client.as_mut().unwrap().state.set_session_locked(false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "unlock resyncs host clipboard to headless ext and wlr clients",
+        |h| {
+            h.app.state.ext_dc_clipboard_offer.is_some()
+                && h.extra_apps[wlr_idx].state.wlr_dc_clipboard_offer.is_some()
+        },
+    );
+    let mut post_unlock_reader = h.app.receive_ext_dc_clipboard(MIME_UTF8);
+    assert_eq!(
+        h.read_pipe_to_end(
+            &mut post_unlock_reader,
+            "headless ext reads resynced clipboard"
+        ),
+        post_unlock_clip,
+    );
+
+    // 4. Clearing Clipboard & Primary from headless `ext_data_control_v1` clears
+    //    both `MockHost` and `extra_apps[wlr_idx]`.
+    let _src_c = h.app.set_ext_dc_clipboard(MIME_UTF8, b"temp-c".to_vec());
+    let _src_p = h.app.set_ext_dc_primary(MIME_UTF8, b"temp-p".to_vec());
+    h.pump_until(DEFAULT_TIMEOUT, "host sees temporary selections", |h| {
+        h.host.client_clipboard_mime_types().is_some()
+            && h.host.client_primary_mime_types().is_some()
+    });
+    h.app.clear_ext_dc_clipboard();
+    h.app.clear_ext_dc_primary();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host and wlr client observe cleared selections",
+        |h| {
+            h.host.client_clipboard_mime_types().is_none()
+                && h.host.client_primary_mime_types().is_none()
+                && h.extra_apps[wlr_idx].state.wlr_dc_clipboard_offer.is_none()
+                && h.extra_apps[wlr_idx].state.wlr_dc_primary_offer.is_none()
+        },
+    );
+    h.extra_apps[wlr_idx].clear_wlr_dc_clipboard();
+    assert_eq!(h.host.toplevel_count(), 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_host_data_control_ext_wlr_background_sync_zero_serials_and_finished_fallback() {
+    const MIME_UTF8: &str = "text/plain;charset=utf-8";
+    const BTN_LEFT: u32 = 0x110;
+
+    // 1. Host advertises BOTH `ext_data_control_v1` and `zwlr_data_control_v1`:
+    //    `wprsc` selects `ExtV1`, syncs Clipboard & Primary bidirectionally
+    //    with ZERO focused windows and ZERO input serials, then falls back
+    //    automatically to `wl_data_device` + `zwp_primary_selection_device_v1`
+    //    when the host revokes the device with `finished`.
+    {
+        let mut h = E2eHarness::with_unfocused_mock_host(
+            "host-dc-ext-and-fallback",
+            ClientOptions::default(),
+            MockHost::with_data_control(MockHostDataControl::BothExtAndWlr),
+        );
+        assert_eq!(h.host.toplevel_count(), 0);
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "wprsc binds host ext_data_control_v1 over wlr",
+            |h| {
+                h.client
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .active_data_control_protocol()
+                    == Some(DataControlProtocol::ExtV1)
+                    && h.host.has_bound_data_control_device()
+            },
+        );
+
+        let remote_clip = b"bg-remote-clip-no-serial".to_vec();
+        let remote_prim = b"bg-remote-prim-no-serial".to_vec();
+        let _src_clip = h.app.set_ext_dc_clipboard(MIME_UTF8, remote_clip.clone());
+        let _src_prim = h.app.set_ext_dc_primary(MIME_UTF8, remote_prim.clone());
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "unfocused host receives remote clipboard & primary via ext_data_control",
+            |h| {
+                h.host.state.dc_ext_set_count >= 2
+                    && h.host.client_clipboard_mime_types().is_some()
+                    && h.host.client_primary_mime_types().is_some()
+            },
+        );
+        assert_eq!(
+            h.host.state.dc_wlr_set_count, 0,
+            "wprsc must prefer ext_data_control_v1 over zwlr_data_control_v1"
+        );
+        let mut hr_clip = h.host.request_client_clipboard(MIME_UTF8);
+        assert_eq!(
+            h.read_pipe_to_end(&mut hr_clip, "host reads ext background clipboard"),
+            remote_clip,
+        );
+        let mut hr_prim = h.host.request_client_primary(MIME_UTF8);
+        assert_eq!(
+            h.read_pipe_to_end(&mut hr_prim, "host reads ext background primary"),
+            remote_prim,
+        );
+
+        // Host -> Remote background sync while unfocused (zero windows!).
+        h.app.state.ext_dc_clipboard_offer = None;
+        h.host
+            .set_host_clipboard(vec![MIME_UTF8.to_string()], b"host-bg-clip".to_vec());
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "remote app receives host background clipboard",
+            |h| h.app.state.ext_dc_clipboard_offer.is_some(),
+        );
+        let mut rr_clip = h.app.receive_ext_dc_clipboard(MIME_UTF8);
+        assert_eq!(
+            h.read_pipe_to_end(&mut rr_clip, "remote reads host background clipboard"),
+            b"host-bg-clip",
+        );
+
+        // Host revokes data-control device via `finished` -> `wprsc` destroys it
+        // and falls back seamlessly to `wl_data_device` + `zwp_primary_selection_device_v1`.
+        h.host.revoke_data_control();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "wprsc handles finished and destroys revoked data-control device",
+            |h| {
+                h.client
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .active_data_control_protocol()
+                    .is_none()
+                    && h.host.state.dc_device_destroy_count >= 1
+            },
+        );
+
+        // Map + focus a toplevel and click to supply a fallback serial, then
+        // verify bidirectional clipboard + primary over `wl_data_device` / primary!
+        let pixels = make_pattern_frame(160, 120, 47);
+        let (toplevel, _buf) = map_initial_toplevel(
+            &mut h,
+            "Fallback Window",
+            "org.wprs.e2e.dc-fallback",
+            None,
+            160,
+            120,
+            &pixels,
+        );
+        let host_surface = h.host.toplevel_surface(0);
+        let app_surface_id = toplevel.surface.id();
+        h.focus_host_data_device();
+        h.host.keyboard_focus(Some(&host_surface));
+        h.host.pointer_motion(&host_surface, 20.0, 20.0);
+        h.host.pointer_button(BTN_LEFT, true);
+        h.pump_until(DEFAULT_TIMEOUT, "focus and click after revocation", |h| {
+            h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+                )
+            }) && h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Button {
+                        button: BTN_LEFT,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        });
+        let press_serial = h
+            .app
+            .state
+            .pointer_events
+            .iter()
+            .find_map(|ev| match *ev {
+                AppPointerEvent::Button {
+                    serial,
+                    button: BTN_LEFT,
+                    pressed: true,
+                } => Some(serial),
+                _ => None,
+            })
+            .unwrap();
+        h.host.pointer_button(BTN_LEFT, false);
+
+        // Host -> Remote via fallback `wl_data_device`!
+        h.app.state.selection_offer = None;
+        h.host
+            .set_host_clipboard(vec![MIME_UTF8.to_string()], b"fallback-host-clip".to_vec());
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "remote app receives host clipboard via wl_data_device fallback",
+            |h| h.app.state.selection_offer.is_some(),
+        );
+        let mut fb_in = h.app.receive_selection_offer(MIME_UTF8);
+        assert_eq!(
+            h.read_pipe_to_end(&mut fb_in, "remote reads fallback host clipboard"),
+            b"fallback-host-clip",
+        );
+
+        // Remote -> Host via fallback `wl_data_device` + `zwp_primary_selection_device_v1`!
+        let clip_sets_before = h.host.client_clipboard_set_count();
+        let prim_sets_before = h.host.client_primary_set_count();
+        let _fb_clip_src = h.app.set_clipboard_selection(
+            MIME_UTF8,
+            b"fallback-remote-clip".to_vec(),
+            press_serial,
+        );
+        let _fb_prim_src =
+            h.app
+                .set_primary_selection(MIME_UTF8, b"fallback-remote-prim".to_vec(), press_serial);
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "host receives remote clipboard and primary via wl_data_device fallback",
+            |h| {
+                h.host.client_clipboard_set_count() > clip_sets_before
+                    && h.host.client_primary_set_count() > prim_sets_before
+            },
+        );
+        let mut fb_out_clip = h.host.request_client_clipboard(MIME_UTF8);
+        assert_eq!(
+            h.read_pipe_to_end(&mut fb_out_clip, "host reads fallback remote clipboard"),
+            b"fallback-remote-clip",
+        );
+        let mut fb_out_prim = h.host.request_client_primary(MIME_UTF8);
+        assert_eq!(
+            h.read_pipe_to_end(&mut fb_out_prim, "host reads fallback remote primary"),
+            b"fallback-remote-prim",
+        );
+    }
+
+    // 2. Host advertises `zwlr_data_control_v1` v2 only: background bidirectional
+    //    Clipboard & Primary sync with ZERO windows and ZERO serials.
+    {
+        let mut h = E2eHarness::with_unfocused_mock_host(
+            "host-dc-wlr-v2",
+            ClientOptions::default(),
+            MockHost::with_data_control(MockHostDataControl::WlrV2),
+        );
+        assert_eq!(h.host.toplevel_count(), 0);
+        h.pump_until(DEFAULT_TIMEOUT, "wprsc binds host wlr v2", |h| {
+            h.client
+                .as_ref()
+                .unwrap()
+                .state
+                .active_data_control_protocol()
+                == Some(DataControlProtocol::WlrV2)
+                && h.host.has_bound_data_control_device()
+        });
+
+        let _src_clip = h
+            .app
+            .set_wlr_dc_clipboard(MIME_UTF8, b"wlr-v2-bg-clip".to_vec());
+        let _src_prim = h
+            .app
+            .set_wlr_dc_primary(MIME_UTF8, b"wlr-v2-bg-prim".to_vec());
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "unfocused wlr v2 host receives clipboard & primary",
+            |h| {
+                h.host.state.dc_wlr_set_count >= 2
+                    && h.host.client_clipboard_mime_types().is_some()
+                    && h.host.client_primary_mime_types().is_some()
+            },
+        );
+        assert_eq!(h.host.state.dc_ext_set_count, 0);
+        let mut r_clip = h.host.request_client_clipboard(MIME_UTF8);
+        assert_eq!(
+            h.read_pipe_to_end(&mut r_clip, "wlr v2 host reads clipboard"),
+            b"wlr-v2-bg-clip",
+        );
+        let mut r_prim = h.host.request_client_primary(MIME_UTF8);
+        assert_eq!(
+            h.read_pipe_to_end(&mut r_prim, "wlr v2 host reads primary"),
+            b"wlr-v2-bg-prim",
+        );
+
+        h.app.state.wlr_dc_primary_offer = None;
+        h.host
+            .set_host_primary(vec![MIME_UTF8.to_string()], b"host-wlr-v2-prim".to_vec());
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "remote receives host wlr v2 primary",
+            |h| h.app.state.wlr_dc_primary_offer.is_some(),
+        );
+        let mut rr_prim = h.app.receive_wlr_dc_primary(MIME_UTF8);
+        assert_eq!(
+            h.read_pipe_to_end(&mut rr_prim, "remote reads host wlr v2 primary"),
+            b"host-wlr-v2-prim",
+        );
+    }
+
+    // 3. Host advertises `zwlr_data_control_v1` v1 only: Clipboard syncs in the
+    //    background with ZERO serials while Primary continues working over
+    //    `zwp_primary_selection_device_v1`!
+    {
+        let mut h = E2eHarness::with_unfocused_mock_host(
+            "host-dc-wlr-v1",
+            ClientOptions::default(),
+            MockHost::with_data_control(MockHostDataControl::WlrV1),
+        );
+        assert_eq!(h.host.toplevel_count(), 0);
+        h.pump_until(DEFAULT_TIMEOUT, "wprsc binds host wlr v1", |h| {
+            h.client
+                .as_ref()
+                .unwrap()
+                .state
+                .active_data_control_protocol()
+                == Some(DataControlProtocol::WlrV1)
+                && h.host.has_bound_data_control_device()
+        });
+
+        // Clipboard works in the background with ZERO windows and ZERO serials.
+        let _src_clip = h
+            .app
+            .set_ext_dc_clipboard(MIME_UTF8, b"wlr-v1-bg-clip".to_vec());
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "unfocused wlr v1 host receives clipboard without serial",
+            |h| {
+                h.host.state.dc_wlr_set_count >= 1 && h.host.client_clipboard_mime_types().is_some()
+            },
+        );
+        let mut r_clip = h.host.request_client_clipboard(MIME_UTF8);
+        assert_eq!(
+            h.read_pipe_to_end(&mut r_clip, "wlr v1 host reads clipboard"),
+            b"wlr-v1-bg-clip",
+        );
+
+        // Primary continues working via `zwp_primary_selection_device_v1` once focused!
+        h.focus_host_data_device();
+        h.app.state.ext_dc_primary_offer = None;
+        h.host.set_host_primary(
+            vec![MIME_UTF8.to_string()],
+            b"host-primary-via-zwp-on-wlr-v1".to_vec(),
+        );
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "remote receives host primary via zwp_primary_selection fallback on wlr v1",
+            |h| h.app.state.ext_dc_primary_offer.is_some(),
+        );
+        let mut r_prim = h.app.receive_ext_dc_primary(MIME_UTF8);
+        assert_eq!(
+            h.read_pipe_to_end(&mut r_prim, "remote reads primary on wlr v1 host"),
+            b"host-primary-via-zwp-on-wlr-v1",
+        );
+    }
 }

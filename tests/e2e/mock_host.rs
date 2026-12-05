@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::mem;
+use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -52,11 +53,31 @@ use smithay::output::Output;
 use smithay::output::PhysicalProperties;
 use smithay::output::Scale as OutputScale;
 use smithay::output::Subpixel;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1::ExtDataControlDeviceV1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_offer_v1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_offer_v1::ZwlrDataControlOfferV1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_source_v1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_source_v1::ZwlrDataControlSourceV1;
 use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::DataInit;
+use smithay::reexports::wayland_server::Dispatch;
 use smithay::reexports::wayland_server::Display;
 use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::reexports::wayland_server::GlobalDispatch;
+use smithay::reexports::wayland_server::New;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ClientData;
 use smithay::reexports::wayland_server::backend::ClientId;
@@ -114,6 +135,7 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 use wprs::compositor_utils;
 use wprs::serialization::wayland::ContentType;
+use wprs::serialization::wayland::SelectionKind;
 
 use crate::pipe_io::AsyncPipeReader;
 use crate::pipe_io::AsyncPipeWriter;
@@ -304,6 +326,112 @@ fn collect_direct_z_order(surface: &WlSurface) -> Vec<ObjectId> {
     order
 }
 
+/// Host compositor data-control advertisement mode for `MockHost`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MockHostDataControl {
+    None,
+    ExtV1,
+    WlrV2,
+    WlrV1,
+    BothExtAndWlr,
+}
+
+#[derive(Default)]
+struct MockDcSourceData {
+    mime_types: Mutex<Vec<String>>,
+    alive: AtomicBool,
+}
+
+impl MockDcSourceData {
+    fn new() -> Self {
+        Self {
+            mime_types: Mutex::new(Vec::new()),
+            alive: AtomicBool::new(true),
+        }
+    }
+
+    fn mime_types(&self) -> Vec<String> {
+        self.mime_types.lock().unwrap().clone()
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+enum MockHostDcSource {
+    Ext(ExtDataControlSourceV1),
+    Wlr(ZwlrDataControlSourceV1),
+}
+
+impl MockHostDcSource {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Ext(s) => s
+                .data::<MockDcSourceData>()
+                .is_some_and(|d| d.alive.load(Ordering::Acquire)),
+            Self::Wlr(s) => s
+                .data::<MockDcSourceData>()
+                .is_some_and(|d| d.alive.load(Ordering::Acquire)),
+        }
+    }
+
+    fn mime_types(&self) -> Vec<String> {
+        match self {
+            Self::Ext(s) => s
+                .data::<MockDcSourceData>()
+                .map(MockDcSourceData::mime_types)
+                .unwrap_or_default(),
+            Self::Wlr(s) => s
+                .data::<MockDcSourceData>()
+                .map(MockDcSourceData::mime_types)
+                .unwrap_or_default(),
+        }
+    }
+
+    fn send(&self, mime_type: String, fd: OwnedFd) {
+        match self {
+            Self::Ext(s) => s.send(mime_type, fd.as_fd()),
+            Self::Wlr(s) => s.send(mime_type, fd.as_fd()),
+        }
+    }
+
+    fn cancelled(&self) {
+        match self {
+            Self::Ext(s) => s.cancelled(),
+            Self::Wlr(s) => s.cancelled(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum MockHostDcOfferData {
+    HostPayload(Vec<u8>),
+    ClientSource(MockHostDcSource),
+}
+
+#[derive(Clone)]
+enum MockHostDcSelection {
+    Host {
+        mime_types: Vec<String>,
+        payload: Vec<u8>,
+    },
+    Client(MockHostDcSource),
+}
+
+impl MockHostDcSelection {
+    fn mime_types(&self) -> Vec<String> {
+        match self {
+            Self::Host { mime_types, .. } => mime_types.clone(),
+            Self::Client(src) => src.mime_types(),
+        }
+    }
+
+    fn offer_data(&self) -> MockHostDcOfferData {
+        match self {
+            Self::Host { payload, .. } => MockHostDcOfferData::HostPayload(payload.clone()),
+            Self::Client(src) => MockHostDcOfferData::ClientSource(src.clone()),
+        }
+    }
+}
+
 /// Inner state driven by Smithay's `Display<MockHostState>`.
 pub struct MockHostState {
     dh: DisplayHandle,
@@ -317,6 +445,8 @@ pub struct MockHostState {
     _default_output: (Output, GlobalId),
     data_device_state: DataDeviceState,
     primary_selection_state: PrimarySelectionState,
+    _ext_dc_global: Option<GlobalId>,
+    _wlr_dc_global: Option<GlobalId>,
     _viewporter_state: ViewporterState,
     _content_type_state: Option<ContentTypeState>,
     pub seat: Seat<Self>,
@@ -332,7 +462,15 @@ pub struct MockHostState {
     pub client_primary_mimes: Option<Vec<String>>,
     pub client_clipboard_set_count: usize,
     pub client_primary_set_count: usize,
+    pub dc_ext_set_count: usize,
+    pub dc_wlr_set_count: usize,
+    pub dc_device_destroy_count: usize,
     pub last_dnd_drop_validated: Option<bool>,
+
+    ext_dc_devices: Vec<ExtDataControlDeviceV1>,
+    wlr_dc_devices: Vec<ZwlrDataControlDeviceV1>,
+    dc_clipboard: Option<MockHostDcSelection>,
+    dc_primary: Option<MockHostDcSelection>,
 
     active_dnd: Option<ActiveHostDnd>,
     active_writers: Vec<AsyncPipeWriter>,
@@ -480,6 +618,125 @@ impl MockHostState {
             }
         }
         self.active_writers.retain_mut(|writer| !writer.poll());
+    }
+
+    fn send_ext_dc_selection(
+        dh: &DisplayHandle,
+        device: &ExtDataControlDeviceV1,
+        kind: SelectionKind,
+        selection: Option<&MockHostDcSelection>,
+    ) {
+        let Some(sel) = selection else {
+            match kind {
+                SelectionKind::Clipboard => device.selection(None),
+                SelectionKind::Primary => device.primary_selection(None),
+            }
+            return;
+        };
+        let Ok(client) = dh.get_client(device.id()) else {
+            return;
+        };
+        let Ok(offer) =
+            client.create_resource::<ExtDataControlOfferV1, _, Self>(dh, 1, sel.offer_data())
+        else {
+            return;
+        };
+        device.data_offer(&offer);
+        for mime in sel.mime_types() {
+            offer.offer(mime);
+        }
+        match kind {
+            SelectionKind::Clipboard => device.selection(Some(&offer)),
+            SelectionKind::Primary => device.primary_selection(Some(&offer)),
+        }
+    }
+
+    fn send_wlr_dc_selection(
+        dh: &DisplayHandle,
+        device: &ZwlrDataControlDeviceV1,
+        kind: SelectionKind,
+        selection: Option<&MockHostDcSelection>,
+    ) {
+        if kind == SelectionKind::Primary
+            && device.version() < zwlr_data_control_device_v1::EVT_PRIMARY_SELECTION_SINCE
+        {
+            return;
+        }
+        let Some(sel) = selection else {
+            match kind {
+                SelectionKind::Clipboard => device.selection(None),
+                SelectionKind::Primary => device.primary_selection(None),
+            }
+            return;
+        };
+        let Ok(client) = dh.get_client(device.id()) else {
+            return;
+        };
+        let Ok(offer) =
+            client.create_resource::<ZwlrDataControlOfferV1, _, Self>(dh, 1, sel.offer_data())
+        else {
+            return;
+        };
+        device.data_offer(&offer);
+        for mime in sel.mime_types() {
+            offer.offer(mime);
+        }
+        match kind {
+            SelectionKind::Clipboard => device.selection(Some(&offer)),
+            SelectionKind::Primary => device.primary_selection(Some(&offer)),
+        }
+    }
+
+    fn broadcast_dc_selection(&mut self, kind: SelectionKind) {
+        let sel = match kind {
+            SelectionKind::Clipboard => self.dc_clipboard.clone(),
+            SelectionKind::Primary => self.dc_primary.clone(),
+        };
+        self.ext_dc_devices.retain(Resource::is_alive);
+        for dev in &self.ext_dc_devices {
+            Self::send_ext_dc_selection(&self.dh, dev, kind, sel.as_ref());
+        }
+        self.wlr_dc_devices.retain(Resource::is_alive);
+        for dev in &self.wlr_dc_devices {
+            Self::send_wlr_dc_selection(&self.dh, dev, kind, sel.as_ref());
+        }
+    }
+
+    fn set_dc_client_selection(&mut self, kind: SelectionKind, source: Option<MockHostDcSource>) {
+        let slot = match kind {
+            SelectionKind::Clipboard => &mut self.dc_clipboard,
+            SelectionKind::Primary => &mut self.dc_primary,
+        };
+        let prev = mem::replace(slot, source.clone().map(MockHostDcSelection::Client));
+        if let Some(MockHostDcSelection::Client(old)) = prev
+            && Some(&old) != source.as_ref()
+            && old.is_alive()
+        {
+            old.cancelled();
+        }
+        let mimes = source.as_ref().map(MockHostDcSource::mime_types);
+        match kind {
+            SelectionKind::Clipboard => {
+                if mimes.is_some() {
+                    self.client_clipboard_set_count += 1;
+                }
+                self.client_clipboard_mimes = mimes;
+            },
+            SelectionKind::Primary => {
+                if mimes.is_some() {
+                    self.client_primary_set_count += 1;
+                }
+                self.client_primary_mimes = mimes;
+            },
+        }
+        match source {
+            Some(MockHostDcSource::Ext(_)) => self.dc_ext_set_count += 1,
+            Some(MockHostDcSource::Wlr(_)) => self.dc_wlr_set_count += 1,
+            None => {},
+        }
+        // Echo selection back onto data-control devices just like a real Wayland
+        // compositor so `wprsc`'s `_wprs_marker` echo suppression is tested E2E.
+        self.broadcast_dc_selection(kind);
     }
 }
 
@@ -676,6 +933,270 @@ impl PrimarySelectionHandler for MockHostState {
     }
 }
 
+impl GlobalDispatch<ExtDataControlManagerV1, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ExtDataControlManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ExtDataControlManagerV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ExtDataControlManagerV1,
+        request: ext_data_control_manager_v1::Request,
+        _data: &(),
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            ext_data_control_manager_v1::Request::CreateDataSource { id } => {
+                data_init.init(id, MockDcSourceData::new());
+            },
+            ext_data_control_manager_v1::Request::GetDataDevice { id, .. } => {
+                let device = data_init.init(id, ());
+                Self::send_ext_dc_selection(
+                    dh,
+                    &device,
+                    SelectionKind::Clipboard,
+                    state.dc_clipboard.as_ref(),
+                );
+                Self::send_ext_dc_selection(
+                    dh,
+                    &device,
+                    SelectionKind::Primary,
+                    state.dc_primary.as_ref(),
+                );
+                state.ext_dc_devices.push(device);
+            },
+            ext_data_control_manager_v1::Request::Destroy => {},
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, MockDcSourceData> for MockHostState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &ExtDataControlSourceV1,
+        request: ext_data_control_source_v1::Request,
+        data: &MockDcSourceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            ext_data_control_source_v1::Request::Offer { mime_type } => {
+                data.mime_types.lock().unwrap().push(mime_type);
+            },
+            ext_data_control_source_v1::Request::Destroy => {
+                data.alive.store(false, Ordering::Release);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlDeviceV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ExtDataControlDeviceV1,
+        request: ext_data_control_device_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            ext_data_control_device_v1::Request::SetSelection { source } => {
+                state.set_dc_client_selection(
+                    SelectionKind::Clipboard,
+                    source.map(MockHostDcSource::Ext),
+                );
+            },
+            ext_data_control_device_v1::Request::SetPrimarySelection { source } => {
+                state.set_dc_client_selection(
+                    SelectionKind::Primary,
+                    source.map(MockHostDcSource::Ext),
+                );
+            },
+            ext_data_control_device_v1::Request::Destroy => {
+                state.dc_device_destroy_count += 1;
+                state.ext_dc_devices.retain(|d| d != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlOfferV1, MockHostDcOfferData> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ExtDataControlOfferV1,
+        request: ext_data_control_offer_v1::Request,
+        data: &MockHostDcOfferData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let ext_data_control_offer_v1::Request::Receive { mime_type, fd } = request {
+            match data {
+                MockHostDcOfferData::HostPayload(bytes) => {
+                    state
+                        .active_writers
+                        .push(AsyncPipeWriter::new(fd, bytes.clone()));
+                },
+                MockHostDcOfferData::ClientSource(src) => {
+                    if src.is_alive() {
+                        src.send(mime_type, fd);
+                    }
+                },
+            }
+        }
+    }
+}
+
+impl GlobalDispatch<ZwlrDataControlManagerV1, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwlrDataControlManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwlrDataControlManagerV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwlrDataControlManagerV1,
+        request: zwlr_data_control_manager_v1::Request,
+        _data: &(),
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwlr_data_control_manager_v1::Request::CreateDataSource { id } => {
+                data_init.init(id, MockDcSourceData::new());
+            },
+            zwlr_data_control_manager_v1::Request::GetDataDevice { id, .. } => {
+                let device = data_init.init(id, ());
+                Self::send_wlr_dc_selection(
+                    dh,
+                    &device,
+                    SelectionKind::Clipboard,
+                    state.dc_clipboard.as_ref(),
+                );
+                Self::send_wlr_dc_selection(
+                    dh,
+                    &device,
+                    SelectionKind::Primary,
+                    state.dc_primary.as_ref(),
+                );
+                state.wlr_dc_devices.push(device);
+            },
+            zwlr_data_control_manager_v1::Request::Destroy => {},
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlSourceV1, MockDcSourceData> for MockHostState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &ZwlrDataControlSourceV1,
+        request: zwlr_data_control_source_v1::Request,
+        data: &MockDcSourceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwlr_data_control_source_v1::Request::Offer { mime_type } => {
+                data.mime_types.lock().unwrap().push(mime_type);
+            },
+            zwlr_data_control_source_v1::Request::Destroy => {
+                data.alive.store(false, Ordering::Release);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlDeviceV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwlrDataControlDeviceV1,
+        request: zwlr_data_control_device_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwlr_data_control_device_v1::Request::SetSelection { source } => {
+                state.set_dc_client_selection(
+                    SelectionKind::Clipboard,
+                    source.map(MockHostDcSource::Wlr),
+                );
+            },
+            zwlr_data_control_device_v1::Request::SetPrimarySelection { source } => {
+                if resource.version()
+                    >= zwlr_data_control_device_v1::REQ_SET_PRIMARY_SELECTION_SINCE
+                {
+                    state.set_dc_client_selection(
+                        SelectionKind::Primary,
+                        source.map(MockHostDcSource::Wlr),
+                    );
+                }
+            },
+            zwlr_data_control_device_v1::Request::Destroy => {
+                state.dc_device_destroy_count += 1;
+                state.wlr_dc_devices.retain(|d| d != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlOfferV1, MockHostDcOfferData> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwlrDataControlOfferV1,
+        request: zwlr_data_control_offer_v1::Request,
+        data: &MockHostDcOfferData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zwlr_data_control_offer_v1::Request::Receive { mime_type, fd } = request {
+            match data {
+                MockHostDcOfferData::HostPayload(bytes) => {
+                    state
+                        .active_writers
+                        .push(AsyncPipeWriter::new(fd, bytes.clone()));
+                },
+                MockHostDcOfferData::ClientSource(src) => {
+                    if src.is_alive() {
+                        src.send(mime_type, fd);
+                    }
+                },
+            }
+        }
+    }
+}
+
 smithay::delegate_dispatch2!(MockHostState);
 
 /// Minimal Smithay mock host compositor driving the host end of `wprsc`.
@@ -686,10 +1207,18 @@ pub struct MockHost {
 
 impl MockHost {
     pub fn new() -> Self {
-        Self::with_content_type(true)
+        Self::with_config(true, MockHostDataControl::None)
     }
 
     pub fn with_content_type(advertise_content_type: bool) -> Self {
+        Self::with_config(advertise_content_type, MockHostDataControl::None)
+    }
+
+    pub fn with_data_control(data_control: MockHostDataControl) -> Self {
+        Self::with_config(true, data_control)
+    }
+
+    pub fn with_config(advertise_content_type: bool, data_control: MockHostDataControl) -> Self {
         let display: Display<MockHostState> =
             Display::new().expect("Failed to create mock host Wayland display.");
         let dh = display.handle();
@@ -724,6 +1253,26 @@ impl MockHost {
         output.set_preferred(mode);
         let output_global = output.create_global::<MockHostState>(&dh);
 
+        let (ext_dc_global, wlr_dc_global) = match data_control {
+            MockHostDataControl::None => (None, None),
+            MockHostDataControl::ExtV1 => (
+                Some(dh.create_global::<MockHostState, ExtDataControlManagerV1, _>(1, ())),
+                None,
+            ),
+            MockHostDataControl::WlrV2 => (
+                None,
+                Some(dh.create_global::<MockHostState, ZwlrDataControlManagerV1, _>(2, ())),
+            ),
+            MockHostDataControl::WlrV1 => (
+                None,
+                Some(dh.create_global::<MockHostState, ZwlrDataControlManagerV1, _>(1, ())),
+            ),
+            MockHostDataControl::BothExtAndWlr => (
+                Some(dh.create_global::<MockHostState, ExtDataControlManagerV1, _>(1, ())),
+                Some(dh.create_global::<MockHostState, ZwlrDataControlManagerV1, _>(2, ())),
+            ),
+        };
+
         let state = MockHostState {
             dh: dh.clone(),
             start_time: Instant::now(),
@@ -736,6 +1285,8 @@ impl MockHost {
             _default_output: (output, output_global),
             data_device_state: DataDeviceState::new::<MockHostState>(&dh),
             primary_selection_state: PrimarySelectionState::new::<MockHostState>(&dh),
+            _ext_dc_global: ext_dc_global,
+            _wlr_dc_global: wlr_dc_global,
             _viewporter_state: ViewporterState::new::<MockHostState>(&dh),
             _content_type_state: advertise_content_type
                 .then(|| ContentTypeState::new::<MockHostState>(&dh)),
@@ -751,7 +1302,14 @@ impl MockHost {
             client_primary_mimes: None,
             client_clipboard_set_count: 0,
             client_primary_set_count: 0,
+            dc_ext_set_count: 0,
+            dc_wlr_set_count: 0,
+            dc_device_destroy_count: 0,
             last_dnd_drop_validated: None,
+            ext_dc_devices: Vec::new(),
+            wlr_dc_devices: Vec::new(),
+            dc_clipboard: None,
+            dc_primary: None,
             active_dnd: None,
             active_writers: Vec::new(),
             withhold_frame_callbacks: false,
@@ -1055,14 +1613,36 @@ impl MockHost {
         self.state.client_primary_set_count
     }
 
+    pub fn has_bound_data_control_device(&self) -> bool {
+        !self.state.ext_dc_devices.is_empty() || !self.state.wlr_dc_devices.is_empty()
+    }
+
+    pub fn revoke_data_control(&mut self) {
+        for dev in self.state.ext_dc_devices.drain(..) {
+            dev.finished();
+        }
+        for dev in self.state.wlr_dc_devices.drain(..) {
+            dev.finished();
+        }
+        self.state.dc_clipboard = None;
+        self.state.dc_primary = None;
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
     pub fn request_client_clipboard(&mut self, mime_type: &str) -> AsyncPipeReader {
         let (reader, write_fd) = AsyncPipeReader::pipe();
-        data_device::request_data_device_client_selection(
-            &self.state.seat,
-            mime_type.to_string(),
-            write_fd,
-        )
-        .expect("Failed to request client clipboard selection on mock host.");
+        if let Some(MockHostDcSelection::Client(src)) = &self.state.dc_clipboard {
+            src.send(mime_type.to_string(), write_fd);
+        } else {
+            data_device::request_data_device_client_selection(
+                &self.state.seat,
+                mime_type.to_string(),
+                write_fd,
+            )
+            .expect("Failed to request client clipboard selection on mock host.");
+        }
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
@@ -1071,12 +1651,16 @@ impl MockHost {
 
     pub fn request_client_primary(&mut self, mime_type: &str) -> AsyncPipeReader {
         let (reader, write_fd) = AsyncPipeReader::pipe();
-        primary_selection::request_primary_client_selection(
-            &self.state.seat,
-            mime_type.to_string(),
-            write_fd,
-        )
-        .expect("Failed to request client primary selection on mock host.");
+        if let Some(MockHostDcSelection::Client(src)) = &self.state.dc_primary {
+            src.send(mime_type.to_string(), write_fd);
+        } else {
+            primary_selection::request_primary_client_selection(
+                &self.state.seat,
+                mime_type.to_string(),
+                write_fd,
+            )
+            .expect("Failed to request client primary selection on mock host.");
+        }
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
@@ -1084,38 +1668,70 @@ impl MockHost {
     }
 
     pub fn set_host_clipboard(&mut self, mime_types: Vec<String>, payload: Vec<u8>) {
+        if let Some(MockHostDcSelection::Client(old)) =
+            self.state.dc_clipboard.replace(MockHostDcSelection::Host {
+                mime_types: mime_types.clone(),
+                payload: payload.clone(),
+            })
+            && old.is_alive()
+        {
+            old.cancelled();
+        }
         data_device::set_data_device_selection(
             &self.state.dh,
             &self.state.seat,
             mime_types,
             payload,
         );
+        self.state.broadcast_dc_selection(SelectionKind::Clipboard);
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
     }
 
     pub fn clear_host_clipboard(&mut self) {
+        if let Some(MockHostDcSelection::Client(old)) = self.state.dc_clipboard.take()
+            && old.is_alive()
+        {
+            old.cancelled();
+        }
         data_device::clear_data_device_selection(&self.state.dh, &self.state.seat);
+        self.state.broadcast_dc_selection(SelectionKind::Clipboard);
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
     }
 
     pub fn set_host_primary(&mut self, mime_types: Vec<String>, payload: Vec<u8>) {
+        if let Some(MockHostDcSelection::Client(old)) =
+            self.state.dc_primary.replace(MockHostDcSelection::Host {
+                mime_types: mime_types.clone(),
+                payload: payload.clone(),
+            })
+            && old.is_alive()
+        {
+            old.cancelled();
+        }
         primary_selection::set_primary_selection(
             &self.state.dh,
             &self.state.seat,
             mime_types,
             payload,
         );
+        self.state.broadcast_dc_selection(SelectionKind::Primary);
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
     }
 
     pub fn clear_host_primary(&mut self) {
+        if let Some(MockHostDcSelection::Client(old)) = self.state.dc_primary.take()
+            && old.is_alive()
+        {
+            old.cancelled();
+        }
         primary_selection::clear_primary_selection(&self.state.dh, &self.state.seat);
+        self.state.broadcast_dc_selection(SelectionKind::Primary);
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");

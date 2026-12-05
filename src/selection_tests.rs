@@ -439,3 +439,164 @@ fn test_selection_coordinator_clear_races_and_stale_cancel_guard() {
         SelectionOwner::Empty
     ));
 }
+
+#[test]
+fn test_data_control_protocol_priority_and_revocation_fallback() {
+    // Priority: ext_data_control_v1 > zwlr_data_control_v1 v2 > zwlr v1 > None.
+    assert_eq!(
+        DataControlProtocol::select(Some(1), Some(2)),
+        Some(DataControlProtocol::ExtV1)
+    );
+    assert_eq!(
+        DataControlProtocol::select(Some(2), Some(2)),
+        Some(DataControlProtocol::ExtV1)
+    );
+    assert_eq!(
+        DataControlProtocol::select(Some(1), None),
+        Some(DataControlProtocol::ExtV1)
+    );
+    assert_eq!(
+        DataControlProtocol::select(None, Some(2)),
+        Some(DataControlProtocol::WlrV2)
+    );
+    assert_eq!(
+        DataControlProtocol::select(None, Some(3)),
+        Some(DataControlProtocol::WlrV2)
+    );
+    assert_eq!(
+        DataControlProtocol::select(Some(0), Some(2)),
+        Some(DataControlProtocol::WlrV2)
+    );
+    assert_eq!(
+        DataControlProtocol::select(None, Some(1)),
+        Some(DataControlProtocol::WlrV1)
+    );
+    assert_eq!(DataControlProtocol::select(None, Some(0)), None);
+    assert_eq!(DataControlProtocol::select(None, None), None);
+
+    // Per-kind routing for ext v1 and wlr v2 covers both Clipboard and Primary.
+    for proto in [DataControlProtocol::ExtV1, DataControlProtocol::WlrV2] {
+        assert!(proto.handles(SelectionKind::Clipboard));
+        assert!(proto.handles(SelectionKind::Primary));
+        assert_eq!(
+            active_selection_backend(Some(proto), SelectionKind::Clipboard),
+            HostSelectionBackend::DataControl(proto)
+        );
+        assert_eq!(
+            active_selection_backend(Some(proto), SelectionKind::Primary),
+            HostSelectionBackend::DataControl(proto)
+        );
+    }
+
+    // wlr v1 handles Clipboard via data-control while keeping Primary on
+    // `zwp_primary_selection_device_v1` (`DataDevice`).
+    assert!(DataControlProtocol::WlrV1.handles(SelectionKind::Clipboard));
+    assert!(!DataControlProtocol::WlrV1.handles(SelectionKind::Primary));
+    assert_eq!(
+        active_selection_backend(Some(DataControlProtocol::WlrV1), SelectionKind::Clipboard),
+        HostSelectionBackend::DataControl(DataControlProtocol::WlrV1)
+    );
+    assert_eq!(
+        active_selection_backend(Some(DataControlProtocol::WlrV1), SelectionKind::Primary),
+        HostSelectionBackend::DataDevice
+    );
+
+    // Revoking data-control (`finished` -> `None`) falls back immediately to
+    // `DataDevice` for both Clipboard and Primary.
+    assert_eq!(
+        active_selection_backend(None, SelectionKind::Clipboard),
+        HostSelectionBackend::DataDevice
+    );
+    assert_eq!(
+        active_selection_backend(None, SelectionKind::Primary),
+        HostSelectionBackend::DataDevice
+    );
+}
+
+#[test]
+fn test_selection_coordinator_data_control_revocation_clears_only_data_control_locals() {
+    #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+    enum OfferHandle {
+        DataControl(u32),
+        DataDevice(u32),
+    }
+
+    let mut coord: SelectionCoordinator<OfferHandle, u32> = SelectionCoordinator::new();
+
+    // Clipboard owned by data-control, Primary owned by data-device (e.g. wlr v1).
+    coord.set_local(
+        SelectionKind::Clipboard,
+        vec!["text/plain".to_string()],
+        None,
+        OfferHandle::DataControl(1),
+        false,
+    );
+    coord.set_local(
+        SelectionKind::Primary,
+        vec!["text/plain".to_string()],
+        None,
+        OfferHandle::DataDevice(2),
+        false,
+    );
+
+    // Revoking data-control clears only the data-control local offer and emits
+    // a clear offer while leaving the data-device Primary offer intact.
+    let clip_clear = coord.clear_local_if(SelectionKind::Clipboard, false, |h| {
+        matches!(h, OfferHandle::DataControl(_))
+    });
+    assert!(matches!(
+        clip_clear,
+        ClearOutcome::Cleared {
+            previous: SelectionOwner::Local {
+                handle: OfferHandle::DataControl(1),
+                ..
+            },
+            outbound_offer: Some(SelectionMessage::Offer {
+                kind: SelectionKind::Clipboard,
+                mime_types,
+                ..
+            }),
+        } if mime_types.is_empty()
+    ));
+    let prim_clear = coord.clear_local_if(SelectionKind::Primary, false, |h| {
+        matches!(h, OfferHandle::DataControl(_))
+    });
+    assert!(matches!(prim_clear, ClearOutcome::Unchanged));
+    assert!(matches!(
+        coord.slot(SelectionKind::Primary),
+        SelectionOwner::Local {
+            handle: OfferHandle::DataDevice(2),
+            ..
+        }
+    ));
+
+    // When locked, revocation still clears the stale data-control local offer
+    // locally without emitting an outbound clear offer, and unlock does not
+    // resurrect it.
+    coord.set_local(
+        SelectionKind::Clipboard,
+        vec!["text/html".to_string()],
+        None,
+        OfferHandle::DataControl(3),
+        true,
+    );
+    let locked_clear = coord.clear_local_if(SelectionKind::Clipboard, true, |h| {
+        matches!(h, OfferHandle::DataControl(_))
+    });
+    assert!(matches!(
+        locked_clear,
+        ClearOutcome::Cleared {
+            outbound_offer: None,
+            ..
+        }
+    ));
+    let resynced = coord.resync_local_offers();
+    assert_eq!(resynced.len(), 1);
+    assert!(matches!(
+        &resynced[0],
+        SelectionMessage::Offer {
+            kind: SelectionKind::Primary,
+            ..
+        }
+    ));
+}
