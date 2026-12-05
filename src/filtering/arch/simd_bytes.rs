@@ -722,13 +722,13 @@ mod x86_avx512 {
     use std::arch::x86_64::_mm512_setzero_si512;
     use std::arch::x86_64::_mm512_srli_epi16;
     use std::arch::x86_64::_mm512_storeu_si512;
-    use std::arch::x86_64::_mm512_stream_si512;
     use std::arch::x86_64::_mm512_sub_epi8;
     use std::arch::x86_64::_mm512_subs_epu8;
     use std::arch::x86_64::_mm512_test_epi32_mask;
     use std::arch::x86_64::_mm512_xor_si512;
 
     use super::SimdBytes;
+    use crate::filtering::arch::intrinsics::_mm512_stream_si512;
 
     const SHIFT_LEFT1_IDX: [u8; 64] = {
         let mut t = [0u8; 64];
@@ -935,13 +935,13 @@ mod x86_avx2 {
     use std::arch::x86_64::_mm256_setzero_si256;
     use std::arch::x86_64::_mm256_srli_epi16;
     use std::arch::x86_64::_mm256_storeu_si256;
-    use std::arch::x86_64::_mm256_stream_si256;
     use std::arch::x86_64::_mm256_sub_epi8;
     use std::arch::x86_64::_mm256_subs_epu8;
     use std::arch::x86_64::_mm256_testz_si256;
     use std::arch::x86_64::_mm256_xor_si256;
 
     use super::SimdBytes;
+    use crate::filtering::arch::intrinsics::_mm256_stream_si256;
 
     #[derive(Copy, Clone)]
     #[repr(transparent)]
@@ -1178,12 +1178,12 @@ mod x86_ssse3 {
     use std::arch::x86_64::_mm_setzero_si128;
     use std::arch::x86_64::_mm_srli_epi16;
     use std::arch::x86_64::_mm_storeu_si128;
-    use std::arch::x86_64::_mm_stream_si128;
     use std::arch::x86_64::_mm_sub_epi8;
     use std::arch::x86_64::_mm_subs_epu8;
     use std::arch::x86_64::_mm_xor_si128;
 
     use super::SimdBytes;
+    use crate::filtering::arch::intrinsics::_mm_stream_si128;
 
     #[derive(Copy, Clone)]
     #[repr(transparent)]

@@ -872,10 +872,9 @@ fn test_scroll_probes_and_row_blit_cross_tier_parity() {
     //    for scrolling (`Xrgb8888`/`Argb8888`, up/down, split-pane) and
     //    non-scrolling (unchanged, alpha-only XRGB, typing, solid fill, tab
     //    switch) frames.
-    //    Under Miri, only `Scalar` is compiled (`tiers.len() == 1`); run a
-    //    compact 304x288 subset (`>= MIN_COPY_DIM` with 16px-aligned interior
-    //    split pane) using fast block-stamped unique rows so Miri exercises the
-    //    full detector in a few seconds.
+    //    Under Miri, run a compact 304x288 subset (`>= MIN_COPY_DIM` with
+    //    16px-aligned interior split pane) using fast block-stamped unique rows
+    //    so Miri exercises the full detector across compiled tiers in seconds.
     let (width, height, extra_h) = if cfg!(miri) {
         (304usize, 288usize, 32usize)
     } else {

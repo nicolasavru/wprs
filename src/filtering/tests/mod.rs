@@ -2284,8 +2284,42 @@ fn test_arch_kernel_matches_scalar_reference() {
     let tested = arch::verify_all_supported_kernels();
     assert_eq!(tested, arch::Tier::supported_tiers());
     assert!(!tested.is_empty());
+
+    // Confirm that compiling with SIMD target features genuinely exercises the
+    // matching SIMD tier (including under Miri) instead of falling through to
+    // scalar.
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(all(
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vbmi",
+        ))]
+        assert_eq!(tested, vec![arch::X86Tier::Avx512]);
+        #[cfg(all(
+            target_feature = "avx2",
+            not(all(
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+                target_feature = "avx512vbmi",
+            )),
+        ))]
+        assert!(tested.contains(&arch::X86Tier::Avx2));
+        #[cfg(all(
+            target_feature = "ssse3",
+            not(target_feature = "avx2"),
+            not(all(
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+                target_feature = "avx512vbmi",
+            )),
+        ))]
+        assert!(tested.contains(&arch::X86Tier::Ssse3));
+    }
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(tested[0].label(), "neon");
 }
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn test_x86_tier_detection_and_pruning() {
     let supported = arch::X86Tier::supported_tiers();

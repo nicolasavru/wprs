@@ -506,7 +506,7 @@ unsafe fn mg_count_suffix(suffix: MgSuffix<'_>, c0: u32, c1: u32, check1: bool) 
     (exact0, exact1)
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 pub(in crate::filtering) mod mg_avx2 {
     use std::arch::x86_64::__m256i;
     use std::arch::x86_64::_mm_add_epi32;

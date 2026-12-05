@@ -42,7 +42,7 @@
 //! - `x86`: `cfg`-pruned runtime dispatch across AVX-512 (512-bit), AVX2
 //!   (256-bit), SSSE3 (128-bit), and scalar fallback (pruning tiers strictly
 //!   below the compile-time target baseline, and folding away runtime dispatch
-//!   completely when compiled statically with AVX-512 or under Miri)
+//!   completely when compiled statically with AVX-512)
 //! - `neon`: AArch64 NEON structure load/store (`vld4q`/`vst3q`, `vld3q`/`vst4q`)
 
 mod arch;

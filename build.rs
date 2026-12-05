@@ -87,6 +87,7 @@ fn build_svt_av1() -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    println!("cargo::rustc-check-cfg=cfg(miri_tree_borrows)");
     println!("cargo:rerun-if-changed=src/serialization");
     let serialization_tree = MerkleTree::builder("./src/serialization")
         .algorithm(Algorithm::Blake3)

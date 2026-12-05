@@ -33,7 +33,6 @@ use std::arch::aarch64::uint8x16_t;
 use std::arch::aarch64::uint8x16x3_t;
 use std::arch::aarch64::uint8x16x4_t;
 use std::arch::aarch64::uint32x4_t;
-use std::arch::aarch64::vabdq_u8;
 use std::arch::aarch64::vabsq_s8;
 use std::arch::aarch64::vadd_u8;
 use std::arch::aarch64::vaddq_u8;
@@ -64,7 +63,6 @@ use std::arch::aarch64::vgetq_lane_u64;
 use std::arch::aarch64::vld1_u8;
 use std::arch::aarch64::vld1q_u8;
 use std::arch::aarch64::vld1q_u32;
-use std::arch::aarch64::vld2q_u8;
 use std::arch::aarch64::vld3_u8;
 use std::arch::aarch64::vld3q_u8;
 use std::arch::aarch64::vld4_u8;
@@ -108,6 +106,8 @@ use std::ptr;
 
 use super::UnsafeWithRowKernel;
 use super::WithRowKernel;
+use super::intrinsics::vabdq_u8;
+use super::intrinsics::vld2q_u8;
 use super::simd_bytes;
 use super::simd_bytes::NeonBytes;
 use crate::buffer_pointer::BufferPointer;
@@ -618,14 +618,17 @@ impl AosKernel for Kernel {
     ) {
         let tw = pixels.len();
         debug_assert!(CONST_ALPHA || alpha_row.len() == tw);
-        // SAFETY: NEON is mandatory on AArch64; `merge_bgrx_alpha_row_ptr` loads
-        // each chunk completely before writing back to the exact same pixels.
+        let ptr = pixels.as_mut_ptr();
+        // SAFETY: NEON is mandatory on AArch64; both `src` and `dst` derive
+        // from the single mutable pointer `ptr`, and `merge_bgrx_alpha_row_ptr`
+        // loads each chunk completely before writing back to the exact same
+        // pixels.
         unsafe {
             merge_bgrx_alpha_row_ptr::<CONST_ALPHA>(
-                pixels.as_ptr(),
+                ptr.cast_const(),
                 alpha_row.as_ptr(),
                 const_alpha,
-                pixels.as_mut_ptr().cast::<MaybeUninit<Vec4u8>>(),
+                ptr.cast::<MaybeUninit<Vec4u8>>(),
                 tw,
             );
         }

@@ -839,21 +839,26 @@ fn test_misra_gries_16lane_stripes_odd_widths_and_early_exit() {
 
     // 6. Direct `mg_avx2::pass1` vs `mg_pass1_scalar` invariant and decision
     //    parity across widths `1..=33`, `64`, and `128` with non-zero `ovf_x`.
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         let mut rng = 0xCAFE_BABE_1616_2026u64;
-        for &(tw, th) in &[
-            (1usize, 40usize),
-            (7, 30),
-            (15, 24),
-            (16, 24),
-            (17, 24),
-            (31, 24),
-            (32, 24),
-            (33, 24),
-            (64, 24),
-            (128, 16),
-        ] {
+        let mg_shapes: &[(usize, usize)] = if cfg!(miri) {
+            &[(1, 10), (7, 10), (15, 8), (16, 8), (17, 8), (33, 8)]
+        } else {
+            &[
+                (1, 40),
+                (7, 30),
+                (15, 24),
+                (16, 24),
+                (17, 24),
+                (31, 24),
+                (32, 24),
+                (33, 24),
+                (64, 24),
+                (128, 16),
+            ]
+        };
+        for &(tw, th) in mg_shapes {
             let n = tw * th;
             let thresh = threshold_for(n);
             let mut buf = Vec::with_capacity(n);
@@ -1431,7 +1436,14 @@ fn test_is_bimodal_text_safe_thresholds_and_scenarios() {
             exp,
             "scalar mismatch on {label}"
         );
-        if !cfg!(miri) {
+        if cfg!(miri) {
+            let tier = Tier::detect();
+            assert_eq!(
+                is_bimodal_text_safe(tier, bp, stride_px, rect),
+                exp,
+                "tier {tier:?} mismatch on {label}"
+            );
+        } else {
             for tier in Tier::supported_tiers() {
                 assert_eq!(
                     is_bimodal_text_safe(tier, bp, stride_px, rect),
@@ -1690,7 +1702,14 @@ fn test_is_bimodal_text_safe_thresholds_and_scenarios() {
             exp,
             "rand_oracle_parity scalar mismatch"
         );
-        if !cfg!(miri) {
+        if cfg!(miri) {
+            let tier = Tier::detect();
+            assert_eq!(
+                is_bimodal_text_safe(tier, bp, rw, r),
+                exp,
+                "rand_oracle_parity tier {tier:?} mismatch"
+            );
+        } else {
             for tier in Tier::supported_tiers() {
                 assert_eq!(
                     is_bimodal_text_safe(tier, bp, rw, r),

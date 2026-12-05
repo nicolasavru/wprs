@@ -16,32 +16,33 @@
 //! filtering, tile unfiltering, and shadow diffing.
 //!
 //! Platform selection:
-//! - `x86_64` (non-Miri): `cfg`-pruned runtime dispatch across `avx512`
-//!   (512-bit), `avx2` (256-bit), `ssse3` (128-bit), and `scalar`
-//!   (`ScalarKernel`), pruning tiers strictly below the compile-time target
-//!   baseline and folding away runtime dispatch completely when compiled
-//!   statically with AVX-512. Runtime feature detection caches CPUID in a
-//!   relaxed `AtomicU8` after the first call. Each SIMD kernel is a private
-//!   zero-sized capability token constructed exclusively inside runtime-verified
-//!   `#[target_feature]` dispatch trampolines (`WithRowKernel` /
-//!   `UnsafeWithRowKernel`) so every `RowKernel` method inlines directly into
-//!   the loop with zero per-row calls and zero ISA leakage into baseline code.
-//! - `aarch64` (non-Miri): AArch64 NEON backend in `neon`.
-//! - Fallback / Miri: portable scalar backend in `scalar`.
+//! - `x86_64`: `cfg`-pruned runtime dispatch across `avx512` (512-bit), `avx2`
+//!   (256-bit), `ssse3` (128-bit), and `scalar` (`ScalarKernel`), pruning tiers
+//!   strictly below the compile-time target baseline and folding away runtime
+//!   dispatch completely when compiled statically with AVX-512. Runtime feature
+//!   detection caches CPUID in a relaxed `AtomicU8` after the first call. Each
+//!   SIMD kernel is a private zero-sized capability token constructed
+//!   exclusively inside runtime-verified `#[target_feature]` dispatch
+//!   trampolines (`WithRowKernel` / `UnsafeWithRowKernel`) so every `RowKernel`
+//!   method inlines directly into the loop with zero per-row calls and zero ISA
+//!   leakage into baseline code.
+//! - `aarch64`: AArch64 NEON backend in `neon`.
+//! - Other architectures: portable scalar backend in `scalar`.
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(in crate::filtering) mod intrinsics;
 mod scalar;
-#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod simd_bytes;
 
 #[cfg(any(
     test,
     all(
         target_arch = "x86_64",
-        not(miri),
         not(target_feature = "ssse3"),
         not(target_feature = "avx2"),
         not(all(
@@ -52,13 +53,13 @@ mod simd_bytes;
     ),
 ))]
 pub(crate) use scalar::ScalarKernel;
-#[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(super) use scalar::Tier;
 
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(target_arch = "aarch64")]
 mod neon;
 
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(target_arch = "aarch64")]
 pub(super) use neon::Tier;
 
 /// Visitor executed inside a verified architecture tier's `#[target_feature]`
@@ -84,7 +85,7 @@ pub(crate) trait UnsafeWithRowKernel {
 
 /// Compiled x86_64 SIMD execution tier, pruned to tiers at or above the
 /// compile-time baseline target features.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(super) enum X86Tier {
     #[cfg(all(
@@ -115,12 +116,11 @@ pub(super) enum X86Tier {
     Avx512,
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 pub(super) use X86Tier as Tier;
 
 #[cfg(all(
     target_arch = "x86_64",
-    not(miri),
     not(all(
         target_feature = "avx512bw",
         target_feature = "avx512vl",
@@ -198,7 +198,7 @@ mod detect {
 /// just scanned by `diff_and_update_row`, with VEX `vaesenc` (zero `vzeroupper`
 /// transitions on AVX2/AVX-512) and a `copy_and_absorb` fast exit once
 /// `full_count == n_qx`.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 macro_rules! impl_finish_active_row_band_aes {
     ($base_feat:literal, $aes_feat:literal) => {
         #[inline(never)]
@@ -707,12 +707,11 @@ macro_rules! impl_finish_active_row_band_aes {
     };
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 mod avx512;
 
 #[cfg(all(
     target_arch = "x86_64",
-    not(miri),
     not(all(
         target_feature = "avx512bw",
         target_feature = "avx512vl",
@@ -723,7 +722,6 @@ mod avx2;
 
 #[cfg(all(
     target_arch = "x86_64",
-    not(miri),
     not(target_feature = "avx2"),
     not(all(
         target_feature = "avx512bw",
@@ -733,7 +731,7 @@ mod avx2;
 ))]
 mod ssse3;
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 macro_rules! define_tier_dispatch {
     (
         dispatch: $dispatch_fn:ident,
@@ -779,7 +777,6 @@ macro_rules! define_tier_dispatch {
 
 #[cfg(all(
     target_arch = "x86_64",
-    not(miri),
     not(target_feature = "ssse3"),
     not(target_feature = "avx2"),
     not(all(
@@ -795,7 +792,6 @@ fn dispatch_scalar_out_of_line<V: WithRowKernel>(visitor: V) -> V::Output {
 
 #[cfg(all(
     target_arch = "x86_64",
-    not(miri),
     not(target_feature = "ssse3"),
     not(target_feature = "avx2"),
     not(all(
@@ -810,7 +806,7 @@ unsafe fn dispatch_unsafe_scalar_out_of_line<V: UnsafeWithRowKernel>(visitor: V)
     unsafe { visitor.call(ScalarKernel) }
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 define_tier_dispatch! {
     dispatch: dispatch_avx512,
     dispatch_ool: dispatch_avx512_out_of_line,
@@ -822,7 +818,6 @@ define_tier_dispatch! {
 
 #[cfg(all(
     target_arch = "x86_64",
-    not(miri),
     not(all(
         target_feature = "avx512bw",
         target_feature = "avx512vl",
@@ -840,7 +835,6 @@ define_tier_dispatch! {
 
 #[cfg(all(
     target_arch = "x86_64",
-    not(miri),
     not(target_feature = "avx2"),
     not(all(
         target_feature = "avx512bw",
@@ -857,7 +851,7 @@ define_tier_dispatch! {
     feature: "ssse3",
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 impl X86Tier {
     /// Returns the highest compiled x86_64 SIMD tier supported by the current
     /// host CPU, caching CPUID in a relaxed atomic after first detection (or

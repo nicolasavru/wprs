@@ -41,9 +41,9 @@ jobs:
       - run: cargo test --release --test asm_invariants
 
   miri:
-    name: cargo +nightly miri test
+    name: Miri --lib (Stacked Borrows)
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
@@ -51,7 +51,106 @@ jobs:
           components: miri
           channel: nightly
       - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
-      - run: cargo +nightly miri test
+      - run: cargo +nightly miri test --lib
+
+  miri-tree-borrows:
+    name: Miri --lib Tree Borrows (${{ matrix.shard }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: core
+            args: "--lib -- --skip filtering::"
+          - shard: filtering-modules
+            args: "--lib filtering:: -- --skip filtering::tests::"
+          - shard: filtering-tests
+            args: "--lib filtering::tests::"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+        with:
+          components: miri
+          channel: nightly
+      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
+      - name: "Miri --lib Tree Borrows"
+        run: |
+          MIRIFLAGS="-Zmiri-tree-borrows" RUSTFLAGS="--cfg miri_tree_borrows" cargo +nightly miri test ${{ matrix.args }}
+
+  miri-simd-x86:
+    name: Miri x86 SIMD (${{ matrix.label }}, ${{ matrix.model }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ssse3-sse4.1-aes
+            features: "+ssse3,+sse4.1,+aes"
+            model: stacked-borrows
+            miriflags: ""
+            extra_rustflags: ""
+          - label: ssse3-sse4.1-aes
+            features: "+ssse3,+sse4.1,+aes"
+            model: tree-borrows
+            miriflags: "-Zmiri-tree-borrows"
+            extra_rustflags: " --cfg miri_tree_borrows"
+          - label: avx2-aes
+            features: "+avx2,+aes"
+            model: stacked-borrows
+            miriflags: ""
+            extra_rustflags: ""
+          - label: avx2-aes
+            features: "+avx2,+aes"
+            model: tree-borrows
+            miriflags: "-Zmiri-tree-borrows"
+            extra_rustflags: " --cfg miri_tree_borrows"
+          - label: avx512-vbmi-vaes
+            features: "+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+vaes"
+            model: stacked-borrows
+            miriflags: ""
+            extra_rustflags: ""
+          - label: avx512-vbmi-vaes
+            features: "+avx512f,+avx512bw,+avx512vl,+avx512vbmi,+vaes"
+            model: tree-borrows
+            miriflags: "-Zmiri-tree-borrows"
+            extra_rustflags: " --cfg miri_tree_borrows"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+        with:
+          components: miri
+          channel: nightly
+      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake nasm
+      - name: "Miri filtering:: (${{ matrix.label }}, ${{ matrix.model }})"
+        run: |
+          MIRIFLAGS="${{ matrix.miriflags }}" RUSTFLAGS="-C target-feature=${{ matrix.features }}${{ matrix.extra_rustflags }}" cargo +nightly miri test --target x86_64-unknown-linux-gnu --lib filtering:: -- --skip filtering::tile_cache::tests::
+
+  miri-aarch64:
+    name: Miri AArch64 NEON+AES (${{ matrix.model }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - model: stacked-borrows
+            miriflags: ""
+            extra_rustflags: ""
+          - model: tree-borrows
+            miriflags: "-Zmiri-tree-borrows"
+            extra_rustflags: " --cfg miri_tree_borrows"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3  # v1.3.0
+        with:
+          components: miri
+          channel: nightly
+      - run: sudo apt-get install libwayland-dev libxkbcommon-dev cmake
+      - name: "Miri filtering:: NEON+AES (${{ matrix.model }})"
+        run: |
+          MIRIFLAGS="${{ matrix.miriflags }}" RUSTFLAGS="-C target-feature=+neon,+aes${{ matrix.extra_rustflags }}" cargo +nightly miri test --target aarch64-unknown-linux-gnu --lib filtering:: -- --skip filtering::tile_cache::tests::
 
   rustfmt:
     name: cargo +nightly fmt -- --check

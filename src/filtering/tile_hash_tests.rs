@@ -20,20 +20,17 @@ use super::*;
 #[derive(Copy, Clone)]
 enum Backend {
     Portable,
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     X86Aes,
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     X86Vaes,
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(target_arch = "aarch64")]
     Aarch64Aes,
 }
 
 impl Backend {
     fn all_supported() -> Vec<Self> {
-        #[cfg(any(
-            all(target_arch = "x86_64", not(miri)),
-            all(target_arch = "aarch64", not(miri)),
-        ))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let mut v = vec![Self::Portable];
             #[cfg(target_arch = "x86_64")]
@@ -50,10 +47,7 @@ impl Backend {
             }
             v
         }
-        #[cfg(not(any(
-            all(target_arch = "x86_64", not(miri)),
-            all(target_arch = "aarch64", not(miri)),
-        )))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             vec![Self::Portable]
         }
@@ -62,11 +56,11 @@ impl Backend {
     fn name(self) -> &'static str {
         match self {
             Self::Portable => "portable",
-            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            #[cfg(target_arch = "x86_64")]
             Self::X86Aes => "x86_aes",
-            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            #[cfg(target_arch = "x86_64")]
             Self::X86Vaes => "x86_vaes",
-            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            #[cfg(target_arch = "aarch64")]
             Self::Aarch64Aes => "aarch64_aes",
         }
     }
@@ -113,7 +107,7 @@ impl Backend {
                     );
                     portable::finish_band_hashers(key, &actions, &qx_hashers, slot_base, scans);
                 },
-                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                #[cfg(target_arch = "x86_64")]
                 Self::X86Aes => {
                     x86_aes::copy_and_absorb_band_rows::<HAS_ALPHA, true>(
                         key,
@@ -127,7 +121,7 @@ impl Backend {
                     );
                     x86_aes::finish_band_hashers(key, &actions, &qx_hashers, slot_base, scans);
                 },
-                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                #[cfg(target_arch = "x86_64")]
                 Self::X86Vaes => {
                     x86_vaes::copy_and_absorb_band_rows::<HAS_ALPHA, true>(
                         key,
@@ -141,7 +135,7 @@ impl Backend {
                     );
                     x86_vaes::finish_band_hashers(key, &actions, &qx_hashers, slot_base, scans);
                 },
-                #[cfg(all(target_arch = "aarch64", not(miri)))]
+                #[cfg(target_arch = "aarch64")]
                 Self::Aarch64Aes => {
                     aarch64_aes::copy_and_absorb_band_rows::<HAS_ALPHA>(
                         key,
@@ -170,13 +164,13 @@ impl Backend {
             Self::Portable => unsafe {
                 portable::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect)
             },
-            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            #[cfg(target_arch = "x86_64")]
             Self::X86Aes => unsafe { x86_aes::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect) },
-            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            #[cfg(target_arch = "x86_64")]
             Self::X86Vaes => unsafe {
                 x86_vaes::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect)
             },
-            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            #[cfg(target_arch = "aarch64")]
             Self::Aarch64Aes => unsafe {
                 aarch64_aes::hash_rect_raw::<HAS_ALPHA>(key, base, stride, rect)
             },
@@ -203,7 +197,7 @@ impl Backend {
                     copy_from_ry,
                 )
             },
-            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            #[cfg(target_arch = "x86_64")]
             Self::X86Aes => unsafe {
                 x86_aes::copy_and_hash_rect_to_shadow::<HAS_ALPHA>(
                     key,
@@ -214,7 +208,7 @@ impl Backend {
                     copy_from_ry,
                 )
             },
-            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            #[cfg(target_arch = "x86_64")]
             Self::X86Vaes => unsafe {
                 x86_vaes::copy_and_hash_rect_to_shadow::<HAS_ALPHA>(
                     key,
@@ -225,7 +219,7 @@ impl Backend {
                     copy_from_ry,
                 )
             },
-            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            #[cfg(target_arch = "aarch64")]
             Self::Aarch64Aes => unsafe {
                 aarch64_aes::copy_and_hash_rect_to_shadow::<HAS_ALPHA>(
                     key,
@@ -242,11 +236,11 @@ impl Backend {
     fn combine(self, key: &TileHashKey, w: u32, h: u32, quads: &[TileHash]) -> TileHash {
         match self {
             Self::Portable => portable::combine_quad_hashes(key, w, h, quads),
-            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            #[cfg(target_arch = "x86_64")]
             Self::X86Aes => unsafe { x86_aes::combine_quad_hashes(key, w, h, quads) },
-            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            #[cfg(target_arch = "x86_64")]
             Self::X86Vaes => unsafe { x86_vaes::combine_quad_hashes(key, w, h, quads) },
-            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            #[cfg(target_arch = "aarch64")]
             Self::Aarch64Aes => unsafe { aarch64_aes::combine_quad_hashes(key, w, h, quads) },
         }
     }
@@ -538,12 +532,17 @@ fn check_solid_and_opaque_case(
     //    and `(tw-1,th-1)` still detects a differing 4th pixel as non-solid /
     //    non-opaque across both `copy_from_ry == 0` and overlap paths).
     let mut positions = vec![(0, 0), (tw / 2, th / 2), (tw - 1, th - 1)];
-    for cand in [
-        (tw - 1, 0),
-        (0, th - 1),
-        (1.min(tw - 1), 0),
-        (0, 1.min(th - 1)),
-    ] {
+    let extra_cands: &[(usize, usize)] = if cfg!(miri) {
+        &[(tw - 1, 0)]
+    } else {
+        &[
+            (tw - 1, 0),
+            (0, th - 1),
+            (1.min(tw - 1), 0),
+            (0, 1.min(th - 1)),
+        ]
+    };
+    for &cand in extra_cands {
         if !positions.contains(&cand) {
             positions.push(cand);
         }
@@ -1029,21 +1028,27 @@ fn test_tile_hash_domain_separation_and_keying() {
     let key_a = TileHashKey::new_random();
     let key_b = TileHashKey::new_random();
 
-    let mut buf = vec![0u8; 128 * 64 * 4];
+    let (w_wide, h_short) = if cfg!(miri) {
+        (32u32, 16u32)
+    } else {
+        (128u32, 64u32)
+    };
+    let mut buf = vec![0u8; (w_wide as usize) * (h_short as usize) * 4];
     fill_pseudo_random(&mut buf, 0xFACE_B00C);
 
     for backend in Backend::all_supported() {
-        // Same exact byte stream at 128x64 vs 64x128 must hash differently.
+        // Same exact byte stream at `w_wide x h_short` vs `h_short x w_wide`
+        // must hash differently.
         let h_128x64 = unsafe {
             backend.hash_shadow::<true>(
                 &key_a,
                 buf.as_ptr(),
-                128 * 4,
+                w_wide as usize * 4,
                 TileRect {
                     x: 0,
                     y: 0,
-                    w: 128,
-                    h: 64,
+                    w: w_wide,
+                    h: h_short,
                 },
             )
         }
@@ -1052,12 +1057,12 @@ fn test_tile_hash_domain_separation_and_keying() {
             backend.hash_shadow::<true>(
                 &key_a,
                 buf.as_ptr(),
-                64 * 4,
+                h_short as usize * 4,
                 TileRect {
                     x: 0,
                     y: 0,
-                    w: 64,
-                    h: 128,
+                    w: h_short,
+                    h: w_wide,
                 },
             )
         }
@@ -1065,7 +1070,7 @@ fn test_tile_hash_domain_separation_and_keying() {
         assert_ne!(
             h_128x64,
             h_64x128,
-            "{}: 128x64 collided with 64x128",
+            "{}: {w_wide}x{h_short} collided with {h_short}x{w_wide}",
             backend.name()
         );
 
@@ -1074,12 +1079,12 @@ fn test_tile_hash_domain_separation_and_keying() {
             backend.hash_shadow::<true>(
                 &key_b,
                 buf.as_ptr(),
-                128 * 4,
+                w_wide as usize * 4,
                 TileRect {
                     x: 0,
                     y: 0,
-                    w: 128,
-                    h: 64,
+                    w: w_wide,
+                    h: h_short,
                 },
             )
         }
@@ -1277,7 +1282,7 @@ fn test_row_tile_hasher_streaming_parity() {
                                         );
                                     }
                                 },
-                                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                                #[cfg(target_arch = "x86_64")]
                                 Backend::X86Aes => unsafe {
                                     if has_alpha {
                                         x86_aes::process_band_row::<true>(
@@ -1307,7 +1312,7 @@ fn test_row_tile_hasher_streaming_parity() {
                                         );
                                     }
                                 },
-                                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                                #[cfg(target_arch = "x86_64")]
                                 Backend::X86Vaes => unsafe {
                                     if has_alpha {
                                         x86_vaes::process_band_row::<true>(
@@ -1337,7 +1342,7 @@ fn test_row_tile_hasher_streaming_parity() {
                                         );
                                     }
                                 },
-                                #[cfg(all(target_arch = "aarch64", not(miri)))]
+                                #[cfg(target_arch = "aarch64")]
                                 Backend::Aarch64Aes => unsafe {
                                     if has_alpha {
                                         aarch64_aes::process_band_row::<true>(
@@ -1402,7 +1407,7 @@ fn test_row_tile_hasher_streaming_parity() {
                                             );
                                         }
                                     },
-                                    #[cfg(all(target_arch = "x86_64", not(miri)))]
+                                    #[cfg(target_arch = "x86_64")]
                                     Backend::X86Aes => unsafe {
                                         if has_alpha {
                                             x86_aes::copy_and_absorb_band_rows::<true, false>(
@@ -1428,7 +1433,7 @@ fn test_row_tile_hasher_streaming_parity() {
                                             );
                                         }
                                     },
-                                    #[cfg(all(target_arch = "x86_64", not(miri)))]
+                                    #[cfg(target_arch = "x86_64")]
                                     Backend::X86Vaes => unsafe {
                                         if has_alpha {
                                             x86_vaes::copy_and_absorb_band_rows::<true, false>(
@@ -1454,7 +1459,7 @@ fn test_row_tile_hasher_streaming_parity() {
                                             );
                                         }
                                     },
-                                    #[cfg(all(target_arch = "aarch64", not(miri)))]
+                                    #[cfg(target_arch = "aarch64")]
                                     Backend::Aarch64Aes => unsafe {
                                         if has_alpha {
                                             aarch64_aes::copy_and_absorb_band_rows::<true>(
@@ -1500,15 +1505,15 @@ fn test_row_tile_hasher_streaming_parity() {
                             Backend::Portable => unsafe {
                                 portable::finish_band_hashers(&key, &actions, &hashers, 0, &scans);
                             },
-                            #[cfg(all(target_arch = "x86_64", not(miri)))]
+                            #[cfg(target_arch = "x86_64")]
                             Backend::X86Aes => unsafe {
                                 x86_aes::finish_band_hashers(&key, &actions, &hashers, 0, &scans);
                             },
-                            #[cfg(all(target_arch = "x86_64", not(miri)))]
+                            #[cfg(target_arch = "x86_64")]
                             Backend::X86Vaes => unsafe {
                                 x86_vaes::finish_band_hashers(&key, &actions, &hashers, 0, &scans);
                             },
-                            #[cfg(all(target_arch = "aarch64", not(miri)))]
+                            #[cfg(target_arch = "aarch64")]
                             Backend::Aarch64Aes => unsafe {
                                 aarch64_aes::finish_band_hashers(
                                     &key, &actions, &hashers, 0, &scans,
@@ -1548,7 +1553,7 @@ fn test_row_tile_hasher_streaming_parity() {
 /// heights `1..=128`, `HAS_ALPHA = false/true`, `hash_rect_only_raw`,
 /// `copy_and_hash_rect_to_shadow`, `RowTileHasher`, and
 /// `combine_quad_hashes`.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn test_tile_hash_x86_vaes_matches_x86_aes() {
     let expected_vaes = std::arch::is_x86_feature_detected!("avx512f")
@@ -1563,8 +1568,14 @@ fn test_tile_hash_x86_vaes_matches_x86_aes() {
     }
 
     let key = TileHashKey::from_seed(0x5120_AE50_1234_5678);
-    for tw in 1..=256usize {
-        for &th in &[1usize, 3, 16] {
+    let widths: Vec<usize> = if cfg!(miri) {
+        vec![1, 4, 15, 16, 17, 32, 33, 64, 65, 128, 129]
+    } else {
+        (1..=256usize).collect()
+    };
+    let heights: &[usize] = if cfg!(miri) { &[1, 3] } else { &[1, 3, 16] };
+    for &tw in &widths {
+        for &th in heights {
             let stride = (tw + 3) * 4;
             let byte_len = (th + 2) * stride;
             let mut src = vec![0u8; byte_len];
@@ -1647,19 +1658,24 @@ fn test_tile_hash_x86_vaes_matches_x86_aes() {
 
     // Verify `overwrite_and_hash_band_row_major` matches across VAES and
     // AES-NI on 64-byte, 16-byte, and 4-byte aligned shadow pointers.
-    for &(width, ch, pad_px, align_off) in &[
-        (256usize, 8usize, 0usize, 0usize),
-        (256, 8, 0, 16),
-        (300, 17, 3, 4),
-        (1313, 5, 0, 0),
-    ] {
+    let band_cases: &[(usize, usize, usize, usize)] = if cfg!(miri) {
+        &[(128, 3, 0, 0), (128, 3, 0, 16), (140, 3, 3, 4)]
+    } else {
+        &[
+            (256, 8, 0, 0),
+            (256, 8, 0, 16),
+            (300, 17, 3, 4),
+            (1313, 5, 0, 0),
+        ]
+    };
+    for &(width, ch, pad_px, align_off) in band_cases {
         let stride = (width + pad_px) * 4;
         let n_qx = width.div_ceil(SUBTILE_W);
         let total_h = ch + 2;
         let mut src = vec![0u8; total_h * stride];
         fill_pseudo_random(&mut src, (width as u64) * 131 + ch as u64);
-        let mut sh_aes_buf = vec![0xA5u8; total_h * stride + 64];
-        let mut sh_vaes_buf = vec![0xA5u8; total_h * stride + 64];
+        let mut sh_aes_buf = vec![0xA5u8; total_h * stride + 64 + align_off];
+        let mut sh_vaes_buf = vec![0xA5u8; total_h * stride + 64 + align_off];
         let align_ptr = |buf: &mut Vec<u8>| -> usize {
             let base = buf.as_ptr() as usize;
             let to64 = (64 - (base & 63)) & 63;
@@ -1730,7 +1746,12 @@ fn test_overwrite_and_hash_band_row_major_parity() {
         (1313, 35, 0, 0),
     ];
     #[cfg(miri)]
-    let cases: &[(usize, usize, usize, usize)] = &[(7, 4, 3, 0), (129, 5, 0, 4), (513, 3, 0, 0)];
+    let cases: &[(usize, usize, usize, usize)] = &[
+        (7, 4, 3, 0),
+        (129, 5, 0, 4),
+        (128, 3, 0, 16),
+        (513, 3, 0, 0),
+    ];
 
     for backend in Backend::all_supported() {
         for &(width, ch, pad_px, align_off) in cases {
@@ -1936,5 +1957,97 @@ fn test_overwrite_and_hash_band_row_major_parity() {
             let exp = unsafe { hash_rect_from_shadow::<false>(&key, src.as_ptr(), stride, qrect) };
             assert_eq!(scans.as_slice()[qx], exp);
         }
+    }
+}
+
+/// Verifies that compiled hardware AES/VAES backends are genuinely active
+/// (including under Miri) and produce bit-identical 128-bit digests across
+/// `x86_aes`, `x86_vaes`, and `aarch64_aes`.
+#[test]
+fn test_tile_hash_cross_arch_aes_golden_vectors() {
+    let supported = Backend::all_supported();
+    #[cfg(all(target_arch = "x86_64", target_feature = "aes"))]
+    {
+        assert!(has_hw_aes());
+        assert!(supported.iter().any(|b| matches!(b, Backend::X86Aes)));
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "vaes",
+        target_feature = "aes",
+    ))]
+    {
+        assert!(has_hw_vaes());
+        assert!(supported.iter().any(|b| matches!(b, Backend::X86Vaes)));
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    {
+        assert!(has_hw_aes());
+        assert!(supported.iter().any(|b| matches!(b, Backend::Aarch64Aes)));
+    }
+
+    let key = TileHashKey::from_seed(0xA350_1234_5678_9ABC);
+    // 37x5 rect exercises full 64 B (16 px) chunks, 16 B remainder chunks, and
+    // a 4 B (1 px) scalar tail on every row.
+    let tw = 37usize;
+    let th = 5usize;
+    let stride = (tw + 3) * 4;
+    let mut src = vec![0u8; (th + 2) * stride];
+    fill_pseudo_random(&mut src, 0x1122_3344_5566_7788);
+    let rect = TileRect {
+        x: 2,
+        y: 1,
+        w: tw as u32,
+        h: th as u32,
+    };
+    let mut quads = [[0u8; 16]; 4];
+    for (i, q) in quads.iter_mut().enumerate() {
+        fill_pseudo_random(q, 0x9988_7766 + i as u64);
+    }
+
+    // Golden digests computed by hardware AES-NI (`x86_aes`), mathematically
+    // identical to `x86_vaes` and `aarch64_aes`.
+    const EXPECTED_XRGB: TileHash = [
+        0xaf, 0xfb, 0xa9, 0x67, 0x75, 0x6a, 0x0c, 0x4e, 0x17, 0xe6, 0x7e, 0xdc, 0xd1, 0x68, 0x78,
+        0xa7,
+    ];
+    const EXPECTED_ARGB: TileHash = [
+        0x21, 0xd6, 0x57, 0x91, 0x03, 0x88, 0xf2, 0x40, 0xe7, 0x2c, 0xd9, 0x16, 0xb3, 0xb9, 0xea,
+        0x1c,
+    ];
+    const EXPECTED_COMBINE: TileHash = [
+        0x4d, 0xcc, 0x1b, 0x9c, 0xec, 0x0b, 0x3c, 0x84, 0xfc, 0x09, 0x4e, 0x13, 0x6d, 0x46, 0x10,
+        0x46,
+    ];
+
+    for backend in supported {
+        if matches!(backend, Backend::Portable) {
+            continue;
+        }
+        // SAFETY: `rect` lies strictly within `src`.
+        let got_xrgb = unsafe { backend.hash_shadow::<false>(&key, src.as_ptr(), stride, rect) };
+        let got_argb = unsafe { backend.hash_shadow::<true>(&key, src.as_ptr(), stride, rect) };
+        let got_combine = backend.combine(&key, 256, 256, &quads);
+        assert_eq!(
+            got_xrgb.hash,
+            EXPECTED_XRGB,
+            "{}: Xrgb golden mismatch",
+            backend.name()
+        );
+        assert_eq!(
+            got_argb.hash,
+            EXPECTED_ARGB,
+            "{}: Argb golden mismatch",
+            backend.name()
+        );
+        assert_eq!(
+            got_combine,
+            EXPECTED_COMBINE,
+            "{}: combine golden mismatch",
+            backend.name()
+        );
     }
 }

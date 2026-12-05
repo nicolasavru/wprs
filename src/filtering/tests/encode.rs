@@ -1315,6 +1315,7 @@ fn test_fused_alpha_row_encoder_and_bgra_parity_miri_safe() {
     // pair; constant-alpha cases still pass an empty `Vec::new()` to assert
     // zero allocation.
     let mut shared_filt_alpha = Vec::new();
+    let mut shared_filt_alpha_t = Vec::new();
     for &(tw, th) in dims {
         let stride_px = tw + 11;
         let x0 = 5usize;
@@ -1378,31 +1379,33 @@ fn test_fused_alpha_row_encoder_and_bgra_parity_miri_safe() {
             }
 
             // 2. Active SIMD tier dispatch (`filter_alpha_from_bgra`).
-            // Under Miri, `tier` is always `Scalar`, already exercised above.
-            if !cfg!(miri) {
-                let mut alpha_rows_t = Vec::new();
-                let mut filt_alpha_t = Vec::new();
-                // SAFETY: Same live strided slice bounds as above.
-                let got_tier = unsafe {
-                    filter_alpha_from_bgra(
-                        tier,
-                        frame.as_ptr().add(y0 * stride_px + x0),
-                        stride_px,
-                        tw,
-                        th,
-                        &mut alpha_rows_t,
-                        &mut filt_alpha_t,
-                    )
-                };
-                assert_eq!(
-                    got_tier, exp_const,
-                    "tier const mismatch {tw}x{th} kind={kind}"
-                );
-                if exp_const.is_some() {
-                    assert!(filt_alpha_t.is_empty());
-                } else {
-                    assert_eq!(&filt_alpha_t[..tw * th], exp_filt.as_slice());
-                }
+            let mut alpha_rows_t = Vec::new();
+            let mut empty_filt_alpha_t = Vec::new();
+            let filt_alpha_t_ref = if exp_const.is_some() {
+                &mut empty_filt_alpha_t
+            } else {
+                &mut shared_filt_alpha_t
+            };
+            // SAFETY: Same live strided slice bounds as above.
+            let got_tier = unsafe {
+                filter_alpha_from_bgra(
+                    tier,
+                    frame.as_ptr().add(y0 * stride_px + x0),
+                    stride_px,
+                    tw,
+                    th,
+                    &mut alpha_rows_t,
+                    filt_alpha_t_ref,
+                )
+            };
+            assert_eq!(
+                got_tier, exp_const,
+                "tier const mismatch {tw}x{th} kind={kind}"
+            );
+            if exp_const.is_some() {
+                assert!(empty_filt_alpha_t.is_empty());
+            } else {
+                assert_eq!(&shared_filt_alpha_t[..tw * th], exp_filt.as_slice());
             }
         }
     }

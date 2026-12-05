@@ -29,7 +29,6 @@ use std::arch::x86_64::_mm_cvtsi128_si64;
 use std::arch::x86_64::_mm_extract_epi64;
 use std::arch::x86_64::_mm_loadl_epi64;
 use std::arch::x86_64::_mm_loadu_si128;
-use std::arch::x86_64::_mm_sfence;
 use std::arch::x86_64::_mm_srli_epi16;
 use std::arch::x86_64::_mm_storeu_si128;
 use std::arch::x86_64::_mm_unpacklo_epi8;
@@ -89,9 +88,7 @@ use std::arch::x86_64::_mm512_set1_epi32;
 use std::arch::x86_64::_mm512_setzero_si512;
 use std::arch::x86_64::_mm512_shuffle_epi8;
 use std::arch::x86_64::_mm512_srli_epi64;
-use std::arch::x86_64::_mm512_srlv_epi32;
 use std::arch::x86_64::_mm512_storeu_si512;
-use std::arch::x86_64::_mm512_stream_si512;
 use std::arch::x86_64::_mm512_sub_epi8;
 use std::arch::x86_64::_mm512_subs_epu8;
 use std::arch::x86_64::_mm512_ternarylogic_epi32;
@@ -101,6 +98,9 @@ use std::arch::x86_64::_mm512_zextsi128_si512;
 use std::arch::x86_64::_mm512_zextsi256_si512;
 use std::mem::MaybeUninit;
 
+use super::intrinsics::_mm_sfence;
+use super::intrinsics::_mm512_srlv_epi32;
+use super::intrinsics::_mm512_stream_si512;
 use super::simd_bytes;
 use super::simd_bytes::Avx512Bytes;
 use crate::buffer_pointer::BufferPointer;
@@ -2088,14 +2088,16 @@ impl AosKernel for Kernel {
     ) {
         let tw = pixels.len();
         assert!(CONST_ALPHA || alpha_row.len() == tw);
-        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support,
+        let ptr = pixels.as_mut_ptr();
+        // SAFETY: `self` witnesses `avx512bw + avx512vl + avx512vbmi` support;
+        // both `src` and `dst` derive from the single mutable pointer `ptr`,
         // and `merge_bgrx_alpha_row_ptr` loads each vector before storing back.
         unsafe {
             merge_bgrx_alpha_row_ptr::<false, CONST_ALPHA>(
-                pixels.as_ptr(),
+                ptr.cast_const(),
                 alpha_row.as_ptr(),
                 const_alpha,
-                pixels.as_mut_ptr().cast::<MaybeUninit<Vec4u8>>(),
+                ptr.cast::<MaybeUninit<Vec4u8>>(),
                 tw,
             );
         }

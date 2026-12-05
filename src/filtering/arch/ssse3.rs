@@ -50,7 +50,6 @@ use std::arch::x86_64::_mm_set1_epi32;
 use std::arch::x86_64::_mm_setr_epi8;
 use std::arch::x86_64::_mm_setr_epi32;
 use std::arch::x86_64::_mm_setzero_si128;
-use std::arch::x86_64::_mm_sfence;
 use std::arch::x86_64::_mm_shuffle_epi8;
 use std::arch::x86_64::_mm_shuffle_epi32;
 use std::arch::x86_64::_mm_slli_epi16;
@@ -60,7 +59,6 @@ use std::arch::x86_64::_mm_srli_epi64;
 use std::arch::x86_64::_mm_srli_si128;
 use std::arch::x86_64::_mm_storel_epi64;
 use std::arch::x86_64::_mm_storeu_si128;
-use std::arch::x86_64::_mm_stream_si128;
 use std::arch::x86_64::_mm_sub_epi8;
 use std::arch::x86_64::_mm_sub_epi32;
 use std::arch::x86_64::_mm_subs_epu8;
@@ -73,6 +71,8 @@ use std::arch::x86_64::_mm_unpacklo_epi64;
 use std::arch::x86_64::_mm_xor_si128;
 use std::mem::MaybeUninit;
 
+use super::intrinsics::_mm_sfence;
+use super::intrinsics::_mm_stream_si128;
 use super::simd_bytes;
 use super::simd_bytes::Ssse3Bytes;
 use crate::buffer_pointer::BufferPointer;
@@ -1762,14 +1762,16 @@ impl AosKernel for Kernel {
     ) {
         let tw = pixels.len();
         assert!(CONST_ALPHA || alpha_row.len() == tw);
-        // SAFETY: `self` witnesses `ssse3` support, and
-        // `merge_bgrx_alpha_row_ptr` loads each vector before storing back.
+        let ptr = pixels.as_mut_ptr();
+        // SAFETY: `self` witnesses `ssse3` support; both `src` and `dst` derive
+        // from the single mutable pointer `ptr`, and `merge_bgrx_alpha_row_ptr`
+        // loads each vector before storing back.
         unsafe {
             merge_bgrx_alpha_row_ptr::<false, CONST_ALPHA>(
-                pixels.as_ptr(),
+                ptr.cast_const(),
                 alpha_row.as_ptr(),
                 const_alpha,
-                pixels.as_mut_ptr().cast::<MaybeUninit<Vec4u8>>(),
+                ptr.cast::<MaybeUninit<Vec4u8>>(),
                 tw,
             );
         }

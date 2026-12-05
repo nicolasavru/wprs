@@ -410,7 +410,6 @@ impl ExcludedRects {
 #[cfg_attr(
     all(
         target_arch = "x86_64",
-        not(miri),
         any(
             target_feature = "ssse3",
             target_feature = "avx2",
