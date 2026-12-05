@@ -430,6 +430,8 @@ impl E2eHarness {
                     && h.host.client_has_bound_seat_devices(host_client)
                     && (!h.host.advertises_pointer_gestures()
                         || h.host.client_has_bound_pointer_gestures(host_client))
+                    && (!h.host.advertises_relative_pointer()
+                        || h.host.client_has_bound_relative_pointer(host_client))
             },
         );
         if focus_host_data_device {

@@ -138,6 +138,7 @@ pub enum Request {
 pub enum Event {
     Output(wayland::OutputEvent),
     PointerFrame(Vec<wayland::PointerEvent>),
+    PointerRelativeMotion(wayland::PointerRelativeMotionEvent),
     PointerGesture(wayland::PointerGestureEvent),
     KeyboardEvent(wayland::KeyboardEvent),
     Toplevel(xdg_shell::ToplevelEvent),
@@ -187,6 +188,17 @@ pub enum OutboundPriority {
     Bulk,
 }
 
+/// Outcome of attempting to coalesce a newer queued item into an older
+/// back-of-lane item in `PrioritySender`.
+#[derive(Debug, Eq, PartialEq)]
+pub enum CoalesceOutcome<T> {
+    /// `newer` was folded into `self`; any displaced value is returned so the
+    /// caller can drop it outside the queue mutex.
+    Coalesced(Option<T>),
+    /// `newer` could not be coalesced and must remain queued after `self`.
+    KeepSeparate(T),
+}
+
 pub trait Serializable:
     Debug
     + Send
@@ -196,10 +208,13 @@ pub trait Serializable:
 {
     fn priority(&self) -> OutboundPriority;
 
-    /// Returns `true` if `newer` completely supersedes `self` when both sit
-    /// back-to-back in the same outbound priority lane.
-    fn can_coalesce_with(&self, _newer: &Self) -> bool {
-        false
+    /// Attempts to fold `newer` into `self` when both sit back-to-back in the
+    /// same outbound priority lane.
+    fn try_coalesce(&mut self, newer: Self) -> CoalesceOutcome<Self>
+    where
+        Self: Sized,
+    {
+        CoalesceOutcome::KeepSeparate(newer)
     }
 }
 
@@ -259,6 +274,7 @@ impl Serializable for Event {
             // eligible to preempt mid-`RawBuffer` at tile boundaries).
             Self::Output(_)
             | Self::PointerFrame(_)
+            | Self::PointerRelativeMotion(_)
             | Self::PointerGesture(_)
             | Self::KeyboardEvent(_)
             | Self::Toplevel(_)
@@ -280,16 +296,29 @@ impl Serializable for Event {
         }
     }
 
-    fn can_coalesce_with(&self, newer: &Self) -> bool {
-        let (Self::PointerFrame(older_evs), Self::PointerFrame(newer_evs)) = (self, newer) else {
-            return false;
-        };
-        match (
-            single_surface_motion_only(older_evs),
-            single_surface_motion_only(newer_evs),
-        ) {
-            (Some(older_sid), Some(newer_sid)) => older_sid == newer_sid,
-            _ => false,
+    fn try_coalesce(&mut self, newer: Self) -> CoalesceOutcome<Self> {
+        match (self, newer) {
+            (Self::PointerFrame(older_evs), Self::PointerFrame(newer_evs)) => {
+                if let (Some(older_sid), Some(newer_sid)) = (
+                    single_surface_motion_only(older_evs),
+                    single_surface_motion_only(&newer_evs),
+                ) && older_sid == newer_sid
+                {
+                    let replaced = mem::replace(older_evs, newer_evs);
+                    CoalesceOutcome::Coalesced(Some(Self::PointerFrame(replaced)))
+                } else {
+                    CoalesceOutcome::KeepSeparate(Self::PointerFrame(newer_evs))
+                }
+            },
+            (Self::PointerRelativeMotion(older), Self::PointerRelativeMotion(newer)) => {
+                if let Some(merged) = older.try_merge(newer) {
+                    *older = merged;
+                    CoalesceOutcome::Coalesced(None)
+                } else {
+                    CoalesceOutcome::KeepSeparate(Self::PointerRelativeMotion(newer))
+                }
+            },
+            (_, newer) => CoalesceOutcome::KeepSeparate(newer),
         }
     }
 }
@@ -448,9 +477,9 @@ impl Framed for MessageType {
     }
 }
 
-trait Coalesce {
-    fn can_coalesce_with(&self, _newer: &Self) -> bool {
-        false
+trait Coalesce: Sized {
+    fn try_coalesce(&mut self, newer: Self) -> CoalesceOutcome<Self> {
+        CoalesceOutcome::KeepSeparate(newer)
     }
 }
 
@@ -460,10 +489,17 @@ where
     ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
-    fn can_coalesce_with(&self, newer: &Self) -> bool {
+    fn try_coalesce(&mut self, newer: Self) -> CoalesceOutcome<Self> {
         match (self, newer) {
-            (Self::Object(older), Self::Object(newer)) => older.can_coalesce_with(newer),
-            _ => false,
+            (Self::Object(older), Self::Object(newer)) => match older.try_coalesce(newer) {
+                CoalesceOutcome::Coalesced(displaced) => {
+                    CoalesceOutcome::Coalesced(displaced.map(Self::Object))
+                },
+                CoalesceOutcome::KeepSeparate(returned) => {
+                    CoalesceOutcome::KeepSeparate(Self::Object(returned))
+                },
+            },
+            (_, newer) => CoalesceOutcome::KeepSeparate(newer),
         }
     }
 }
@@ -528,7 +564,7 @@ struct PrioritySender<T> {
 }
 
 impl<T: Coalesce> PrioritySender<T> {
-    fn send(&self, priority: OutboundPriority, item: T) -> bool {
+    fn send(&self, priority: OutboundPriority, mut item: T) -> bool {
         let mut state = self.inner.state.lock().unwrap();
         if state.receiver_closed {
             return false;
@@ -538,13 +574,17 @@ impl<T: Coalesce> PrioritySender<T> {
             OutboundPriority::Normal => &mut state.normal,
             OutboundPriority::Bulk => &mut state.bulk,
         };
-        if let Some(back) = lane.back_mut()
-            && back.can_coalesce_with(&item)
-        {
-            let replaced = mem::replace(back, item);
-            drop(state);
-            drop(replaced);
-            return true;
+        if let Some(back) = lane.back_mut() {
+            match back.try_coalesce(item) {
+                CoalesceOutcome::Coalesced(displaced) => {
+                    drop(state);
+                    drop(displaced);
+                    return true;
+                },
+                CoalesceOutcome::KeepSeparate(returned) => {
+                    item = returned;
+                },
+            }
         }
         lane.push_back(item);
         let notify_high = priority == OutboundPriority::High;

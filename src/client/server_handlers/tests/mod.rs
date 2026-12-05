@@ -61,6 +61,10 @@ use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::z
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1 as ServerPrimaryOffer;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1 as server_primary_source;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1 as ServerPrimarySource;
+use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1 as server_rp_mgr;
+use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1 as ServerRpManager;
+use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1 as server_rp;
+use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1 as ServerRp;
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1 as server_spb_mgr;
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 as ServerSinglePixelManager;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1 as server_activation_token;
@@ -301,6 +305,9 @@ enum HostPointerLifecycleReq {
     HoldCreate,
     HoldDestroy,
     ManagerRelease,
+    RelativePointerCreate,
+    RelativePointerDestroy,
+    RelativePointerManagerDestroy,
     PointerRelease,
 }
 
@@ -317,6 +324,8 @@ struct MockHostState {
     pg_swipes: Vec<ServerPgSwipe>,
     pg_pinches: Vec<ServerPgPinch>,
     pg_holds: Vec<ServerPgHold>,
+    rp_global: Option<ServerGlobalId>,
+    rp_pointers: Vec<ServerRp>,
     pg_lifecycle: Vec<HostPointerLifecycleReq>,
     cursor_set_has_surface: Vec<bool>,
     cursor_shape_device_created: usize,
@@ -1353,6 +1362,64 @@ impl ServerDispatch<ServerPgHold, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerRpManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerRpManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerRpManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerRpManager,
+        request: server_rp_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_rp_mgr::Request::GetRelativePointer { id, .. } => {
+                state
+                    .pg_lifecycle
+                    .push(HostPointerLifecycleReq::RelativePointerCreate);
+                state.rp_pointers.push(data_init.init(id, ()));
+            },
+            server_rp_mgr::Request::Destroy => {
+                state
+                    .pg_lifecycle
+                    .push(HostPointerLifecycleReq::RelativePointerManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerRp, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerRp,
+        request: server_rp::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, server_rp::Request::Destroy) {
+            state
+                .pg_lifecycle
+                .push(HostPointerLifecycleReq::RelativePointerDestroy);
+        }
+    }
+}
+
 impl GlobalDispatch<ServerWlDataDeviceManager, ()> for MockHostState {
     fn bind(
         _state: &mut Self,
@@ -1853,6 +1920,7 @@ impl ClientDndHarness {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_config(
         compositor_version: u32,
         data_control_mode: HostDataControlMode,
@@ -1861,6 +1929,7 @@ impl ClientDndHarness {
         toplevel_icon_sizes: Option<Vec<i32>>,
         advertise_xdg_activation: bool,
         pointer_gestures_version: Option<u32>,
+        advertise_relative_pointer: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -1884,6 +1953,8 @@ impl ClientDndHarness {
         }
         let pg_global = pointer_gestures_version
             .map(|version| dh.create_global::<MockHostState, ServerPgManager, _>(version, ()));
+        let rp_global = advertise_relative_pointer
+            .then(|| dh.create_global::<MockHostState, ServerRpManager, _>(1, ()));
         match data_control_mode {
             HostDataControlMode::None => {},
             HostDataControlMode::ExtV1 => {
@@ -1911,6 +1982,7 @@ impl ClientDndHarness {
         let mut host = MockHostState {
             client: Some(server_client),
             pg_global,
+            rp_global,
             ..Default::default()
         };
 
@@ -1985,12 +2057,13 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
         );
         (h, outputs)
     }
 
     fn new_with_data_control(mode: HostDataControlMode) -> Self {
-        Self::new_with_config(5, mode, None, false, None, false, None).0
+        Self::new_with_config(5, mode, None, false, None, false, None, false).0
     }
 
     fn new_with_cursor_shape(version: Option<u32>) -> Self {
@@ -2002,6 +2075,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
         )
         .0
     }
@@ -2015,6 +2089,7 @@ impl ClientDndHarness {
             None,
             false,
             None,
+            false,
         )
         .0
     }
@@ -2028,6 +2103,7 @@ impl ClientDndHarness {
             sizes,
             false,
             None,
+            false,
         );
         (h, initial_sizes)
     }
@@ -2041,6 +2117,7 @@ impl ClientDndHarness {
             None,
             advertise_xdg_activation,
             None,
+            false,
         )
         .0
     }
@@ -2054,6 +2131,24 @@ impl ClientDndHarness {
             None,
             false,
             version,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_relative_pointer(
+        cursor_shape_version: Option<u32>,
+        advertise_relative_pointer: bool,
+    ) -> Self {
+        Self::new_with_config(
+            5,
+            HostDataControlMode::None,
+            cursor_shape_version,
+            false,
+            None,
+            false,
+            None,
+            advertise_relative_pointer,
         )
         .0
     }
@@ -2070,6 +2165,24 @@ impl ClientDndHarness {
 
     fn remove_pointer_gestures_global(&mut self) {
         if let Some(global) = self.host.pg_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn publish_relative_pointer_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerRpManager, _>(1, ());
+        self.host.rp_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_relative_pointer_global(&mut self) {
+        if let Some(global) = self.host.rp_global.take() {
             self.display.handle().remove_global::<MockHostState>(global);
             self.sync();
             self.sync();

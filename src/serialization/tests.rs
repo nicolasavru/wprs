@@ -502,6 +502,13 @@ fn test_request_and_event_priority_classification() {
         OutboundPriority::Normal
     );
     assert_eq!(
+        Event::PointerRelativeMotion(wayland::PointerRelativeMotionEvent::from_parts(
+            1, 2, 3.0, -4.0, 5.0, -6.0,
+        ))
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
         Event::KeyboardEvent(wayland::KeyboardEvent::Leave { serial: 1 }).priority(),
         OutboundPriority::Normal
     );
@@ -1532,14 +1539,118 @@ fn test_client_id_next_monotonic_nonzero() {
 #[test]
 fn test_event_session_locked_wire_roundtrip_and_priority() {
     for locked in [true, false] {
-        let event = Event::SessionLocked(locked);
+        let mut event = Event::SessionLocked(locked);
         assert_eq!(event.priority(), OutboundPriority::Normal);
-        assert!(!event.can_coalesce_with(&Event::SessionLocked(!locked)));
-        assert!(!event.can_coalesce_with(&Event::SessionLocked(locked)));
+        assert_eq!(
+            event.try_coalesce(Event::SessionLocked(!locked)),
+            CoalesceOutcome::KeepSeparate(Event::SessionLocked(!locked))
+        );
+        assert_eq!(
+            event.try_coalesce(Event::SessionLocked(locked)),
+            CoalesceOutcome::KeepSeparate(Event::SessionLocked(locked))
+        );
         let bytes = rkyv::to_bytes::<RancorError>(&event).unwrap();
         let decoded = rkyv::from_bytes::<Event, RancorError>(&bytes).unwrap();
         assert_eq!(decoded, event);
     }
+}
+
+#[test]
+fn test_pointer_relative_motion_coalescing_and_ordering_rules() {
+    let s1 = wayland::WlSurfaceId(10);
+    let rel = |utime: u64, dx: f64, dy: f64, dx_u: f64, dy_u: f64| {
+        Event::PointerRelativeMotion(wayland::PointerRelativeMotionEvent {
+            utime,
+            dx,
+            dy,
+            dx_unaccel: dx_u,
+            dy_unaccel: dy_u,
+        })
+    };
+    let enter = Event::PointerFrame(vec![wayland::PointerEvent {
+        surface_id: s1,
+        position: (10.0, 20.0).into(),
+        kind: wayland::PointerEventKind::Enter { serial: 1 },
+    }]);
+    let motion = Event::PointerFrame(vec![wayland::PointerEvent {
+        surface_id: s1,
+        position: (15.0, 25.0).into(),
+        kind: wayland::PointerEventKind::Motion,
+    }]);
+    let press = Event::PointerFrame(vec![wayland::PointerEvent {
+        surface_id: s1,
+        position: (15.0, 25.0).into(),
+        kind: wayland::PointerEventKind::Press {
+            button: 0x110,
+            serial: 2,
+        },
+    }]);
+    let leave = Event::PointerFrame(vec![wayland::PointerEvent {
+        surface_id: s1,
+        position: (15.0, 25.0).into(),
+        kind: wayland::PointerEventKind::Leave { serial: 3 },
+    }]);
+    let drain_all = |rx: &PriorityReceiver<SendType<Event>>| -> Vec<Event> {
+        let mut out = Vec::new();
+        while let Ok(SendType::Object(ev)) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    };
+
+    // 1. Consecutive relative-motion events coalesce additively with latest
+    //    64-bit `utime` while keeping queue depth O(1).
+    let (tx, rx) = priority_channel::<SendType<Event>>();
+    let base_utime = (1u64 << 33) + 100;
+    for i in 1..=20u64 {
+        let ev = rel(base_utime + i * 1_000, 1.5, -0.25, 2.0, -0.5);
+        assert!(tx.send(ev.priority(), SendType::Object(ev)));
+    }
+    assert_eq!(rx.inner.queued_len.load(Ordering::Acquire), 1);
+    assert_eq!(
+        drain_all(&rx),
+        vec![rel(base_utime + 20_000, 30.0, -5.0, 40.0, -10.0)]
+    );
+
+    // 2. Relative motion NEVER reorders or coalesces across Enter, Motion,
+    //    Press, or Leave `PointerFrame` events.
+    let r1 = rel(1_000, 2.0, 3.0, 2.5, 3.5);
+    let r2 = rel(2_000, 4.0, -1.0, 4.5, -1.5);
+    let r3 = rel(3_000, -1.0, 2.0, -1.0, 2.0);
+    let r4 = rel(4_000, 5.0, 6.0, 5.0, 6.0);
+    let r5 = rel(5_000, -2.0, -3.0, -2.0, -3.0);
+    for ev in [
+        enter.clone(),
+        r1,
+        r2,
+        motion.clone(),
+        r3.clone(),
+        press.clone(),
+        r4,
+        r5,
+        leave.clone(),
+    ] {
+        assert!(tx.send(ev.priority(), SendType::Object(ev)));
+    }
+    assert_eq!(
+        drain_all(&rx),
+        vec![
+            enter,
+            rel(2_000, 6.0, 2.0, 7.0, 2.0),
+            motion,
+            r3,
+            press,
+            rel(5_000, 3.0, 3.0, 3.0, 3.0),
+            leave,
+        ]
+    );
+
+    // 3. Overflowing `wl_fixed` range stays separate instead of corrupting deltas.
+    let huge1 = rel(10, 5_000_000.0, 0.0, 0.0, 0.0);
+    let huge2 = rel(20, 5_000_000.0, 0.0, 0.0, 0.0);
+    assert!(tx.send(huge1.priority(), SendType::Object(huge1.clone())));
+    assert!(tx.send(huge2.priority(), SendType::Object(huge2.clone())));
+    assert_eq!(drain_all(&rx), vec![huge1, huge2]);
 }
 
 #[test]

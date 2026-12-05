@@ -53,6 +53,9 @@ use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::cli
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1;
+use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 
 use super::*;
 use crate::serialization::JpegSubsamp;
@@ -133,6 +136,16 @@ enum GestureWireEvent {
     },
 }
 
+#[derive(Debug, Copy, Clone, PartialEq)]
+struct RelativeMotionWireEvent {
+    utime_hi: u32,
+    utime_lo: u32,
+    dx: f64,
+    dy: f64,
+    dx_unaccel: f64,
+    dy_unaccel: f64,
+}
+
 #[derive(Default)]
 struct TestWaylandApp {
     compositor: Option<WlCompositor>,
@@ -142,11 +155,13 @@ struct TestWaylandApp {
     cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     pointer_gestures: Option<ZwpPointerGesturesV1>,
+    relative_pointer_manager: Option<ZwpRelativePointerManagerV1>,
     kbd_events: Vec<KbdWireEvent>,
     pointer_enter_serials: Vec<u32>,
     pointer_leaves: Vec<u32>,
     pointer_button_releases: Vec<u32>,
     gesture_events: Vec<GestureWireEvent>,
+    relative_motion_events: Vec<RelativeMotionWireEvent>,
     fractional_scales: HashMap<u32, Vec<u32>>,
 }
 
@@ -195,6 +210,15 @@ impl ClientDispatch<WlRegistry, ()> for TestWaylandApp {
                         qh,
                         (),
                     ));
+                },
+                "zwp_relative_pointer_manager_v1" => {
+                    state.relative_pointer_manager =
+                        Some(registry.bind::<ZwpRelativePointerManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
                 },
                 _ => {},
             }
@@ -418,6 +442,48 @@ impl ClientDispatch<ZwpPointerGesturesV1, ()> for TestWaylandApp {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl ClientDispatch<ZwpRelativePointerManagerV1, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpRelativePointerManagerV1,
+        _event: <ZwpRelativePointerManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ZwpRelativePointerV1, ()> for TestWaylandApp {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpRelativePointerV1,
+        event: zwp_relative_pointer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion {
+            utime_hi,
+            utime_lo,
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
+        } = event
+        {
+            state.relative_motion_events.push(RelativeMotionWireEvent {
+                utime_hi,
+                utime_lo,
+                dx,
+                dy,
+                dx_unaccel,
+                dy_unaccel,
+            });
+        }
     }
 }
 
@@ -2059,4 +2125,232 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
     hold.destroy();
     mgr.release();
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+    use crate::serialization::wayland::PointerRelativeMotionEvent;
+
+    let mut serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let (conn1, _rx1) = serializer.connect_test_client();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    );
+    state.seat.add_pointer();
+    state.handle_event(conn1, RecvType::Connected);
+
+    // Connect two independent remote Wayland apps to verify client focus isolation.
+    let (server_sock_a, client_sock_a) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock_a,
+            Arc::new(ClientState::new(state.serializer.writer())),
+        )
+        .unwrap();
+    let conn_a = Connection::from_socket(client_sock_a).unwrap();
+    let mut queue_a: EventQueue<TestWaylandApp> = conn_a.new_event_queue();
+    let qh_a = queue_a.handle();
+    let _reg_a = conn_a.display().get_registry(&qh_a, ());
+    let mut app_a = TestWaylandApp::default();
+    roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
+    roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
+
+    let (server_sock_b, client_sock_b) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(
+            server_sock_b,
+            Arc::new(ClientState::new(state.serializer.writer())),
+        )
+        .unwrap();
+    let conn_b = Connection::from_socket(client_sock_b).unwrap();
+    let mut queue_b: EventQueue<TestWaylandApp> = conn_b.new_event_queue();
+    let qh_b = queue_b.handle();
+    let _reg_b = conn_b.display().get_registry(&qh_b, ());
+    let mut app_b = TestWaylandApp::default();
+    roundtrip_app(&mut display, &mut state, &conn_b, &mut queue_b, &mut app_b);
+    roundtrip_app(&mut display, &mut state, &conn_b, &mut queue_b, &mut app_b);
+
+    let mgr_a = app_a
+        .relative_pointer_manager
+        .clone()
+        .expect("wprsd must advertise zwp_relative_pointer_manager_v1");
+    assert_eq!(mgr_a.version(), 1);
+    let ptr_a = app_a
+        .pointer
+        .clone()
+        .expect("app_a must receive wl_pointer");
+    let rp_a = mgr_a.get_relative_pointer(&ptr_a, &qh_a, ());
+
+    let mgr_b = app_b
+        .relative_pointer_manager
+        .clone()
+        .expect("wprsd must advertise zwp_relative_pointer_manager_v1 to app_b");
+    let ptr_b = app_b
+        .pointer
+        .clone()
+        .expect("app_b must receive wl_pointer");
+    let rp_b = mgr_b.get_relative_pointer(&ptr_b, &qh_b, ());
+
+    let surf_a = app_a.compositor.as_ref().unwrap().create_surface(&qh_a, ());
+    surf_a.commit();
+    roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
+    let wid_a = server_surface_id(&state, &surf_a);
+
+    let surf_b = app_b.compositor.as_ref().unwrap().create_surface(&qh_b, ());
+    surf_b.commit();
+    roundtrip_app(&mut display, &mut state, &conn_b, &mut queue_b, &mut app_b);
+
+    // 1. Unfocused pointer drops relative motion cleanly.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(0x0000_0007, 0x0000_0010, 1.0, 2.0, 1.0, 2.0),
+        )),
+    );
+    roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
+    roundtrip_app(&mut display, &mut state, &conn_b, &mut queue_b, &mut app_b);
+    assert!(app_a.relative_motion_events.is_empty());
+    assert!(app_b.relative_motion_events.is_empty());
+
+    // 2. Focus `surf_a`: full 64-bit `utime` (`utime_hi != 0`) and exact
+    //    accelerated/unaccelerated deltas reach ONLY `app_a`, never `app_b`.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: wid_a,
+            position: (10.0, 20.0).into(),
+            kind: PointerEventKind::Enter { serial: 100 },
+        }])),
+    );
+    for ev in [
+        PointerRelativeMotionEvent::from_parts(0x0000_0007, 0xABCD_1234, 12.25, -4.5, 16.75, -6.25),
+        // Non-finite floats must be ignored.
+        PointerRelativeMotionEvent::from_parts(0x0000_0007, 0xABCD_1235, f64::NAN, 0.0, 0.0, 0.0),
+        PointerRelativeMotionEvent::from_parts(
+            0x0000_0007,
+            0xABCD_1236,
+            0.0,
+            0.0,
+            0.0,
+            f64::INFINITY,
+        ),
+        PointerRelativeMotionEvent::from_parts(0xDEAD_BEEF, 0xCAFE_BABE, -3.5, 8.75, -4.0, 9.5),
+    ] {
+        state.handle_event(conn1, RecvType::Object(Event::PointerRelativeMotion(ev)));
+    }
+    roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
+    roundtrip_app(&mut display, &mut state, &conn_b, &mut queue_b, &mut app_b);
+    assert_eq!(
+        app_a.relative_motion_events,
+        vec![
+            RelativeMotionWireEvent {
+                utime_hi: 0x0000_0007,
+                utime_lo: 0xABCD_1234,
+                dx: 12.25,
+                dy: -4.5,
+                dx_unaccel: 16.75,
+                dy_unaccel: -6.25,
+            },
+            RelativeMotionWireEvent {
+                utime_hi: 0xDEAD_BEEF,
+                utime_lo: 0xCAFE_BABE,
+                dx: -3.5,
+                dy: 8.75,
+                dx_unaccel: -4.0,
+                dy_unaccel: 9.5,
+            },
+        ]
+    );
+    assert!(app_b.relative_motion_events.is_empty());
+    app_a.relative_motion_events.clear();
+
+    // 3. `SessionLocked(true)` rejects relative motion; unlock resumes it.
+    state.handle_event(conn1, RecvType::Object(Event::SessionLocked(true)));
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(0x0000_0008, 1, 2.0, 3.0, 2.0, 3.0),
+        )),
+    );
+    roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
+    assert!(app_a.relative_motion_events.is_empty());
+
+    state.handle_event(conn1, RecvType::Object(Event::SessionLocked(false)));
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(0x0000_0008, 2, 2.5, -1.5, 3.0, -2.0),
+        )),
+    );
+    roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
+    assert_eq!(
+        app_a.relative_motion_events,
+        vec![RelativeMotionWireEvent {
+            utime_hi: 0x0000_0008,
+            utime_lo: 2,
+            dx: 2.5,
+            dy: -1.5,
+            dx_unaccel: 3.0,
+            dy_unaccel: -2.0,
+        }]
+    );
+    app_a.relative_motion_events.clear();
+
+    // 4. `Leave` clears pointer focus so subsequent relative motion is dropped.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: wid_a,
+            position: (10.0, 20.0).into(),
+            kind: PointerEventKind::Leave { serial: 101 },
+        }])),
+    );
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(0x0000_0008, 3, 1.0, 1.0, 1.0, 1.0),
+        )),
+    );
+    roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
+    assert!(app_a.relative_motion_events.is_empty());
+
+    // 5. Destroying the focused surface drops subsequent relative motion cleanly.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: wid_a,
+            position: (10.0, 20.0).into(),
+            kind: PointerEventKind::Enter { serial: 102 },
+        }])),
+    );
+    roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
+    surf_a.destroy();
+    roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(0x0000_0008, 4, 1.0, 1.0, 1.0, 1.0),
+        )),
+    );
+    roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
+    assert!(app_a.relative_motion_events.is_empty());
+
+    rp_a.destroy();
+    mgr_a.destroy();
+    rp_b.destroy();
+    mgr_b.destroy();
+    roundtrip_app(&mut display, &mut state, &conn_a, &mut queue_a, &mut app_a);
+    roundtrip_app(&mut display, &mut state, &conn_b, &mut queue_b, &mut app_b);
 }

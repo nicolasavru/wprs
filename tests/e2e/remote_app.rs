@@ -99,6 +99,9 @@ use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::cli
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1;
+use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
@@ -224,6 +227,21 @@ pub enum AppPointerGestureEvent {
         time: u32,
         cancelled: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppRelativePointerEvent {
+    pub utime_hi: u32,
+    pub utime_lo: u32,
+    pub utime: u64,
+    pub dx: f64,
+    pub dy: f64,
+    pub dx_unaccel: f64,
+    pub dy_unaccel: f64,
+    /// Snapshot of `AppClientState::pointer_events.len()` when this
+    /// `relative_motion` arrived, verifying ordering against `wl_pointer`
+    /// events (`Enter`, `Motion`, `Button`, `Leave`).
+    pub pointer_events_seen: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -354,6 +372,8 @@ pub struct AppClientState {
     swipe_gesture: Option<ZwpPointerGestureSwipeV1>,
     pinch_gesture: Option<ZwpPointerGesturePinchV1>,
     hold_gesture: Option<ZwpPointerGestureHoldV1>,
+    relative_pointer_manager: Option<ZwpRelativePointerManagerV1>,
+    relative_pointer: Option<ZwpRelativePointerV1>,
     single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
@@ -367,6 +387,7 @@ pub struct AppClientState {
 
     pub pointer_events: Vec<AppPointerEvent>,
     pub pointer_gesture_events: Vec<AppPointerGestureEvent>,
+    pub relative_pointer_events: Vec<AppRelativePointerEvent>,
     pub keyboard_events: Vec<AppKeyboardEvent>,
 
     offers: HashMap<ObjectId, OfferRecord>,
@@ -428,6 +449,14 @@ impl AppClientState {
         }
     }
 
+    fn maybe_create_relative_pointer(&mut self, qh: &QueueHandle<Self>) {
+        if self.relative_pointer.is_none()
+            && let (Some(manager), Some(pointer)) = (&self.relative_pointer_manager, &self.pointer)
+        {
+            self.relative_pointer = Some(manager.get_relative_pointer(pointer, qh, ()));
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.compositor.is_some()
             && self.subcompositor.is_some()
@@ -450,6 +479,8 @@ impl AppClientState {
             && self.swipe_gesture.is_some()
             && self.pinch_gesture.is_some()
             && self.hold_gesture.is_some()
+            && self.relative_pointer_manager.is_some()
+            && self.relative_pointer.is_some()
             && self.single_pixel_buffer_manager.is_some()
             && self.viewporter.is_some()
     }
@@ -526,6 +557,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 "zwp_pointer_gestures_v1" => {
                     state.pointer_gestures = Some(registry.bind(name, version.min(3), qh, ()));
                     state.maybe_create_pointer_gestures(qh);
+                },
+                "zwp_relative_pointer_manager_v1" => {
+                    state.relative_pointer_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                    state.maybe_create_relative_pointer(qh);
                 },
                 "wp_single_pixel_buffer_manager_v1" => {
                     state.single_pixel_buffer_manager =
@@ -961,6 +997,50 @@ impl Dispatch<ZwpPointerGestureHoldV1, ()> for AppClientState {
     }
 }
 
+impl Dispatch<ZwpRelativePointerManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpRelativePointerManagerV1,
+        _event: <ZwpRelativePointerManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpRelativePointerV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpRelativePointerV1,
+        event: zwp_relative_pointer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion {
+            utime_hi,
+            utime_lo,
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
+        } = event
+        {
+            state.relative_pointer_events.push(AppRelativePointerEvent {
+                utime_hi,
+                utime_lo,
+                utime: (u64::from(utime_hi) << 32) | u64::from(utime_lo),
+                dx,
+                dy,
+                dx_unaccel,
+                dy_unaccel,
+                pointer_events_seen: state.pointer_events.len(),
+            });
+        }
+    }
+}
+
 impl Dispatch<WpViewporter, ()> for AppClientState {
     fn event(
         _state: &mut Self,
@@ -1013,6 +1093,7 @@ impl Dispatch<WlSeat, ()> for AppClientState {
             if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
                 state.pointer = Some(seat.get_pointer(qh, ()));
                 state.maybe_create_pointer_gestures(qh);
+                state.maybe_create_relative_pointer(qh);
             }
             if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
                 state.keyboard = Some(seat.get_keyboard(qh, ()));

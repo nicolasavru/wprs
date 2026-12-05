@@ -44,6 +44,7 @@ use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
+use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
@@ -1178,6 +1179,7 @@ pub struct WprsServerState {
     pub content_type_state: ContentTypeState,
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub pointer_gestures_state: PointerGesturesState,
+    pub relative_pointer_manager_state: RelativePointerManagerState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
@@ -1312,6 +1314,7 @@ impl WprsServerState {
             content_type_state: ContentTypeState::new::<Self>(&dh),
             cursor_shape_manager_state: CursorShapeManagerState::new::<Self>(&dh),
             pointer_gestures_state: PointerGesturesState::new::<Self>(&dh),
+            relative_pointer_manager_state: RelativePointerManagerState::new::<Self>(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
             toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),

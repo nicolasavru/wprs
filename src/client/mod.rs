@@ -136,6 +136,7 @@ use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::MAX_PENDING_ACTIVATION_TOKENS;
 use crate::serialization::wayland::MAX_TOPLEVEL_ICON_SIZES;
 use crate::serialization::wayland::PointerGestureEvent;
+use crate::serialization::wayland::PointerRelativeMotionEvent;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::SelectionKind;
 use crate::serialization::wayland::SelectionMessage;
@@ -151,6 +152,7 @@ use crate::sharding_compression::default_worker_count;
 mod data_control;
 mod decode_worker;
 mod pointer_gestures;
+mod relative_pointer;
 pub mod server_handlers;
 pub mod session_lock;
 pub mod shm_pool;
@@ -169,6 +171,9 @@ pub use decode_worker::DecodeResult;
 use pointer_gestures::HostPointerGestures;
 use pointer_gestures::HostPointerGesturesManager;
 use pointer_gestures::PointerGestureTracker;
+use relative_pointer::HostRelativePointer;
+use relative_pointer::HostRelativePointerManager;
+use relative_pointer::RelativePointerFrameState;
 pub use session_lock::SessionLockMonitor;
 use shm_pool::ShmBuffer;
 use shm_pool::ShmSlotPool;
@@ -484,6 +489,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) xdg_activation: Option<HostXdgActivation>,
     pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
     pub(crate) pointer_gestures_manager: Option<HostPointerGesturesManager>,
+    pub(crate) relative_pointer_manager: Option<HostRelativePointerManager>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
     pub(crate) data_control_manager: Option<HostDataControlManager>,
@@ -530,6 +536,7 @@ impl WaylandGlobals {
                 .warn(loc!())
                 .ok(),
             pointer_gestures_manager: HostPointerGesturesManager::bind(globals, qh),
+            relative_pointer_manager: HostRelativePointerManager::bind(globals, qh),
             data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
                 .context(loc!(), "data device manager is not available")?,
             primary_selection_manager_state: PrimarySelectionManagerState::bind(globals, qh)
@@ -585,12 +592,16 @@ impl Drop for HostPointerCursor {
 
 /// Host Wayland pointer handle using `wp_cursor_shape_v1` when advertised by
 /// the host compositor, or falling back to SCTK's xcursor-themed pointer,
-/// together with optional `zwp_pointer_gestures_v1` gesture proxies.
+/// together with optional `zwp_pointer_gestures_v1` and
+/// `zwp_relative_pointer_v1` proxies.
 #[derive(Debug)]
 pub(crate) struct HostPointer {
-    // Declared FIRST so `HostPointerGestures::drop` destroys swipe/pinch/hold
-    // proxies strictly before `cursor` drops and releases `wl_pointer`.
+    // Declared ahead of `cursor` so `HostPointerGestures::drop` and
+    // `HostRelativePointer::drop` send `destroy` strictly before `cursor`
+    // drops and releases `wl_pointer`.
     gestures: Option<HostPointerGestures>,
+    relative_pointer: Option<HostRelativePointer>,
+    relative_motion_state: RelativePointerFrameState,
     cursor: HostPointerCursor,
 }
 
@@ -599,9 +610,12 @@ impl HostPointer {
         pointer: WlPointer,
         shape_device: WpCursorShapeDeviceV1,
         gestures: Option<HostPointerGestures>,
+        relative_pointer: Option<HostRelativePointer>,
     ) -> Self {
         Self {
             gestures,
+            relative_pointer,
+            relative_motion_state: RelativePointerFrameState::default(),
             cursor: HostPointerCursor::Shape {
                 pointer,
                 shape_device,
@@ -612,9 +626,12 @@ impl HostPointer {
     pub(crate) fn with_themed(
         themed: ThemedPointer,
         gestures: Option<HostPointerGestures>,
+        relative_pointer: Option<HostRelativePointer>,
     ) -> Self {
         Self {
             gestures,
+            relative_pointer,
+            relative_motion_state: RelativePointerFrameState::default(),
             cursor: HostPointerCursor::Themed(themed),
         }
     }
@@ -645,10 +662,83 @@ impl HostPointer {
         self.gestures = None;
     }
 
+    pub(crate) fn relative_pointer(&self) -> Option<&HostRelativePointer> {
+        self.relative_pointer.as_ref()
+    }
+
+    pub(crate) fn attach_relative_pointer(
+        &mut self,
+        manager: &HostRelativePointerManager,
+        qh: &QueueHandle<WprsClientState>,
+    ) {
+        if self.relative_pointer.is_none() {
+            let pointer = self.pointer().clone();
+            self.relative_pointer = Some(manager.create_relative_pointer(&pointer, qh));
+        }
+    }
+
+    pub(crate) fn clear_relative_pointer(&mut self) {
+        self.relative_motion_state.clear_pending();
+        self.relative_pointer = None;
+    }
+
     pub(crate) fn latest_enter_serial(&self) -> Option<u32> {
         self.pointer()
             .data::<PointerData<()>>()
             .and_then(PointerData::latest_enter_serial)
+    }
+
+    pub(crate) fn latest_button_serial(&self) -> Option<u32> {
+        self.pointer()
+            .data::<PointerData<()>>()
+            .and_then(PointerData::latest_button_serial)
+    }
+
+    pub(crate) fn on_relative_motion(
+        &mut self,
+        event: PointerRelativeMotionEvent,
+        suppressed: bool,
+    ) -> Option<PointerRelativeMotionEvent> {
+        let latest_enter = self.latest_enter_serial();
+        let latest_button = self.latest_button_serial();
+        self.relative_motion_state.on_relative_motion(
+            event,
+            latest_enter,
+            latest_button,
+            suppressed,
+        )
+    }
+
+    pub(crate) fn on_pointer_frame(
+        &mut self,
+        focus_update: Option<Option<(ClientId, WlSurfaceId)>>,
+        suppressed: bool,
+    ) -> Vec<PointerRelativeMotionEvent> {
+        let latest_enter = self.latest_enter_serial();
+        let latest_button = self.latest_button_serial();
+        self.relative_motion_state.on_pointer_frame(
+            focus_update,
+            latest_enter,
+            latest_button,
+            suppressed,
+        )
+    }
+
+    pub(crate) fn clear_pending_relative_motion(&mut self) {
+        self.relative_motion_state.clear_pending();
+    }
+
+    pub(crate) fn clear_relative_pointer_focus_for_surface(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) {
+        self.relative_motion_state
+            .clear_for_surface(client_id, surface_id);
+    }
+
+    pub(crate) fn clear_relative_pointer_focus_for_client(&mut self, client_id: ClientId) {
+        self.relative_motion_state.clear_for_client(client_id);
     }
 
     pub(crate) fn set_shape(
@@ -731,6 +821,17 @@ impl InputState {
             .iter()
             .find(|seat| seat.data_device.inner() == data_device)
             .map(|seat| &seat.data_device)
+    }
+
+    pub(crate) fn host_pointer_for_mut(
+        &mut self,
+        pointer_id: &SctkObjectId,
+    ) -> Option<&mut HostPointer> {
+        self.seat_objects.iter_mut().find_map(|seat| {
+            seat.pointer
+                .as_mut()
+                .filter(|host_pointer| host_pointer.pointer().id() == *pointer_id)
+        })
     }
 
     pub(crate) fn clear_cursor_for_client(&mut self, client_id: ClientId) {
@@ -1427,6 +1528,7 @@ impl WprsClientState {
             .send(SendType::Object(Event::SessionLocked(locked)));
         if locked {
             self.cancel_all_pointer_gestures();
+            self.clear_pending_relative_motion();
             self.pipe_pump.cancel_all(true);
             if let Some((offer_id, _)) = self.selection.active_dnd_offer.take() {
                 self.serializer.writer().send(SendType::Object(Event::Data(
@@ -1479,6 +1581,7 @@ impl WprsClientState {
             ClientHeartbeatTick::SendHeartbeat(seq) => {
                 if self.is_input_stalled(now) {
                     self.cancel_all_pointer_gestures();
+                    self.clear_pending_relative_motion();
                 }
                 self.poll_withheld_frames(now);
                 self.serializer
@@ -1621,6 +1724,74 @@ impl WprsClientState {
             }
         }
         self.globals.pointer_gestures_manager = None;
+    }
+
+    pub(crate) fn send_pointer_relative_motion(&self, event: PointerRelativeMotionEvent) {
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::PointerRelativeMotion(event)));
+    }
+
+    pub(crate) fn clear_pending_relative_motion(&mut self) {
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                host_pointer.clear_pending_relative_motion();
+            }
+        }
+    }
+
+    pub(crate) fn clear_relative_pointer_focus_for_surface(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) {
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                host_pointer.clear_relative_pointer_focus_for_surface(client_id, surface_id);
+            }
+        }
+    }
+
+    pub(crate) fn clear_relative_pointer_focus_for_client(&mut self, client_id: ClientId) {
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                host_pointer.clear_relative_pointer_focus_for_client(client_id);
+            }
+        }
+    }
+
+    pub(crate) fn on_relative_pointer_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.relative_pointer_manager.is_some() {
+            return;
+        }
+        let Some(manager) =
+            HostRelativePointerManager::bind_runtime(&self.globals.registry_state, qh, name)
+        else {
+            return;
+        };
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                host_pointer.attach_relative_pointer(&manager, qh);
+            }
+        }
+        self.globals.relative_pointer_manager = Some(manager);
+    }
+
+    pub(crate) fn on_relative_pointer_global_removed(&mut self, name: u32) {
+        if !self
+            .globals
+            .relative_pointer_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            return;
+        }
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                host_pointer.clear_relative_pointer();
+            }
+        }
+        self.globals.relative_pointer_manager = None;
     }
 
     pub fn timed_out(&self) -> bool {

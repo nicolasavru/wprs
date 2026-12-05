@@ -40,6 +40,7 @@ use smithay::input::pointer::GestureSwipeBeginEvent;
 use smithay::input::pointer::GestureSwipeEndEvent;
 use smithay::input::pointer::GestureSwipeUpdateEvent;
 use smithay::input::pointer::MotionEvent;
+use smithay::input::pointer::RelativeMotionEvent;
 use smithay::output::Output;
 use smithay::output::PhysicalProperties;
 use smithay::reexports::calloop::timer::TimeoutAction;
@@ -97,6 +98,7 @@ use crate::serialization::wayland::PointerEventKind;
 use crate::serialization::wayland::PointerGestureEvent;
 use crate::serialization::wayland::PointerGestureEventKind;
 use crate::serialization::wayland::PointerGestureKind;
+use crate::serialization::wayland::PointerRelativeMotionEvent;
 use crate::serialization::wayland::RawModifiers;
 use crate::serialization::wayland::RepeatInfo;
 use crate::serialization::wayland::Role;
@@ -1565,6 +1567,34 @@ impl WprsServerState {
     }
 
     #[instrument(skip_all, level = "debug")]
+    fn handle_pointer_relative_motion(&mut self, event: PointerRelativeMotionEvent) -> Result<()> {
+        if !event.has_finite_floats() {
+            warn!("Ignoring relative pointer motion event with non-finite floats.");
+            return Ok(());
+        }
+        if self.session_ref().session_locked {
+            return Ok(());
+        }
+        let pointer = self.seat.get_pointer().location(loc!())?;
+        let Some(focused) = pointer.current_focus().filter(Resource::is_alive) else {
+            return Ok(());
+        };
+        // Pass the current focused surface with `(0.0, 0.0)` origin so
+        // Smithay's `PointerHandle::relative_motion` preserves `pending_focus`
+        // instead of overwriting it with `None`.
+        pointer.relative_motion(
+            self,
+            Some((focused, (0.0, 0.0).into())),
+            &RelativeMotionEvent {
+                delta: (event.dx, event.dy).into(),
+                delta_unaccel: (event.dx_unaccel, event.dy_unaccel).into(),
+                time: InputTime::from_micros(event.utime),
+            },
+        );
+        Ok(())
+    }
+
+    #[instrument(skip_all, level = "debug")]
     fn handle_pointer_gesture(&mut self, event: PointerGestureEvent) -> Result<()> {
         if !event.has_finite_floats() {
             warn!(
@@ -2884,6 +2914,9 @@ impl WprsServerState {
             RecvType::Object(Event::Popup(popup)) => self.handle_popup(popup),
             RecvType::Object(Event::KeyboardEvent(event)) => self.handle_keyboard_event(event),
             RecvType::Object(Event::PointerFrame(events)) => self.handle_pointer_frame(events),
+            RecvType::Object(Event::PointerRelativeMotion(event)) => {
+                self.handle_pointer_relative_motion(event)
+            },
             RecvType::Object(Event::PointerGesture(event)) => self.handle_pointer_gesture(event),
             RecvType::Object(Event::Output(output_event)) => self.handle_output(output_event),
             RecvType::Object(Event::Selection(selection_event)) => {

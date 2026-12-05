@@ -1873,3 +1873,323 @@ fn test_wprsc_pointer_gestures_lifecycle_lock_stall_destroy_and_pointer_churn() 
         })]
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_relative_pointer_dynamic_global_and_raii_order() {
+    use super::HostPointerLifecycleReq;
+    use crate::serialization::wayland::PointerRelativeMotionEvent;
+
+    // 1. Strict `zwp_relative_pointer_v1.destroy` before `wl_pointer.release`
+    //    across BOTH `wp_cursor_shape_v1` (Shape) and `ThemedPointer` (Themed) paths.
+    for cursor_shape_version in [Some(2u32), None] {
+        let mut h = ClientDndHarness::new_with_relative_pointer(cursor_shape_version, true);
+        assert_eq!(
+            h.host.pg_lifecycle,
+            vec![HostPointerLifecycleReq::RelativePointerCreate]
+        );
+        h.host.pg_lifecycle.clear();
+
+        let ClientDndHarness {
+            mut display,
+            mut host,
+            conn,
+            client,
+            ..
+        } = h;
+        drop(client);
+        let _ = conn.flush();
+        display.dispatch_clients(&mut host).unwrap();
+        display.flush_clients().unwrap();
+
+        let destroy_idx = host
+            .pg_lifecycle
+            .iter()
+            .position(|r| *r == HostPointerLifecycleReq::RelativePointerDestroy)
+            .expect("zwp_relative_pointer_v1.destroy must be sent on drop");
+        let release_idx = host
+            .pg_lifecycle
+            .iter()
+            .position(|r| *r == HostPointerLifecycleReq::PointerRelease)
+            .expect("wl_pointer.release must be sent on drop");
+        assert!(
+            destroy_idx < release_idx,
+            "cursor_shape={cursor_shape_version:?}: RelativePointerDestroy must precede PointerRelease: {:?}",
+            host.pg_lifecycle,
+        );
+        assert!(
+            host.pg_lifecycle
+                .contains(&HostPointerLifecycleReq::RelativePointerManagerDestroy),
+            "zwp_relative_pointer_manager_v1.destroy must be sent on drop: {:?}",
+            host.pg_lifecycle,
+        );
+    }
+
+    // 2. Pointer-before-global ordering: host omits global initially (clean
+    //    no-op), enters a remote surface, then dynamically publishes
+    //    `zwp_relative_pointer_manager_v1` and later removes it.
+    let mut h = ClientDndHarness::new_with_relative_pointer(Some(2), false);
+    assert!(h.host.pg_lifecycle.is_empty());
+    let host_surf = h.create_remote_surface(1, 950);
+    let host_ptr = h.host.pointer.clone().unwrap();
+    host_ptr.enter(10, &host_surf, 5.0, 5.0);
+    host_ptr.frame();
+    h.sync();
+    let _ = h.drain_events();
+
+    h.publish_relative_pointer_global();
+    assert_eq!(
+        h.host.pg_lifecycle,
+        vec![HostPointerLifecycleReq::RelativePointerCreate]
+    );
+
+    // Standalone `relative_motion` (no `wl_pointer.frame`) with 64-bit `utime`
+    // above `u32::MAX` forwards immediately because the pointer is already
+    // entered on the remote surface.
+    let rp = h.host.rp_pointers.last().unwrap().clone();
+    rp.relative_motion(0x0000_0003, 0x1234_5678, 7.25, -3.5, 9.0, -4.25);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(
+                0x0000_0003,
+                0x1234_5678,
+                7.25,
+                -3.5,
+                9.0,
+                -4.25,
+            )
+        )]
+    );
+
+    // Removing the global destroys the relative pointer proxy and then the
+    // manager; stale events from the removed proxy are ignored.
+    h.host.pg_lifecycle.clear();
+    h.remove_relative_pointer_global();
+    assert_eq!(
+        h.host.pg_lifecycle,
+        vec![
+            HostPointerLifecycleReq::RelativePointerDestroy,
+            HostPointerLifecycleReq::RelativePointerManagerDestroy,
+        ]
+    );
+    rp.relative_motion(0x0000_0003, 0x1234_6000, 1.0, 1.0, 1.0, 1.0);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_relative_pointer_frame_ordering_standalone_churn_lock_stall_and_filters() {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use smithay::reexports::wayland_server::protocol::wl_pointer as server_pointer;
+    use smithay::reexports::wayland_server::protocol::wl_seat as server_seat;
+
+    use super::HostPointerLifecycleReq;
+    use crate::client::HeartbeatTickAction;
+    use crate::constants;
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+    use crate::serialization::wayland::PointerRelativeMotionEvent;
+
+    let mut h = ClientDndHarness::new_with_relative_pointer(Some(2), true);
+    let client_id = ClientId(1);
+    let sid = WlSurfaceId(960);
+    let host_surf = h.create_remote_surface(client_id.0, sid.0);
+
+    // Local non-remote surface (not in `object_bimap`).
+    let _non_remote = h
+        .client
+        .globals
+        .compositor_state
+        .create_surface(&h.client.qh);
+    h.sync();
+    let unknown_host_surf = h.host.surfaces.last().unwrap().clone();
+    assert_ne!(unknown_host_surf.id(), host_surf.id());
+
+    let host_ptr = h.host.pointer.clone().unwrap();
+    let rp = h.host.rp_pointers[0].clone();
+
+    // 1. Unfocused and non-remote surface relative motion are ignored.
+    rp.relative_motion(0, 100, 1.0, 2.0, 1.0, 2.0);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    host_ptr.enter(1, &unknown_host_surf, 1.0, 1.0);
+    rp.relative_motion(0, 110, 1.0, 2.0, 1.0, 2.0);
+    host_ptr.frame();
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    // 2. Same-frame `wl_pointer.enter` + `zwp_relative_pointer_v1.relative_motion`
+    //    + `wl_pointer.frame` MUST emit `PointerFrame([Enter])` strictly BEFORE
+    //    `PointerRelativeMotion` so `wprsd` already has pointer focus.
+    host_ptr.leave(2, &unknown_host_surf);
+    host_ptr.enter(3, &host_surf, 12.0, 18.0);
+    rp.relative_motion(0x0000_0005, 0x0000_0200, 4.5, -2.25, 5.0, -3.0);
+    host_ptr.frame();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::PointerFrame(vec![PointerEvent {
+                surface_id: sid,
+                position: (12.0, 18.0).into(),
+                kind: PointerEventKind::Enter { serial: 3 },
+            }]),
+            Event::PointerRelativeMotion(PointerRelativeMotionEvent::from_parts(
+                0x0000_0005,
+                0x0000_0200,
+                4.5,
+                -2.25,
+                5.0,
+                -3.0,
+            )),
+        ]
+    );
+
+    // 3. Standalone `relative_motion` WITHOUT `wl_pointer.frame` forwards
+    //    immediately with full 64-bit `utime`.
+    rp.relative_motion(0x0000_0005, 0x0000_0400, -1.25, 6.5, -2.0, 7.75);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(
+                0x0000_0005,
+                0x0000_0400,
+                -1.25,
+                6.5,
+                -2.0,
+                7.75,
+            )
+        )]
+    );
+
+    // 4. Same-frame `wl_pointer.button` + `relative_motion` + `wl_pointer.frame`
+    //    emits `PointerFrame([Press])` strictly BEFORE `PointerRelativeMotion`.
+    host_ptr.button(4, 100, 0x110, server_pointer::ButtonState::Pressed);
+    rp.relative_motion(0x0000_0005, 0x0000_0600, 2.0, 3.0, 2.5, 3.5);
+    host_ptr.frame();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::PointerFrame(vec![PointerEvent {
+                surface_id: sid,
+                position: (12.0, 18.0).into(),
+                kind: PointerEventKind::Press {
+                    button: 0x110,
+                    serial: 4,
+                },
+            }]),
+            Event::PointerRelativeMotion(PointerRelativeMotionEvent::from_parts(
+                0x0000_0005,
+                0x0000_0600,
+                2.0,
+                3.0,
+                2.5,
+                3.5,
+            )),
+        ]
+    );
+
+    // 5. Pointer capability churn: destroys `zwp_relative_pointer_v1` BEFORE
+    //    `wl_pointer.release`, ignores stale proxy events, and attaches a
+    //    fresh `zwp_relative_pointer_v1` when pointer capability returns.
+    h.host.pg_lifecycle.clear();
+    h.host
+        .seat
+        .as_ref()
+        .unwrap()
+        .capabilities(server_seat::Capability::Keyboard);
+    h.sync();
+    assert_eq!(
+        h.host.pg_lifecycle,
+        vec![
+            HostPointerLifecycleReq::RelativePointerDestroy,
+            HostPointerLifecycleReq::PointerRelease,
+        ]
+    );
+    rp.relative_motion(0x0000_0005, 0x0000_0700, 1.0, 1.0, 1.0, 1.0);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    h.host.pg_lifecycle.clear();
+    h.host
+        .seat
+        .as_ref()
+        .unwrap()
+        .capabilities(server_seat::Capability::Pointer | server_seat::Capability::Keyboard);
+    h.sync();
+    assert_eq!(
+        h.host.pg_lifecycle,
+        vec![HostPointerLifecycleReq::RelativePointerCreate]
+    );
+    let host_ptr2 = h.host.pointer.clone().unwrap();
+    let rp2 = h.host.rp_pointers.last().unwrap().clone();
+    host_ptr2.enter(10, &host_surf, 5.0, 5.0);
+    host_ptr2.frame();
+    h.sync();
+    let _ = h.drain_events();
+
+    // 6. Session lock suppresses relative motion and unlock resumes it.
+    h.client.set_session_locked(true);
+    let _ = h.drain_events();
+    rp2.relative_motion(0, 1_000, 3.0, 4.0, 3.0, 4.0);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    h.client.set_session_locked(false);
+    let _ = h.drain_events();
+    rp2.relative_motion(0, 1_100, 3.0, 4.0, 3.0, 4.0);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(0, 1_100, 3.0, 4.0, 3.0, 4.0)
+        )]
+    );
+
+    // 7. Heartbeat stale-input suppression drops relative motion until server
+    //    activity recovers.
+    let stalled_sent_at =
+        Instant::now() - constants::STALE_INPUT_THRESHOLD - Duration::from_secs(1);
+    assert_eq!(
+        h.client.handle_heartbeat_tick(stalled_sent_at),
+        HeartbeatTickAction::Continue
+    );
+    assert_eq!(
+        h.client.handle_heartbeat_tick(Instant::now()),
+        HeartbeatTickAction::Continue
+    );
+    let _ = h.drain_events();
+    rp2.relative_motion(0, 1_200, 5.0, 6.0, 5.0, 6.0);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    h.client.record_server_activity();
+    rp2.relative_motion(0, 1_300, 5.0, 6.0, 5.0, 6.0);
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::PointerRelativeMotion(
+            PointerRelativeMotionEvent::from_parts(0, 1_300, 5.0, 6.0, 5.0, 6.0)
+        )]
+    );
+
+    // 8. Remote surface destruction clears pointer focus so subsequent host
+    //    `relative_motion` before host `leave` is ignored.
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid,
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    rp2.relative_motion(0, 1_400, 9.0, 9.0, 9.0, 9.0);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+}
