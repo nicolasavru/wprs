@@ -18,6 +18,7 @@ use smithay::input::Seat;
 use smithay::input::SeatHandler;
 use smithay::input::SeatState;
 use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
+use smithay::input::tablet::TabletSeatHandler;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 
@@ -33,11 +34,15 @@ impl SeatHandler for WprsServerState {
         &mut self.seat_state
     }
 
-    #[instrument(skip(self, _seat), level = "debug")]
+    #[instrument(skip_all, level = "debug")]
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: SmithayCursorImageStatus) {
         self.cursor_status = Some(image.clone());
         self.send_cursor_status(&image);
     }
+}
+
+impl TabletSeatHandler for WprsServerState {
+    type ToolFocus = WlSurface;
 }
 
 impl PointerConstraintsHandler for WprsServerState {}

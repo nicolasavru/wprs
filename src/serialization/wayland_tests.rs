@@ -564,3 +564,381 @@ fn test_surface_event_preferred_fractional_scale_wire_roundtrip_and_conversion()
         assert_eq!(decoded, event);
     }
 }
+
+#[test]
+fn test_cursor_shape_exhaustive_conversions_v1_fallback_and_wire_roundtrip() {
+    use smithay_client_toolkit::seat::pointer::CursorIcon as SctkCursorIcon;
+
+    assert_eq!(CursorShape::default(), CursorShape::Default);
+
+    let cases = [
+        (
+            CursorShape::Default,
+            SmithayCursorIcon::Default,
+            SmithayCursorShape::Default,
+            SctkCursorShape::Default,
+            1u32,
+        ),
+        (
+            CursorShape::ContextMenu,
+            SmithayCursorIcon::ContextMenu,
+            SmithayCursorShape::ContextMenu,
+            SctkCursorShape::ContextMenu,
+            2,
+        ),
+        (
+            CursorShape::Help,
+            SmithayCursorIcon::Help,
+            SmithayCursorShape::Help,
+            SctkCursorShape::Help,
+            3,
+        ),
+        (
+            CursorShape::Pointer,
+            SmithayCursorIcon::Pointer,
+            SmithayCursorShape::Pointer,
+            SctkCursorShape::Pointer,
+            4,
+        ),
+        (
+            CursorShape::Progress,
+            SmithayCursorIcon::Progress,
+            SmithayCursorShape::Progress,
+            SctkCursorShape::Progress,
+            5,
+        ),
+        (
+            CursorShape::Wait,
+            SmithayCursorIcon::Wait,
+            SmithayCursorShape::Wait,
+            SctkCursorShape::Wait,
+            6,
+        ),
+        (
+            CursorShape::Cell,
+            SmithayCursorIcon::Cell,
+            SmithayCursorShape::Cell,
+            SctkCursorShape::Cell,
+            7,
+        ),
+        (
+            CursorShape::Crosshair,
+            SmithayCursorIcon::Crosshair,
+            SmithayCursorShape::Crosshair,
+            SctkCursorShape::Crosshair,
+            8,
+        ),
+        (
+            CursorShape::Text,
+            SmithayCursorIcon::Text,
+            SmithayCursorShape::Text,
+            SctkCursorShape::Text,
+            9,
+        ),
+        (
+            CursorShape::VerticalText,
+            SmithayCursorIcon::VerticalText,
+            SmithayCursorShape::VerticalText,
+            SctkCursorShape::VerticalText,
+            10,
+        ),
+        (
+            CursorShape::Alias,
+            SmithayCursorIcon::Alias,
+            SmithayCursorShape::Alias,
+            SctkCursorShape::Alias,
+            11,
+        ),
+        (
+            CursorShape::Copy,
+            SmithayCursorIcon::Copy,
+            SmithayCursorShape::Copy,
+            SctkCursorShape::Copy,
+            12,
+        ),
+        (
+            CursorShape::Move,
+            SmithayCursorIcon::Move,
+            SmithayCursorShape::Move,
+            SctkCursorShape::Move,
+            13,
+        ),
+        (
+            CursorShape::NoDrop,
+            SmithayCursorIcon::NoDrop,
+            SmithayCursorShape::NoDrop,
+            SctkCursorShape::NoDrop,
+            14,
+        ),
+        (
+            CursorShape::NotAllowed,
+            SmithayCursorIcon::NotAllowed,
+            SmithayCursorShape::NotAllowed,
+            SctkCursorShape::NotAllowed,
+            15,
+        ),
+        (
+            CursorShape::Grab,
+            SmithayCursorIcon::Grab,
+            SmithayCursorShape::Grab,
+            SctkCursorShape::Grab,
+            16,
+        ),
+        (
+            CursorShape::Grabbing,
+            SmithayCursorIcon::Grabbing,
+            SmithayCursorShape::Grabbing,
+            SctkCursorShape::Grabbing,
+            17,
+        ),
+        (
+            CursorShape::EResize,
+            SmithayCursorIcon::EResize,
+            SmithayCursorShape::EResize,
+            SctkCursorShape::EResize,
+            18,
+        ),
+        (
+            CursorShape::NResize,
+            SmithayCursorIcon::NResize,
+            SmithayCursorShape::NResize,
+            SctkCursorShape::NResize,
+            19,
+        ),
+        (
+            CursorShape::NeResize,
+            SmithayCursorIcon::NeResize,
+            SmithayCursorShape::NeResize,
+            SctkCursorShape::NeResize,
+            20,
+        ),
+        (
+            CursorShape::NwResize,
+            SmithayCursorIcon::NwResize,
+            SmithayCursorShape::NwResize,
+            SctkCursorShape::NwResize,
+            21,
+        ),
+        (
+            CursorShape::SResize,
+            SmithayCursorIcon::SResize,
+            SmithayCursorShape::SResize,
+            SctkCursorShape::SResize,
+            22,
+        ),
+        (
+            CursorShape::SeResize,
+            SmithayCursorIcon::SeResize,
+            SmithayCursorShape::SeResize,
+            SctkCursorShape::SeResize,
+            23,
+        ),
+        (
+            CursorShape::SwResize,
+            SmithayCursorIcon::SwResize,
+            SmithayCursorShape::SwResize,
+            SctkCursorShape::SwResize,
+            24,
+        ),
+        (
+            CursorShape::WResize,
+            SmithayCursorIcon::WResize,
+            SmithayCursorShape::WResize,
+            SctkCursorShape::WResize,
+            25,
+        ),
+        (
+            CursorShape::EwResize,
+            SmithayCursorIcon::EwResize,
+            SmithayCursorShape::EwResize,
+            SctkCursorShape::EwResize,
+            26,
+        ),
+        (
+            CursorShape::NsResize,
+            SmithayCursorIcon::NsResize,
+            SmithayCursorShape::NsResize,
+            SctkCursorShape::NsResize,
+            27,
+        ),
+        (
+            CursorShape::NeswResize,
+            SmithayCursorIcon::NeswResize,
+            SmithayCursorShape::NeswResize,
+            SctkCursorShape::NeswResize,
+            28,
+        ),
+        (
+            CursorShape::NwseResize,
+            SmithayCursorIcon::NwseResize,
+            SmithayCursorShape::NwseResize,
+            SctkCursorShape::NwseResize,
+            29,
+        ),
+        (
+            CursorShape::ColResize,
+            SmithayCursorIcon::ColResize,
+            SmithayCursorShape::ColResize,
+            SctkCursorShape::ColResize,
+            30,
+        ),
+        (
+            CursorShape::RowResize,
+            SmithayCursorIcon::RowResize,
+            SmithayCursorShape::RowResize,
+            SctkCursorShape::RowResize,
+            31,
+        ),
+        (
+            CursorShape::AllScroll,
+            SmithayCursorIcon::AllScroll,
+            SmithayCursorShape::AllScroll,
+            SctkCursorShape::AllScroll,
+            32,
+        ),
+        (
+            CursorShape::ZoomIn,
+            SmithayCursorIcon::ZoomIn,
+            SmithayCursorShape::ZoomIn,
+            SctkCursorShape::ZoomIn,
+            33,
+        ),
+        (
+            CursorShape::ZoomOut,
+            SmithayCursorIcon::ZoomOut,
+            SmithayCursorShape::ZoomOut,
+            SctkCursorShape::ZoomOut,
+            34,
+        ),
+        (
+            CursorShape::DndAsk,
+            SmithayCursorIcon::DndAsk,
+            SmithayCursorShape::DndAsk,
+            SctkCursorShape::DndAsk,
+            35,
+        ),
+        (
+            CursorShape::AllResize,
+            SmithayCursorIcon::AllResize,
+            SmithayCursorShape::AllResize,
+            SctkCursorShape::AllResize,
+            36,
+        ),
+    ];
+
+    let mut seen_count = 0usize;
+    for (wire, icon, server_shape, client_shape, proto_val) in cases {
+        // Exhaustive match guarantees compile-time coverage if a variant is added.
+        let is_v2_only = match wire {
+            CursorShape::Default
+            | CursorShape::ContextMenu
+            | CursorShape::Help
+            | CursorShape::Pointer
+            | CursorShape::Progress
+            | CursorShape::Wait
+            | CursorShape::Cell
+            | CursorShape::Crosshair
+            | CursorShape::Text
+            | CursorShape::VerticalText
+            | CursorShape::Alias
+            | CursorShape::Copy
+            | CursorShape::Move
+            | CursorShape::NoDrop
+            | CursorShape::NotAllowed
+            | CursorShape::Grab
+            | CursorShape::Grabbing
+            | CursorShape::EResize
+            | CursorShape::NResize
+            | CursorShape::NeResize
+            | CursorShape::NwResize
+            | CursorShape::SResize
+            | CursorShape::SeResize
+            | CursorShape::SwResize
+            | CursorShape::WResize
+            | CursorShape::EwResize
+            | CursorShape::NsResize
+            | CursorShape::NeswResize
+            | CursorShape::NwseResize
+            | CursorShape::ColResize
+            | CursorShape::RowResize
+            | CursorShape::AllScroll
+            | CursorShape::ZoomIn
+            | CursorShape::ZoomOut => false,
+            CursorShape::DndAsk | CursorShape::AllResize => true,
+        };
+        seen_count += 1;
+
+        assert_eq!(u32::from(server_shape), proto_val);
+        assert_eq!(u32::from(client_shape), proto_val);
+
+        assert_eq!(CursorShape::from(icon), wire);
+        let roundtrip_icon: SctkCursorIcon = wire.into();
+        assert_eq!(roundtrip_icon, icon);
+        assert_eq!(CursorShape::from(server_shape), wire);
+        assert_eq!(SmithayCursorShape::from(wire), server_shape);
+        assert_eq!(CursorShape::from(client_shape), wire);
+        assert_eq!(SctkCursorShape::from(wire), client_shape);
+
+        // Version 2 preserves every shape unchanged.
+        assert_eq!(wire.for_protocol_version(2), wire);
+        assert_eq!(wire.to_wp_shape(2), client_shape);
+
+        // Version 1 preserves all v1 shapes (1..=34) and maps v2 shapes to v1 fallbacks.
+        let v1_shape = wire.to_wp_shape(1);
+        assert!(u32::from(v1_shape) <= 34);
+        if !is_v2_only {
+            assert_eq!(wire.for_protocol_version(1), wire);
+            assert_eq!(v1_shape, client_shape);
+        }
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&wire).unwrap();
+        let decoded = rkyv::from_bytes::<CursorShape, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, wire);
+    }
+    assert_eq!(seen_count, 36);
+
+    assert_eq!(
+        CursorShape::DndAsk.for_protocol_version(1),
+        CursorShape::Copy
+    );
+    assert_eq!(CursorShape::DndAsk.to_wp_shape(1), SctkCursorShape::Copy);
+    assert_eq!(
+        CursorShape::AllResize.for_protocol_version(1),
+        CursorShape::Move
+    );
+    assert_eq!(CursorShape::AllResize.to_wp_shape(1), SctkCursorShape::Move);
+
+    let cursor_images = [
+        CursorImage {
+            serial: None,
+            seq: 1,
+            status: CursorImageStatus::Hidden,
+        },
+        CursorImage {
+            serial: Some(42),
+            seq: 2,
+            status: CursorImageStatus::Named(CursorShape::Text),
+        },
+        CursorImage {
+            serial: Some(43),
+            seq: 3,
+            status: CursorImageStatus::Named(CursorShape::DndAsk),
+        },
+        CursorImage {
+            serial: Some(44),
+            seq: 4,
+            status: CursorImageStatus::Surface {
+                client_surface: ClientSurface {
+                    client: ClientId(7),
+                    surface: WlSurfaceId(9),
+                },
+                hotspot: Point::from((4, 5)),
+            },
+        },
+    ];
+    for img in cursor_images {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&img).unwrap();
+        let decoded = rkyv::from_bytes::<CursorImage, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, img);
+    }
+}

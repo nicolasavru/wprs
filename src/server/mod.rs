@@ -40,6 +40,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::content_type::ContentTypeState;
+use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
@@ -627,6 +628,9 @@ pub(crate) struct ClientSession {
     /// Last pointer position in surface-local logical coordinates, used to
     /// derive button-held drag deltas.
     pub(crate) last_pointer_pos: Option<(WlSurfaceId, (f64, f64))>,
+    /// Host `wl_pointer.enter` serial for the currently focused pointer
+    /// surface in this session, forwarded on `CursorImage` updates.
+    pub(crate) last_pointer_enter_serial: Option<u32>,
     pub(crate) serial_map: SerialMap,
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
@@ -659,6 +663,7 @@ impl ClientSession {
             video_idle_lossless_refreshes: 0,
             heartbeat: ServerHeartbeatState::new(constants::STALL_TIMEOUT, connected_at),
             last_pointer_pos: None,
+            last_pointer_enter_serial: None,
             serial_map: SerialMap::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
@@ -1101,6 +1106,7 @@ pub struct WprsServerState {
     pub data_device_state: WprsDataDeviceState,
     pub viewporter_state: ViewporterState,
     pub content_type_state: ContentTypeState,
+    pub cursor_shape_manager_state: CursorShapeManagerState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub(crate) pipe_pump: PipePump<Self>,
 
@@ -1230,6 +1236,7 @@ impl WprsServerState {
             data_device_state: WprsDataDeviceState::new(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
             content_type_state: ContentTypeState::new::<Self>(&dh),
+            cursor_shape_manager_state: CursorShapeManagerState::new::<Self>(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             pipe_pump,
             seat,

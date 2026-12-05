@@ -32,6 +32,7 @@ use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
+use crate::serialization::wayland::CursorShape;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::WlSurfaceId;
@@ -662,12 +663,12 @@ fn test_wprsc_stale_cursor_surface_cannot_revert_preempting_named_cursor() {
     let _surf = h.create_remote_surface(1, 10);
 
     let named_cursor = CursorImage {
-        serial: 0,
+        serial: None,
         seq: 2,
-        status: CursorImageStatus::Named("default".to_string()),
+        status: CursorImageStatus::Named(CursorShape::Default),
     };
     let stale_surface_cursor = CursorImage {
-        serial: 0,
+        serial: None,
         seq: 1,
         status: CursorImageStatus::Surface {
             client_surface: ClientSurface {
@@ -678,7 +679,7 @@ fn test_wprsc_stale_cursor_surface_cannot_revert_preempting_named_cursor() {
         },
     };
     let newer_surface_cursor = CursorImage {
-        serial: 0,
+        serial: None,
         seq: 3,
         status: CursorImageStatus::Surface {
             client_surface: ClientSurface {
@@ -692,11 +693,8 @@ fn test_wprsc_stale_cursor_surface_cannot_revert_preempting_named_cursor() {
     // Preempting High-priority Named cursor (seq 2) arrives before an
     // older Normal-lane Surface cursor (seq 1).
     h.client
-        .handle_request(RecvType::Object(Request::CursorImage(named_cursor.clone())));
-    assert_eq!(
-        h.client.input.current_cursor_image,
-        Some(named_cursor.clone())
-    );
+        .handle_request(RecvType::Object(Request::CursorImage(named_cursor)));
+    assert_eq!(h.client.input.current_cursor_image, Some(named_cursor));
 
     h.client
         .handle_request(RecvType::Object(Request::CursorImage(stale_surface_cursor)));
@@ -708,11 +706,139 @@ fn test_wprsc_stale_cursor_surface_cannot_revert_preempting_named_cursor() {
 
     // Newer Surface cursor (seq 3) applies normally.
     h.client
-        .handle_request(RecvType::Object(Request::CursorImage(
-            newer_surface_cursor.clone(),
-        )));
+        .handle_request(RecvType::Object(Request::CursorImage(newer_surface_cursor)));
     assert_eq!(
         h.client.input.current_cursor_image,
         Some(newer_surface_cursor)
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_cursor_shape_v1_and_v2_set_shape_reenter_and_destroy() {
+    use smithay::reexports::wayland_server::protocol::wl_seat as server_seat;
+
+    for host_version in [1u32, 2u32] {
+        let mut h = ClientDndHarness::new_with_cursor_shape(Some(host_version));
+        assert_eq!(h.host.cursor_shape_device_created, 1);
+        assert_eq!(h.host.cursor_shape_device_destroyed, 0);
+
+        // Create a remote surface and enter the host pointer on it.
+        let _surf = h.create_remote_surface(1, 50);
+        h.sync();
+        let host_surf = h.host.surfaces.last().unwrap().clone();
+        let host_ptr = h.host.pointer.clone().unwrap();
+
+        // Cursor arriving before any pointer enter is cached without sending a
+        // bogus serial = 0 request, then applied automatically on Enter.
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+                serial: None,
+                seq: 1,
+                status: CursorImageStatus::Named(CursorShape::Text),
+            })));
+        h.sync();
+        assert!(h.host.cursor_shape_set_shapes.is_empty());
+
+        host_ptr.enter(101, &host_surf, 5.0, 5.0);
+        host_ptr.frame();
+        h.sync();
+        assert_eq!(
+            h.host.cursor_shape_set_shapes,
+            vec![(101, CursorShape::Text)]
+        );
+        assert!(h.host.cursor_set_has_surface.is_empty());
+
+        // Multiple shapes within the same Enter reuse serial 101 without
+        // `.take()`, and v2-only shapes map to v1 fallbacks on a v1 host.
+        for (seq, shape) in [
+            (2, CursorShape::Pointer),
+            (3, CursorShape::DndAsk),
+            (4, CursorShape::AllResize),
+        ] {
+            h.client
+                .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+                    serial: Some(101),
+                    seq,
+                    status: CursorImageStatus::Named(shape),
+                })));
+        }
+        h.sync();
+        let expected_dnd_ask = if host_version >= 2 {
+            CursorShape::DndAsk
+        } else {
+            CursorShape::Copy
+        };
+        let expected_all_resize = if host_version >= 2 {
+            CursorShape::AllResize
+        } else {
+            CursorShape::Move
+        };
+        assert_eq!(
+            h.host.cursor_shape_set_shapes,
+            vec![
+                (101, CursorShape::Text),
+                (101, CursorShape::Pointer),
+                (101, expected_dnd_ask),
+                (101, expected_all_resize),
+            ]
+        );
+
+        // Transitions to custom Surface, Hidden, and back to Named(Wait).
+        let _cursor_surf = h.create_remote_surface(1, 51);
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+                serial: Some(101),
+                seq: 5,
+                status: CursorImageStatus::Surface {
+                    client_surface: ClientSurface {
+                        client: ClientId(1),
+                        surface: WlSurfaceId(51),
+                    },
+                    hotspot: (3, 4).into(),
+                },
+            })));
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+                serial: Some(101),
+                seq: 6,
+                status: CursorImageStatus::Hidden,
+            })));
+        h.client
+            .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
+                serial: Some(101),
+                seq: 7,
+                status: CursorImageStatus::Named(CursorShape::Wait),
+            })));
+        h.sync();
+        assert_eq!(h.host.cursor_set_has_surface, vec![true, false]);
+        assert_eq!(
+            h.host.cursor_shape_set_shapes.last(),
+            Some(&(101, CursorShape::Wait))
+        );
+
+        // Re-entering with a new enter serial re-applies cached Named(Wait)
+        // using the new enter serial (202), not stale 101.
+        host_ptr.leave(102, &host_surf);
+        host_ptr.frame();
+        host_ptr.enter(202, &host_surf, 6.0, 6.0);
+        host_ptr.frame();
+        h.sync();
+        assert_eq!(
+            h.host.cursor_shape_set_shapes.last(),
+            Some(&(202, CursorShape::Wait))
+        );
+
+        // Removing pointer capability destroys wp_cursor_shape_device_v1 and
+        // releases wl_pointer cleanly.
+        h.host
+            .seat
+            .as_ref()
+            .unwrap()
+            .capabilities(server_seat::Capability::Keyboard);
+        h.sync();
+        assert_eq!(h.host.cursor_shape_device_destroyed, 1);
+        assert_eq!(h.host.pointer_released, 1);
+        assert_eq!(h.client.input.last_enter_serial, None);
+    }
 }

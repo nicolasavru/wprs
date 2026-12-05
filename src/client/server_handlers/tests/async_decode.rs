@@ -61,6 +61,7 @@ use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
+use crate::serialization::wayland::CursorShape;
 use crate::serialization::wayland::DataToTransfer;
 use crate::serialization::wayland::SelectionId;
 use crate::serialization::wayland::SelectionKind;
@@ -471,21 +472,21 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
         .send((
             1,
             RecvType::Object(Request::CursorImage(CursorImage {
-                serial: 0,
+                serial: None,
                 seq: 10,
                 status: CursorImageStatus::Hidden,
             })),
         ))
         .unwrap();
     let named_cursor_during = CursorImage {
-        serial: 0,
+        serial: None,
         seq: 11,
-        status: CursorImageStatus::Named("default".to_string()),
+        status: CursorImageStatus::Named(CursorShape::Default),
     };
     reader_tx
         .send((
             1,
-            RecvType::Object(Request::CursorImage(named_cursor_during.clone())),
+            RecvType::Object(Request::CursorImage(named_cursor_during)),
         ))
         .unwrap();
     reader_tx
@@ -1029,7 +1030,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
             tiles: rx1,
         }));
     let stale_surface_cursor = CursorImage {
-        serial: 0,
+        serial: None,
         seq: 1,
         status: CursorImageStatus::Surface {
             client_surface: ClientSurface {
@@ -1040,19 +1041,19 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
         },
     };
     let named_cursor = CursorImage {
-        serial: 0,
+        serial: None,
         seq: 2,
-        status: CursorImageStatus::Named("default".to_string()),
+        status: CursorImageStatus::Named(CursorShape::Default),
     };
     h.client
         .handle_request(RecvType::Object(Request::CursorImage(stale_surface_cursor)));
     assert_eq!(h.client.input.current_cursor_image, None);
 
     h.client
-        .handle_request(RecvType::Object(Request::CursorImage(named_cursor.clone())));
+        .handle_request(RecvType::Object(Request::CursorImage(named_cursor)));
     assert_eq!(
         h.client.input.current_cursor_image,
-        Some(named_cursor.clone()),
+        Some(named_cursor),
         "Named cursor must bypass in-flight decode immediately"
     );
 
@@ -1073,7 +1074,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
 
     // Newer Surface cursor (seq 3) queued behind a RawBuffer DOES apply once decoded.
     let newer_surface_cursor = CursorImage {
-        serial: 0,
+        serial: None,
         seq: 3,
         status: CursorImageStatus::Surface {
             client_surface: ClientSurface {
@@ -1099,12 +1100,10 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
             tiles: rx1b,
         }));
     h.client
-        .handle_request(RecvType::Object(Request::CursorImage(
-            newer_surface_cursor.clone(),
-        )));
+        .handle_request(RecvType::Object(Request::CursorImage(newer_surface_cursor)));
     assert_ne!(
         h.client.input.current_cursor_image,
-        Some(newer_surface_cursor.clone())
+        Some(newer_surface_cursor)
     );
     tx1b.send(Ok(CompressedTile {
         tile_idx: 0,

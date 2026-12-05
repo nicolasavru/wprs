@@ -40,6 +40,9 @@ use smithay_client_toolkit::reexports::client::protocol::wl_registry::WlRegistry
 use smithay_client_toolkit::reexports::client::protocol::wl_seat;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat as ClientWlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as ClientCursorShape;
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
@@ -80,8 +83,10 @@ struct TestWaylandApp {
     seat: Option<ClientWlSeat>,
     keyboard: Option<ClientWlKeyboard>,
     pointer: Option<ClientWlPointer>,
+    cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     kbd_events: Vec<KbdWireEvent>,
+    pointer_enter_serials: Vec<u32>,
     pointer_leaves: Vec<u32>,
     pointer_button_releases: Vec<u32>,
     fractional_scales: HashMap<u32, Vec<u32>>,
@@ -110,6 +115,11 @@ impl ClientDispatch<WlRegistry, ()> for TestWaylandApp {
                 "wl_seat" => {
                     state.seat =
                         Some(registry.bind::<ClientWlSeat, _, _>(name, version.min(9), qh, ()));
+                },
+                "wp_cursor_shape_manager_v1" => {
+                    state.cursor_shape_manager = Some(
+                        registry.bind::<WpCursorShapeManagerV1, _, _>(name, version.min(2), qh, ()),
+                    );
                 },
                 "wp_fractional_scale_manager_v1" => {
                     state.fractional_scale_manager =
@@ -247,6 +257,9 @@ impl ClientDispatch<ClientWlPointer, ()> for TestWaylandApp {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
+            wl_pointer::Event::Enter { serial, .. } => {
+                state.pointer_enter_serials.push(serial);
+            },
             wl_pointer::Event::Leave { surface, .. } => {
                 state.pointer_leaves.push(surface.id().protocol_id());
             },
@@ -272,6 +285,30 @@ impl ClientDispatch<WlCallback, Arc<AtomicBool>> for TestWaylandApp {
         _qh: &QueueHandle<Self>,
     ) {
         done.store(true, Ordering::Release);
+    }
+}
+
+impl ClientDispatch<WpCursorShapeManagerV1, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpCursorShapeManagerV1,
+        _event: <WpCursorShapeManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<WpCursorShapeDeviceV1, ()> for TestWaylandApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpCursorShapeDeviceV1,
+        _event: <WpCursorShapeDeviceV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
     }
 }
 
@@ -1269,5 +1306,131 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     fs_after.destroy();
     fs_before.destroy();
     fs_fallback.destroy();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
+    use crate::serialization::wayland::CursorShape;
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+
+    let mut serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let (conn1, rx1) = serializer.connect_test_client();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+    );
+    state.handle_event(conn1, RecvType::Connected);
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    let client_state = Arc::new(ClientState::new(state.serializer.writer()));
+    display
+        .handle()
+        .insert_client(server_sock, client_state)
+        .unwrap();
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<TestWaylandApp> = conn.new_event_queue();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut app = TestWaylandApp::default();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let mgr = app
+        .cursor_shape_manager
+        .clone()
+        .expect("wprsd must advertise wp_cursor_shape_manager_v1");
+    assert_eq!(mgr.version(), 2);
+
+    // Enable pointer capability on wprsd's seat and create the app's shape device.
+    state.seat.add_pointer();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    let ptr = app.pointer.clone().expect("app must receive wl_pointer");
+    let shape_device = mgr.get_pointer(&ptr, &qh, ());
+
+    let surf = app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    surf.commit();
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    let wid = server_surface_id(&state, &surf);
+
+    let drain_cursors =
+        |rx: &crate::serialization::PriorityReceiver<SendType<Request>>| -> Vec<CursorImage> {
+            let mut out = Vec::new();
+            while let Ok(msg) = rx.try_recv() {
+                if let SendType::Object(Request::CursorImage(img)) = msg {
+                    out.push(img);
+                }
+            }
+            out
+        };
+    let _ = drain_cursors(&rx1);
+
+    // Before pointer enter, set_shape must be ignored by Smithay.
+    shape_device.set_shape(999, ClientCursorShape::Text);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    assert!(drain_cursors(&rx1).is_empty());
+
+    // Enter pointer with host serial 777 -> app receives server enter serial.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: wid,
+            position: (10.0, 20.0).into(),
+            kind: PointerEventKind::Enter { serial: 777 },
+        }])),
+    );
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+    let server_enter_serial = *app
+        .pointer_enter_serials
+        .last()
+        .expect("app must receive wl_pointer.enter");
+
+    // Stale serial is ignored; matching enter serial forwards Named shapes
+    // (including v2 DndAsk & AllResize) with host enter serial `Some(777)`.
+    shape_device.set_shape(server_enter_serial.wrapping_add(1), ClientCursorShape::Wait);
+    shape_device.set_shape(server_enter_serial, ClientCursorShape::Text);
+    shape_device.set_shape(server_enter_serial, ClientCursorShape::DndAsk);
+    shape_device.set_shape(server_enter_serial, ClientCursorShape::AllResize);
+    ptr.set_cursor(server_enter_serial, None, 0, 0);
+    shape_device.set_shape(server_enter_serial, ClientCursorShape::Pointer);
+    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
+
+    let cursors = drain_cursors(&rx1);
+    let summary: Vec<(Option<u32>, CursorImageStatus)> =
+        cursors.iter().map(|c| (c.serial, c.status)).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (Some(777), CursorImageStatus::Named(CursorShape::Text)),
+            (Some(777), CursorImageStatus::Named(CursorShape::DndAsk)),
+            (Some(777), CursorImageStatus::Named(CursorShape::AllResize)),
+            (Some(777), CursorImageStatus::Hidden),
+            (Some(777), CursorImageStatus::Named(CursorShape::Pointer)),
+        ]
+    );
+
+    // Reconnect resyncs current cursor status with `serial: None` (no stale 777).
+    state.handle_event(conn1, RecvType::Disconnected);
+    let (conn2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn2, RecvType::Connected);
+    let reconnect_cursors = drain_cursors(&rx2);
+    assert_eq!(reconnect_cursors.len(), 1);
+    assert_eq!(reconnect_cursors[0].serial, None);
+    assert_eq!(
+        reconnect_cursors[0].status,
+        CursorImageStatus::Named(CursorShape::Default)
+    );
+
+    shape_device.destroy();
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
 }

@@ -302,7 +302,7 @@ fn test_request_and_event_priority_classification() {
     );
     assert_eq!(
         Request::CursorImage(wayland::CursorImage {
-            serial: 0,
+            serial: None,
             seq: 1,
             status: wayland::CursorImageStatus::Hidden,
         })
@@ -311,16 +311,16 @@ fn test_request_and_event_priority_classification() {
     );
     assert_eq!(
         Request::CursorImage(wayland::CursorImage {
-            serial: 0,
+            serial: Some(10),
             seq: 2,
-            status: wayland::CursorImageStatus::Named("pointer".to_string()),
+            status: wayland::CursorImageStatus::Named(wayland::CursorShape::Pointer),
         })
         .priority(),
         OutboundPriority::High
     );
     assert_eq!(
         Request::CursorImage(wayland::CursorImage {
-            serial: 0,
+            serial: Some(10),
             seq: 3,
             status: wayland::CursorImageStatus::Surface {
                 client_surface,
@@ -659,9 +659,9 @@ fn test_live_write_read_loop_tile_boundary_interleaving() {
     });
     let high_hb = Request::HeartbeatAck { seq: 77 };
     let high_cursor = Request::CursorImage(wayland::CursorImage {
-        serial: 0,
+        serial: None,
         seq: 1,
-        status: wayland::CursorImageStatus::Named("pointer".to_string()),
+        status: wayland::CursorImageStatus::Named(wayland::CursorShape::Pointer),
     });
     assert!(tx.send(bulk_req.priority(), SendType::Object(bulk_req.clone())));
     assert!(tx.send(high_hb.priority(), SendType::Object(high_hb.clone())));
@@ -737,7 +737,7 @@ fn test_live_write_read_loop_strict_surface_fifo_ordering() {
         payload: wayland::SurfaceRequestPayload::Destroyed,
     });
     let cursor_surface = Request::CursorImage(wayland::CursorImage {
-        serial: 0,
+        serial: None,
         seq: 1,
         status: wayland::CursorImageStatus::Surface {
             client_surface: wayland::ClientSurface { client, surface },

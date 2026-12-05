@@ -27,8 +27,10 @@ use rkyv::Deserialize;
 use rkyv::Serialize;
 use smithay::backend::input::AxisRelativeDirection as SmithayAxisRelativeDirection;
 use smithay::backend::input::AxisSource as SmithayAxisSource;
+use smithay::input::pointer::CursorIcon as SmithayCursorIcon;
 use smithay::output::Subpixel as SmithaySubpixel;
 use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as SmithayContentType;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::Shape as SmithayCursorShape;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_output::Transform as SmithayWlTransform;
 use smithay::reexports::wayland_server::protocol::wl_shm::Format as SmithayBufferFormat;
@@ -50,6 +52,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisRelativ
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::AxisSource as SctkAxisSource;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format as SctkBufferFormat;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::Type as SctkContentType;
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as SctkCursorShape;
 use smithay_client_toolkit::seat::keyboard::RawModifiers as SctkRawModifiers;
 use smithay_client_toolkit::seat::keyboard::RepeatInfo as SctkRepeatInfo;
 use smithay_client_toolkit::seat::pointer::AxisScroll as SctkAxisScroll;
@@ -261,19 +264,357 @@ pub enum BufferAssignment {
     Removed,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+/// Named cursor shape matching `wp_cursor_shape_device_v1::Shape` (v1 & v2)
+/// and `cursor_icon::CursorIcon`.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub enum CursorShape {
+    #[default]
+    Default,
+    ContextMenu,
+    Help,
+    Pointer,
+    Progress,
+    Wait,
+    Cell,
+    Crosshair,
+    Text,
+    VerticalText,
+    Alias,
+    Copy,
+    Move,
+    NoDrop,
+    NotAllowed,
+    Grab,
+    Grabbing,
+    EResize,
+    NResize,
+    NeResize,
+    NwResize,
+    SResize,
+    SeResize,
+    SwResize,
+    WResize,
+    EwResize,
+    NsResize,
+    NeswResize,
+    NwseResize,
+    ColResize,
+    RowResize,
+    AllScroll,
+    ZoomIn,
+    ZoomOut,
+    /// Introduced in `wp_cursor_shape_v1` version 2.
+    DndAsk,
+    /// Introduced in `wp_cursor_shape_v1` version 2.
+    AllResize,
+}
+
+impl CursorShape {
+    /// Maps shapes introduced in `wp_cursor_shape_v1` version 2 to their
+    /// version 1 fallback when speaking to a version 1 host compositor.
+    #[inline]
+    pub const fn for_protocol_version(self, version: u32) -> Self {
+        if version >= 2 {
+            return self;
+        }
+        match self {
+            Self::DndAsk => Self::Copy,
+            Self::AllResize => Self::Move,
+            shape => shape,
+        }
+    }
+
+    /// Converts this shape to the client-side `wp_cursor_shape_device_v1::Shape`
+    /// supported by a bound `wp_cursor_shape_device_v1` at `version`.
+    #[inline]
+    pub fn to_wp_shape(self, version: u32) -> SctkCursorShape {
+        self.for_protocol_version(version).into()
+    }
+}
+
+impl From<SmithayCursorIcon> for CursorShape {
+    fn from(icon: SmithayCursorIcon) -> Self {
+        match icon {
+            SmithayCursorIcon::Default => Self::Default,
+            SmithayCursorIcon::ContextMenu => Self::ContextMenu,
+            SmithayCursorIcon::Help => Self::Help,
+            SmithayCursorIcon::Pointer => Self::Pointer,
+            SmithayCursorIcon::Progress => Self::Progress,
+            SmithayCursorIcon::Wait => Self::Wait,
+            SmithayCursorIcon::Cell => Self::Cell,
+            SmithayCursorIcon::Crosshair => Self::Crosshair,
+            SmithayCursorIcon::Text => Self::Text,
+            SmithayCursorIcon::VerticalText => Self::VerticalText,
+            SmithayCursorIcon::Alias => Self::Alias,
+            SmithayCursorIcon::Copy => Self::Copy,
+            SmithayCursorIcon::Move => Self::Move,
+            SmithayCursorIcon::NoDrop => Self::NoDrop,
+            SmithayCursorIcon::NotAllowed => Self::NotAllowed,
+            SmithayCursorIcon::Grab => Self::Grab,
+            SmithayCursorIcon::Grabbing => Self::Grabbing,
+            SmithayCursorIcon::EResize => Self::EResize,
+            SmithayCursorIcon::NResize => Self::NResize,
+            SmithayCursorIcon::NeResize => Self::NeResize,
+            SmithayCursorIcon::NwResize => Self::NwResize,
+            SmithayCursorIcon::SResize => Self::SResize,
+            SmithayCursorIcon::SeResize => Self::SeResize,
+            SmithayCursorIcon::SwResize => Self::SwResize,
+            SmithayCursorIcon::WResize => Self::WResize,
+            SmithayCursorIcon::EwResize => Self::EwResize,
+            SmithayCursorIcon::NsResize => Self::NsResize,
+            SmithayCursorIcon::NeswResize => Self::NeswResize,
+            SmithayCursorIcon::NwseResize => Self::NwseResize,
+            SmithayCursorIcon::ColResize => Self::ColResize,
+            SmithayCursorIcon::RowResize => Self::RowResize,
+            SmithayCursorIcon::AllScroll => Self::AllScroll,
+            SmithayCursorIcon::ZoomIn => Self::ZoomIn,
+            SmithayCursorIcon::ZoomOut => Self::ZoomOut,
+            SmithayCursorIcon::DndAsk => Self::DndAsk,
+            SmithayCursorIcon::AllResize => Self::AllResize,
+            _ => {
+                warn!("Unknown cursor icon {icon:?}, using Default instead.");
+                Self::Default
+            },
+        }
+    }
+}
+
+impl From<CursorShape> for SmithayCursorIcon {
+    fn from(shape: CursorShape) -> Self {
+        match shape {
+            CursorShape::Default => Self::Default,
+            CursorShape::ContextMenu => Self::ContextMenu,
+            CursorShape::Help => Self::Help,
+            CursorShape::Pointer => Self::Pointer,
+            CursorShape::Progress => Self::Progress,
+            CursorShape::Wait => Self::Wait,
+            CursorShape::Cell => Self::Cell,
+            CursorShape::Crosshair => Self::Crosshair,
+            CursorShape::Text => Self::Text,
+            CursorShape::VerticalText => Self::VerticalText,
+            CursorShape::Alias => Self::Alias,
+            CursorShape::Copy => Self::Copy,
+            CursorShape::Move => Self::Move,
+            CursorShape::NoDrop => Self::NoDrop,
+            CursorShape::NotAllowed => Self::NotAllowed,
+            CursorShape::Grab => Self::Grab,
+            CursorShape::Grabbing => Self::Grabbing,
+            CursorShape::EResize => Self::EResize,
+            CursorShape::NResize => Self::NResize,
+            CursorShape::NeResize => Self::NeResize,
+            CursorShape::NwResize => Self::NwResize,
+            CursorShape::SResize => Self::SResize,
+            CursorShape::SeResize => Self::SeResize,
+            CursorShape::SwResize => Self::SwResize,
+            CursorShape::WResize => Self::WResize,
+            CursorShape::EwResize => Self::EwResize,
+            CursorShape::NsResize => Self::NsResize,
+            CursorShape::NeswResize => Self::NeswResize,
+            CursorShape::NwseResize => Self::NwseResize,
+            CursorShape::ColResize => Self::ColResize,
+            CursorShape::RowResize => Self::RowResize,
+            CursorShape::AllScroll => Self::AllScroll,
+            CursorShape::ZoomIn => Self::ZoomIn,
+            CursorShape::ZoomOut => Self::ZoomOut,
+            CursorShape::DndAsk => Self::DndAsk,
+            CursorShape::AllResize => Self::AllResize,
+        }
+    }
+}
+
+impl From<SmithayCursorShape> for CursorShape {
+    fn from(shape: SmithayCursorShape) -> Self {
+        match shape {
+            SmithayCursorShape::Default => Self::Default,
+            SmithayCursorShape::ContextMenu => Self::ContextMenu,
+            SmithayCursorShape::Help => Self::Help,
+            SmithayCursorShape::Pointer => Self::Pointer,
+            SmithayCursorShape::Progress => Self::Progress,
+            SmithayCursorShape::Wait => Self::Wait,
+            SmithayCursorShape::Cell => Self::Cell,
+            SmithayCursorShape::Crosshair => Self::Crosshair,
+            SmithayCursorShape::Text => Self::Text,
+            SmithayCursorShape::VerticalText => Self::VerticalText,
+            SmithayCursorShape::Alias => Self::Alias,
+            SmithayCursorShape::Copy => Self::Copy,
+            SmithayCursorShape::Move => Self::Move,
+            SmithayCursorShape::NoDrop => Self::NoDrop,
+            SmithayCursorShape::NotAllowed => Self::NotAllowed,
+            SmithayCursorShape::Grab => Self::Grab,
+            SmithayCursorShape::Grabbing => Self::Grabbing,
+            SmithayCursorShape::EResize => Self::EResize,
+            SmithayCursorShape::NResize => Self::NResize,
+            SmithayCursorShape::NeResize => Self::NeResize,
+            SmithayCursorShape::NwResize => Self::NwResize,
+            SmithayCursorShape::SResize => Self::SResize,
+            SmithayCursorShape::SeResize => Self::SeResize,
+            SmithayCursorShape::SwResize => Self::SwResize,
+            SmithayCursorShape::WResize => Self::WResize,
+            SmithayCursorShape::EwResize => Self::EwResize,
+            SmithayCursorShape::NsResize => Self::NsResize,
+            SmithayCursorShape::NeswResize => Self::NeswResize,
+            SmithayCursorShape::NwseResize => Self::NwseResize,
+            SmithayCursorShape::ColResize => Self::ColResize,
+            SmithayCursorShape::RowResize => Self::RowResize,
+            SmithayCursorShape::AllScroll => Self::AllScroll,
+            SmithayCursorShape::ZoomIn => Self::ZoomIn,
+            SmithayCursorShape::ZoomOut => Self::ZoomOut,
+            SmithayCursorShape::DndAsk => Self::DndAsk,
+            SmithayCursorShape::AllResize => Self::AllResize,
+            _ => {
+                warn!("Unknown server cursor shape {shape:?}, using Default instead.");
+                Self::Default
+            },
+        }
+    }
+}
+
+impl From<CursorShape> for SmithayCursorShape {
+    fn from(shape: CursorShape) -> Self {
+        match shape {
+            CursorShape::Default => Self::Default,
+            CursorShape::ContextMenu => Self::ContextMenu,
+            CursorShape::Help => Self::Help,
+            CursorShape::Pointer => Self::Pointer,
+            CursorShape::Progress => Self::Progress,
+            CursorShape::Wait => Self::Wait,
+            CursorShape::Cell => Self::Cell,
+            CursorShape::Crosshair => Self::Crosshair,
+            CursorShape::Text => Self::Text,
+            CursorShape::VerticalText => Self::VerticalText,
+            CursorShape::Alias => Self::Alias,
+            CursorShape::Copy => Self::Copy,
+            CursorShape::Move => Self::Move,
+            CursorShape::NoDrop => Self::NoDrop,
+            CursorShape::NotAllowed => Self::NotAllowed,
+            CursorShape::Grab => Self::Grab,
+            CursorShape::Grabbing => Self::Grabbing,
+            CursorShape::EResize => Self::EResize,
+            CursorShape::NResize => Self::NResize,
+            CursorShape::NeResize => Self::NeResize,
+            CursorShape::NwResize => Self::NwResize,
+            CursorShape::SResize => Self::SResize,
+            CursorShape::SeResize => Self::SeResize,
+            CursorShape::SwResize => Self::SwResize,
+            CursorShape::WResize => Self::WResize,
+            CursorShape::EwResize => Self::EwResize,
+            CursorShape::NsResize => Self::NsResize,
+            CursorShape::NeswResize => Self::NeswResize,
+            CursorShape::NwseResize => Self::NwseResize,
+            CursorShape::ColResize => Self::ColResize,
+            CursorShape::RowResize => Self::RowResize,
+            CursorShape::AllScroll => Self::AllScroll,
+            CursorShape::ZoomIn => Self::ZoomIn,
+            CursorShape::ZoomOut => Self::ZoomOut,
+            CursorShape::DndAsk => Self::DndAsk,
+            CursorShape::AllResize => Self::AllResize,
+        }
+    }
+}
+
+impl From<SctkCursorShape> for CursorShape {
+    fn from(shape: SctkCursorShape) -> Self {
+        match shape {
+            SctkCursorShape::Default => Self::Default,
+            SctkCursorShape::ContextMenu => Self::ContextMenu,
+            SctkCursorShape::Help => Self::Help,
+            SctkCursorShape::Pointer => Self::Pointer,
+            SctkCursorShape::Progress => Self::Progress,
+            SctkCursorShape::Wait => Self::Wait,
+            SctkCursorShape::Cell => Self::Cell,
+            SctkCursorShape::Crosshair => Self::Crosshair,
+            SctkCursorShape::Text => Self::Text,
+            SctkCursorShape::VerticalText => Self::VerticalText,
+            SctkCursorShape::Alias => Self::Alias,
+            SctkCursorShape::Copy => Self::Copy,
+            SctkCursorShape::Move => Self::Move,
+            SctkCursorShape::NoDrop => Self::NoDrop,
+            SctkCursorShape::NotAllowed => Self::NotAllowed,
+            SctkCursorShape::Grab => Self::Grab,
+            SctkCursorShape::Grabbing => Self::Grabbing,
+            SctkCursorShape::EResize => Self::EResize,
+            SctkCursorShape::NResize => Self::NResize,
+            SctkCursorShape::NeResize => Self::NeResize,
+            SctkCursorShape::NwResize => Self::NwResize,
+            SctkCursorShape::SResize => Self::SResize,
+            SctkCursorShape::SeResize => Self::SeResize,
+            SctkCursorShape::SwResize => Self::SwResize,
+            SctkCursorShape::WResize => Self::WResize,
+            SctkCursorShape::EwResize => Self::EwResize,
+            SctkCursorShape::NsResize => Self::NsResize,
+            SctkCursorShape::NeswResize => Self::NeswResize,
+            SctkCursorShape::NwseResize => Self::NwseResize,
+            SctkCursorShape::ColResize => Self::ColResize,
+            SctkCursorShape::RowResize => Self::RowResize,
+            SctkCursorShape::AllScroll => Self::AllScroll,
+            SctkCursorShape::ZoomIn => Self::ZoomIn,
+            SctkCursorShape::ZoomOut => Self::ZoomOut,
+            SctkCursorShape::DndAsk => Self::DndAsk,
+            SctkCursorShape::AllResize => Self::AllResize,
+            _ => {
+                warn!("Unknown client cursor shape {shape:?}, using Default instead.");
+                Self::Default
+            },
+        }
+    }
+}
+
+impl From<CursorShape> for SctkCursorShape {
+    fn from(shape: CursorShape) -> Self {
+        match shape {
+            CursorShape::Default => Self::Default,
+            CursorShape::ContextMenu => Self::ContextMenu,
+            CursorShape::Help => Self::Help,
+            CursorShape::Pointer => Self::Pointer,
+            CursorShape::Progress => Self::Progress,
+            CursorShape::Wait => Self::Wait,
+            CursorShape::Cell => Self::Cell,
+            CursorShape::Crosshair => Self::Crosshair,
+            CursorShape::Text => Self::Text,
+            CursorShape::VerticalText => Self::VerticalText,
+            CursorShape::Alias => Self::Alias,
+            CursorShape::Copy => Self::Copy,
+            CursorShape::Move => Self::Move,
+            CursorShape::NoDrop => Self::NoDrop,
+            CursorShape::NotAllowed => Self::NotAllowed,
+            CursorShape::Grab => Self::Grab,
+            CursorShape::Grabbing => Self::Grabbing,
+            CursorShape::EResize => Self::EResize,
+            CursorShape::NResize => Self::NResize,
+            CursorShape::NeResize => Self::NeResize,
+            CursorShape::NwResize => Self::NwResize,
+            CursorShape::SResize => Self::SResize,
+            CursorShape::SeResize => Self::SeResize,
+            CursorShape::SwResize => Self::SwResize,
+            CursorShape::WResize => Self::WResize,
+            CursorShape::EwResize => Self::EwResize,
+            CursorShape::NsResize => Self::NsResize,
+            CursorShape::NeswResize => Self::NeswResize,
+            CursorShape::NwseResize => Self::NwseResize,
+            CursorShape::ColResize => Self::ColResize,
+            CursorShape::RowResize => Self::RowResize,
+            CursorShape::AllScroll => Self::AllScroll,
+            CursorShape::ZoomIn => Self::ZoomIn,
+            CursorShape::ZoomOut => Self::ZoomOut,
+            CursorShape::DndAsk => Self::DndAsk,
+            CursorShape::AllResize => Self::AllResize,
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum CursorImageStatus {
     Hidden,
-    Named(String),
+    Named(CursorShape),
     Surface {
         client_surface: ClientSurface,
         hotspot: Point<i32>,
     },
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct CursorImage {
-    pub serial: u32,
+    pub serial: Option<u32>,
     pub seq: u64,
     pub status: CursorImageStatus,
 }

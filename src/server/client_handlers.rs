@@ -1213,19 +1213,18 @@ impl WprsServerState {
                     hotspot: hotspot.into(),
                 }
             },
-            SmithayCursorImageStatus::Named(name) => {
-                CursorImageStatus::Named(name.name().to_string())
-            },
+            SmithayCursorImageStatus::Named(icon) => CursorImageStatus::Named((*icon).into()),
         };
 
-        // TODO: expose serial to this function, then remove last_enter_serial
-        // on client.
+        let serial = self
+            .active_session()
+            .and_then(|session| session.last_pointer_enter_serial);
         let seq = self.next_cursor_seq;
         self.next_cursor_seq += 1;
         self.serializer
             .writer()
             .send(SendType::Object(Request::CursorImage(CursorImage {
-                serial: 0,
+                serial,
                 seq,
                 status: cursor_image_status,
             })));
@@ -1272,6 +1271,7 @@ impl WprsServerState {
                     debug!("pointer entered at {:?}", event.position);
                     let serial = {
                         let session = self.session_mut();
+                        session.last_pointer_enter_serial = Some(serial);
                         session.last_pointer_pos =
                             Some((event.surface_id, (event.position.x, event.position.y)));
                         session.serial_map.insert(serial)
@@ -1299,6 +1299,7 @@ impl WprsServerState {
                         if proxy_dnd_active {
                             HashSet::new()
                         } else {
+                            session.last_pointer_enter_serial = None;
                             mem::take(&mut session.pressed_buttons)
                         }
                     };

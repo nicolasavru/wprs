@@ -737,10 +737,11 @@ fn test_client_heartbeat_state_thresholds_and_recovery() {
 #[test]
 fn test_input_state_clear_cursor_for_surface_and_client() {
     use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::CursorShape;
 
     let mut input = InputState::new();
     let surface_cursor = |client, surface| CursorImage {
-        serial: 1,
+        serial: Some(1),
         seq: 10,
         status: CursorImageStatus::Surface {
             client_surface: ClientSurface {
@@ -753,18 +754,18 @@ fn test_input_state_clear_cursor_for_surface_and_client() {
 
     // Named and Hidden cursors are never cleared by surface or client teardown.
     let named = CursorImage {
-        serial: 1,
+        serial: Some(1),
         seq: 1,
-        status: CursorImageStatus::Named("default".to_string()),
+        status: CursorImageStatus::Named(CursorShape::Default),
     };
-    input.current_cursor_image = Some(named.clone());
+    input.current_cursor_image = Some(named);
     input.clear_cursor_for_surface(ClientId(1), WlSurfaceId(10));
     input.clear_cursor_for_client(ClientId(1));
     assert_eq!(input.current_cursor_image, Some(named));
 
     // Surface teardown clears only the exact `(client, surface)` match.
     let c1_s10 = surface_cursor(1, 10);
-    input.current_cursor_image = Some(c1_s10.clone());
+    input.current_cursor_image = Some(c1_s10);
     input.clear_cursor_for_surface(ClientId(1), WlSurfaceId(11));
     input.clear_cursor_for_surface(ClientId(2), WlSurfaceId(10));
     assert_eq!(input.current_cursor_image, Some(c1_s10));
@@ -774,7 +775,7 @@ fn test_input_state_clear_cursor_for_surface_and_client() {
     // Client teardown clears any cursor surface for that client while leaving
     // other clients' cursor surfaces intact.
     let c2_s20 = surface_cursor(2, 20);
-    input.current_cursor_image = Some(c2_s20.clone());
+    input.current_cursor_image = Some(c2_s20);
     input.clear_cursor_for_client(ClientId(1));
     assert_eq!(input.current_cursor_image, Some(c2_s20));
     input.clear_cursor_for_client(ClientId(2));

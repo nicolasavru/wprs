@@ -44,10 +44,13 @@ use smithay::input::keyboard::Keycode;
 use smithay::input::keyboard::XkbContext;
 use smithay::input::pointer::AxisFrame;
 use smithay::input::pointer::ButtonEvent;
+use smithay::input::pointer::CursorIcon;
 use smithay::input::pointer::CursorImageStatus;
+use smithay::input::pointer::CursorImageSurfaceData;
 use smithay::input::pointer::Focus;
 use smithay::input::pointer::GrabStartData;
 use smithay::input::pointer::MotionEvent;
+use smithay::input::tablet::TabletSeatHandler;
 use smithay::output::Mode as OutputMode;
 use smithay::output::Output;
 use smithay::output::PhysicalProperties;
@@ -92,6 +95,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Buffer as BufferCoords;
 use smithay::utils::IsAlive;
 use smithay::utils::Logical;
+use smithay::utils::Point;
 use smithay::utils::Rectangle;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
@@ -109,6 +113,7 @@ use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
+use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::fractional_scale;
 use smithay::wayland::fractional_scale::FractionalScaleHandler;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
@@ -167,6 +172,18 @@ pub struct HostBufferSnapshot {
     pub commit_count: usize,
     /// Buffer-space `wl_surface.damage_buffer` rects submitted with this commit.
     pub buffer_damage: Vec<Rectangle<i32, BufferCoords>>,
+}
+
+/// Cursor update observed by the mock host compositor via `wl_pointer.set_cursor`
+/// or `wp_cursor_shape_device_v1.set_shape`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostCursorEvent {
+    Hidden,
+    Named(CursorIcon),
+    Surface {
+        surface_id: ObjectId,
+        hotspot: Point<i32, Logical>,
+    },
 }
 
 /// Per-surface committed state observed on the mock host compositor.
@@ -459,12 +476,14 @@ pub struct MockHostState {
     _wlr_dc_global: Option<GlobalId>,
     _viewporter_state: ViewporterState,
     _content_type_state: Option<ContentTypeState>,
+    _cursor_shape_manager_state: Option<CursorShapeManagerState>,
     _fractional_scale_manager_state: Option<FractionalScaleManagerState>,
     initial_fractional_scale: Option<f64>,
     pub seat: Seat<Self>,
 
-    created_surfaces: usize,
+    pub created_surfaces: usize,
     pub fractional_scale_created_count: usize,
+    pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
     pub buffer_commit_order: Vec<ObjectId>,
     pub toplevels: Vec<ToplevelSurface>,
@@ -899,7 +918,29 @@ impl SeatHandler for MockHostState {
         &mut self.seat_state
     }
 
-    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        let event = match image {
+            CursorImageStatus::Hidden => HostCursorEvent::Hidden,
+            CursorImageStatus::Named(icon) => HostCursorEvent::Named(icon),
+            CursorImageStatus::Surface(surface) => {
+                let hotspot = compositor::with_states(&surface, |states| {
+                    states
+                        .data_map
+                        .get::<CursorImageSurfaceData>()
+                        .map_or((0, 0).into(), |data| data.lock().unwrap().hotspot)
+                });
+                HostCursorEvent::Surface {
+                    surface_id: surface.id(),
+                    hotspot,
+                }
+            },
+        };
+        self.cursor_events.push(event);
+    }
+}
+
+impl TabletSeatHandler for MockHostState {
+    type ToolFocus = WlSurface;
 }
 
 impl PointerConstraintsHandler for MockHostState {}
@@ -1245,12 +1286,23 @@ pub struct MockHost {
 
 impl MockHost {
     pub fn new() -> Self {
-        Self::with_config(true, true, None, MockHostDataControl::None)
+        Self::with_config(true, true, true, None, MockHostDataControl::None)
     }
 
     pub fn with_content_type(advertise_content_type: bool) -> Self {
         Self::with_config(
             advertise_content_type,
+            true,
+            true,
+            None,
+            MockHostDataControl::None,
+        )
+    }
+
+    pub fn with_cursor_shape(advertise_cursor_shape: bool) -> Self {
+        Self::with_config(
+            true,
+            advertise_cursor_shape,
             true,
             None,
             MockHostDataControl::None,
@@ -1263,6 +1315,7 @@ impl MockHost {
     ) -> Self {
         Self::with_config(
             true,
+            true,
             advertise_fractional_scale,
             initial_scale120,
             MockHostDataControl::None,
@@ -1270,11 +1323,12 @@ impl MockHost {
     }
 
     pub fn with_data_control(data_control: MockHostDataControl) -> Self {
-        Self::with_config(true, true, None, data_control)
+        Self::with_config(true, true, true, None, data_control)
     }
 
     pub fn with_config(
         advertise_content_type: bool,
+        advertise_cursor_shape: bool,
         advertise_fractional_scale: bool,
         initial_fractional_scale120: Option<u32>,
         data_control: MockHostDataControl,
@@ -1350,6 +1404,8 @@ impl MockHost {
             _viewporter_state: ViewporterState::new::<MockHostState>(&dh),
             _content_type_state: advertise_content_type
                 .then(|| ContentTypeState::new::<MockHostState>(&dh)),
+            _cursor_shape_manager_state: advertise_cursor_shape
+                .then(|| CursorShapeManagerState::new::<MockHostState>(&dh)),
             _fractional_scale_manager_state: advertise_fractional_scale
                 .then(|| FractionalScaleManagerState::new::<MockHostState>(&dh)),
             initial_fractional_scale: initial_fractional_scale120.map(|scale120| {
@@ -1358,6 +1414,7 @@ impl MockHost {
             seat,
             created_surfaces: 0,
             fractional_scale_created_count: 0,
+            cursor_events: Vec::new(),
             surfaces: HashMap::new(),
             buffer_commit_order: Vec::new(),
             toplevels: Vec::new(),
@@ -1402,10 +1459,18 @@ impl MockHost {
             .expect("Mock host flush_clients failed.");
     }
 
-    pub fn client_has_bound_seat_devices(&self) -> bool {
-        // `wprsc` creates a cursor surface inside `SeatHandler::new_capability`
-        // alongside binding `wl_data_device`, `wl_keyboard`, and `wl_pointer`.
-        self.state.created_surfaces > 0
+    pub fn client_has_bound_seat_devices(&self, client: &Client) -> bool {
+        let has_pointer = self
+            .state
+            .seat
+            .get_pointer()
+            .is_some_and(|pointer| pointer.client_pointers(client).next().is_some());
+        let has_keyboard = self
+            .state
+            .seat
+            .get_keyboard()
+            .is_some_and(|keyboard| keyboard.client_keyboards(client).next().is_some());
+        has_pointer && has_keyboard
     }
 
     pub fn set_data_device_focus(&mut self, client: Option<Client>) {
@@ -1587,6 +1652,14 @@ impl MockHost {
             .expect("Mock host flush_clients failed.");
     }
 
+    pub fn cursor_events(&self) -> &[HostCursorEvent] {
+        &self.state.cursor_events
+    }
+
+    pub fn clear_cursor_events(&mut self) {
+        self.state.cursor_events.clear();
+    }
+
     pub fn pointer_motion(&mut self, surface: &WlSurface, x: f64, y: f64) {
         let pointer = self
             .state
@@ -1600,6 +1673,29 @@ impl MockHost {
             Some((surface.clone(), (0.0, 0.0).into())),
             &MotionEvent {
                 location: (x, y).into(),
+                serial,
+                time,
+            },
+        );
+        pointer.frame(&mut self.state);
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn pointer_leave(&mut self) {
+        let pointer = self
+            .state
+            .seat
+            .get_pointer()
+            .expect("Mock host seat missing pointer.");
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.state.now_input_time();
+        pointer.motion(
+            &mut self.state,
+            None,
+            &MotionEvent {
+                location: (0.0, 0.0).into(),
                 serial,
                 time,
             },

@@ -86,6 +86,7 @@ use tracing::Span;
 
 use crate::args;
 use crate::client::HostDataControlDevice;
+use crate::client::HostPointer;
 use crate::client::HostSelectionOffer;
 use crate::client::RemoteClient;
 use crate::client::Role;
@@ -418,18 +419,33 @@ impl SeatHandler for WprsClientState {
 
         if capability == Capability::Pointer && seat_obj.pointer.is_none() {
             debug!("set pointer capability");
-            let themed_pointer = self
-                .globals
-                .seat_state
-                .get_pointer_with_theme::<_, ()>(
-                    qh,
-                    &seat,
-                    self.globals.shm_state.wl_shm(),
-                    self.globals.compositor_state.create_surface(qh),
-                    ThemeSpec::default(),
-                )
-                .expect("Failed to create pointer");
-            seat_obj.pointer.replace(themed_pointer);
+            let host_pointer =
+                if let Some(cursor_shape_manager) = self.globals.cursor_shape_manager.as_ref() {
+                    let pointer = self
+                        .globals
+                        .seat_state
+                        .get_pointer(qh, &seat)
+                        .expect("Failed to create pointer");
+                    let shape_device = cursor_shape_manager.get_shape_device(&pointer, qh);
+                    HostPointer::Shape {
+                        pointer,
+                        shape_device,
+                    }
+                } else {
+                    let themed_pointer = self
+                        .globals
+                        .seat_state
+                        .get_pointer_with_theme::<_, ()>(
+                            qh,
+                            &seat,
+                            self.globals.shm_state.wl_shm(),
+                            self.globals.compositor_state.create_surface(qh),
+                            ThemeSpec::default(),
+                        )
+                        .expect("Failed to create pointer");
+                    HostPointer::Themed(themed_pointer)
+                };
+            seat_obj.pointer.replace(host_pointer);
         }
     }
 
@@ -447,6 +463,9 @@ impl SeatHandler for WprsClientState {
                 },
                 Capability::Pointer => {
                     seat_obj.pointer.take();
+                    if self.input.seat_objects.iter().all(|s| s.pointer.is_none()) {
+                        self.input.last_enter_serial = None;
+                    }
                 },
                 _ => {},
             }
@@ -455,6 +474,9 @@ impl SeatHandler for WprsClientState {
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
         self.input.seat_objects.retain(|s| s.seat != seat);
+        if self.input.seat_objects.iter().all(|s| s.pointer.is_none()) {
+            self.input.last_enter_serial = None;
+        }
     }
 }
 
@@ -671,12 +693,12 @@ impl KeyboardHandler for WprsClientState {
 }
 
 impl PointerHandler for WprsClientState {
-    #[instrument(skip(self, _conn, _qh, _pointer), level = "debug")]
+    #[instrument(skip(self, _conn, _qh, pointer), level = "debug")]
     fn pointer_frame(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _pointer: &WlPointer,
+        pointer: &WlPointer,
         events: &[PointerEvent],
     ) {
         let suppress = self.is_session_locked() || self.is_input_stalled(Instant::now());
@@ -691,8 +713,9 @@ impl PointerHandler for WprsClientState {
 
             let forward = match event.kind {
                 PointerEventKind::Enter { serial } => {
-                    self.input.last_enter_serial = serial;
-                    self.apply_current_cursor_image().log_and_ignore(loc!());
+                    self.input.last_enter_serial = Some(serial);
+                    self.apply_current_cursor_image(Some(pointer))
+                        .log_and_ignore(loc!());
                     !suppress
                 },
                 PointerEventKind::Leave { .. } => {

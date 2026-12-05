@@ -52,12 +52,14 @@ use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataD
 use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
+use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
@@ -65,7 +67,11 @@ use smithay_client_toolkit::reexports::protocols_wlr::data_control::v1::client::
 use smithay_client_toolkit::registry::RegistryState;
 use smithay_client_toolkit::registry::SimpleGlobal;
 use smithay_client_toolkit::seat::SeatState;
+use smithay_client_toolkit::seat::pointer::CursorIcon;
+use smithay_client_toolkit::seat::pointer::PointerData;
+use smithay_client_toolkit::seat::pointer::PointerThemeError;
 use smithay_client_toolkit::seat::pointer::ThemedPointer;
+use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::XdgSurface;
@@ -113,6 +119,7 @@ use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
+use crate::serialization::wayland::CursorShape;
 use crate::serialization::wayland::DataDestinationEvent;
 use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::Region;
@@ -286,6 +293,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
     pub(crate) wp_content_type_manager: Option<SimpleGlobal<WpContentTypeManagerV1, 1>>,
     pub(crate) wp_fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
+    pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
     pub(crate) data_control_manager: Option<HostDataControlManager>,
@@ -319,6 +327,10 @@ impl WaylandGlobals {
             .context(loc!(), "wp_fractional_scale_manager_v1 is not available")
             .warn(loc!())
             .ok(),
+            cursor_shape_manager: CursorShapeManager::bind(globals, qh)
+                .context(loc!(), "wp_cursor_shape_manager_v1 is not available")
+                .warn(loc!())
+                .ok(),
             data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
                 .context(loc!(), "data device manager is not available")?,
             primary_selection_manager_state: PrimarySelectionManagerState::bind(globals, qh)
@@ -336,11 +348,93 @@ impl WaylandGlobals {
     }
 }
 
+/// Host Wayland pointer handle using `wp_cursor_shape_v1` when advertised by
+/// the host compositor, or falling back to SCTK's xcursor-themed pointer.
+#[derive(Debug)]
+pub(crate) enum HostPointer {
+    Shape {
+        pointer: WlPointer,
+        shape_device: WpCursorShapeDeviceV1,
+    },
+    Themed(ThemedPointer),
+}
+
+impl HostPointer {
+    pub(crate) fn pointer(&self) -> &WlPointer {
+        match self {
+            Self::Shape { pointer, .. } => pointer,
+            Self::Themed(themed) => themed.pointer(),
+        }
+    }
+
+    pub(crate) fn latest_enter_serial(&self) -> Option<u32> {
+        self.pointer()
+            .data::<PointerData<()>>()
+            .and_then(PointerData::latest_enter_serial)
+    }
+
+    pub(crate) fn set_shape(
+        &self,
+        conn: &Connection,
+        serial: u32,
+        shape: CursorShape,
+    ) -> Result<()> {
+        match self {
+            Self::Shape { shape_device, .. } => {
+                shape_device.set_shape(serial, shape.to_wp_shape(shape_device.version()));
+                Ok(())
+            },
+            Self::Themed(themed) => match themed.set_cursor(conn, shape.into()) {
+                Ok(()) | Err(PointerThemeError::MissingEnterSerial) => Ok(()),
+                Err(PointerThemeError::CursorNotFound) => {
+                    if shape != CursorShape::Default {
+                        match themed.set_cursor(conn, CursorIcon::Default) {
+                            Ok(()) | Err(PointerThemeError::MissingEnterSerial) => return Ok(()),
+                            Err(PointerThemeError::CursorNotFound) => {},
+                            Err(err) => return Err(err).location(loc!()),
+                        }
+                    }
+                    warn!(
+                        ?shape,
+                        "Cursor shape not found in host xcursor theme; leaving cursor unchanged."
+                    );
+                    Ok(())
+                },
+                Err(err) => Err(err).location(loc!()),
+            },
+        }
+    }
+
+    pub(crate) fn set_surface(&self, serial: u32, surface: &WlSurface, hotspot: Point<i32>) {
+        self.pointer()
+            .set_cursor(serial, Some(surface), hotspot.x, hotspot.y);
+    }
+
+    pub(crate) fn hide(&self, serial: u32) {
+        self.pointer().set_cursor(serial, None, 0, 0);
+    }
+}
+
+impl Drop for HostPointer {
+    fn drop(&mut self) {
+        if let Self::Shape {
+            pointer,
+            shape_device,
+        } = self
+        {
+            shape_device.destroy();
+            if pointer.version() >= 3 {
+                pointer.release();
+            }
+        }
+    }
+}
+
 /// Host seat objects, input serials, pressed key/button state, and cursor state.
 #[derive(Default)]
 pub(crate) struct InputState {
-    pub(crate) seat_objects: Vec<SeatObject<ThemedPointer, HostDataControlDevice>>,
-    pub(crate) last_enter_serial: u32,
+    pub(crate) seat_objects: Vec<SeatObject<HostPointer, HostDataControlDevice>>,
+    pub(crate) last_enter_serial: Option<u32>,
     pub(crate) last_implicit_grab_serial: Option<u32>,
     pub(crate) last_mouse_down_serial: Option<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,

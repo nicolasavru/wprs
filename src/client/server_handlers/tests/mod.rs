@@ -57,6 +57,10 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase as ServerXdgWmBase;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1 as server_wlr_dc_device;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1 as ServerWlrDcDevice;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1 as server_cursor_shape_device;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1 as ServerCursorShapeDevice;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as server_cursor_shape_mgr;
+use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 as ServerCursorShapeManager;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1 as server_wlr_dc_mgr;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1 as ServerWlrDcManager;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_offer_v1 as server_wlr_dc_offer;
@@ -239,9 +243,14 @@ struct MockHostState {
     client: Option<ServerClient>,
     xdg_wm_base: Option<ServerXdgWmBase>,
     pongs: Vec<u32>,
+    seat: Option<ServerWlSeat>,
     keyboard: Option<ServerWlKeyboard>,
     pointer: Option<ServerWlPointer>,
+    pointer_released: usize,
     cursor_set_has_surface: Vec<bool>,
+    cursor_shape_device_created: usize,
+    cursor_shape_device_destroyed: usize,
+    cursor_shape_set_shapes: Vec<(u32, wayland::CursorShape)>,
     data_device: Option<ServerWlDataDevice>,
     primary_device: Option<ServerPrimaryDevice>,
     ext_dc_device: Option<ServerExtDcDevice>,
@@ -720,7 +729,7 @@ impl ServerDispatch<ServerXdgPopup, u32> for MockHostState {
 
 impl GlobalDispatch<ServerWlSeat, ()> for MockHostState {
     fn bind(
-        _state: &mut Self,
+        state: &mut Self,
         _dh: &DisplayHandle,
         _client: &ServerClient,
         resource: New<ServerWlSeat>,
@@ -730,6 +739,66 @@ impl GlobalDispatch<ServerWlSeat, ()> for MockHostState {
         let seat = data_init.init(resource, ());
         seat.name("seat0".to_string());
         seat.capabilities(server_seat::Capability::Pointer | server_seat::Capability::Keyboard);
+        state.seat = Some(seat);
+    }
+}
+
+impl GlobalDispatch<ServerCursorShapeManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerCursorShapeManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerCursorShapeManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerCursorShapeManager,
+        request: server_cursor_shape_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_cursor_shape_mgr::Request::GetPointer {
+            cursor_shape_device,
+            ..
+        } = request
+        {
+            data_init.init(cursor_shape_device, ());
+            state.cursor_shape_device_created += 1;
+        }
+    }
+}
+
+impl ServerDispatch<ServerCursorShapeDevice, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerCursorShapeDevice,
+        request: server_cursor_shape_device::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_cursor_shape_device::Request::SetShape {
+                serial,
+                shape: ServerWEnum::Value(shape),
+            } => {
+                state.cursor_shape_set_shapes.push((serial, shape.into()));
+            },
+            server_cursor_shape_device::Request::Destroy => {
+                state.cursor_shape_device_destroyed += 1;
+            },
+            _ => {},
+        }
     }
 }
 
@@ -778,8 +847,14 @@ impl ServerDispatch<ServerWlPointer, ()> for MockHostState {
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
-        if let server_pointer::Request::SetCursor { surface, .. } = request {
-            state.cursor_set_has_surface.push(surface.is_some());
+        match request {
+            server_pointer::Request::SetCursor { surface, .. } => {
+                state.cursor_set_has_surface.push(surface.is_some());
+            },
+            server_pointer::Request::Release => {
+                state.pointer_released += 1;
+            },
+            _ => {},
         }
     }
 }
@@ -1287,6 +1362,7 @@ impl ClientDndHarness {
     fn new_with_config(
         compositor_version: u32,
         data_control_mode: HostDataControlMode,
+        cursor_shape_version: Option<u32>,
     ) -> (Self, HashMap<String, u32>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
@@ -1296,6 +1372,9 @@ impl ClientDndHarness {
         dh.create_global::<MockHostState, ServerXdgWmBase, _>(5, ());
         dh.create_global::<MockHostState, ServerWlDataDeviceManager, _>(3, ());
         dh.create_global::<MockHostState, ServerPrimaryManager, _>(1, ());
+        if let Some(version) = cursor_shape_version {
+            dh.create_global::<MockHostState, ServerCursorShapeManager, _>(version, ());
+        }
         match data_control_mode {
             HostDataControlMode::None => {},
             HostDataControlMode::ExtV1 => {
@@ -1381,11 +1460,15 @@ impl ClientDndHarness {
     }
 
     fn new_with_compositor_version(compositor_version: u32) -> (Self, HashMap<String, u32>) {
-        Self::new_with_config(compositor_version, HostDataControlMode::None)
+        Self::new_with_config(compositor_version, HostDataControlMode::None, None)
     }
 
     fn new_with_data_control(mode: HostDataControlMode) -> Self {
-        Self::new_with_config(5, mode).0
+        Self::new_with_config(5, mode, None).0
+    }
+
+    fn new_with_cursor_shape(version: Option<u32>) -> Self {
+        Self::new_with_config(5, HostDataControlMode::None, version).0
     }
 
     fn new() -> Self {
