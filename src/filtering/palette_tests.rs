@@ -1082,10 +1082,61 @@ fn test_color_table_epoch_wraparound_clears_stale_entries() {
 }
 
 #[test]
-fn test_color_table_hash_collisions_and_slot_511_wraparound() {
-    // Synthesize distinct opaque and translucent colors colliding at slot 511
-    // (`HASH_SLOTS - 1`), forcing linear probing to wrap `511 -> 0 -> 1 -> ...`,
-    // interleaved with colors hashing directly to slot `0`.
+fn test_color_entry_bit_packing_and_hash_range() {
+    let mut seen_slots = [false; HASH_SLOTS];
+    for i in 0u32..4096 {
+        let c = i.wrapping_mul(0x0101_0101) | 0xFF00_0000;
+        let h = color_hash(c);
+        assert!(h < HASH_SLOTS);
+        seen_slots[h] = true;
+    }
+    // All 1024 slots should be reachable via the top 10 hash bits.
+    assert!(seen_slots.iter().all(|&hit| hit));
+
+    for epoch in [1u16, 2, 0x7FFF, u16::MAX] {
+        let epoch_tag = ColorEntry::epoch_tag(epoch);
+        for key in [
+            0x0000_0000u32,
+            0x0000_0001,
+            0x7FFF_FFFF,
+            0xFF00_0000,
+            u32::MAX,
+        ] {
+            let want = ColorEntry::tag(epoch_tag, key);
+            // Default (epoch 0) slot must always report stale (`diff >= 256` and `diff >> 48 != 0`).
+            let stale_diff = ColorEntry::default().0 ^ want;
+            assert!(stale_diff >= 256);
+            assert_ne!(stale_diff >> 48, 0);
+
+            for val in [0u8, 1, 127, 255] {
+                let entry = ColorEntry::with_tag(want, val);
+                let hit_diff = entry.0 ^ want;
+                assert!(hit_diff < 256);
+                assert_eq!(hit_diff as u8, val);
+
+                // Different key in same epoch: miss (`>= 256`), non-stale (`>> 48 == 0`).
+                let other_want = ColorEntry::tag(epoch_tag, key ^ 1);
+                let coll_diff = entry.0 ^ other_want;
+                assert!(coll_diff >= 256);
+                assert_eq!(coll_diff >> 48, 0);
+
+                // Different epoch with same key: stale (`>= 256`, `>> 48 != 0`).
+                let next_epoch = if epoch == u16::MAX { 1 } else { epoch + 1 };
+                let next_want = ColorEntry::tag(ColorEntry::epoch_tag(next_epoch), key);
+                let old_diff = entry.0 ^ next_want;
+                assert!(old_diff >= 256);
+                assert_ne!(old_diff >> 48, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_color_table_hash_collisions_and_slot_wraparound() {
+    // Synthesize distinct opaque and translucent colors colliding at the last
+    // slot (`HASH_SLOTS - 1`), forcing linear probing to wrap
+    // `HASH_SLOTS - 1 -> 0 -> 1 -> ...`, interleaved with colors hashing
+    // directly to slot `0`.
     for has_alpha in [false, true] {
         let alpha = if has_alpha { 0x80 } else { 0xFF };
         let mut colliding = colors_hashing_to(HASH_SLOTS - 1, 8, alpha);
@@ -1122,12 +1173,14 @@ fn test_color_table_hash_collisions_and_slot_511_wraparound() {
         let mut scratch = PaletteScratch::new();
         assert_scan_matches_oracle(&mut scratch, &pixels, 24, rect, has_alpha);
 
-        // Also verify `prefix_count` probes across `511 -> 0` wraparound when
-        // overflowing 256 colors in `scan_hybrid`: place `dom_wrapped` (hashes to
-        // 511, linearly probes to slot 0) once in the 256-color prefix, overflow at
-        // pixel 256, and place exactly 349 more copies interleaved in the suffix so
-        // total is `1 + 349 = 350` (exact 35% threshold). Missing the `+1` prefix
-        // count across `511 -> 0` would drop to `349` and misclassify as `Photo`.
+        // Also verify `prefix_count` probes across `HASH_SLOTS - 1 -> 0`
+        // wraparound when overflowing 256 colors in `scan_hybrid`: place
+        // `dom_wrapped` (hashes to `HASH_SLOTS - 1`, linearly probes to slot 0)
+        // once in the 256-color prefix, overflow at pixel 256, and place
+        // exactly 349 more copies interleaved in the suffix so total is
+        // `1 + 349 = 350` (exact 35% threshold). Missing the `+1` prefix count
+        // across `HASH_SLOTS - 1 -> 0` would drop to `349` and misclassify as
+        // `Photo`.
         let dom_wrapped = colliding[1];
         let mut ovf = Vec::with_capacity(40 * 25);
         for &c in &colliding {

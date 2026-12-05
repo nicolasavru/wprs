@@ -14,10 +14,11 @@
 
 //! Fast tile palette encoder/decoder (`<= 256` unique colors, 1/2/4/8 bpp).
 //!
-//! Uses a 512-slot open-addressed AoS table (4 KiB, 64 B aligned, 1 L1d cache
-//! line per probe) with a 16-bit generation counter to avoid per-tile clearing,
-//! bailing out immediately on the 257th unique color so photo tiles exit within
-//! a few hundred pixels.
+//! Uses a 1024-slot open-addressed AoS table (8 KiB, 64 B aligned, 25% max load
+//! factor, 1 L1d cache line per 8-slot probe window) with packed 8-byte `u64`
+//! entries and a 16-bit generation counter to avoid per-tile clearing, bailing
+//! out immediately on the 257th unique color so photo tiles exit within a few
+//! hundred pixels.
 
 use std::mem::MaybeUninit;
 use std::slice;
@@ -39,8 +40,10 @@ use crate::serialization::framing::packed_palette_indices_len;
 use crate::vec4u8::Vec4u8;
 
 pub(crate) const MAX_PALETTE_COLORS: usize = 256;
-const HASH_SLOTS: usize = 512;
+const HASH_SLOTS: usize = 1024;
 const HASH_MASK: usize = HASH_SLOTS - 1;
+const HASH_SHIFT: u32 = 32 - HASH_SLOTS.trailing_zeros();
+const _: () = assert!(HASH_SLOTS.is_power_of_two() && HASH_SLOTS > MAX_PALETTE_COLORS);
 
 /// Precomputed 4-bpp (`5..=16`-color) lookup tables in both AoS (`[Vec4u8; 16]`,
 /// 64-byte aligned for AVX-512 `vpermd` and scalar tails) and SoA per-channel
@@ -845,38 +848,41 @@ pub(crate) fn decode_palette_8bpp_scalar(
     }
 }
 
-/// Single 8-byte open-addressed color-table slot (`[ColorEntry; 512]` = 4 KiB).
+/// Single 8-byte open-addressed color-table slot (`[ColorEntry; 1024]` = 8 KiB).
 ///
-/// Packing `key`, `epoch`, and `val` into one 8-byte aligned entry keeps every
-/// probe (and linear-probe collisions within the same 8-slot block) inside a
-/// single 64-byte L1d cache line.
-#[repr(C, align(8))]
+/// Bit layout: `(epoch: u16) << 48 | (key: u32) << 16 | (val: u8)` (bits
+/// `8..16` are always zero). Because `cur_epoch` is always non-zero (`1..=u16::MAX`),
+/// XORing an entry with `want = (cur_epoch << 48) | (key << 16)` tests both
+/// epoch and key in one 64-bit load and one compare (`diff < 256`, yielding
+/// `val = diff as u8`), while `(diff >> 48) != 0` identifies an empty/stale
+/// slot and inserts write one 64-bit word (`want | val`).
+#[repr(transparent)]
 #[derive(Copy, Clone, Default)]
-struct ColorEntry {
-    key: u32,
-    epoch: u16,
-    val: u8,
-    _pad: u8,
-}
+struct ColorEntry(u64);
 
 static_assertions::const_assert_eq!(std::mem::size_of::<ColorEntry>(), 8);
 static_assertions::const_assert_eq!(std::mem::align_of::<ColorEntry>(), 8);
 
 impl ColorEntry {
     #[inline(always)]
-    const fn new(key: u32, epoch: u16, val: u8) -> Self {
-        Self {
-            key,
-            epoch,
-            val,
-            _pad: 0,
-        }
+    const fn epoch_tag(epoch: u16) -> u64 {
+        (epoch as u64) << 48
+    }
+
+    #[inline(always)]
+    const fn tag(epoch_tag: u64, key: u32) -> u64 {
+        epoch_tag | ((key as u64) << 16)
+    }
+
+    #[inline(always)]
+    const fn with_tag(want: u64, val: u8) -> Self {
+        Self(want | (val as u64))
     }
 }
 
 #[inline(always)]
 const fn color_hash(color: u32) -> usize {
-    (color.wrapping_mul(0x9E37_79B1) >> 23) as usize & HASH_MASK
+    (color.wrapping_mul(0x9E37_79B1) >> HASH_SHIFT) as usize & HASH_MASK
 }
 
 struct MisraGriesPass1<'a, 'b> {
@@ -938,14 +944,15 @@ impl ColorTable {
 
     #[inline]
     fn prefix_count(&self, cur_epoch: u16, color: u32) -> usize {
+        let want = ColorEntry::tag(ColorEntry::epoch_tag(cur_epoch), color);
         let mut h = color_hash(color);
         loop {
-            let entry = self.entries[h];
-            if entry.epoch != cur_epoch {
-                return 0;
+            let diff = self.entries[h].0 ^ want;
+            if diff < 256 {
+                return self.counts[diff as usize] as usize;
             }
-            if entry.key == color {
-                return self.counts[usize::from(entry.val)] as usize;
+            if (diff >> 48) != 0 {
+                return 0;
             }
             h = (h + 1) & HASH_MASK;
         }
@@ -1068,33 +1075,34 @@ impl ColorTable {
         palette_out: &mut [u32; MAX_PALETTE_COLORS],
         threshold: usize,
     ) -> HybridScan {
-        let cur_epoch = self.next_epoch();
+        let epoch_tag = ColorEntry::epoch_tag(self.next_epoch());
         let mut rgb_count = 0usize;
         for i in 0..MAX_PALETTE_COLORS {
             let rgb = palette_out[i] | 0xFF00_0000;
             let cnt = self.counts[i];
+            let want = ColorEntry::tag(epoch_tag, rgb);
             let mut h = color_hash(rgb);
             loop {
-                let entry = self.entries[h];
-                if entry.epoch != cur_epoch {
+                let diff = self.entries[h].0 ^ want;
+                if diff < 256 {
+                    let idx = diff as usize;
+                    let next = self.counts[idx] + cnt;
+                    self.counts[idx] = next;
+                    if next as usize >= threshold {
+                        return HybridScan::TextSafeNoPalette;
+                    }
+                    break;
+                }
+                if (diff >> 48) != 0 {
                     let slot = rgb_count & (MAX_PALETTE_COLORS - 1);
-                    debug_assert_eq!(slot, rgb_count);
-                    self.entries[h] = ColorEntry::new(rgb, cur_epoch, slot as u8);
+                    assert_eq!(slot, rgb_count);
+                    self.entries[h] = ColorEntry::with_tag(want, slot as u8);
                     palette_out[slot] = rgb;
                     self.counts[slot] = cnt;
                     if cnt as usize >= threshold {
                         return HybridScan::TextSafeNoPalette;
                     }
                     rgb_count += 1;
-                    break;
-                }
-                if entry.key == rgb {
-                    let idx = usize::from(entry.val);
-                    let next = self.counts[idx] + cnt;
-                    self.counts[idx] = next;
-                    if next as usize >= threshold {
-                        return HybridScan::TextSafeNoPalette;
-                    }
                     break;
                 }
                 h = (h + 1) & HASH_MASK;
@@ -1156,38 +1164,42 @@ impl ColorTable {
                 last_run = 1;
 
                 let mut h = color_hash(c);
-                loop {
-                    let entry = self.entries[h];
-                    if entry.epoch != cur_epoch {
-                        if rgb_count >= MAX_PALETTE_COLORS {
-                            return self.finish_misra_gries_from_counts(
-                                tier,
-                                cur_epoch,
-                                aos,
-                                stride_px,
-                                rect,
-                                ry,
-                                x,
-                                palette_out,
-                                threshold,
-                            );
+                let want = ColorEntry::tag(epoch_tag, c);
+                let mut diff = self.entries[h].0 ^ want;
+                let idx = if diff < 256 {
+                    diff as u8
+                } else {
+                    loop {
+                        if (diff >> 48) != 0 {
+                            if rgb_count >= MAX_PALETTE_COLORS {
+                                return self.finish_misra_gries_from_counts(
+                                    tier,
+                                    self.cur_epoch,
+                                    aos,
+                                    stride_px,
+                                    rect,
+                                    ry,
+                                    x,
+                                    palette_out,
+                                    threshold,
+                                );
+                            }
+                            let idx = rgb_count as u8;
+                            self.entries[h] = ColorEntry::with_tag(want, idx);
+                            palette_out[rgb_count] = c;
+                            self.counts[rgb_count] = 0;
+                            rgb_count += 1;
+                            break idx;
                         }
-                        let idx = rgb_count as u8;
-                        self.entries[h] = ColorEntry::new(c, cur_epoch, idx);
-                        palette_out[rgb_count] = c;
-                        self.counts[rgb_count] = 0;
-                        rgb_count += 1;
-                        last_color = c;
-                        last_idx = idx;
-                        break;
+                        h = (h + 1) & HASH_MASK;
+                        diff = self.entries[h].0 ^ want;
+                        if diff < 256 {
+                            break diff as u8;
+                        }
                     }
-                    if entry.key == c {
-                        last_color = c;
-                        last_idx = entry.val;
-                        break;
-                    }
-                    h = (h + 1) & HASH_MASK;
-                }
+                };
+                last_color = c;
+                last_idx = idx;
                 x += 1;
             }
             if (self.counts[usize::from(last_idx)] + last_run) as usize >= threshold {
@@ -1216,16 +1228,17 @@ impl ColorTable {
         let n_px = tw * th;
         debug_assert!(n_px > 0 && n_px <= indices_out.len());
 
-        let cur_epoch = self.next_epoch();
+        let epoch_tag = ColorEntry::epoch_tag(self.next_epoch());
         let alpha_or = if TRACK_ALPHA { 0u32 } else { 0xFF00_0000u32 };
 
         // Seed with pixel `(0, 0)` so the hot inner loop skips `count > 0`.
-        debug_assert!((y0 + th - 1) * stride_px + x0 + tw <= aos.len());
-        // SAFETY: Caller guarantees `rect` is non-empty and inside `aos`.
+        assert!((y0 + th - 1) * stride_px + x0 + tw <= aos.len());
+        // SAFETY: The `assert!` above guarantees `rect` is non-empty and inside `aos`.
         let mut row_ptr = unsafe { aos.ptr().add(y0 * stride_px + x0) };
+        // SAFETY: `rect` is non-empty and inside `aos`, so pixel `(0, 0)` is readable.
         let first_c = unsafe { load_pixel_le(row_ptr, 0) } | alpha_or;
         let h0 = color_hash(first_c);
-        self.entries[h0] = ColorEntry::new(first_c, cur_epoch, 0);
+        self.entries[h0] = ColorEntry::with_tag(ColorEntry::tag(epoch_tag, first_c), 0);
         palette_out[0] = first_c;
         self.counts[0] = 0;
 
@@ -1294,55 +1307,57 @@ impl ColorTable {
                 last_run = 1;
 
                 let mut h = color_hash(c);
-                loop {
-                    let entry = self.entries[h];
-                    if entry.epoch != cur_epoch {
-                        if count >= MAX_PALETTE_COLORS {
-                            let threshold = (n_px * TEXT_SAFE_DOMINANT_BG_PCT).div_ceil(100);
-                            return if TRACK_ALPHA {
-                                self.finish_translucent_rgb(
-                                    tier,
-                                    aos,
-                                    stride_px,
-                                    rect,
-                                    ry,
-                                    x,
-                                    palette_out,
-                                    threshold,
-                                )
-                            } else {
-                                self.finish_misra_gries_from_counts(
-                                    tier,
-                                    cur_epoch,
-                                    aos,
-                                    stride_px,
-                                    rect,
-                                    ry,
-                                    x,
-                                    palette_out,
-                                    threshold,
-                                )
-                            };
+                let want = ColorEntry::tag(epoch_tag, c);
+                let mut diff = self.entries[h].0 ^ want;
+                let idx = if diff < 256 {
+                    diff as u8
+                } else {
+                    loop {
+                        if (diff >> 48) != 0 {
+                            if count >= MAX_PALETTE_COLORS {
+                                let threshold = (n_px * TEXT_SAFE_DOMINANT_BG_PCT).div_ceil(100);
+                                return if TRACK_ALPHA {
+                                    self.finish_translucent_rgb(
+                                        tier,
+                                        aos,
+                                        stride_px,
+                                        rect,
+                                        ry,
+                                        x,
+                                        palette_out,
+                                        threshold,
+                                    )
+                                } else {
+                                    self.finish_misra_gries_from_counts(
+                                        tier,
+                                        self.cur_epoch,
+                                        aos,
+                                        stride_px,
+                                        rect,
+                                        ry,
+                                        x,
+                                        palette_out,
+                                        threshold,
+                                    )
+                                };
+                            }
+                            let idx = count as u8;
+                            self.entries[h] = ColorEntry::with_tag(want, idx);
+                            palette_out[count] = c;
+                            self.counts[count] = 0;
+                            count += 1;
+                            break idx;
                         }
-                        let idx = count as u8;
-                        self.entries[h] = ColorEntry::new(c, cur_epoch, idx);
-                        palette_out[count] = c;
-                        self.counts[count] = 0;
-                        count += 1;
-                        last_color = c;
-                        last_idx = idx;
-                        row_out[x] = idx;
-                        break;
+                        h = (h + 1) & HASH_MASK;
+                        diff = self.entries[h].0 ^ want;
+                        if diff < 256 {
+                            break diff as u8;
+                        }
                     }
-                    if entry.key == c {
-                        let idx = entry.val;
-                        last_color = c;
-                        last_idx = idx;
-                        row_out[x] = idx;
-                        break;
-                    }
-                    h = (h + 1) & HASH_MASK;
-                }
+                };
+                last_color = c;
+                last_idx = idx;
+                row_out[x] = idx;
                 x += 1;
             }
             // SAFETY: Advances by `tw` up to one-past-the-end of `indices_out[..n_px]`.
@@ -1433,7 +1448,7 @@ impl PaletteScratch {
         let n_px = tw * th;
         debug_assert!(n_px > 0 && n_px <= TILE_PIXELS);
 
-        let cur_epoch = self.table.next_epoch();
+        let epoch_tag = ColorEntry::epoch_tag(self.table.next_epoch());
         let alpha_or = if HAS_ALPHA { 0u32 } else { 0xFF00_0000u32 };
 
         debug_assert!((y0 + th - 1) * stride_px + x0 + tw <= aos.len());
@@ -1441,7 +1456,7 @@ impl PaletteScratch {
         let mut row_ptr = unsafe { aos.ptr().add(y0 * stride_px + x0) };
         let first_c = unsafe { load_pixel_le(row_ptr, 0) } | alpha_or;
         let h0 = color_hash(first_c);
-        self.table.entries[h0] = ColorEntry::new(first_c, cur_epoch, 0);
+        self.table.entries[h0] = ColorEntry::with_tag(ColorEntry::tag(epoch_tag, first_c), 0);
         self.palette[0] = first_c;
 
         let mut count = 1usize;
@@ -1502,30 +1517,32 @@ impl PaletteScratch {
                     }
                 }
                 let mut h = color_hash(c);
-                loop {
-                    let entry = self.table.entries[h];
-                    if entry.epoch != cur_epoch {
-                        if count >= MAX_PALETTE_COLORS {
-                            return Err(ry);
+                let want = ColorEntry::tag(epoch_tag, c);
+                let mut diff = self.table.entries[h].0 ^ want;
+                let idx = if diff < 256 {
+                    diff as u8
+                } else {
+                    loop {
+                        if (diff >> 48) != 0 {
+                            if count >= MAX_PALETTE_COLORS {
+                                return Err(ry);
+                            }
+                            let idx = count as u8;
+                            self.table.entries[h] = ColorEntry::with_tag(want, idx);
+                            self.palette[count] = c;
+                            count += 1;
+                            break idx;
                         }
-                        let idx = count as u8;
-                        self.table.entries[h] = ColorEntry::new(c, cur_epoch, idx);
-                        self.palette[count] = c;
-                        count += 1;
-                        last_color = c;
-                        last_idx = idx;
-                        row_out[x] = idx;
-                        break;
+                        h = (h + 1) & HASH_MASK;
+                        diff = self.table.entries[h].0 ^ want;
+                        if diff < 256 {
+                            break diff as u8;
+                        }
                     }
-                    if entry.key == c {
-                        let idx = entry.val;
-                        last_color = c;
-                        last_idx = idx;
-                        row_out[x] = idx;
-                        break;
-                    }
-                    h = (h + 1) & HASH_MASK;
-                }
+                };
+                last_color = c;
+                last_idx = idx;
+                row_out[x] = idx;
                 x += 1;
             }
             // SAFETY: Advances by `tw` up to one-past-the-end of `self.indices[..n_px]`.
