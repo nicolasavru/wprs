@@ -985,19 +985,68 @@ impl SourceMetadata {
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
-pub enum DataSource {
-    Selection,
+/// Identifies which Wayland selection slot a [`SelectionMessage`] targets.
+#[derive(Debug, Copy, Clone, Hash, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum SelectionKind {
+    Clipboard,
     Primary,
 }
 
-/// Identifies the source or offer of a data transfer request: clipboard
-/// selection, primary selection, or a specific DnD offer/source by ID.
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
-pub enum DataTransferTarget {
-    Selection,
-    Primary,
-    DnD(u64),
+impl SelectionKind {
+    pub const ALL: [Self; 2] = [Self::Clipboard, Self::Primary];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Clipboard => 0,
+            Self::Primary => 1,
+        }
+    }
+}
+
+/// Monotonic per-direction identifier for a published clipboard or primary
+/// selection offer.
+#[derive(
+    Debug, Copy, Clone, Hash, Eq, PartialEq, Ord, PartialOrd, Archive, Deserialize, Serialize,
+)]
+pub struct SelectionId(pub u64);
+
+/// Monotonic per-requester identifier for an in-flight chunked selection or
+/// drag-and-drop data transfer.
+#[derive(
+    Debug, Copy, Clone, Hash, Eq, PartialEq, Ord, PartialOrd, Archive, Deserialize, Serialize,
+)]
+pub struct TransferId(pub u64);
+
+/// Symmetric 3-message protocol for clipboard and primary selection used in
+/// both directions (`wprsd -> wprsc` and `wprsc -> wprsd`).
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum SelectionMessage {
+    /// Advertises a new local selection (`mime_types` non-empty) or clears the
+    /// peer's proxied selection (`mime_types` empty). `serial` carries the
+    /// mapped host input serial when known so the peer can satisfy compositor
+    /// focus/grab checks.
+    Offer {
+        kind: SelectionKind,
+        selection_id: SelectionId,
+        serial: Option<u32>,
+        mime_types: Vec<String>,
+    },
+    /// Requests reading `mime_type` from the peer's active `selection_id`.
+    /// Stale `selection_id`, unavailable MIME type, or locked session must
+    /// immediately reply with `Data { transfer_id, chunk: DataToTransfer::empty_eof() }`.
+    Read {
+        kind: SelectionKind,
+        selection_id: SelectionId,
+        transfer_id: TransferId,
+        mime_type: String,
+    },
+    /// Streams `<= DATA_TRANSFER_CHUNK_BYTES` payload chunks for `transfer_id`
+    /// up to `chunk.eof == true`.
+    Data {
+        transfer_id: TransferId,
+        chunk: DataToTransfer,
+    },
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -1067,23 +1116,22 @@ impl fmt::Debug for DataToTransfer {
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataSourceRequest {
-    // wl_data_device requests
+    // wl_data_device drag-and-drop requests
     StartDrag(StartDrag),
     CancelDrag(u64),
-    SetSelection(DataSource, SourceMetadata),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataSourceEvent {
-    // wl_data_source events
+    // wl_data_source drag-and-drop events
     DnDMimeTypeAcceptedByDestination {
         source_id: u64,
         mime_type: Option<String>,
     },
-    MimeTypeSendRequestedByDestination {
-        target: DataTransferTarget,
+    DnDSendRequested {
+        source_id: u64,
         mime_type: String,
-        transfer_id: u64,
+        transfer_id: TransferId,
     },
     DnDActionSelected {
         source_id: u64,
@@ -1102,15 +1150,15 @@ pub enum DataSourceEvent {
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataDestinationRequest {
-    // wl_data_offer requests
+    // wl_data_offer drag-and-drop requests
     DnDAcceptMimeType {
         offer_id: u64,
         mime_type: Option<String>,
     },
-    RequestDataTransfer {
-        target: DataTransferTarget,
+    DnDRequestDataTransfer {
+        offer_id: u64,
         mime_type: String,
-        transfer_id: u64,
+        transfer_id: TransferId,
     },
     DnDFinish {
         offer_id: u64,
@@ -1127,34 +1175,33 @@ pub enum DataDestinationRequest {
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataDestinationEvent {
-    // wl_data_offer events
+    // wl_data_offer drag-and-drop events
     DnDSourceActions { offer_id: u64, actions: u32 },
     DnDActionSelected { offer_id: u64, action: u32 },
 
-    // wl_data_device events
+    // wl_data_device drag-and-drop events
     DnDEnter(DragEnter),
     DnDLeave { offer_id: u64 },
     DnDMotion { offer_id: u64, loc: Point<f64> },
     DnDDrop { offer_id: u64 },
-    SelectionSet(DataSource, SourceMetadata),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataRequest {
-    // Requests from remote source application to host compositor.
+    // Drag-and-drop requests from remote source application to host compositor.
     SourceRequest(DataSourceRequest),
-    // Requests from remote destination application to host compositor.
+    // Drag-and-drop requests from remote destination application to host compositor.
     DestinationRequest(DataDestinationRequest),
-    TransferData(u64, DataToTransfer),
+    TransferData(TransferId, DataToTransfer),
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataEvent {
-    // Feedback from host compositor to remote source application.
+    // Drag-and-drop feedback from host compositor to remote source application.
     SourceEvent(DataSourceEvent),
-    // Events from host compositor for remote data destination.
+    // Drag-and-drop events from host compositor for remote data destination.
     DestinationEvent(DataDestinationEvent),
-    TransferData(u64, DataToTransfer),
+    TransferData(TransferId, DataToTransfer),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Deserialize, Serialize)]

@@ -380,8 +380,36 @@ fn test_request_and_event_priority_classification() {
         OutboundPriority::Normal
     );
     assert_eq!(
+        Request::Selection(wayland::SelectionMessage::Offer {
+            kind: wayland::SelectionKind::Clipboard,
+            selection_id: wayland::SelectionId(1),
+            serial: Some(7),
+            mime_types: vec!["text/plain".to_string()],
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::Selection(wayland::SelectionMessage::Read {
+            kind: wayland::SelectionKind::Primary,
+            selection_id: wayland::SelectionId(1),
+            transfer_id: wayland::TransferId(2),
+            mime_type: "text/plain".to_string(),
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::Selection(wayland::SelectionMessage::Data {
+            transfer_id: wayland::TransferId(2),
+            chunk: wayland::DataToTransfer::empty_eof(),
+        })
+        .priority(),
+        OutboundPriority::Bulk
+    );
+    assert_eq!(
         Request::Data(wayland::DataRequest::TransferData(
-            1,
+            wayland::TransferId(1),
             wayland::DataToTransfer::empty_eof(),
         ))
         .priority(),
@@ -410,8 +438,36 @@ fn test_request_and_event_priority_classification() {
     assert_eq!(raw_buf.priority(), OutboundPriority::Normal);
 
     assert_eq!(
+        Event::Selection(wayland::SelectionMessage::Offer {
+            kind: wayland::SelectionKind::Clipboard,
+            selection_id: wayland::SelectionId(1),
+            serial: None,
+            mime_types: vec!["text/plain".to_string()],
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::Selection(wayland::SelectionMessage::Read {
+            kind: wayland::SelectionKind::Primary,
+            selection_id: wayland::SelectionId(1),
+            transfer_id: wayland::TransferId(2),
+            mime_type: "text/plain".to_string(),
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::Selection(wayland::SelectionMessage::Data {
+            transfer_id: wayland::TransferId(2),
+            chunk: wayland::DataToTransfer::empty_eof(),
+        })
+        .priority(),
+        OutboundPriority::Bulk
+    );
+    assert_eq!(
         Event::Data(wayland::DataEvent::TransferData(
-            1,
+            wayland::TransferId(1),
             wayland::DataToTransfer::empty_eof(),
         ))
         .priority(),
@@ -597,10 +653,10 @@ fn test_live_write_read_loop_tile_boundary_interleaving() {
     // With tile 1 STILL blocked (never sent yet), enqueue Bulk + two High
     // requests. Both High requests MUST arrive on `read_rx` BEFORE tile 1
     // is even sent!
-    let bulk_req = Request::Data(wayland::DataRequest::TransferData(
-        55,
-        wayland::DataToTransfer::final_chunk(b"bulk-after-frame".to_vec()),
-    ));
+    let bulk_req = Request::Selection(wayland::SelectionMessage::Data {
+        transfer_id: wayland::TransferId(55),
+        chunk: wayland::DataToTransfer::final_chunk(b"bulk-after-frame".to_vec()),
+    });
     let high_hb = Request::HeartbeatAck { seq: 77 };
     let high_cursor = Request::CursorImage(wayland::CursorImage {
         serial: 0,
@@ -667,14 +723,14 @@ fn test_live_write_read_loop_strict_surface_fifo_ordering() {
 
     let client = ClientId(7);
     let surface = wayland::WlSurfaceId(11);
-    let bulk0 = Request::Data(wayland::DataRequest::TransferData(
-        1,
-        wayland::DataToTransfer::chunk(b"chunk0".to_vec(), false),
-    ));
-    let bulk1 = Request::Data(wayland::DataRequest::TransferData(
-        1,
-        wayland::DataToTransfer::final_chunk(b"chunk1".to_vec()),
-    ));
+    let bulk0 = Request::Selection(wayland::SelectionMessage::Data {
+        transfer_id: wayland::TransferId(1),
+        chunk: wayland::DataToTransfer::chunk(b"chunk0".to_vec(), false),
+    });
+    let bulk1 = Request::Selection(wayland::SelectionMessage::Data {
+        transfer_id: wayland::TransferId(1),
+        chunk: wayland::DataToTransfer::final_chunk(b"chunk1".to_vec()),
+    });
     let surf_destroy_1 = Request::Surface(wayland::SurfaceRequest {
         client,
         surface,
@@ -792,14 +848,17 @@ fn test_live_write_read_loop_event_normal_preempts_bulk_chunks() {
         Channel<(u64, RecvType<Event>)>,
     ) = channel::sync_channel(CHANNEL_SIZE);
 
-    let bulk0 = Event::Data(wayland::DataEvent::TransferData(
-        5,
-        wayland::DataToTransfer::chunk(vec![0xAA; wayland::DATA_TRANSFER_CHUNK_BYTES], false),
-    ));
-    let bulk1 = Event::Data(wayland::DataEvent::TransferData(
-        5,
-        wayland::DataToTransfer::final_chunk(b"tail".to_vec()),
-    ));
+    let bulk0 = Event::Selection(wayland::SelectionMessage::Data {
+        transfer_id: wayland::TransferId(5),
+        chunk: wayland::DataToTransfer::chunk(
+            vec![0xAA; wayland::DATA_TRANSFER_CHUNK_BYTES],
+            false,
+        ),
+    });
+    let bulk1 = Event::Selection(wayland::SelectionMessage::Data {
+        transfer_id: wayland::TransferId(5),
+        chunk: wayland::DataToTransfer::final_chunk(b"tail".to_vec()),
+    });
     let ptr_ev = Event::PointerFrame(Vec::new());
     let ack_ev = Event::FrameAck { seq: 12 };
     let hb_ev = Event::Heartbeat { seq: 3 };
@@ -880,10 +939,13 @@ fn test_write_serialized_object_reuses_and_shrinks_aligned_vec() {
 
     // 2. Normal <= 64 KiB clipboard chunks grow to <= 256 KiB and reuse
     //    across consecutive chunks without reallocating.
-    let chunk_a = Event::Data(wayland::DataEvent::TransferData(
-        1,
-        wayland::DataToTransfer::chunk(vec![0x5A; wayland::DATA_TRANSFER_CHUNK_BYTES], false),
-    ));
+    let chunk_a = Event::Selection(wayland::SelectionMessage::Data {
+        transfer_id: wayland::TransferId(1),
+        chunk: wayland::DataToTransfer::chunk(
+            vec![0x5A; wayland::DATA_TRANSFER_CHUNK_BYTES],
+            false,
+        ),
+    });
     write_serialized_object(
         MessageType::Object,
         &chunk_a,
@@ -898,10 +960,10 @@ fn test_write_serialized_object_reuses_and_shrinks_aligned_vec() {
     assert!(chunk_cap >= wayland::DATA_TRANSFER_CHUNK_BYTES);
     assert!(chunk_cap <= MAX_RETAINED_SERIALIZE_BUF_BYTES);
 
-    let chunk_b = Event::Data(wayland::DataEvent::TransferData(
-        1,
-        wayland::DataToTransfer::final_chunk(vec![0x3C; wayland::DATA_TRANSFER_CHUNK_BYTES]),
-    ));
+    let chunk_b = Event::Selection(wayland::SelectionMessage::Data {
+        transfer_id: wayland::TransferId(1),
+        chunk: wayland::DataToTransfer::final_chunk(vec![0x3C; wayland::DATA_TRANSFER_CHUNK_BYTES]),
+    });
     write_serialized_object(
         MessageType::Object,
         &chunk_b,
@@ -916,10 +978,13 @@ fn test_write_serialized_object_reuses_and_shrinks_aligned_vec() {
 
     // 3. Oversized object (> MAX_RETAINED_SERIALIZE_BUF_BYTES) drops the
     //    oversized allocation so idle capacity returns to <= 64 KiB.
-    let oversized = Event::Data(wayland::DataEvent::TransferData(
-        2,
-        wayland::DataToTransfer::final_chunk(vec![0xA5; MAX_RETAINED_SERIALIZE_BUF_BYTES + 4096]),
-    ));
+    let oversized = Event::Selection(wayland::SelectionMessage::Data {
+        transfer_id: wayland::TransferId(2),
+        chunk: wayland::DataToTransfer::final_chunk(vec![
+            0xA5;
+            MAX_RETAINED_SERIALIZE_BUF_BYTES + 4096
+        ]),
+    });
     write_serialized_object(
         MessageType::Object,
         &oversized,
@@ -1131,14 +1196,14 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
         ) = channel::sync_channel(CHANNEL_SIZE);
 
         let hb = Event::Heartbeat { seq: 7 };
-        let bulk0 = Event::Data(wayland::DataEvent::TransferData(
-            1,
-            wayland::DataToTransfer::chunk(vec![0x11; 1024], false),
-        ));
-        let bulk1 = Event::Data(wayland::DataEvent::TransferData(
-            1,
-            wayland::DataToTransfer::final_chunk(vec![0x22; 1024]),
-        ));
+        let bulk0 = Event::Selection(wayland::SelectionMessage::Data {
+            transfer_id: wayland::TransferId(1),
+            chunk: wayland::DataToTransfer::chunk(vec![0x11; 1024], false),
+        });
+        let bulk1 = Event::Selection(wayland::SelectionMessage::Data {
+            transfer_id: wayland::TransferId(1),
+            chunk: wayland::DataToTransfer::final_chunk(vec![0x22; 1024]),
+        });
         assert!(tx.send(bulk0.priority(), SendType::Object(bulk0.clone())));
         assert!(tx.send(bulk1.priority(), SendType::Object(bulk1.clone())));
         assert!(tx.send(hb.priority(), SendType::Object(hb.clone())));
@@ -1179,15 +1244,12 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
         let mime = "x".repeat(3000);
         let burst: Vec<Request> = (0..30u32)
             .map(|i| {
-                Request::Data(wayland::DataRequest::SourceRequest(
-                    wayland::DataSourceRequest::SetSelection(
-                        wayland::DataSource::Selection,
-                        wayland::SourceMetadata {
-                            mime_types: vec![mime.clone()],
-                            dnd_actions: i,
-                        },
-                    ),
-                ))
+                Request::Selection(wayland::SelectionMessage::Offer {
+                    kind: wayland::SelectionKind::Clipboard,
+                    selection_id: wayland::SelectionId(u64::from(i) + 1),
+                    serial: Some(i),
+                    mime_types: vec![mime.clone()],
+                })
             })
             .collect();
         for req in &burst {

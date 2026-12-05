@@ -186,7 +186,43 @@ fn test_axis_scroll_from_sctk() {
 // `-Zmiri-tree-borrows`).
 #[test]
 #[cfg_attr(miri, ignore)]
-fn test_dnd_wire_roundtrip() {
+fn test_dnd_and_selection_wire_roundtrip() {
+    let selections = vec![
+        SelectionMessage::Offer {
+            kind: SelectionKind::Clipboard,
+            selection_id: SelectionId(1),
+            serial: Some(42),
+            mime_types: vec!["text/plain".to_string(), "text/html".to_string()],
+        },
+        SelectionMessage::Offer {
+            kind: SelectionKind::Primary,
+            selection_id: SelectionId(2),
+            serial: None,
+            mime_types: Vec::new(),
+        },
+        SelectionMessage::Read {
+            kind: SelectionKind::Clipboard,
+            selection_id: SelectionId(1),
+            transfer_id: TransferId(10),
+            mime_type: "text/plain".to_string(),
+        },
+        SelectionMessage::Data {
+            transfer_id: TransferId(10),
+            chunk: DataToTransfer::chunk(b"hel".to_vec(), false),
+        },
+        SelectionMessage::Data {
+            transfer_id: TransferId(10),
+            chunk: DataToTransfer::final_chunk(b"lo".to_vec()),
+        },
+        SelectionMessage::Data {
+            transfer_id: TransferId(10),
+            chunk: DataToTransfer::empty_eof(),
+        },
+    ];
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&selections).unwrap();
+    let decoded = rkyv::from_bytes::<Vec<SelectionMessage>, rkyv::rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, selections);
+
     let requests = vec![
         DataRequest::SourceRequest(DataSourceRequest::StartDrag(StartDrag {
             source_id: 7,
@@ -205,18 +241,14 @@ fn test_dnd_wire_roundtrip() {
             serial: 42,
         })),
         DataRequest::SourceRequest(DataSourceRequest::CancelDrag(7)),
-        DataRequest::SourceRequest(DataSourceRequest::SetSelection(
-            DataSource::Selection,
-            SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
-        )),
         DataRequest::DestinationRequest(DataDestinationRequest::DnDAcceptMimeType {
             offer_id: 9,
             mime_type: Some("text/plain".to_string()),
         }),
-        DataRequest::DestinationRequest(DataDestinationRequest::RequestDataTransfer {
-            target: DataTransferTarget::DnD(9),
+        DataRequest::DestinationRequest(DataDestinationRequest::DnDRequestDataTransfer {
+            offer_id: 9,
             mime_type: "text/plain".to_string(),
-            transfer_id: 11,
+            transfer_id: TransferId(11),
         }),
         DataRequest::DestinationRequest(DataDestinationRequest::DnDSetDestinationActions {
             offer_id: 9,
@@ -225,9 +257,12 @@ fn test_dnd_wire_roundtrip() {
         }),
         DataRequest::DestinationRequest(DataDestinationRequest::DnDFinish { offer_id: 9 }),
         DataRequest::DestinationRequest(DataDestinationRequest::DnDCancel { offer_id: 9 }),
-        DataRequest::TransferData(11, DataToTransfer::chunk(b"hel".to_vec(), false)),
-        DataRequest::TransferData(11, DataToTransfer::final_chunk(b"lo".to_vec())),
-        DataRequest::TransferData(11, DataToTransfer::empty_eof()),
+        DataRequest::TransferData(
+            TransferId(11),
+            DataToTransfer::chunk(b"hel".to_vec(), false),
+        ),
+        DataRequest::TransferData(TransferId(11), DataToTransfer::final_chunk(b"lo".to_vec())),
+        DataRequest::TransferData(TransferId(11), DataToTransfer::empty_eof()),
     ];
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&requests).unwrap();
     let decoded = rkyv::from_bytes::<Vec<DataRequest>, rkyv::rancor::Error>(&bytes).unwrap();
@@ -238,10 +273,10 @@ fn test_dnd_wire_roundtrip() {
             source_id: 7,
             mime_type: Some("text/plain".to_string()),
         }),
-        DataEvent::SourceEvent(DataSourceEvent::MimeTypeSendRequestedByDestination {
-            target: DataTransferTarget::DnD(7),
+        DataEvent::SourceEvent(DataSourceEvent::DnDSendRequested {
+            source_id: 7,
             mime_type: "text/plain".to_string(),
-            transfer_id: 12,
+            transfer_id: TransferId(12),
         }),
         DataEvent::SourceEvent(DataSourceEvent::DnDActionSelected {
             source_id: 7,
@@ -273,13 +308,12 @@ fn test_dnd_wire_roundtrip() {
         }),
         DataEvent::DestinationEvent(DataDestinationEvent::DnDDrop { offer_id: 9 }),
         DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id: 9 }),
-        DataEvent::DestinationEvent(DataDestinationEvent::SelectionSet(
-            DataSource::Primary,
-            SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
-        )),
-        DataEvent::TransferData(12, DataToTransfer::chunk(b"wor".to_vec(), false)),
-        DataEvent::TransferData(12, DataToTransfer::final_chunk(b"ld".to_vec())),
-        DataEvent::TransferData(12, DataToTransfer::empty_eof()),
+        DataEvent::TransferData(
+            TransferId(12),
+            DataToTransfer::chunk(b"wor".to_vec(), false),
+        ),
+        DataEvent::TransferData(TransferId(12), DataToTransfer::final_chunk(b"ld".to_vec())),
+        DataEvent::TransferData(TransferId(12), DataToTransfer::empty_eof()),
     ];
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&events).unwrap();
     let decoded = rkyv::from_bytes::<Vec<DataEvent>, rkyv::rancor::Error>(&bytes).unwrap();
@@ -358,13 +392,45 @@ fn test_keyboard_modifiers_wire_roundtrip() {
 }
 
 #[test]
-fn test_data_to_transfer_debug_redacts_by_default() {
+fn test_selection_message_debug_redacts_by_default() {
     let chunk = DataToTransfer::chunk(b"secret-clipboard".to_vec(), false);
     let formatted = format!("{chunk:?}");
     assert!(formatted.contains("<redacted>"), "{formatted}");
     assert!(formatted.contains("len: 16"), "{formatted}");
     assert!(formatted.contains("eof: false"), "{formatted}");
     assert!(!formatted.contains("115"), "{formatted}");
+
+    let msg = SelectionMessage::Data {
+        transfer_id: TransferId(7),
+        chunk,
+    };
+    let msg_formatted = format!("{msg:?}");
+    assert!(msg_formatted.contains("<redacted>"), "{msg_formatted}");
+    assert!(!msg_formatted.contains("115"), "{msg_formatted}");
+}
+
+#[test]
+fn test_selection_id_and_transfer_id_miri_wire_roundtrip() {
+    let kind = SelectionKind::Primary;
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&kind).unwrap();
+    assert_eq!(
+        rkyv::from_bytes::<SelectionKind, rkyv::rancor::Error>(&bytes).unwrap(),
+        kind
+    );
+
+    let sid = SelectionId(42);
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&sid).unwrap();
+    assert_eq!(
+        rkyv::from_bytes::<SelectionId, rkyv::rancor::Error>(&bytes).unwrap(),
+        sid
+    );
+
+    let tid = TransferId(99);
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&tid).unwrap();
+    assert_eq!(
+        rkyv::from_bytes::<TransferId, rkyv::rancor::Error>(&bytes).unwrap(),
+        tid
+    );
 }
 
 #[test]

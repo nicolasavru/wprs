@@ -40,7 +40,6 @@ use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::output::OutputManagerState;
-use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
@@ -53,6 +52,8 @@ use crate::args::VideoModeConfig;
 use crate::constants;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;
+use crate::pipe_pump::PipePump;
+use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
@@ -70,7 +71,6 @@ use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::default_worker_count;
-use crate::utils::PendingDataTransfers;
 use crate::utils::SerialMap;
 use crate::video::svt_av1::Av1Encoder;
 use crate::video::tracker::SpeshkaFrameObservation;
@@ -624,7 +624,6 @@ pub(crate) struct ClientSession {
     pub(crate) serial_map: SerialMap,
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
-    pub(crate) pending_receive_pipes: PendingDataTransfers,
     pub(crate) session_locked: bool,
 }
 
@@ -657,7 +656,6 @@ impl ClientSession {
             serial_map: SerialMap::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
-            pending_receive_pipes: PendingDataTransfers::new(),
             session_locked: false,
         }
     }
@@ -1061,9 +1059,9 @@ pub struct WprsServerState {
     pub seat_state: SeatState<Self>,
     pub output_manager_state: OutputManagerState,
     pub data_device_state: WprsDataDeviceState,
-    pub primary_selection_state: PrimarySelectionState,
     pub viewporter_state: ViewporterState,
     pub content_type_state: ContentTypeState,
+    pub(crate) pipe_pump: PipePump<Self>,
 
     pub seat: Seat<Self>,
 
@@ -1096,10 +1094,15 @@ pub struct WprsServerState {
     pub cursor_status: Option<SmithayCursorImageStatus>,
     next_cursor_seq: u64,
     pub outputs: HashMap<u32, (Output, GlobalId)>,
-    next_transfer_id: u64,
     /// Per-connection session state for the active `wprsc` peer, or `None`
     /// while detached.
     pub(crate) session: Option<ClientSession>,
+}
+
+impl PipePumpHost for WprsServerState {
+    fn pipe_pump_mut(&mut self) -> &mut PipePump<Self> {
+        &mut self.pipe_pump
+    }
 }
 
 impl Drop for WprsServerState {
@@ -1162,6 +1165,8 @@ impl WprsServerState {
         };
         let framerate_setting = FramerateSetting::fixed(initial_hz).unwrap_or_default();
 
+        let pipe_pump = PipePump::new(lh.clone());
+
         Self {
             dh: dh.clone(),
             lh,
@@ -1182,9 +1187,9 @@ impl WprsServerState {
             seat_state,
             output_manager_state: OutputManagerState::new_with_xdg_output::<Self>(&dh),
             data_device_state: WprsDataDeviceState::new(&dh),
-            primary_selection_state: PrimarySelectionState::new::<Self>(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
             content_type_state: ContentTypeState::new::<Self>(&dh),
+            pipe_pump,
             seat,
             serializer,
             compressor: Some(ShardingCompressor::new(workers, 1).unwrap()),
@@ -1200,7 +1205,6 @@ impl WprsServerState {
             cursor_status: None,
             next_cursor_seq: 1,
             outputs: HashMap::new(),
-            next_transfer_id: 1,
             session: None,
         }
     }

@@ -21,10 +21,18 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use nix::fcntl::OFlag;
 use nix::unistd;
 use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ClientPrimaryManager;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1 as client_primary_device;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1 as ClientPrimaryDevice;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1 as client_primary_offer;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1 as ClientPrimaryOffer;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1 as client_primary_source;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1 as ClientPrimarySource;
 use smithay::reexports::wayland_server::Display;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch as ClientDispatch;
@@ -63,6 +71,10 @@ use crate::serialization::wayland::DataToTransfer;
 use crate::serialization::wayland::KeyboardEvent;
 use crate::serialization::wayland::PointerEvent;
 use crate::serialization::wayland::PointerEventKind;
+use crate::serialization::wayland::SelectionId;
+use crate::serialization::wayland::SelectionKind;
+use crate::serialization::wayland::SelectionMessage;
+use crate::serialization::wayland::TransferId;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::server::smithay_handlers::ClientState;
 
@@ -95,6 +107,10 @@ enum RecordedEvent {
     DeviceDrop,
     DeviceLeave,
     DeviceSelection(bool),
+    PrimarySelection(bool),
+    PrimaryOfferMime(String),
+    PrimarySourceSend(String),
+    PrimarySourceCancelled,
 }
 
 #[derive(Default)]
@@ -102,9 +118,12 @@ struct WireClientData {
     compositor: Option<WlCompositor>,
     seat: Option<ClientWlSeat>,
     data_device_manager: Option<ClientWlDataDeviceManager>,
+    primary_manager: Option<ClientPrimaryManager>,
     events: Vec<RecordedEvent>,
     last_offer: Option<ClientWlDataOffer>,
+    last_primary_offer: Option<ClientPrimaryOffer>,
     send_fds: Vec<(String, OwnedFd)>,
+    primary_send_fds: Vec<(String, OwnedFd)>,
 }
 
 impl ClientDispatch<WlRegistry, ()> for WireClientData {
@@ -131,6 +150,9 @@ impl ClientDispatch<WlRegistry, ()> for WireClientData {
                 },
                 "wl_data_device_manager" => {
                     state.data_device_manager = Some(registry.bind(name, version.min(3), qh, ()));
+                },
+                "zwp_primary_selection_device_manager_v1" => {
+                    state.primary_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 _ => {},
             }
@@ -373,6 +395,90 @@ impl ClientDispatch<ClientWlDataDevice, ()> for WireClientData {
     }
 }
 
+impl ClientDispatch<ClientPrimaryManager, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientPrimaryManager,
+        _event: <ClientPrimaryManager as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl ClientDispatch<ClientPrimarySource, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ClientPrimarySource,
+        event: client_primary_source::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            client_primary_source::Event::Send { mime_type, fd } => {
+                state
+                    .events
+                    .push(RecordedEvent::PrimarySourceSend(mime_type.clone()));
+                state.primary_send_fds.push((mime_type, fd));
+            },
+            client_primary_source::Event::Cancelled => {
+                state.events.push(RecordedEvent::PrimarySourceCancelled);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ClientDispatch<ClientPrimaryOffer, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ClientPrimaryOffer,
+        event: client_primary_offer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let client_primary_offer::Event::Offer { mime_type } = event {
+            state
+                .events
+                .push(RecordedEvent::PrimaryOfferMime(mime_type));
+        }
+    }
+}
+
+impl ClientDispatch<ClientPrimaryDevice, ()> for WireClientData {
+    event_created_child!(WireClientData, ClientPrimaryDevice, [
+        client_primary_device::EVT_DATA_OFFER_OPCODE => (ClientPrimaryOffer, ()),
+    ]);
+
+    fn event(
+        state: &mut Self,
+        _proxy: &ClientPrimaryDevice,
+        event: client_primary_device::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            client_primary_device::Event::DataOffer { offer } => {
+                state.last_primary_offer = Some(offer);
+            },
+            client_primary_device::Event::Selection { id } => {
+                let has_offer = id.is_some();
+                if let Some(offer) = id {
+                    state.last_primary_offer = Some(offer);
+                }
+                state
+                    .events
+                    .push(RecordedEvent::PrimarySelection(has_offer));
+            },
+            _ => {},
+        }
+    }
+}
+
 struct WireClient {
     conn: Connection,
     event_queue: EventQueue<WireClientData>,
@@ -381,13 +487,14 @@ struct WireClient {
     _pointer: ClientWlPointer,
     _keyboard: ClientWlKeyboard,
     data_device: ClientWlDataDevice,
+    primary_device: ClientPrimaryDevice,
     surface: ClientWlSurface,
     surface_id: WlSurfaceId,
 }
 
 struct DndHarness {
     display: Display<WprsServerState>,
-    _event_loop: EventLoop<'static, WprsServerState>,
+    event_loop: EventLoop<'static, WprsServerState>,
     state: WprsServerState,
     rx: Option<PriorityReceiver<SendType<Request>>>,
     conn_id: Option<u64>,
@@ -413,7 +520,7 @@ impl DndHarness {
         state.seat.add_pointer();
         let mut harness = Self {
             display,
-            _event_loop: event_loop,
+            event_loop,
             state,
             rx: None,
             conn_id: None,
@@ -467,6 +574,11 @@ impl DndHarness {
                 .as_ref()
                 .unwrap()
                 .get_data_device(&seat, &qh, ());
+        let primary_device = data
+            .primary_manager
+            .as_ref()
+            .unwrap()
+            .get_device(&seat, &qh, ());
         let existing_surfaces: std::collections::HashSet<WlSurfaceId> =
             self.state.object_map.keys().copied().collect();
         let surface = data.compositor.as_ref().unwrap().create_surface(&qh, ());
@@ -495,6 +607,7 @@ impl DndHarness {
             _pointer: pointer,
             _keyboard: keyboard,
             data_device,
+            primary_device,
             surface,
             surface_id,
         }
@@ -519,6 +632,9 @@ impl DndHarness {
     }
 
     fn roundtrip(&mut self, client: &mut WireClient) {
+        self.event_loop
+            .dispatch(Some(Duration::ZERO), &mut self.state)
+            .unwrap();
         Self::roundtrip_parts(
             &mut self.display,
             &mut self.state,
@@ -527,6 +643,26 @@ impl DndHarness {
             &client.qh,
             &mut client.data,
         );
+        self.event_loop
+            .dispatch(Some(Duration::ZERO), &mut self.state)
+            .unwrap();
+    }
+
+    fn pump_until_thread_done<T>(&mut self, handle: std::thread::JoinHandle<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out pumping calloop while waiting for helper thread",
+            );
+            self.event_loop
+                .dispatch(Some(Duration::from_millis(1)), &mut self.state)
+                .unwrap();
+        }
+        self.event_loop
+            .dispatch(Some(Duration::ZERO), &mut self.state)
+            .unwrap();
+        handle.join().unwrap()
     }
 
     fn send_event(&mut self, event: Event) {
@@ -547,16 +683,20 @@ impl DndHarness {
         out
     }
 
-    fn recv_request_timeout(&self, timeout: Duration) -> Request {
-        let rx = self.rx.as_ref().expect("wprsc not connected");
+    fn recv_request_timeout(&mut self, timeout: Duration) -> Request {
+        let deadline = Instant::now() + timeout;
         loop {
-            match rx
-                .recv_timeout(timeout)
-                .expect("timed out waiting for request")
-            {
-                SendType::Object(req) => return req,
-                SendType::RawBuffer(_) | SendType::VideoFrame(_) => {},
+            if let Some(rx) = &self.rx {
+                while let Ok(msg) = rx.try_recv() {
+                    if let SendType::Object(req) = msg {
+                        return req;
+                    }
+                }
             }
+            assert!(Instant::now() < deadline, "timed out waiting for request");
+            self.event_loop
+                .dispatch(Some(Duration::from_millis(1)), &mut self.state)
+                .unwrap();
         }
     }
 }
@@ -881,15 +1021,15 @@ fn test_remote_to_remote_dnd_full_lifecycle_and_concurrent_transfer() {
     let (tid1, tid2) = match (&xfer_reqs[0], &xfer_reqs[1]) {
         (
             Request::Data(DataRequest::DestinationRequest(
-                DataDestinationRequest::RequestDataTransfer {
-                    target: DataTransferTarget::DnD(50),
+                DataDestinationRequest::DnDRequestDataTransfer {
+                    offer_id: 50,
                     mime_type: m1,
                     transfer_id: t1,
                 },
             )),
             Request::Data(DataRequest::DestinationRequest(
-                DataDestinationRequest::RequestDataTransfer {
-                    target: DataTransferTarget::DnD(50),
+                DataDestinationRequest::DnDRequestDataTransfer {
+                    offer_id: 50,
                     mime_type: m2,
                     transfer_id: t2,
                 },
@@ -920,17 +1060,17 @@ fn test_remote_to_remote_dnd_full_lifecycle_and_concurrent_transfer() {
 
     // 8. Concurrent multi-MIME send from source client.
     h.send_event(Event::Data(DataEvent::SourceEvent(
-        DataSourceEvent::MimeTypeSendRequestedByDestination {
-            target: DataTransferTarget::DnD(source_id),
+        DataSourceEvent::DnDSendRequested {
+            source_id,
             mime_type: "text/plain".to_string(),
-            transfer_id: 701,
+            transfer_id: TransferId(701),
         },
     )));
     h.send_event(Event::Data(DataEvent::SourceEvent(
-        DataSourceEvent::MimeTypeSendRequestedByDestination {
-            target: DataTransferTarget::DnD(source_id),
+        DataSourceEvent::DnDSendRequested {
+            source_id,
             mime_type: "text/uri-list".to_string(),
-            transfer_id: 702,
+            transfer_id: TransferId(702),
         },
     )));
     h.roundtrip(&mut src_client);
@@ -953,8 +1093,8 @@ fn test_remote_to_remote_dnd_full_lifecycle_and_concurrent_transfer() {
             other => panic!("expected TransferData, got {other:?}"),
         }
     }
-    assert_eq!(got.get(&701).unwrap(), b"src-plain");
-    assert_eq!(got.get(&702).unwrap(), b"file:///src");
+    assert_eq!(got.get(&TransferId(701)).unwrap(), b"src-plain");
+    assert_eq!(got.get(&TransferId(702)).unwrap(), b"file:///src");
 
     // 9. Destination finishes -> host replies DnDFinished -> source gets
     // ONLY dnd_finished (no spurious cancelled!).
@@ -1298,16 +1438,16 @@ fn test_start_drag_rejection_source_destroy_and_reconnect_cleanup() {
     // 3. Stale send request for cancelled source immediately replies with
     // empty TransferData so wprsc closes the host write pipe.
     h.send_event(Event::Data(DataEvent::SourceEvent(
-        DataSourceEvent::MimeTypeSendRequestedByDestination {
-            target: DataTransferTarget::DnD(source_id),
+        DataSourceEvent::DnDSendRequested {
+            source_id,
             mime_type: "text/plain".to_string(),
-            transfer_id: 88,
+            transfer_id: TransferId(88),
         },
     )));
     assert_eq!(
         h.drain_requests(),
         vec![Request::Data(DataRequest::TransferData(
-            88,
+            TransferId(88),
             DataToTransfer::empty_eof(),
         ))]
     );
@@ -1487,22 +1627,35 @@ fn test_clipboard_selection_and_concurrent_receive() {
     let surface_id = client.surface_id;
     h.drain_requests();
 
-    // Give client keyboard focus so it receives clipboard offers.
+    // Give client keyboard focus and a button press so we also verify mapped
+    // host serial forwarding on `wl_data_device.set_selection`.
     h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
         serial: 1,
         surface_id,
         keycodes: Vec::new(),
         keysyms: Vec::new(),
     }));
-    h.send_event(Event::Data(DataEvent::DestinationEvent(
-        DataDestinationEvent::SelectionSet(
-            DataSource::Selection,
-            SourceMetadata::from_mime_types(vec![
-                "text/plain".to_string(),
-                "text/html".to_string(),
-            ]),
-        ),
-    )));
+    h.send_event(Event::PointerFrame(vec![
+        PointerEvent {
+            surface_id,
+            position: (5.0, 5.0).into(),
+            kind: PointerEventKind::Enter { serial: 40 },
+        },
+        PointerEvent {
+            surface_id,
+            position: (5.0, 5.0).into(),
+            kind: PointerEventKind::Press {
+                button: 0x110,
+                serial: 41,
+            },
+        },
+    ]));
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Clipboard,
+        selection_id: SelectionId(10),
+        serial: None,
+        mime_types: vec!["text/plain".to_string(), "text/html".to_string()],
+    }));
     h.roundtrip(&mut client);
     assert!(
         client
@@ -1510,6 +1663,19 @@ fn test_clipboard_selection_and_concurrent_receive() {
             .events
             .contains(&RecordedEvent::DeviceSelection(true))
     );
+    let press_serial = client
+        .data
+        .events
+        .iter()
+        .find_map(|e| match *e {
+            RecordedEvent::PointerButton {
+                serial,
+                pressed: true,
+                ..
+            } => Some(serial),
+            _ => None,
+        })
+        .unwrap();
     let offer = client.data.last_offer.clone().unwrap();
 
     let (r1, w1) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
@@ -1523,31 +1689,29 @@ fn test_clipboard_selection_and_concurrent_receive() {
     assert_eq!(reqs.len(), 2);
     let (tid1, tid2) = match (&reqs[0], &reqs[1]) {
         (
-            Request::Data(DataRequest::DestinationRequest(
-                DataDestinationRequest::RequestDataTransfer {
-                    target: DataTransferTarget::Selection,
-                    transfer_id: t1,
-                    ..
-                },
-            )),
-            Request::Data(DataRequest::DestinationRequest(
-                DataDestinationRequest::RequestDataTransfer {
-                    target: DataTransferTarget::Selection,
-                    transfer_id: t2,
-                    ..
-                },
-            )),
+            Request::Selection(SelectionMessage::Read {
+                kind: SelectionKind::Clipboard,
+                selection_id: SelectionId(10),
+                transfer_id: t1,
+                ..
+            }),
+            Request::Selection(SelectionMessage::Read {
+                kind: SelectionKind::Clipboard,
+                selection_id: SelectionId(10),
+                transfer_id: t2,
+                ..
+            }),
         ) => (*t1, *t2),
         other => panic!("unexpected requests: {other:?}"),
     };
-    h.send_event(Event::Data(DataEvent::TransferData(
-        tid1,
-        DataToTransfer::final_chunk(b"plain-clip".to_vec()),
-    )));
-    h.send_event(Event::Data(DataEvent::TransferData(
-        tid2,
-        DataToTransfer::final_chunk(b"<b>html</b>".to_vec()),
-    )));
+    h.send_event(Event::Selection(SelectionMessage::Data {
+        transfer_id: tid1,
+        chunk: DataToTransfer::final_chunk(b"plain-clip".to_vec()),
+    }));
+    h.send_event(Event::Selection(SelectionMessage::Data {
+        transfer_id: tid2,
+        chunk: DataToTransfer::final_chunk(b"<b>html</b>".to_vec()),
+    }));
     let mut buf1 = Vec::new();
     let mut buf2 = Vec::new();
     File::from(r1).read_to_end(&mut buf1).unwrap();
@@ -1555,7 +1719,9 @@ fn test_clipboard_selection_and_concurrent_receive() {
     assert_eq!(buf1, b"plain-clip");
     assert_eq!(buf2, b"<b>html</b>");
 
-    // Client sets selection -> forwarded to host, and host can read from it.
+    // Client sets selection -> forwarded with mapped host serial `Some(41)`,
+    // and host can read from the active `selection_id` while stale IDs get
+    // immediate `empty_eof`.
     let source = client
         .data
         .data_device_manager
@@ -1563,25 +1729,49 @@ fn test_clipboard_selection_and_concurrent_receive() {
         .unwrap()
         .create_data_source(&client.qh, ());
     source.offer("text/plain".to_string());
-    client.data_device.set_selection(Some(&source), 1);
+    client
+        .data_device
+        .set_selection(Some(&source), press_serial);
     h.roundtrip(&mut client);
+    let client_sel_id = match h.drain_requests().as_slice() {
+        [
+            Request::Selection(SelectionMessage::Offer {
+                kind: SelectionKind::Clipboard,
+                selection_id,
+                serial,
+                mime_types,
+            }),
+        ] => {
+            assert_eq!(*serial, Some(41));
+            assert_eq!(mime_types, &vec!["text/plain".to_string()]);
+            *selection_id
+        },
+        other => panic!("expected clipboard Offer, got {other:?}"),
+    };
+
+    // Stale selection_id read replies immediately with empty EOF without
+    // touching the client's source.
+    h.send_event(Event::Selection(SelectionMessage::Read {
+        kind: SelectionKind::Clipboard,
+        selection_id: SelectionId(client_sel_id.0 + 99),
+        transfer_id: TransferId(899),
+        mime_type: "text/plain".to_string(),
+    }));
     assert_eq!(
         h.drain_requests(),
-        vec![Request::Data(DataRequest::SourceRequest(
-            DataSourceRequest::SetSelection(
-                DataSource::Selection,
-                SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
-            ),
-        ))]
+        vec![Request::Selection(SelectionMessage::Data {
+            transfer_id: TransferId(899),
+            chunk: DataToTransfer::empty_eof(),
+        })]
     );
+    assert!(client.data.send_fds.is_empty());
 
-    h.send_event(Event::Data(DataEvent::SourceEvent(
-        DataSourceEvent::MimeTypeSendRequestedByDestination {
-            target: DataTransferTarget::Selection,
-            mime_type: "text/plain".to_string(),
-            transfer_id: 900,
-        },
-    )));
+    h.send_event(Event::Selection(SelectionMessage::Read {
+        kind: SelectionKind::Clipboard,
+        selection_id: client_sel_id,
+        transfer_id: TransferId(900),
+        mime_type: "text/plain".to_string(),
+    }));
     h.roundtrip(&mut client);
     assert_eq!(client.data.send_fds.len(), 1);
     let (mime, fd) = client.data.send_fds.pop().unwrap();
@@ -1589,11 +1779,155 @@ fn test_clipboard_selection_and_concurrent_receive() {
     File::from(fd).write_all(b"from-client").unwrap();
     assert_eq!(
         h.recv_request_timeout(Duration::from_secs(2)),
-        Request::Data(DataRequest::TransferData(
-            900,
-            DataToTransfer::final_chunk(b"from-client".to_vec()),
-        ))
+        Request::Selection(SelectionMessage::Data {
+            transfer_id: TransferId(900),
+            chunk: DataToTransfer::final_chunk(b"from-client".to_vec()),
+        })
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::verbose_file_reads)]
+fn test_wprsd_primary_selection_bidirectional_and_mapped_serial() {
+    let mut h = DndHarness::new(true);
+    let mut client = h.add_client();
+    let surface_id = client.surface_id;
+    h.drain_requests();
+
+    h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
+        serial: 1,
+        surface_id,
+        keycodes: Vec::new(),
+        keysyms: Vec::new(),
+    }));
+    h.send_event(Event::PointerFrame(vec![
+        PointerEvent {
+            surface_id,
+            position: (12.0, 14.0).into(),
+            kind: PointerEventKind::Enter { serial: 70 },
+        },
+        PointerEvent {
+            surface_id,
+            position: (12.0, 14.0).into(),
+            kind: PointerEventKind::Press {
+                button: 0x110,
+                serial: 71,
+            },
+        },
+    ]));
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Primary,
+        selection_id: SelectionId(5),
+        serial: None,
+        mime_types: vec!["text/plain;charset=utf-8".to_string()],
+    }));
+    h.roundtrip(&mut client);
+    assert!(
+        client
+            .data
+            .events
+            .contains(&RecordedEvent::PrimarySelection(true))
+    );
+    let press_serial = client
+        .data
+        .events
+        .iter()
+        .find_map(|e| match *e {
+            RecordedEvent::PointerButton {
+                serial,
+                pressed: true,
+                ..
+            } => Some(serial),
+            _ => None,
+        })
+        .unwrap();
+
+    // Remote client reads host primary selection.
+    let offer = client.data.last_primary_offer.clone().unwrap();
+    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    offer.receive("text/plain;charset=utf-8".to_string(), w_fd.as_fd());
+    drop(w_fd);
+    h.roundtrip(&mut client);
+    let tid = match h.drain_requests().as_slice() {
+        [
+            Request::Selection(SelectionMessage::Read {
+                kind: SelectionKind::Primary,
+                selection_id: SelectionId(5),
+                transfer_id,
+                mime_type,
+            }),
+        ] => {
+            assert_eq!(mime_type, "text/plain;charset=utf-8");
+            *transfer_id
+        },
+        other => panic!("expected primary Read, got {other:?}"),
+    };
+    h.send_event(Event::Selection(SelectionMessage::Data {
+        transfer_id: tid,
+        chunk: DataToTransfer::final_chunk(b"host-primary".to_vec()),
+    }));
+    let mut got = Vec::new();
+    File::from(r_fd).read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"host-primary");
+
+    // Remote client sets primary selection -> mapped host serial 71 forwarded.
+    let source = client
+        .data
+        .primary_manager
+        .as_ref()
+        .unwrap()
+        .create_source(&client.qh, ());
+    source.offer("text/plain;charset=utf-8".to_string());
+    client
+        .primary_device
+        .set_selection(Some(&source), press_serial);
+    h.roundtrip(&mut client);
+    let client_sel_id = match h.drain_requests().as_slice() {
+        [
+            Request::Selection(SelectionMessage::Offer {
+                kind: SelectionKind::Primary,
+                selection_id,
+                serial,
+                mime_types,
+            }),
+        ] => {
+            assert_eq!(*serial, Some(71));
+            assert_eq!(mime_types, &vec!["text/plain;charset=utf-8".to_string()]);
+            *selection_id
+        },
+        other => panic!("expected primary Offer, got {other:?}"),
+    };
+
+    h.send_event(Event::Selection(SelectionMessage::Read {
+        kind: SelectionKind::Primary,
+        selection_id: client_sel_id,
+        transfer_id: TransferId(501),
+        mime_type: "text/plain;charset=utf-8".to_string(),
+    }));
+    h.roundtrip(&mut client);
+    let (mime, send_fd) = client.data.primary_send_fds.pop().unwrap();
+    assert_eq!(mime, "text/plain;charset=utf-8");
+    File::from(send_fd).write_all(b"client-primary").unwrap();
+    assert_eq!(
+        h.recv_request_timeout(Duration::from_secs(2)),
+        Request::Selection(SelectionMessage::Data {
+            transfer_id: TransferId(501),
+            chunk: DataToTransfer::final_chunk(b"client-primary".to_vec()),
+        })
+    );
+
+    // Destroying the active primary source emits an empty clear Offer.
+    source.destroy();
+    h.roundtrip(&mut client);
+    assert!(matches!(
+        h.drain_requests().as_slice(),
+        [Request::Selection(SelectionMessage::Offer {
+            kind: SelectionKind::Primary,
+            mime_types,
+            ..
+        })] if mime_types.is_empty()
+    ));
 }
 
 #[test]
@@ -1614,14 +1948,14 @@ fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
     h.roundtrip(&mut client);
     h.drain_requests();
 
-    // 1. Receive side (`DataEvent::TransferData` -> remote client pipe):
+    // 1. Receive side (`SelectionMessage::Data` -> remote client pipe):
     // empty, small, exact 64 KiB, 256 KiB + 11 B, and 1 MiB.
-    h.send_event(Event::Data(DataEvent::DestinationEvent(
-        DataDestinationEvent::SelectionSet(
-            DataSource::Selection,
-            SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
-        ),
-    )));
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Clipboard,
+        selection_id: SelectionId(20),
+        serial: None,
+        mime_types: vec!["text/plain".to_string()],
+    }));
     h.roundtrip(&mut client);
     let offer = client.data.last_offer.clone().unwrap();
 
@@ -1642,12 +1976,8 @@ fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
         drop(w_fd);
         h.roundtrip(&mut client);
         let tid = match h.drain_requests().as_slice() {
-            [
-                Request::Data(DataRequest::DestinationRequest(
-                    DataDestinationRequest::RequestDataTransfer { transfer_id, .. },
-                )),
-            ] => *transfer_id,
-            other => panic!("expected RequestDataTransfer, got {other:?}"),
+            [Request::Selection(SelectionMessage::Read { transfer_id, .. })] => *transfer_id,
+            other => panic!("expected SelectionMessage::Read, got {other:?}"),
         };
 
         let reader_thread = std::thread::spawn(move || {
@@ -1656,55 +1986,53 @@ fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
             got
         });
         if expected.is_empty() {
-            h.send_event(Event::Data(DataEvent::TransferData(
-                tid,
-                DataToTransfer::empty_eof(),
-            )));
+            h.send_event(Event::Selection(SelectionMessage::Data {
+                transfer_id: tid,
+                chunk: DataToTransfer::empty_eof(),
+            }));
         } else {
             for slice in expected.chunks(chunk_sz) {
-                h.send_event(Event::Data(DataEvent::TransferData(
-                    tid,
-                    DataToTransfer::chunk(slice.to_vec(), false),
-                )));
+                h.send_event(Event::Selection(SelectionMessage::Data {
+                    transfer_id: tid,
+                    chunk: DataToTransfer::chunk(slice.to_vec(), false),
+                }));
+                h.event_loop
+                    .dispatch(Some(Duration::ZERO), &mut h.state)
+                    .unwrap();
             }
-            h.send_event(Event::Data(DataEvent::TransferData(
-                tid,
-                DataToTransfer::empty_eof(),
-            )));
+            h.send_event(Event::Selection(SelectionMessage::Data {
+                transfer_id: tid,
+                chunk: DataToTransfer::empty_eof(),
+            }));
         }
-        assert_eq!(reader_thread.join().unwrap(), expected);
-        assert!(h.state.session_ref().pending_receive_pipes.is_empty());
+        assert_eq!(h.pump_until_thread_done(reader_thread), expected);
+        assert!(h.state.pipe_pump.is_empty());
     }
 
     // BrokenPipe: remote client drops its read end early; remaining chunks
-    // are discarded cleanly and EOF clears `pending_receive_pipes`.
+    // are discarded cleanly and `pipe_pump` clears immediately.
     let (r_bp, w_bp) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
     offer.receive("text/plain".to_string(), w_bp.as_fd());
     drop(w_bp);
     drop(r_bp);
     h.roundtrip(&mut client);
     let bp_tid = match h.drain_requests().as_slice() {
-        [
-            Request::Data(DataRequest::DestinationRequest(
-                DataDestinationRequest::RequestDataTransfer { transfer_id, .. },
-            )),
-        ] => *transfer_id,
-        other => panic!("expected RequestDataTransfer, got {other:?}"),
+        [Request::Selection(SelectionMessage::Read { transfer_id, .. })] => *transfer_id,
+        other => panic!("expected SelectionMessage::Read, got {other:?}"),
     };
-    h.send_event(Event::Data(DataEvent::TransferData(
-        bp_tid,
-        DataToTransfer::chunk(vec![0xAA; chunk_sz], false),
-    )));
-    std::thread::sleep(Duration::from_millis(10));
-    h.send_event(Event::Data(DataEvent::TransferData(
-        bp_tid,
-        DataToTransfer::chunk(vec![0xBB; chunk_sz], false),
-    )));
-    h.send_event(Event::Data(DataEvent::TransferData(
-        bp_tid,
-        DataToTransfer::empty_eof(),
-    )));
-    assert!(h.state.session_ref().pending_receive_pipes.is_empty());
+    h.send_event(Event::Selection(SelectionMessage::Data {
+        transfer_id: bp_tid,
+        chunk: DataToTransfer::chunk(vec![0xAA; chunk_sz], false),
+    }));
+    h.send_event(Event::Selection(SelectionMessage::Data {
+        transfer_id: bp_tid,
+        chunk: DataToTransfer::chunk(vec![0xBB; chunk_sz], false),
+    }));
+    h.send_event(Event::Selection(SelectionMessage::Data {
+        transfer_id: bp_tid,
+        chunk: DataToTransfer::empty_eof(),
+    }));
+    assert!(h.state.pipe_pump.is_empty());
 
     // Disconnect mid-stream closes pending streaming pipe so remote client
     // gets EOF instead of hanging.
@@ -1713,26 +2041,22 @@ fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
     drop(w_disc);
     h.roundtrip(&mut client);
     let disc_tid = match h.drain_requests().as_slice() {
-        [
-            Request::Data(DataRequest::DestinationRequest(
-                DataDestinationRequest::RequestDataTransfer { transfer_id, .. },
-            )),
-        ] => *transfer_id,
-        other => panic!("expected RequestDataTransfer, got {other:?}"),
+        [Request::Selection(SelectionMessage::Read { transfer_id, .. })] => *transfer_id,
+        other => panic!("expected SelectionMessage::Read, got {other:?}"),
     };
-    h.send_event(Event::Data(DataEvent::TransferData(
-        disc_tid,
-        DataToTransfer::chunk(b"partial-before-disc".to_vec(), false),
-    )));
+    h.send_event(Event::Selection(SelectionMessage::Data {
+        transfer_id: disc_tid,
+        chunk: DataToTransfer::chunk(b"partial-before-disc".to_vec(), false),
+    }));
     h.connect_wprsc();
     h.drain_requests();
     let mut got_disc = Vec::new();
     File::from(r_disc).read_to_end(&mut got_disc).unwrap();
     assert_eq!(got_disc, b"partial-before-disc");
-    assert!(h.state.session_ref().pending_receive_pipes.is_empty());
+    assert!(h.state.pipe_pump.is_empty());
 
-    // 2. Send side (`MimeTypeSendRequestedByDestination` -> remote client
-    // writes pipe -> wprsd streams `<= 64 KiB` `DataRequest::TransferData`):
+    // 2. Send side (`SelectionMessage::Read` -> remote client writes pipe ->
+    // wprsd streams `<= 64 KiB` `SelectionMessage::Data` via non-blocking calloop):
     h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
         serial: 2,
         surface_id: client.surface_id,
@@ -1750,14 +2074,17 @@ fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
     source.offer("text/plain".to_string());
     client.data_device.set_selection(Some(&source), 1);
     h.roundtrip(&mut client);
-    h.drain_requests();
+    let client_sel_id = match h.drain_requests().as_slice() {
+        [Request::Selection(SelectionMessage::Offer { selection_id, .. })] => *selection_id,
+        other => panic!("expected Offer, got {other:?}"),
+    };
 
-    let send_cases: Vec<(u64, Vec<u8>, usize)> = vec![
-        (910, Vec::new(), 1),
-        (911, b"short".to_vec(), 1),
-        (912, vec![0x55u8; chunk_sz], 2),
+    let send_cases: Vec<(TransferId, Vec<u8>, usize)> = vec![
+        (TransferId(910), Vec::new(), 1),
+        (TransferId(911), b"short".to_vec(), 1),
+        (TransferId(912), vec![0x55u8; chunk_sz], 2),
         (
-            913,
+            TransferId(913),
             (0..(4 * chunk_sz + 7))
                 .map(|i| (i.wrapping_mul(37) % 256) as u8)
                 .collect(),
@@ -1765,13 +2092,12 @@ fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
         ),
     ];
     for (tid, payload, expected_chunks) in send_cases {
-        h.send_event(Event::Data(DataEvent::SourceEvent(
-            DataSourceEvent::MimeTypeSendRequestedByDestination {
-                target: DataTransferTarget::Selection,
-                mime_type: "text/plain".to_string(),
-                transfer_id: tid,
-            },
-        )));
+        h.send_event(Event::Selection(SelectionMessage::Read {
+            kind: SelectionKind::Clipboard,
+            selection_id: client_sel_id,
+            transfer_id: tid,
+            mime_type: "text/plain".to_string(),
+        }));
         h.roundtrip(&mut client);
         let (_, fd) = client.data.send_fds.pop().unwrap();
         let payload_clone = payload.clone();
@@ -1783,7 +2109,10 @@ fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
         let mut seen = 0usize;
         loop {
             match h.recv_request_timeout(Duration::from_secs(2)) {
-                Request::Data(DataRequest::TransferData(got_tid, chunk)) => {
+                Request::Selection(SelectionMessage::Data {
+                    transfer_id: got_tid,
+                    chunk,
+                }) => {
                     assert_eq!(got_tid, tid);
                     assert!(chunk.data.len() <= chunk_sz);
                     seen += 1;
@@ -1792,46 +2121,42 @@ fn test_wprsd_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
                         break;
                     }
                 },
-                other => panic!("expected TransferData, got {other:?}"),
+                other => panic!("expected SelectionMessage::Data, got {other:?}"),
             }
         }
         writer_thread.join().unwrap();
         assert_eq!(seen, expected_chunks);
         assert_eq!(reassembled, payload);
+        assert!(h.state.pipe_pump.is_empty());
     }
 
-    // Reconnect while an old-session reader thread is still reading must
-    // drop the pipe and NEVER leak old chunks into the new session!
-    h.send_event(Event::Data(DataEvent::SourceEvent(
-        DataSourceEvent::MimeTypeSendRequestedByDestination {
-            target: DataTransferTarget::Selection,
-            mime_type: "text/plain".to_string(),
-            transfer_id: 999,
-        },
-    )));
+    // Reconnect while an old-session reader is active must cancel and drop the
+    // read pipe immediately and NEVER leak old chunks into the new session.
+    h.send_event(Event::Selection(SelectionMessage::Read {
+        kind: SelectionKind::Clipboard,
+        selection_id: client_sel_id,
+        transfer_id: TransferId(999),
+        mime_type: "text/plain".to_string(),
+    }));
     h.roundtrip(&mut client);
     let (_, fd) = client.data.send_fds.pop().unwrap();
     h.connect_wprsc();
     h.drain_requests();
+    assert!(h.state.pipe_pump.is_empty());
     let mut src_file = File::from(fd);
     let big = vec![0x99u8; 4 * chunk_sz];
-    let mut hit_err = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        if src_file.write_all(&big).is_err() {
-            hit_err = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
     assert!(
-        hit_err,
-        "reconnecting must stop old-session clipboard reader thread"
+        src_file.write_all(&big).is_err(),
+        "reconnecting must immediately close old-session selection read pipe"
     );
     assert!(
-        h.drain_requests()
-            .into_iter()
-            .all(|r| !matches!(r, Request::Data(DataRequest::TransferData(999, _)))),
+        h.drain_requests().into_iter().all(|r| !matches!(
+            r,
+            Request::Selection(SelectionMessage::Data {
+                transfer_id: TransferId(999),
+                ..
+            })
+        )),
         "old-session clipboard chunks must not leak into new connection"
     );
 }
@@ -1842,7 +2167,7 @@ fn test_wprsd_session_locked_clears_host_clipboard_without_clobbering_client_cli
     let mut h = DndHarness::new(true);
     let mut client = h.add_client();
 
-    // Focus client so it receives clipboard selection offers.
+    // Focus client so it receives clipboard and primary selection offers.
     h.send_event(Event::KeyboardEvent(KeyboardEvent::Enter {
         serial: 1,
         surface_id: client.surface_id,
@@ -1852,23 +2177,31 @@ fn test_wprsd_session_locked_clears_host_clipboard_without_clobbering_client_cli
     h.roundtrip(&mut client);
     h.drain_requests();
 
-    // 1. Host clipboard active -> `SessionLocked(true)` clears it and drops
-    //    any pending receive pipes.
-    h.send_event(Event::Data(DataEvent::DestinationEvent(
-        DataDestinationEvent::SelectionSet(
-            DataSource::Selection,
-            SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
-        ),
-    )));
+    // 1. Host clipboard & primary active -> `SessionLocked(true)` clears both
+    //    and cancels any active pipes.
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Clipboard,
+        selection_id: SelectionId(30),
+        serial: None,
+        mime_types: vec!["text/plain".to_string()],
+    }));
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Primary,
+        selection_id: SelectionId(31),
+        serial: None,
+        mime_types: vec!["text/plain".to_string()],
+    }));
     h.roundtrip(&mut client);
     assert!(client.data.last_offer.is_some());
+    assert!(client.data.last_primary_offer.is_some());
 
     let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
-    h.state.session_mut().pending_receive_pipes.insert(42, w_fd);
+    h.state.pipe_pump.start_write(TransferId(42), w_fd);
+    assert!(!h.state.pipe_pump.is_empty());
 
     h.send_event(Event::SessionLocked(true));
     h.roundtrip(&mut client);
-    assert!(h.state.session_ref().pending_receive_pipes.is_empty());
+    assert!(h.state.pipe_pump.is_empty());
     let mut got = Vec::new();
     assert_eq!(File::from(r_fd).read_to_end(&mut got).unwrap(), 0);
     assert!(
@@ -1878,26 +2211,33 @@ fn test_wprsd_session_locked_clears_host_clipboard_without_clobbering_client_cli
             .contains(&RecordedEvent::DeviceSelection(false)),
         "Host clipboard offer must be cleared on SessionLocked(true).",
     );
+    assert!(
+        client
+            .data
+            .events
+            .contains(&RecordedEvent::PrimarySelection(false)),
+        "Host primary offer must be cleared on SessionLocked(true).",
+    );
     client.data.events.clear();
 
-    // SelectionSet arriving while locked is ignored as defense-in-depth.
-    h.send_event(Event::Data(DataEvent::DestinationEvent(
-        DataDestinationEvent::SelectionSet(
-            DataSource::Selection,
-            SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
-        ),
-    )));
+    // Offer arriving while locked is ignored as defense-in-depth.
+    h.send_event(Event::Selection(SelectionMessage::Offer {
+        kind: SelectionKind::Clipboard,
+        selection_id: SelectionId(32),
+        serial: None,
+        mime_types: vec!["text/plain".to_string()],
+    }));
     h.roundtrip(&mut client);
     assert!(
         !client
             .data
             .events
             .contains(&RecordedEvent::DeviceSelection(true)),
-        "SelectionSet arriving while locked must not advertise a host offer.",
+        "Selection Offer arriving while locked must not advertise a host offer.",
     );
 
-    // 2. Unlock, let the remote client own the clipboard, then lock again:
-    //    the client-owned clipboard must NOT be clobbered or cancelled.
+    // 2. Unlock, let the remote client own both clipboard and primary, then
+    //    lock again: client-owned selections must NOT be clobbered or cancelled.
     h.send_event(Event::SessionLocked(false));
     h.roundtrip(&mut client);
 
@@ -1909,6 +2249,16 @@ fn test_wprsd_session_locked_clears_host_clipboard_without_clobbering_client_cli
         .create_data_source(&client.qh, ());
     source.offer("text/plain".to_string());
     client.data_device.set_selection(Some(&source), 1);
+    let primary_source = client
+        .data
+        .primary_manager
+        .as_ref()
+        .unwrap()
+        .create_source(&client.qh, ());
+    primary_source.offer("text/plain".to_string());
+    client
+        .primary_device
+        .set_selection(Some(&primary_source), 1);
     h.roundtrip(&mut client);
     client.data.events.clear();
 
@@ -1922,7 +2272,21 @@ fn test_wprsd_session_locked_clears_host_clipboard_without_clobbering_client_cli
         !client
             .data
             .events
+            .contains(&RecordedEvent::PrimarySourceCancelled),
+        "SessionLocked(true) must not cancel a remote-app-owned primary selection.",
+    );
+    assert!(
+        !client
+            .data
+            .events
             .contains(&RecordedEvent::DeviceSelection(false)),
         "Remote-app-owned clipboard offer must remain intact on SessionLocked(true).",
+    );
+    assert!(
+        !client
+            .data
+            .events
+            .contains(&RecordedEvent::PrimarySelection(false)),
+        "Remote-app-owned primary offer must remain intact on SessionLocked(true).",
     );
 }

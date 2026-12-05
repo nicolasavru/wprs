@@ -17,18 +17,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::fs::File;
 use std::io;
-use std::io::Write;
-use std::mem;
-use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
 use std::panic;
 use std::path::Path;
 use std::process;
 use std::sync::Mutex;
-use std::thread;
 use std::thread::ScopedJoinHandle;
 
-use crossbeam_channel::Sender;
 use nix::sys::stat;
 use nix::sys::stat::Mode;
 use smithay::utils::SERIAL_COUNTER;
@@ -38,8 +33,6 @@ use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::prelude::*;
 
 use crate::prelude::*;
-use crate::serialization::wayland::DATA_TRANSFER_CHUNK_BYTES;
-use crate::serialization::wayland::DataToTransfer;
 
 pub fn configure_tracing<P: AsRef<Path>>(
     stderr_log_level: Level,
@@ -155,175 +148,6 @@ pub fn bind_user_socket<P: AsRef<Path>>(sock_path: P) -> Result<UnixListener> {
     stat::umask(old_umask);
 
     Ok(listener)
-}
-
-/// Reads `reader` in chunks of at most `DATA_TRANSFER_CHUNK_BYTES` and invokes
-/// `send_chunk` for each chunk.
-///
-/// Small transfers (`<= DATA_TRANSFER_CHUNK_BYTES`) emit a single chunk with
-/// `eof: true`. Exact multiples of `DATA_TRANSFER_CHUNK_BYTES` emit a trailing
-/// empty chunk with `eof: true`. If `send_chunk` returns `false` (for example,
-/// the session disconnected), reading stops immediately.
-pub fn stream_read_pipe_chunks<R, F>(mut reader: R, mut send_chunk: F)
-where
-    R: io::Read,
-    F: FnMut(DataToTransfer) -> bool,
-{
-    let mut buf = vec![0u8; DATA_TRANSFER_CHUNK_BYTES];
-    let mut filled = 0usize;
-
-    loop {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => {
-                let data = if filled == 0 {
-                    Vec::new()
-                } else {
-                    buf[..filled].to_vec()
-                };
-                _ = send_chunk(DataToTransfer::final_chunk(data));
-                return;
-            },
-            Ok(n) => {
-                filled += n;
-                if filled == DATA_TRANSFER_CHUNK_BYTES {
-                    let chunk = mem::replace(&mut buf, vec![0u8; DATA_TRANSFER_CHUNK_BYTES]);
-                    filled = 0;
-                    if !send_chunk(DataToTransfer::chunk(chunk, false)) {
-                        return;
-                    }
-                }
-            },
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                warn!("error reading data transfer pipe: {err}");
-                let data = if filled == 0 {
-                    Vec::new()
-                } else {
-                    buf[..filled].to_vec()
-                };
-                _ = send_chunk(DataToTransfer::final_chunk(data));
-                return;
-            },
-        }
-    }
-}
-
-fn write_transfer_chunk(file: &mut File, data: &[u8]) -> bool {
-    match file.write_all(data) {
-        Ok(()) => true,
-        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
-            debug!("data transfer destination closed pipe early (BrokenPipe)");
-            false
-        },
-        Err(err) => {
-            warn!("error writing data transfer pipe: {err}");
-            false
-        },
-    }
-}
-
-enum PendingPipeTransfer {
-    Idle(OwnedFd),
-    Streaming(Sender<Vec<u8>>),
-    Closed,
-}
-
-/// Tracks inbound chunked clipboard/DnD transfers keyed by `transfer_id` and
-/// streams chunks into each destination pipe in strict arrival order without
-/// blocking the Wayland event loop.
-#[derive(Default)]
-pub struct PendingDataTransfers {
-    transfers: HashMap<u64, PendingPipeTransfer>,
-}
-
-impl PendingDataTransfers {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn insert(&mut self, transfer_id: u64, fd: OwnedFd) {
-        self.transfers
-            .insert(transfer_id, PendingPipeTransfer::Idle(fd));
-    }
-
-    pub fn clear(&mut self) {
-        self.transfers.clear();
-    }
-
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.transfers.is_empty()
-    }
-
-    pub fn handle_chunk(&mut self, transfer_id: u64, transfer: DataToTransfer) -> Result<()> {
-        let entry = self
-            .transfers
-            .remove(&transfer_id)
-            .with_context(loc!(), || format!("unknown data transfer id {transfer_id}"))?;
-
-        match entry {
-            PendingPipeTransfer::Idle(fd) => {
-                if transfer.eof {
-                    if !transfer.data.is_empty() {
-                        let mut f = File::from(fd);
-                        let data = transfer.data;
-                        thread::spawn(move || {
-                            write_transfer_chunk(&mut f, &data);
-                        });
-                    }
-                    return Ok(());
-                }
-
-                if transfer.data.is_empty() {
-                    self.transfers
-                        .insert(transfer_id, PendingPipeTransfer::Idle(fd));
-                    return Ok(());
-                }
-
-                let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
-                _ = tx.send(transfer.data);
-                let mut f = File::from(fd);
-                thread::spawn(move || {
-                    while let Ok(chunk) = rx.recv() {
-                        if !write_transfer_chunk(&mut f, &chunk) {
-                            break;
-                        }
-                    }
-                });
-                self.transfers
-                    .insert(transfer_id, PendingPipeTransfer::Streaming(tx));
-            },
-            PendingPipeTransfer::Streaming(tx) => {
-                if transfer.eof {
-                    if !transfer.data.is_empty() {
-                        _ = tx.send(transfer.data);
-                    }
-                    // Dropping `tx` signals EOF to the writer thread once all
-                    // previously queued chunks have been written.
-                    return Ok(());
-                }
-
-                if !transfer.data.is_empty() && tx.send(transfer.data).is_err() {
-                    debug!(
-                        "data transfer {transfer_id} pipe closed early; discarding remaining chunks"
-                    );
-                    self.transfers
-                        .insert(transfer_id, PendingPipeTransfer::Closed);
-                } else {
-                    self.transfers
-                        .insert(transfer_id, PendingPipeTransfer::Streaming(tx));
-                }
-            },
-            PendingPipeTransfer::Closed => {
-                if !transfer.eof {
-                    self.transfers
-                        .insert(transfer_id, PendingPipeTransfer::Closed);
-                }
-            },
-        }
-
-        Ok(())
-    }
 }
 
 // https://github.com/nvzqz/static-assertions/issues/21

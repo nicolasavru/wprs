@@ -201,6 +201,8 @@ fn main() -> Result<()> {
     })?;
     let reader = serializer.reader().location(loc!())?;
 
+    let mut event_loop = EventLoop::try_new()?;
+
     let options = ClientOptions {
         title_prefix: config.title_prefix,
         compression_mode,
@@ -212,12 +214,12 @@ fn main() -> Result<()> {
         globals,
         conn.clone(),
         serializer,
+        event_loop.handle(),
         options,
     )
     .location(loc!())?;
     let decode_results = state.take_decode_result_channel().location(loc!())?;
 
-    let mut event_loop = EventLoop::try_new()?;
     let reader_loop_signal = event_loop.get_signal();
 
     event_loop

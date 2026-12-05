@@ -18,20 +18,21 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
 use bimap::BiMap;
 use enum_as_inner::EnumAsInner;
+use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::channel::Channel;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::compositor::FrameCallbackData;
 use smithay_client_toolkit::compositor::Surface;
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
+use smithay_client_toolkit::data_device_manager::WritePipe;
 use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
 use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
 use smithay_client_toolkit::data_device_manager::data_offer::SelectionOffer;
@@ -82,7 +83,13 @@ use crate::client_utils::tile_rects_in_bounds_and_disjoint;
 use crate::constants;
 use crate::filtering;
 use crate::filtering::SlotCopyRegion;
+use crate::pipe_pump::PipePump;
+use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
+use crate::selection;
+use crate::selection::ClearOutcome;
+use crate::selection::SelectionCoordinator;
+use crate::selection::SetLocalOutcome;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
@@ -102,10 +109,9 @@ use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::DataDestinationEvent;
 use crate::serialization::wayland::DataEvent;
-use crate::serialization::wayland::DataSource;
-use crate::serialization::wayland::DataTransferTarget;
 use crate::serialization::wayland::Region;
-use crate::serialization::wayland::SourceMetadata;
+use crate::serialization::wayland::SelectionKind;
+use crate::serialization::wayland::SelectionMessage;
 use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
@@ -113,7 +119,6 @@ use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
 use crate::sharding_compression::default_worker_count;
-use crate::utils::PendingDataTransfers;
 
 mod decode_worker;
 pub mod server_handlers;
@@ -323,6 +328,19 @@ impl InputState {
         Self::default()
     }
 
+    pub(crate) fn selection_serial(
+        &self,
+        kind: SelectionKind,
+        peer_serial: Option<u32>,
+    ) -> Option<u32> {
+        selection::resolve_selection_serial(
+            kind,
+            peer_serial,
+            self.last_implicit_grab_serial,
+            self.last_mouse_down_serial,
+        )
+    }
+
     pub(crate) fn data_device_for(&self, data_device: &WlDataDevice) -> Option<&DataDevice> {
         self.seat_objects
             .iter()
@@ -356,59 +374,62 @@ impl InputState {
     }
 }
 
-/// Clipboard, primary selection, drag-and-drop, and in-flight data transfer state.
+/// Active selection offer received from the host compositor.
+pub(crate) enum HostSelectionOffer {
+    Clipboard(SelectionOffer),
+    Primary(PrimarySelectionOffer),
+}
+
+impl HostSelectionOffer {
+    pub(crate) fn receive(&self, mime_type: String) -> Option<OwnedFd> {
+        match self {
+            Self::Clipboard(offer) => offer.receive(mime_type).ok().map(OwnedFd::from),
+            Self::Primary(offer) => offer.receive(mime_type).ok().map(OwnedFd::from),
+        }
+    }
+}
+
+/// Active proxy selection source registered on the host compositor for a
+/// selection owned by a remote app.
+pub(crate) enum HostSelectionSource {
+    Clipboard(CopyPasteSource),
+    Primary(PrimarySelectionSource),
+}
+
+impl HostSelectionSource {
+    pub(crate) fn matches_data_source(&self, source: &WlDataSource) -> bool {
+        matches!(self, Self::Clipboard(s) if s.inner() == source)
+    }
+
+    pub(crate) fn matches_primary_source(&self, source: &ZwpPrimarySelectionSourceV1) -> bool {
+        matches!(self, Self::Primary(s) if s.inner() == source)
+    }
+}
+
+/// Clipboard, primary selection, and drag-and-drop state.
 pub(crate) struct SelectionState {
-    pub(crate) clipboard_source: Option<CopyPasteSource>,
-    pub(crate) clipboard_offer: Option<SelectionOffer>,
+    pub(crate) coordinator: SelectionCoordinator<HostSelectionOffer, HostSelectionSource>,
     dnd_source: Option<(u64, DragSource)>,
     dnd_source_dropped: bool,
     next_dnd_offer_id: u64,
     pub(crate) active_dnd_offer: Option<(u64, DragOffer)>,
     pub(crate) dropped_dnd_offers: HashMap<u64, DragOffer>,
-    next_transfer_id: u64,
-    pub(crate) pending_send_pipes: PendingDataTransfers,
-    pub(crate) primary_source: Option<PrimarySelectionSource>,
-    pub(crate) primary_offer: Option<PrimarySelectionOffer>,
 }
 
 impl SelectionState {
     pub(crate) fn new() -> Self {
         Self {
-            clipboard_source: None,
-            clipboard_offer: None,
+            coordinator: SelectionCoordinator::new(),
             dnd_source: None,
             dnd_source_dropped: false,
             next_dnd_offer_id: 1,
             active_dnd_offer: None,
             dropped_dnd_offers: HashMap::new(),
-            next_transfer_id: 1,
-            pending_send_pipes: PendingDataTransfers::new(),
-            primary_source: None,
-            primary_offer: None,
         }
     }
 
     pub(crate) fn has_dnd_source(&self) -> bool {
         self.dnd_source.is_some()
-    }
-
-    pub(crate) fn transfer_target_for(&self, source: &WlDataSource) -> Option<DataTransferTarget> {
-        match (&self.clipboard_source, &self.dnd_source) {
-            (Some(clipboard_source), _) if source == clipboard_source.inner() => {
-                Some(DataTransferTarget::Selection)
-            },
-            (_, Some((source_id, dnd_source))) if source == dnd_source.inner() => {
-                Some(DataTransferTarget::DnD(*source_id))
-            },
-            _ => None,
-        }
-    }
-
-    pub(crate) fn register_send_pipe(&mut self, fd: OwnedFd) -> u64 {
-        let transfer_id = self.next_transfer_id;
-        self.next_transfer_id += 1;
-        self.pending_send_pipes.insert(transfer_id, fd);
-        transfer_id
     }
 
     pub(crate) fn set_dnd_source(&mut self, source_id: u64, source: DragSource) {
@@ -563,6 +584,7 @@ pub struct WprsClientState {
     globals: WaylandGlobals,
     input: InputState,
     selection: SelectionState,
+    pub(crate) pipe_pump: PipePump<Self>,
 
     serializer: Serializer<Event, Request>,
     remote_display: RemoteDisplay,
@@ -570,7 +592,7 @@ pub struct WprsClientState {
     pub object_bimap: ObjectBimap,
 
     pub(crate) heartbeat: ClientHeartbeatState,
-    session_locked: Arc<AtomicBool>,
+    session_locked: bool,
     timed_out: bool,
     title_prefix: String,
 
@@ -580,12 +602,19 @@ pub struct WprsClientState {
     decode_pipeline: DecodePipeline,
 }
 
+impl PipePumpHost for WprsClientState {
+    fn pipe_pump_mut(&mut self) -> &mut PipePump<Self> {
+        &mut self.pipe_pump
+    }
+}
+
 impl WprsClientState {
     pub fn new(
         qh: QueueHandle<Self>,
         globals: GlobalList,
         conn: Connection,
         serializer: Serializer<Event, Request>,
+        lh: LoopHandle<'static, Self>,
         options: ClientOptions,
     ) -> Result<Self> {
         options.compression_mode.validate().location(loc!())?;
@@ -611,6 +640,7 @@ impl WprsClientState {
             globals,
             input: InputState::new(),
             selection: SelectionState::new(),
+            pipe_pump: PipePump::new(lh),
             serializer,
             remote_display: RemoteDisplay::new(),
             object_bimap: BiMap::new(),
@@ -618,7 +648,7 @@ impl WprsClientState {
                 constants::STALE_INPUT_THRESHOLD,
                 constants::STALL_TIMEOUT,
             ),
-            session_locked: Arc::new(AtomicBool::new(false)),
+            session_locked: false,
             timed_out: false,
             title_prefix: options.title_prefix,
             decode_pipeline,
@@ -695,32 +725,119 @@ impl WprsClientState {
     }
 
     pub fn is_session_locked(&self) -> bool {
-        self.session_locked.load(Ordering::Acquire)
+        self.session_locked
     }
 
-    pub(crate) fn send_selection_set(&self, source: DataSource, mime_types: Vec<String>) {
+    pub(crate) fn send_selection_message(&self, msg: SelectionMessage) {
         self.serializer
             .writer()
-            .send(SendType::Object(Event::Data(DataEvent::DestinationEvent(
-                DataDestinationEvent::SelectionSet(
-                    source,
-                    SourceMetadata::from_mime_types(mime_types),
-                ),
-            ))));
+            .send(SendType::Object(Event::Selection(msg)));
+    }
+
+    /// Processes a host compositor selection advertisement or clear for `kind`.
+    pub(crate) fn on_host_selection_offer(
+        &mut self,
+        kind: SelectionKind,
+        offer: Option<(HostSelectionOffer, Vec<String>)>,
+    ) {
+        let suppressed = self.is_session_locked();
+        match offer {
+            Some((host_offer, mime_types)) => {
+                match self
+                    .selection
+                    .coordinator
+                    .set_local(kind, mime_types, None, host_offer, suppressed)
+                {
+                    SetLocalOutcome::IgnoredEcho => {},
+                    SetLocalOutcome::Updated {
+                        previous: _,
+                        outbound_offer,
+                    } => {
+                        if let Some(msg) = outbound_offer {
+                            self.send_selection_message(msg);
+                        }
+                    },
+                }
+            },
+            None => {
+                if let ClearOutcome::Cleared {
+                    previous: _,
+                    outbound_offer: Some(msg),
+                } = self
+                    .selection
+                    .coordinator
+                    .clear_local_if_owned(kind, suppressed)
+                {
+                    self.send_selection_message(msg);
+                }
+            },
+        }
+    }
+
+    /// Handles a host compositor `send` callback on a proxied selection source.
+    ///
+    /// Returns `true` if `source` matched the active peer proxy for `kind`
+    /// (whether or not the transfer was forwarded), so callers can distinguish
+    /// selection sources from DnD sources.
+    pub(crate) fn on_host_source_send_request(
+        &mut self,
+        kind: SelectionKind,
+        mime_type: String,
+        write_pipe: WritePipe,
+        matches_source: impl Fn(&HostSelectionSource) -> bool,
+    ) -> bool {
+        let is_active_peer = matches!(
+            self.selection.coordinator.slot(kind),
+            crate::selection::SelectionOwner::Peer { handle, .. } if matches_source(handle)
+        );
+        if !is_active_peer {
+            return false;
+        }
+        if let Some(selection_id) = self.selection.coordinator.peer_read_selection_id(
+            kind,
+            &mime_type,
+            self.is_session_locked(),
+            matches_source,
+        ) {
+            let transfer_id = self.selection.coordinator.allocate_transfer_id();
+            self.pipe_pump
+                .start_write(transfer_id, OwnedFd::from(write_pipe));
+            self.send_selection_message(SelectionMessage::Read {
+                kind,
+                selection_id,
+                transfer_id,
+                mime_type,
+            });
+        }
+        true
+    }
+
+    /// Handles a host compositor `cancelled` callback on a proxied selection
+    /// source without clobbering any newer superseding proxy source.
+    pub(crate) fn on_host_source_cancelled(
+        &mut self,
+        kind: SelectionKind,
+        matches_source: impl FnOnce(&HostSelectionSource) -> bool,
+    ) -> bool {
+        self.selection
+            .coordinator
+            .take_peer_if(kind, matches_source)
+            .is_some()
     }
 
     /// Updates host lock-screen state, notifying `wprsd` and immediately
     /// cutting off clipboard/input exposure while locked.
     pub fn set_session_locked(&mut self, locked: bool) {
-        if self.session_locked.swap(locked, Ordering::AcqRel) == locked {
+        if self.session_locked == locked {
             return;
         }
+        self.session_locked = locked;
         info!(locked, "Session lock state changed.");
         self.serializer
             .writer()
             .send(SendType::Object(Event::SessionLocked(locked)));
         if locked {
-            self.selection.pending_send_pipes.clear();
+            self.pipe_pump.cancel_all(true);
             if let Some((offer_id, _)) = self.selection.active_dnd_offer.take() {
                 self.serializer.writer().send(SendType::Object(Event::Data(
                     DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id }),
@@ -728,13 +845,8 @@ impl WprsClientState {
             }
             self.selection.dropped_dnd_offers.clear();
         } else {
-            if let Some(offer) = &self.selection.clipboard_offer {
-                let mime_types = offer.with_mime_types(<[String]>::to_vec);
-                self.send_selection_set(DataSource::Selection, mime_types);
-            }
-            if let Some(offer) = &self.selection.primary_offer {
-                let mime_types = offer.with_mime_types(<[String]>::to_vec);
-                self.send_selection_set(DataSource::Primary, mime_types);
+            for offer in self.selection.coordinator.resync_local_offers() {
+                self.send_selection_message(offer);
             }
         }
     }

@@ -61,13 +61,10 @@ use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
-use crate::serialization::wayland::DataEvent;
-use crate::serialization::wayland::DataRequest;
-use crate::serialization::wayland::DataSource;
-use crate::serialization::wayland::DataSourceEvent;
-use crate::serialization::wayland::DataSourceRequest;
 use crate::serialization::wayland::DataToTransfer;
-use crate::serialization::wayland::SourceMetadata;
+use crate::serialization::wayland::SelectionId;
+use crate::serialization::wayland::SelectionKind;
+use crate::serialization::wayland::SelectionMessage;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::SurfaceRequest;
@@ -104,6 +101,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
         mut host,
         conn,
         event_queue,
+        mut event_loop,
         mut client,
         rx: events_rx,
     } = ClientDndHarness::new();
@@ -119,7 +117,6 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
         out
     };
 
-    let mut event_loop: EventLoop<WprsClientState> = EventLoop::try_new().unwrap();
     let (reader_tx, reader_rx) = calloop_channel::sync_channel::<(u64, RecvType<Request>)>(64);
     event_loop
         .handle()
@@ -160,9 +157,11 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
                 host: &mut MockHostState,
                 wait: Duration| {
         event_loop.dispatch(Some(wait), client).unwrap();
+        client.conn.flush().unwrap();
         display.dispatch_clients(host).unwrap();
         display.flush_clients().unwrap();
         event_loop.dispatch(Some(Duration::ZERO), client).unwrap();
+        client.conn.flush().unwrap();
         display.dispatch_clients(host).unwrap();
         display.flush_clients().unwrap();
     };
@@ -300,12 +299,12 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
     reader_tx
         .send((
             1,
-            RecvType::Object(Request::Data(DataRequest::SourceRequest(
-                DataSourceRequest::SetSelection(
-                    DataSource::Selection,
-                    SourceMetadata::from_mime_types(vec!["text/plain".to_string()]),
-                ),
-            ))),
+            RecvType::Object(Request::Selection(SelectionMessage::Offer {
+                kind: SelectionKind::Clipboard,
+                selection_id: SelectionId(1),
+                serial: None,
+                mime_types: vec!["text/plain".to_string()],
+            })),
         ))
         .unwrap();
     for _ in 0..4 {
@@ -336,11 +335,9 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
             Duration::from_millis(2),
         );
         for ev in drain_events() {
-            if let Event::Data(DataEvent::SourceEvent(
-                DataSourceEvent::MimeTypeSendRequestedByDestination {
-                    transfer_id: tid, ..
-                },
-            )) = ev
+            if let Event::Selection(SelectionMessage::Read {
+                transfer_id: tid, ..
+            }) = ev
             {
                 transfer_id = Some(tid);
             }
@@ -494,19 +491,19 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
     reader_tx
         .send((
             1,
-            RecvType::Object(Request::Data(DataRequest::TransferData(
+            RecvType::Object(Request::Selection(SelectionMessage::Data {
                 transfer_id,
-                DataToTransfer::chunk(b"hello-".to_vec(), false),
-            ))),
+                chunk: DataToTransfer::chunk(b"hello-".to_vec(), false),
+            })),
         ))
         .unwrap();
     reader_tx
         .send((
             1,
-            RecvType::Object(Request::Data(DataRequest::TransferData(
+            RecvType::Object(Request::Selection(SelectionMessage::Data {
                 transfer_id,
-                DataToTransfer::final_chunk(b"during-decode".to_vec()),
-            ))),
+                chunk: DataToTransfer::final_chunk(b"during-decode".to_vec()),
+            })),
         ))
         .unwrap();
 
@@ -566,7 +563,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
             && client.heartbeat.oldest_unacked_sent_at.is_none()
             && !host.cursor_set_has_surface.is_empty()
             && client.input.current_cursor_image.as_ref() == Some(&named_cursor_during)
-            && client.selection.pending_send_pipes.is_empty()
+            && client.pipe_pump.is_empty()
             && client
                 .remote_display
                 .clients
@@ -1434,11 +1431,14 @@ fn test_drop_wprs_client_state_mid_decode_unblocks_stalled_socket() {
     done.store(true, Ordering::Release);
     let (_display, _host) = bg.join().unwrap();
 
+    let event_loop: smithay::reexports::calloop::EventLoop<WprsClientState> =
+        smithay::reexports::calloop::EventLoop::try_new().unwrap();
     let mut client = WprsClientState::new(
         event_queue.handle(),
         globals,
         conn,
         client_ser,
+        event_loop.handle(),
         ClientOptions::default(),
     )
     .unwrap();
@@ -1483,17 +1483,18 @@ fn test_drop_wprs_client_state_mid_decode_unblocks_stalled_socket() {
     // shut down the active UnixStream and join `"wprsc-decode"` promptly
     // rather than hanging forever.
     let (dropped_tx, dropped_rx) = crossbeam_channel::bounded(1);
-    let drop_thread = thread::spawn(move || {
-        drop(client);
-        let _ = dropped_tx.send(());
+    let watchdog = thread::spawn(move || {
+        let hung = dropped_rx.recv_timeout(Duration::from_secs(10)).is_err();
+        drop(tiles_tx);
+        drop(server);
+        hung
     });
-    dropped_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("WprsClientState::drop hung while RawBuffer decode was stalled on open socket");
-    drop_thread.join().unwrap();
-
-    drop(tiles_tx);
-    drop(server);
+    drop(client);
+    let _ = dropped_tx.send(());
+    assert!(
+        !watchdog.join().unwrap(),
+        "WprsClientState::drop hung while RawBuffer decode was stalled on open socket",
+    );
     let _ = std::fs::remove_file(&sock_path);
 }
 
@@ -1549,12 +1550,14 @@ fn test_drop_wprs_client_state_drops_queued_raw_buffer_before_joining_worker() {
 
     // Only release Frame 1 AFTER `rx2` is dropped. If `DecodePipeline::drop`
     // tried to join `"wprsc-decode"` before clearing `pending_ordered_requests`,
-    // `drop(client)` would deadlock until timeout.
+    // `tx2.send_timeout` would time out after 10 s, drop `tx1` to unblock
+    // `drop(client)`, and fail the assertion below.
     let unblock_thread = thread::spawn(move || {
         let res = tx2.send_timeout(
             Err(anyhow::anyhow!("expected drop disconnect")),
             Duration::from_secs(10),
         );
+        drop(tx1);
         assert!(
             matches!(
                 res,
@@ -1562,18 +1565,8 @@ fn test_drop_wprs_client_state_drops_queued_raw_buffer_before_joining_worker() {
             ),
             "queued RawBuffer receiver must drop before worker join: {res:?}",
         );
-        drop(tx1);
     });
 
-    let client = h.client;
-    let (dropped_tx, dropped_rx) = crossbeam_channel::bounded(1);
-    let drop_thread = thread::spawn(move || {
-        drop(client);
-        let _ = dropped_tx.send(());
-    });
-    dropped_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("DecodePipeline::drop must clear pending_ordered_requests before joining worker");
-    drop_thread.join().unwrap();
+    drop(h.client);
     unblock_thread.join().unwrap();
 }

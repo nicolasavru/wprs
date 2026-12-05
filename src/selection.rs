@@ -1,0 +1,491 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Unified clipboard and primary selection state machine shared by `wprsd`
+//! and `wprsc`.
+
+use std::mem;
+
+use crate::serialization::wayland::SelectionId;
+use crate::serialization::wayland::SelectionKind;
+use crate::serialization::wayland::SelectionMessage;
+use crate::serialization::wayland::TransferId;
+
+/// Echo-suppression marker MIME type appended to proxy selection sources
+/// installed on a host compositor so our own offers are ignored when echoed
+/// back by the compositor.
+pub const SELECTION_ECHO_MARKER_MIME: &str = "_wprs_marker";
+
+/// Returns `true` if `mime_types` contains [`SELECTION_ECHO_MARKER_MIME`].
+pub fn is_echo_offer(mime_types: &[String]) -> bool {
+    mime_types.iter().any(|m| m == SELECTION_ECHO_MARKER_MIME)
+}
+
+/// Returns `mime_types` with any existing marker deduplicated and one trailing
+/// [`SELECTION_ECHO_MARKER_MIME`] appended.
+pub fn with_echo_marker(mime_types: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(mime_types.len() + 1);
+    out.extend(
+        mime_types
+            .iter()
+            .filter(|m| m.as_str() != SELECTION_ECHO_MARKER_MIME)
+            .cloned(),
+    );
+    out.push(SELECTION_ECHO_MARKER_MIME.to_string());
+    out
+}
+
+/// Removes any [`SELECTION_ECHO_MARKER_MIME`] entries from an incoming offer.
+pub fn strip_echo_marker(mut mime_types: Vec<String>) -> Vec<String> {
+    mime_types.retain(|m| m != SELECTION_ECHO_MARKER_MIME);
+    mime_types
+}
+
+/// Resolves the host Wayland input serial to pass to `set_selection`.
+///
+/// Prefers the mapped host `peer_serial` forwarded from `wprsd` when present,
+/// falling back to the most recently observed input serial without consuming
+/// it so repeated clipboard/primary selections within the same focus or click
+/// remain valid.
+pub fn resolve_selection_serial(
+    kind: SelectionKind,
+    peer_serial: Option<u32>,
+    last_implicit_grab_serial: Option<u32>,
+    last_mouse_down_serial: Option<u32>,
+) -> Option<u32> {
+    peer_serial.or(match kind {
+        SelectionKind::Clipboard => last_implicit_grab_serial,
+        SelectionKind::Primary => last_mouse_down_serial.or(last_implicit_grab_serial),
+    })
+}
+
+/// Active ownership of a single [`SelectionKind`] slot.
+#[derive(Debug, Default)]
+pub enum SelectionOwner<L, P> {
+    #[default]
+    Empty,
+    /// Owned by the local Wayland side (remote apps on `wprsd`; host desktop
+    /// apps on `wprsc`).
+    Local {
+        selection_id: SelectionId,
+        mime_types: Vec<String>,
+        handle: L,
+    },
+    /// Proxied from the remote peer (host desktop on `wprsd`; remote apps on
+    /// `wprsc`).
+    Peer {
+        selection_id: SelectionId,
+        mime_types: Vec<String>,
+        handle: P,
+    },
+}
+
+/// Result of installing a new local selection offer into a slot.
+#[derive(Debug)]
+pub enum SetLocalOutcome<L, P> {
+    /// Offer contained [`SELECTION_ECHO_MARKER_MIME`] and was ignored to break
+    /// echo loops.
+    IgnoredEcho,
+    /// Slot transitioned to [`SelectionOwner::Local`], returning the previous
+    /// owner and any outbound [`SelectionMessage::Offer`] to send to the peer.
+    Updated {
+        previous: SelectionOwner<L, P>,
+        outbound_offer: Option<SelectionMessage>,
+    },
+}
+
+/// Result of clearing a local or active selection slot.
+#[derive(Debug)]
+pub enum ClearOutcome<L, P> {
+    /// Slot did not match the clear precondition and was left untouched.
+    Unchanged,
+    /// Slot transitioned to [`SelectionOwner::Empty`], returning the previous
+    /// owner and any outbound clear [`SelectionMessage::Offer`].
+    Cleared {
+        previous: SelectionOwner<L, P>,
+        outbound_offer: Option<SelectionMessage>,
+    },
+}
+
+/// Result of applying an incoming peer [`SelectionMessage::Offer`].
+#[derive(Debug)]
+pub enum ApplyPeerOutcome<L, P> {
+    /// Peer offer was ignored because the session is locked.
+    IgnoredLocked,
+    /// Peer sent an empty clear offer, but the slot was not peer-owned.
+    NoChange,
+    /// Backend could not materialize a proxy handle (for example, missing seat
+    /// or unsupported primary-selection protocol).
+    BackendUnavailable,
+    /// Peer sent an empty clear offer and cleared the active peer-owned slot.
+    ClearedPeer { previous: P },
+    /// Peer offer replaced the slot, returning the previous owner for cleanup.
+    Applied { previous: SelectionOwner<L, P> },
+}
+
+/// Unified per-[`SelectionKind`] selection state machine shared by `wprsd` and
+/// `wprsc`.
+///
+/// Generic over the local-side handle `L` (client source on `wprsd`; host offer
+/// on `wprsc`) and peer-proxy handle `P` (`()` on `wprsd`; host proxy source on
+/// `wprsc`), keeping protocol invariants testable in pure Rust and allowing
+/// alternate host backends (such as data-control protocols) to plug directly
+/// into the same state machine.
+#[derive(Debug)]
+pub struct SelectionCoordinator<L, P> {
+    slots: [SelectionOwner<L, P>; 2],
+    next_selection_id: u64,
+    next_transfer_id: u64,
+}
+
+impl<L, P> Default for SelectionCoordinator<L, P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<L, P> SelectionCoordinator<L, P> {
+    pub fn new() -> Self {
+        Self {
+            slots: [SelectionOwner::Empty, SelectionOwner::Empty],
+            next_selection_id: 1,
+            next_transfer_id: 1,
+        }
+    }
+
+    pub fn allocate_selection_id(&mut self) -> SelectionId {
+        let id = self.next_selection_id;
+        self.next_selection_id = self
+            .next_selection_id
+            .checked_add(1)
+            .expect("SelectionId counter overflowed u64");
+        SelectionId(id)
+    }
+
+    pub fn allocate_transfer_id(&mut self) -> TransferId {
+        let id = self.next_transfer_id;
+        self.next_transfer_id = self
+            .next_transfer_id
+            .checked_add(1)
+            .expect("TransferId counter overflowed u64");
+        TransferId(id)
+    }
+
+    #[inline]
+    pub fn slot(&self, kind: SelectionKind) -> &SelectionOwner<L, P> {
+        &self.slots[kind.index()]
+    }
+
+    #[inline]
+    pub fn slot_mut(&mut self, kind: SelectionKind) -> &mut SelectionOwner<L, P> {
+        &mut self.slots[kind.index()]
+    }
+
+    /// Records a newly advertised local selection for `kind`.
+    ///
+    /// Offers carrying [`SELECTION_ECHO_MARKER_MIME`] are ignored without
+    /// mutating the slot. When `suppressed` is `true` (for example, while the
+    /// host session is locked), the local selection is retained for later
+    /// resync without emitting an outbound [`SelectionMessage::Offer`].
+    pub fn set_local(
+        &mut self,
+        kind: SelectionKind,
+        mime_types: Vec<String>,
+        serial: Option<u32>,
+        handle: L,
+        suppressed: bool,
+    ) -> SetLocalOutcome<L, P> {
+        if is_echo_offer(&mime_types) {
+            return SetLocalOutcome::IgnoredEcho;
+        }
+        let selection_id = self.allocate_selection_id();
+        let outbound_offer = (!suppressed).then(|| SelectionMessage::Offer {
+            kind,
+            selection_id,
+            serial,
+            mime_types: mime_types.clone(),
+        });
+        let previous = mem::replace(
+            self.slot_mut(kind),
+            SelectionOwner::Local {
+                selection_id,
+                mime_types,
+                handle,
+            },
+        );
+        SetLocalOutcome::Updated {
+            previous,
+            outbound_offer,
+        }
+    }
+
+    /// Clears `kind` if and only if it is currently [`SelectionOwner::Local`]
+    /// and `predicate` accepts the active local handle.
+    pub fn clear_local_if(
+        &mut self,
+        kind: SelectionKind,
+        suppressed: bool,
+        predicate: impl FnOnce(&L) -> bool,
+    ) -> ClearOutcome<L, P> {
+        let should_clear = match self.slot(kind) {
+            SelectionOwner::Local { handle, .. } => predicate(handle),
+            SelectionOwner::Empty | SelectionOwner::Peer { .. } => false,
+        };
+        if !should_clear {
+            return ClearOutcome::Unchanged;
+        }
+        let selection_id = self.allocate_selection_id();
+        let previous = mem::replace(self.slot_mut(kind), SelectionOwner::Empty);
+        let outbound_offer = (!suppressed).then_some(SelectionMessage::Offer {
+            kind,
+            selection_id,
+            serial: None,
+            mime_types: Vec::new(),
+        });
+        ClearOutcome::Cleared {
+            previous,
+            outbound_offer,
+        }
+    }
+
+    /// Clears `kind` if it is currently [`SelectionOwner::Local`].
+    pub fn clear_local_if_owned(
+        &mut self,
+        kind: SelectionKind,
+        suppressed: bool,
+    ) -> ClearOutcome<L, P> {
+        self.clear_local_if(kind, suppressed, |_| true)
+    }
+
+    /// Clears `kind` unconditionally when non-empty (both `Local` and `Peer`),
+    /// used when a focused client explicitly requests `set_selection(None)`.
+    pub fn clear_selection(
+        &mut self,
+        kind: SelectionKind,
+        serial: Option<u32>,
+        suppressed: bool,
+    ) -> ClearOutcome<L, P> {
+        if matches!(self.slot(kind), SelectionOwner::Empty) {
+            return ClearOutcome::Unchanged;
+        }
+        let selection_id = self.allocate_selection_id();
+        let previous = mem::replace(self.slot_mut(kind), SelectionOwner::Empty);
+        let outbound_offer = (!suppressed).then_some(SelectionMessage::Offer {
+            kind,
+            selection_id,
+            serial,
+            mime_types: Vec::new(),
+        });
+        ClearOutcome::Cleared {
+            previous,
+            outbound_offer,
+        }
+    }
+
+    /// Applies an incoming peer [`SelectionMessage::Offer`].
+    ///
+    /// Empty `mime_types` clears the slot only if it is currently peer-owned
+    /// so a racing clear from the peer cannot clobber a newer local selection.
+    pub fn apply_peer_offer(
+        &mut self,
+        kind: SelectionKind,
+        selection_id: SelectionId,
+        mime_types: Vec<String>,
+        locked: bool,
+        build_handle: impl FnOnce(&[String]) -> Option<P>,
+    ) -> ApplyPeerOutcome<L, P> {
+        if locked {
+            return ApplyPeerOutcome::IgnoredLocked;
+        }
+        let mime_types = strip_echo_marker(mime_types);
+        if mime_types.is_empty() {
+            if matches!(self.slot(kind), SelectionOwner::Peer { .. }) {
+                let SelectionOwner::Peer { handle, .. } =
+                    mem::replace(self.slot_mut(kind), SelectionOwner::Empty)
+                else {
+                    unreachable!("slot matched SelectionOwner::Peer");
+                };
+                return ApplyPeerOutcome::ClearedPeer { previous: handle };
+            }
+            return ApplyPeerOutcome::NoChange;
+        }
+
+        let Some(handle) = build_handle(&mime_types) else {
+            return ApplyPeerOutcome::BackendUnavailable;
+        };
+        let previous = mem::replace(
+            self.slot_mut(kind),
+            SelectionOwner::Peer {
+                selection_id,
+                mime_types,
+                handle,
+            },
+        );
+        ApplyPeerOutcome::Applied { previous }
+    }
+
+    /// Clears every [`SelectionOwner::Peer`] slot across all [`SelectionKind`]s
+    /// without disturbing [`SelectionOwner::Local`] slots.
+    pub fn clear_all_peer(&mut self) -> Vec<(SelectionKind, P)> {
+        let mut cleared = Vec::new();
+        for kind in SelectionKind::ALL {
+            if matches!(self.slot(kind), SelectionOwner::Peer { .. }) {
+                let SelectionOwner::Peer { handle, .. } =
+                    mem::replace(self.slot_mut(kind), SelectionOwner::Empty)
+                else {
+                    unreachable!("slot matched SelectionOwner::Peer");
+                };
+                cleared.push((kind, handle));
+            }
+        }
+        cleared
+    }
+
+    /// Re-advertises every non-empty [`SelectionOwner::Local`] slot with a
+    /// fresh monotonic [`SelectionId`] (for example, on session unlock so any
+    /// pre-lock selection IDs stay stale).
+    pub fn resync_local_offers(&mut self) -> Vec<SelectionMessage> {
+        let mut offers = Vec::new();
+        for kind in SelectionKind::ALL {
+            let needs_resync = matches!(
+                self.slot(kind),
+                SelectionOwner::Local { mime_types, .. } if !mime_types.is_empty()
+            );
+            if needs_resync {
+                let fresh_id = self.allocate_selection_id();
+                let SelectionOwner::Local {
+                    selection_id,
+                    mime_types,
+                    ..
+                } = self.slot_mut(kind)
+                else {
+                    unreachable!("slot matched SelectionOwner::Local");
+                };
+                *selection_id = fresh_id;
+                offers.push(SelectionMessage::Offer {
+                    kind,
+                    selection_id: fresh_id,
+                    serial: None,
+                    mime_types: mime_types.clone(),
+                });
+            }
+        }
+        offers
+    }
+
+    /// Validates an incoming peer [`SelectionMessage::Read`] against the active
+    /// local selection for `kind`.
+    ///
+    /// Rejects reads when locked, when `kind` is not locally owned, when
+    /// `selection_id` has been superseded, or when `mime_type` is not offered.
+    pub fn local_handle_for_read(
+        &self,
+        kind: SelectionKind,
+        selection_id: SelectionId,
+        mime_type: &str,
+        locked: bool,
+    ) -> Option<&L> {
+        if locked {
+            return None;
+        }
+        match self.slot(kind) {
+            SelectionOwner::Local {
+                selection_id: active_id,
+                mime_types,
+                handle,
+            } if *active_id == selection_id && mime_types.iter().any(|m| m == mime_type) => {
+                Some(handle)
+            },
+            SelectionOwner::Empty | SelectionOwner::Local { .. } | SelectionOwner::Peer { .. } => {
+                None
+            },
+        }
+    }
+
+    /// Returns `true` if `kind` currently holds a peer-proxied selection
+    /// matching `selection_id` and advertising `mime_type` while unlocked.
+    pub fn matches_peer_read(
+        &self,
+        kind: SelectionKind,
+        selection_id: SelectionId,
+        mime_type: &str,
+        locked: bool,
+    ) -> bool {
+        if locked {
+            return false;
+        }
+        matches!(
+            self.slot(kind),
+            SelectionOwner::Peer {
+                selection_id: active_id,
+                mime_types,
+                ..
+            } if *active_id == selection_id && mime_types.iter().any(|m| m == mime_type)
+        )
+    }
+
+    /// Returns the active peer [`SelectionId`] if `kind` is currently
+    /// peer-owned, unlocked, `predicate` matches the active peer handle, and
+    /// `mime_type` is advertised.
+    pub fn peer_read_selection_id(
+        &self,
+        kind: SelectionKind,
+        mime_type: &str,
+        locked: bool,
+        predicate: impl FnOnce(&P) -> bool,
+    ) -> Option<SelectionId> {
+        if locked {
+            return None;
+        }
+        match self.slot(kind) {
+            SelectionOwner::Peer {
+                selection_id,
+                mime_types,
+                handle,
+            } if predicate(handle) && mime_types.iter().any(|m| m == mime_type) => {
+                Some(*selection_id)
+            },
+            SelectionOwner::Empty | SelectionOwner::Local { .. } | SelectionOwner::Peer { .. } => {
+                None
+            },
+        }
+    }
+
+    /// Removes and returns the active peer proxy handle for `kind` if and only
+    /// if `predicate` matches it, preventing a stale cancellation event from
+    /// clobbering a newer superseding proxy source.
+    pub fn take_peer_if(
+        &mut self,
+        kind: SelectionKind,
+        predicate: impl FnOnce(&P) -> bool,
+    ) -> Option<P> {
+        let matches = match self.slot(kind) {
+            SelectionOwner::Peer { handle, .. } => predicate(handle),
+            SelectionOwner::Empty | SelectionOwner::Local { .. } => false,
+        };
+        if !matches {
+            return None;
+        }
+        let SelectionOwner::Peer { handle, .. } =
+            mem::replace(self.slot_mut(kind), SelectionOwner::Empty)
+        else {
+            unreachable!("slot matched SelectionOwner::Peer");
+        };
+        Some(handle)
+    }
+}
+
+#[cfg(test)]
+#[path = "selection_tests.rs"]
+mod tests;

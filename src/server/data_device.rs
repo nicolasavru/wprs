@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/// `wl_data_device_manager` v3 implementation for `wprsd` supporting clipboard
-/// selection and transparent 1:1 proxied Wayland drag-and-drop through `wprsc`
-/// and the host compositor.
+/// `wl_data_device_manager` v3 and `zwp_primary_selection_device_manager_v1`
+/// implementation for `wprsd` supporting unified clipboard/primary selection
+/// and transparent 1:1 proxied Wayland drag-and-drop through `wprsc` and the
+/// host compositor.
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::mem;
@@ -45,6 +46,14 @@ use smithay::input::pointer::MotionEvent;
 use smithay::input::pointer::PointerGrab;
 use smithay::input::pointer::PointerInnerHandle;
 use smithay::input::pointer::RelativeMotionEvent;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_offer_v1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::DataInit;
 use smithay::reexports::wayland_server::Dispatch;
@@ -80,15 +89,20 @@ use smithay::wayland::selection::data_device::DND_ICON_ROLE;
 use smithay::wayland::selection::data_device::default_action_chooser;
 
 use crate::prelude::*;
+use crate::selection::ApplyPeerOutcome;
+use crate::selection::ClearOutcome;
+use crate::selection::SelectionCoordinator;
+use crate::selection::SelectionOwner;
+use crate::selection::SetLocalOutcome;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::DataDestinationRequest;
 use crate::serialization::wayland::DataRequest;
-use crate::serialization::wayland::DataSource;
 use crate::serialization::wayland::DataSourceRequest;
-use crate::serialization::wayland::DataTransferTarget;
 use crate::serialization::wayland::DragEnter;
+use crate::serialization::wayland::SelectionId;
+use crate::serialization::wayland::SelectionKind;
 use crate::serialization::wayland::SourceMetadata;
 use crate::serialization::wayland::StartDrag;
 use crate::server::WprsServerState;
@@ -118,13 +132,39 @@ impl DataSourceUserData {
 }
 
 #[derive(Debug)]
+pub struct PrimarySourceUserData {
+    mime_types: Mutex<Vec<String>>,
+    alive: AtomicBool,
+}
+
+impl PrimarySourceUserData {
+    fn new() -> Self {
+        Self {
+            mime_types: Mutex::new(Vec::new()),
+            alive: AtomicBool::new(true),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct DataDeviceUserData {
+    wl_seat: WlSeat,
+}
+
+#[derive(Debug)]
+pub struct PrimaryDeviceUserData {
     wl_seat: WlSeat,
 }
 
 fn source_is_alive(source: &WlDataSource) -> bool {
     source
         .data::<DataSourceUserData>()
+        .is_some_and(|data| data.alive.load(Ordering::Acquire))
+}
+
+fn primary_source_is_alive(source: &ZwpPrimarySelectionSourceV1) -> bool {
+    source
+        .data::<PrimarySourceUserData>()
         .is_some_and(|data| data.alive.load(Ordering::Acquire))
 }
 
@@ -157,6 +197,23 @@ fn source_contains_mime(source: &WlDataSource, mime_type: &str) -> bool {
     })
 }
 
+fn primary_source_mime_types(source: &ZwpPrimarySelectionSourceV1) -> Vec<String> {
+    source
+        .data::<PrimarySourceUserData>()
+        .map(|data| data.mime_types.lock().unwrap().clone())
+        .unwrap_or_default()
+}
+
+fn primary_source_contains_mime(source: &ZwpPrimarySelectionSourceV1, mime_type: &str) -> bool {
+    source.data::<PrimarySourceUserData>().is_some_and(|data| {
+        data.mime_types
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == mime_type)
+    })
+}
+
 fn is_single_dnd_action(action: DndAction) -> bool {
     matches!(
         action,
@@ -164,33 +221,82 @@ fn is_single_dnd_action(action: DndAction) -> bool {
     )
 }
 
-#[derive(Debug, Clone)]
-enum ClipboardSelection {
-    Client(WlDataSource),
-    Host(Vec<String>),
+/// Remote Wayland client selection source handle for either clipboard or
+/// primary selection.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) enum ClientSelectionSource {
+    Clipboard(WlDataSource),
+    Primary(ZwpPrimarySelectionSourceV1),
 }
 
-impl ClipboardSelection {
-    fn mime_types(&self) -> Vec<String> {
+impl ClientSelectionSource {
+    pub(crate) fn is_alive(&self) -> bool {
         match self {
-            Self::Client(source) => source_metadata(source).mime_types,
-            Self::Host(mime_types) => mime_types.clone(),
+            Self::Clipboard(source) => source_is_alive(source),
+            Self::Primary(source) => primary_source_is_alive(source),
+        }
+    }
+
+    pub(crate) fn mime_types(&self) -> Vec<String> {
+        match self {
+            Self::Clipboard(source) => source_metadata(source).mime_types,
+            Self::Primary(source) => primary_source_mime_types(source),
         }
     }
 
     fn contains_mime(&self, mime_type: &str) -> bool {
         match self {
-            Self::Client(source) => source_contains_mime(source, mime_type),
-            Self::Host(mime_types) => mime_types.iter().any(|m| m == mime_type),
+            Self::Clipboard(source) => source_contains_mime(source, mime_type),
+            Self::Primary(source) => primary_source_contains_mime(source, mime_type),
+        }
+    }
+
+    pub(crate) fn send(&self, mime_type: String, fd: OwnedFd) {
+        match self {
+            Self::Clipboard(source) => source.send(mime_type, fd.as_fd()),
+            Self::Primary(source) => source.send(mime_type, fd.as_fd()),
+        }
+    }
+
+    fn cancelled(&self) {
+        match self {
+            Self::Clipboard(source) => source.cancelled(),
+            Self::Primary(source) => source.cancelled(),
         }
     }
 }
 
-struct ClipboardOfferData {
-    selection: ClipboardSelection,
+#[derive(Debug, Clone)]
+enum SelectionOfferSource {
+    Client(ClientSelectionSource),
+    Peer {
+        selection_id: SelectionId,
+        mime_types: Vec<String>,
+    },
 }
 
-impl ObjectData<WprsServerState> for ClipboardOfferData {
+impl SelectionOfferSource {
+    fn mime_types(&self) -> Vec<String> {
+        match self {
+            Self::Client(source) => source.mime_types(),
+            Self::Peer { mime_types, .. } => mime_types.clone(),
+        }
+    }
+
+    fn contains_mime(&self, mime_type: &str) -> bool {
+        match self {
+            Self::Client(source) => source.contains_mime(mime_type),
+            Self::Peer { mime_types, .. } => mime_types.iter().any(|m| m == mime_type),
+        }
+    }
+}
+
+struct SelectionOfferData {
+    kind: SelectionKind,
+    source: SelectionOfferSource,
+}
+
+impl ObjectData<WprsServerState> for SelectionOfferData {
     fn request(
         self: Arc<Self>,
         dh: &Handle,
@@ -199,25 +305,43 @@ impl ObjectData<WprsServerState> for ClipboardOfferData {
         msg: Message<ObjectId, OwnedFd>,
     ) -> Option<Arc<dyn ObjectData<WprsServerState>>> {
         let dh = DisplayHandle::from(dh.clone());
-        let Ok((_offer, wl_data_offer::Request::Receive { mime_type, fd })) =
-            WlDataOffer::parse_request(&dh, msg)
-        else {
-            return None;
+        let (mime_type, fd) = match self.kind {
+            SelectionKind::Clipboard => {
+                let Ok((_offer, wl_data_offer::Request::Receive { mime_type, fd })) =
+                    WlDataOffer::parse_request(&dh, msg)
+                else {
+                    return None;
+                };
+                (mime_type, fd)
+            },
+            SelectionKind::Primary => {
+                let Ok((
+                    _offer,
+                    zwp_primary_selection_offer_v1::Request::Receive { mime_type, fd },
+                )) = ZwpPrimarySelectionOfferV1::parse_request(&dh, msg)
+                else {
+                    return None;
+                };
+                (mime_type, fd)
+            },
         };
 
-        if !self.selection.contains_mime(&mime_type) {
-            debug!("Denying wl_data_offer.receive for unknown clipboard mime type {mime_type:?}");
+        if !self.source.contains_mime(&mime_type) {
+            debug!(
+                "Denying {:?} offer receive for unknown mime type {mime_type:?}.",
+                self.kind
+            );
             return None;
         }
 
-        match &self.selection {
-            ClipboardSelection::Client(source) => {
-                if source_is_alive(source) {
-                    source.send(mime_type, fd.as_fd());
+        match &self.source {
+            SelectionOfferSource::Client(source) => {
+                if source.is_alive() {
+                    source.send(mime_type, fd);
                 }
             },
-            ClipboardSelection::Host(_) => {
-                state.request_host_data_transfer(DataTransferTarget::Selection, mime_type, fd);
+            SelectionOfferSource::Peer { selection_id, .. } => {
+                state.request_host_selection_read(self.kind, *selection_id, mime_type, fd);
             },
         }
         None
@@ -352,11 +476,7 @@ impl ObjectData<WprsServerState> for DndOfferObjectData {
                         .then_some(offer_state.offer_id)
                 };
                 if let Some(offer_id) = offer_id {
-                    state.request_host_data_transfer(
-                        DataTransferTarget::DnD(offer_id),
-                        mime_type,
-                        fd,
-                    );
+                    state.request_host_dnd_transfer(offer_id, mime_type, fd);
                 }
             },
             wl_data_offer::Request::Destroy => {
@@ -820,9 +940,11 @@ impl PointerGrab<WprsServerState> for InternalDndGrab {
 
 pub struct WprsDataDeviceState {
     _manager_global: GlobalId,
+    _primary_manager_global: GlobalId,
     devices: Vec<Weak<WlDataDevice>>,
-    clipboard_focus: Option<Client>,
-    clipboard_selection: Option<ClipboardSelection>,
+    primary_devices: Vec<Weak<ZwpPrimarySelectionDeviceV1>>,
+    selection_focus: Option<Client>,
+    pub(crate) selection: SelectionCoordinator<ClientSelectionSource, ()>,
     next_source_id: u64,
     active_dnd_source: Option<ActiveDndSource>,
     active_incoming_dnd: Option<ActiveIncomingDnd>,
@@ -833,11 +955,15 @@ pub struct WprsDataDeviceState {
 impl WprsDataDeviceState {
     pub fn new(dh: &DisplayHandle) -> Self {
         let manager_global = dh.create_global::<WprsServerState, WlDataDeviceManager, _>(3, ());
+        let primary_manager_global =
+            dh.create_global::<WprsServerState, ZwpPrimarySelectionDeviceManagerV1, _>(1, ());
         Self {
             _manager_global: manager_global,
+            _primary_manager_global: primary_manager_global,
             devices: Vec::new(),
-            clipboard_focus: None,
-            clipboard_selection: None,
+            primary_devices: Vec::new(),
+            selection_focus: None,
+            selection: SelectionCoordinator::new(),
             next_source_id: 1,
             active_dnd_source: None,
             active_incoming_dnd: None,
@@ -868,13 +994,40 @@ impl WprsDataDeviceState {
         });
     }
 
+    fn prune_dead_local_selection(&mut self, kind: SelectionKind) {
+        let is_dead = matches!(
+            self.selection.slot(kind),
+            SelectionOwner::Local { handle, .. } if !handle.is_alive()
+        );
+        if is_dead {
+            *self.selection.slot_mut(kind) = SelectionOwner::Empty;
+        }
+    }
+
+    fn offer_source_for(&self, kind: SelectionKind) -> Option<SelectionOfferSource> {
+        match self.selection.slot(kind) {
+            SelectionOwner::Empty => None,
+            SelectionOwner::Local { handle, .. } => {
+                Some(SelectionOfferSource::Client(handle.clone()))
+            },
+            SelectionOwner::Peer {
+                selection_id,
+                mime_types,
+                ..
+            } => Some(SelectionOfferSource::Peer {
+                selection_id: *selection_id,
+                mime_types: mime_types.clone(),
+            }),
+        }
+    }
+
     fn send_clipboard_to_device(
         dh: &DisplayHandle,
         device: &WlDataDevice,
         client_id: &ClientId,
-        selection: Option<&ClipboardSelection>,
+        source: Option<&SelectionOfferSource>,
     ) {
-        let Some(selection) = selection else {
+        let Some(source) = source else {
             device.selection(None);
             return;
         };
@@ -882,8 +1035,9 @@ impl WprsDataDeviceState {
             client_id.clone(),
             WlDataOffer::interface(),
             device.version(),
-            Arc::new(ClipboardOfferData {
-                selection: selection.clone(),
+            Arc::new(SelectionOfferData {
+                kind: SelectionKind::Clipboard,
+                source: source.clone(),
             }),
         ) else {
             return;
@@ -892,78 +1046,92 @@ impl WprsDataDeviceState {
             return;
         };
         device.data_offer(&offer);
-        for mime_type in selection.mime_types() {
+        for mime_type in source.mime_types() {
             offer.offer(mime_type);
         }
         device.selection(Some(&offer));
     }
 
-    fn send_clipboard_to_focused_client(&mut self, dh: &DisplayHandle) {
-        if matches!(
-            &self.clipboard_selection,
-            Some(ClipboardSelection::Client(source)) if !source_is_alive(source)
-        ) {
-            self.clipboard_selection = None;
+    fn send_primary_to_device(
+        dh: &DisplayHandle,
+        device: &ZwpPrimarySelectionDeviceV1,
+        client_id: &ClientId,
+        source: Option<&SelectionOfferSource>,
+    ) {
+        let Some(source) = source else {
+            device.selection(None);
+            return;
+        };
+        let Ok(offer_id) = dh.backend_handle().create_object::<WprsServerState>(
+            client_id.clone(),
+            ZwpPrimarySelectionOfferV1::interface(),
+            device.version(),
+            Arc::new(SelectionOfferData {
+                kind: SelectionKind::Primary,
+                source: source.clone(),
+            }),
+        ) else {
+            return;
+        };
+        let Ok(offer) = ZwpPrimarySelectionOfferV1::from_id(dh, offer_id) else {
+            return;
+        };
+        device.data_offer(&offer);
+        for mime_type in source.mime_types() {
+            offer.offer(mime_type);
         }
-        let Some(focused_client) = self.clipboard_focus.clone() else {
+        device.selection(Some(&offer));
+    }
+
+    pub(crate) fn send_selection_to_focused_client(
+        &mut self,
+        dh: &DisplayHandle,
+        kind: SelectionKind,
+    ) {
+        self.prune_dead_local_selection(kind);
+        let Some(focused_client) = self.selection_focus.clone() else {
             return;
         };
         let focused_id = focused_client.id();
-        let selection = self.clipboard_selection.clone();
-        self.devices.retain(|weak| {
-            let Ok(device) = weak.upgrade() else {
-                return false;
-            };
-            if dh
-                .get_client(device.id())
-                .is_ok_and(|c| c.id() == focused_id)
-            {
-                Self::send_clipboard_to_device(dh, &device, &focused_id, selection.as_ref());
-            }
-            true
-        });
-    }
-
-    pub fn set_clipboard_focus(&mut self, dh: &DisplayHandle, client: Option<Client>) {
-        if self.clipboard_focus != client {
-            self.clipboard_focus = client;
-            self.send_clipboard_to_focused_client(dh);
-        }
-    }
-
-    pub fn set_host_clipboard_selection(&mut self, dh: &DisplayHandle, mime_types: Vec<String>) {
-        if let Some(ClipboardSelection::Client(old)) = self.clipboard_selection.take()
-            && source_is_alive(&old)
-        {
-            old.cancelled();
-        }
-        self.clipboard_selection = Some(ClipboardSelection::Host(mime_types));
-        self.send_clipboard_to_focused_client(dh);
-    }
-
-    /// Clears the active clipboard offer if it is host-proxied, leaving any
-    /// remote-app-owned clipboard selection intact.
-    pub fn clear_host_clipboard_selection(&mut self, dh: &DisplayHandle) {
-        if matches!(self.clipboard_selection, Some(ClipboardSelection::Host(_))) {
-            self.clipboard_selection = None;
-            self.send_clipboard_to_focused_client(dh);
-        }
-    }
-
-    pub fn request_client_clipboard(&self, mime_type: String, fd: OwnedFd) -> Result<()> {
-        match &self.clipboard_selection {
-            Some(ClipboardSelection::Client(source)) => {
-                if !source_is_alive(source) {
-                    bail!("active clipboard data source is no longer alive");
-                }
-                if !source_contains_mime(source, &mime_type) {
-                    bail!("requested clipboard mime type {mime_type:?} is not available");
-                }
-                source.send(mime_type, fd.as_fd());
-                Ok(())
+        let source = self.offer_source_for(kind);
+        match kind {
+            SelectionKind::Clipboard => {
+                self.devices.retain(|weak| {
+                    let Ok(device) = weak.upgrade() else {
+                        return false;
+                    };
+                    if dh
+                        .get_client(device.id())
+                        .is_ok_and(|c| c.id() == focused_id)
+                    {
+                        Self::send_clipboard_to_device(dh, &device, &focused_id, source.as_ref());
+                    }
+                    true
+                });
             },
-            Some(ClipboardSelection::Host(_)) => bail!("current clipboard selection is host-owned"),
-            None => bail!("no active clipboard selection"),
+            SelectionKind::Primary => {
+                self.primary_devices.retain(|weak| {
+                    let Ok(device) = weak.upgrade() else {
+                        return false;
+                    };
+                    if dh
+                        .get_client(device.id())
+                        .is_ok_and(|c| c.id() == focused_id)
+                    {
+                        Self::send_primary_to_device(dh, &device, &focused_id, source.as_ref());
+                    }
+                    true
+                });
+            },
+        }
+    }
+
+    pub fn set_selection_focus(&mut self, dh: &DisplayHandle, client: Option<Client>) {
+        if self.selection_focus != client {
+            self.selection_focus = client;
+            for kind in SelectionKind::ALL {
+                self.send_selection_to_focused_client(dh, kind);
+            }
         }
     }
 
@@ -1075,6 +1243,27 @@ impl WprsServerState {
         }
     }
 
+    fn on_client_selection_source_destroyed(
+        &mut self,
+        kind: SelectionKind,
+        source: &ClientSelectionSource,
+    ) {
+        let suppressed = !self.is_connected() || self.session_ref().session_locked;
+        if let ClearOutcome::Cleared { outbound_offer, .. } = self
+            .data_device_state
+            .selection
+            .clear_local_if(kind, suppressed, |current| current == source)
+        {
+            if let Some(msg) = outbound_offer {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Request::Selection(msg)));
+            }
+            self.data_device_state
+                .send_selection_to_focused_client(&self.dh, kind);
+        }
+    }
+
     fn on_data_source_destroyed(&mut self, source: &WlDataSource) {
         if self
             .data_device_state
@@ -1093,34 +1282,118 @@ impl WprsServerState {
             }
         }
 
-        if matches!(
-            &self.data_device_state.clipboard_selection,
-            Some(ClipboardSelection::Client(current)) if current == source
-        ) {
-            self.data_device_state.clipboard_selection = None;
-            self.data_device_state
-                .send_clipboard_to_focused_client(&self.dh);
+        self.on_client_selection_source_destroyed(
+            SelectionKind::Clipboard,
+            &ClientSelectionSource::Clipboard(source.clone()),
+        );
+    }
+
+    fn set_client_selection(
+        &mut self,
+        kind: SelectionKind,
+        new_source: Option<ClientSelectionSource>,
+        client_serial: Serial,
+    ) {
+        let host_serial = self
+            .active_session()
+            .and_then(|session| session.serial_map.get(client_serial));
+        let suppressed = !self.is_connected() || self.session_ref().session_locked;
+
+        match new_source {
+            Some(source) => {
+                let mime_types = source.mime_types();
+                if let SetLocalOutcome::Updated {
+                    previous,
+                    outbound_offer,
+                } = self.data_device_state.selection.set_local(
+                    kind,
+                    mime_types,
+                    host_serial,
+                    source.clone(),
+                    suppressed,
+                ) {
+                    if let SelectionOwner::Local { handle: old, .. } = previous
+                        && old != source
+                        && old.is_alive()
+                    {
+                        old.cancelled();
+                    }
+                    if let Some(msg) = outbound_offer {
+                        self.serializer
+                            .writer()
+                            .send(SendType::Object(Request::Selection(msg)));
+                    }
+                    self.data_device_state
+                        .send_selection_to_focused_client(&self.dh, kind);
+                }
+            },
+            None => {
+                if let ClearOutcome::Cleared {
+                    previous,
+                    outbound_offer,
+                } =
+                    self.data_device_state
+                        .selection
+                        .clear_selection(kind, host_serial, suppressed)
+                {
+                    if let SelectionOwner::Local { handle: old, .. } = previous
+                        && old.is_alive()
+                    {
+                        old.cancelled();
+                    }
+                    if let Some(msg) = outbound_offer {
+                        self.serializer
+                            .writer()
+                            .send(SendType::Object(Request::Selection(msg)));
+                    }
+                    self.data_device_state
+                        .send_selection_to_focused_client(&self.dh, kind);
+                }
+            },
         }
     }
 
-    fn set_client_clipboard_selection(&mut self, new_source: Option<WlDataSource>) {
-        if let Some(ClipboardSelection::Client(old)) = &self.data_device_state.clipboard_selection
-            && new_source.as_ref() != Some(old)
-            && source_is_alive(old)
-        {
-            old.cancelled();
+    pub(crate) fn apply_host_selection_offer(
+        &mut self,
+        kind: SelectionKind,
+        selection_id: SelectionId,
+        mime_types: Vec<String>,
+    ) {
+        let locked = self.session_ref().session_locked;
+        match self.data_device_state.selection.apply_peer_offer(
+            kind,
+            selection_id,
+            mime_types,
+            locked,
+            |_| Some(()),
+        ) {
+            ApplyPeerOutcome::Applied { previous } => {
+                if let SelectionOwner::Local { handle: old, .. } = previous
+                    && old.is_alive()
+                {
+                    old.cancelled();
+                }
+                self.data_device_state
+                    .send_selection_to_focused_client(&self.dh, kind);
+            },
+            ApplyPeerOutcome::ClearedPeer { .. } => {
+                self.data_device_state
+                    .send_selection_to_focused_client(&self.dh, kind);
+            },
+            ApplyPeerOutcome::IgnoredLocked => {
+                debug!("Ignoring peer SelectionMessage::Offer({kind:?}) while session is locked.");
+            },
+            ApplyPeerOutcome::NoChange | ApplyPeerOutcome::BackendUnavailable => {},
         }
-        if let Some(source) = &new_source {
-            let metadata = SourceMetadata::from_mime_types(source_metadata(source).mime_types);
-            self.serializer
-                .writer()
-                .send(SendType::Object(Request::Data(DataRequest::SourceRequest(
-                    DataSourceRequest::SetSelection(DataSource::Selection, metadata),
-                ))));
+    }
+
+    /// Clears every host-proxied selection (clipboard and primary) without
+    /// clobbering any remote-app-owned selection.
+    pub(crate) fn clear_host_selections(&mut self) {
+        for (kind, ()) in self.data_device_state.selection.clear_all_peer() {
+            self.data_device_state
+                .send_selection_to_focused_client(&self.dh, kind);
         }
-        self.data_device_state.clipboard_selection = new_source.map(ClipboardSelection::Client);
-        self.data_device_state
-            .send_clipboard_to_focused_client(&self.dh);
     }
 
     fn handle_start_drag(
@@ -1559,18 +1832,18 @@ impl Dispatch<WlDataDeviceManager, ()> for WprsServerState {
                 );
                 if Seat::<Self>::from_resource(&wl_seat).is_some_and(|s| s == state.seat) {
                     state.data_device_state.devices.push(device.downgrade());
-                    if state.data_device_state.clipboard_focus.as_ref() == Some(client) {
-                        if matches!(
-                            &state.data_device_state.clipboard_selection,
-                            Some(ClipboardSelection::Client(source)) if !source_is_alive(source)
-                        ) {
-                            state.data_device_state.clipboard_selection = None;
-                        }
+                    if state.data_device_state.selection_focus.as_ref() == Some(client) {
+                        state
+                            .data_device_state
+                            .prune_dead_local_selection(SelectionKind::Clipboard);
+                        let source = state
+                            .data_device_state
+                            .offer_source_for(SelectionKind::Clipboard);
                         WprsDataDeviceState::send_clipboard_to_device(
                             dh,
                             &device,
                             &client.id(),
-                            state.data_device_state.clipboard_selection.as_ref(),
+                            source.as_ref(),
                         );
                     }
                 } else {
@@ -1650,7 +1923,7 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for WprsServerState {
             } => {
                 state.handle_start_drag(resource, source, origin, icon, Serial::from(serial));
             },
-            wl_data_device::Request::SetSelection { source, .. } => {
+            wl_data_device::Request::SetSelection { source, serial } => {
                 let has_focus = state
                     .seat
                     .get_keyboard()
@@ -1659,7 +1932,11 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for WprsServerState {
                     debug!(?client, "denying setting selection by a non-focused client");
                     return;
                 }
-                state.set_client_clipboard_selection(source);
+                state.set_client_selection(
+                    SelectionKind::Clipboard,
+                    source.map(ClientSelectionSource::Clipboard),
+                    Serial::from(serial),
+                );
             },
             wl_data_device::Request::Release => {
                 state
@@ -1680,6 +1957,168 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for WprsServerState {
         state
             .data_device_state
             .devices
+            .retain(|weak| weak.id() != resource.id());
+    }
+}
+
+impl GlobalDispatch<ZwpPrimarySelectionDeviceManagerV1, ()> for WprsServerState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwpPrimarySelectionDeviceManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, ()> for WprsServerState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        _resource: &ZwpPrimarySelectionDeviceManagerV1,
+        request: zwp_primary_selection_device_manager_v1::Request,
+        _data: &(),
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_primary_selection_device_manager_v1::Request::CreateSource { id } => {
+                data_init.init(id, PrimarySourceUserData::new());
+            },
+            zwp_primary_selection_device_manager_v1::Request::GetDevice { id, seat: wl_seat } => {
+                let device = data_init.init(
+                    id,
+                    PrimaryDeviceUserData {
+                        wl_seat: wl_seat.clone(),
+                    },
+                );
+                if Seat::<Self>::from_resource(&wl_seat).is_some_and(|s| s == state.seat) {
+                    state
+                        .data_device_state
+                        .primary_devices
+                        .push(device.downgrade());
+                    if state.data_device_state.selection_focus.as_ref() == Some(client) {
+                        state
+                            .data_device_state
+                            .prune_dead_local_selection(SelectionKind::Primary);
+                        let source = state
+                            .data_device_state
+                            .offer_source_for(SelectionKind::Primary);
+                        WprsDataDeviceState::send_primary_to_device(
+                            dh,
+                            &device,
+                            &client.id(),
+                            source.as_ref(),
+                        );
+                    }
+                } else {
+                    error!(
+                        ?client,
+                        ?device,
+                        "Unmanaged seat given to a zwp_primary_selection_device_v1."
+                    );
+                }
+            },
+            zwp_primary_selection_device_manager_v1::Request::Destroy => {},
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionSourceV1, PrimarySourceUserData> for WprsServerState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpPrimarySelectionSourceV1,
+        request: zwp_primary_selection_source_v1::Request,
+        data: &PrimarySourceUserData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_primary_selection_source_v1::Request::Offer { mime_type } => {
+                data.mime_types.lock().unwrap().push(mime_type);
+            },
+            zwp_primary_selection_source_v1::Request::Destroy => {
+                data.alive.store(false, Ordering::Release);
+                state.on_client_selection_source_destroyed(
+                    SelectionKind::Primary,
+                    &ClientSelectionSource::Primary(resource.clone()),
+                );
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ZwpPrimarySelectionSourceV1,
+        data: &PrimarySourceUserData,
+    ) {
+        data.alive.store(false, Ordering::Release);
+        state.on_client_selection_source_destroyed(
+            SelectionKind::Primary,
+            &ClientSelectionSource::Primary(resource.clone()),
+        );
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for WprsServerState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwpPrimarySelectionDeviceV1,
+        request: zwp_primary_selection_device_v1::Request,
+        data: &PrimaryDeviceUserData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if Seat::<Self>::from_resource(&data.wl_seat).is_none_or(|s| s != state.seat) {
+            return;
+        }
+
+        match request {
+            zwp_primary_selection_device_v1::Request::SetSelection { source, serial } => {
+                let has_focus = state
+                    .seat
+                    .get_keyboard()
+                    .is_some_and(|kbd| kbd.client_of_object_has_focus(&resource.id()));
+                if !has_focus {
+                    debug!(
+                        ?client,
+                        "denying setting primary selection by a non-focused client"
+                    );
+                    return;
+                }
+                state.set_client_selection(
+                    SelectionKind::Primary,
+                    source.map(ClientSelectionSource::Primary),
+                    Serial::from(serial),
+                );
+            },
+            zwp_primary_selection_device_v1::Request::Destroy => {
+                state
+                    .data_device_state
+                    .primary_devices
+                    .retain(|weak| weak.id() != resource.id());
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ZwpPrimarySelectionDeviceV1,
+        _data: &PrimaryDeviceUserData,
+    ) {
+        state
+            .data_device_state
+            .primary_devices
             .retain(|weak| weak.id() != resource.id());
     }
 }

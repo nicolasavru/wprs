@@ -28,6 +28,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::EventQueue;
@@ -216,6 +223,11 @@ pub struct AppOffer {
     pub mime_types: Vec<String>,
 }
 
+pub struct AppPrimaryOffer {
+    pub offer: ZwpPrimarySelectionOfferV1,
+    pub mime_types: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct AppClientState {
     compositor: Option<WlCompositor>,
@@ -226,6 +238,8 @@ pub struct AppClientState {
     keyboard: Option<WlKeyboard>,
     data_device_manager: Option<WlDataDeviceManager>,
     data_device: Option<WlDataDevice>,
+    primary_manager: Option<ZwpPrimarySelectionDeviceManagerV1>,
+    primary_device: Option<ZwpPrimarySelectionDeviceV1>,
     xdg_wm_base: Option<XdgWmBase>,
     xdg_decoration_manager: Option<ZxdgDecorationManagerV1>,
     content_type_manager: Option<WpContentTypeManagerV1>,
@@ -241,10 +255,13 @@ pub struct AppClientState {
     pub keyboard_events: Vec<AppKeyboardEvent>,
 
     offers: HashMap<ObjectId, OfferRecord>,
+    primary_offers: HashMap<ObjectId, Vec<String>>,
     pub selection_offer: Option<AppOffer>,
+    pub primary_selection_offer: Option<AppPrimaryOffer>,
     pub dnd_offer: Option<AppOffer>,
     pub dnd_events: Vec<AppDndEvent>,
     source_payloads: HashMap<ObjectId, Vec<u8>>,
+    primary_source_payloads: HashMap<ObjectId, Vec<u8>>,
     active_writers: Vec<AsyncPipeWriter>,
 }
 
@@ -254,6 +271,11 @@ impl AppClientState {
             && let (Some(manager), Some(seat)) = (&self.data_device_manager, &self.seat)
         {
             self.data_device = Some(manager.get_data_device(seat, qh, ()));
+        }
+        if self.primary_device.is_none()
+            && let (Some(manager), Some(seat)) = (&self.primary_manager, &self.seat)
+        {
+            self.primary_device = Some(manager.get_device(seat, qh, ()));
         }
     }
 
@@ -265,6 +287,7 @@ impl AppClientState {
             && self.pointer.is_some()
             && self.keyboard.is_some()
             && self.data_device.is_some()
+            && self.primary_device.is_some()
             && self.xdg_wm_base.is_some()
             && self.xdg_decoration_manager.is_some()
             && self.content_type_manager.is_some()
@@ -302,6 +325,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "wl_data_device_manager" => {
                     state.data_device_manager = Some(registry.bind(name, version.min(3), qh, ()));
+                    state.maybe_create_data_device(qh);
+                },
+                "zwp_primary_selection_device_manager_v1" => {
+                    state.primary_manager = Some(registry.bind(name, version.min(1), qh, ()));
                     state.maybe_create_data_device(qh);
                 },
                 "xdg_wm_base" => {
@@ -930,6 +957,94 @@ impl Dispatch<WlDataDevice, ()> for AppClientState {
     ]);
 }
 
+impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpPrimarySelectionDeviceManagerV1,
+        _event: <ZwpPrimarySelectionDeviceManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionSourceV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        source: &ZwpPrimarySelectionSourceV1,
+        event: zwp_primary_selection_source_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_primary_selection_source_v1::Event::Send { fd, .. } => {
+                let payload = state
+                    .primary_source_payloads
+                    .get(&source.id())
+                    .expect(
+                        "Received zwp_primary_selection_source_v1.send for unregistered source.",
+                    )
+                    .clone();
+                state.active_writers.push(AsyncPipeWriter::new(fd, payload));
+            },
+            zwp_primary_selection_source_v1::Event::Cancelled => {
+                state.primary_source_payloads.remove(&source.id());
+                source.destroy();
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionOfferV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        offer: &ZwpPrimarySelectionOfferV1,
+        event: zwp_primary_selection_offer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwp_primary_selection_offer_v1::Event::Offer { mime_type } = event {
+            state
+                .primary_offers
+                .entry(offer.id())
+                .or_default()
+                .push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpPrimarySelectionDeviceV1,
+        event: zwp_primary_selection_device_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_primary_selection_device_v1::Event::DataOffer { offer } => {
+                state.primary_offers.insert(offer.id(), Vec::new());
+            },
+            zwp_primary_selection_device_v1::Event::Selection { id } => {
+                state.primary_selection_offer = id.map(|offer| {
+                    let mime_types = state.primary_offers.remove(&offer.id()).unwrap_or_default();
+                    AppPrimaryOffer { offer, mime_types }
+                });
+            },
+            _ => {},
+        }
+    }
+
+    event_created_child!(AppClientState, ZwpPrimarySelectionDeviceV1, [
+        zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (ZwpPrimarySelectionOfferV1, ()),
+    ]);
+}
+
 /// Owned `wl_shm` buffer backed by an unlinked temporary file.
 pub struct AppShmBuffer {
     pub wl_buffer: WlBuffer,
@@ -1254,6 +1369,58 @@ impl RemoteApp {
         source
     }
 
+    pub fn clear_clipboard_selection(&self, serial: u32) {
+        let device = self
+            .state
+            .data_device
+            .as_ref()
+            .expect("Remote app has not created wl_data_device.");
+        device.set_selection(None, serial);
+        self.conn
+            .flush()
+            .expect("Failed to flush clear_clipboard_selection.");
+    }
+
+    pub fn set_primary_selection(
+        &mut self,
+        mime_type: &str,
+        payload: Vec<u8>,
+        serial: u32,
+    ) -> ZwpPrimarySelectionSourceV1 {
+        let mgr = self
+            .state
+            .primary_manager
+            .as_ref()
+            .expect("Remote app has not bound zwp_primary_selection_device_manager_v1.");
+        let device = self
+            .state
+            .primary_device
+            .as_ref()
+            .expect("Remote app has not created zwp_primary_selection_device_v1.");
+        let source = mgr.create_source(&self.qh, ());
+        source.offer(mime_type.to_string());
+        self.state
+            .primary_source_payloads
+            .insert(source.id(), payload);
+        device.set_selection(Some(&source), serial);
+        self.conn
+            .flush()
+            .expect("Failed to flush primary set_selection.");
+        source
+    }
+
+    pub fn clear_primary_selection(&self, serial: u32) {
+        let device = self
+            .state
+            .primary_device
+            .as_ref()
+            .expect("Remote app has not created zwp_primary_selection_device_v1.");
+        device.set_selection(None, serial);
+        self.conn
+            .flush()
+            .expect("Failed to flush clear_primary_selection.");
+    }
+
     pub fn receive_data_offer(&self, offer: &WlDataOffer, mime_type: &str) -> AsyncPipeReader {
         let (reader, write_fd) = AsyncPipeReader::pipe();
         offer.receive(mime_type.to_string(), write_fd.as_fd());
@@ -1271,6 +1438,29 @@ impl RemoteApp {
             .as_ref()
             .expect("Remote app has no active clipboard selection offer.");
         self.receive_data_offer(&offer.offer, mime_type)
+    }
+
+    pub fn receive_primary_data_offer(
+        &self,
+        offer: &ZwpPrimarySelectionOfferV1,
+        mime_type: &str,
+    ) -> AsyncPipeReader {
+        let (reader, write_fd) = AsyncPipeReader::pipe();
+        offer.receive(mime_type.to_string(), write_fd.as_fd());
+        drop(write_fd);
+        self.conn
+            .flush()
+            .expect("Failed to flush primary offer receive.");
+        reader
+    }
+
+    pub fn receive_primary_offer(&self, mime_type: &str) -> AsyncPipeReader {
+        let offer = self
+            .state
+            .primary_selection_offer
+            .as_ref()
+            .expect("Remote app has no active primary selection offer.");
+        self.receive_primary_data_offer(&offer.offer, mime_type)
     }
 
     pub fn accept_dnd_offer(&self, serial: u32, mime_type: &str, action: DndAction) {

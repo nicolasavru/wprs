@@ -126,6 +126,7 @@ pub enum Request {
     CursorImage(wayland::CursorImage),
     Toplevel(xdg_shell::ToplevelRequest),
     Popup(xdg_shell::PopupRequest),
+    Selection(wayland::SelectionMessage),
     Data(wayland::DataRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
@@ -139,6 +140,7 @@ pub enum Event {
     KeyboardEvent(wayland::KeyboardEvent),
     Toplevel(xdg_shell::ToplevelEvent),
     Popup(xdg_shell::PopupEvent),
+    Selection(wayland::SelectionMessage),
     Data(wayland::DataEvent),
     Surface(wayland::SurfaceEvent),
     SetCompressionMode(CompressionMode),
@@ -198,7 +200,8 @@ impl Serializable for Request {
                 status: wayland::CursorImageStatus::Hidden | wayland::CursorImageStatus::Named(_),
                 ..
             }) => OutboundPriority::High,
-            Self::Data(wayland::DataRequest::TransferData(..)) => OutboundPriority::Bulk,
+            Self::Selection(wayland::SelectionMessage::Data { .. })
+            | Self::Data(wayland::DataRequest::TransferData(..)) => OutboundPriority::Bulk,
             Self::Surface(_)
             | Self::CursorImage(wayland::CursorImage {
                 status: wayland::CursorImageStatus::Surface { .. },
@@ -206,6 +209,9 @@ impl Serializable for Request {
             })
             | Self::Toplevel(_)
             | Self::Popup(_)
+            | Self::Selection(
+                wayland::SelectionMessage::Offer { .. } | wayland::SelectionMessage::Read { .. },
+            )
             | Self::Data(
                 wayland::DataRequest::SourceRequest(_)
                 | wayland::DataRequest::DestinationRequest(_),
@@ -231,18 +237,22 @@ fn single_surface_motion_only(events: &[wayland::PointerEvent]) -> Option<waylan
 impl Serializable for Event {
     fn priority(&self) -> OutboundPriority {
         match self {
-            Self::Data(wayland::DataEvent::TransferData(..)) => OutboundPriority::Bulk,
-            // `wprsc` never sends `RawBuffer`s, so keeping all non-`TransferData`
-            // client->server events in `Normal` gives a single strict-FIFO lane
-            // that preempts `Bulk` clipboard chunks every `<= 64 KiB` without
-            // triggering `High`'s tile-interleave atomic/notify path (`High`
-            // stays strictly reserved for messages eligible to preempt
-            // mid-`RawBuffer` at tile boundaries).
+            Self::Selection(wayland::SelectionMessage::Data { .. })
+            | Self::Data(wayland::DataEvent::TransferData(..)) => OutboundPriority::Bulk,
+            // `wprsc` never sends `RawBuffer`s, so keeping all non-`Data` /
+            // non-`TransferData` client->server events in `Normal` gives a
+            // single strict-FIFO lane that preempts `Bulk` selection chunks
+            // every `<= 64 KiB` without triggering `High`'s tile-interleave
+            // atomic/notify path (`High` stays strictly reserved for messages
+            // eligible to preempt mid-`RawBuffer` at tile boundaries).
             Self::Output(_)
             | Self::PointerFrame(_)
             | Self::KeyboardEvent(_)
             | Self::Toplevel(_)
             | Self::Popup(_)
+            | Self::Selection(
+                wayland::SelectionMessage::Offer { .. } | wayland::SelectionMessage::Read { .. },
+            )
             | Self::Data(
                 wayland::DataEvent::SourceEvent(_) | wayland::DataEvent::DestinationEvent(_),
             )

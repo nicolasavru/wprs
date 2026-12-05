@@ -80,6 +80,7 @@ use smithay_client_toolkit::shm::ShmHandler;
 use tracing::Span;
 
 use crate::args;
+use crate::client::HostSelectionOffer;
 use crate::client::RemoteClient;
 use crate::client::Role;
 use crate::client::SeatObject;
@@ -91,15 +92,14 @@ use crate::serialization::SendType;
 use crate::serialization::wayland;
 use crate::serialization::wayland::DataDestinationEvent;
 use crate::serialization::wayland::DataEvent;
-use crate::serialization::wayland::DataSource;
 use crate::serialization::wayland::DataSourceEvent;
-use crate::serialization::wayland::DataTransferTarget;
 use crate::serialization::wayland::DragEnter;
 use crate::serialization::wayland::KeyInner;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::KeyboardEvent;
 use crate::serialization::wayland::Output;
 use crate::serialization::wayland::OutputEvent;
+use crate::serialization::wayland::SelectionKind;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload::OutputsChanged;
 use crate::serialization::wayland::WlSurfaceId;
@@ -721,6 +721,7 @@ impl PointerHandler for WprsClientState {
                     if suppress {
                         false
                     } else {
+                        self.input.last_implicit_grab_serial = Some(serial);
                         self.input.last_mouse_down_serial = Some(serial);
                         self.input.sent_pressed_buttons.insert(button);
                         true
@@ -861,20 +862,15 @@ impl DataDeviceHandler for WprsClientState {
         _qh: &QueueHandle<Self>,
         data_device: &WlDataDevice,
     ) {
-        let data_device = self.input.data_device_for(data_device).unwrap().data();
-        let Some(offer) = data_device.selection_offer() else {
-            self.selection.clipboard_offer = None;
-            return;
-        };
-        let mime_types = offer.with_mime_types(<[String]>::to_vec);
-        if mime_types.iter().any(|m| m == "_wprs_marker") {
-            self.selection.clipboard_offer = None;
-            return;
-        }
-        self.selection.clipboard_offer = Some(offer);
-        if !self.is_session_locked() {
-            self.send_selection_set(DataSource::Selection, mime_types);
-        }
+        let offer = self
+            .input
+            .data_device_for(data_device)
+            .and_then(|dd| dd.data().selection_offer())
+            .map(|offer| {
+                let mime_types = offer.with_mime_types(<[String]>::to_vec);
+                (HostSelectionOffer::Clipboard(offer), mime_types)
+            });
+        self.on_host_selection_offer(SelectionKind::Clipboard, offer);
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -979,7 +975,7 @@ impl DataSourceHandler for WprsClientState {
         }
     }
 
-    #[instrument(skip(self, _conn, _qh), level = "debug")]
+    #[instrument(skip(self, _conn, _qh, write_pipe), level = "debug")]
     fn send_request(
         &mut self,
         _conn: &Connection,
@@ -991,16 +987,22 @@ impl DataSourceHandler for WprsClientState {
         if self.is_session_locked() {
             return;
         }
-        let Some(target) = self.selection.transfer_target_for(source) else {
-            warn!("request for unknown source");
+        let Some(source_id) = self.selection.dnd_source_id_for(source) else {
+            if !self.on_host_source_send_request(SelectionKind::Clipboard, mime, write_pipe, |h| {
+                h.matches_data_source(source)
+            }) {
+                debug!("Ignoring send_request for inactive data source.");
+            }
             return;
         };
-        let transfer_id = self.selection.register_send_pipe(OwnedFd::from(write_pipe));
+        let transfer_id = self.selection.coordinator.allocate_transfer_id();
+        self.pipe_pump
+            .start_write(transfer_id, OwnedFd::from(write_pipe));
         self.serializer
             .writer()
             .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
-                DataSourceEvent::MimeTypeSendRequestedByDestination {
-                    target,
+                DataSourceEvent::DnDSendRequested {
+                    source_id,
                     mime_type: mime,
                     transfer_id,
                 },
@@ -1010,10 +1012,7 @@ impl DataSourceHandler for WprsClientState {
     #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn cancelled(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, source: &WlDataSource) {
         if self
-            .selection
-            .clipboard_source
-            .take_if(|s| s.inner() == source)
-            .is_some()
+            .on_host_source_cancelled(SelectionKind::Clipboard, |h| h.matches_data_source(source))
         {
             // Dropping `CopyPasteSource` destroys the underlying `WlDataSource`.
         } else if let Some(source_id) = self.selection.take_dnd_source_matching(source) {
@@ -1024,8 +1023,10 @@ impl DataSourceHandler for WprsClientState {
                     DataSourceEvent::DnDCancelled { source_id },
                 ))));
         } else {
-            warn!("cancellation for unknown source");
-            source.destroy();
+            debug!("Ignoring cancellation for inactive data source.");
+            if source.is_alive() {
+                source.destroy();
+            }
         }
     }
 
@@ -1085,32 +1086,23 @@ impl PrimarySelectionDeviceHandler for WprsClientState {
         if self.globals.primary_selection_manager_state.is_none() {
             return;
         }
-        let primary_selection_device = &self
+        let offer = self
             .input
             .seat_objects
             .iter()
             .filter_map(|seat| seat.primary_selection_device.as_ref())
             .find(|device| device.inner() == primary_selection_device)
-            .unwrap()
-            .data();
-        let Some(offer) = primary_selection_device.selection_offer() else {
-            self.selection.primary_offer = None;
-            return;
-        };
-        let mime_types = offer.with_mime_types(<[String]>::to_vec);
-        if mime_types.iter().any(|m| m == "_wprs_marker") {
-            self.selection.primary_offer = None;
-            return;
-        }
-        self.selection.primary_offer = Some(offer);
-        if !self.is_session_locked() {
-            self.send_selection_set(DataSource::Primary, mime_types);
-        }
+            .and_then(|device| device.data().selection_offer())
+            .map(|offer| {
+                let mime_types = offer.with_mime_types(<[String]>::to_vec);
+                (HostSelectionOffer::Primary(offer), mime_types)
+            });
+        self.on_host_selection_offer(SelectionKind::Primary, offer);
     }
 }
 
 impl PrimarySelectionSourceHandler for WprsClientState {
-    #[instrument(skip(self, _conn, _qh), level = "debug")]
+    #[instrument(skip(self, _conn, _qh, write_pipe), level = "debug")]
     fn send_request(
         &mut self,
         _conn: &Connection,
@@ -1119,27 +1111,10 @@ impl PrimarySelectionSourceHandler for WprsClientState {
         mime: String,
         write_pipe: WritePipe,
     ) {
-        if self.is_session_locked() {
-            return;
-        }
-        if self
-            .selection
-            .primary_source
-            .as_ref()
-            .is_some_and(|s| s.inner() == source)
-        {
-            let transfer_id = self.selection.register_send_pipe(OwnedFd::from(write_pipe));
-            self.serializer
-                .writer()
-                .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
-                    DataSourceEvent::MimeTypeSendRequestedByDestination {
-                        target: DataTransferTarget::Primary,
-                        mime_type: mime,
-                        transfer_id,
-                    },
-                ))));
-        } else {
-            warn!("request for unknown source");
+        if !self.on_host_source_send_request(SelectionKind::Primary, mime, write_pipe, |h| {
+            h.matches_primary_source(source)
+        }) {
+            debug!("Ignoring send_request for inactive primary selection source.");
         }
     }
 
@@ -1150,9 +1125,12 @@ impl PrimarySelectionSourceHandler for WprsClientState {
         _qh: &QueueHandle<Self>,
         source: &ZwpPrimarySelectionSourceV1,
     ) {
-        self.selection
-            .primary_source
-            .take_if(|s| s.inner() == source);
+        if !self
+            .on_host_source_cancelled(SelectionKind::Primary, |h| h.matches_primary_source(source))
+            && source.is_alive()
+        {
+            source.destroy();
+        }
     }
 }
 

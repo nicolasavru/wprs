@@ -38,6 +38,7 @@ use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::wayland::CursorImage;
 use crate::serialization::wayland::CursorImageStatus;
 use crate::serialization::wayland::DataRequest;
+use crate::serialization::wayland::SelectionMessage;
 
 impl WprsClientState {
     #[instrument(skip(self), level = "debug")]
@@ -156,6 +157,7 @@ impl WprsClientState {
                         status: CursorImageStatus::Hidden | CursorImageStatus::Named(_),
                         ..
                     })
+                    | Request::Selection(SelectionMessage::Data { .. })
                     | Request::Data(DataRequest::TransferData(..))
             )
         )
@@ -167,6 +169,7 @@ impl WprsClientState {
             RecvType::Object(Request::CursorImage(cursor_image)) => {
                 self.handle_cursor_image(cursor_image)
             },
+            RecvType::Object(Request::Selection(selection)) => self.handle_selection(selection),
             RecvType::Object(Request::Data(data)) => self.handle_data(data),
             other => unreachable!("non-immediate request routed to immediate handler: {other:?}"),
         }
@@ -186,6 +189,7 @@ impl WprsClientState {
             RecvType::Object(Request::CursorImage(cursor_image)) => {
                 self.handle_cursor_image(cursor_image)
             },
+            RecvType::Object(Request::Selection(selection)) => self.handle_selection(selection),
             RecvType::Object(Request::Data(data)) => self.handle_data(data),
             RecvType::Object(Request::ClientDisconnected(client)) => {
                 self.handle_client_disconnected(client)

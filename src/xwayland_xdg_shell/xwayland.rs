@@ -12,11 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fs::File;
-use std::io;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
-use std::thread;
 
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::Logical;
@@ -401,21 +398,9 @@ impl XwmHandler for WprsState {
             },
         };
 
-        if let Some(mut read_pipe) = read_pipe {
-            debug!("spawning send_selection thread for mime {mime_type}");
-            thread::spawn(move || {
-                debug!("in send_selection thread for mime {mime_type}");
-                let mut f = File::from(fd);
-
-                // NOTE: this block is useful debugging.
-                // let mut buf = Vec::new();
-                // let bytes_copied = read_pipe.read_to_end(&mut buf).unwrap();
-                // debug!("read selection: {buf:?}");
-                // f.write_all(&buf);
-
-                let bytes_copied = io::copy(&mut read_pipe, &mut f);
-                debug!("wrote selection: {bytes_copied:?} bytes");
-            });
+        if let Some(read_pipe) = read_pipe {
+            debug!(%mime_type, "Starting non-blocking XWayland selection pipe relay.");
+            self.pipe_pump.start_relay(OwnedFd::from(read_pipe), fd);
         }
     }
 

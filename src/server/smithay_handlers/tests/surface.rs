@@ -1304,12 +1304,14 @@ fn test_client_session_remove_surface_returns_held_callbacks_and_disconnect_rese
     use crate::serialization::Event;
     use crate::serialization::RecvType;
     use crate::serialization::wayland::AxisScroll;
-    use crate::serialization::wayland::DataTransferTarget;
     use crate::serialization::wayland::KeyInner;
     use crate::serialization::wayland::KeyState;
     use crate::serialization::wayland::KeyboardEvent;
     use crate::serialization::wayland::PointerEvent;
     use crate::serialization::wayland::PointerEventKind;
+    use crate::serialization::wayland::SelectionId;
+    use crate::serialization::wayland::SelectionKind;
+    use crate::serialization::wayland::SelectionMessage;
 
     let mut h = WaylandTestHarness::new(true);
     h.state.frame_interval = Duration::ZERO;
@@ -1452,9 +1454,19 @@ fn test_client_session_remove_surface_returns_held_callbacks_and_disconnect_rese
             state: KeyState::Pressed,
         }))),
     );
+    h.state.handle_event(
+        conn1,
+        RecvType::Object(Event::Selection(SelectionMessage::Offer {
+            kind: SelectionKind::Clipboard,
+            selection_id: SelectionId(1),
+            serial: None,
+            mime_types: vec!["text/plain".to_string()],
+        })),
+    );
     let (pipe_read, pipe_write) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
-    h.state.request_host_data_transfer(
-        DataTransferTarget::Selection,
+    h.state.request_host_selection_read(
+        SelectionKind::Clipboard,
+        SelectionId(1),
         "text/plain".to_string(),
         pipe_write,
     );
@@ -1465,11 +1477,12 @@ fn test_client_session_remove_surface_returns_held_callbacks_and_disconnect_rese
         .expect("pointer button press must produce server serial");
     assert!(!h.state.session_ref().pressed_keys.is_empty());
     assert!(!h.state.session_ref().pressed_buttons.is_empty());
-    assert!(!h.state.session_ref().pending_receive_pipes.is_empty());
+    assert!(!h.state.pipe_pump.is_empty());
     assert!(h.state.session_ref().frame_backpressure.is_deferred(sid));
 
     h.disconnect_wprsc();
     assert!(h.state.session.is_none());
+    assert!(h.state.pipe_pump.is_empty());
     let kbd = h.state.seat.get_keyboard().unwrap();
     assert!(kbd.pressed_keys().is_empty());
     assert!(kbd.current_focus().is_none());
@@ -1505,6 +1518,6 @@ fn test_client_session_remove_surface_returns_held_callbacks_and_disconnect_rese
     assert!(session.serial_map.get(old_button_serial.into()).is_none());
     assert!(session.pressed_keys.is_empty());
     assert!(session.pressed_buttons.is_empty());
-    assert!(session.pending_receive_pipes.is_empty());
     assert!(!session.heartbeat.is_stalled(Instant::now()));
+    assert!(h.state.pipe_pump.is_empty());
 }

@@ -16,14 +16,10 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
-use std::fs::File;
 use std::mem;
 use std::os::fd::OwnedFd;
-use std::thread;
 use std::time::Instant;
 
-use nix::fcntl::OFlag;
-use nix::unistd;
 use smithay::backend::input::ButtonState;
 use smithay::backend::input::InputTime;
 use smithay::backend::input::KeyState as SmithayKeyState;
@@ -55,13 +51,13 @@ use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
-use smithay::wayland::selection::primary_selection;
 use smithay::wayland::shell::xdg::ToplevelStateSet;
 
 use crate::args;
 use crate::compositor_utils;
 use crate::constants;
 use crate::filtering;
+use crate::pipe_pump;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
 use crate::serialization::CompressionMode;
@@ -79,10 +75,8 @@ use crate::serialization::wayland::DataDestinationEvent;
 use crate::serialization::wayland::DataDestinationRequest;
 use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::DataRequest;
-use crate::serialization::wayland::DataSource;
 use crate::serialization::wayland::DataSourceEvent;
 use crate::serialization::wayland::DataToTransfer;
-use crate::serialization::wayland::DataTransferTarget;
 use crate::serialization::wayland::KeyInner;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::KeyboardEvent;
@@ -92,6 +86,9 @@ use crate::serialization::wayland::PointerEventKind;
 use crate::serialization::wayland::RawModifiers;
 use crate::serialization::wayland::RepeatInfo;
 use crate::serialization::wayland::Role;
+use crate::serialization::wayland::SelectionId;
+use crate::serialization::wayland::SelectionKind;
+use crate::serialization::wayland::SelectionMessage;
 use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
@@ -118,7 +115,6 @@ use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::has_deferred_sync_descendant;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::smithay_handlers::take_dirty_sync_descendants;
-use crate::utils;
 
 enum UnknownSurfaceErr {
     ObjectId(WlSurfaceId),
@@ -1110,6 +1106,8 @@ impl WprsServerState {
         let Some(mut session) = self.session.take() else {
             return;
         };
+        self.pipe_pump.cancel_all(false);
+        self.clear_host_selections();
         self.reset_dnd_state(&mut session.pressed_buttons);
         self.reset_input_state(
             mem::take(&mut session.pressed_keys),
@@ -1133,9 +1131,9 @@ impl WprsServerState {
                 );
             }
         }
-        // Dropping `session` closes `pending_receive_pipes` and discards all
-        // remaining per-session state (`surfaces`, `frame_backpressure`,
-        // `heartbeat`, `last_pointer_pos`, `serial_map`).
+        // Dropping `session` discards all remaining per-session state
+        // (`surfaces`, `frame_backpressure`, `heartbeat`, `last_pointer_pos`,
+        // `serial_map`).
     }
 
     pub(crate) fn check_client_stall(&mut self, now: Instant) -> bool {
@@ -1494,8 +1492,7 @@ impl WprsServerState {
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
         }
-        self.data_device_state.set_clipboard_focus(&self.dh, None);
-        primary_selection::set_primary_focus(&self.dh, &self.seat, None);
+        self.data_device_state.set_selection_focus(&self.dh, None);
         self.release_pressed_keys(pressed_keys)
             .log_and_ignore(loc!());
         let seat = self.seat.clone();
@@ -1586,14 +1583,12 @@ impl WprsServerState {
                 debug!("setting keyboard focus to surface {surface:?}");
                 keyboard.set_focus(self, Some(surface), serial);
                 self.data_device_state
-                    .set_clipboard_focus(&self.dh, Some(client.clone()));
-                primary_selection::set_primary_focus(&self.dh, &self.seat, Some(client));
+                    .set_selection_focus(&self.dh, Some(client));
             },
             KeyboardEvent::Leave { serial } => {
                 let serial = self.session_mut().serial_map.insert(serial);
                 keyboard.set_focus(self, None, serial);
-                self.data_device_state.set_clipboard_focus(&self.dh, None);
-                primary_selection::set_primary_focus(&self.dh, &self.seat, None);
+                self.data_device_state.set_selection_focus(&self.dh, None);
                 self.release_all_pressed_keys().location(loc!())?;
             },
             KeyboardEvent::Key(KeyInner {
@@ -1949,29 +1944,138 @@ impl WprsServerState {
         Ok(())
     }
 
-    pub(crate) fn request_host_data_transfer(
+    pub(crate) fn request_host_selection_read(
         &mut self,
-        target: DataTransferTarget,
+        kind: SelectionKind,
+        selection_id: SelectionId,
         mime_type: String,
         fd: OwnedFd,
     ) {
         if !self.is_connected() || self.session_ref().session_locked {
             return;
         }
-        let transfer_id = self.next_transfer_id;
-        self.next_transfer_id += 1;
-        self.session_mut()
-            .pending_receive_pipes
-            .insert(transfer_id, fd);
+        if !self.data_device_state.selection.matches_peer_read(
+            kind,
+            selection_id,
+            &mime_type,
+            false,
+        ) {
+            return;
+        }
+        let transfer_id = self.data_device_state.selection.allocate_transfer_id();
+        self.pipe_pump.start_write(transfer_id, fd);
+        self.serializer
+            .writer()
+            .send(SendType::Object(Request::Selection(
+                SelectionMessage::Read {
+                    kind,
+                    selection_id,
+                    transfer_id,
+                    mime_type,
+                },
+            )));
+    }
+
+    pub(crate) fn request_host_dnd_transfer(
+        &mut self,
+        offer_id: u64,
+        mime_type: String,
+        fd: OwnedFd,
+    ) {
+        if !self.is_connected() || self.session_ref().session_locked {
+            return;
+        }
+        let transfer_id = self.data_device_state.selection.allocate_transfer_id();
+        self.pipe_pump.start_write(transfer_id, fd);
         self.serializer
             .writer()
             .send(SendType::Object(Request::Data(
-                DataRequest::DestinationRequest(DataDestinationRequest::RequestDataTransfer {
-                    target,
+                DataRequest::DestinationRequest(DataDestinationRequest::DnDRequestDataTransfer {
+                    offer_id,
                     mime_type,
                     transfer_id,
                 }),
             )));
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn handle_selection_event(&mut self, selection_event: SelectionMessage) -> Result<()> {
+        match selection_event {
+            SelectionMessage::Offer {
+                kind,
+                selection_id,
+                serial: _,
+                mime_types,
+            } => {
+                self.apply_host_selection_offer(kind, selection_id, mime_types);
+            },
+            SelectionMessage::Read {
+                kind,
+                selection_id,
+                transfer_id,
+                mime_type,
+            } => {
+                let writer = self.serializer.writer();
+                let Some(conn_id) = writer.active_conn_id() else {
+                    return Ok(());
+                };
+                let locked = self.session_ref().session_locked;
+                let source = self
+                    .data_device_state
+                    .selection
+                    .local_handle_for_read(kind, selection_id, &mime_type, locked)
+                    .filter(|source| source.is_alive())
+                    .cloned();
+                let Some(source) = source else {
+                    writer.send_on_connection(
+                        conn_id,
+                        SendType::Object(Request::Selection(SelectionMessage::Data {
+                            transfer_id,
+                            chunk: DataToTransfer::empty_eof(),
+                        })),
+                    );
+                    return Ok(());
+                };
+                let (recv_fd, send_fd) = match pipe_pump::create_nonblocking_read_pipe() {
+                    Ok(fds) => fds,
+                    Err(err) => {
+                        writer.send_on_connection(
+                            conn_id,
+                            SendType::Object(Request::Selection(SelectionMessage::Data {
+                                transfer_id,
+                                chunk: DataToTransfer::empty_eof(),
+                            })),
+                        );
+                        return Err(err).location(loc!());
+                    },
+                };
+                source.send(mime_type, send_fd);
+                _ = self.dh.flush_clients();
+                self.pipe_pump
+                    .start_read(transfer_id, recv_fd, move |chunk| {
+                        debug!(
+                            transfer_id = transfer_id.0,
+                            len = chunk.data.len(),
+                            eof = chunk.eof,
+                            "Streaming selection chunk to client."
+                        );
+                        writer.send_on_connection(
+                            conn_id,
+                            SendType::Object(Request::Selection(SelectionMessage::Data {
+                                transfer_id,
+                                chunk,
+                            })),
+                        )
+                    });
+            },
+            SelectionMessage::Data { transfer_id, chunk } => {
+                if self.session_ref().session_locked {
+                    return Ok(());
+                }
+                self.pipe_pump.push_chunk(transfer_id, chunk);
+            },
+        }
+        Ok(())
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -1983,8 +2087,8 @@ impl WprsServerState {
             }) => {
                 self.handle_dnd_source_target(source_id, mime_type);
             },
-            DataEvent::SourceEvent(DataSourceEvent::MimeTypeSendRequestedByDestination {
-                target,
+            DataEvent::SourceEvent(DataSourceEvent::DnDSendRequested {
+                source_id,
                 mime_type,
                 transfer_id,
             }) => {
@@ -1992,8 +2096,17 @@ impl WprsServerState {
                 let Some(conn_id) = writer.active_conn_id() else {
                     return Ok(());
                 };
-                let pipe_res = unistd::pipe2(OFlag::O_CLOEXEC).location(loc!());
-                let (recv_fd, send_fd) = match pipe_res {
+                if self.session_ref().session_locked {
+                    writer.send_on_connection(
+                        conn_id,
+                        SendType::Object(Request::Data(DataRequest::TransferData(
+                            transfer_id,
+                            DataToTransfer::empty_eof(),
+                        ))),
+                    );
+                    return Ok(());
+                }
+                let (recv_fd, send_fd) = match pipe_pump::create_nonblocking_read_pipe() {
                     Ok(fds) => fds,
                     Err(err) => {
                         writer.send_on_connection(
@@ -2003,25 +2116,13 @@ impl WprsServerState {
                                 DataToTransfer::empty_eof(),
                             ))),
                         );
-                        return Err(err);
+                        return Err(err).location(loc!());
                     },
                 };
-
-                let send_res = match target {
-                    DataTransferTarget::Selection => self
-                        .data_device_state
-                        .request_client_clipboard(mime_type, send_fd),
-                    DataTransferTarget::Primary => {
-                        primary_selection::request_primary_client_selection(
-                            &self.seat, mime_type, send_fd,
-                        )
-                        .location(loc!())
-                    },
-                    DataTransferTarget::DnD(source_id) => self
-                        .data_device_state
-                        .request_client_dnd_send(source_id, mime_type, send_fd),
-                };
-                if let Err(err) = send_res {
+                if let Err(err) = self
+                    .data_device_state
+                    .request_client_dnd_send(source_id, mime_type, send_fd)
+                {
                     writer.send_on_connection(
                         conn_id,
                         SendType::Object(Request::Data(DataRequest::TransferData(
@@ -2031,16 +2132,15 @@ impl WprsServerState {
                     );
                     return Err(err);
                 }
-
-                let f = File::from(recv_fd);
-                // The data source application will write to the other end of
-                // the pipe at its convenience and then close the file
-                // descriptor, so spawn a thread to stream `<= 64 KiB` chunks
-                // back to `wprsc` until EOF (or disconnect).
-                thread::spawn(move || {
-                    debug!("in receive read thread for transfer {transfer_id}");
-                    utils::stream_read_pipe_chunks(f, |chunk| {
-                        debug!("read selection chunk for transfer {transfer_id}: {chunk:?}");
+                _ = self.dh.flush_clients();
+                self.pipe_pump
+                    .start_read(transfer_id, recv_fd, move |chunk| {
+                        debug!(
+                            transfer_id = transfer_id.0,
+                            len = chunk.data.len(),
+                            eof = chunk.eof,
+                            "Streaming DnD chunk to client."
+                        );
                         writer.send_on_connection(
                             conn_id,
                             SendType::Object(Request::Data(DataRequest::TransferData(
@@ -2049,7 +2149,6 @@ impl WprsServerState {
                             ))),
                         )
                     });
-                });
             },
             DataEvent::SourceEvent(DataSourceEvent::DnDActionSelected { source_id, action }) => {
                 self.handle_dnd_source_action(source_id, action)
@@ -2108,31 +2207,11 @@ impl WprsServerState {
                 debug!("drag dropped for offer {offer_id}");
                 self.handle_dnd_drop(offer_id);
             },
-            DataEvent::DestinationEvent(DataDestinationEvent::SelectionSet(source, metadata)) => {
-                if self.session_ref().session_locked {
-                    debug!("Ignoring SelectionSet({source:?}) while session is locked.");
-                    return Ok(());
-                }
-                match source {
-                    DataSource::Selection => self
-                        .data_device_state
-                        .set_host_clipboard_selection(&self.dh, metadata.mime_types),
-                    DataSource::Primary => primary_selection::set_primary_selection(
-                        &self.dh,
-                        &self.seat,
-                        metadata.mime_types,
-                        (),
-                    ),
-                };
-            },
             DataEvent::TransferData(transfer_id, data) => {
                 if self.session_ref().session_locked {
                     return Ok(());
                 }
-                self.session_mut()
-                    .pending_receive_pipes
-                    .handle_chunk(transfer_id, data)
-                    .location(loc!())?;
+                self.pipe_pump.push_chunk(transfer_id, data);
             },
         }
 
@@ -2291,14 +2370,8 @@ impl WprsServerState {
             if let Some(in_flight) = &mut self.encode_in_flight {
                 in_flight.discard_video_encoder = true;
             }
-            self.session_mut().pending_receive_pipes.clear();
-            self.data_device_state
-                .clear_host_clipboard_selection(&self.dh);
-            let has_host_primary =
-                primary_selection::current_primary_selection_userdata(&self.seat).is_some();
-            if has_host_primary {
-                primary_selection::clear_primary_selection(&self.dh, &self.seat);
-            }
+            self.pipe_pump.cancel_all(false);
+            self.clear_host_selections();
         } else {
             let mut surface_ids: Vec<WlSurfaceId> = self.object_map.keys().copied().collect();
             surface_ids.sort_unstable_by_key(|id| id.0);
@@ -2350,6 +2423,9 @@ impl WprsServerState {
             RecvType::Object(Event::KeyboardEvent(event)) => self.handle_keyboard_event(event),
             RecvType::Object(Event::PointerFrame(events)) => self.handle_pointer_frame(events),
             RecvType::Object(Event::Output(output_event)) => self.handle_output(output_event),
+            RecvType::Object(Event::Selection(selection_event)) => {
+                self.handle_selection_event(selection_event)
+            },
             RecvType::Object(Event::Data(data_event)) => self.handle_data_event(data_event),
             RecvType::Object(Event::Surface(surface_event)) => {
                 self.handle_surface_event(surface_event)

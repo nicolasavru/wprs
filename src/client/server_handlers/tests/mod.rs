@@ -27,7 +27,17 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
+use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1 as server_primary_mgr;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ServerPrimaryManager;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1 as server_primary_device;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1 as ServerPrimaryDevice;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_offer_v1 as server_primary_offer;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1 as ServerPrimaryOffer;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1 as server_primary_source;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1 as ServerPrimarySource;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup as server_xdg_popup;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup as ServerXdgPopup;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::XdgPositioner as ServerXdgPositioner;
@@ -112,6 +122,14 @@ enum HostRecordedReq {
         has_icon: bool,
         serial: u32,
     },
+    SetSelection {
+        has_source: bool,
+        serial: u32,
+    },
+    PrimarySetSelection {
+        has_source: bool,
+        serial: u32,
+    },
     SourceOffer(String),
     SourceSetActions(ServerDndAction),
     SourceDestroy,
@@ -180,6 +198,7 @@ struct MockHostState {
     pointer: Option<ServerWlPointer>,
     cursor_set_has_surface: Vec<bool>,
     data_device: Option<ServerWlDataDevice>,
+    primary_device: Option<ServerPrimaryDevice>,
     surfaces: Vec<ServerWlSurface>,
     pending_buffers: HashMap<u32, ServerWlBuffer>,
     hold_committed_buffers: bool,
@@ -190,7 +209,9 @@ struct MockHostState {
     subsurface_positions: HashMap<u32, (i32, i32)>,
     xdg_popups: HashMap<u32, ServerXdgPopup>,
     last_source: Option<ServerWlDataSource>,
+    last_primary_source: Option<ServerPrimarySource>,
     receive_fds: Vec<(String, OwnedFd)>,
+    primary_receive_fds: Vec<(String, OwnedFd)>,
     reqs: Vec<HostRecordedReq>,
     xdg_reqs: Vec<HostXdgReq>,
 }
@@ -784,18 +805,109 @@ impl ServerDispatch<ServerWlDataDevice, ()> for MockHostState {
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
-        if let server_data_device::Request::StartDrag {
-            origin,
-            icon,
-            serial,
-            ..
-        } = request
-        {
-            state.reqs.push(HostRecordedReq::StartDrag {
-                origin_id: origin.id().protocol_id(),
-                has_icon: icon.is_some(),
+        match request {
+            server_data_device::Request::StartDrag {
+                origin,
+                icon,
+                serial,
+                ..
+            } => {
+                state.reqs.push(HostRecordedReq::StartDrag {
+                    origin_id: origin.id().protocol_id(),
+                    has_icon: icon.is_some(),
+                    serial,
+                });
+            },
+            server_data_device::Request::SetSelection { source, serial } => {
+                state.reqs.push(HostRecordedReq::SetSelection {
+                    has_source: source.is_some(),
+                    serial,
+                });
+            },
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<ServerPrimaryManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerPrimaryManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerPrimaryManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerPrimaryManager,
+        request: server_primary_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_primary_mgr::Request::CreateSource { id } => {
+                state.last_primary_source = Some(data_init.init(id, ()));
+            },
+            server_primary_mgr::Request::GetDevice { id, .. } => {
+                state.primary_device = Some(data_init.init(id, ()));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerPrimarySource, ()> for MockHostState {
+    fn request(
+        _state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerPrimarySource,
+        _request: server_primary_source::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+    }
+}
+
+impl ServerDispatch<ServerPrimaryDevice, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerPrimaryDevice,
+        request: server_primary_device::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_primary_device::Request::SetSelection { source, serial } = request {
+            state.reqs.push(HostRecordedReq::PrimarySetSelection {
+                has_source: source.is_some(),
                 serial,
             });
+        }
+    }
+}
+
+impl ServerDispatch<ServerPrimaryOffer, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerPrimaryOffer,
+        request: server_primary_offer::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_primary_offer::Request::Receive { mime_type, fd } = request {
+            state.primary_receive_fds.push((mime_type, fd));
         }
     }
 }
@@ -847,12 +959,16 @@ struct ClientDndHarness {
     host: MockHostState,
     conn: Connection,
     event_queue: EventQueue<WprsClientState>,
+    event_loop: EventLoop<'static, WprsClientState>,
     client: WprsClientState,
     rx: PriorityReceiver<SendType<Event>>,
 }
 
 impl ClientDndHarness {
     fn sync(&mut self) {
+        self.event_loop
+            .dispatch(Some(Duration::ZERO), &mut self.client)
+            .unwrap();
         self.conn.flush().unwrap();
         self.display.dispatch_clients(&mut self.host).unwrap();
         self.display.flush_clients().unwrap();
@@ -861,10 +977,30 @@ impl ClientDndHarness {
                 _ = guard.read();
             }
             self.event_queue.dispatch_pending(&mut self.client).unwrap();
+            self.event_loop
+                .dispatch(Some(Duration::ZERO), &mut self.client)
+                .unwrap();
             self.conn.flush().unwrap();
             self.display.dispatch_clients(&mut self.host).unwrap();
             self.display.flush_clients().unwrap();
         }
+    }
+
+    fn pump_until_thread_done<T>(&mut self, handle: thread::JoinHandle<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out pumping calloop while waiting for helper thread",
+            );
+            self.event_loop
+                .dispatch(Some(Duration::from_millis(1)), &mut self.client)
+                .unwrap();
+        }
+        self.event_loop
+            .dispatch(Some(Duration::ZERO), &mut self.client)
+            .unwrap();
+        handle.join().unwrap()
     }
 
     fn drain_events(&self) -> Vec<Event> {
@@ -885,6 +1021,7 @@ impl ClientDndHarness {
         dh.create_global::<MockHostState, ServerWlSubcompositor, _>(1, ());
         dh.create_global::<MockHostState, ServerXdgWmBase, _>(5, ());
         dh.create_global::<MockHostState, ServerWlDataDeviceManager, _>(3, ());
+        dh.create_global::<MockHostState, ServerPrimaryManager, _>(1, ());
         dh.create_global::<MockHostState, ServerWlSeat, _>(7, ());
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 1);
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 2);
@@ -917,11 +1054,13 @@ impl ClientDndHarness {
         let (display, host) = bg.join().unwrap();
 
         let (serializer, rx) = Serializer::new_test_client();
+        let event_loop: EventLoop<WprsClientState> = EventLoop::try_new().unwrap();
         let client = WprsClientState::new(
             event_queue.handle(),
             globals,
             conn.clone(),
             serializer,
+            event_loop.handle(),
             ClientOptions::default(),
         )
         .unwrap();
@@ -931,6 +1070,7 @@ impl ClientDndHarness {
             host,
             conn,
             event_queue,
+            event_loop,
             client,
             rx,
         };
@@ -993,16 +1133,31 @@ impl ClientDndHarness {
         offer
     }
 
-    fn recv_event_timeout(&self, timeout: Duration) -> Event {
+    fn create_host_primary_offer(&self) -> ServerPrimaryOffer {
+        let client = self.host.client.as_ref().unwrap();
+        let offer = client
+            .create_resource::<ServerPrimaryOffer, _, MockHostState>(&self.display.handle(), 1, ())
+            .unwrap();
+        self.host
+            .primary_device
+            .as_ref()
+            .unwrap()
+            .data_offer(&offer);
+        offer
+    }
+
+    fn recv_event_timeout(&mut self, timeout: Duration) -> Event {
+        let deadline = Instant::now() + timeout;
         loop {
-            match self
-                .rx
-                .recv_timeout(timeout)
-                .expect("timed out waiting for event")
-            {
-                SendType::Object(ev) => return ev,
-                SendType::RawBuffer(_) | SendType::VideoFrame(_) => {},
+            while let Ok(msg) = self.rx.try_recv() {
+                if let SendType::Object(ev) = msg {
+                    return ev;
+                }
             }
+            assert!(Instant::now() < deadline, "timed out waiting for event");
+            self.event_loop
+                .dispatch(Some(Duration::from_millis(1)), &mut self.client)
+                .unwrap();
         }
     }
 }
