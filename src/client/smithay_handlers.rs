@@ -54,6 +54,9 @@ use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
 use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use smithay_client_toolkit::reexports::protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
 use smithay_client_toolkit::registry::ProvidesRegistryState;
 use smithay_client_toolkit::registry::RegistryState;
@@ -91,6 +94,7 @@ use crate::client::subsurface;
 use crate::prelude::*;
 use crate::selection;
 use crate::selection::HostSelectionBackend;
+use crate::serialization::ClientId;
 use crate::serialization::Event;
 use crate::serialization::SendType;
 use crate::serialization::wayland;
@@ -106,6 +110,7 @@ use crate::serialization::wayland::OutputEvent;
 use crate::serialization::wayland::SelectionKind;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload::OutputsChanged;
+use crate::serialization::wayland::SurfaceEventPayload::PreferredFractionalScale;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::PopupConfigure;
 use crate::serialization::xdg_shell::PopupEvent;
@@ -1155,6 +1160,7 @@ smithay_client_toolkit::delegate_registry!(WprsClientState);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpViewporter);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFractionalScaleManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwlrDataControlManagerV1);
 
@@ -1205,5 +1211,54 @@ impl Dispatch<WpViewport, ()> for WprsClientState {
         _qh: &QueueHandle<Self>,
     ) {
         unreachable!("There are no wp_viewport events")
+    }
+}
+
+pub(crate) struct FractionalScaleData {
+    pub(crate) client_id: ClientId,
+    pub(crate) surface_id: WlSurfaceId,
+}
+
+impl Dispatch<WpFractionalScaleV1, FractionalScaleData> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        data: &FractionalScaleData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let wp_fractional_scale_v1::Event::PreferredScale { scale } = event else {
+            return;
+        };
+        if scale == 0 {
+            warn!(
+                surface = data.surface_id.0,
+                "Ignoring invalid zero preferred fractional scale from host compositor."
+            );
+            return;
+        }
+        let Some(client) = state.remote_display.clients.get_mut(&data.client_id) else {
+            return;
+        };
+        let Some(remote_surface) = client.surfaces.get_mut(&data.surface_id) else {
+            return;
+        };
+        if remote_surface.fractional_scale_obj.as_ref() != Some(proxy) {
+            return;
+        }
+        if let Some(scale120) = remote_surface
+            .fractional_scale_tracker
+            .on_preferred_scale(scale)
+        {
+            state
+                .serializer
+                .writer()
+                .send(SendType::Object(Event::Surface(SurfaceEvent {
+                    surface_id: data.surface_id,
+                    payload: PreferredFractionalScale(scale120),
+                })));
+        }
     }
 }

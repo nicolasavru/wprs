@@ -1407,6 +1407,7 @@ impl ClientDndHarness {
             client_id,
             surface_id,
             &self.client.globals.compositor_state,
+            self.client.globals.fractional_scale_manager(),
             &self.client.qh,
             &mut self.client.object_bimap,
         )

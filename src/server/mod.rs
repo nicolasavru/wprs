@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::mem;
+use std::num::NonZeroU32;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
@@ -39,6 +40,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::content_type::ContentTypeState;
+use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::XdgShellState;
@@ -573,6 +575,9 @@ pub(crate) struct SessionSurfaceState {
     /// minimized (`SurfaceEventPayload::Paused(true)`), so `wprsd` skips
     /// encoding buffers and withholds frame callbacks until resumed.
     pub(crate) paused: bool,
+    /// Latest host `wp_fractional_scale_v1.preferred_scale` numerator
+    /// (`scale120 / 120`) received from the active `wprsc` connection.
+    pub(crate) preferred_fractional_scale: Option<NonZeroU32>,
     /// Per-surface AV1 video-mode classification, ABR, and auto-downscale state.
     pub(crate) video_tracker: VideoModeTracker,
     /// Lazily initialized per-surface SVT-AV1 encoder (dropped immediately on
@@ -590,6 +595,7 @@ impl SessionSurfaceState {
             && self.held_frame_callbacks.is_none()
             && !self.deferred_sync_ancestor
             && !self.paused
+            && self.preferred_fractional_scale.is_none()
             && self.video_tracker.is_empty()
             && self.video_encoder.is_none()
     }
@@ -949,6 +955,40 @@ impl ClientSession {
                 .unwrap_or(false)
         }
     }
+
+    #[inline]
+    pub(crate) fn preferred_fractional_scale(&self, surface_id: WlSurfaceId) -> Option<NonZeroU32> {
+        self.surfaces
+            .get(&surface_id)
+            .and_then(|s| s.preferred_fractional_scale)
+    }
+
+    pub(crate) fn set_preferred_fractional_scale(
+        &mut self,
+        surface_id: WlSurfaceId,
+        scale120: NonZeroU32,
+    ) {
+        self.surfaces
+            .entry(surface_id)
+            .or_default()
+            .preferred_fractional_scale = Some(scale120);
+    }
+}
+
+/// Computes the fallback integer output scale (`>= 1.0`) for a surface when no
+/// host `wp_fractional_scale_v1` preference has been received in the active
+/// session.
+pub(crate) fn fallback_fractional_scale(
+    output_ids: &[u32],
+    outputs: &HashMap<u32, (Output, GlobalId)>,
+) -> f64 {
+    let max_scale = output_ids
+        .iter()
+        .filter_map(|id| outputs.get(id))
+        .map(|(output, _)| output.current_scale().integer_scale().max(1))
+        .max()
+        .unwrap_or(1);
+    f64::from(max_scale)
 }
 
 /// Advises glibc to return freed `brk` heap pages (such as dropped dormant
@@ -1061,6 +1101,7 @@ pub struct WprsServerState {
     pub data_device_state: WprsDataDeviceState,
     pub viewporter_state: ViewporterState,
     pub content_type_state: ContentTypeState,
+    pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub(crate) pipe_pump: PipePump<Self>,
 
     pub seat: Seat<Self>,
@@ -1189,6 +1230,7 @@ impl WprsServerState {
             data_device_state: WprsDataDeviceState::new(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
             content_type_state: ContentTypeState::new::<Self>(&dh),
+            fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             pipe_pump,
             seat,
             serializer,
@@ -1283,6 +1325,15 @@ impl WprsServerState {
             .as_ref()
             .and_then(|session| session.surfaces.get(&surface_id))
             .is_some_and(|surface| surface.video_tracker.is_active())
+    }
+
+    /// Returns the latest host `wp_fractional_scale_v1` numerator
+    /// (`scale120 / 120`) stored for `surface_id` in the active session.
+    pub fn surface_preferred_fractional_scale(&self, surface_id: WlSurfaceId) -> Option<u32> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.preferred_fractional_scale(surface_id))
+            .map(NonZeroU32::get)
     }
 
     /// Returns whether `surface_id` is currently 2x auto-downscaled in AV1 video mode.

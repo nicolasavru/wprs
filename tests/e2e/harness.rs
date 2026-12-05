@@ -525,19 +525,23 @@ impl E2eHarness {
         self.host_client = None;
     }
 
-    pub fn reconnect_client_on_fresh_host(&mut self, options: ClientOptions) {
+    pub fn reconnect_client_on_host(&mut self, options: ClientOptions, host: MockHost) {
         assert!(
             self.client.is_none(),
-            "disconnect_client() must be called before reconnect_client_on_fresh_host().",
+            "disconnect_client() must be called before reconnect_client_on_host().",
         );
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
         let socket_path = self.temp_dir.path().join("wprs.sock");
 
-        self.host = MockHost::new();
+        self.host = host;
         let (client, host_client) = WprscNode::connect(&socket_path, &mut self.host, options);
         self.client = Some(client);
         self.host_client = Some(host_client);
         self.wait_for_session_ready(expected_mode, expected_tile_cache_l2, true);
+    }
+
+    pub fn reconnect_client_on_fresh_host(&mut self, options: ClientOptions) {
+        self.reconnect_client_on_host(options, MockHost::new());
     }
 }

@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::Condvar;
@@ -57,6 +58,8 @@ use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::reexports::protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::ZwlrDataControlSourceV1;
 use smithay_client_toolkit::registry::RegistryState;
@@ -143,6 +146,7 @@ pub use decode_worker::DecodeResult;
 pub use session_lock::SessionLockMonitor;
 use shm_pool::ShmBuffer;
 use shm_pool::ShmSlotPool;
+use smithay_handlers::FractionalScaleData;
 use smithay_handlers::SubCompositorData;
 use subsurface::RemoteSubSurface;
 use xdg_shell::RemoteXdgPopup;
@@ -281,6 +285,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) xdg_shell_state: XdgShell,
     pub(crate) wp_viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
     pub(crate) wp_content_type_manager: Option<SimpleGlobal<WpContentTypeManagerV1, 1>>,
+    pub(crate) wp_fractional_scale_manager: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
     pub(crate) data_control_manager: Option<HostDataControlManager>,
@@ -308,6 +313,12 @@ impl WaylandGlobals {
                 .context(loc!(), "wp_content_type_manager_v1 is not available")
                 .warn(loc!())
                 .ok(),
+            wp_fractional_scale_manager: SimpleGlobal::<WpFractionalScaleManagerV1, 1>::bind(
+                globals, qh,
+            )
+            .context(loc!(), "wp_fractional_scale_manager_v1 is not available")
+            .warn(loc!())
+            .ok(),
             data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
                 .context(loc!(), "data device manager is not available")?,
             primary_selection_manager_state: PrimarySelectionManagerState::bind(globals, qh)
@@ -316,6 +327,12 @@ impl WaylandGlobals {
                 .ok(),
             data_control_manager: HostDataControlManager::bind(globals, qh),
         })
+    }
+
+    pub(crate) fn fractional_scale_manager(&self) -> Option<&WpFractionalScaleManagerV1> {
+        self.wp_fractional_scale_manager
+            .as_ref()
+            .and_then(|global| global.get().ok())
     }
 }
 
@@ -602,6 +619,29 @@ impl SurfacePauseTracker {
         self.frame_callback_sent_at = None;
         self.frame_withheld = false;
         self.sync_paused()
+    }
+}
+
+/// Validates and deduplicates host `wp_fractional_scale_v1.preferred_scale`
+/// notifications (`scale120 / 120`) for a single [`RemoteSurface`].
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct FractionalScaleTracker {
+    last_sent_scale120: Option<NonZeroU32>,
+}
+
+impl FractionalScaleTracker {
+    /// Records a host `preferred_scale(scale120)` event.
+    ///
+    /// Returns `Some(scale120)` only when `scale120 > 0` and differs from the
+    /// last forwarded value; returns `None` for invalid `0` or unchanged
+    /// repeats.
+    pub(crate) fn on_preferred_scale(&mut self, scale120: u32) -> Option<u32> {
+        let valid = NonZeroU32::new(scale120)?;
+        if self.last_sent_scale120 == Some(valid) {
+            return None;
+        }
+        self.last_sent_scale120 = Some(valid);
+        Some(scale120)
     }
 }
 
@@ -1583,6 +1623,8 @@ pub struct RemoteSurface {
     pub current_viewport_state: Option<ViewportState>,
     pub content_type_obj: Option<WpContentTypeV1>,
     pub current_content_type: ContentType,
+    pub fractional_scale_obj: Option<WpFractionalScaleV1>,
+    pub(crate) fractional_scale_tracker: FractionalScaleTracker,
 }
 
 impl RemoteSurface {
@@ -1590,22 +1632,30 @@ impl RemoteSurface {
         client_id: ClientId,
         id: WlSurfaceId,
         compositor_state: &CompositorState,
+        wp_fractional_scale_manager: Option<&WpFractionalScaleManagerV1>,
         qh: &QueueHandle<WprsClientState>,
         object_bimap: &mut ObjectBimap,
     ) -> Result<Self> {
-        let local_surface = Some(Surface::new(compositor_state, qh).location(loc!())?);
-
-        object_bimap.insert(
-            (client_id, id),
-            local_surface.as_ref().location(loc!())?.wl_surface().id(),
-        );
+        let local_surface = Surface::new(compositor_state, qh).location(loc!())?;
+        let wl_surface = local_surface.wl_surface();
+        object_bimap.insert((client_id, id), wl_surface.id());
+        let fractional_scale_obj = wp_fractional_scale_manager.map(|manager| {
+            manager.get_fractional_scale(
+                wl_surface,
+                qh,
+                FractionalScaleData {
+                    client_id,
+                    surface_id: id,
+                },
+            )
+        });
 
         Ok(Self {
             client: client_id,
             id,
             buffer: None,
             decoding: false,
-            local_surface,
+            local_surface: Some(local_surface),
             role: None,
             opaque_region: None,
             input_region: None,
@@ -1622,6 +1672,8 @@ impl RemoteSurface {
             current_viewport_state: None,
             content_type_obj: None,
             current_content_type: ContentType::None,
+            fractional_scale_obj,
+            fractional_scale_tracker: FractionalScaleTracker::default(),
         })
     }
 
@@ -1952,6 +2004,9 @@ impl Drop for RemoteSurface {
         }
         if let Some(content_type_obj) = &self.content_type_obj {
             content_type_obj.destroy();
+        }
+        if let Some(fractional_scale_obj) = &self.fractional_scale_obj {
+            fractional_scale_obj.destroy();
         }
     }
 }

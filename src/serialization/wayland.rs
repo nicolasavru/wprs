@@ -1216,11 +1216,22 @@ pub struct Output {
     pub id: u32,
 }
 
+/// Denominator used by `wp_fractional_scale_v1` (`scale = scale120 / 120`).
+pub const FRACTIONAL_SCALE_DENOMINATOR: u32 = 120;
+
+/// Converts a `wp_fractional_scale_v1` numerator (`scale120 / 120`) into a
+/// positive `f64` scale factor, returning `None` for invalid `scale120 == 0`.
+#[inline]
+pub fn fractional_scale_to_f64(scale120: u32) -> Option<f64> {
+    (scale120 > 0).then(|| f64::from(scale120) / f64::from(FRACTIONAL_SCALE_DENOMINATOR))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Deserialize, Serialize)]
 pub enum SurfaceEventPayload {
     OutputsChanged(Vec<Output>),
     BufferResyncRequested,
     Paused(bool),
+    PreferredFractionalScale(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Deserialize, Serialize)]

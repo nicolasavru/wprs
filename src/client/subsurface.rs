@@ -21,6 +21,7 @@ use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use smithay_client_toolkit::shell::WaylandSurface;
 
 use crate::client::ObjectBimap;
@@ -315,6 +316,7 @@ pub(crate) fn populate_subsurfaces(
     surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
     compositor: &CompositorState,
     subcompositor: &WlSubcompositor,
+    wp_fractional_scale_manager: Option<&WpFractionalScaleManagerV1>,
     qh: &QueueHandle<WprsClientState>,
     object_bimap: &mut ObjectBimap,
 ) -> Result<()> {
@@ -322,7 +324,16 @@ pub(crate) fn populate_subsurfaces(
         parent_id,
         new_children,
         surfaces,
-        &mut |id| RemoteSurface::new(client_id, id, compositor, qh, object_bimap),
+        &mut |id| {
+            RemoteSurface::new(
+                client_id,
+                id,
+                compositor,
+                wp_fractional_scale_manager,
+                qh,
+                object_bimap,
+            )
+        },
         &mut |surfaces, parent_id, surface_id| {
             RemoteSubSurface::attach(parent_id, surface_id, surfaces, subcompositor, qh)
         },
@@ -526,6 +537,7 @@ impl RemoteSubSurface {
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         compositor: &CompositorState,
         subcompositor: &WlSubcompositor,
+        wp_fractional_scale_manager: Option<&WpFractionalScaleManagerV1>,
         qh: &QueueHandle<WprsClientState>,
         object_bimap: &mut ObjectBimap,
     ) -> Result<()> {
@@ -533,7 +545,16 @@ impl RemoteSubSurface {
             parent_id,
             surface_id,
             surfaces,
-            &mut |id| RemoteSurface::new(client_id, id, compositor, qh, object_bimap),
+            &mut |id| {
+                RemoteSurface::new(
+                    client_id,
+                    id,
+                    compositor,
+                    wp_fractional_scale_manager,
+                    qh,
+                    object_bimap,
+                )
+            },
             &mut |surfaces, parent_id, surface_id| {
                 Self::attach(parent_id, surface_id, surfaces, subcompositor, qh)
             },
@@ -574,6 +595,7 @@ impl RemoteSubSurface {
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         compositor: &CompositorState,
         subcompositor: &WlSubcompositor,
+        wp_fractional_scale_manager: Option<&WpFractionalScaleManagerV1>,
         qh: &QueueHandle<WprsClientState>,
         object_bimap: &mut ObjectBimap,
     ) -> Result<()> {
@@ -590,6 +612,7 @@ impl RemoteSubSurface {
             surfaces,
             compositor,
             subcompositor,
+            wp_fractional_scale_manager,
             qh,
             object_bimap,
         )
