@@ -12,27 +12,84 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::hint::black_box;
+use std::mem;
+
+use criterion::BatchSize;
+use criterion::BenchmarkId;
 use criterion::Criterion;
+use criterion::Throughput;
 use criterion::criterion_group;
 use criterion::criterion_main;
 use rkyv::rancor::Error as RancorError;
+use rkyv::util::AlignedVec;
+use wprs::serialization::wayland::ArchivedDataToTransfer;
+use wprs::serialization::wayland::DATA_TRANSFER_CHUNK_BYTES;
 use wprs::serialization::wayland::DataToTransfer;
 
-// benchmark to make sure we stay performant at serializing/deserializing large buffers.
-// this means there should be zero copy, zero validation.
+// Benchmarks rkyv serialization, validated zero-copy archive access
+// (`rkyv::access`), and validated owned deserialization (`rkyv::from_bytes`,
+// matching `wprs::serialization`'s object read path) across both the live
+// 64 KiB clipboard chunk size and a 100 MiB bulk buffer.
+fn bench_payload_size(c: &mut Criterion, label: &str, size_bytes: usize, sample_size: usize) {
+    let payload: Vec<u8> = (0..size_bytes).map(|i| (i & 0xFF) as u8).collect();
+    let message = DataToTransfer::final_chunk(payload);
+    let archived_bytes = rkyv::to_bytes::<RancorError>(&message).unwrap();
+
+    let mut group = c.benchmark_group("serialize_data_transfer");
+    group.sample_size(sample_size);
+    group.throughput(Throughput::Bytes(size_bytes as u64));
+
+    group.bench_function(BenchmarkId::new("to_bytes", label), |b| {
+        b.iter_batched(
+            || (),
+            |()| rkyv::to_bytes::<RancorError>(black_box(&message)).unwrap(),
+            BatchSize::LargeInput,
+        );
+    });
+
+    let mut reused_buf = AlignedVec::<16>::with_capacity(archived_bytes.len());
+    group.bench_function(BenchmarkId::new("to_bytes_in_reused", label), |b| {
+        b.iter(|| {
+            reused_buf.clear();
+            let out = rkyv::api::high::to_bytes_in::<_, RancorError>(
+                black_box(&message),
+                mem::take(&mut reused_buf),
+            )
+            .unwrap();
+            let len = out.len();
+            reused_buf = out;
+            black_box(len)
+        });
+    });
+
+    group.bench_function(BenchmarkId::new("access_zero_copy", label), |b| {
+        b.iter(|| {
+            let archived =
+                rkyv::access::<ArchivedDataToTransfer, RancorError>(black_box(&archived_bytes[..]))
+                    .unwrap();
+            black_box((archived.data.as_slice(), archived.eof))
+        });
+    });
+
+    group.bench_function(BenchmarkId::new("from_bytes_owned", label), |b| {
+        b.iter_batched(
+            || (),
+            |()| {
+                rkyv::from_bytes::<DataToTransfer, RancorError>(black_box(&archived_bytes[..]))
+                    .unwrap()
+            },
+            BatchSize::LargeInput,
+        );
+    });
+
+    group.finish();
+}
+
 fn serialization_benchmark(c: &mut Criterion) {
-    let i: u32 = 100 * 1024 * 1024;
-    let buf = (0..i).map(|i| (i % 256) as u8).collect::<Vec<_>>();
-    let message = DataToTransfer::final_chunk(buf);
-
-    c.bench_function("serialize", |b| {
-        b.iter(|| rkyv::to_bytes::<RancorError>(&message));
-    });
-
-    let archived_message = rkyv::to_bytes::<RancorError>(&message).unwrap();
-    c.bench_function("deserialize", |b| {
-        b.iter(|| rkyv::from_bytes::<DataToTransfer, RancorError>(&archived_message[..]));
-    });
+    const LARGE_BUFFER_BYTES: usize = 100 * 1024 * 1024;
+    bench_payload_size(c, "64KiB", DATA_TRANSFER_CHUNK_BYTES, 100);
+    bench_payload_size(c, "100MiB", LARGE_BUFFER_BYTES, 10);
 }
 
 criterion_group!(benches, serialization_benchmark);
