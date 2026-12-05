@@ -93,6 +93,7 @@ pub mod link_estimator;
 pub mod smithay_handlers;
 #[cfg(test)]
 mod tests;
+mod touch;
 
 use data_device::WprsDataDeviceState;
 use encode_worker::EncodeJobDone;
@@ -107,6 +108,7 @@ use smithay_handlers::PointerConstraintsManagerState;
 use smithay_handlers::TextInputManagerState;
 use smithay_handlers::XdgActivationManagerState;
 use smithay_handlers::XdgToplevelIconManagerState;
+use touch::ServerTouchState;
 
 /// Buffer-space damage accumulated across deferred buffer commits while a
 /// surface is waiting for a frame credit.
@@ -684,6 +686,7 @@ pub(crate) struct ClientSession {
     /// surface in this session, forwarded on `CursorImage` updates.
     pub(crate) last_pointer_enter_serial: Option<u32>,
     pub(crate) active_pointer_gesture: Option<ActivePointerGesture>,
+    pub(crate) touch: ServerTouchState,
     pub(crate) serial_map: SerialMap,
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
@@ -718,6 +721,7 @@ impl ClientSession {
             last_pointer_pos: None,
             last_pointer_enter_serial: None,
             active_pointer_gesture: None,
+            touch: ServerTouchState::default(),
             serial_map: SerialMap::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
@@ -1121,6 +1125,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
         state.flush_ready_deferred_sync_ancestors();
     }
     state.cancel_active_pointer_gesture_for_surface(surface_id);
+    state.on_touch_surface_destroyed(surface_id);
     state.on_dnd_surface_destroyed(surface);
 }
 
@@ -1474,6 +1479,20 @@ impl WprsServerState {
     /// tracked by `wprsd`.
     pub fn live_idle_inhibitor_count(&self) -> usize {
         self.idle_inhibit_manager_state.live_inhibitor_count()
+    }
+
+    /// Returns whether the `wprs` seat currently advertises
+    /// `wl_seat::Capability::Touch`.
+    pub fn has_touch_capability(&self) -> bool {
+        self.seat.get_touch().is_some()
+    }
+
+    /// Returns the number of active remote `wl_touch` slots tracked in the
+    /// active `wprsc` session.
+    pub fn active_touch_slot_count(&self) -> usize {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.touch.active_slot_count())
     }
 
     /// Returns whether `surface_id` is currently 2x auto-downscaled in AV1 video mode.

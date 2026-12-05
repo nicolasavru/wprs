@@ -52,6 +52,7 @@ impl WprsClientState {
             .drop_client_video_decoders(client)
             .log_and_ignore(loc!());
         self.cancel_pointer_gestures_for_client(client);
+        self.on_touch_client_disconnected(client);
         self.clear_relative_pointer_focus_for_client(client);
         self.remove_pointer_constraints_for_client(client);
         self.on_text_input_client_disconnected(client);

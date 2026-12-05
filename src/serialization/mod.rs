@@ -145,6 +145,7 @@ pub enum Event {
     PointerRelativeMotion(wayland::PointerRelativeMotionEvent),
     PointerGesture(wayland::PointerGestureEvent),
     PointerConstraint(wayland::PointerConstraintEvent),
+    Touch(wayland::TouchEvent),
     TextInput(wayland::TextInputEvent),
     KeyboardEvent(wayland::KeyboardEvent),
     Toplevel(xdg_shell::ToplevelEvent),
@@ -287,6 +288,7 @@ impl Serializable for Event {
             | Self::PointerRelativeMotion(_)
             | Self::PointerGesture(_)
             | Self::PointerConstraint(_)
+            | Self::Touch(_)
             | Self::TextInput(_)
             | Self::KeyboardEvent(_)
             | Self::Toplevel(_)

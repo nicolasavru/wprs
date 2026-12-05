@@ -22,6 +22,7 @@ mod pointer_constraints;
 mod surface;
 mod system_bell;
 mod text_input;
+mod touch;
 mod xdg_shell;
 
 use std::collections::HashMap;
@@ -56,6 +57,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+use smithay_client_toolkit::reexports::client::protocol::wl_touch;
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1;
@@ -154,15 +156,54 @@ pub(super) enum WireTextInputEvent {
     Done(u32),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum WireTouchEvent {
+    Down {
+        serial: u32,
+        time: u32,
+        surface_id: smithay_client_toolkit::reexports::client::backend::ObjectId,
+        id: i32,
+        x: f64,
+        y: f64,
+    },
+    Up {
+        serial: u32,
+        time: u32,
+        id: i32,
+    },
+    Motion {
+        time: u32,
+        id: i32,
+        x: f64,
+        y: f64,
+    },
+    Frame,
+    Cancel,
+    Shape {
+        id: i32,
+        major: f64,
+        minor: f64,
+    },
+    Orientation {
+        id: i32,
+        orientation: f64,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct WireClientData {
     pub(super) registry: Option<wl_registry::WlRegistry>,
     pub(super) compositor: Option<WlCompositor>,
     pub(super) subcompositor: Option<WlSubcompositor>,
     pub(super) shm: Option<wl_shm::WlShm>,
+    pub(super) seat_global: Option<(u32, u32)>,
+    pub(super) seat_max_version: u32,
     pub(super) seat: Option<client_seat::WlSeat>,
+    pub(super) seat_capabilities: Vec<client_seat::Capability>,
     pub(super) pointer: Option<wl_pointer::WlPointer>,
     pub(super) keyboard: Option<wl_keyboard::WlKeyboard>,
+    pub(super) touch: Option<wl_touch::WlTouch>,
+    pub(super) touch_events: Vec<WireTouchEvent>,
     pub(super) last_button_serial: Option<u32>,
     pub(super) pointer_motions: Vec<(f64, f64)>,
     pub(super) key_events: Vec<(u32, bool)>,
@@ -220,9 +261,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                         Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
                 },
                 "wl_seat" => {
+                    state.seat_global = Some((name, version));
+                    let max_version = if state.seat_max_version == 0 {
+                        7
+                    } else {
+                        state.seat_max_version
+                    };
                     state.seat = Some(registry.bind::<client_seat::WlSeat, _, _>(
                         name,
-                        version.min(7),
+                        version.min(max_version),
                         qh,
                         (),
                     ));
@@ -537,13 +584,64 @@ impl Dispatch<client_seat::WlSeat, ()> for WireClientData {
             capabilities: smithay_client_toolkit::reexports::client::WEnum::Value(caps),
         } = event
         {
+            state.seat_capabilities.push(caps);
             if caps.contains(client_seat::Capability::Pointer) && state.pointer.is_none() {
                 state.pointer = Some(seat.get_pointer(qh, ()));
             }
             if caps.contains(client_seat::Capability::Keyboard) && state.keyboard.is_none() {
                 state.keyboard = Some(seat.get_keyboard(qh, ()));
             }
+            if caps.contains(client_seat::Capability::Touch) {
+                if state.touch.is_none() {
+                    state.touch = Some(seat.get_touch(qh, ()));
+                }
+            } else if let Some(touch) = state.touch.take()
+                && touch.version() >= wl_touch::REQ_RELEASE_SINCE
+            {
+                touch.release();
+            }
         }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let recorded = match event {
+            wl_touch::Event::Down {
+                serial,
+                time,
+                surface,
+                id,
+                x,
+                y,
+            } => WireTouchEvent::Down {
+                serial,
+                time,
+                surface_id: surface.id(),
+                id,
+                x,
+                y,
+            },
+            wl_touch::Event::Up { serial, time, id } => WireTouchEvent::Up { serial, time, id },
+            wl_touch::Event::Motion { time, id, x, y } => WireTouchEvent::Motion { time, id, x, y },
+            wl_touch::Event::Frame => WireTouchEvent::Frame,
+            wl_touch::Event::Cancel => WireTouchEvent::Cancel,
+            wl_touch::Event::Shape { id, major, minor } => {
+                WireTouchEvent::Shape { id, major, minor }
+            },
+            wl_touch::Event::Orientation { id, orientation } => {
+                WireTouchEvent::Orientation { id, orientation }
+            },
+            _ => return,
+        };
+        state.touch_events.push(recorded);
     }
 }
 
@@ -1216,6 +1314,13 @@ impl WaylandTestHarness {
     }
 
     pub(super) fn add_extra_client(&mut self) -> ExtraWireClient {
+        self.add_extra_client_with_seat_version(7)
+    }
+
+    pub(super) fn add_extra_client_with_seat_version(
+        &mut self,
+        seat_max_version: u32,
+    ) -> ExtraWireClient {
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         self.display
             .handle()
@@ -1234,6 +1339,7 @@ impl WaylandTestHarness {
             qh,
             client_data: WireClientData {
                 registry: Some(registry),
+                seat_max_version,
                 ..WireClientData::default()
             },
         };

@@ -155,6 +155,8 @@ use smithay::reexports::wayland_server::protocol::wl_subsurface as server_subsur
 use smithay::reexports::wayland_server::protocol::wl_subsurface::WlSubsurface as ServerWlSubsurface;
 use smithay::reexports::wayland_server::protocol::wl_surface as server_surface;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
+use smithay::reexports::wayland_server::protocol::wl_touch as server_touch;
+use smithay::reexports::wayland_server::protocol::wl_touch::WlTouch as ServerWlTouch;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::EventQueue;
 use smithay_client_toolkit::reexports::client::Proxy;
@@ -361,6 +363,13 @@ enum HostSystemBellReq {
     Destroy,
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostTouchLifecycleReq {
+    Create,
+    Release,
+    SeatRelease,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 enum HostTextInputReq {
     Enable,
@@ -426,9 +435,12 @@ struct MockHostState {
     pongs: Vec<u32>,
     seat: Option<ServerWlSeat>,
     seat_global: Option<ServerGlobalId>,
+    advertise_touch: bool,
     keyboard: Option<ServerWlKeyboard>,
     pointer: Option<ServerWlPointer>,
     pointer_released: usize,
+    touch_proxies: Vec<ServerWlTouch>,
+    touch_lifecycle: Vec<HostTouchLifecycleReq>,
     pg_global: Option<ServerGlobalId>,
     pg_swipes: Vec<ServerPgSwipe>,
     pg_pinches: Vec<ServerPgPinch>,
@@ -1305,7 +1317,11 @@ impl GlobalDispatch<ServerWlSeat, ()> for MockHostState {
     ) {
         let seat = data_init.init(resource, ());
         seat.name("seat0".to_string());
-        seat.capabilities(server_seat::Capability::Pointer | server_seat::Capability::Keyboard);
+        let mut caps = server_seat::Capability::Pointer | server_seat::Capability::Keyboard;
+        if state.advertise_touch {
+            caps |= server_seat::Capability::Touch;
+        }
+        seat.capabilities(caps);
         state.seat = Some(seat);
     }
 }
@@ -1386,12 +1402,35 @@ impl ServerDispatch<ServerWlSeat, ()> for MockHostState {
             server_seat::Request::GetKeyboard { id } => {
                 state.keyboard = Some(data_init.init(id, ()));
             },
+            server_seat::Request::GetTouch { id } => {
+                state.touch_proxies.push(data_init.init(id, ()));
+                state.touch_lifecycle.push(HostTouchLifecycleReq::Create);
+            },
             server_seat::Request::Release => {
                 state
                     .ti_lifecycle
                     .push(HostTextInputLifecycleReq::SeatRelease);
+                state
+                    .touch_lifecycle
+                    .push(HostTouchLifecycleReq::SeatRelease);
             },
             _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerWlTouch, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlTouch,
+        request: server_touch::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, server_touch::Request::Release) {
+            state.touch_lifecycle.push(HostTouchLifecycleReq::Release);
         }
     }
 }
@@ -2452,6 +2491,42 @@ impl ClientDndHarness {
         advertise_idle_inhibit: bool,
         advertise_system_bell: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>) {
+        let (harness, outputs, icon_sizes, _) = Self::new_with_config_and_seat(
+            compositor_version,
+            data_control_mode,
+            cursor_shape_version,
+            advertise_single_pixel,
+            toplevel_icon_sizes,
+            advertise_xdg_activation,
+            pointer_gestures_version,
+            advertise_relative_pointer,
+            advertise_pointer_constraints,
+            advertise_text_input,
+            advertise_idle_inhibit,
+            advertise_system_bell,
+            7,
+            false,
+        );
+        (harness, outputs, icon_sizes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_config_and_seat(
+        compositor_version: u32,
+        data_control_mode: HostDataControlMode,
+        cursor_shape_version: Option<u32>,
+        advertise_single_pixel: bool,
+        toplevel_icon_sizes: Option<Vec<i32>>,
+        advertise_xdg_activation: bool,
+        pointer_gestures_version: Option<u32>,
+        advertise_relative_pointer: bool,
+        advertise_pointer_constraints: bool,
+        advertise_text_input: bool,
+        advertise_idle_inhibit: bool,
+        advertise_system_bell: bool,
+        seat_version: u32,
+        advertise_touch: bool,
+    ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>, Vec<bool>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
         dh.create_global::<MockHostState, ServerWlShm, _>(1, ());
@@ -2500,7 +2575,8 @@ impl ClientDndHarness {
                 dh.create_global::<MockHostState, ServerExtDcManager, _>(1, ());
             },
         }
-        let seat_global = Some(dh.create_global::<MockHostState, ServerWlSeat, _>(7, ()));
+        let seat_global =
+            Some(dh.create_global::<MockHostState, ServerWlSeat, _>(seat_version, ()));
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 1);
         dh.create_global::<MockHostState, ServerWlOutput, u32>(4, 2);
 
@@ -2511,6 +2587,7 @@ impl ClientDndHarness {
         let mut host = MockHostState {
             client: Some(server_client),
             seat_global,
+            advertise_touch,
             pg_global,
             rp_global,
             pc_global,
@@ -2564,6 +2641,7 @@ impl ClientDndHarness {
         harness.sync();
         let mut outputs_by_name = HashMap::new();
         let mut initial_icon_sizes = None;
+        let mut initial_touch_caps = Vec::new();
         for ev in harness.drain_events() {
             match ev {
                 Event::Output(wayland::OutputEvent::New(info)) => {
@@ -2574,12 +2652,40 @@ impl ClientDndHarness {
                 Event::ToplevelIconSizes(sizes) => {
                     initial_icon_sizes = Some(sizes);
                 },
+                Event::Touch(wayland::TouchEvent::Capability(available)) => {
+                    initial_touch_caps.push(available);
+                },
                 _ => {},
             }
         }
         harness.host.reqs.clear();
         harness.host.xdg_reqs.clear();
-        (harness, outputs_by_name, initial_icon_sizes)
+        (
+            harness,
+            outputs_by_name,
+            initial_icon_sizes,
+            initial_touch_caps,
+        )
+    }
+
+    fn new_with_touch(seat_version: u32, advertise_touch: bool) -> (Self, Vec<bool>) {
+        let (h, _, _, initial_touch_caps) = Self::new_with_config_and_seat(
+            5,
+            HostDataControlMode::None,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            seat_version,
+            advertise_touch,
+        );
+        (h, initial_touch_caps)
     }
 
     fn new_with_compositor_version(compositor_version: u32) -> (Self, HashMap<String, u32>) {
@@ -2939,7 +3045,8 @@ impl ClientDndHarness {
         self.host
             .surfaces
             .iter()
-            .find(|s| s.id().protocol_id() == proto_id)
+            .rev()
+            .find(|s| s.is_alive() && s.id().protocol_id() == proto_id)
             .expect("host must see created surface")
             .clone()
     }

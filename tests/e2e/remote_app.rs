@@ -87,6 +87,8 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool;
 use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
 use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
+use smithay_client_toolkit::reexports::client::protocol::wl_touch;
+use smithay_client_toolkit::reexports::client::protocol::wl_touch::WlTouch;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
@@ -332,6 +334,40 @@ pub enum AppKeyboardEvent {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum AppTouchEvent {
+    Down {
+        serial: u32,
+        time: u32,
+        surface_id: ObjectId,
+        id: i32,
+        x: f64,
+        y: f64,
+    },
+    Up {
+        serial: u32,
+        time: u32,
+        id: i32,
+    },
+    Motion {
+        time: u32,
+        id: i32,
+        x: f64,
+        y: f64,
+    },
+    Frame,
+    Cancel,
+    Shape {
+        id: i32,
+        major: f64,
+        minor: f64,
+    },
+    Orientation {
+        id: i32,
+        orientation: f64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum AppDndEvent {
     Enter {
         serial: u32,
@@ -412,6 +448,8 @@ pub struct AppClientState {
     seat: Option<WlSeat>,
     pointer: Option<WlPointer>,
     keyboard: Option<WlKeyboard>,
+    touch: Option<WlTouch>,
+    pub has_touch_capability: bool,
     data_device_manager: Option<WlDataDeviceManager>,
     data_device: Option<WlDataDevice>,
     primary_manager: Option<ZwpPrimarySelectionDeviceManagerV1>,
@@ -457,6 +495,7 @@ pub struct AppClientState {
     pub pointer_constraint_events: Vec<AppPointerConstraintEvent>,
     pub text_input_events: Vec<AppTextInputEvent>,
     pub keyboard_events: Vec<AppKeyboardEvent>,
+    pub touch_events: Vec<AppTouchEvent>,
 
     offers: HashMap<ObjectId, OfferRecord>,
     primary_offers: HashMap<ObjectId, Vec<String>>,
@@ -523,6 +562,10 @@ impl AppClientState {
         {
             self.relative_pointer = Some(manager.get_relative_pointer(pointer, qh, ()));
         }
+    }
+
+    pub fn has_touch(&self) -> bool {
+        self.touch.is_some()
     }
 
     pub fn is_ready(&self) -> bool {
@@ -1254,6 +1297,71 @@ impl Dispatch<WlSeat, ()> for AppClientState {
             if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
                 state.keyboard = Some(seat.get_keyboard(qh, ()));
             }
+            let has_touch = caps.contains(wl_seat::Capability::Touch);
+            state.has_touch_capability = has_touch;
+            if has_touch && state.touch.is_none() {
+                state.touch = Some(seat.get_touch(qh, ()));
+            } else if !has_touch && let Some(touch) = state.touch.take() {
+                touch.release();
+            }
+        }
+    }
+}
+
+impl Dispatch<WlTouch, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlTouch,
+        event: wl_touch::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_touch::Event::Down {
+                serial,
+                time,
+                surface,
+                id,
+                x,
+                y,
+            } => {
+                state.touch_events.push(AppTouchEvent::Down {
+                    serial,
+                    time,
+                    surface_id: surface.id(),
+                    id,
+                    x,
+                    y,
+                });
+            },
+            wl_touch::Event::Up { serial, time, id } => {
+                state
+                    .touch_events
+                    .push(AppTouchEvent::Up { serial, time, id });
+            },
+            wl_touch::Event::Motion { time, id, x, y } => {
+                state
+                    .touch_events
+                    .push(AppTouchEvent::Motion { time, id, x, y });
+            },
+            wl_touch::Event::Frame => {
+                state.touch_events.push(AppTouchEvent::Frame);
+            },
+            wl_touch::Event::Cancel => {
+                state.touch_events.push(AppTouchEvent::Cancel);
+            },
+            wl_touch::Event::Shape { id, major, minor } => {
+                state
+                    .touch_events
+                    .push(AppTouchEvent::Shape { id, major, minor });
+            },
+            wl_touch::Event::Orientation { id, orientation } => {
+                state
+                    .touch_events
+                    .push(AppTouchEvent::Orientation { id, orientation });
+            },
+            _ => {},
         }
     }
 }
@@ -2678,7 +2786,37 @@ impl RemoteApp {
         pos
     }
 
+    pub fn request_toplevel_move(&self, toplevel: &AppToplevel, serial: u32) {
+        let seat = self
+            .state
+            .seat
+            .as_ref()
+            .expect("Remote app has not bound wl_seat.");
+        toplevel.xdg_toplevel._move(seat, serial);
+        self.conn
+            .flush()
+            .expect("Failed to flush xdg_toplevel.move.");
+    }
+
     pub fn create_popup(&self, parent: &XdgSurface, placement: PopupPlacement) -> AppPopup {
+        self.create_popup_with_grab(parent, placement, None)
+    }
+
+    pub fn create_grabbed_popup(
+        &self,
+        parent: &XdgSurface,
+        placement: PopupPlacement,
+        serial: u32,
+    ) -> AppPopup {
+        self.create_popup_with_grab(parent, placement, Some(serial))
+    }
+
+    fn create_popup_with_grab(
+        &self,
+        parent: &XdgSurface,
+        placement: PopupPlacement,
+        grab_serial: Option<u32>,
+    ) -> AppPopup {
         let compositor = self
             .state
             .compositor
@@ -2694,6 +2832,14 @@ impl RemoteApp {
         let xdg_surface = xdg_wm_base.get_xdg_surface(&surface, &self.qh, ());
         let xdg_popup =
             xdg_surface.get_popup(Some(parent), &positioner, &self.qh, xdg_surface.id());
+        if let Some(serial) = grab_serial {
+            let seat = self
+                .state
+                .seat
+                .as_ref()
+                .expect("Remote app has not bound wl_seat.");
+            xdg_popup.grab(seat, serial);
+        }
         positioner.destroy();
         surface.commit();
         self.conn.flush().expect("Failed to flush popup creation.");

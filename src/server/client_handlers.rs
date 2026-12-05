@@ -136,8 +136,9 @@ use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::has_deferred_sync_descendant;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::smithay_handlers::take_dirty_sync_descendants;
+use crate::server::touch::ServerTouchState;
 
-enum UnknownSurfaceErr {
+pub(crate) enum UnknownSurfaceErr {
     ObjectId(WlSurfaceId),
     Client(ObjectId),
     Surface(Client),
@@ -1266,7 +1267,9 @@ impl WprsServerState {
             mem::take(&mut session.pressed_keys),
             mem::take(&mut session.pressed_buttons),
             session.active_pointer_gesture.take(),
+            mem::take(&mut session.touch),
         );
+        self.seat.remove_touch();
         if let Some(in_flight) = &mut self.encode_in_flight {
             in_flight.discard_shadow = true;
         }
@@ -1358,7 +1361,7 @@ impl WprsServerState {
                 status: cursor_image_status,
             })));
     }
-    fn object_client_surface_from_id(
+    pub(crate) fn object_client_surface_from_id(
         &self,
         surface_id: &WlSurfaceId,
     ) -> Result<(ObjectId, Client, WlSurface), UnknownSurfaceErr> {
@@ -1876,6 +1879,7 @@ impl WprsServerState {
         pressed_keys: HashSet<u32>,
         pressed_buttons: HashSet<u32>,
         active_pointer_gesture: Option<ActivePointerGesture>,
+        touch: ServerTouchState,
     ) {
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
@@ -1894,6 +1898,8 @@ impl WprsServerState {
                 true,
             );
         }
+
+        self.cancel_touch_tracker(touch);
 
         if let Some(pointer) = self.seat.get_pointer() {
             let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
@@ -2847,6 +2853,7 @@ impl WprsServerState {
         info!(locked, "Client session lock state changed.");
         if locked {
             self.cancel_active_pointer_gesture();
+            self.cancel_all_touches();
             self.session_mut().drop_all_video_encoders();
             if let Some(in_flight) = &mut self.encode_in_flight {
                 in_flight.discard_video_encoder = true;
@@ -2944,6 +2951,7 @@ impl WprsServerState {
             RecvType::Object(Event::PointerConstraint(event)) => {
                 self.handle_pointer_constraint(event)
             },
+            RecvType::Object(Event::Touch(event)) => self.handle_touch_event(event),
             RecvType::Object(Event::TextInput(event)) => self.handle_text_input(event),
             RecvType::Object(Event::Output(output_event)) => self.handle_output(output_event),
             RecvType::Object(Event::Selection(selection_event)) => {

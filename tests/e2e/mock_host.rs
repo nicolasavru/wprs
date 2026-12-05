@@ -676,6 +676,8 @@ pub struct MockHostState {
     pub popups: Vec<PopupSurface>,
     pub requested_decoration_modes: HashMap<ObjectId, XdgDecorationMode>,
     pub popup_reposition_requests: Vec<(ObjectId, Rectangle<i32, Logical>, u32)>,
+    pub move_requests: Vec<(ObjectId, u32)>,
+    pub popup_grabs: Vec<(ObjectId, u32)>,
     pub client_clipboard_mimes: Option<Vec<String>>,
     pub client_primary_mimes: Option<Vec<String>>,
     pub client_clipboard_set_count: usize,
@@ -1079,7 +1081,15 @@ impl XdgShellHandler for MockHostState {
         self.popups.push(surface);
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
+    fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, serial: Serial) {
+        self.move_requests
+            .push((surface.wl_surface().id(), serial.into()));
+    }
+
+    fn grab(&mut self, surface: PopupSurface, _seat: WlSeat, serial: Serial) {
+        self.popup_grabs
+            .push((surface.wl_surface().id(), serial.into()));
+    }
 
     fn reposition_request(
         &mut self,
@@ -2608,6 +2618,14 @@ impl MockHost {
         )
     }
 
+    pub fn with_touch(advertise_touch: bool) -> Self {
+        let mut host = Self::new();
+        if advertise_touch {
+            host.add_touch();
+        }
+        host
+    }
+
     pub fn with_data_control(data_control: MockHostDataControl) -> Self {
         Self::with_config(
             true,
@@ -2806,6 +2824,8 @@ impl MockHost {
             popups: Vec::new(),
             requested_decoration_modes: HashMap::new(),
             popup_reposition_requests: Vec::new(),
+            move_requests: Vec::new(),
+            popup_grabs: Vec::new(),
             client_clipboard_mimes: None,
             client_primary_mimes: None,
             client_clipboard_set_count: 0,
@@ -2858,6 +2878,161 @@ impl MockHost {
         has_pointer && has_keyboard
     }
 
+    pub fn advertises_touch(&self) -> bool {
+        self.state.seat.get_touch().is_some()
+    }
+
+    pub fn add_touch(&mut self) {
+        if self.state.seat.get_touch().is_none() {
+            self.state.seat.add_touch();
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn remove_touch(&mut self) {
+        self.state.seat.remove_touch();
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn touch_resource_count(&self, client: &Client) -> usize {
+        self.state.seat.get_touch().map_or(0, |touch| {
+            touch
+                .client_touch(client)
+                .filter(Resource::is_alive)
+                .count()
+        })
+    }
+
+    pub fn client_has_bound_touch(&self, client: &Client) -> bool {
+        self.touch_resource_count(client) > 0
+    }
+
+    pub fn touch_down(&mut self, surface: &WlSurface, time: u32, id: i32, x: f64, y: f64) -> u32 {
+        let touch = self
+            .state
+            .seat
+            .get_touch()
+            .expect("Mock host seat missing touch.");
+        let client = surface
+            .client()
+            .expect("Mock host touch surface missing client.");
+        let serial: u32 = SERIAL_COUNTER.next_serial().into();
+        for res in touch.client_touch(&client) {
+            if res.is_alive() {
+                res.down(serial, time, surface, id, x, y);
+            }
+        }
+        serial
+    }
+
+    pub fn touch_motion(&mut self, surface: &WlSurface, time: u32, id: i32, x: f64, y: f64) {
+        let touch = self
+            .state
+            .seat
+            .get_touch()
+            .expect("Mock host seat missing touch.");
+        let client = surface
+            .client()
+            .expect("Mock host touch surface missing client.");
+        for res in touch.client_touch(&client) {
+            if res.is_alive() {
+                res.motion(time, id, x, y);
+            }
+        }
+    }
+
+    pub fn touch_shape(&mut self, surface: &WlSurface, id: i32, major: f64, minor: f64) {
+        let touch = self
+            .state
+            .seat
+            .get_touch()
+            .expect("Mock host seat missing touch.");
+        let client = surface
+            .client()
+            .expect("Mock host touch surface missing client.");
+        for res in touch.client_touch(&client) {
+            if res.is_alive() {
+                res.shape(id, major, minor);
+            }
+        }
+    }
+
+    pub fn touch_orientation(&mut self, surface: &WlSurface, id: i32, orientation: f64) {
+        let touch = self
+            .state
+            .seat
+            .get_touch()
+            .expect("Mock host seat missing touch.");
+        let client = surface
+            .client()
+            .expect("Mock host touch surface missing client.");
+        for res in touch.client_touch(&client) {
+            if res.is_alive() {
+                res.orientation(id, orientation);
+            }
+        }
+    }
+
+    pub fn touch_up(&mut self, surface: &WlSurface, time: u32, id: i32) -> u32 {
+        let touch = self
+            .state
+            .seat
+            .get_touch()
+            .expect("Mock host seat missing touch.");
+        let client = surface
+            .client()
+            .expect("Mock host touch surface missing client.");
+        let serial: u32 = SERIAL_COUNTER.next_serial().into();
+        for res in touch.client_touch(&client) {
+            if res.is_alive() {
+                res.up(serial, time, id);
+            }
+        }
+        serial
+    }
+
+    pub fn touch_frame(&mut self, surface: &WlSurface) {
+        let touch = self
+            .state
+            .seat
+            .get_touch()
+            .expect("Mock host seat missing touch.");
+        let client = surface
+            .client()
+            .expect("Mock host touch surface missing client.");
+        for res in touch.client_touch(&client) {
+            if res.is_alive() {
+                res.frame();
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn touch_cancel(&mut self, surface: &WlSurface) {
+        let touch = self
+            .state
+            .seat
+            .get_touch()
+            .expect("Mock host seat missing touch.");
+        let client = surface
+            .client()
+            .expect("Mock host touch surface missing client.");
+        for res in touch.client_touch(&client) {
+            if res.is_alive() {
+                res.cancel();
+            }
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
     pub fn set_data_device_focus(&mut self, client: Option<Client>) {
         data_device::set_data_device_focus(&self.state.dh, &self.state.seat, client.clone());
         primary_selection::set_primary_focus(&self.state.dh, &self.state.seat, client);
@@ -2872,6 +3047,23 @@ impl MockHost {
 
     pub fn toplevel_surface(&self, idx: usize) -> WlSurface {
         self.state.toplevels[idx].wl_surface().clone()
+    }
+
+    pub fn toplevel_child_surface(&self, idx: usize, child_idx: usize) -> WlSurface {
+        let root = self.state.toplevels[idx].wl_surface();
+        let mut children = Vec::new();
+        compositor::with_surface_tree_downward(
+            root,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, _, _| {
+                if surface != root {
+                    children.push(surface.clone());
+                }
+            },
+            |_, _, _| true,
+        );
+        children[child_idx].clone()
     }
 
     pub fn toplevel_title(&self, idx: usize) -> Option<String> {

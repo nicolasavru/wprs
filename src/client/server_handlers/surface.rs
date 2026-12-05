@@ -318,6 +318,7 @@ impl WprsClientState {
             .drop_video_decoder(client_id, surface_id)
             .log_and_ignore(loc!());
         self.cancel_pointer_gestures_for_surface(client_id, surface_id);
+        self.on_touch_surface_destroyed(client_id, surface_id);
         self.clear_relative_pointer_focus_for_surface(client_id, surface_id);
         self.remove_pointer_constraints_for_surface(client_id, surface_id);
         self.on_text_input_surface_destroyed(client_id, surface_id);

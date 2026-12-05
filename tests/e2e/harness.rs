@@ -380,6 +380,12 @@ impl E2eHarness {
         self.pump_once();
     }
 
+    pub fn host_touch_resource_count(&self) -> usize {
+        self.host_client
+            .as_ref()
+            .map_or(0, |client| self.host.touch_resource_count(client))
+    }
+
     pub fn add_extra_remote_app(&mut self) -> usize {
         let (server_app_sock, client_app_sock) =
             UnixStream::pair().expect("Failed to create UnixStream pair for extra app <-> wprsd.");
@@ -440,6 +446,9 @@ impl E2eHarness {
                         || h.host.client_has_bound_idle_inhibit(host_client))
                     && (!h.host.advertises_system_bell()
                         || h.host.client_has_bound_system_bell(host_client))
+                    && (!h.host.advertises_touch()
+                        || (h.host.client_has_bound_touch(host_client)
+                            && h.server.state().has_touch_capability()))
             },
         );
         if focus_host_data_device {

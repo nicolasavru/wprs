@@ -1972,3 +1972,129 @@ fn test_system_bell_wire_priority_non_coalescing_and_roundtrip() {
         assert_eq!(decoded, req);
     }
 }
+
+#[test]
+fn test_touch_event_wire_priority_non_coalescing_finite_and_roundtrip() {
+    use crate::serialization::CoalesceOutcome;
+    use crate::serialization::Event;
+    use crate::serialization::OutboundPriority;
+    use crate::serialization::Serializable;
+
+    let valid_events = [
+        TouchEvent::Capability(true),
+        TouchEvent::Capability(false),
+        TouchEvent::Down {
+            serial: 101,
+            time: 202,
+            surface_id: WlSurfaceId(42),
+            id: 0,
+            position: Point { x: 12.5, y: 34.25 },
+        },
+        TouchEvent::Motion {
+            time: 210,
+            id: 0,
+            position: Point { x: 15.0, y: 39.75 },
+        },
+        TouchEvent::Shape {
+            id: 0,
+            major: 14.5,
+            minor: 9.25,
+        },
+        TouchEvent::Orientation {
+            id: 0,
+            orientation: -45.5,
+        },
+        TouchEvent::Up {
+            serial: 102,
+            time: 220,
+            id: 0,
+        },
+        TouchEvent::Frame,
+        TouchEvent::Cancel,
+    ];
+
+    for ev in valid_events {
+        assert!(ev.has_finite_floats(), "expected finite floats for {ev:?}");
+        let wire = Event::Touch(ev);
+        assert_eq!(wire.priority(), OutboundPriority::Normal);
+
+        // No `TouchEvent` variant may coalesce with itself or another variant,
+        // preserving multi-touch slot and frame ordering strictly.
+        let mut older = wire.clone();
+        assert_eq!(
+            older.try_coalesce(wire.clone()),
+            CoalesceOutcome::KeepSeparate(wire.clone())
+        );
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&wire).unwrap();
+        let decoded = rkyv::from_bytes::<Event, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, wire);
+    }
+
+    // Consecutive motions on the same slot must never coalesce either.
+    let mut m1 = Event::Touch(TouchEvent::Motion {
+        time: 10,
+        id: 1,
+        position: Point { x: 1.0, y: 2.0 },
+    });
+    let m2 = Event::Touch(TouchEvent::Motion {
+        time: 20,
+        id: 1,
+        position: Point { x: 3.0, y: 4.0 },
+    });
+    assert_eq!(
+        m1.try_coalesce(m2.clone()),
+        CoalesceOutcome::KeepSeparate(m2)
+    );
+
+    let non_finite_events = [
+        TouchEvent::Down {
+            serial: 1,
+            time: 1,
+            surface_id: WlSurfaceId(1),
+            id: 0,
+            position: Point {
+                x: f64::NAN,
+                y: 0.0,
+            },
+        },
+        TouchEvent::Down {
+            serial: 1,
+            time: 1,
+            surface_id: WlSurfaceId(1),
+            id: 0,
+            position: Point {
+                x: 0.0,
+                y: f64::INFINITY,
+            },
+        },
+        TouchEvent::Motion {
+            time: 1,
+            id: 0,
+            position: Point {
+                x: f64::NEG_INFINITY,
+                y: 1.0,
+            },
+        },
+        TouchEvent::Shape {
+            id: 0,
+            major: f64::NAN,
+            minor: 2.0,
+        },
+        TouchEvent::Shape {
+            id: 0,
+            major: 2.0,
+            minor: f64::INFINITY,
+        },
+        TouchEvent::Orientation {
+            id: 0,
+            orientation: f64::NAN,
+        },
+    ];
+    for ev in non_finite_events {
+        assert!(
+            !ev.has_finite_floats(),
+            "expected non-finite rejection for {ev:?}"
+        );
+    }
+}

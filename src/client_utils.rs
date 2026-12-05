@@ -27,12 +27,13 @@ use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Rectangle;
 
 #[derive(Debug)]
-pub(crate) struct SeatObject<P, D = (), T = ()> {
+pub(crate) struct SeatObject<P, D = (), T = (), H = ()> {
     // Child proxies declared ahead of `seat` so RAII drops destroy
-    // seat-derived objects (`zwp_text_input_v3`, `wl_pointer`, data devices)
-    // before `seat` drops.
+    // seat-derived objects (`zwp_text_input_v3`, `wl_pointer`, `wl_touch`,
+    // data devices) before `seat` drops.
     pub(crate) keyboard: Option<WlKeyboard>,
     pub(crate) pointer: Option<P>,
+    pub(crate) touch: Option<H>,
     pub(crate) data_device: DataDevice,
     pub(crate) primary_selection_device: Option<PrimarySelectionDevice>,
     pub(crate) data_control_device: Option<D>,

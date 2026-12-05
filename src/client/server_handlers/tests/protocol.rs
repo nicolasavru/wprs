@@ -3832,3 +3832,293 @@ fn test_wprsc_system_bell_missing_global_and_dynamic_global_lifecycle() {
     h.sync();
     assert_eq!(h.host.sb_reqs, vec![HostSystemBellReq::Ring(Some(proto_a))]);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_touch_dynamic_capability_forwarding_filtering_lock_and_surface_destroy() {
+    use super::HostTouchLifecycleReq;
+    use super::server_seat;
+    use crate::serialization::geometry::Point;
+    use crate::serialization::wayland::TouchEvent;
+
+    // 1. No initial `Capability::Touch` -> no `wl_touch` binding or wire event.
+    let (mut h, initial_caps) = ClientDndHarness::new_with_touch(7, false);
+    assert!(initial_caps.is_empty());
+    assert!(h.host.touch_lifecycle.is_empty());
+
+    // 2. Dynamic `Capability::Touch` binds `wl_touch` and emits `Capability(true)`.
+    h.host.seat.as_ref().unwrap().capabilities(
+        server_seat::Capability::Pointer
+            | server_seat::Capability::Keyboard
+            | server_seat::Capability::Touch,
+    );
+    h.sync();
+    assert_eq!(h.host.touch_lifecycle, vec![HostTouchLifecycleReq::Create]);
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::Touch(TouchEvent::Capability(true))]
+    );
+
+    // Create one remote surface and one non-remote host surface (not in `object_bimap`).
+    let remote_surf = h.create_remote_surface(1, 1050);
+    let _local_surface_proxy = h
+        .client
+        .globals
+        .compositor_state
+        .create_surface(&h.client.qh);
+    h.sync();
+    let non_remote_surf = h.host.surfaces.last().unwrap().clone();
+    assert_ne!(remote_surf.id(), non_remote_surf.id());
+    let touch = h.host.touch_proxies[0].clone();
+
+    // 3. Touches on non-remote surfaces are filtered completely (including empty frames).
+    touch.down(101, 10, &non_remote_surf, 0, 5.0, 6.0);
+    touch.motion(11, 0, 7.0, 8.0);
+    touch.shape(0, 12.0, 8.0);
+    touch.orientation(0, 30.0);
+    touch.up(102, 12, 0);
+    touch.frame();
+    h.sync();
+    assert!(h.drain_events().is_empty());
+    assert_eq!(h.client.input.last_implicit_grab_serial, None);
+
+    // 4. Multi-touch mixing non-remote slot 0 and remote slot 1 forwards only
+    //    slot 1, records `last_implicit_grab_serial`, and drops non-finite floats.
+    touch.down(201, 20, &non_remote_surf, 0, 1.0, 1.0);
+    touch.down(555, 20, &remote_surf, 1, 12.5, 24.25);
+    touch.shape(1, 18.0, 10.5);
+    touch.orientation(1, -22.5);
+    touch.frame();
+    h.sync();
+    assert_eq!(h.client.input.last_implicit_grab_serial, Some(555));
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::Touch(TouchEvent::Down {
+                serial: 555,
+                time: 20,
+                surface_id: WlSurfaceId(1050),
+                id: 1,
+                position: Point { x: 12.5, y: 24.25 },
+            }),
+            Event::Touch(TouchEvent::Shape {
+                id: 1,
+                major: 18.0,
+                minor: 10.5,
+            }),
+            Event::Touch(TouchEvent::Orientation {
+                id: 1,
+                orientation: -22.5,
+            }),
+            Event::Touch(TouchEvent::Frame),
+        ]
+    );
+
+    // Motion/shape on ignored non-remote slot 0 or unknown slot 99 produces no
+    // forwarded event and no empty frame.
+    touch.motion(25, 0, 10.0, 11.0);
+    touch.shape(0, 8.0, 6.0);
+    touch.motion(25, 99, 1.0, 2.0);
+    touch.frame();
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    // Finite motion + up on slot 1 (plus ignored non-remote up on slot 0).
+    touch.motion(30, 1, 20.0, 30.0);
+    touch.up(556, 31, 1);
+    touch.up(202, 31, 0);
+    touch.frame();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::Touch(TouchEvent::Motion {
+                time: 30,
+                id: 1,
+                position: Point { x: 20.0, y: 30.0 },
+            }),
+            Event::Touch(TouchEvent::Up {
+                serial: 556,
+                time: 31,
+                id: 1,
+            }),
+            Event::Touch(TouchEvent::Frame),
+        ]
+    );
+
+    // 5. Host `cancel` forwards once when remote slots are active, and is a no-op when idle.
+    touch.down(560, 40, &remote_surf, 2, 1.0, 2.0);
+    touch.frame();
+    h.sync();
+    let _ = h.drain_events();
+    touch.cancel();
+    touch.cancel();
+    h.sync();
+    assert_eq!(h.drain_events(), vec![Event::Touch(TouchEvent::Cancel)]);
+
+    // 6. `SessionLocked(true)` emits `Cancel`, suppresses further touches while
+    //    locked, and restores forwarding on unlock.
+    touch.down(570, 50, &remote_surf, 3, 2.0, 3.0);
+    touch.frame();
+    h.sync();
+    let _ = h.drain_events();
+
+    h.client.set_session_locked(true);
+    touch.down(571, 51, &remote_surf, 4, 4.0, 5.0);
+    touch.frame();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::SessionLocked(true), Event::Touch(TouchEvent::Cancel),]
+    );
+
+    h.client.set_session_locked(false);
+    let _ = h.drain_events();
+    touch.down(572, 52, &remote_surf, 4, 6.0, 7.0);
+    touch.frame();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::Touch(TouchEvent::Down {
+                serial: 572,
+                time: 52,
+                surface_id: WlSurfaceId(1050),
+                id: 4,
+                position: Point { x: 6.0, y: 7.0 },
+            }),
+            Event::Touch(TouchEvent::Frame),
+        ]
+    );
+
+    // 7. Destroying the remote surface locally prunes tracked slot 4 cleanly.
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: ClientId(1),
+            surface: WlSurfaceId(1050),
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    touch.motion(55, 4, 9.0, 10.0);
+    touch.up(573, 56, 4);
+    touch.frame();
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    // 8. Removing `Capability::Touch` while slot 5 is active emits `Cancel`
+    //    strictly before `Capability(false)`, sends `wl_touch.release`, and
+    //    ignores stale events on the released proxy.
+    let remote_surf2 = h.create_remote_surface(1, 1051);
+    touch.down(580, 60, &remote_surf2, 5, 3.0, 4.0);
+    touch.frame();
+    h.sync();
+    assert_eq!(h.drain_events().len(), 2);
+    h.host.touch_lifecycle.clear();
+
+    h.host
+        .seat
+        .as_ref()
+        .unwrap()
+        .capabilities(server_seat::Capability::Pointer | server_seat::Capability::Keyboard);
+    h.sync();
+    assert_eq!(h.host.touch_lifecycle, vec![HostTouchLifecycleReq::Release]);
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::Touch(TouchEvent::Cancel),
+            Event::Touch(TouchEvent::Capability(false)),
+        ]
+    );
+
+    // Stale events on the old `wl_touch` proxy must be ignored.
+    touch.down(581, 61, &remote_surf2, 6, 1.0, 1.0);
+    touch.frame();
+    h.sync();
+    assert!(h.drain_events().is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_touch_raii_drop_ordering_remove_seat_and_v2_release_skip() {
+    use super::HostTouchLifecycleReq;
+    use super::server_seat;
+    use crate::serialization::wayland::TouchEvent;
+
+    // 1. `WprsClientState::drop` sends `wl_touch.release` strictly BEFORE
+    //    `wl_seat.release` on v3+ seats.
+    let (mut h, initial_caps) = ClientDndHarness::new_with_touch(7, true);
+    assert_eq!(initial_caps, vec![true]);
+    assert_eq!(h.host.touch_lifecycle, vec![HostTouchLifecycleReq::Create]);
+    h.host.touch_lifecycle.clear();
+
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    assert_eq!(
+        host.touch_lifecycle,
+        vec![
+            HostTouchLifecycleReq::Release,
+            HostTouchLifecycleReq::SeatRelease,
+        ]
+    );
+
+    // 2. Runtime `remove_seat` emits `Cancel` + `Capability(false)` and sends
+    //    `wl_touch.release` strictly BEFORE `wl_seat.release`.
+    let (mut h_seat, _) = ClientDndHarness::new_with_touch(7, true);
+    let surf = h_seat.create_remote_surface(1, 1060);
+    let touch = h_seat.host.touch_proxies[0].clone();
+    touch.down(601, 10, &surf, 0, 5.0, 5.0);
+    touch.frame();
+    h_seat.sync();
+    let _ = h_seat.drain_events();
+    h_seat.host.touch_lifecycle.clear();
+
+    h_seat.remove_seat_global();
+    assert_eq!(
+        h_seat.drain_events(),
+        vec![
+            Event::Touch(TouchEvent::Cancel),
+            Event::Touch(TouchEvent::Capability(false)),
+        ]
+    );
+    assert_eq!(
+        h_seat.host.touch_lifecycle,
+        vec![
+            HostTouchLifecycleReq::Release,
+            HostTouchLifecycleReq::SeatRelease,
+        ]
+    );
+
+    // 3. On `wl_seat` v2 (`wl_touch` v2 < `REQ_RELEASE_SINCE` = 3), `HostTouch`
+    //    MUST NOT send `wl_touch.release` on capability removal or drop.
+    let (mut h_v2, initial_caps_v2) = ClientDndHarness::new_with_touch(2, true);
+    assert_eq!(initial_caps_v2, vec![true]);
+    assert_eq!(
+        h_v2.host.touch_lifecycle,
+        vec![HostTouchLifecycleReq::Create]
+    );
+    h_v2.host.touch_lifecycle.clear();
+
+    h_v2.host
+        .seat
+        .as_ref()
+        .unwrap()
+        .capabilities(server_seat::Capability::Pointer | server_seat::Capability::Keyboard);
+    h_v2.sync();
+    assert!(
+        h_v2.host.touch_lifecycle.is_empty(),
+        "wl_touch v2 must not send wl_touch.release: {:?}",
+        h_v2.host.touch_lifecycle
+    );
+    assert_eq!(
+        h_v2.drain_events(),
+        vec![Event::Touch(TouchEvent::Capability(false))]
+    );
+}
