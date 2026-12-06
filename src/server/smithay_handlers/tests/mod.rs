@@ -30,6 +30,7 @@ mod tablet;
 mod text_input;
 mod toplevel_tag;
 mod touch;
+mod xdg_dialog;
 mod xdg_shell;
 
 use std::collections::HashMap;
@@ -112,6 +113,8 @@ use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::x
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
+use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
+use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
@@ -360,6 +363,8 @@ pub(super) struct WireClientData {
     pub(super) toplevel_icon_done: bool,
     pub(super) toplevel_tag_global: Option<(u32, u32)>,
     pub(super) toplevel_tag_manager: Option<XdgToplevelTagManagerV1>,
+    pub(super) xdg_dialog_global: Option<(u32, u32)>,
+    pub(super) xdg_wm_dialog: Option<XdgWmDialogV1>,
     pub(super) xdg_activation: Option<XdgActivationV1>,
     pub(super) pointer_constraints_global: Option<(u32, u32)>,
     pub(super) pointer_constraints: Option<ZwpPointerConstraintsV1>,
@@ -521,6 +526,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                             qh,
                             (),
                         ));
+                },
+                "xdg_wm_dialog_v1" => {
+                    state.xdg_dialog_global = Some((name, version));
+                    state.xdg_wm_dialog =
+                        Some(registry.bind::<XdgWmDialogV1, _, _>(name, version.min(1), qh, ()));
                 },
                 "xdg_activation_v1" => {
                     state.xdg_activation =
@@ -1494,6 +1504,30 @@ impl Dispatch<XdgToplevelTagManagerV1, ()> for WireClientData {
         _state: &mut Self,
         _proxy: &XdgToplevelTagManagerV1,
         _event: <XdgToplevelTagManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgWmDialogV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgWmDialogV1,
+        _event: <XdgWmDialogV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgDialogV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgDialogV1,
+        _event: <XdgDialogV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,

@@ -33,6 +33,8 @@ use smithay_client_toolkit::shm::Shm;
 use smithay_client_toolkit::shm::raw::RawPool;
 
 use crate::client::HostToplevelTagManager;
+use crate::client::HostXdgDialog;
+use crate::client::HostXdgWmDialog;
 use crate::client::IconShmBufferData;
 use crate::client::RemoteSurface;
 use crate::client::Role;
@@ -40,6 +42,8 @@ use crate::client::WprsClientState;
 use crate::client::find_output;
 use crate::client::toplevel_tag::ToplevelTagAction;
 use crate::client::toplevel_tag::plan_toplevel_tag_update;
+use crate::client::xdg_dialog::XdgDialogAction;
+use crate::client::xdg_dialog::plan_xdg_dialog_update;
 use crate::prelude::*;
 use crate::serialization::geometry::Size;
 use crate::serialization::wayland::BufferAssignment;
@@ -48,6 +52,7 @@ use crate::serialization::wayland::ToplevelIcon;
 use crate::serialization::wayland::ToplevelIconUpdate;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::DecorationMode;
+use crate::serialization::xdg_shell::DialogHint;
 use crate::serialization::xdg_shell::FullscreenState;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::XdgPositioner;
@@ -210,6 +215,10 @@ impl Drop for HostToplevelIcon {
 
 #[derive(Debug)]
 pub struct RemoteXdgToplevel {
+    // Declared ahead of `local_window` so `HostXdgDialog::drop` sends
+    // `xdg_dialog_v1.destroy` strictly before `Window` drops and sends
+    // `xdg_toplevel.destroy` / `xdg_surface.destroy` / `wl_surface.destroy`.
+    host_dialog: Option<HostXdgDialog>,
     pub local_window: Window,
     // TODO: add configured field to Window, have it be set before dispatching
     // first configure;
@@ -223,6 +232,8 @@ pub struct RemoteXdgToplevel {
     applied_tag: Option<String>,
     desired_description: Option<String>,
     applied_description: Option<String>,
+    desired_dialog_hint: DialogHint,
+    applied_dialog_hint: DialogHint,
     pub decoration_mode: Option<DecorationMode>,
     pub max_size: Size<i32>,
     pub min_size: Size<i32>,
@@ -293,6 +304,7 @@ impl RemoteXdgToplevel {
         }
 
         let new_toplevel = Self {
+            host_dialog: None,
             local_window,
             configured: false,
             resize_pacer: DragResizePacer::default(),
@@ -304,6 +316,8 @@ impl RemoteXdgToplevel {
             applied_tag: None,
             desired_description: None,
             applied_description: None,
+            desired_dialog_hint: DialogHint::None,
+            applied_dialog_hint: DialogHint::None,
             decoration_mode: None,
             max_size: (0, 0).into(),
             min_size: (0, 0).into(),
@@ -384,6 +398,71 @@ impl RemoteXdgToplevel {
         self.applied_description = None;
     }
 
+    pub(crate) fn sync_dialog_hint(
+        &mut self,
+        dialog_manager: Option<&HostXdgWmDialog>,
+        qh: &QueueHandle<WprsClientState>,
+    ) {
+        let Some(dialog_manager) = dialog_manager else {
+            return;
+        };
+        match plan_xdg_dialog_update(self.applied_dialog_hint, self.desired_dialog_hint) {
+            XdgDialogAction::Noop => {},
+            XdgDialogAction::CreateDialog => {
+                assert!(
+                    self.host_dialog.is_none(),
+                    "DialogHint::None must not have an active HostXdgDialog",
+                );
+                self.host_dialog =
+                    Some(dialog_manager.get_xdg_dialog(self.local_window.xdg_toplevel(), qh));
+                self.applied_dialog_hint = DialogHint::Dialog;
+            },
+            XdgDialogAction::CreateModalDialog => {
+                assert!(
+                    self.host_dialog.is_none(),
+                    "DialogHint::None must not have an active HostXdgDialog",
+                );
+                let dialog = dialog_manager.get_xdg_dialog(self.local_window.xdg_toplevel(), qh);
+                dialog.set_modal();
+                self.host_dialog = Some(dialog);
+                self.applied_dialog_hint = DialogHint::Modal;
+            },
+            XdgDialogAction::SetModal => {
+                self.host_dialog
+                    .as_ref()
+                    .expect("applied DialogHint::Dialog must have an active HostXdgDialog")
+                    .set_modal();
+                self.applied_dialog_hint = DialogHint::Modal;
+            },
+            XdgDialogAction::UnsetModal => {
+                self.host_dialog
+                    .as_ref()
+                    .expect("applied DialogHint::Modal must have an active HostXdgDialog")
+                    .unset_modal();
+                self.applied_dialog_hint = DialogHint::Dialog;
+            },
+            XdgDialogAction::DestroyDialog => {
+                self.host_dialog = None;
+                self.applied_dialog_hint = DialogHint::None;
+            },
+        }
+    }
+
+    pub(crate) fn set_dialog_hint(
+        &mut self,
+        hint: DialogHint,
+        dialog_manager: Option<&HostXdgWmDialog>,
+        qh: &QueueHandle<WprsClientState>,
+    ) {
+        self.desired_dialog_hint = hint;
+        self.sync_dialog_hint(dialog_manager, qh);
+    }
+
+    pub(crate) fn clear_host_dialog(&mut self) {
+        self.host_dialog = None;
+        self.applied_dialog_hint = DialogHint::None;
+    }
+
     fn set_decoration_mode(&mut self, mode: Option<DecorationMode>) {
         if self.decoration_mode != mode {
             self.decoration_mode = mode;
@@ -449,6 +528,7 @@ impl RemoteXdgToplevel {
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         icon_manager: Option<&XdgToplevelIconManagerV1>,
         tag_manager: Option<&HostToplevelTagManager>,
+        dialog_manager: Option<&HostXdgWmDialog>,
         shm_state: &Shm,
         qh: &QueueHandle<WprsClientState>,
     ) -> Result<bool> {
@@ -513,6 +593,7 @@ impl RemoteXdgToplevel {
         remote_toplevel.set_app_id(toplevel_state.app_id);
         remote_toplevel.set_tag(toplevel_state.tag, tag_manager);
         remote_toplevel.set_description(toplevel_state.description, tag_manager);
+        remote_toplevel.set_dialog_hint(toplevel_state.dialog_hint, dialog_manager, qh);
         remote_toplevel.set_decoration_mode(toplevel_state.decoration_mode);
         let icon_updated = remote_toplevel
             .set_icon(toplevel_state.icon, icon_manager, shm_state, qh)
@@ -530,6 +611,7 @@ impl RemoteXdgToplevel {
         output_state: &OutputState,
         icon_manager: Option<&XdgToplevelIconManagerV1>,
         tag_manager: Option<&HostToplevelTagManager>,
+        dialog_manager: Option<&HostXdgWmDialog>,
         shm_state: &Shm,
         qh: &QueueHandle<WprsClientState>,
         title_prefix: &str,
@@ -550,6 +632,7 @@ impl RemoteXdgToplevel {
             surfaces,
             icon_manager,
             tag_manager,
+            dialog_manager,
             shm_state,
             qh,
         )

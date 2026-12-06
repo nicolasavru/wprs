@@ -360,6 +360,7 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
+        self.on_xdg_dialog_toplevel_destroyed(toplevel.xdg_toplevel());
         // If client() returns None, the surface was already destroyed and an
         // appropriate message would have been sent to the client, so we don't
         // need to worry about destroying the toplevel.

@@ -144,3 +144,63 @@ fn test_toplevel_tag_wire_roundtrip() {
         assert_eq!(decoded, req);
     }
 }
+
+#[test]
+fn test_dialog_hint_default_priority_non_coalescing_and_wire_roundtrip() {
+    use crate::serialization::CoalesceOutcome;
+    use crate::serialization::OutboundPriority;
+    use crate::serialization::Request;
+    use crate::serialization::Serializable;
+
+    assert_eq!(DialogHint::default(), DialogHint::None);
+    assert_eq!(XdgToplevelState::default().dialog_hint, DialogHint::None);
+
+    let mut set_dialog = Request::Toplevel(ToplevelRequest {
+        client: ClientId(5),
+        surface: WlSurfaceId(21),
+        payload: ToplevelRequestPayload::SetDialogHint(DialogHint::Dialog),
+    });
+    let set_modal = Request::Toplevel(ToplevelRequest {
+        client: ClientId(5),
+        surface: WlSurfaceId(21),
+        payload: ToplevelRequestPayload::SetDialogHint(DialogHint::Modal),
+    });
+    let clear_dialog = Request::Toplevel(ToplevelRequest {
+        client: ClientId(5),
+        surface: WlSurfaceId(21),
+        payload: ToplevelRequestPayload::SetDialogHint(DialogHint::None),
+    });
+    assert_eq!(set_dialog.priority(), OutboundPriority::Normal);
+    assert_eq!(set_modal.priority(), OutboundPriority::Normal);
+    assert_eq!(clear_dialog.priority(), OutboundPriority::Normal);
+    assert_eq!(
+        set_dialog.try_coalesce(set_modal.clone()),
+        CoalesceOutcome::KeepSeparate(set_modal),
+    );
+
+    for hint in [DialogHint::None, DialogHint::Dialog, DialogHint::Modal] {
+        let hint_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&hint).unwrap();
+        let decoded_hint =
+            rkyv::from_bytes::<DialogHint, rkyv::rancor::Error>(&hint_bytes).unwrap();
+        assert_eq!(decoded_hint, hint);
+
+        let req = Request::Toplevel(ToplevelRequest {
+            client: ClientId(5),
+            surface: WlSurfaceId(21),
+            payload: ToplevelRequestPayload::SetDialogHint(hint),
+        });
+        let req_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded_req = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&req_bytes).unwrap();
+        assert_eq!(decoded_req, req);
+    }
+
+    let state = XdgToplevelState {
+        parent: Some(WlSurfaceId(10)),
+        dialog_hint: DialogHint::Modal,
+        ..Default::default()
+    };
+    let state_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&state).unwrap();
+    let decoded_state =
+        rkyv::from_bytes::<XdgToplevelState, rkyv::rancor::Error>(&state_bytes).unwrap();
+    assert_eq!(decoded_state, state);
+}

@@ -117,6 +117,10 @@ use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_acti
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_token_v1::XdgActivationTokenV1 as ServerXdgActivationToken;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1 as server_activation;
 use smithay::reexports::wayland_protocols::xdg::activation::v1::server::xdg_activation_v1::XdgActivationV1 as ServerXdgActivation;
+use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_dialog_v1 as server_xdg_dialog;
+use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_dialog_v1::XdgDialogV1 as ServerXdgDialog;
+use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_wm_dialog_v1 as server_xdg_wm_dialog;
+use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_wm_dialog_v1::XdgWmDialogV1 as ServerXdgWmDialog;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup as server_xdg_popup;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup as ServerXdgPopup;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::XdgPositioner as ServerXdgPositioner;
@@ -475,6 +479,24 @@ enum HostToplevelTagReq {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostXdgDialogLifecycleReq {
+    ManagerBind,
+    GetXdgDialog(u32),
+    SetModal(u32),
+    UnsetModal(u32),
+    DialogDestroy(u32),
+    ManagerDestroy,
+    ToplevelSetParent {
+        surface_id: u32,
+        parent_surface_id: Option<u32>,
+    },
+    ToplevelDestroy(u32),
+    WlSurfaceCommit(u32),
+    WlSurfaceDestroy(u32),
+    FixesDestroyRegistry,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostTouchLifecycleReq {
     Create,
     Release,
@@ -627,6 +649,10 @@ struct MockHostState {
     am_lifecycle: Vec<HostAlphaModifierLifecycleReq>,
     toplevel_tag_global: Option<ServerGlobalId>,
     toplevel_tag_reqs: Vec<HostToplevelTagReq>,
+    xdg_dialog_global: Option<ServerGlobalId>,
+    xdg_dialog_bind_count: usize,
+    xdg_dialog_proxies: Vec<(u32, ServerXdgDialog)>,
+    xdg_dialog_lifecycle: Vec<HostXdgDialogLifecycleReq>,
     tablet_global: Option<ServerGlobalId>,
     tablet_seats: Vec<(u32, ServerTabletSeat)>,
     tablet_lifecycle: Vec<HostTabletLifecycleReq>,
@@ -1123,6 +1149,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .toplevel_tag_reqs
                     .push(HostToplevelTagReq::WlSurfaceCommit(surface_id));
+                state
+                    .xdg_dialog_lifecycle
+                    .push(HostXdgDialogLifecycleReq::WlSurfaceCommit(surface_id));
                 if let Some(buf) = state.pending_buffers.remove(&surface_id) {
                     state.committed_buffers.push((
                         surface_id,
@@ -1163,6 +1192,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .fixes_lifecycle
                     .push(HostFixesLifecycleReq::WlSurfaceDestroy(surface_id));
+                state
+                    .xdg_dialog_lifecycle
+                    .push(HostXdgDialogLifecycleReq::WlSurfaceDestroy(surface_id));
             },
             _ => {},
         }
@@ -1448,6 +1480,20 @@ impl ServerDispatch<ServerXdgToplevel, u32> for MockHostState {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
+            server_xdg_toplevel::Request::SetParent { parent } => {
+                let parent_surface_id = parent.as_ref().and_then(|p| p.data::<u32>().copied());
+                state
+                    .xdg_dialog_lifecycle
+                    .push(HostXdgDialogLifecycleReq::ToplevelSetParent {
+                        surface_id,
+                        parent_surface_id,
+                    });
+            },
+            server_xdg_toplevel::Request::Destroy => {
+                state
+                    .xdg_dialog_lifecycle
+                    .push(HostXdgDialogLifecycleReq::ToplevelDestroy(surface_id));
+            },
             server_xdg_toplevel::Request::SetTitle { title } => {
                 state.toplevel_titles.push((surface_id, title));
             },
@@ -2426,6 +2472,9 @@ impl ServerDispatch<ServerWlFixes, ()> for MockHostState {
                     .push(HostFixesLifecycleReq::DestroyRegistry(
                         registry.id().protocol_id(),
                     ));
+                state
+                    .xdg_dialog_lifecycle
+                    .push(HostXdgDialogLifecycleReq::FixesDestroyRegistry);
                 dh.backend_handle()
                     .destroy_object::<Self>(&registry.id())
                     .expect("MockHostState destroy_object(registry) must succeed.");
@@ -2497,6 +2546,96 @@ impl ServerDispatch<ServerToplevelTagManager, ()> for MockHostState {
                 state
                     .toplevel_tag_reqs
                     .push(HostToplevelTagReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<ServerXdgWmDialog, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerXdgWmDialog>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+        state.xdg_dialog_bind_count += 1;
+        state
+            .xdg_dialog_lifecycle
+            .push(HostXdgDialogLifecycleReq::ManagerBind);
+    }
+}
+
+impl ServerDispatch<ServerXdgWmDialog, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerXdgWmDialog,
+        request: server_xdg_wm_dialog::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_xdg_wm_dialog::Request::GetXdgDialog { id, toplevel } => {
+                let surface_id = *toplevel.data::<u32>().unwrap();
+                if state
+                    .xdg_dialog_proxies
+                    .iter()
+                    .any(|(s, p)| *s == surface_id && p.is_alive())
+                {
+                    resource.post_error(
+                        server_xdg_wm_dialog::Error::AlreadyUsed,
+                        "xdg_toplevel already has an xdg_dialog_v1",
+                    );
+                    data_init.init(id, surface_id);
+                    return;
+                }
+                state
+                    .xdg_dialog_lifecycle
+                    .push(HostXdgDialogLifecycleReq::GetXdgDialog(surface_id));
+                let proxy = data_init.init(id, surface_id);
+                state.xdg_dialog_proxies.push((surface_id, proxy));
+            },
+            server_xdg_wm_dialog::Request::Destroy => {
+                state
+                    .xdg_dialog_lifecycle
+                    .push(HostXdgDialogLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerXdgDialog, u32> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerXdgDialog,
+        request: server_xdg_dialog::Request,
+        &surface_id: &u32,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_xdg_dialog::Request::SetModal => {
+                state
+                    .xdg_dialog_lifecycle
+                    .push(HostXdgDialogLifecycleReq::SetModal(surface_id));
+            },
+            server_xdg_dialog::Request::UnsetModal => {
+                state
+                    .xdg_dialog_lifecycle
+                    .push(HostXdgDialogLifecycleReq::UnsetModal(surface_id));
+            },
+            server_xdg_dialog::Request::Destroy => {
+                state.xdg_dialog_proxies.retain(|(_, p)| p != resource);
+                state
+                    .xdg_dialog_lifecycle
+                    .push(HostXdgDialogLifecycleReq::DialogDestroy(surface_id));
             },
             _ => {},
         }
@@ -3385,6 +3524,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             None,
             7,
             false,
@@ -3412,6 +3552,7 @@ impl ClientDndHarness {
         advertise_fixes: bool,
         advertise_alpha_modifier: bool,
         advertise_toplevel_tag: bool,
+        advertise_xdg_dialog: bool,
         tablet_version: Option<u32>,
         seat_version: u32,
         advertise_touch: bool,
@@ -3460,6 +3601,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerAlphaModifierManager, _>(1, ()));
         let toplevel_tag_global = advertise_toplevel_tag
             .then(|| dh.create_global::<MockHostState, ServerToplevelTagManager, _>(1, ()));
+        let xdg_dialog_global = advertise_xdg_dialog
+            .then(|| dh.create_global::<MockHostState, ServerXdgWmDialog, _>(1, ()));
         let tablet_global = tablet_version
             .map(|version| dh.create_global::<MockHostState, ServerTabletManager, _>(version, ()));
         match data_control_mode {
@@ -3503,6 +3646,7 @@ impl ClientDndHarness {
             fixes_global,
             am_global,
             toplevel_tag_global,
+            xdg_dialog_global,
             tablet_global,
             ..Default::default()
         };
@@ -3600,6 +3744,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             None,
             seat_version,
             advertise_touch,
@@ -3622,6 +3767,7 @@ impl ClientDndHarness {
             false,
             None,
             advertise_keyboard_shortcuts_inhibit,
+            false,
             false,
             false,
             false,
@@ -3654,6 +3800,7 @@ impl ClientDndHarness {
             false,
             advertise_alpha_modifier,
             false,
+            false,
             None,
             7,
             false,
@@ -3681,6 +3828,35 @@ impl ClientDndHarness {
             false,
             false,
             advertise_toplevel_tag,
+            false,
+            None,
+            7,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_xdg_dialog(advertise_xdg_dialog: bool, advertise_fixes: bool) -> Self {
+        Self::new_with_config_and_seat(
+            5,
+            HostDataControlMode::None,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            advertise_fixes,
+            false,
+            false,
+            advertise_xdg_dialog,
             None,
             7,
             false,
@@ -3702,6 +3878,7 @@ impl ClientDndHarness {
             false,
             false,
             idle_notify_version,
+            false,
             false,
             false,
             false,
@@ -3735,6 +3912,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             tablet_version,
             7,
             false,
@@ -3759,6 +3937,7 @@ impl ClientDndHarness {
             false,
             false,
             advertise_pointer_warp,
+            false,
             false,
             false,
             false,
@@ -3787,6 +3966,7 @@ impl ClientDndHarness {
             false,
             advertise_pointer_warp,
             advertise_fixes,
+            false,
             false,
             false,
             None,
@@ -4124,6 +4304,24 @@ impl ClientDndHarness {
 
     fn remove_toplevel_tag_global(&mut self) {
         if let Some(global) = self.host.toplevel_tag_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn publish_xdg_dialog_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerXdgWmDialog, _>(1, ());
+        self.host.xdg_dialog_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_xdg_dialog_global(&mut self) {
+        if let Some(global) = self.host.xdg_dialog_global.take() {
             self.display.handle().remove_global::<MockHostState>(global);
             self.sync();
             self.sync();

@@ -12268,3 +12268,325 @@ fn test_e2e_wl_fixes_missing_host_global_graceful_degradation() {
     );
     drop(host_conn);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_dialog_v1_roundtrip_parent_modal_toggle_destroy_recreate_and_reconnect() {
+    use wprs::serialization::xdg_shell::DialogHint;
+
+    let mut h = E2eHarness::with_mock_host(
+        "xdg-dialog-v1-roundtrip",
+        ClientOptions::default(),
+        MockHost::with_xdg_dialog(true),
+    );
+    assert_eq!(h.app.xdg_dialog_global_version(), Some(1));
+    assert_eq!(
+        h.host.state.xdg_dialog_bind_count, 1,
+        "wprsc must bind host xdg_wm_dialog_v1 exactly once."
+    );
+
+    // 1. Create parent toplevel and map a frame.
+    let parent = h
+        .app
+        .create_toplevel("Parent Window", "org.wprs.e2e.dialog.parent", None);
+    let parent_xdg_id = parent.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "parent initial configure arrives", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == parent_xdg_id)
+    });
+    let parent_serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == parent_xdg_id)
+        .unwrap()
+        .serial;
+    let parent_frame = make_pattern_frame(160, 120, 41);
+    let parent_buf = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &parent_frame);
+    parent.xdg_surface.ack_configure(parent_serial);
+    parent.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    parent.surface.attach(Some(&parent_buf.wl_buffer), 0, 0);
+    parent.surface.damage_buffer(0, 0, 160, 120);
+    parent.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "parent frame rendered on host", |h| {
+        h.host.toplevel_count() == 1
+            && h.host
+                .toplevel_buffer(0)
+                .is_some_and(|b| b.pixels == parent_frame)
+    });
+    assert_eq!(h.host.toplevel_dialog_hint(0), DialogHint::None);
+    assert_eq!(h.host.state.xdg_dialog_created, 0);
+
+    // 2. Create child modal dialog (pre-commit set_parent + get_xdg_dialog +
+    //    set_modal) and verify host observes modal state before initial commit.
+    let (child, dialog_1) = h.app.create_toplevel_dialog(
+        "Confirm Dialog",
+        "org.wprs.e2e.dialog.child",
+        Some(&parent),
+        true,
+    );
+    let child_xdg_id = child.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "child initial configure arrives", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == child_xdg_id)
+    });
+    let child_serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == child_xdg_id)
+        .unwrap()
+        .serial;
+    let child_frame = make_pattern_frame(120, 80, 43);
+    let child_buf = h
+        .app
+        .create_shm_buffer(120, 80, wl_shm::Format::Argb8888, &child_frame);
+    child.xdg_surface.ack_configure(child_serial);
+    child.xdg_surface.set_window_geometry(0, 0, 120, 80);
+    child.surface.attach(Some(&child_buf.wl_buffer), 0, 0);
+    child.surface.damage_buffer(0, 0, 120, 80);
+    child.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "child modal dialog rendered on host",
+        |h| {
+            h.host.toplevel_count() == 2
+                && h.host
+                    .toplevel_buffer(1)
+                    .is_some_and(|b| b.pixels == child_frame)
+                && h.host.toplevel_dialog_hint(1) == DialogHint::Modal
+        },
+    );
+    assert_eq!(
+        h.host.toplevel_parent_surface_id(1),
+        Some(h.host.toplevel_surface_id(0))
+    );
+    assert!(
+        h.host.toplevel_dialog_set_before_initial_commit(1),
+        "Host must receive pre-commit xdg_dialog_v1 setup before initial wl_surface.commit()."
+    );
+    assert_eq!(h.host.state.xdg_dialog_created, 1);
+    assert_eq!(h.host.state.xdg_dialog_destroyed, 0);
+
+    // 3. Live `unset_modal` -> `set_modal` -> `destroy` -> re-create
+    //    `xdg_dialog_v1` + `set_modal`, all without extra `wl_surface.commit()`.
+    dialog_1.unset_modal();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host observes unset_modal", |h| {
+        h.host.toplevel_dialog_hint(1) == DialogHint::Dialog
+    });
+    assert_eq!(h.host.state.xdg_dialog_destroyed, 0);
+
+    dialog_1.set_modal();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host observes set_modal", |h| {
+        h.host.toplevel_dialog_hint(1) == DialogHint::Modal
+    });
+
+    dialog_1.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes xdg_dialog_v1.destroy",
+        |h| {
+            h.host.toplevel_dialog_hint(1) == DialogHint::None
+                && h.host.state.xdg_dialog_destroyed == 1
+        },
+    );
+
+    let dialog_2 = h.app.get_xdg_dialog(&child);
+    dialog_2.set_modal();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes recreated modal dialog",
+        |h| {
+            h.host.toplevel_dialog_hint(1) == DialogHint::Modal
+                && h.host.state.xdg_dialog_created == 2
+        },
+    );
+    assert_eq!(h.host.state.xdg_dialog_already_used_errors, 0);
+
+    // 4. Destroying `xdg_wm_dialog_v1` on the remote app leaves live
+    //    `xdg_dialog_v1` (`dialog_2`) operational.
+    h.app.destroy_xdg_wm_dialog();
+    dialog_2.unset_modal();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes unset_modal after remote xdg_wm_dialog_v1.destroy",
+        |h| h.host.toplevel_dialog_hint(1) == DialogHint::Dialog,
+    );
+
+    // 5. Disconnect `wprsc` (verifying host observes clean `xdg_dialog_v1` and
+    //    `xdg_wm_dialog_v1` RAII destruction before toplevel teardown), set
+    //    modal while detached, then reconnect onto a fresh `MockHost` and
+    //    verify full parent + modal dialog resync.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "old host observes xdg_dialog_v1 + xdg_wm_dialog_v1 RAII destroy",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.host.state.xdg_dialog_destroyed == 2
+                && h.host.state.xdg_dialog_manager_destroyed == 1
+        },
+    );
+    assert_eq!(h.host.state.xdg_dialog_destroyed_after_toplevel, 0);
+
+    dialog_2.set_modal();
+    h.roundtrip_app();
+
+    h.reconnect_client_on_host(ClientOptions::default(), MockHost::with_xdg_dialog(true));
+    assert_eq!(h.host.state.xdg_dialog_bind_count, 1);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host receives resynced parent and modal child dialog",
+        |h| {
+            h.host.toplevel_count() == 2
+                && h.host.toplevel_buffer(0).is_some()
+                && h.host.toplevel_buffer(1).is_some()
+                && h.host.toplevel_dialog_hint(1) == DialogHint::Modal
+        },
+    );
+    assert_eq!(h.host.toplevel_dialog_hint(0), DialogHint::None);
+    assert_eq!(
+        h.host.toplevel_parent_surface_id(1),
+        Some(h.host.toplevel_surface_id(0))
+    );
+    assert!(h.host.toplevel_dialog_set_before_initial_commit(1));
+
+    // Destroying the child toplevel on the remote app (while `dialog_2` still
+    // exists) still destroys the host `xdg_dialog_v1` strictly before host
+    // `xdg_toplevel.destroy`.
+    child.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host tears down child dialog cleanly",
+        |h| h.host.toplevel_count() == 1,
+    );
+    assert_eq!(h.host.state.xdg_dialog_destroyed, 1);
+    assert_eq!(h.host.state.xdg_dialog_destroyed_after_toplevel, 0);
+
+    dialog_2.destroy();
+    parent.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down parent cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+    assert!(h.app.protocol_error().is_none());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_dialog_v1_missing_host_global_degrades_gracefully() {
+    use wprs::serialization::xdg_shell::DialogHint;
+
+    let mut h = E2eHarness::with_mock_host(
+        "xdg-dialog-v1-missing-host",
+        ClientOptions::default(),
+        MockHost::with_xdg_dialog(false),
+    );
+    assert_eq!(h.app.xdg_dialog_global_version(), Some(1));
+    assert_eq!(h.host.state.xdg_dialog_bind_count, 0);
+
+    let parent = h.app.create_toplevel(
+        "No Dialog Host Parent",
+        "org.wprs.e2e.dialog.missing.parent",
+        None,
+    );
+    let (child, dialog_1) = h.app.create_toplevel_dialog(
+        "No Dialog Host Child",
+        "org.wprs.e2e.dialog.missing.child",
+        Some(&parent),
+        true,
+    );
+    let child_xdg_id = child.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "child initial configure arrives", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == child_xdg_id)
+    });
+    let child_serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == child_xdg_id)
+        .unwrap()
+        .serial;
+    let frame1 = make_pattern_frame(120, 80, 53);
+    let buf1 = h
+        .app
+        .create_shm_buffer(120, 80, wl_shm::Format::Argb8888, &frame1);
+    child.xdg_surface.ack_configure(child_serial);
+    child.xdg_surface.set_window_geometry(0, 0, 120, 80);
+    child.surface.attach(Some(&buf1.wl_buffer), 0, 0);
+    child.surface.damage_buffer(0, 0, 120, 80);
+    child.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "child frame rendered on host", |h| {
+        h.host.toplevel_count() == 2
+            && h.host
+                .toplevel_buffer(1)
+                .is_some_and(|b| b.pixels == frame1)
+    });
+
+    // Live modal transitions, destroy + re-create, and manager destroy all
+    // succeed cleanly on `wprsd` with zero host dialog calls.
+    dialog_1.unset_modal();
+    dialog_1.set_modal();
+    dialog_1.destroy();
+    let dialog_2 = h.app.get_xdg_dialog(&child);
+    dialog_2.set_modal();
+    h.app.destroy_xdg_wm_dialog();
+    h.roundtrip_app();
+
+    let frame2 = make_pattern_frame(120, 80, 59);
+    let buf2 = h
+        .app
+        .create_shm_buffer(120, 80, wl_shm::Format::Argb8888, &frame2);
+    child.surface.attach(Some(&buf2.wl_buffer), 0, 0);
+    child.surface.damage_buffer(0, 0, 120, 80);
+    child.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "second child frame rendered on host",
+        |h| {
+            h.host
+                .toplevel_buffer(1)
+                .is_some_and(|b| b.pixels == frame2)
+        },
+    );
+    assert_eq!(h.host.state.xdg_dialog_bind_count, 0);
+    assert_eq!(h.host.state.xdg_dialog_created, 0);
+    assert!(h.host.state.xdg_dialog_events.is_empty());
+    assert_eq!(h.host.toplevel_dialog_hint(1), DialogHint::None);
+
+    dialog_2.destroy();
+    child.destroy();
+    parent.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down windows cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+    assert!(h.app.protocol_error().is_none());
+}
