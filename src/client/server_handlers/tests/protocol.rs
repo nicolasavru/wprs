@@ -6864,3 +6864,256 @@ fn test_wprsc_pointer_warp_missing_global_and_dynamic_global_lifecycle() {
         }]
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_wl_fixes_destroy_registry_order_and_silence_on_drop() {
+    use super::HostFixesLifecycleReq;
+
+    let mut h = ClientDndHarness::new_with_fixes(true, true);
+    assert_eq!(
+        h.host.fixes_lifecycle,
+        vec![HostFixesLifecycleReq::Bind(1)],
+        "wprsc must bind wl_fixes at version 1 exactly once."
+    );
+    let registry = h.client.globals.registry_state.registry().clone();
+    assert_eq!(
+        registry.id(),
+        h.global_list_registry_id,
+        "RegistryState::registry() and GlobalList::registry() must share the exact same ObjectId."
+    );
+    let registry_proto_id = registry.id().protocol_id();
+    let seat0_id = h
+        .host
+        .seat
+        .as_ref()
+        .expect("seat0 must bind wl_seat")
+        .id()
+        .protocol_id();
+    let surf = h.create_remote_surface(1, 1050);
+    let surf_proto_id = surf.id().protocol_id();
+    assert_eq!(h.server_object_count("wl_registry"), 1);
+    assert_eq!(h.server_object_count("wl_fixes"), 1);
+
+    h.host.fixes_lifecycle.clear();
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+
+    // Dropping `WprsClientState` destroys child proxies, releases seats,
+    // destroys manager globals and surfaces, then destroys `wl_registry` via
+    // `wl_fixes.destroy_registry` strictly before `wl_fixes.destroy` and
+    // flushes `conn` automatically.
+    drop(client);
+    assert!(
+        !registry.is_alive(),
+        "Host wl_registry client proxy must be dead immediately after WprsClientState::drop."
+    );
+
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+
+    let pos = |ev: HostFixesLifecycleReq| {
+        host.fixes_lifecycle
+            .iter()
+            .position(|e| *e == ev)
+            .unwrap_or_else(|| panic!("Missing {ev:?} in {:?}", host.fixes_lifecycle))
+    };
+    let seat_rel = pos(HostFixesLifecycleReq::SeatRelease(seat0_id));
+    let pw_d = pos(HostFixesLifecycleReq::PointerWarpDestroy);
+    let surf_d = pos(HostFixesLifecycleReq::WlSurfaceDestroy(surf_proto_id));
+    let reg_d = pos(HostFixesLifecycleReq::DestroyRegistry(registry_proto_id));
+    let fixes_d = pos(HostFixesLifecycleReq::Destroy);
+
+    assert!(
+        seat_rel < reg_d && pw_d < reg_d && surf_d < reg_d,
+        "Seat release, manager destroy, and surface destroy must strictly precede wl_fixes.destroy_registry: {:?}",
+        host.fixes_lifecycle
+    );
+    assert!(
+        reg_d < fixes_d,
+        "wl_fixes.destroy_registry must strictly precede wl_fixes.destroy: {:?}",
+        host.fixes_lifecycle
+    );
+
+    // Server-side `wl_registry` and `wl_fixes` are both destroyed while the
+    // Wayland connection remains open with zero protocol errors.
+    let server_client = host.client.as_ref().unwrap();
+    let mut reg_count = 0;
+    let mut fixes_count = 0;
+    display
+        .handle()
+        .backend_handle()
+        .with_all_objects_for(server_client.id(), |obj| match obj.interface().name {
+            "wl_registry" => reg_count += 1,
+            "wl_fixes" => fixes_count += 1,
+            _ => {},
+        })
+        .unwrap();
+    assert_eq!(reg_count, 0);
+    assert_eq!(fixes_count, 0);
+
+    // Publishing and removing a global while `conn` is still open produces
+    // zero protocol errors.
+    let extra = display
+        .handle()
+        .create_global::<super::MockHostState, smithay::reexports::wayland_server::protocol::wl_output::WlOutput, u32>(
+            4,
+            99,
+        );
+    display.flush_clients().unwrap();
+    display
+        .handle()
+        .remove_global::<super::MockHostState>(extra);
+    display.flush_clients().unwrap();
+    if let Some(guard) = conn.prepare_read() {
+        let _ = guard.read();
+    }
+    assert!(
+        conn.protocol_error().is_none(),
+        "Host connection must have zero protocol errors after WprsClientState::drop."
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_wl_fixes_missing_global_and_dynamic_lifecycle() {
+    use super::HostFixesLifecycleReq;
+
+    // 1. Missing `wl_fixes` global degrades cleanly to a no-op on drop.
+    let h_missing = ClientDndHarness::new_with_fixes(false, false);
+    assert!(h_missing.host.fixes_lifecycle.is_empty());
+    assert_eq!(h_missing.server_object_count("wl_registry"), 1);
+    assert_eq!(h_missing.server_object_count("wl_fixes"), 0);
+    let missing_registry = h_missing.client.globals.registry_state.registry().clone();
+
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h_missing;
+    drop(client);
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    assert!(
+        !host.fixes_lifecycle.iter().any(|ev| matches!(
+            ev,
+            HostFixesLifecycleReq::Bind(_)
+                | HostFixesLifecycleReq::DestroyRegistry(_)
+                | HostFixesLifecycleReq::Destroy
+        )),
+        "Missing wl_fixes must emit zero wl_fixes requests: {:?}",
+        host.fixes_lifecycle
+    );
+    assert!(missing_registry.is_alive());
+    assert!(conn.protocol_error().is_none());
+
+    // 2. Dynamic `wl_fixes` advertisement after startup binds v1 and destroys
+    //    `wl_registry` cleanly on drop.
+    let mut h_late = ClientDndHarness::new_with_fixes(false, false);
+    assert_eq!(h_late.server_object_count("wl_fixes"), 0);
+    h_late.publish_fixes_global();
+    assert_eq!(
+        h_late.host.fixes_lifecycle,
+        vec![HostFixesLifecycleReq::Bind(1)]
+    );
+    assert_eq!(h_late.server_object_count("wl_fixes"), 1);
+    let late_reg = h_late.client.globals.registry_state.registry().clone();
+    let late_reg_id = late_reg.id().protocol_id();
+    h_late.host.fixes_lifecycle.clear();
+
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h_late;
+    drop(client);
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    let reg_d = host
+        .fixes_lifecycle
+        .iter()
+        .position(|e| *e == HostFixesLifecycleReq::DestroyRegistry(late_reg_id))
+        .expect("Dynamic wl_fixes must send destroy_registry on drop.");
+    let fixes_d = host
+        .fixes_lifecycle
+        .iter()
+        .position(|e| *e == HostFixesLifecycleReq::Destroy)
+        .expect("Dynamic wl_fixes must send wl_fixes.destroy on drop.");
+    assert!(reg_d < fixes_d);
+    assert!(!late_reg.is_alive());
+    assert!(conn.protocol_error().is_none());
+
+    // 3. Dynamic global removal after bind still destroys `wl_registry` cleanly
+    //    via the already-bound live `wl_fixes` object on drop.
+    let mut h_removed = ClientDndHarness::new_with_fixes(true, false);
+    h_removed.remove_fixes_global();
+    let removed_reg = h_removed.client.globals.registry_state.registry().clone();
+    let removed_reg_id = removed_reg.id().protocol_id();
+    h_removed.host.fixes_lifecycle.clear();
+
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h_removed;
+    drop(client);
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    let reg_d = host
+        .fixes_lifecycle
+        .iter()
+        .position(|e| *e == HostFixesLifecycleReq::DestroyRegistry(removed_reg_id))
+        .expect("Bound wl_fixes must still send destroy_registry after global_remove.");
+    let fixes_d = host
+        .fixes_lifecycle
+        .iter()
+        .position(|e| *e == HostFixesLifecycleReq::Destroy)
+        .expect("Bound wl_fixes must still send wl_fixes.destroy after global_remove.");
+    assert!(reg_d < fixes_d);
+    assert!(!removed_reg.is_alive());
+    assert!(conn.protocol_error().is_none());
+
+    // 4. Dynamic remove followed by re-add still tears down `wl_registry`
+    //    cleanly on drop with zero protocol errors.
+    let mut h_readd = ClientDndHarness::new_with_fixes(true, false);
+    h_readd.remove_fixes_global();
+    h_readd.publish_fixes_global();
+    let readd_reg = h_readd.client.globals.registry_state.registry().clone();
+    let readd_reg_id = readd_reg.id().protocol_id();
+    h_readd.host.fixes_lifecycle.clear();
+
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h_readd;
+    drop(client);
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    let reg_d = host
+        .fixes_lifecycle
+        .iter()
+        .position(|e| *e == HostFixesLifecycleReq::DestroyRegistry(readd_reg_id))
+        .expect("Re-added wl_fixes lifecycle must send destroy_registry on drop.");
+    let fixes_d = host
+        .fixes_lifecycle
+        .iter()
+        .position(|e| *e == HostFixesLifecycleReq::Destroy)
+        .expect("Re-added wl_fixes lifecycle must send wl_fixes.destroy on drop.");
+    assert!(reg_d < fixes_d);
+    assert!(!readd_reg.is_alive());
+    assert!(conn.protocol_error().is_none());
+}

@@ -442,6 +442,7 @@ impl E2eHarness {
                         || h.host.client_has_bound_pointer_constraints(host_client))
                     && (!h.host.advertises_pointer_warp()
                         || h.host.client_has_bound_pointer_warp(host_client))
+                    && (!h.host.advertises_fixes() || h.host.client_has_bound_fixes(host_client))
                     && (!h.host.advertises_text_input()
                         || h.host.client_has_bound_text_input(host_client))
                     && (!h.host.advertises_idle_inhibit()
@@ -555,6 +556,32 @@ impl E2eHarness {
     pub fn read_pipe_to_end(&mut self, reader: &mut AsyncPipeReader, description: &str) -> Vec<u8> {
         self.pump_until(DEFAULT_TIMEOUT, description, |_| reader.poll());
         reader.data().to_vec()
+    }
+
+    pub fn host_client(&self) -> Option<&Client> {
+        self.host_client.as_ref()
+    }
+
+    /// Drops `wprsc`'s `WprsClientState` and `EventLoop` while keeping the host
+    /// Wayland `Connection` and `MockHost` `Client` open so tests can inspect
+    /// post-drop teardown requests (such as `wl_fixes.destroy_registry` and
+    /// `wl_fixes.destroy`) before the socket closes.
+    pub fn drop_client_keep_host_conn(&mut self) -> (Connection, Client) {
+        let WprscNode {
+            state,
+            event_loop,
+            conn,
+        } = self
+            .client
+            .take()
+            .expect("wprsc must be connected before drop_client_keep_host_conn().");
+        let host_client = self
+            .host_client
+            .take()
+            .expect("host_client must be connected before drop_client_keep_host_conn().");
+        drop(state);
+        drop(event_loop);
+        (conn, host_client)
     }
 
     pub fn disconnect_client(&mut self) {

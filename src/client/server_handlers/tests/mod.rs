@@ -170,6 +170,8 @@ use smithay::reexports::wayland_server::protocol::wl_data_offer as server_data_o
 use smithay::reexports::wayland_server::protocol::wl_data_offer::WlDataOffer as ServerWlDataOffer;
 use smithay::reexports::wayland_server::protocol::wl_data_source as server_data_source;
 use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource as ServerWlDataSource;
+use smithay::reexports::wayland_server::protocol::wl_fixes as server_fixes;
+use smithay::reexports::wayland_server::protocol::wl_fixes::WlFixes as ServerWlFixes;
 use smithay::reexports::wayland_server::protocol::wl_keyboard as server_keyboard;
 use smithay::reexports::wayland_server::protocol::wl_keyboard::WlKeyboard as ServerWlKeyboard;
 use smithay::reexports::wayland_server::protocol::wl_output as server_output;
@@ -439,6 +441,16 @@ enum HostPointerWarpReq {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostFixesLifecycleReq {
+    Bind(u32),
+    SeatRelease(u32),
+    PointerWarpDestroy,
+    WlSurfaceDestroy(u32),
+    DestroyRegistry(u32),
+    Destroy,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostAlphaModifierLifecycleReq {
     GetSurface(u32),
     SetMultiplier { surface_id: u32, factor: u32 },
@@ -608,6 +620,8 @@ struct MockHostState {
     sb_reqs: Vec<HostSystemBellReq>,
     pw_global: Option<ServerGlobalId>,
     pw_reqs: Vec<HostPointerWarpReq>,
+    fixes_global: Option<ServerGlobalId>,
+    fixes_lifecycle: Vec<HostFixesLifecycleReq>,
     am_global: Option<ServerGlobalId>,
     am_proxies: Vec<(u32, ServerAlphaModifierSurface)>,
     am_lifecycle: Vec<HostAlphaModifierLifecycleReq>,
@@ -1146,6 +1160,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .am_lifecycle
                     .push(HostAlphaModifierLifecycleReq::WlSurfaceDestroy(surface_id));
+                state
+                    .fixes_lifecycle
+                    .push(HostFixesLifecycleReq::WlSurfaceDestroy(surface_id));
             },
             _ => {},
         }
@@ -1597,6 +1614,11 @@ impl ServerDispatch<ServerWlSeat, ()> for MockHostState {
                 state
                     .tablet_lifecycle
                     .push(HostTabletLifecycleReq::SeatRelease(
+                        resource.id().protocol_id(),
+                    ));
+                state
+                    .fixes_lifecycle
+                    .push(HostFixesLifecycleReq::SeatRelease(
                         resource.id().protocol_id(),
                     ));
             },
@@ -2362,6 +2384,54 @@ impl ServerDispatch<ServerPointerWarp, ()> for MockHostState {
             },
             server_pw::Request::Destroy => {
                 state.pw_reqs.push(HostPointerWarpReq::Destroy);
+                state
+                    .fixes_lifecycle
+                    .push(HostFixesLifecycleReq::PointerWarpDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<ServerWlFixes, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerWlFixes>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let fixes = data_init.init(resource, ());
+        state
+            .fixes_lifecycle
+            .push(HostFixesLifecycleReq::Bind(fixes.version()));
+    }
+}
+
+impl ServerDispatch<ServerWlFixes, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerWlFixes,
+        request: server_fixes::Request,
+        _data: &(),
+        dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_fixes::Request::DestroyRegistry { registry } => {
+                state
+                    .fixes_lifecycle
+                    .push(HostFixesLifecycleReq::DestroyRegistry(
+                        registry.id().protocol_id(),
+                    ));
+                dh.backend_handle()
+                    .destroy_object::<Self>(&registry.id())
+                    .expect("MockHostState destroy_object(registry) must succeed.");
+            },
+            server_fixes::Request::Destroy => {
+                state.fixes_lifecycle.push(HostFixesLifecycleReq::Destroy);
             },
             _ => {},
         }
@@ -3228,6 +3298,7 @@ struct ClientDndHarness {
     event_queue: EventQueue<WprsClientState>,
     event_loop: EventLoop<'static, WprsClientState>,
     client: WprsClientState,
+    global_list_registry_id: smithay_client_toolkit::reexports::client::backend::ObjectId,
     rx: PriorityReceiver<SendType<Event>>,
 }
 
@@ -3313,6 +3384,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             None,
             7,
             false,
@@ -3337,6 +3409,7 @@ impl ClientDndHarness {
         advertise_keyboard_shortcuts_inhibit: bool,
         advertise_system_bell: bool,
         advertise_pointer_warp: bool,
+        advertise_fixes: bool,
         advertise_alpha_modifier: bool,
         advertise_toplevel_tag: bool,
         tablet_version: Option<u32>,
@@ -3381,6 +3454,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerSystemBell, _>(1, ()));
         let pw_global = advertise_pointer_warp
             .then(|| dh.create_global::<MockHostState, ServerPointerWarp, _>(1, ()));
+        let fixes_global =
+            advertise_fixes.then(|| dh.create_global::<MockHostState, ServerWlFixes, _>(1, ()));
         let am_global = advertise_alpha_modifier
             .then(|| dh.create_global::<MockHostState, ServerAlphaModifierManager, _>(1, ()));
         let toplevel_tag_global = advertise_toplevel_tag
@@ -3425,6 +3500,7 @@ impl ClientDndHarness {
             ksi_global,
             sb_global,
             pw_global,
+            fixes_global,
             am_global,
             toplevel_tag_global,
             tablet_global,
@@ -3446,6 +3522,7 @@ impl ClientDndHarness {
         });
 
         let (globals, event_queue) = registry_queue_init::<WprsClientState>(&conn).unwrap();
+        let global_list_registry_id = globals.registry().id();
         done.store(true, Ordering::Release);
         let (display, host) = bg.join().unwrap();
 
@@ -3468,6 +3545,7 @@ impl ClientDndHarness {
             event_queue,
             event_loop,
             client,
+            global_list_registry_id,
             rx,
         };
         // Pump seat capabilities -> pointer + data_device creation and initial outputs.
@@ -3521,6 +3599,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             None,
             seat_version,
             advertise_touch,
@@ -3543,6 +3622,7 @@ impl ClientDndHarness {
             false,
             None,
             advertise_keyboard_shortcuts_inhibit,
+            false,
             false,
             false,
             false,
@@ -3571,6 +3651,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             advertise_alpha_modifier,
             false,
             None,
@@ -3594,6 +3675,7 @@ impl ClientDndHarness {
             false,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -3625,6 +3707,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             None,
             7,
             false,
@@ -3646,6 +3729,7 @@ impl ClientDndHarness {
             false,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -3675,6 +3759,34 @@ impl ClientDndHarness {
             false,
             false,
             advertise_pointer_warp,
+            false,
+            false,
+            false,
+            None,
+            7,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_fixes(advertise_fixes: bool, advertise_pointer_warp: bool) -> Self {
+        Self::new_with_config_and_seat(
+            5,
+            HostDataControlMode::None,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            advertise_pointer_warp,
+            advertise_fixes,
             false,
             false,
             None,
@@ -3929,6 +4041,39 @@ impl ClientDndHarness {
             self.sync();
             self.sync();
         }
+    }
+
+    fn publish_fixes_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerWlFixes, _>(1, ());
+        self.host.fixes_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_fixes_global(&mut self) {
+        if let Some(global) = self.host.fixes_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn server_object_count(&self, iface: &str) -> usize {
+        let client = self.host.client.as_ref().expect("MockHost missing client.");
+        let mut count = 0;
+        self.display
+            .handle()
+            .backend_handle()
+            .with_all_objects_for(client.id(), |obj| {
+                if obj.interface().name == iface {
+                    count += 1;
+                }
+            })
+            .unwrap();
+        count
     }
 
     fn publish_keyboard_shortcuts_inhibit_global(&mut self) {

@@ -91,6 +91,7 @@ use smithay_client_toolkit::shm::Shm;
 
 use crate::client_utils::DecodedDamage;
 use crate::client_utils::FrameDamage;
+use crate::client_utils::HostRegistryTeardown;
 use crate::client_utils::MAX_COMPLEMENT_RECTS;
 use crate::client_utils::SeatObject;
 use crate::client_utils::SwapchainStep;
@@ -1314,6 +1315,11 @@ pub struct WprsClientState {
     // shuts down and all `ShmBuffer`s drop before `DecodePipeline::drop` clears
     // queued tile channels and joins `"wprsc-decode"`.
     decode_pipeline: DecodePipeline,
+
+    // Declared LAST so `wl_fixes.destroy_registry`, `wl_fixes.destroy`, and
+    // the final `Connection::flush` run strictly after every child proxy,
+    // manager global, surface, and buffer in `WprsClientState` has dropped.
+    _host_registry_teardown: HostRegistryTeardown,
 }
 
 impl PipePumpHost for WprsClientState {
@@ -1333,7 +1339,9 @@ impl WprsClientState {
     ) -> Result<Self> {
         options.compression_mode.validate().location(loc!())?;
         options.tile_cache_l2.validate().location(loc!())?;
-        let globals = WaylandGlobals::bind(&globals, &qh).location(loc!())?;
+        let host_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
+        let globals =
+            WaylandGlobals::bind(host_registry_teardown.globals(), &qh).location(loc!())?;
 
         // Size doesn't really matter; the pool grows automatically as needed.
         let pool = ShmSlotPool::new(3840 * 2160, &globals.shm_state)
@@ -1370,6 +1378,7 @@ impl WprsClientState {
             timed_out: false,
             title_prefix: options.title_prefix,
             decode_pipeline,
+            _host_registry_teardown: host_registry_teardown,
         };
         let initial_seats: Vec<WlSeat> = state.globals.seat_state.seats().collect();
         for seat in initial_seats {

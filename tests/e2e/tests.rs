@@ -86,6 +86,7 @@ use crate::remote_app::AppKeyboardShortcutsInhibitEventKind;
 use crate::remote_app::AppPointerConstraintEventKind;
 use crate::remote_app::AppPointerEvent;
 use crate::remote_app::AppPointerGestureEvent;
+use crate::remote_app::AppRegistryEvent;
 use crate::remote_app::AppRelativePointerEvent;
 use crate::remote_app::AppShmBuffer;
 use crate::remote_app::AppTabletEvent;
@@ -12081,4 +12082,189 @@ fn e2e_wp_pointer_warp_v1_missing_host_global_degrades_gracefully() {
         h.host.toplevel_count() == 0
     });
     h.roundtrip_app();
+}
+
+#[test]
+fn test_e2e_wl_fixes_remote_app_and_wprsc_registry_destruction() {
+    let mut h = E2eHarness::with_mock_host(
+        "wl-fixes-e2e",
+        ClientOptions::default(),
+        MockHost::with_fixes(true),
+    );
+
+    // 1. RemoteApp <-> wprsd `wl_fixes` v1: create a temporary `wl_registry`,
+    //    destroy it via `wl_fixes.destroy_registry`, then propagate a real
+    //    `MockHost` output add/remove through `wprsc -> wprsd -> RemoteApp`.
+    assert_eq!(
+        h.app.fixes_global_version(),
+        Some(1),
+        "wprsd must advertise wl_fixes at version 1."
+    );
+    let (temp_registry, temp_log) = h.app.create_tracked_registry();
+    h.roundtrip_app();
+    assert!(
+        temp_log.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            AppRegistryEvent::Global {
+                interface,
+                version: 1,
+                ..
+            } if interface == "wl_fixes"
+        )),
+        "RemoteApp temporary wl_registry must receive initial globals including wl_fixes v1."
+    );
+
+    temp_log.lock().unwrap().clear();
+    h.app.state.registry_events.clear();
+    h.app.destroy_registry_via_fixes(&temp_registry);
+    assert!(!temp_registry.is_alive());
+    h.roundtrip_app();
+
+    let (_extra_output, extra_global) = h.host.add_extra_output("MOCK-FIXES-2");
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app primary registry receives propagated wl_output global",
+        |h| {
+            h.app.state.registry_events.iter().any(|ev| {
+                matches!(ev, AppRegistryEvent::Global { interface, .. } if interface == "wl_output")
+            })
+        },
+    );
+    let added_output_name = h
+        .app
+        .state
+        .registry_events
+        .iter()
+        .find_map(|ev| match ev {
+            AppRegistryEvent::Global {
+                name, interface, ..
+            } if interface == "wl_output" => Some(*name),
+            _ => None,
+        })
+        .expect("Primary registry must receive propagated wl_output global.");
+    // Ensure RemoteApp's `wl_registry.bind(wl_output)` reaches wprsd before
+    // `MockHost` removes the extra output global.
+    h.roundtrip_app();
+
+    h.host.remove_extra_output(extra_global);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app primary registry receives propagated wl_output global_remove",
+        |h| {
+            h.app
+                .state
+                .registry_events
+                .contains(&AppRegistryEvent::GlobalRemove {
+                    name: added_output_name,
+                })
+        },
+    );
+    h.roundtrip_app();
+    assert!(
+        temp_log.lock().unwrap().is_empty(),
+        "Destroyed RemoteApp wl_registry must receive zero events after wl_fixes.destroy_registry: {:?}",
+        temp_log.lock().unwrap()
+    );
+
+    h.app.destroy_fixes();
+    h.roundtrip_app();
+    assert!(
+        h.app.protocol_error().is_none(),
+        "RemoteApp wl_fixes lifecycle must produce zero protocol errors."
+    );
+    drop(temp_registry);
+
+    // 2. wprsc <-> MockHost `wl_fixes` v1: verify wprsc holds 1 live
+    //    `wl_registry` and 1 live `wl_fixes` on MockHost, and dropping wprsc
+    //    destroys BOTH on MockHost while the host Wayland socket stays open
+    //    and error-free.
+    let host_client_before = h.host_client().expect("host_client must be connected.");
+    assert_eq!(
+        h.host
+            .client_object_count(host_client_before, "wl_registry"),
+        1
+    );
+    assert_eq!(
+        h.host.client_object_count(host_client_before, "wl_fixes"),
+        1
+    );
+
+    let (host_conn, host_client) = h.drop_client_keep_host_conn();
+    h.host.dispatch();
+    assert_eq!(
+        h.host.client_object_count(&host_client, "wl_registry"),
+        0,
+        "wprsc teardown must destroy its host wl_registry via MockHost's Smithay FixesState."
+    );
+    assert_eq!(
+        h.host.client_object_count(&host_client, "wl_fixes"),
+        0,
+        "wprsc teardown must destroy its host wl_fixes proxy cleanly."
+    );
+
+    // Further MockHost global churn while `host_conn` stays open produces zero
+    // protocol errors.
+    let (_post_drop_out, post_drop_global) = h.host.add_extra_output("MOCK-POST-DROP");
+    h.host.remove_extra_output(post_drop_global);
+    h.host.dispatch();
+    if let Some(guard) = host_conn.prepare_read() {
+        let _ = guard.read();
+    }
+    assert!(
+        host_conn.protocol_error().is_none(),
+        "wprsc host Wayland connection must remain error-free after wl_fixes teardown."
+    );
+    drop(host_conn);
+}
+
+#[test]
+fn test_e2e_wl_fixes_missing_host_global_graceful_degradation() {
+    let mut h = E2eHarness::with_mock_host(
+        "wl-fixes-missing-host",
+        ClientOptions::default(),
+        MockHost::with_fixes(false),
+    );
+
+    // 1. `wprsd` still advertises `wl_fixes` v1 independently of the host
+    //    compositor, and `RemoteApp` destroys a temporary registry cleanly.
+    assert_eq!(h.app.fixes_global_version(), Some(1));
+    let (temp_registry, temp_log) = h.app.create_tracked_registry();
+    h.roundtrip_app();
+    temp_log.lock().unwrap().clear();
+    h.app.destroy_registry_via_fixes(&temp_registry);
+    h.app.destroy_fixes();
+    h.roundtrip_app();
+    assert!(!temp_registry.is_alive());
+    assert!(temp_log.lock().unwrap().is_empty());
+    assert!(h.app.protocol_error().is_none());
+
+    // 2. On `MockHost` (which omitted `wl_fixes`), `wprsc` binds zero
+    //    `wl_fixes` objects and drops cleanly without protocol errors.
+    let host_client_before = h.host_client().expect("host_client must be connected.");
+    assert_eq!(
+        h.host
+            .client_object_count(host_client_before, "wl_registry"),
+        1
+    );
+    assert_eq!(
+        h.host.client_object_count(host_client_before, "wl_fixes"),
+        0
+    );
+
+    let (host_conn, host_client) = h.drop_client_keep_host_conn();
+    h.host.dispatch();
+    assert_eq!(
+        h.host.client_object_count(&host_client, "wl_registry"),
+        1,
+        "Without host wl_fixes, host wl_registry remains until socket disconnect."
+    );
+    assert_eq!(h.host.client_object_count(&host_client, "wl_fixes"), 0);
+    if let Some(guard) = host_conn.prepare_read() {
+        let _ = guard.read();
+    }
+    assert!(
+        host_conn.protocol_error().is_none(),
+        "Missing host wl_fixes must degrade gracefully with zero protocol errors."
+    );
+    drop(host_conn);
 }

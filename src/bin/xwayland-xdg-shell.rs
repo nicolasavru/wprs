@@ -203,7 +203,7 @@ pub fn main() -> Result<()> {
 
     let mut state = WprsState::new(
         display.handle(),
-        &globals,
+        globals,
         event_queue.handle(),
         conn.clone(),
         event_loop.handle(),

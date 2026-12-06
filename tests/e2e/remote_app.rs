@@ -72,6 +72,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_data_offer;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_offer::WlDataOffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_source;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource;
+use smithay_client_toolkit::reexports::client::protocol::wl_fixes::WlFixes;
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
@@ -172,6 +173,18 @@ use smithay_client_toolkit::reexports::protocols::xwayland::keyboard_grab::zv1::
 
 use crate::pipe_io::AsyncPipeReader;
 use crate::pipe_io::AsyncPipeWriter;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AppRegistryEvent {
+    Global {
+        name: u32,
+        interface: String,
+        version: u32,
+    },
+    GlobalRemove {
+        name: u32,
+    },
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppToplevelConfigure {
@@ -629,6 +642,9 @@ pub struct AppClientState {
     xwayland_keyboard_grab_manager: Option<ZwpXwaylandKeyboardGrabManagerV1>,
     system_bell: Option<XdgSystemBellV1>,
     pointer_warp: Option<WpPointerWarpV1>,
+    fixes_global: Option<(u32, u32)>,
+    fixes: Option<WlFixes>,
+    pub registry_events: Vec<AppRegistryEvent>,
     single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
@@ -750,6 +766,7 @@ impl AppClientState {
             && self.relative_pointer.is_some()
             && self.pointer_constraints.is_some()
             && self.pointer_warp.is_some()
+            && self.fixes.is_some()
             && self.text_input_manager.is_some()
             && self.idle_inhibit_manager.is_some()
             && self.idle_notifier.is_some()
@@ -776,6 +793,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
             version,
         } = event
         {
+            state.registry_events.push(AppRegistryEvent::Global {
+                name,
+                interface: interface.clone(),
+                version,
+            });
             match interface.as_str() {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
@@ -871,6 +893,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 "wp_pointer_warp_v1" => {
                     state.pointer_warp = Some(registry.bind(name, version.min(1), qh, ()));
                 },
+                "wl_fixes" => {
+                    state.fixes_global = Some((name, version));
+                    state.fixes = Some(registry.bind(name, version.min(1), qh, ()));
+                },
                 "xdg_toplevel_tag_manager_v1" => {
                     state.toplevel_tag_global = Some((name, version));
                     state.toplevel_tag_manager = Some(registry.bind(name, version.min(1), qh, ()));
@@ -889,7 +915,54 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 _ => {},
             }
+        } else if let wl_registry::Event::GlobalRemove { name } = event {
+            state
+                .registry_events
+                .push(AppRegistryEvent::GlobalRemove { name });
         }
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, Arc<Mutex<Vec<AppRegistryEvent>>>> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        log: &Arc<Mutex<Vec<AppRegistryEvent>>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => {
+                log.lock().unwrap().push(AppRegistryEvent::Global {
+                    name,
+                    interface,
+                    version,
+                });
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                log.lock()
+                    .unwrap()
+                    .push(AppRegistryEvent::GlobalRemove { name });
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WlFixes, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlFixes,
+        _event: <WlFixes as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
     }
 }
 
@@ -3424,6 +3497,53 @@ impl RemoteApp {
             .expect("Remote app has not received wl_pointer.");
         warp.warp_pointer(surface, pointer, x, y, serial);
         self.conn.flush().expect("Failed to flush warp_pointer.");
+    }
+
+    pub fn fixes_global_version(&self) -> Option<u32> {
+        self.state.fixes_global.map(|(_, version)| version)
+    }
+
+    pub fn create_tracked_registry(
+        &self,
+    ) -> (wl_registry::WlRegistry, Arc<Mutex<Vec<AppRegistryEvent>>>) {
+        let log: Arc<Mutex<Vec<AppRegistryEvent>>> = Arc::default();
+        let registry = self.conn.display().get_registry(&self.qh, Arc::clone(&log));
+        self.conn.flush().expect("Failed to flush get_registry.");
+        (registry, log)
+    }
+
+    pub fn destroy_registry_via_fixes(&self, registry: &wl_registry::WlRegistry) {
+        let fixes = self
+            .state
+            .fixes
+            .as_ref()
+            .expect("Remote app has not bound wl_fixes.");
+        let id = registry.id();
+        fixes.destroy_registry(registry);
+        if let Some(backend) = fixes.backend().upgrade() {
+            backend
+                .destroy_object(&id)
+                .expect("Destroying live RemoteApp wl_registry proxy must succeed.");
+        }
+        self.conn
+            .flush()
+            .expect("Failed to flush wl_fixes.destroy_registry.");
+    }
+
+    pub fn destroy_fixes(&mut self) {
+        let fixes = self
+            .state
+            .fixes
+            .take()
+            .expect("Remote app has not bound wl_fixes.");
+        fixes.destroy();
+        self.conn
+            .flush()
+            .expect("Failed to flush wl_fixes.destroy.");
+    }
+
+    pub fn protocol_error(&self) -> Option<ProtocolError> {
+        self.conn.protocol_error()
     }
 
     pub fn get_fractional_scale(&self, surface: &WlSurface) -> WpFractionalScaleV1 {

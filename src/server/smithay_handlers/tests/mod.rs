@@ -18,6 +18,7 @@ mod activation;
 mod alpha_modifier;
 mod async_encode;
 mod buffer_encode;
+mod fixes;
 mod idle_inhibit;
 mod idle_notify;
 mod keyboard_shortcuts_inhibit;
@@ -54,6 +55,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_callback;
 use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
+use smithay_client_toolkit::reexports::client::protocol::wl_fixes::WlFixes;
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
 use smithay_client_toolkit::reexports::client::protocol::wl_output;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer;
@@ -239,6 +241,18 @@ pub(super) enum WireTouchEvent {
     },
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(super) enum WireRegistryEvent {
+    Global {
+        name: u32,
+        interface: String,
+        version: u32,
+    },
+    GlobalRemove {
+        name: u32,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum WireTabletEvent {
     TabletAdded(u32),
@@ -351,6 +365,9 @@ pub(super) struct WireClientData {
     pub(super) pointer_constraints: Option<ZwpPointerConstraintsV1>,
     pub(super) pointer_warp_global: Option<(u32, u32)>,
     pub(super) pointer_warp: Option<WpPointerWarpV1>,
+    pub(super) fixes_global: Option<(u32, u32)>,
+    pub(super) fixes: Option<WlFixes>,
+    pub(super) registry_events: Vec<WireRegistryEvent>,
     pub(super) text_input_global: Option<(u32, u32)>,
     pub(super) text_input_manager: Option<ZwpTextInputManagerV3>,
     pub(super) idle_inhibit_global: Option<(u32, u32)>,
@@ -400,6 +417,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
             version,
         } = event
         {
+            state.registry_events.push(WireRegistryEvent::Global {
+                name,
+                interface: interface.clone(),
+                version,
+            });
             match interface.as_str() {
                 "wl_compositor" => {
                     state.compositor =
@@ -519,6 +541,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                     state.pointer_warp =
                         Some(registry.bind::<WpPointerWarpV1, _, _>(name, version.min(1), qh, ()));
                 },
+                "wl_fixes" => {
+                    state.fixes_global = Some((name, version));
+                    state.fixes =
+                        Some(registry.bind::<WlFixes, _, _>(name, version.min(1), qh, ()));
+                },
                 "zwp_text_input_manager_v3" => {
                     state.text_input_global = Some((name, version));
                     state.text_input_manager = Some(registry.bind::<ZwpTextInputManagerV3, _, _>(
@@ -593,10 +620,56 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                 _ => {},
             }
         } else if let wl_registry::Event::GlobalRemove { name } = event {
+            state
+                .registry_events
+                .push(WireRegistryEvent::GlobalRemove { name });
             state.xdg_outputs.remove(&name);
             state.wl_outputs.remove(&name);
             state.output_snapshots.remove(&name);
         }
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, Arc<Mutex<Vec<WireRegistryEvent>>>> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        log: &Arc<Mutex<Vec<WireRegistryEvent>>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => {
+                log.lock().unwrap().push(WireRegistryEvent::Global {
+                    name,
+                    interface,
+                    version,
+                });
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                log.lock()
+                    .unwrap()
+                    .push(WireRegistryEvent::GlobalRemove { name });
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WlFixes, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlFixes,
+        _event: <WlFixes as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
     }
 }
 

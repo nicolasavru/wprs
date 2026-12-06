@@ -42,6 +42,7 @@ use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
+use smithay::wayland::fixes::FixesState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
@@ -1215,6 +1216,7 @@ pub struct WprsServerState {
     pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
     pub xdg_toplevel_tag_manager: XdgToplevelTagManager,
     pub activation_manager_state: XdgActivationManagerState,
+    pub fixes_state: FixesState,
     pub(crate) pipe_pump: PipePump<Self>,
 
     pub seat: Seat<Self>,
@@ -1360,6 +1362,7 @@ impl WprsServerState {
             toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),
             xdg_toplevel_tag_manager: XdgToplevelTagManager::new::<Self>(&dh),
             activation_manager_state: XdgActivationManagerState::new(&dh),
+            fixes_state: FixesState::new::<Self>(&dh),
             pipe_pump,
             seat,
             serializer,

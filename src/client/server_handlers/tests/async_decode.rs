@@ -104,6 +104,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
         event_queue,
         mut event_loop,
         mut client,
+        global_list_registry_id: _,
         rx: events_rx,
     } = ClientDndHarness::new();
     host.hold_committed_buffers = true;

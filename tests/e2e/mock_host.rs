@@ -183,6 +183,7 @@ use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
+use smithay::wayland::fixes::FixesState;
 use smithay::wayland::fractional_scale;
 use smithay::wayland::fractional_scale::FractionalScaleHandler;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
@@ -683,6 +684,7 @@ pub struct MockHostState {
     relative_pointer_global: Option<GlobalId>,
     pointer_constraints_global: Option<GlobalId>,
     pointer_warp_global: Option<GlobalId>,
+    fixes_state: Option<FixesState>,
     text_input_global: Option<GlobalId>,
     idle_inhibit_global: Option<GlobalId>,
     idle_notify_global: Option<GlobalId>,
@@ -3325,6 +3327,16 @@ impl MockHost {
         host
     }
 
+    pub fn with_fixes(advertise_fixes: bool) -> Self {
+        let mut host = Self::new();
+        if !advertise_fixes && let Some(fixes) = host.state.fixes_state.take() {
+            host.display
+                .handle()
+                .remove_global::<MockHostState>(fixes.global());
+        }
+        host
+    }
+
     pub fn with_idle_notify(version: Option<u32>) -> Self {
         let mut host = Self::new();
         if let Some(global) = host.state.idle_notify_global.take() {
@@ -3486,6 +3498,7 @@ impl MockHost {
             pointer_constraints_global: advertise_pointer_constraints
                 .then(|| dh.create_global::<MockHostState, ZwpPointerConstraintsV1, _>(1, ())),
             pointer_warp_global: Some(dh.create_global::<MockHostState, WpPointerWarpV1, _>(1, ())),
+            fixes_state: Some(FixesState::new::<MockHostState>(&dh)),
             text_input_global: advertise_text_input
                 .then(|| dh.create_global::<MockHostState, ZwpTextInputManagerV3, _>(1, ())),
             idle_inhibit_global: advertise_idle_inhibit
@@ -4198,6 +4211,71 @@ impl MockHost {
             .pw_proxies
             .iter()
             .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
+    }
+
+    pub fn advertises_fixes(&self) -> bool {
+        self.state.fixes_state.is_some()
+    }
+
+    pub fn client_object_count(&self, client: &Client, iface: &str) -> usize {
+        let mut count = 0;
+        if self
+            .display
+            .handle()
+            .backend_handle()
+            .with_all_objects_for(client.id(), |obj| {
+                if obj.interface().name == iface {
+                    count += 1;
+                }
+            })
+            .is_err()
+        {
+            return 0;
+        }
+        count
+    }
+
+    pub fn client_has_bound_fixes(&self, client: &Client) -> bool {
+        if self.state.fixes_state.is_none() {
+            return true;
+        }
+        self.client_object_count(client, "wl_fixes") > 0
+    }
+
+    pub fn add_extra_output(&mut self, name: &str) -> (Output, GlobalId) {
+        let output = Output::new(
+            name.to_string(),
+            PhysicalProperties {
+                size: (400, 300).into(),
+                subpixel: Subpixel::HorizontalRgb,
+                make: "MockVendor".to_string(),
+                model: "MockExtra".to_string(),
+                serial_number: String::new(),
+            },
+        );
+        let mode = OutputMode {
+            size: (1280, 720).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(OutputScale::Integer(1)),
+            Some((1920, 0).into()),
+        );
+        output.set_preferred(mode);
+        let global = output.create_global::<MockHostState>(&self.display.handle());
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+        (output, global)
+    }
+
+    pub fn remove_extra_output(&mut self, global: GlobalId) {
+        self.display.handle().remove_global::<MockHostState>(global);
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
     }
 
     pub fn advertises_text_input(&self) -> bool {
