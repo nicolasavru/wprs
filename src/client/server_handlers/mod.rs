@@ -141,6 +141,19 @@ impl WprsClientState {
             .clear_pending_toplevel_drag_attach_for_client(client);
         self.clear_toplevel_children_of_client(client);
         if let Some(mut remote_client) = self.remote_display.clients.remove(&client) {
+            let mut surface_ids: Vec<WlSurfaceId> =
+                remote_client.surfaces.keys().copied().collect();
+            surface_ids.sort_unstable_by_key(|id| id.0);
+            let mut removed_session_keys = Vec::new();
+            for surface_id in surface_ids {
+                if let Some(surface) = remote_client.surfaces.get_mut(&surface_id)
+                    && let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
+                    && let Some(name) = toplevel.clear_host_toplevel_session()
+                {
+                    removed_session_keys.push(name);
+                }
+            }
+            self.remove_host_session_toplevel_keys(&removed_session_keys);
             subsurface::detach_all_subsurfaces(&mut remote_client.surfaces);
         }
         self.object_bimap.retain(|(cid, _), _| *cid != client);
@@ -160,6 +173,7 @@ impl WprsClientState {
             );
             self.teardown_all_remote_surfaces_ordered();
         }
+        self.ensure_host_session_for_capabilities(caps.remote_host_id);
 
         let can_resume = caps.tile_cache_resumed
             && !self.tile_cache_dirty
@@ -195,6 +209,8 @@ impl WprsClientState {
         let live_children = mem::take(&mut self.preserved_live_children);
         self.record_initial_sync_complete();
         if self.preserved_surfaces.is_empty() {
+            self.reconcile_host_session_after_initial_sync();
+            let _ = self.conn.flush();
             return Ok(());
         }
 
@@ -292,6 +308,7 @@ impl WprsClientState {
         self.remote_display
             .clients
             .retain(|_, client| !client.surfaces.is_empty());
+        self.reconcile_host_session_after_initial_sync();
         let _ = self.conn.flush();
         Ok(())
     }

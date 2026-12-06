@@ -111,6 +111,14 @@ pub struct WprsdNode {
 
 impl WprsdNode {
     pub fn new_with_options(socket_path: &Path, server_options: ServerOptions) -> Self {
+        Self::new_with_options_and_state_dir(socket_path, server_options, None)
+    }
+
+    pub fn new_with_options_and_state_dir(
+        socket_path: &Path,
+        server_options: ServerOptions,
+        state_dir: Option<PathBuf>,
+    ) -> Self {
         let mut serializer: Serializer<Request, Event> = {
             let _guard = UMASK_LOCK.lock().unwrap();
             Serializer::new_server_with_options(socket_path, server_options)
@@ -132,6 +140,7 @@ impl WprsdNode {
             false,
             Duration::from_millis(16),
             false,
+            state_dir,
         );
         state
             .seat
@@ -462,6 +471,7 @@ impl E2eHarness {
         tag: &str,
         options: ClientOptions,
         server_options: ServerOptions,
+        server_state_dir: Option<PathBuf>,
         mut host: MockHost,
         focus_host_data_device: bool,
     ) -> Self {
@@ -470,7 +480,11 @@ impl E2eHarness {
 
         let temp_dir = TempSocketDir::new(tag);
         let socket_path = temp_dir.path().join("wprs.sock");
-        let server = WprsdNode::new_with_options(&socket_path, server_options);
+        let server = WprsdNode::new_with_options_and_state_dir(
+            &socket_path,
+            server_options,
+            server_state_dir,
+        );
 
         let (server_app_sock, client_app_sock) =
             UnixStream::pair().expect("Failed to create UnixStream pair for app <-> wprsd.");
@@ -501,11 +515,27 @@ impl E2eHarness {
     }
 
     pub fn with_mock_host(tag: &str, options: ClientOptions, host: MockHost) -> Self {
-        Self::with_mock_host_focus(tag, options, ServerOptions::default(), host, true)
+        Self::with_mock_host_focus(tag, options, ServerOptions::default(), None, host, true)
+    }
+
+    pub fn with_mock_host_and_server_state_dir(
+        tag: &str,
+        options: ClientOptions,
+        host: MockHost,
+        server_state_dir: Option<PathBuf>,
+    ) -> Self {
+        Self::with_mock_host_focus(
+            tag,
+            options,
+            ServerOptions::default(),
+            server_state_dir,
+            host,
+            true,
+        )
     }
 
     pub fn with_unfocused_mock_host(tag: &str, options: ClientOptions, host: MockHost) -> Self {
-        Self::with_mock_host_focus(tag, options, ServerOptions::default(), host, false)
+        Self::with_mock_host_focus(tag, options, ServerOptions::default(), None, host, false)
     }
 
     pub fn with_server_options(
@@ -513,7 +543,7 @@ impl E2eHarness {
         options: ClientOptions,
         server_options: ServerOptions,
     ) -> Self {
-        Self::with_mock_host_focus(tag, options, server_options, MockHost::new(), true)
+        Self::with_mock_host_focus(tag, options, server_options, None, MockHost::new(), true)
     }
 
     /// Creates an E2E harness whose `wprsc` runs the shared production
@@ -544,15 +574,37 @@ impl E2eHarness {
         tag: &str,
         options: ClientOptions,
         auto_reconnect: bool,
+        host: MockHost,
+        initial_backoff: Duration,
+    ) -> Self {
+        Self::with_auto_reconnect_mock_host_and_state_dir(
+            tag,
+            options,
+            auto_reconnect,
+            host,
+            initial_backoff,
+            None,
+        )
+    }
+
+    pub fn with_auto_reconnect_mock_host_and_state_dir(
+        tag: &str,
+        options: ClientOptions,
+        auto_reconnect: bool,
         mut host: MockHost,
         initial_backoff: Duration,
+        server_state_dir: Option<PathBuf>,
     ) -> Self {
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
 
         let temp_dir = TempSocketDir::new(tag);
         let socket_path = temp_dir.path().join("wprs.sock");
-        let server = WprsdNode::new_with_options(&socket_path, ServerOptions::default());
+        let server = WprsdNode::new_with_options_and_state_dir(
+            &socket_path,
+            ServerOptions::default(),
+            server_state_dir,
+        );
 
         let (server_app_sock, client_app_sock) =
             UnixStream::pair().expect("Failed to create UnixStream pair for app <-> wprsd.");
@@ -604,8 +656,20 @@ impl E2eHarness {
     /// Starts a fresh `wprsd` and `RemoteApp` on the existing socket path while
     /// keeping `wprsc` and `MockHost` untouched.
     pub fn start_restarted_server(&mut self, server_options: ServerOptions) {
+        self.start_restarted_server_with_state_dir(server_options, None);
+    }
+
+    pub fn start_restarted_server_with_state_dir(
+        &mut self,
+        server_options: ServerOptions,
+        server_state_dir: Option<PathBuf>,
+    ) {
         let socket_path = self.socket_path();
-        self.server = WprsdNode::new_with_options(&socket_path, server_options);
+        self.server = WprsdNode::new_with_options_and_state_dir(
+            &socket_path,
+            server_options,
+            server_state_dir,
+        );
         let (server_app_sock, client_app_sock) =
             UnixStream::pair().expect("Failed to create UnixStream pair for restarted app.");
         self.server.insert_app_client(server_app_sock);
@@ -747,6 +811,8 @@ impl E2eHarness {
                         || h.host.client_has_bound_toplevel_tag(host_client))
                     && (!h.host.advertises_xdg_dialog()
                         || h.host.client_has_bound_xdg_dialog(host_client))
+                    && (!h.host.advertises_xdg_session_manager()
+                        || h.host.client_has_bound_xdg_session_manager(host_client))
                     && (!h.host.advertises_xdg_toplevel_drag()
                         || h.host.client_has_bound_xdg_toplevel_drag(host_client))
                     && (!h.host.advertises_touch()
@@ -897,6 +963,21 @@ impl E2eHarness {
         let socket_path = self.temp_dir.path().join("wprs.sock");
 
         self.host = host;
+        let (client, host_client) = WprscNode::connect(&socket_path, &mut self.host, options);
+        self.client = Some(client);
+        self.host_client = Some(host_client);
+        self.wait_for_session_ready(expected_mode, expected_tile_cache_l2, true);
+    }
+
+    pub fn reconnect_client_on_same_host(&mut self, options: ClientOptions) {
+        assert!(
+            self.client.is_none(),
+            "disconnect_client() must be called before reconnect_client_on_same_host().",
+        );
+        let expected_mode = options.compression_mode;
+        let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
+        let socket_path = self.temp_dir.path().join("wprs.sock");
+
         let (client, host_client) = WprscNode::connect(&socket_path, &mut self.host, options);
         self.client = Some(client);
         self.host_client = Some(host_client);

@@ -739,6 +739,7 @@ impl DndHarness {
             false,
             Duration::from_millis(16),
             false,
+            None,
         );
         state
             .seat

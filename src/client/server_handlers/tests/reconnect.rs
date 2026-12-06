@@ -1027,6 +1027,7 @@ fn test_wprsc_tile_cache_resume_token_preservation_and_dirty_invalidation() {
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: false,
             server_instance_id: [0u8; 16],
+            remote_host_id: [0u8; 16],
             tile_cache_session_id: session_id,
             tile_cache_resumed: false,
         })));
@@ -1098,6 +1099,7 @@ fn test_wprsc_tile_cache_resume_token_preservation_and_dirty_invalidation() {
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: false,
             server_instance_id: [0u8; 16],
+            remote_host_id: [0u8; 16],
             tile_cache_session_id: session_id,
             tile_cache_resumed: true,
         })));
@@ -1190,6 +1192,7 @@ fn test_wprsc_tile_cache_resume_token_preservation_and_dirty_invalidation() {
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: false,
             server_instance_id: [0u8; 16],
+            remote_host_id: [0u8; 16],
             tile_cache_session_id: sid2,
             tile_cache_resumed: false,
         })));

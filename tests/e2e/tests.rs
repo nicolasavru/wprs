@@ -15,6 +15,13 @@
 //! End-to-end integration test scenarios covering pixels/compression/scroll/cache,
 //! configure/resize, subsurfaces, popups, input, clipboard/DnD, and reconnect.
 
+use std::env;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
@@ -77,7 +84,9 @@ use wprs::serialization::wayland::TextInputContentType;
 use wprs::serialization::wayland::TextInputSurroundingText;
 use wprs::serialization::wayland::ToplevelIcon;
 use wprs::serialization::wayland::ToplevelIconBuffer;
+use wprs::state_dir;
 use wprs::time::BootTime;
+use wprs::xdg_session_protocol::server::xdg_session_manager_v1::Reason as HostSessionReason;
 
 use crate::harness::DEFAULT_TIMEOUT;
 use crate::harness::E2eHarness;
@@ -16235,4 +16244,542 @@ fn e2e_in_place_preservation_tears_down_on_wprsd_restart_and_displacement() {
         0,
         "--no-auto-reconnect must tear down windows immediately on disconnect.",
     );
+}
+
+struct IsolatedStateDir(PathBuf);
+
+impl IsolatedStateDir {
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let pid = process::id();
+        loop {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!("wprs-e2e-state-{pid}-{id}-{tag}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("Failed to create temp state dir {}: {err}", path.display()),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for IsolatedStateDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_session_manager_v1_detach_reattach_restore_and_reconcile() {
+    let state_root = IsolatedStateDir::new("xdg-session-lifecycle");
+    let server_state_dir = state_root.path().join("wprsd-state");
+    let client_state_dir = state_root.path().join("wprsc-state");
+
+    let make_client_options = || ClientOptions {
+        state_dir: Some(client_state_dir.clone()),
+        desktop_env: "GNOME".to_owned(),
+        ..ClientOptions::default()
+    };
+
+    // 1. Start wprsd + wprsc #1 against MockHost advertising `xdg_session_manager_v1`.
+    let mut h = E2eHarness::with_mock_host_and_server_state_dir(
+        "xdg-session-lifecycle",
+        make_client_options(),
+        MockHost::new(),
+        Some(server_state_dir.clone()),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc #1 receives xdg_session_v1.created",
+        |h| {
+            h.client
+                .as_ref()
+                .and_then(|c| c.state.host_session_id())
+                .is_some()
+        },
+    );
+    let session_id = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .host_session_id()
+        .unwrap()
+        .to_owned();
+    let remote_host_id_1 = h.server.state().remote_host_id();
+    let inst_id_1 = h.server.state().instance_id();
+    let inst_hex_1 = state_dir::format_id_128_hex(inst_id_1);
+    assert_ne!(remote_host_id_1, [0u8; 16]);
+    assert_eq!(
+        h.host.state.xdg_session_get_calls,
+        vec![(HostSessionReason::Launch, None)],
+    );
+    assert_eq!(h.host.state.xdg_session_created_count, 1);
+    assert_eq!(h.host.state.xdg_session_restored_count, 0);
+
+    // 2. Map 3 remote toplevels (W1, W2, W3) and verify `restore_toplevel` runs
+    //    strictly before initial `wl_surface.commit()` with `"surf:<inst>:<sid>"`.
+    let frame1 = make_pattern_frame(160, 112, 11);
+    let frame2 = make_pattern_frame(160, 112, 22);
+    let frame3 = make_pattern_frame(160, 112, 33);
+    let (w1, _b1) =
+        map_initial_toplevel(&mut h, "Win 1", "org.wprs.e2e.s1", None, 160, 112, &frame1);
+    let (w2, _b2) =
+        map_initial_toplevel(&mut h, "Win 2", "org.wprs.e2e.s2", None, 160, 112, &frame2);
+    let (w3, _b3) =
+        map_initial_toplevel(&mut h, "Win 3", "org.wprs.e2e.s3", None, 160, 112, &frame3);
+
+    assert_eq!(h.host.state.xdg_session_restore_toplevel_calls.len(), 3);
+    for (name, before_initial_commit) in &h.host.state.xdg_session_restore_toplevel_calls {
+        assert!(
+            *before_initial_commit,
+            "restore_toplevel({name}) must precede initial wl_surface.commit()",
+        );
+        assert!(
+            name.starts_with(&format!("surf:{inst_hex_1}:")),
+            "unexpected session key format: {name}",
+        );
+    }
+    let w1_key = h.host.state.xdg_session_restore_toplevel_calls[0].0.clone();
+    let w2_key = h.host.state.xdg_session_restore_toplevel_calls[1].0.clone();
+    let w3_key = h.host.state.xdg_session_restore_toplevel_calls[2].0.clone();
+    assert_eq!(
+        h.host.persisted_session_toplevel_names(&session_id).len(),
+        3,
+    );
+
+    // Simulate compositor remembering placement/size/maximized state for W1.
+    h.host
+        .set_saved_toplevel_placement(&session_id, &w1_key, Some((900, 640)), true);
+
+    // 3. Close W3 while attached -> immediate `remove_toplevel(w3_key)`.
+    w3.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc removes closed W3 from host session immediately",
+        |h| {
+            h.host.toplevel_count() == 2
+                && h.host.state.xdg_session_remove_toplevel_calls == vec![w3_key.clone()]
+        },
+    );
+    let mut expected_after_w3 = vec![w1_key.clone(), w2_key.clone()];
+    expected_after_w3.sort();
+    assert_eq!(
+        h.host.persisted_session_toplevel_names(&session_id),
+        expected_after_w3,
+    );
+    assert_eq!(h.host.total_xdg_session_protocol_errors(), 0);
+
+    // 4. Clean `wprsc` #1 detach -> sends `xdg_session_v1.destroy()` (NEVER
+    //    `remove()`) and does NOT call `remove_toplevel` for surviving W1/W2.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd observes wprsc #1 detach and MockHost receives session.destroy()",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.host.state.xdg_session_destroyed_count == 1
+        },
+    );
+    assert_eq!(h.host.state.xdg_session_removed_count, 0);
+    assert_eq!(
+        h.host.state.xdg_session_remove_toplevel_calls,
+        vec![w3_key.clone()],
+    );
+    assert_eq!(
+        h.host.persisted_session_toplevel_names(&session_id),
+        expected_after_w3,
+    );
+    assert_eq!(h.host.total_xdg_session_protocol_errors(), 0);
+
+    // 5. While detached, close W2 on `wprsd` so only W1 survives.
+    w2.destroy();
+    h.app.flush();
+    h.roundtrip_app();
+    h.app.state.toplevel_configures.clear();
+
+    // 6. Start fresh `wprsc` #2 on SAME MockHost + SAME `client_state_dir`:
+    //    - calls `get_session(SessionRestore, Some(session_id))` -> `restored`
+    //    - calls `restore_toplevel(w1_key)` strictly before initial commit
+    //    - receives `xdg_toplevel_session_v1.restored` + restored configure (900x640 Maximized)
+    //    - reconciles stale `w2_key` via `remove_toplevel(w2_key)` on `InitialSyncComplete`.
+    let w1_xdg_id = w1.xdg_surface.id();
+    h.reconnect_client_on_same_host(make_client_options());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc #2 restores W1, reconciles W2, and forwards restored configure",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            client.state.initial_sync_completed_sessions() >= 1
+                && client.state.restored_toplevel_count() == 1
+                && h.host.toplevel_count() == 1
+                && h.host.state.xdg_session_restored_count == 1
+                && h.host.state.xdg_toplevel_session_restored_event_count == 1
+                && h.host
+                    .state
+                    .xdg_session_remove_toplevel_calls
+                    .contains(&w2_key)
+                && h.app.state.toplevel_configures.iter().any(|cfg| {
+                    cfg.xdg_surface_id == w1_xdg_id
+                        && cfg.width == 900
+                        && cfg.height == 640
+                        && cfg.states.contains(&client_xdg_toplevel::State::Maximized)
+                })
+        },
+    );
+    assert_eq!(h.host.state.xdg_session_created_count, 1);
+    assert_eq!(
+        h.host.state.xdg_session_get_calls,
+        vec![
+            (HostSessionReason::Launch, None),
+            (HostSessionReason::SessionRestore, Some(session_id.clone())),
+        ],
+    );
+    assert!(
+        h.host
+            .state
+            .xdg_session_restore_toplevel_calls
+            .iter()
+            .all(|(_, before_commit)| *before_commit),
+    );
+    assert_eq!(
+        h.host.persisted_session_toplevel_names(&session_id),
+        vec![w1_key.clone()],
+    );
+    assert_eq!(h.host.total_xdg_session_protocol_errors(), 0);
+
+    // 7. Restart `wprsd` with SAME `server_state_dir` (identical `remote_host_id`,
+    //    new `server_instance_id`) -> `wprsc` #3 reuses the SAME host session,
+    //    reconciles away stale `w1_key` (`surf:<inst_1>:*`), and maps new W4.
+    drop(w1);
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives wprsc #2 session.destroy()",
+        |h| h.host.state.xdg_session_destroyed_count == 2,
+    );
+    assert_eq!(h.host.state.xdg_session_removed_count, 0);
+
+    h.stop_server();
+    h.start_restarted_server_with_state_dir(
+        ServerOptions::default(),
+        Some(server_state_dir.clone()),
+    );
+    let remote_host_id_2 = h.server.state().remote_host_id();
+    let inst_id_2 = h.server.state().instance_id();
+    let inst_hex_2 = state_dir::format_id_128_hex(inst_id_2);
+    assert_eq!(remote_host_id_2, remote_host_id_1);
+    assert_ne!(inst_id_2, inst_id_1);
+
+    h.reconnect_client_on_same_host(make_client_options());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc #3 reuses host session and reconciles stale old-instance W1 key",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            client.state.initial_sync_completed_sessions() >= 1
+                && h.host.state.xdg_session_restored_count == 2
+                && h.host
+                    .state
+                    .xdg_session_remove_toplevel_calls
+                    .contains(&w1_key)
+        },
+    );
+    assert!(
+        h.host
+            .persisted_session_toplevel_names(&session_id)
+            .is_empty(),
+        "Old-instance surface keys must be purged after wprsd restart reconciliation.",
+    );
+
+    let frame4 = make_pattern_frame(160, 112, 44);
+    let (w4, _b4) =
+        map_initial_toplevel(&mut h, "Win 4", "org.wprs.e2e.s4", None, 160, 112, &frame4);
+    let w4_key = h
+        .host
+        .state
+        .xdg_session_restore_toplevel_calls
+        .last()
+        .expect("W4 restore_toplevel call must be recorded")
+        .0
+        .clone();
+    assert!(
+        w4_key.starts_with(&format!("surf:{inst_hex_2}:")),
+        "W4 must use new server_instance_id prefix: {w4_key}",
+    );
+    assert_eq!(
+        h.host.persisted_session_toplevel_names(&session_id),
+        vec![w4_key],
+    );
+    assert_eq!(h.host.state.xdg_session_created_count, 1);
+    assert_eq!(h.host.state.xdg_session_removed_count, 0);
+    assert_eq!(h.host.total_xdg_session_protocol_errors(), 0);
+    drop(w4);
+    drop(h);
+
+    // 8. Auto-reconnect live `wprsc` staying alive across `wprsd` restart on the
+    //    same `remote_host_id` MUST keep its live `HostXdgSession` (no duplicate
+    //    `get_session` / zero `in_use` errors) and reconcile old keys on sync.
+    let mut h_auto = E2eHarness::with_auto_reconnect_mock_host_and_state_dir(
+        "xdg-session-auto-reconnect",
+        make_client_options(),
+        true,
+        MockHost::new(),
+        Duration::from_millis(20),
+        Some(server_state_dir.clone()),
+    );
+    h_auto.pump_until(
+        DEFAULT_TIMEOUT,
+        "auto-reconnect wprsc creates host session",
+        |h| {
+            h.client
+                .as_ref()
+                .and_then(|c| c.state.host_session_id())
+                .is_some()
+        },
+    );
+    let auto_session_id = h_auto
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .host_session_id()
+        .unwrap()
+        .to_owned();
+    let frame_a1 = make_pattern_frame(128, 96, 51);
+    let (wa1, _ba1) = map_initial_toplevel(
+        &mut h_auto,
+        "Auto Win 1",
+        "org.wprs.e2e.auto1",
+        None,
+        128,
+        96,
+        &frame_a1,
+    );
+    let wa1_key = h_auto.host.state.xdg_session_restore_toplevel_calls[0]
+        .0
+        .clone();
+    drop(wa1);
+
+    h_auto.stop_server();
+    h_auto.pump_until(
+        DEFAULT_TIMEOUT,
+        "auto-reconnect preserves window during wprsd restart",
+        |h| h.client.as_ref().unwrap().state.preserved_surface_count() == 1,
+    );
+    h_auto.start_restarted_server_with_state_dir(ServerOptions::default(), Some(server_state_dir));
+    h_auto.wait_for_reconnected_session(CompressionMode::default(), TileCacheConfig::DEFAULT);
+    h_auto.pump_until(
+        DEFAULT_TIMEOUT,
+        "auto-reconnect tears down old window and reconciles old-instance key without reopening session",
+        |h| {
+            h.host.toplevel_count() == 0
+                && h.host
+                    .state
+                    .xdg_session_remove_toplevel_calls
+                    .contains(&wa1_key)
+        },
+    );
+    assert_eq!(h_auto.host.state.xdg_session_get_calls.len(), 1);
+    assert_eq!(
+        h_auto.client.as_ref().unwrap().state.host_session_id(),
+        Some(auto_session_id.as_str()),
+    );
+    assert_eq!(h_auto.host.state.xdg_session_removed_count, 0);
+    assert_eq!(h_auto.host.total_xdg_session_protocol_errors(), 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_session_manager_v1_missing_global_and_replaced_session() {
+    let state_root = IsolatedStateDir::new("xdg-session-edge-cases");
+    let server_state_dir = state_root.path().join("wprsd-state");
+    let missing_client_state_dir = state_root.path().join("wprsc-missing");
+    let replaced_client_state_dir = state_root.path().join("wprsc-replaced");
+
+    // Part 1: Host without `xdg_session_manager_v1` degrades gracefully with no-op.
+    {
+        let mut h = E2eHarness::with_mock_host_and_server_state_dir(
+            "xdg-session-missing",
+            ClientOptions {
+                state_dir: Some(missing_client_state_dir.clone()),
+                desktop_env: "Sway".to_owned(),
+                ..ClientOptions::default()
+            },
+            MockHost::with_xdg_session_manager(false),
+            Some(server_state_dir.clone()),
+        );
+        let client = h.client.as_ref().unwrap();
+        assert!(!client.state.has_xdg_session_manager());
+        assert!(!client.state.has_active_host_session());
+
+        let frame = make_pattern_frame(128, 96, 61);
+        let (tl, _buf) = map_initial_toplevel(
+            &mut h,
+            "No Session Mgr",
+            "org.wprs.e2e.nosess",
+            None,
+            128,
+            96,
+            &frame,
+        );
+        assert_eq!(h.host.toplevel_count(), 1);
+        assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, frame);
+        tl.destroy();
+        h.app.flush();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "window closes cleanly without session mgr",
+            |h| h.host.toplevel_count() == 0,
+        );
+        assert!(!missing_client_state_dir.join("host-sessions.json").exists());
+    }
+
+    // Part 2: `xdg_session_v1.replaced` destroys all inert handles cleanly,
+    //         sends no further requests on the replaced session, and keeps
+    //         normal window lifecycle working.
+    {
+        let mut h = E2eHarness::with_mock_host_and_server_state_dir(
+            "xdg-session-replaced",
+            ClientOptions {
+                state_dir: Some(replaced_client_state_dir),
+                desktop_env: "GNOME".to_owned(),
+                ..ClientOptions::default()
+            },
+            MockHost::new(),
+            Some(server_state_dir.clone()),
+        );
+        h.pump_until(DEFAULT_TIMEOUT, "session created before replace", |h| {
+            h.client
+                .as_ref()
+                .and_then(|c| c.state.host_session_id())
+                .is_some()
+        });
+        let session_id = h
+            .client
+            .as_ref()
+            .unwrap()
+            .state
+            .host_session_id()
+            .unwrap()
+            .to_owned();
+
+        let frame1 = make_pattern_frame(128, 96, 71);
+        let (w1, _b1) = map_initial_toplevel(
+            &mut h,
+            "Before Replace",
+            "org.wprs.e2e.rep1",
+            None,
+            128,
+            96,
+            &frame1,
+        );
+        assert_eq!(h.host.state.xdg_toplevel_session_created_count, 1);
+
+        assert!(h.host.replace_active_xdg_session(&session_id));
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "wprsc handles xdg_session_v1.replaced and destroys inert proxies",
+            |h| {
+                let client = h.client.as_ref().unwrap();
+                client.state.host_session_replaced_count() == 1
+                    && !client.state.has_active_host_session()
+                    && h.host.state.xdg_session_destroyed_count == 1
+                    && h.host.state.xdg_toplevel_session_destroyed_count == 1
+            },
+        );
+
+        // Mapping a new window and closing W1 after `replaced` MUST work
+        // normally without sending any requests on the inert session.
+        let frame2 = make_pattern_frame(128, 96, 72);
+        let (w2, _b2) = map_initial_toplevel(
+            &mut h,
+            "After Replace",
+            "org.wprs.e2e.rep2",
+            None,
+            128,
+            96,
+            &frame2,
+        );
+        assert_eq!(h.host.toplevel_count(), 2);
+        assert_eq!(h.host.toplevel_buffer(1).unwrap().pixels, frame2);
+
+        w1.destroy();
+        h.app.flush();
+        h.pump_until(DEFAULT_TIMEOUT, "W1 closes cleanly after replaced", |h| {
+            h.host.toplevel_count() == 1
+        });
+        w2.destroy();
+        h.app.flush();
+        h.pump_until(DEFAULT_TIMEOUT, "W2 closes cleanly after replaced", |h| {
+            h.host.toplevel_count() == 0
+        });
+
+        assert!(!h.client.as_ref().unwrap().state.has_active_host_session());
+        assert_eq!(h.host.state.xdg_session_get_calls.len(), 1);
+        assert_eq!(h.host.state.xdg_session_requests_on_inert, 0);
+        assert_eq!(h.host.state.xdg_session_removed_count, 0);
+        assert_eq!(h.host.total_xdg_session_protocol_errors(), 0);
+    }
+
+    // Part 3: Dynamic runtime removal of `xdg_session_manager_v1` tears down
+    //         session + toplevel session + manager in strict RAII order without
+    //         calling `remove()` or disrupting mapped windows.
+    {
+        let mut h = E2eHarness::with_mock_host_and_server_state_dir(
+            "xdg-session-global-remove",
+            ClientOptions::default(),
+            MockHost::new(),
+            Some(server_state_dir),
+        );
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "session created before global remove",
+            |h| {
+                h.client
+                    .as_ref()
+                    .and_then(|c| c.state.host_session_id())
+                    .is_some()
+            },
+        );
+        let frame = make_pattern_frame(128, 96, 81);
+        let (w1, _b1) = map_initial_toplevel(
+            &mut h,
+            "Global Remove",
+            "org.wprs.e2e.grem",
+            None,
+            128,
+            96,
+            &frame,
+        );
+        assert_eq!(h.host.state.xdg_toplevel_session_created_count, 1);
+
+        h.host.remove_xdg_session_manager_global();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "wprsc tears down session and manager on global_remove",
+            |h| {
+                let client = h.client.as_ref().unwrap();
+                !client.state.has_xdg_session_manager()
+                    && !client.state.has_active_host_session()
+                    && h.host.state.xdg_session_manager_destroyed == 1
+                    && h.host.state.xdg_session_destroyed_count == 1
+                    && h.host.state.xdg_toplevel_session_destroyed_count == 1
+            },
+        );
+        w1.destroy();
+        h.app.flush();
+        h.pump_until(DEFAULT_TIMEOUT, "window closes after global_remove", |h| {
+            h.host.toplevel_count() == 0
+        });
+        assert_eq!(h.host.state.xdg_session_removed_count, 0);
+        assert_eq!(h.host.total_xdg_session_protocol_errors(), 0);
+    }
 }

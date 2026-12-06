@@ -135,6 +135,7 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
         Request::Capabilities(Capabilities {
             xwayland: true,
             server_instance_id: [0xA5; 16],
+            remote_host_id: [0x3C; 16],
             tile_cache_session_id: [0x5A; 16],
             tile_cache_resumed: true,
         }),

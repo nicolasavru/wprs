@@ -485,6 +485,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
         false,
         Duration::from_millis(16),
         false,
+        None,
     );
 
     let t0 = Instant::now();
@@ -733,6 +734,7 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
         false,
         Duration::from_millis(16),
         false,
+        None,
     );
     let notifier = SystemdNotifier::try_new(notify_path.as_os_str(), None).unwrap();
     state.set_systemd_notifier(notifier);

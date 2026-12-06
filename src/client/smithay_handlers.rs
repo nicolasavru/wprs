@@ -133,7 +133,9 @@ use crate::client::HostTabletManager;
 use crate::client::HostTextInputManager;
 use crate::client::HostToplevelTagManager;
 use crate::client::HostTouch;
+use crate::client::HostXdgSessionManager;
 use crate::client::HostXdgToplevelDragManager;
+use crate::client::HostXdgToplevelSessionData;
 use crate::client::HostXdgWmDialog;
 use crate::client::IconShmBufferData;
 use crate::client::RemoteClient;
@@ -172,6 +174,11 @@ use crate::serialization::xdg_shell::ToplevelClose;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::ToplevelEvent;
 use crate::time::BootTime;
+use crate::xdg_session_protocol::client::xdg_session_manager_v1::XdgSessionManagerV1;
+use crate::xdg_session_protocol::client::xdg_session_v1;
+use crate::xdg_session_protocol::client::xdg_session_v1::XdgSessionV1;
+use crate::xdg_session_protocol::client::xdg_toplevel_session_v1;
+use crate::xdg_session_protocol::client::xdg_toplevel_session_v1::XdgToplevelSessionV1;
 
 impl WprsClientState {
     pub(crate) fn send_surface_outputs(&self, surface: &WlSurface) {
@@ -1481,6 +1488,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgTo
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelDragManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelDragV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgDialogV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgSessionManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgActivationV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgSystemBellV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
@@ -1506,6 +1514,7 @@ impl ProvidesRegistryState for WprsClientState {
         HostSystemBell,
         HostTabletManager,
         HostToplevelTagManager,
+        HostXdgSessionManager,
         HostXdgToplevelDragManager,
         HostXdgWmDialog,
     ];
@@ -1725,5 +1734,45 @@ impl Dispatch<ExtBackgroundEffectManagerV1, ()> for WprsClientState {
             WEnum::Unknown(raw) => raw,
         };
         state.on_background_effect_capabilities(proxy, raw_bits);
+    }
+}
+
+impl Dispatch<XdgSessionV1, ()> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &XdgSessionV1,
+        event: xdg_session_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_session_v1::Event::Created { session_id } => {
+                state.on_host_session_created(proxy, session_id);
+            },
+            xdg_session_v1::Event::Restored => {
+                state.on_host_session_restored(proxy);
+            },
+            xdg_session_v1::Event::Replaced => {
+                state.on_host_session_replaced(proxy);
+            },
+        }
+    }
+}
+
+impl Dispatch<XdgToplevelSessionV1, HostXdgToplevelSessionData> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        proxy: &XdgToplevelSessionV1,
+        event: xdg_toplevel_session_v1::Event,
+        data: &HostXdgToplevelSessionData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, xdg_toplevel_session_v1::Event::Restored) {
+            state.on_host_toplevel_session_restored(proxy, *data);
+        }
     }
 }

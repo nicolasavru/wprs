@@ -2466,6 +2466,7 @@ impl WprsServerState {
             .send(SendType::Object(Request::Capabilities(Capabilities {
                 xwayland: self.xwayland_enabled,
                 server_instance_id: self.instance_id,
+                remote_host_id: self.remote_host_id,
                 tile_cache_session_id: self.tile_cache_session_id,
                 tile_cache_resumed,
             })));

@@ -146,6 +146,9 @@ pub struct Capabilities {
     /// Process-lifetime 128-bit identity minted once by `wprsd` on startup and
     /// never rotated across reconnects or tile-cache resets.
     pub server_instance_id: [u8; 16],
+    /// Persistent 128-bit identity for the remote `wprsd` host/state directory,
+    /// preserved across `wprsd` restarts and remote reboots.
+    pub remote_host_id: [u8; 16],
     pub tile_cache_session_id: [u8; 16],
     pub tile_cache_resumed: bool,
 }
