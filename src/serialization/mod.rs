@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Debug;
+use std::io;
 use std::io::BufReader;
 use std::io::BufWriter;
 use std::io::Read;
@@ -22,20 +23,19 @@ use std::io::Write;
 use std::mem;
 use std::net::Shutdown;
 use std::os::fd::AsFd;
+use std::os::fd::AsRawFd;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process;
-use std::str;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::thread::Scope;
-use std::thread::ScopedJoinHandle;
 #[cfg(test)]
 use std::time::Duration;
 #[cfg(test)]
@@ -74,6 +74,7 @@ use crate::utils;
 
 pub mod framing;
 pub mod geometry;
+mod handshake;
 pub mod tablet;
 #[cfg(test)]
 mod tests;
@@ -91,9 +92,24 @@ pub use framing::PendingVideoFrame;
 use framing::StreamingCompressedTiles;
 use framing::TILE_STREAM_INTERLEAVED_OBJECT;
 pub use framing::TileCacheConfig;
+use framing::TileInterleaveAction;
+use framing::TileStreamReadOutcome;
+use framing::TileStreamWriteOutcome;
 pub use framing::VideoCodec;
 pub use framing::VideoColorSpace;
 pub use framing::VideoFrame;
+use handshake::CLIENT_HANDSHAKE_TIMEOUT;
+pub use handshake::ClientConnectOptions;
+use handshake::ClientHandshake;
+pub use handshake::DisconnectReason;
+use handshake::HandshakeDecision;
+use handshake::HandshakeStatus;
+use handshake::MAX_CONCURRENT_HANDSHAKES;
+use handshake::SERVER_CONTROL_WRITE_TIMEOUT;
+use handshake::SERVER_HANDSHAKE_READ_TIMEOUT;
+use handshake::ServerHandshake;
+pub use handshake::ServerOptions;
+use handshake::decide_handshake;
 
 #[derive(Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq)]
 pub struct ClientId(pub u64);
@@ -382,32 +398,21 @@ fn enlarge_socket_buffer<F: AsFd>(fd: &F) {
     socket::setsockopt(fd, SndBuf, &wmem_max).warn_and_ignore(loc!());
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct Version(String);
-
-impl Version {
-    fn new() -> Self {
-        Self(env!("SERIALIZATION_TREE_HASH").to_string())
-    }
-
-    fn compare_and_warn(&self, other: &Self) {
-        if self != other {
-            warn!(
-                "Self version is {:?}, while other version is {:?}. These versions may be incompatible; if you experience bugs (especially hanging or crashes), restart the server.",
-                self, other
-            );
-        }
-    }
+pub(crate) fn serialization_version() -> &'static str {
+    env!("SERIALIZATION_TREE_HASH")
 }
 
-impl Framed for Version {
-    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
-        self.0.framed_write(stream)
+#[cfg(test)]
+pub(crate) fn test_client_handshake(stream: &mut UnixStream, force: bool) -> Result<()> {
+    ClientHandshake::new(force, serialization_version())
+        .write_to(stream)
+        .location(loc!())?;
+    stream.flush().location(loc!())?;
+    let reply = ServerHandshake::read_from(stream).location(loc!())?;
+    if reply.status != HandshakeStatus::Accepted {
+        bail!("Server rejected test client handshake: {:?}.", reply.status);
     }
-
-    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        Ok(Self(String::framed_read(stream).location(loc!())?))
-    }
+    Ok(())
 }
 
 // TODO: figure out how to shorten the T::Archived bound. This may require
@@ -493,6 +498,7 @@ pub enum MessageType {
     Object,
     RawBuffer,
     VideoFrame,
+    Displaced,
 }
 
 impl Framed for MessageType {
@@ -543,6 +549,7 @@ struct PriorityQueueState<T> {
     high: VecDeque<T>,
     normal: VecDeque<T>,
     bulk: VecDeque<T>,
+    displaced: bool,
     sender_closed: bool,
     receiver_closed: bool,
 }
@@ -550,6 +557,10 @@ struct PriorityQueueState<T> {
 struct PriorityQueueInner<T> {
     state: Mutex<PriorityQueueState<T>>,
     not_empty: Condvar,
+    /// Set atomically when the peer is displaced so `write_loop` and
+    /// `framed_write_with_interleave` abort immediately without draining
+    /// queued frames.
+    displaced: AtomicBool,
     /// Exact count of queued `High` items, updated under `state` lock and
     /// checked lock-free in `try_recv_high()` at every tile boundary.
     high_len: AtomicUsize,
@@ -557,6 +568,13 @@ struct PriorityQueueInner<T> {
     /// and checked lock-free in `try_recv_if()` before flushing an `Object`
     /// batch.
     queued_len: AtomicUsize,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum PriorityRecv<T> {
+    Item(T),
+    Displaced,
+    Closed,
 }
 
 fn peek_next_locked<T>(state: &PriorityQueueState<T>) -> Option<&T> {
@@ -592,10 +610,37 @@ struct PrioritySender<T> {
     high_notify_tx: Sender<()>,
 }
 
+impl<T> PrioritySender<T> {
+    /// Marks this outbound channel as displaced, discarding any queued frames
+    /// and waking `write_loop` immediately so it emits a `Displaced` control
+    /// frame instead of draining stale payloads.
+    fn mark_displaced(&self) {
+        let dropped = {
+            let mut state = self.inner.state.lock().unwrap();
+            state.displaced = true;
+            state.sender_closed = true;
+            self.inner.displaced.store(true, Ordering::SeqCst);
+            self.inner.high_len.store(0, Ordering::SeqCst);
+            self.inner.queued_len.store(0, Ordering::Release);
+            (
+                mem::take(&mut state.high),
+                mem::take(&mut state.normal),
+                mem::take(&mut state.bulk),
+            )
+        };
+        self.inner.not_empty.notify_all();
+        // Best-effort wakeup for a writer blocked in `select!` inside
+        // `RawBuffer` or `VideoFrame` streaming; a full bounded(1) channel
+        // already has a wakeup queued.
+        _ = self.high_notify_tx.try_send(());
+        drop(dropped);
+    }
+}
+
 impl<T: Coalesce> PrioritySender<T> {
     fn send(&self, priority: OutboundPriority, mut item: T) -> bool {
         let mut state = self.inner.state.lock().unwrap();
-        if state.receiver_closed {
+        if state.receiver_closed || state.displaced {
             return false;
         }
         let lane = match priority {
@@ -649,16 +694,23 @@ pub(crate) struct PriorityReceiver<T> {
 }
 
 impl<T> PriorityReceiver<T> {
-    fn recv(&self) -> Option<T> {
+    fn is_displaced(&self) -> bool {
+        self.inner.displaced.load(Ordering::Acquire)
+    }
+
+    fn recv(&self) -> PriorityRecv<T> {
         let mut state = self.inner.state.lock().unwrap();
         loop {
+            if state.displaced {
+                return PriorityRecv::Displaced;
+            }
             if let Some(item) =
                 pop_next_locked(&mut state, &self.inner.high_len, &self.inner.queued_len)
             {
-                return Some(item);
+                return PriorityRecv::Item(item);
             }
             if state.sender_closed {
-                return None;
+                return PriorityRecv::Closed;
             }
             state = self.inner.not_empty.wait(state).unwrap();
         }
@@ -668,10 +720,13 @@ impl<T> PriorityReceiver<T> {
     where
         F: FnOnce(&T) -> bool,
     {
-        if self.inner.queued_len.load(Ordering::Acquire) == 0 {
+        if self.is_displaced() || self.inner.queued_len.load(Ordering::Acquire) == 0 {
             return None;
         }
         let mut state = self.inner.state.lock().unwrap();
+        if state.displaced {
+            return None;
+        }
         let next = peek_next_locked(&state)?;
         if !predicate(next) {
             return None;
@@ -680,10 +735,13 @@ impl<T> PriorityReceiver<T> {
     }
 
     fn try_recv_high(&self) -> Option<T> {
-        if self.inner.high_len.load(Ordering::SeqCst) == 0 {
+        if self.is_displaced() || self.inner.high_len.load(Ordering::SeqCst) == 0 {
             return None;
         }
         let mut state = self.inner.state.lock().unwrap();
+        if state.displaced {
+            return None;
+        }
         let item = state.high.pop_front()?;
         self.inner
             .high_len
@@ -763,10 +821,12 @@ fn priority_channel<T>() -> (PrioritySender<T>, PriorityReceiver<T>) {
             high: VecDeque::new(),
             normal: VecDeque::new(),
             bulk: VecDeque::new(),
+            displaced: false,
             sender_closed: false,
             receiver_closed: false,
         }),
         not_empty: Condvar::new(),
+        displaced: AtomicBool::new(false),
         high_len: AtomicUsize::new(0),
         queued_len: AtomicUsize::new(0),
     });
@@ -800,6 +860,7 @@ enum ConnectionSession<T> {
 struct ConnectionState<T> {
     next_conn_id: u64,
     session: ConnectionSession<T>,
+    disconnect_reason: Option<DisconnectReason>,
 }
 
 struct ConnectionSlot<T> {
@@ -812,6 +873,7 @@ impl<T> ConnectionSlot<T> {
             state: Mutex::new(ConnectionState {
                 next_conn_id: 0,
                 session: ConnectionSession::Disconnected,
+                disconnect_reason: None,
             }),
         })
     }
@@ -825,6 +887,7 @@ impl<T> ConnectionSlot<T> {
                     sender,
                     stream,
                 },
+                disconnect_reason: None,
             }),
         })
     }
@@ -911,12 +974,38 @@ impl<T> ConnectionSlot<T> {
         };
     }
 
-    fn disconnect_active(&self) -> bool {
+    fn displace_connection(&self, conn_id: u64) {
+        let old_session = {
+            let mut guard = self.state.lock().unwrap();
+            let matches_id = match &guard.session {
+                ConnectionSession::Disconnected => false,
+                ConnectionSession::Pending { conn_id: id, .. }
+                | ConnectionSession::Active { conn_id: id, .. } => *id == conn_id,
+            };
+            if matches_id {
+                Some(mem::replace(
+                    &mut guard.session,
+                    ConnectionSession::Disconnected,
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(
+            ConnectionSession::Pending { sender, .. } | ConnectionSession::Active { sender, .. },
+        ) = old_session
+        {
+            sender.mark_displaced();
+        }
+    }
+
+    fn disconnect_active_with_reason(&self, reason: DisconnectReason) -> bool {
         let old_session = {
             let mut guard = self.state.lock().unwrap();
             if !matches!(guard.session, ConnectionSession::Active { .. }) {
                 return false;
             }
+            guard.disconnect_reason.get_or_insert(reason);
             mem::replace(&mut guard.session, ConnectionSession::Disconnected)
         };
         if let ConnectionSession::Active {
@@ -924,9 +1013,23 @@ impl<T> ConnectionSlot<T> {
             ..
         } = old_session
         {
+            // Ignore ENOTCONN when the peer already closed the socket.
             _ = stream.shutdown(Shutdown::Both);
         }
         true
+    }
+
+    fn disconnect_active(&self) -> bool {
+        self.disconnect_active_with_reason(DisconnectReason::LocalClose)
+    }
+
+    fn set_disconnect_reason_if_unset(&self, reason: DisconnectReason) {
+        let mut guard = self.state.lock().unwrap();
+        guard.disconnect_reason.get_or_insert(reason);
+    }
+
+    fn disconnect_reason(&self) -> Option<DisconnectReason> {
+        self.state.lock().unwrap().disconnect_reason.clone()
     }
 }
 
@@ -980,12 +1083,29 @@ where
     }
 }
 
+#[derive(Debug)]
+enum ReadLoopExit {
+    /// Peer explicitly signaled that a newer client displaced this connection.
+    Displaced,
+    /// Server-side coordinator cancelled this reader during displacement or shutdown.
+    Cancelled,
+    /// Peer closed the socket cleanly at a frame boundary (EOF).
+    PeerClosed,
+    /// Underlying socket, framing, or deserialization error.
+    Error(anyhow::Error),
+}
+
+fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
+    cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
 fn read_and_forward_object<R, RT>(
     conn_id: u64,
     stream: &mut R,
     decompressor: &mut ObjectDecompressor,
     output_channel: &channel::SyncSender<(u64, RecvType<RT>)>,
-) -> Result<()>
+    cancelled: Option<&AtomicBool>,
+) -> Result<bool>
 where
     R: Read,
     RT: Serializable,
@@ -994,6 +1114,9 @@ where
 {
     decompressor
         .read_framed_with(stream, |buf| {
+            if is_cancelled(cancelled) {
+                return Ok(false);
+            }
             let obj = RecvType::Object(rkyv::from_bytes(buf).location(loc!())?);
             debug!("read obj: {obj:?}");
             output_channel
@@ -1001,7 +1124,7 @@ where
                 // The error type is not Send + Sync, which anyhow requires.
                 .map_err(|e| anyhow!("{e}"))
                 .location(loc!())?;
-            Ok(())
+            Ok(true)
         })
         .location(loc!())
 }
@@ -1010,7 +1133,8 @@ fn read_loop<R, RT>(
     conn_id: u64,
     stream: R,
     output_channel: channel::SyncSender<(u64, RecvType<RT>)>,
-) -> Result<()>
+    cancelled: Option<&AtomicBool>,
+) -> ReadLoopExit
 where
     R: Read,
     RT: Serializable,
@@ -1018,24 +1142,64 @@ where
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
     let mut stream = BufReader::with_capacity(256 * 1024, stream);
-    let mut decompressor = ObjectDecompressor::new().location(loc!())?;
-
-    Version::new().compare_and_warn(&Version::framed_read(&mut stream).location(loc!())?);
+    let mut decompressor = match ObjectDecompressor::new().location(loc!()) {
+        Ok(d) => d,
+        Err(err) => return ReadLoopExit::Error(err),
+    };
 
     loop {
-        let message_type = MessageType::framed_read(&mut stream).location(loc!())?;
+        if is_cancelled(cancelled) {
+            return ReadLoopExit::Cancelled;
+        }
+        let mut tag = [0u8; 1];
+        match stream.read_exact(&mut tag) {
+            Ok(()) => {},
+            Err(err) => {
+                if is_cancelled(cancelled) {
+                    return ReadLoopExit::Cancelled;
+                }
+                if err.kind() == io::ErrorKind::UnexpectedEof {
+                    return ReadLoopExit::PeerClosed;
+                }
+                return ReadLoopExit::Error(anyhow!(err).context(loc!()));
+            },
+        }
+        let message_type = match MessageType::try_from(tag[0]).location(loc!()) {
+            Ok(mt) => mt,
+            Err(err) => return ReadLoopExit::Error(err),
+        };
         debug!("read message_type: {:?}", message_type);
 
         // read_exact blocks waiting for data, so start the span afterward.
         let _span = debug_span!("serializer_read_loop").entered();
 
         match message_type {
+            MessageType::Displaced => {
+                return ReadLoopExit::Displaced;
+            },
             MessageType::Object => {
-                read_and_forward_object(conn_id, &mut stream, &mut decompressor, &output_channel)
-                    .location(loc!())?;
+                match read_and_forward_object(
+                    conn_id,
+                    &mut stream,
+                    &mut decompressor,
+                    &output_channel,
+                    cancelled,
+                )
+                .location(loc!())
+                {
+                    Ok(true) => {},
+                    Ok(false) => return ReadLoopExit::Cancelled,
+                    Err(err) => {
+                        return if is_cancelled(cancelled) {
+                            ReadLoopExit::Cancelled
+                        } else {
+                            ReadLoopExit::Error(err)
+                        };
+                    },
+                }
             },
             MessageType::RawBuffer => {
-                CompressedTileStream::read_from_stream_with_interleave(
+                match CompressedTileStream::read_from_stream_with_interleave(
                     &mut stream,
                     |tile_stream| {
                         let obj = RecvType::RawBuffer(tile_stream);
@@ -1047,19 +1211,52 @@ where
                             .location(loc!())
                     },
                     |stream| {
-                        read_and_forward_object(conn_id, stream, &mut decompressor, &output_channel)
+                        read_and_forward_object(
+                            conn_id,
+                            stream,
+                            &mut decompressor,
+                            &output_channel,
+                            cancelled,
+                        )
+                        .map(|_| ())
                     },
                 )
-                .location(loc!())?;
+                .location(loc!())
+                {
+                    Ok(TileStreamReadOutcome::Completed) => {},
+                    Ok(TileStreamReadOutcome::Displaced) => return ReadLoopExit::Displaced,
+                    Err(err) => {
+                        return if is_cancelled(cancelled) {
+                            ReadLoopExit::Cancelled
+                        } else {
+                            ReadLoopExit::Error(err)
+                        };
+                    },
+                }
             },
             MessageType::VideoFrame => {
-                let frame = VideoFrame::framed_read(&mut stream).location(loc!())?;
+                let frame = match VideoFrame::framed_read(&mut stream).location(loc!()) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        return if is_cancelled(cancelled) {
+                            ReadLoopExit::Cancelled
+                        } else {
+                            ReadLoopExit::Error(err)
+                        };
+                    },
+                };
+                if is_cancelled(cancelled) {
+                    return ReadLoopExit::Cancelled;
+                }
                 let obj = RecvType::VideoFrame(frame);
                 debug!("read obj: {obj:?}");
-                output_channel
+                if let Err(err) = output_channel
                     .send((conn_id, obj))
                     .map_err(|e| anyhow!("{e}"))
-                    .location(loc!())?;
+                    .location(loc!())
+                {
+                    return ReadLoopExit::Error(err);
+                }
             },
         }
     }
@@ -1103,13 +1300,18 @@ const MAX_BATCHED_OBJECT_BYTES: usize = 64 * 1024;
 /// (`1 B` `MessageType` + `4 B` uncompressed length + `1 B` compression tag).
 const OBJECT_FRAME_OVERHEAD_BYTES: usize = 6;
 
+enum VideoFrameWaitOutcome {
+    Frame(Option<VideoFrame>),
+    Displaced,
+}
+
 fn recv_video_frame_or_drain_high<W, ST>(
     frame_rx: &Receiver<Option<VideoFrame>>,
     stream: &mut W,
     input_channel: &PriorityReceiver<SendType<ST>>,
     serialize_buf: &mut AlignedVec,
     compressor: &mut ObjectCompressor,
-) -> Result<Option<VideoFrame>>
+) -> Result<VideoFrameWaitOutcome>
 where
     W: Write,
     ST: Serializable,
@@ -1117,7 +1319,10 @@ where
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
     let mut high_notify = Some(input_channel.high_notify_rx());
-    let mut drain_high = |stream: &mut W| -> Result<bool> {
+    let mut drain_high = |stream: &mut W| -> Result<TileInterleaveAction> {
+        if input_channel.is_displaced() {
+            return Ok(TileInterleaveAction::Displaced);
+        }
         let mut wrote_any = false;
         while let Some(high_msg) = input_channel.try_recv_high() {
             match high_msg {
@@ -1137,19 +1342,32 @@ where
                 },
             }
         }
-        Ok(wrote_any)
+        if input_channel.is_displaced() {
+            Ok(TileInterleaveAction::Displaced)
+        } else if wrote_any {
+            Ok(TileInterleaveAction::FlushedObjects)
+        } else {
+            Ok(TileInterleaveAction::None)
+        }
     };
     loop {
+        if input_channel.is_displaced() {
+            return Ok(VideoFrameWaitOutcome::Displaced);
+        }
         match frame_rx.try_recv() {
-            Ok(frame) => return Ok(frame),
-            Err(crossbeam_channel::TryRecvError::Disconnected) => return Ok(None),
+            Ok(frame) => return Ok(VideoFrameWaitOutcome::Frame(frame)),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                return Ok(VideoFrameWaitOutcome::Frame(None));
+            },
             Err(crossbeam_channel::TryRecvError::Empty) => {},
         }
-        if drain_high(stream).location(loc!())? {
-            stream.flush().location(loc!())?;
+        match drain_high(stream).location(loc!())? {
+            TileInterleaveAction::None => {},
+            TileInterleaveAction::FlushedObjects => stream.flush().location(loc!())?,
+            TileInterleaveAction::Displaced => return Ok(VideoFrameWaitOutcome::Displaced),
         }
         let Some(notify_rx) = high_notify else {
-            return Ok(frame_rx.recv().ok().flatten());
+            return Ok(VideoFrameWaitOutcome::Frame(frame_rx.recv().ok().flatten()));
         };
         match notify_rx.try_recv() {
             Ok(()) | Err(crossbeam_channel::TryRecvError::Empty) => {},
@@ -1158,17 +1376,23 @@ where
                 continue;
             },
         }
-        if drain_high(stream).location(loc!())? {
-            stream.flush().location(loc!())?;
+        match drain_high(stream).location(loc!())? {
+            TileInterleaveAction::None => {},
+            TileInterleaveAction::FlushedObjects => stream.flush().location(loc!())?,
+            TileInterleaveAction::Displaced => return Ok(VideoFrameWaitOutcome::Displaced),
         }
         crossbeam_channel::select! {
-            recv(frame_rx) -> res => return Ok(res.ok().flatten()),
+            recv(frame_rx) -> res => {
+                return Ok(VideoFrameWaitOutcome::Frame(res.ok().flatten()));
+            },
             recv(notify_rx) -> notify_res => {
                 if notify_res.is_err() {
                     high_notify = None;
                 }
-                if drain_high(stream).location(loc!())? {
-                    stream.flush().location(loc!())?;
+                match drain_high(stream).location(loc!())? {
+                    TileInterleaveAction::None => {},
+                    TileInterleaveAction::FlushedObjects => stream.flush().location(loc!())?,
+                    TileInterleaveAction::Displaced => return Ok(VideoFrameWaitOutcome::Displaced),
                 }
             },
         }
@@ -1191,10 +1415,18 @@ where
     let mut compressor = ObjectCompressor::new(1).location(loc!())?;
     let mut serialize_buf = AlignedVec::new();
 
-    Version::new().framed_write(&mut stream).location(loc!())?;
-    stream.flush().location(loc!())?;
-
-    while let Some(obj) = input_channel.recv() {
+    loop {
+        let obj = match input_channel.recv() {
+            PriorityRecv::Item(obj) => obj,
+            PriorityRecv::Displaced => {
+                MessageType::Displaced
+                    .framed_write(&mut stream)
+                    .location(loc!())?;
+                stream.flush().location(loc!())?;
+                return Ok(());
+            },
+            PriorityRecv::Closed => return Ok(()),
+        };
         debug!("sending obj: {:?}", obj);
 
         // recv blocks while waiting for data, so start the span afterward.
@@ -1248,11 +1480,14 @@ where
                     .framed_write(&mut stream)
                     .location(loc!())?;
                 let mut interleaved_count = 0usize;
-                let compressed_size = streaming_tiles
+                match streaming_tiles
                     .framed_write_with_interleave(
                         &mut stream,
                         Some(input_channel.high_notify_rx()),
                         |stream| {
+                            if input_channel.is_displaced() {
+                                return Ok(TileInterleaveAction::Displaced);
+                            }
                             let mut wrote_any = false;
                             while interleaved_count < MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER
                                 && let Some(high_msg) = input_channel.try_recv_high()
@@ -1277,11 +1512,22 @@ where
                                     },
                                 }
                             }
-                            Ok(wrote_any)
+                            if input_channel.is_displaced() {
+                                Ok(TileInterleaveAction::Displaced)
+                            } else if wrote_any {
+                                Ok(TileInterleaveAction::FlushedObjects)
+                            } else {
+                                Ok(TileInterleaveAction::None)
+                            }
                         },
                     )
-                    .location(loc!())?;
-                (uncompressed_size, compressed_size)
+                    .location(loc!())?
+                {
+                    TileStreamWriteOutcome::Completed(compressed_size) => {
+                        (uncompressed_size, compressed_size)
+                    },
+                    TileStreamWriteOutcome::Displaced => return Ok(()),
+                }
             },
             SendType::VideoFrame(pending) => {
                 let uncompressed_size = pending.uncompressed_size;
@@ -1294,7 +1540,7 @@ where
                 )
                 .location(loc!())?
                 {
-                    Some(frame) => {
+                    VideoFrameWaitOutcome::Frame(Some(frame)) => {
                         let wire_bytes = frame.wire_bytes() as usize;
                         MessageType::VideoFrame
                             .framed_write(&mut stream)
@@ -1302,7 +1548,14 @@ where
                         frame.framed_write(&mut stream).location(loc!())?;
                         wire_bytes
                     },
-                    None => 0,
+                    VideoFrameWaitOutcome::Frame(None) => 0,
+                    VideoFrameWaitOutcome::Displaced => {
+                        MessageType::Displaced
+                            .framed_write(&mut stream)
+                            .location(loc!())?;
+                        stream.flush().location(loc!())?;
+                        return Ok(());
+                    },
                 };
                 (uncompressed_size, compressed_size)
             },
@@ -1339,19 +1592,186 @@ where
             }
         }
     }
-    Ok(())
 }
 
-fn spawn_rw_loops<'scope, ST, RT>(
-    scope: &'scope Scope<'scope, '_>,
+enum ServerControlMsg {
+    IncomingClient {
+        stream: UnixStream,
+        handshake: ClientHandshake,
+    },
+    PeerReadEnded {
+        conn_id: u64,
+    },
+    Shutdown,
+}
+
+struct ActivePeer {
     conn_id: u64,
     stream: UnixStream,
-    read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
-    write_channel_rx: PriorityReceiver<SendType<ST>>,
-) -> Result<(
-    ScopedJoinHandle<'scope, Result<()>>,
-    ScopedJoinHandle<'scope, Result<()>>,
-)>
+    cancelled: Arc<AtomicBool>,
+    read_thread: thread::JoinHandle<ReadLoopExit>,
+    write_thread: thread::JoinHandle<Result<()>>,
+    write_done_rx: Receiver<()>,
+}
+
+struct PendingHandshakeGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl PendingHandshakeGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_CONCURRENT_HANDSHAKES {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: counter.clone(),
+                    });
+                },
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for PendingHandshakeGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn drain_and_drop_stream(mut stream: UnixStream) {
+    // Drain any unread bytes queued from the displaced peer before closing the
+    // socket so Linux AF_UNIX delivers clean EOF instead of ECONNRESET after
+    // our `MessageType::Displaced` control frame.
+    if stream.set_nonblocking(true).is_ok() {
+        let mut scratch = [0u8; 4096];
+        for _ in 0..16 {
+            match stream.read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {},
+            }
+        }
+    }
+    drop(stream);
+}
+
+#[instrument(skip(stream, control_tx, shutdown, server_version), level = "debug")]
+fn handle_incoming_handshake(
+    mut stream: UnixStream,
+    server_version: &str,
+    control_tx: &Sender<ServerControlMsg>,
+    shutdown: &AtomicBool,
+) {
+    if shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    if let Err(err) = stream
+        .set_read_timeout(Some(SERVER_HANDSHAKE_READ_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT)))
+    {
+        debug!("Failed to configure handshake timeouts on incoming socket: {err}");
+        return;
+    }
+    let handshake = match ClientHandshake::read_from(&mut stream) {
+        Ok(hs) => hs,
+        Err(err) => {
+            debug!("Rejecting incoming connection with invalid handshake: {err:#}");
+            // Best-effort teardown of rejected probe socket.
+            _ = stream.shutdown(Shutdown::Both);
+            return;
+        },
+    };
+    if handshake.version != server_version {
+        warn!(
+            client_version = %handshake.version,
+            server_version = %server_version,
+            "Rejecting incoming wprsc connection due to protocol version mismatch.",
+        );
+        // Best-effort rejection reply and teardown on mismatched probe socket.
+        _ = ServerHandshake::version_mismatch(server_version).write_to(&mut stream);
+        _ = stream.flush();
+        _ = stream.shutdown(Shutdown::Both);
+        drain_and_drop_stream(stream);
+        return;
+    }
+    if shutdown.load(Ordering::Acquire) {
+        _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+    // Ignore send error when the server coordinator is already shutting down.
+    _ = control_tx.send(ServerControlMsg::IncomingClient { stream, handshake });
+}
+
+fn server_accept_loop(
+    listener: UnixListener,
+    control_tx: Sender<ServerControlMsg>,
+    shutdown: Arc<AtomicBool>,
+    server_version: Arc<str>,
+) {
+    let pending_handshakes = Arc::new(AtomicUsize::new(0));
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        debug!("waiting for client connection");
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if shutdown.load(Ordering::Acquire) {
+                    _ = stream.shutdown(Shutdown::Both);
+                    break;
+                }
+                let Some(guard) = PendingHandshakeGuard::try_acquire(&pending_handshakes) else {
+                    warn!(
+                        limit = MAX_CONCURRENT_HANDSHAKES,
+                        "Dropping incoming client connection: too many concurrent handshakes in progress.",
+                    );
+                    _ = stream.shutdown(Shutdown::Both);
+                    continue;
+                };
+                let control_tx = control_tx.clone();
+                let shutdown = shutdown.clone();
+                let server_version = server_version.clone();
+                thread::spawn(move || {
+                    let _guard = guard;
+                    handle_incoming_handshake(stream, &server_version, &control_tx, &shutdown);
+                });
+            },
+            Err(err) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                warn!("UnixListener accept failed: {err}; stopping accept loop.");
+                break;
+            },
+        }
+    }
+    _ = control_tx.send(ServerControlMsg::Shutdown);
+}
+
+#[instrument(
+    skip(active_peer, slot, read_channel_tx),
+    fields(conn_id = active_peer.conn_id, displaced, notify_server),
+    level = "debug"
+)]
+fn teardown_active_peer<ST, RT>(
+    active_peer: ActivePeer,
+    displaced: bool,
+    notify_server: bool,
+    slot: &ConnectionSlot<SendType<ST>>,
+    read_channel_tx: &channel::SyncSender<(u64, RecvType<RT>)>,
+) -> bool
 where
     ST: Serializable,
     ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
@@ -1360,18 +1780,263 @@ where
     RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
-    let read_stream = stream.try_clone().location(loc!())?;
-    let read_thread = scope.spawn(move || read_loop(conn_id, read_stream, read_channel_tx));
+    let ActivePeer {
+        conn_id,
+        stream,
+        cancelled,
+        read_thread,
+        write_thread,
+        write_done_rx,
+    } = active_peer;
 
-    let write_stream = stream.try_clone().location(loc!())?;
-    let write_thread = scope.spawn(move || write_loop(write_stream, write_channel_rx));
+    if displaced {
+        cancelled.store(true, Ordering::Release);
+        // Bound any flush of `MessageType::Displaced` so a dead/wedged peer
+        // never stalls the incoming client.
+        _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
+        slot.displace_connection(conn_id);
+        if write_done_rx
+            .recv_timeout(SERVER_CONTROL_WRITE_TIMEOUT)
+            .is_err()
+        {
+            debug!(
+                conn_id,
+                timeout = ?SERVER_CONTROL_WRITE_TIMEOUT,
+                "Displaced peer writer did not finish within timeout; force-closing socket.",
+            );
+        }
+    } else {
+        if !notify_server {
+            cancelled.store(true, Ordering::Release);
+        }
+        slot.end_connection(conn_id);
+    }
 
-    Ok((read_thread, write_thread))
+    // Shut down the socket before joining so a blocked `read()` or `write()`
+    // wakes immediately. Ignore ENOTCONN when the peer already closed.
+    _ = stream.shutdown(Shutdown::Both);
+
+    let write_res = match write_thread.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
+    debug!(conn_id, "write thread joined: {write_res:?}");
+
+    let read_exit = match read_thread.join() {
+        Ok(exit) => exit,
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
+    debug!(conn_id, "read thread joined: {read_exit:?}");
+
+    if displaced {
+        drain_and_drop_stream(stream);
+    } else {
+        drop(stream);
+    }
+
+    if notify_server {
+        read_channel_tx
+            .send((conn_id, RecvType::Disconnected))
+            .is_ok()
+    } else {
+        true
+    }
 }
 
-fn accept_loop<ST, RT>(
-    listener: UnixListener,
+fn wake_server_accept(shutdown: &AtomicBool, listener_fd: &OwnedFd) {
+    shutdown.store(true, Ordering::Release);
+    // Shutting down the listening AF_UNIX socket wakes `accept()` immediately.
+    _ = socket::shutdown(listener_fd.as_raw_fd(), socket::Shutdown::Both);
+}
+
+#[instrument(skip_all, level = "debug")]
+fn server_coordinator_loop<ST, RT>(
+    control_rx: Receiver<ServerControlMsg>,
+    peer_ended_tx: Sender<ServerControlMsg>,
     read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
+    slot: Arc<ConnectionSlot<SendType<ST>>>,
+    options: ServerOptions,
+    server_version: Arc<str>,
+    shutdown: Arc<AtomicBool>,
+    listener_fd: OwnedFd,
+) where
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+    RT: Serializable,
+    RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    let mut active_peer: Option<ActivePeer> = None;
+
+    while let Ok(msg) = control_rx.recv() {
+        match msg {
+            ServerControlMsg::Shutdown => {
+                break;
+            },
+            ServerControlMsg::PeerReadEnded { conn_id } => {
+                if active_peer
+                    .as_ref()
+                    .is_some_and(|peer| peer.conn_id == conn_id)
+                {
+                    let peer = active_peer.take().unwrap();
+                    if !teardown_active_peer(peer, false, true, &slot, &read_channel_tx) {
+                        wake_server_accept(&shutdown, &listener_fd);
+                        break;
+                    }
+                }
+            },
+            ServerControlMsg::IncomingClient {
+                mut stream,
+                handshake,
+            } => {
+                if shutdown.load(Ordering::Acquire) {
+                    _ = stream.shutdown(Shutdown::Both);
+                    break;
+                }
+                let decision = decide_handshake(
+                    &handshake.version,
+                    &server_version,
+                    handshake.force,
+                    options.allow_force_disconnect,
+                    active_peer.is_some(),
+                );
+                match decision {
+                    HandshakeDecision::RejectVersionMismatch => {
+                        _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
+                        _ = ServerHandshake::version_mismatch(server_version.as_ref())
+                            .write_to(&mut stream);
+                        _ = stream.flush();
+                        _ = stream.shutdown(Shutdown::Both);
+                        drain_and_drop_stream(stream);
+                    },
+                    HandshakeDecision::RejectAlreadyConnected => {
+                        info!(
+                            client_force = handshake.force,
+                            allow_force_disconnect = options.allow_force_disconnect,
+                            "Rejecting incoming wprsc connection: another client is already connected.",
+                        );
+                        _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
+                        _ = ServerHandshake::already_connected(server_version.as_ref())
+                            .write_to(&mut stream);
+                        _ = stream.flush();
+                        _ = stream.shutdown(Shutdown::Both);
+                        drain_and_drop_stream(stream);
+                    },
+                    HandshakeDecision::DisplaceAndAccept | HandshakeDecision::Accept => {
+                        if let Some(old_peer) = active_peer.take() {
+                            info!(
+                                old_conn_id = old_peer.conn_id,
+                                "Displacing existing wprsc client for incoming connection.",
+                            );
+                            if !teardown_active_peer(old_peer, true, true, &slot, &read_channel_tx)
+                            {
+                                _ = stream.shutdown(Shutdown::Both);
+                                wake_server_accept(&shutdown, &listener_fd);
+                                break;
+                            }
+                        }
+                        _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
+                        if let Err(err) = ServerHandshake::accepted(server_version.as_ref())
+                            .write_to(&mut stream)
+                            .and_then(|()| stream.flush().location(loc!()))
+                        {
+                            warn!(
+                                "Failed to send handshake acceptance to incoming client: {err:#}"
+                            );
+                            _ = stream.shutdown(Shutdown::Both);
+                            continue;
+                        }
+                        if let Err(err) = stream
+                            .set_read_timeout(None)
+                            .and_then(|()| stream.set_write_timeout(None))
+                        {
+                            warn!("Failed to clear handshake timeouts on client socket: {err}");
+                            _ = stream.shutdown(Shutdown::Both);
+                            continue;
+                        }
+                        enlarge_socket_buffer(&stream);
+                        let (slot_stream, read_stream, write_stream) =
+                            match (stream.try_clone(), stream.try_clone(), stream.try_clone()) {
+                                (Ok(s), Ok(r), Ok(w)) => (s, r, w),
+                                (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+                                    warn!("Failed to clone accepted client socket: {err}");
+                                    _ = stream.shutdown(Shutdown::Both);
+                                    continue;
+                                },
+                            };
+                        let (conn_tx, conn_rx) = priority_channel();
+                        let conn_id = slot.begin_connection(conn_tx, Some(slot_stream));
+                        info!(conn_id, "wprs client connected");
+                        if read_channel_tx
+                            .send((conn_id, RecvType::Connected))
+                            .is_err()
+                        {
+                            slot.end_connection(conn_id);
+                            _ = stream.shutdown(Shutdown::Both);
+                            wake_server_accept(&shutdown, &listener_fd);
+                            break;
+                        }
+                        let cancelled = Arc::new(AtomicBool::new(false));
+                        let (write_done_tx, write_done_rx) = crossbeam_channel::bounded(1);
+                        let read_tx = read_channel_tx.clone();
+                        let ended_tx = peer_ended_tx.clone();
+                        let read_cancelled = cancelled.clone();
+                        let read_thread = thread::spawn(move || {
+                            let exit =
+                                read_loop(conn_id, read_stream, read_tx, Some(&read_cancelled));
+                            _ = ended_tx.send(ServerControlMsg::PeerReadEnded { conn_id });
+                            exit
+                        });
+                        let write_thread = thread::spawn(move || {
+                            let res = write_loop(write_stream, conn_rx);
+                            _ = write_done_tx.send(());
+                            res
+                        });
+                        active_peer = Some(ActivePeer {
+                            conn_id,
+                            stream,
+                            cancelled,
+                            read_thread,
+                            write_thread,
+                            write_done_rx,
+                        });
+                    },
+                }
+            },
+        }
+    }
+
+    if let Some(peer) = active_peer.take() {
+        _ = teardown_active_peer(peer, false, false, &slot, &read_channel_tx);
+    }
+}
+
+struct ServerShutdown {
+    shutdown: Arc<AtomicBool>,
+    listener_fd: OwnedFd,
+    control_tx: Sender<ServerControlMsg>,
+    accept_thread: Option<thread::JoinHandle<()>>,
+    coordinator_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for ServerShutdown {
+    fn drop(&mut self) {
+        wake_server_accept(&self.shutdown, &self.listener_fd);
+        _ = self.control_tx.send(ServerControlMsg::Shutdown);
+        if let Some(handle) = self.accept_thread.take() {
+            _ = handle.join();
+        }
+        if let Some(handle) = self.coordinator_thread.take() {
+            _ = handle.join();
+        }
+    }
+}
+
+fn client_loop<ST, RT>(
+    stream: UnixStream,
+    read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
+    write_channel_rx: PriorityReceiver<SendType<ST>>,
     slot: Arc<ConnectionSlot<SendType<ST>>>,
 ) where
     ST: Serializable,
@@ -1381,87 +2046,54 @@ fn accept_loop<ST, RT>(
     RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
+    // Hold a clone of `read_channel_tx` until after `disconnect_reason` is
+    // recorded on `slot` so the receiver never observes `ChannelEvent::Closed`
+    // before `disconnect_reason()` is populated.
+    let keepalive_tx = read_channel_tx.clone();
     thread::scope(|scope| {
-        loop {
-            debug!("waiting for client connection");
-            let (stream, _) = listener.accept().unwrap();
-            info!("wprs client connected");
-            let (conn_tx, conn_rx) = priority_channel();
-            let slot_stream = stream.try_clone().ok();
-            let conn_id = slot.begin_connection(conn_tx, slot_stream);
-            // Notify the server event loop immediately on `accept()` rather than
-            // waiting for a client-initiated packet: over `ssh -L`, OpenSSH holds
-            // client writes until remote `sshd` connects and confirms the channel,
-            // so activating on `accept()` saves a full WAN round-trip on attach.
-            if read_channel_tx
-                .send((conn_id, RecvType::Connected))
-                .is_err()
-            {
-                slot.end_connection(conn_id);
-                break;
-            }
-            let (read_thread, write_thread) = spawn_rw_loops(
-                scope,
-                conn_id,
-                stream.try_clone().unwrap(),
-                read_channel_tx.clone(),
-                conn_rx,
-            )
-            .unwrap();
-            let read_thread_result = utils::join_unwrap(read_thread);
-            debug!("read thread joined: {read_thread_result:?}");
-            slot.end_connection(conn_id);
-            // Shut down the socket before joining `write_thread` so a `write_all`
-            // or `flush` blocked on a full send buffer wakes immediately with
-            // `EPIPE`/`ESHUTDOWN` if the peer stopped reading. Ignore `ENOTCONN`
-            // if the peer already closed.
-            _ = stream.shutdown(Shutdown::Both);
-            let write_thread_result = utils::join_unwrap(write_thread);
-            debug!("write thread joined: {write_thread_result:?}");
-            if read_channel_tx
-                .send((conn_id, RecvType::Disconnected))
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-}
+        let (shutdown_stream, read_stream, write_stream) =
+            match (stream.try_clone(), stream.try_clone(), stream.try_clone()) {
+                (Ok(s), Ok(r), Ok(w)) => (s, r, w),
+                (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+                    slot.set_disconnect_reason_if_unset(DisconnectReason::TransportError(format!(
+                        "Failed to clone client socket: {err}"
+                    )));
+                    slot.end_connection(1);
+                    return;
+                },
+            };
 
-fn client_loop<ST, RT>(
-    stream: UnixStream,
-    read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
-    write_channel_rx: PriorityReceiver<SendType<ST>>,
-    slot: Arc<ConnectionSlot<SendType<ST>>>,
-) -> Result<()>
-where
-    ST: Serializable,
-    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
-        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
-    RT: Serializable,
-    RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
-        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
-{
-    thread::scope(|scope| {
-        let shutdown_stream = stream.try_clone().location(loc!())?;
-        let (read_thread, write_thread) =
-            spawn_rw_loops(scope, 1, stream, read_channel_tx, write_channel_rx).location(loc!())?;
+        let read_thread = scope.spawn(move || read_loop(1, read_stream, read_channel_tx, None));
+        let write_thread = scope.spawn(move || write_loop(write_stream, write_channel_rx));
 
-        // TODO: consider actually look at the error and not printing the reason
-        // if was actually just a disconnection and not some other error.
-        let result = utils::join_unwrap(read_thread);
-        debug!("read thread joined: {:?}", result);
+        let read_exit = utils::join_unwrap(read_thread);
+        debug!("read thread joined: {read_exit:?}");
         let local_disconnect = !slot.is_connected();
+        let reason = match read_exit {
+            ReadLoopExit::Displaced => DisconnectReason::Displaced,
+            ReadLoopExit::Cancelled => DisconnectReason::LocalClose,
+            ReadLoopExit::PeerClosed => {
+                if local_disconnect {
+                    DisconnectReason::LocalClose
+                } else {
+                    DisconnectReason::PeerClosed
+                }
+            },
+            ReadLoopExit::Error(err) => {
+                if local_disconnect {
+                    DisconnectReason::LocalClose
+                } else {
+                    DisconnectReason::TransportError(format!("{err:#}"))
+                }
+            },
+        };
+        slot.set_disconnect_reason_if_unset(reason);
         slot.end_connection(1);
         _ = shutdown_stream.shutdown(Shutdown::Both);
         let write_result = utils::join_unwrap(write_thread);
-        debug!("write thread joined: {:?}", write_result);
-        if local_disconnect {
-            return Ok(());
-        }
-        eprintln!("server disconnected: {result:?}");
-        process::exit(1);
-    })
+        debug!("write thread joined: {write_result:?}");
+    });
+    drop(keepalive_tx);
 }
 
 // TODO: can we create a separate thread to handle serialization/deserialization
@@ -1479,6 +2111,26 @@ where
 {
     read_handle: Option<Channel<(u64, RecvType<RT>)>>,
     slot: Arc<ConnectionSlot<SendType<ST>>>,
+    server_shutdown: Option<ServerShutdown>,
+}
+
+impl<ST, RT> Drop for Serializer<ST, RT>
+where
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+    RT: Serializable,
+    RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    fn drop(&mut self) {
+        if self.server_shutdown.is_none() {
+            // Wake any client transport threads on drop without clobbering an
+            // already-recorded remote disconnect reason (such as `Displaced`).
+            self.slot
+                .disconnect_active_with_reason(DisconnectReason::LocalClose);
+        }
+    }
 }
 
 impl<ST, RT> Serializer<ST, RT>
@@ -1491,28 +2143,129 @@ where
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
     pub fn new_server<P: AsRef<Path>>(sock_path: P) -> Result<Self> {
+        Self::new_server_with_options(sock_path, ServerOptions::default())
+    }
+
+    pub fn new_server_with_options<P: AsRef<Path>>(
+        sock_path: P,
+        options: ServerOptions,
+    ) -> Result<Self> {
         let listener = utils::bind_user_socket(sock_path).location(loc!())?;
         enlarge_socket_buffer(&listener);
+        let coordinator_listener_fd = listener.as_fd().try_clone_to_owned().location(loc!())?;
+        let shutdown_listener_fd = listener.as_fd().try_clone_to_owned().location(loc!())?;
 
         let (reader_tx, reader_rx): (
             channel::SyncSender<(u64, RecvType<RT>)>,
             Channel<(u64, RecvType<RT>)>,
         ) = channel::sync_channel(CHANNEL_SIZE);
         let slot = ConnectionSlot::new_server();
+        let (control_tx, control_rx) = crossbeam_channel::unbounded();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_version: Arc<str> = Arc::from(serialization_version());
 
-        {
+        let coordinator_thread = {
             let slot = slot.clone();
-            thread::spawn(move || accept_loop(listener, reader_tx, slot));
-        }
+            let peer_ended_tx = control_tx.clone();
+            let shutdown = shutdown.clone();
+            let server_version = server_version.clone();
+            thread::spawn(move || {
+                server_coordinator_loop(
+                    control_rx,
+                    peer_ended_tx,
+                    reader_tx,
+                    slot,
+                    options,
+                    server_version,
+                    shutdown,
+                    coordinator_listener_fd,
+                );
+            })
+        };
+
+        let accept_thread = {
+            let control_tx = control_tx.clone();
+            let shutdown = shutdown.clone();
+            thread::spawn(move || {
+                server_accept_loop(listener, control_tx, shutdown, server_version);
+            })
+        };
 
         Ok(Self {
             read_handle: Some(reader_rx),
             slot,
+            server_shutdown: Some(ServerShutdown {
+                shutdown,
+                listener_fd: shutdown_listener_fd,
+                control_tx,
+                accept_thread: Some(accept_thread),
+                coordinator_thread: Some(coordinator_thread),
+            }),
         })
     }
 
     pub fn new_client<P: AsRef<Path>>(sock_path: P) -> Result<Self> {
-        let stream = UnixStream::connect(sock_path).location(loc!())?;
+        Self::new_client_with_options(sock_path, ClientConnectOptions::default())
+            .map_err(anyhow::Error::new)
+    }
+
+    #[instrument(skip(sock_path), fields(force = options.force), level = "debug")]
+    pub fn new_client_with_options<P: AsRef<Path>>(
+        sock_path: P,
+        options: ClientConnectOptions,
+    ) -> std::result::Result<Self, DisconnectReason> {
+        let sock_path = sock_path.as_ref();
+        let mut stream = UnixStream::connect(sock_path).map_err(|err| {
+            DisconnectReason::TransportError(format!(
+                "Failed to connect to socket {}: {err}",
+                sock_path.display()
+            ))
+        })?;
+        stream
+            .set_read_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT))
+            .and_then(|()| stream.set_write_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT)))
+            .map_err(|err| {
+                DisconnectReason::TransportError(format!(
+                    "Failed to configure client handshake timeout: {err}"
+                ))
+            })?;
+
+        let client_version = serialization_version();
+        ClientHandshake::new(options.force, client_version)
+            .write_to(&mut stream)
+            .and_then(|()| stream.flush().location(loc!()))
+            .map_err(|err| {
+                DisconnectReason::TransportError(format!(
+                    "Failed to send client handshake to wprsd: {err:#}"
+                ))
+            })?;
+
+        let reply = ServerHandshake::read_from(&mut stream).map_err(|err| {
+            DisconnectReason::TransportError(format!(
+                "Failed to read server handshake from wprsd: {err:#}"
+            ))
+        })?;
+        match reply.status {
+            HandshakeStatus::Accepted => {},
+            HandshakeStatus::AlreadyConnected => {
+                return Err(DisconnectReason::AlreadyConnected);
+            },
+            HandshakeStatus::VersionMismatch => {
+                return Err(DisconnectReason::VersionMismatch {
+                    client_version: client_version.to_string(),
+                    server_version: reply.server_version,
+                });
+            },
+        }
+
+        stream
+            .set_read_timeout(None)
+            .and_then(|()| stream.set_write_timeout(None))
+            .map_err(|err| {
+                DisconnectReason::TransportError(format!(
+                    "Failed to clear client handshake timeout: {err}"
+                ))
+            })?;
         enlarge_socket_buffer(&stream);
 
         let (reader_tx, reader_rx): (
@@ -1520,7 +2273,9 @@ where
             Channel<(u64, RecvType<RT>)>,
         ) = channel::sync_channel(CHANNEL_SIZE);
         let (writer_tx, writer_rx) = priority_channel();
-        let slot_stream = stream.try_clone().location(loc!())?;
+        let slot_stream = stream.try_clone().map_err(|err| {
+            DisconnectReason::TransportError(format!("Failed to clone client socket: {err}"))
+        })?;
         let slot = ConnectionSlot::new_client(writer_tx, Some(slot_stream));
 
         {
@@ -1531,6 +2286,7 @@ where
         Ok(Self {
             read_handle: Some(reader_rx),
             slot,
+            server_shutdown: None,
         })
     }
 
@@ -1562,6 +2318,14 @@ where
     pub fn disconnect_active_connection(&self) -> bool {
         self.slot.disconnect_active()
     }
+
+    pub fn disconnect_with_reason(&self, reason: DisconnectReason) -> bool {
+        self.slot.disconnect_active_with_reason(reason)
+    }
+
+    pub fn disconnect_reason(&self) -> Option<DisconnectReason> {
+        self.slot.disconnect_reason()
+    }
 }
 
 #[cfg(test)]
@@ -1578,6 +2342,7 @@ where
         Self {
             read_handle: None,
             slot: ConnectionSlot::new_server(),
+            server_shutdown: None,
         }
     }
 
@@ -1587,6 +2352,7 @@ where
             Self {
                 read_handle: None,
                 slot: ConnectionSlot::new_client(tx, None),
+                server_shutdown: None,
             },
             rx,
         )

@@ -1172,6 +1172,26 @@ pub fn xwayland() -> impl Parser<Option<XwaylandBackend>> {
         .optional()
 }
 
+pub fn force() -> impl Parser<Option<bool>> {
+    let force = bpaf::long("force")
+        .help("Disconnect any already-connected wprsc client on wprsd (default).")
+        .req_flag(true);
+    let no_force = bpaf::long("no-force")
+        .help("Fail instead of disconnecting an already-connected wprsc client on wprsd.")
+        .req_flag(false);
+    bpaf::construct!([force, no_force]).optional()
+}
+
+pub fn allow_force_disconnect() -> impl Parser<Option<bool>> {
+    let allow = bpaf::long("force-disconnect")
+        .help("Allow incoming wprsc clients to disconnect an already-connected client (default).")
+        .req_flag(true);
+    let disallow = bpaf::long("no-force-disconnect")
+        .help("Reject incoming wprsc connections while another client is already connected.")
+        .req_flag(false);
+    bpaf::construct!([allow, disallow]).optional()
+}
+
 pub static LOG_PRIV_DATA: AtomicBool = AtomicBool::new(false);
 
 pub fn set_log_priv_data(val: bool) {

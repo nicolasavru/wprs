@@ -148,3 +148,46 @@ fn test_wprsc_config_compression_cli_and_ron() {
             .is_err()
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_config_force_ron_and_cli() {
+    let default_cfg = WprscConfig::default();
+    assert!(default_cfg.force);
+
+    // RON `force: false` applies and is preserved when CLI omits `--force`/`--no-force`.
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let ron_no_force: OptionalWprscConfig = opts.from_str("(force: false)").unwrap();
+    let mut cfg = WprscConfig::default();
+    ron_no_force.apply_to(&mut cfg);
+    let empty: &[&str] = &[];
+    let empty_cli = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(empty)
+        .unwrap();
+    assert_eq!(empty_cli.force, None);
+    empty_cli.apply_to(&mut cfg);
+    assert!(!cfg.force);
+
+    // CLI `--force` overrides RON `force: false`, and `--no-force` overrides default `true`.
+    let cli_force = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--force"][..])
+        .unwrap();
+    cli_force.apply_to(&mut cfg);
+    assert!(cfg.force);
+
+    let cli_no_force = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--no-force"][..])
+        .unwrap();
+    cli_no_force.apply_to(&mut cfg);
+    assert!(!cfg.force);
+
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--force", "--no-force"][..])
+            .is_err()
+    );
+}

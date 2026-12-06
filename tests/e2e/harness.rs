@@ -39,10 +39,13 @@ use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use wprs::client::ClientOptions;
 use wprs::client::WprsClientState;
+use wprs::serialization::ClientConnectOptions;
 use wprs::serialization::CompressionMode;
+use wprs::serialization::DisconnectReason;
 use wprs::serialization::Event;
 use wprs::serialization::Request;
 use wprs::serialization::Serializer;
+use wprs::serialization::ServerOptions;
 use wprs::serialization::TileCacheConfig;
 use wprs::server::WprsServerState;
 use wprs::server::smithay_handlers::ClientState;
@@ -100,14 +103,14 @@ pub struct WprsdNode {
     event_loop: Option<EventLoop<'static, WprsServerState>>,
     display: Option<Display<WprsServerState>>,
     state: Option<WprsServerState>,
-    socket_path: PathBuf,
 }
 
 impl WprsdNode {
-    fn new(socket_path: PathBuf) -> Self {
+    fn new_with_options(socket_path: &Path, server_options: ServerOptions) -> Self {
         let mut serializer: Serializer<Request, Event> = {
             let _guard = UMASK_LOCK.lock().unwrap();
-            Serializer::new_server(&socket_path).expect("Failed to start wprsd Serializer.")
+            Serializer::new_server_with_options(socket_path, server_options)
+                .expect("Failed to start wprsd Serializer.")
         };
         let reader = serializer
             .reader()
@@ -146,7 +149,6 @@ impl WprsdNode {
             event_loop: Some(event_loop),
             display: Some(display),
             state: Some(state),
-            socket_path,
         }
     }
 
@@ -194,13 +196,12 @@ impl WprsdNode {
 
 impl Drop for WprsdNode {
     fn drop(&mut self) {
-        // Drop the calloop `EventLoop` (which owns `reader_rx`) before waking
-        // `accept_loop` so `accept_loop` immediately observes channel closure
-        // and exits cleanly instead of leaking a thread blocked in `accept()`.
+        // Drop the calloop `EventLoop` (which owns `reader_rx`) before
+        // dropping `state` (whose `Serializer` wakes and joins the server
+        // accept and coordinator threads cleanly).
         self.event_loop.take();
         self.state.take();
         self.display.take();
-        let _ = UnixStream::connect(&self.socket_path);
     }
 }
 
@@ -208,15 +209,25 @@ impl Drop for WprsdNode {
 /// `MockHost` over a `UnixStream::pair`.
 pub struct WprscNode {
     // Declared FIRST so `WprsClientState::drop` runs `disconnect_active_connection()`
-    // before `event_loop` or `conn` drops, guaranteeing `client_loop` observes
-    // `local_disconnect == true` and returns cleanly instead of calling `exit(1)`.
+    // before `event_loop` or `conn` drops.
     pub state: WprsClientState,
     event_loop: EventLoop<'static, WprsClientState>,
     conn: Connection,
 }
 
 impl WprscNode {
-    fn connect(socket_path: &Path, host: &mut MockHost, options: ClientOptions) -> (Self, Client) {
+    pub fn try_connect(
+        socket_path: &Path,
+        host: &mut MockHost,
+        options: ClientOptions,
+        connect_options: ClientConnectOptions,
+    ) -> std::result::Result<(Self, Client), DisconnectReason> {
+        let mut serializer: Serializer<Event, Request> =
+            Serializer::new_client_with_options(socket_path, connect_options)?;
+        let reader = serializer
+            .reader()
+            .expect("wprsc Serializer missing reader channel.");
+
         let (host_sock, client_sock) =
             UnixStream::pair().expect("Failed to create UnixStream pair for wprsc <-> host.");
         let host_client = host.insert_client(host_sock);
@@ -238,12 +249,6 @@ impl WprscNode {
             init.join().expect("registry_queue_init thread panicked.")
         });
 
-        let mut serializer: Serializer<Event, Request> =
-            Serializer::new_client(socket_path).expect("wprsc Serializer::new_client failed.");
-        let reader = serializer
-            .reader()
-            .expect("wprsc Serializer missing reader channel.");
-
         let event_loop: EventLoop<WprsClientState> =
             EventLoop::try_new().expect("Failed to create wprsc EventLoop.");
 
@@ -262,11 +267,13 @@ impl WprscNode {
 
         event_loop
             .handle()
-            .insert_source(reader, |event, _metadata, state: &mut WprsClientState| {
-                if let ChannelEvent::Msg((_, msg)) = event {
-                    state.handle_request(msg);
-                }
-            })
+            .insert_source(
+                reader,
+                |event, _metadata, state: &mut WprsClientState| match event {
+                    ChannelEvent::Msg((_, msg)) => state.handle_request(msg),
+                    ChannelEvent::Closed => state.on_transport_closed(),
+                },
+            )
             .expect("Failed to register wprsc reader on EventLoop.");
 
         event_loop
@@ -285,17 +292,22 @@ impl WprscNode {
             .insert(event_loop.handle())
             .expect("Failed to insert wprsc WaylandSource into EventLoop.");
 
-        (
+        Ok((
             Self {
                 state,
                 event_loop,
                 conn,
             },
             host_client,
-        )
+        ))
     }
 
-    fn pump(&mut self) {
+    fn connect(socket_path: &Path, host: &mut MockHost, options: ClientOptions) -> (Self, Client) {
+        Self::try_connect(socket_path, host, options, ClientConnectOptions::default())
+            .expect("wprsc Serializer::new_client_with_options failed.")
+    }
+
+    pub fn pump(&mut self) {
         self.conn.flush().expect("wprsc Wayland flush failed.");
         self.event_loop
             .dispatch(Some(Duration::ZERO), &mut self.state)
@@ -303,6 +315,18 @@ impl WprscNode {
         self.conn
             .flush()
             .expect("wprsc Wayland post-dispatch flush failed.");
+    }
+
+    pub fn close(self) {
+        let Self {
+            state,
+            event_loop,
+            conn,
+        } = self;
+        drop(state);
+        drop(event_loop);
+        let _ = conn.flush();
+        drop(conn);
     }
 }
 
@@ -328,6 +352,7 @@ impl E2eHarness {
     fn with_mock_host_focus(
         tag: &str,
         options: ClientOptions,
+        server_options: ServerOptions,
         mut host: MockHost,
         focus_host_data_device: bool,
     ) -> Self {
@@ -336,7 +361,7 @@ impl E2eHarness {
 
         let temp_dir = TempSocketDir::new(tag);
         let socket_path = temp_dir.path().join("wprs.sock");
-        let server = WprsdNode::new(socket_path.clone());
+        let server = WprsdNode::new_with_options(&socket_path, server_options);
 
         let (server_app_sock, client_app_sock) =
             UnixStream::pair().expect("Failed to create UnixStream pair for app <-> wprsd.");
@@ -367,11 +392,56 @@ impl E2eHarness {
     }
 
     pub fn with_mock_host(tag: &str, options: ClientOptions, host: MockHost) -> Self {
-        Self::with_mock_host_focus(tag, options, host, true)
+        Self::with_mock_host_focus(tag, options, ServerOptions::default(), host, true)
     }
 
     pub fn with_unfocused_mock_host(tag: &str, options: ClientOptions, host: MockHost) -> Self {
-        Self::with_mock_host_focus(tag, options, host, false)
+        Self::with_mock_host_focus(tag, options, ServerOptions::default(), host, false)
+    }
+
+    pub fn with_server_options(
+        tag: &str,
+        options: ClientOptions,
+        server_options: ServerOptions,
+    ) -> Self {
+        Self::with_mock_host_focus(tag, options, server_options, MockHost::new(), true)
+    }
+
+    pub fn socket_path(&self) -> PathBuf {
+        self.temp_dir.path().join("wprs.sock")
+    }
+
+    pub fn try_connect_extra_client(
+        &self,
+        host: &mut MockHost,
+        options: ClientOptions,
+        connect_options: ClientConnectOptions,
+    ) -> std::result::Result<(WprscNode, Client), DisconnectReason> {
+        WprscNode::try_connect(&self.socket_path(), host, options, connect_options)
+    }
+
+    /// Connects a replacement `wprsc` on a fresh `MockHost` while the existing
+    /// `wprsc` is still live, displacing the old client and returning it with
+    /// its `MockHost` so the caller can verify its `Displaced` shutdown.
+    pub fn displace_client_on_fresh_host(
+        &mut self,
+        options: ClientOptions,
+    ) -> (WprscNode, MockHost, Option<Client>) {
+        let expected_mode = options.compression_mode;
+        let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
+        let socket_path = self.socket_path();
+
+        let mut new_host = MockHost::new();
+        let (new_client, new_host_client) =
+            WprscNode::connect(&socket_path, &mut new_host, options);
+        let old_client = self
+            .client
+            .replace(new_client)
+            .expect("An active wprsc must be connected before displacement.");
+        let old_host = std::mem::replace(&mut self.host, new_host);
+        let old_host_client = self.host_client.replace(new_host_client);
+        self.wait_for_session_ready(expected_mode, expected_tile_cache_l2, true);
+        (old_client, old_host, old_host_client)
     }
 
     pub fn focus_host_data_device(&mut self) {
@@ -589,16 +659,8 @@ impl E2eHarness {
     }
 
     pub fn disconnect_client(&mut self) {
-        if let Some(WprscNode {
-            state,
-            event_loop,
-            conn,
-        }) = self.client.take()
-        {
-            drop(state);
-            drop(event_loop);
-            let _ = conn.flush();
-            drop(conn);
+        if let Some(client) = self.client.take() {
+            client.close();
         }
         self.host_client = None;
     }

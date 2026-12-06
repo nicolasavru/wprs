@@ -121,6 +121,7 @@ use crate::selection::SetLocalOutcome;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
+use crate::serialization::DisconnectReason;
 use crate::serialization::Event;
 use crate::serialization::Request;
 use crate::serialization::SendType;
@@ -1358,7 +1359,7 @@ pub struct WprsClientState {
 
     pub(crate) heartbeat: ClientHeartbeatState,
     session_locked: bool,
-    timed_out: bool,
+    transport_closed: bool,
     title_prefix: String,
 
     // Declared after `serializer` and `remote_display` so the active socket
@@ -1425,7 +1426,7 @@ impl WprsClientState {
                 constants::STALL_TIMEOUT,
             ),
             session_locked: false,
-            timed_out: false,
+            transport_closed: false,
             title_prefix: options.title_prefix,
             decode_pipeline,
             _host_registry_teardown: host_registry_teardown,
@@ -1875,8 +1876,8 @@ impl WprsClientState {
                     timeout = ?self.heartbeat.stall_timeout,
                     "Connection to wprsd timed out waiting for heartbeat ack; disconnecting.",
                 );
-                self.timed_out = true;
-                self.serializer.disconnect_active_connection();
+                self.serializer
+                    .disconnect_with_reason(DisconnectReason::StallTimeout);
                 HeartbeatTickAction::TimedOut
             },
         }
@@ -3193,8 +3194,23 @@ impl WprsClientState {
         self.globals.xdg_toplevel_drag_manager = None;
     }
 
+    pub fn on_transport_closed(&mut self) {
+        self.transport_closed = true;
+    }
+
+    pub fn is_transport_closed(&self) -> bool {
+        self.transport_closed
+    }
+
+    pub fn disconnect_reason(&self) -> Option<DisconnectReason> {
+        self.serializer.disconnect_reason()
+    }
+
     pub fn timed_out(&self) -> bool {
-        self.timed_out
+        matches!(
+            self.disconnect_reason(),
+            Some(DisconnectReason::StallTimeout)
+        )
     }
 
     pub(crate) fn primary_seat(&self) -> Option<WlSeat> {

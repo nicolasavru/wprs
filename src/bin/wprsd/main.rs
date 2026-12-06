@@ -40,6 +40,7 @@ use wprs::args::VideoModeConfig;
 use wprs::args::XwaylandBackend;
 use wprs::prelude::*;
 use wprs::serialization::Serializer;
+use wprs::serialization::ServerOptions;
 use wprs::server::WprsServerState;
 use wprs::server::smithay_handlers::ClientState;
 use wprs::utils;
@@ -71,6 +72,7 @@ pub struct WprsdConfig {
     xwayland_wayland_debug: bool,
     xwayland_args: Vec<String>,
     kde_server_side_decorations: bool,
+    allow_force_disconnect: bool,
 }
 
 impl Default for WprsdConfig {
@@ -93,6 +95,7 @@ impl Default for WprsdConfig {
             xwayland_wayland_debug: false,
             xwayland_args: Vec::new(),
             kde_server_side_decorations: false,
+            allow_force_disconnect: true,
         }
     }
 }
@@ -158,6 +161,7 @@ impl OptionalWprsdConfig {
         let xwayland_wayland_debug = xwayland_wayland_debug();
         let xwayland_args = xwayland_args();
         let kde_server_side_decorations = kde_server_side_decorations();
+        let allow_force_disconnect = args::allow_force_disconnect();
         bpaf::construct!(Self {
             print_default_config_and_exit,
             config_file,
@@ -176,6 +180,7 @@ impl OptionalWprsdConfig {
             xwayland_wayland_debug,
             xwayland_args,
             kde_server_side_decorations,
+            allow_force_disconnect,
         })
     }
 }
@@ -286,7 +291,13 @@ pub fn main() -> Result<()> {
     utils::exit_on_thread_panic();
 
     fs::create_dir_all(config.socket.parent().location(loc!())?).location(loc!())?;
-    let mut serializer = Serializer::new_server(&config.socket).location(loc!())?;
+    let mut serializer = Serializer::new_server_with_options(
+        &config.socket,
+        ServerOptions {
+            allow_force_disconnect: config.allow_force_disconnect,
+        },
+    )
+    .location(loc!())?;
     let reader = serializer.reader().location(loc!())?;
 
     let mut event_loop = EventLoop::try_new().location(loc!())?;
