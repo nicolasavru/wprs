@@ -208,6 +208,7 @@ impl WprsClientState {
                     &self.globals.xdg_shell_state,
                     &self.globals.output_state,
                     self.globals.toplevel_icon_manager(),
+                    self.globals.toplevel_tag_manager(),
                     &self.globals.shm_state,
                     &self.qh,
                     &self.title_prefix,

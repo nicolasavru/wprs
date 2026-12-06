@@ -53,6 +53,7 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::xdg_system_bell::XdgSystemBellState;
+use smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager;
 
 use crate::args::AdaptiveHybridConfig;
 use crate::args::FramerateSetting;
@@ -1205,6 +1206,7 @@ pub struct WprsServerState {
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
+    pub xdg_toplevel_tag_manager: XdgToplevelTagManager,
     pub activation_manager_state: XdgActivationManagerState,
     pub(crate) pipe_pump: PipePump<Self>,
 
@@ -1346,6 +1348,7 @@ impl WprsServerState {
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
             toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),
+            xdg_toplevel_tag_manager: XdgToplevelTagManager::new::<Self>(&dh),
             activation_manager_state: XdgActivationManagerState::new(&dh),
             pipe_pump,
             seat,

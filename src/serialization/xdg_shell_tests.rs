@@ -65,3 +65,82 @@ fn test_window_state_suspended_roundtrip_and_toplevel_state_set() {
     assert_eq!(decoded_cfg, configure);
     assert!(decoded_cfg.state.is_suspended());
 }
+
+#[test]
+fn test_toplevel_tag_normalization_priority_and_non_coalescing() {
+    use crate::serialization::CoalesceOutcome;
+    use crate::serialization::OutboundPriority;
+    use crate::serialization::Request;
+    use crate::serialization::Serializable;
+
+    assert_eq!(normalize_toplevel_tag_string(String::new()), None);
+    assert_eq!(normalize_toplevel_tag_string("bad\0tag".to_string()), None);
+    assert_eq!(
+        normalize_toplevel_tag_string("main window".to_string()),
+        Some("main window".to_string()),
+    );
+    assert_eq!(
+        normalize_toplevel_tag_string("Einstellungen — Hauptfenster".to_string()),
+        Some("Einstellungen — Hauptfenster".to_string()),
+    );
+
+    let mut set_tag = Request::Toplevel(ToplevelRequest {
+        client: ClientId(7),
+        surface: WlSurfaceId(11),
+        payload: ToplevelRequestPayload::SetTag(Some("settings".to_string())),
+    });
+    let clear_tag = Request::Toplevel(ToplevelRequest {
+        client: ClientId(7),
+        surface: WlSurfaceId(11),
+        payload: ToplevelRequestPayload::SetTag(None),
+    });
+    let set_desc = Request::Toplevel(ToplevelRequest {
+        client: ClientId(7),
+        surface: WlSurfaceId(11),
+        payload: ToplevelRequestPayload::SetDescription(Some("Settings".to_string())),
+    });
+    assert_eq!(set_tag.priority(), OutboundPriority::Normal);
+    assert_eq!(clear_tag.priority(), OutboundPriority::Normal);
+    assert_eq!(set_desc.priority(), OutboundPriority::Normal);
+    assert_eq!(
+        set_tag.try_coalesce(clear_tag.clone()),
+        CoalesceOutcome::KeepSeparate(clear_tag),
+    );
+}
+
+// `rkyv` 0.8 `String` deserialization uses raw-pointer reborrows that violate
+// Miri's default Stacked Borrows model; this roundtrip test runs under Tree
+// Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_toplevel_tag_wire_roundtrip() {
+    use crate::serialization::Request;
+
+    let state = XdgToplevelState {
+        title: Some("Main".to_string()),
+        app_id: Some("org.example.app".to_string()),
+        tag: Some("main window".to_string()),
+        description: Some("Main window description".to_string()),
+        ..Default::default()
+    };
+    let state_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&state).unwrap();
+    let decoded_state =
+        rkyv::from_bytes::<XdgToplevelState, rkyv::rancor::Error>(&state_bytes).unwrap();
+    assert_eq!(decoded_state, state);
+
+    for payload in [
+        ToplevelRequestPayload::SetTag(Some("e-mail composer".to_string())),
+        ToplevelRequestPayload::SetTag(None),
+        ToplevelRequestPayload::SetDescription(Some("Compose message".to_string())),
+        ToplevelRequestPayload::SetDescription(None),
+    ] {
+        let req = Request::Toplevel(ToplevelRequest {
+            client: ClientId(3),
+            surface: WlSurfaceId(19),
+            payload,
+        });
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, req);
+    }
+}

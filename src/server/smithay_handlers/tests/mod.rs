@@ -24,6 +24,7 @@ mod pointer_constraints;
 mod surface;
 mod system_bell;
 mod text_input;
+mod toplevel_tag;
 mod touch;
 mod xdg_shell;
 
@@ -92,6 +93,7 @@ use smithay_client_toolkit::reexports::protocols::xdg::system_bell::v1::client::
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::xdg_output::zv1::client::zxdg_output_v1;
 use smithay_client_toolkit::reexports::protocols::xwayland::keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1;
@@ -229,6 +231,8 @@ pub(super) struct WireClientData {
     pub(super) toplevel_icon_manager: Option<XdgToplevelIconManagerV1>,
     pub(super) toplevel_icon_sizes: Vec<i32>,
     pub(super) toplevel_icon_done: bool,
+    pub(super) toplevel_tag_global: Option<(u32, u32)>,
+    pub(super) toplevel_tag_manager: Option<XdgToplevelTagManagerV1>,
     pub(super) xdg_activation: Option<XdgActivationV1>,
     pub(super) pointer_constraints_global: Option<(u32, u32)>,
     pub(super) pointer_constraints: Option<ZwpPointerConstraintsV1>,
@@ -347,6 +351,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                     state.toplevel_icon_global = Some((name, version));
                     state.toplevel_icon_manager =
                         Some(registry.bind::<XdgToplevelIconManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                },
+                "xdg_toplevel_tag_manager_v1" => {
+                    state.toplevel_tag_global = Some((name, version));
+                    state.toplevel_tag_manager =
+                        Some(registry.bind::<XdgToplevelTagManagerV1, _, _>(
                             name,
                             version.min(1),
                             qh,
@@ -1191,6 +1205,18 @@ impl Dispatch<XdgSystemBellV1, ()> for WireClientData {
         _state: &mut Self,
         _proxy: &XdgSystemBellV1,
         _event: <XdgSystemBellV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgToplevelTagManagerV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgToplevelTagManagerV1,
+        _event: <XdgToplevelTagManagerV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,

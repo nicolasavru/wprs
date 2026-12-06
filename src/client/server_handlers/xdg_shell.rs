@@ -54,7 +54,7 @@ impl WprsClientState {
             return Ok(());
         };
 
-        if let Some(Role::XdgToplevel(toplevel)) = &surface.role {
+        if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
             match request.payload {
                 ToplevelRequestPayload::Destroyed => unreachable!(),
                 ToplevelRequestPayload::SetMaximized => {
@@ -95,6 +95,12 @@ impl WprsClientState {
                     toplevel
                         .local_window
                         .show_window_menu(&seat, serial, (location.x, location.y));
+                },
+                ToplevelRequestPayload::SetTag(tag) => {
+                    toplevel.set_tag(tag, self.globals.toplevel_tag_manager());
+                },
+                ToplevelRequestPayload::SetDescription(description) => {
+                    toplevel.set_description(description, self.globals.toplevel_tag_manager());
                 },
             }
         }

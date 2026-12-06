@@ -108,6 +108,8 @@ use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_t
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1 as ServerToplevelIconManager;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1 as server_icon;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1::XdgToplevelIconV1 as ServerToplevelIcon;
+use smithay::reexports::wayland_protocols::xdg::toplevel_tag::v1::server::xdg_toplevel_tag_manager_v1 as server_tag_mgr;
+use smithay::reexports::wayland_protocols::xdg::toplevel_tag::v1::server::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1 as ServerToplevelTagManager;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1 as server_wlr_dc_device;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1 as ServerWlrDcDevice;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1 as server_wlr_dc_mgr;
@@ -391,6 +393,20 @@ enum HostAlphaModifierLifecycleReq {
     WlSurfaceDestroy(u32),
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum HostToplevelTagReq {
+    SetTag {
+        surface_id: u32,
+        tag: String,
+    },
+    SetDescription {
+        surface_id: u32,
+        description: String,
+    },
+    ManagerDestroy,
+    WlSurfaceCommit(u32),
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostTouchLifecycleReq {
     Create,
@@ -497,6 +513,9 @@ struct MockHostState {
     am_global: Option<ServerGlobalId>,
     am_proxies: Vec<(u32, ServerAlphaModifierSurface)>,
     am_lifecycle: Vec<HostAlphaModifierLifecycleReq>,
+    toplevel_tag_global: Option<ServerGlobalId>,
+    toplevel_tag_reqs: Vec<HostToplevelTagReq>,
+    toplevel_titles: Vec<(u32, String)>,
     regions_created: usize,
     regions_destroyed: usize,
     cursor_set_has_surface: Vec<bool>,
@@ -986,6 +1005,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .am_lifecycle
                     .push(HostAlphaModifierLifecycleReq::WlSurfaceCommit(surface_id));
+                state
+                    .toplevel_tag_reqs
+                    .push(HostToplevelTagReq::WlSurfaceCommit(surface_id));
                 if let Some(buf) = state.pending_buffers.remove(&surface_id) {
                     state.committed_buffers.push((
                         surface_id,
@@ -1308,6 +1330,9 @@ impl ServerDispatch<ServerXdgToplevel, u32> for MockHostState {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
+            server_xdg_toplevel::Request::SetTitle { title } => {
+                state.toplevel_titles.push((surface_id, title));
+            },
             server_xdg_toplevel::Request::ShowWindowMenu { serial, x, y, .. } => {
                 state.xdg_reqs.push(HostXdgReq::ToplevelShowWindowMenu {
                     surface_id,
@@ -2119,6 +2144,58 @@ impl GlobalDispatch<ServerAlphaModifierManager, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerToplevelTagManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerToplevelTagManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerToplevelTagManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerToplevelTagManager,
+        request: server_tag_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_tag_mgr::Request::SetToplevelTag { toplevel, tag } => {
+                let surface_id = *toplevel.data::<u32>().unwrap();
+                state
+                    .toplevel_tag_reqs
+                    .push(HostToplevelTagReq::SetTag { surface_id, tag });
+            },
+            server_tag_mgr::Request::SetToplevelDescription {
+                toplevel,
+                description,
+            } => {
+                let surface_id = *toplevel.data::<u32>().unwrap();
+                state
+                    .toplevel_tag_reqs
+                    .push(HostToplevelTagReq::SetDescription {
+                        surface_id,
+                        description,
+                    });
+            },
+            server_tag_mgr::Request::Destroy => {
+                state
+                    .toplevel_tag_reqs
+                    .push(HostToplevelTagReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
 impl ServerDispatch<ServerAlphaModifierManager, ()> for MockHostState {
     fn request(
         state: &mut Self,
@@ -2734,6 +2811,7 @@ impl ClientDndHarness {
             false,
             advertise_system_bell,
             false,
+            false,
             7,
             false,
         );
@@ -2756,6 +2834,7 @@ impl ClientDndHarness {
         advertise_keyboard_shortcuts_inhibit: bool,
         advertise_system_bell: bool,
         advertise_alpha_modifier: bool,
+        advertise_toplevel_tag: bool,
         seat_version: u32,
         advertise_touch: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>, Vec<bool>) {
@@ -2795,6 +2874,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerSystemBell, _>(1, ()));
         let am_global = advertise_alpha_modifier
             .then(|| dh.create_global::<MockHostState, ServerAlphaModifierManager, _>(1, ()));
+        let toplevel_tag_global = advertise_toplevel_tag
+            .then(|| dh.create_global::<MockHostState, ServerToplevelTagManager, _>(1, ()));
         match data_control_mode {
             HostDataControlMode::None => {},
             HostDataControlMode::ExtV1 => {
@@ -2832,6 +2913,7 @@ impl ClientDndHarness {
             ksi_global,
             sb_global,
             am_global,
+            toplevel_tag_global,
             ..Default::default()
         };
 
@@ -2922,6 +3004,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             seat_version,
             advertise_touch,
         );
@@ -2942,6 +3025,7 @@ impl ClientDndHarness {
             false,
             false,
             advertise_keyboard_shortcuts_inhibit,
+            false,
             false,
             false,
             7,
@@ -2966,6 +3050,30 @@ impl ClientDndHarness {
             false,
             false,
             advertise_alpha_modifier,
+            false,
+            7,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_toplevel_tag(advertise_toplevel_tag: bool) -> Self {
+        Self::new_with_config_and_seat(
+            5,
+            HostDataControlMode::None,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            advertise_toplevel_tag,
             7,
             false,
         )
@@ -3231,6 +3339,24 @@ impl ClientDndHarness {
 
     fn remove_alpha_modifier_global(&mut self) {
         if let Some(global) = self.host.am_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn publish_toplevel_tag_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerToplevelTagManager, _>(1, ());
+        self.host.toplevel_tag_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_toplevel_tag_global(&mut self) {
+        if let Some(global) = self.host.toplevel_tag_global.take() {
             self.display.handle().remove_global::<MockHostState>(global);
             self.sync();
             self.sync();

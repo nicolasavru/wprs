@@ -76,6 +76,7 @@ use smithay_client_toolkit::reexports::protocols::xdg::system_bell::v1::client::
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1;
 use smithay_client_toolkit::reexports::protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
 use smithay_client_toolkit::registry::ProvidesRegistryState;
 use smithay_client_toolkit::registry::RegistryState;
@@ -116,6 +117,7 @@ use crate::client::HostRelativePointerManager;
 use crate::client::HostSelectionOffer;
 use crate::client::HostSystemBell;
 use crate::client::HostTextInputManager;
+use crate::client::HostToplevelTagManager;
 use crate::client::HostTouch;
 use crate::client::IconShmBufferData;
 use crate::client::RemoteClient;
@@ -1340,6 +1342,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpId
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpIdleInhibitorV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpKeyboardShortcutsInhibitManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelIconV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelTagManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgActivationV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgSystemBellV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
@@ -1360,6 +1363,7 @@ impl ProvidesRegistryState for WprsClientState {
         HostIdleInhibitManager,
         HostKeyboardShortcutsInhibitManager,
         HostSystemBell,
+        HostToplevelTagManager,
     ];
 }
 

@@ -10158,3 +10158,281 @@ fn e2e_wp_alpha_modifier_v1_noop_when_host_lacks_global() {
     });
     h.roundtrip_app();
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_toplevel_tag_v1_roundtrip_pre_commit_live_clear_destroy_and_reconnect() {
+    let options = ClientOptions {
+        title_prefix: "[remote] ".to_string(),
+        ..Default::default()
+    };
+    let mut h = E2eHarness::with_mock_host(
+        "toplevel-tag-v1-roundtrip",
+        options,
+        MockHost::with_toplevel_tag(true),
+    );
+
+    // 1. Pre-commit `set_toplevel_tag` and `set_toplevel_description` are
+    //    forwarded to the host BEFORE the host's initial `wl_surface.commit()`,
+    //    and `title_prefix` affects ONLY `title` (never `tag` or `description`).
+    let toplevel = h.app.create_toplevel_with_tag(
+        "Settings Window",
+        "org.wprs.e2e.toplevel_tag",
+        None,
+        Some("settings"),
+        Some("Application Settings"),
+    );
+    let xdg_id = toplevel.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "initial configure arrives", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == xdg_id)
+    });
+    let serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_id)
+        .unwrap()
+        .serial;
+    let frame1 = make_pattern_frame(160, 120, 79);
+    let buf1 = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame1);
+    toplevel.xdg_surface.ack_configure(serial);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    toplevel.surface.attach(Some(&buf1.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 160, 120);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives initial toplevel with pre-commit tag, description, and pixels",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host.toplevel_buffer(0).is_some()
+                && h.host.toplevel_tag(0).as_deref() == Some("settings")
+                && h.host.toplevel_description(0).as_deref() == Some("Application Settings")
+        },
+    );
+    assert_eq!(
+        h.host.toplevel_title(0).as_deref(),
+        Some("[remote] Settings Window")
+    );
+    assert!(
+        h.host.toplevel_tag_set_before_initial_commit(0),
+        "Host must observe pre-commit set_toplevel_tag before initial wl_surface.commit()."
+    );
+    assert!(
+        h.host.toplevel_description_set_before_initial_commit(0),
+        "Host must observe pre-commit set_toplevel_description before initial wl_surface.commit()."
+    );
+
+    // 2. Live updates apply immediately without a `wl_surface.commit()`, and
+    //    clearing via `""` removes only the cleared field.
+    let host_surface = h.host.toplevel_surface(0);
+    let host_surface_id = host_surface.id();
+    let commits_before_live = h
+        .host
+        .surface_record(&host_surface_id)
+        .unwrap()
+        .commit_count;
+    h.host.state.toplevel_tag_sets.clear();
+    h.host.state.toplevel_description_sets.clear();
+
+    h.app.set_toplevel_tag(&toplevel, "e-mail composer");
+    h.app.set_toplevel_description(&toplevel, "Compose E-Mail");
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes immediate live tag and description updates",
+        |h| {
+            h.host.toplevel_tag(0).as_deref() == Some("e-mail composer")
+                && h.host.toplevel_description(0).as_deref() == Some("Compose E-Mail")
+        },
+    );
+    assert_eq!(
+        h.host
+            .surface_record(&host_surface_id)
+            .unwrap()
+            .commit_count,
+        commits_before_live,
+        "Live tag/description updates must not emit unsolicited wl_surface.commit()."
+    );
+    assert_eq!(
+        h.host.state.toplevel_tag_sets,
+        vec![(host_surface_id.clone(), "e-mail composer".to_string())]
+    );
+    assert_eq!(
+        h.host.state.toplevel_description_sets,
+        vec![(host_surface_id.clone(), "Compose E-Mail".to_string())]
+    );
+
+    // Clear tag via `""` while leaving description intact.
+    h.app.set_toplevel_tag(&toplevel, "");
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host clears toplevel tag on empty string",
+        |h| h.host.toplevel_tag(0).is_none(),
+    );
+    assert_eq!(
+        h.host.toplevel_description(0).as_deref(),
+        Some("Compose E-Mail")
+    );
+    assert_eq!(
+        h.host.state.toplevel_tag_sets.last(),
+        Some(&(host_surface_id.clone(), String::new()))
+    );
+    assert_eq!(
+        h.host
+            .surface_record(&host_surface_id)
+            .unwrap()
+            .commit_count,
+        commits_before_live
+    );
+
+    // 3. Remote app `xdg_toplevel_tag_manager_v1.destroy()` preserves
+    //    previously set description, and re-binding allows further updates.
+    h.app.destroy_toplevel_tag_manager();
+    h.roundtrip_app();
+    for _ in 0..4 {
+        h.pump_once();
+    }
+    assert_eq!(
+        h.host.toplevel_description(0).as_deref(),
+        Some("Compose E-Mail")
+    );
+    assert_eq!(h.host.toplevel_tag(0), None);
+
+    // 4. Disconnect `wprsc` (verifying RAII manager `destroy()` on old host),
+    //    re-bind manager on remote app and update tag/description while
+    //    detached, then reconnect onto a fresh `MockHost` and verify resync.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "old host observes xdg_toplevel_tag_manager_v1.destroy and wprsd detaches",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.host.state.toplevel_tag_manager_destroyed == 1
+        },
+    );
+
+    h.app.bind_toplevel_tag_manager();
+    h.app.set_toplevel_tag(&toplevel, "reconnected-tag");
+    h.app
+        .set_toplevel_description(&toplevel, "Reconnected Description");
+    h.roundtrip_app();
+
+    h.reconnect_client_on_host(
+        ClientOptions {
+            title_prefix: "[remote] ".to_string(),
+            ..Default::default()
+        },
+        MockHost::with_toplevel_tag(true),
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fresh host receives resynced toplevel with detached tag and description",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host.toplevel_buffer(0).is_some()
+                && h.host.toplevel_tag(0).as_deref() == Some("reconnected-tag")
+                && h.host.toplevel_description(0).as_deref() == Some("Reconnected Description")
+        },
+    );
+    assert_eq!(
+        h.host.toplevel_title(0).as_deref(),
+        Some("[remote] Settings Window")
+    );
+    assert!(h.host.toplevel_tag_set_before_initial_commit(0));
+    assert!(h.host.toplevel_description_set_before_initial_commit(0));
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_toplevel_tag_v1_missing_host_global_degrades_gracefully() {
+    let mut h = E2eHarness::with_mock_host(
+        "toplevel-tag-v1-missing-host",
+        ClientOptions::default(),
+        MockHost::with_toplevel_tag(false),
+    );
+
+    // Remote app sets pre-commit tag/description, maps, updates live, clears
+    // via `""`, and destroys the manager while host omits the global.
+    let toplevel = h.app.create_toplevel_with_tag(
+        "No Toplevel Tag Host",
+        "org.wprs.e2e.toplevel_tag.missing",
+        None,
+        Some("main window"),
+        Some("Main Window"),
+    );
+    let xdg_id = toplevel.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "initial configure arrives", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|cfg| cfg.xdg_surface_id == xdg_id)
+    });
+    let serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_id)
+        .unwrap()
+        .serial;
+    let frame1 = make_pattern_frame(160, 120, 83);
+    let buf1 = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &frame1);
+    toplevel.xdg_surface.ack_configure(serial);
+    toplevel.xdg_surface.set_window_geometry(0, 0, 160, 120);
+    toplevel.surface.attach(Some(&buf1.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 160, 120);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "initial frame rendered on host", |h| {
+        h.host.toplevel_count() == 1
+            && h.host
+                .toplevel_buffer(0)
+                .is_some_and(|b| b.pixels == frame1)
+    });
+
+    h.app.set_toplevel_tag(&toplevel, "updated");
+    h.app.set_toplevel_description(&toplevel, "");
+    h.app.destroy_toplevel_tag_manager();
+    h.roundtrip_app();
+
+    // Subsequent frame renders cleanly with zero host tag calls.
+    let frame2 = make_pattern_frame(160, 120, 89);
+    let _buf2 = commit_toplevel_frame(&mut h, &toplevel, 160, 120, (0, 0, 160, 120), &frame2, 2);
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Second frame missing.")
+            .pixels,
+        frame2,
+    );
+    assert!(h.host.state.toplevel_tag_sets.is_empty());
+    assert!(h.host.state.toplevel_description_sets.is_empty());
+    assert_eq!(h.host.toplevel_tag(0), None);
+    assert_eq!(h.host.toplevel_description(0), None);
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down window cleanly", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+}
