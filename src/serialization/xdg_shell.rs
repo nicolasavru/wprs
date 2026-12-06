@@ -164,6 +164,26 @@ pub fn normalize_toplevel_tag_string(value: String) -> Option<String> {
     (!value.is_empty() && !value.contains('\0')).then_some(value)
 }
 
+/// How `wprsc` should register an app-managed toplevel inside its host
+/// `xdg_session_v1`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum ToplevelSessionMode {
+    /// Freshly add the toplevel (`add_toplevel`), clearing any stale host
+    /// placement for `key` and never emitting `restored`.
+    Add,
+    /// Restore previously saved placement (`restore_toplevel`) prior to initial
+    /// commit.
+    Restore,
+}
+
+/// App-session binding mapped onto an `"app:<session_id>:<name>"` key in
+/// `wprsc`'s host `xdg_session_v1`.
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct ToplevelSessionBinding {
+    pub key: String,
+    pub mode: ToplevelSessionMode,
+}
+
 #[derive(Debug, Default, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct XdgToplevelState {
     pub parent: Option<ClientSurface>,
@@ -176,6 +196,7 @@ pub struct XdgToplevelState {
     pub maximized: Option<bool>,
     pub fullscreen: Option<FullscreenState>,
     pub icon: ToplevelIconUpdate,
+    pub session_binding: Option<ToplevelSessionBinding>,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -257,6 +278,9 @@ pub struct ToplevelConfigure {
     pub suggested_bounds: Option<Size<u32>>,
     pub decoration_mode: DecorationMode,
     pub state: WindowState,
+    /// Whether the host compositor emitted `xdg_toplevel_session_v1.restored`
+    /// immediately ahead of this initial configure.
+    pub session_restored: bool,
 }
 
 impl ToplevelConfigure {
@@ -267,6 +291,7 @@ impl ToplevelConfigure {
             suggested_bounds: configure.suggested_bounds.map(Into::into),
             decoration_mode: configure.decoration_mode.into(),
             state: WindowState(configure.state.bits()),
+            session_restored: false,
         }
     }
 }
@@ -366,6 +391,10 @@ pub enum ToplevelRequestPayload {
     /// parent update (may reference a toplevel owned by another remote client;
     /// `None` clears the parent).
     SetParent(Option<ClientSurface>),
+    /// Immediate app-session binding update on an already-committed toplevel
+    /// (late `add_toplevel`, `xdg_toplevel_session_v1.rename`, or explicit
+    /// removal returning the live window to `wprsc`'s `"surf:..."` namespace).
+    SetSessionBinding(Option<ToplevelSessionBinding>),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]

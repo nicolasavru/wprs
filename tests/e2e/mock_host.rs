@@ -874,8 +874,10 @@ pub struct MockHostState {
     pub xdg_toplevel_session_restored_event_count: usize,
     pub xdg_toplevel_session_destroyed_count: usize,
     pub xdg_session_get_calls: Vec<(xdg_session_manager_v1::Reason, Option<String>)>,
+    pub xdg_session_add_toplevel_calls: Vec<(String, bool)>,
     pub xdg_session_restore_toplevel_calls: Vec<(String, bool)>,
     pub xdg_session_remove_toplevel_calls: Vec<String>,
+    pub xdg_toplevel_session_rename_calls: Vec<(String, String)>,
     pub xdg_session_in_use_errors: usize,
     pub xdg_session_invalid_session_id_errors: usize,
     pub xdg_session_invalid_reason_errors: usize,
@@ -3516,6 +3518,10 @@ impl Dispatch<XdgSessionV1, ()> for MockHostState {
                     state
                         .xdg_session_restore_toplevel_calls
                         .push((name.clone(), before_initial_commit));
+                } else {
+                    state
+                        .xdg_session_add_toplevel_calls
+                        .push((name.clone(), before_initial_commit));
                 }
                 let persisted = state
                     .xdg_sessions_persisted
@@ -3608,20 +3614,63 @@ impl Dispatch<XdgToplevelSessionV1, ()> for MockHostState {
                 }
             },
             xdg_toplevel_session_v1::Request::Rename { name } => {
-                let Some(ts) = state.xdg_toplevel_sessions.get_mut(&ts_id) else {
+                let Some((session_res_id, session_id, old_name, inert)) =
+                    state.xdg_toplevel_sessions.get(&ts_id).map(|ts| {
+                        (
+                            ts.session_res_id.clone(),
+                            ts.session_id.clone(),
+                            ts.name.clone(),
+                            ts.inert,
+                        )
+                    })
+                else {
                     state.xdg_session_requests_on_inert += 1;
                     return;
                 };
-                if ts.inert {
+                if inert {
                     state.xdg_session_requests_on_inert += 1;
                     return;
                 }
-                let old_name = mem::replace(&mut ts.name, name.clone());
-                let session_id = ts.session_id.clone();
+                if !is_valid_mock_session_string(&name) {
+                    state.xdg_session_invalid_name_errors += 1;
+                    if let Some(parent) = state.xdg_sessions_active.get(&session_res_id) {
+                        parent.resource.post_error(
+                            xdg_session_v1::Error::InvalidName,
+                            "Invalid xdg_toplevel_session_v1 rename target.",
+                        );
+                    }
+                    return;
+                }
+                if old_name == name {
+                    return;
+                }
+                let active_name_conflict = state.xdg_toplevel_sessions.values().any(|other| {
+                    !other.inert && other.session_res_id == session_res_id && other.name == name
+                });
+                let persisted_contains = state
+                    .xdg_sessions_persisted
+                    .get(&session_id)
+                    .is_some_and(|s| s.toplevels.contains_key(&name));
+                if active_name_conflict || persisted_contains {
+                    state.xdg_session_name_in_use_errors += 1;
+                    if let Some(parent) = state.xdg_sessions_active.get(&session_res_id) {
+                        parent.resource.post_error(
+                            xdg_session_v1::Error::NameInUse,
+                            "xdg_toplevel_session_v1 rename target is already in use.",
+                        );
+                    }
+                    return;
+                }
+                if let Some(ts) = state.xdg_toplevel_sessions.get_mut(&ts_id) {
+                    ts.name = name.clone();
+                }
                 if let Some(persisted) = state.xdg_sessions_persisted.get_mut(&session_id) {
                     let saved = persisted.toplevels.remove(&old_name).unwrap_or_default();
-                    persisted.toplevels.insert(name, saved);
+                    persisted.toplevels.insert(name.clone(), saved);
                 }
+                state
+                    .xdg_toplevel_session_rename_calls
+                    .push((old_name, name));
             },
             _ => {},
         }
@@ -4536,8 +4585,10 @@ impl MockHost {
             xdg_toplevel_session_restored_event_count: 0,
             xdg_toplevel_session_destroyed_count: 0,
             xdg_session_get_calls: Vec::new(),
+            xdg_session_add_toplevel_calls: Vec::new(),
             xdg_session_restore_toplevel_calls: Vec::new(),
             xdg_session_remove_toplevel_calls: Vec::new(),
+            xdg_toplevel_session_rename_calls: Vec::new(),
             xdg_session_in_use_errors: 0,
             xdg_session_invalid_session_id_errors: 0,
             xdg_session_invalid_reason_errors: 0,
@@ -5724,6 +5775,18 @@ impl MockHost {
                 restored_maximized,
             },
         );
+    }
+
+    pub fn saved_toplevel_placement(
+        &self,
+        session_id: &str,
+        name: &str,
+    ) -> Option<(Option<(i32, i32)>, bool)> {
+        self.state
+            .xdg_sessions_persisted
+            .get(session_id)
+            .and_then(|s| s.toplevels.get(name))
+            .map(|saved| (saved.restored_size, saved.restored_maximized))
     }
 
     pub fn persisted_session_toplevel_names(&self, session_id: &str) -> Vec<String> {

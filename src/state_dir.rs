@@ -32,6 +32,8 @@ use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use crate::prelude::*;
 
@@ -40,6 +42,64 @@ use crate::prelude::*;
 mod tests;
 
 const HOST_ID_FILE_NAME: &str = "host-id";
+
+/// Maximum UTF-8 byte length accepted for Wayland session IDs and toplevel
+/// names (safely below Wayland's 4 KiB wire message cap).
+pub const MAX_SESSION_STRING_LEN: usize = 3840;
+
+/// Namespace prefix for `wprsd`-terminated app session keys inside `wprsc`'s
+/// host `xdg_session_v1`.
+pub const APP_SESSION_KEY_PREFIX: &str = "app:";
+
+/// Returns whether `value` is a valid non-empty Wayland UTF-8 session
+/// identifier or toplevel name without interior NUL bytes.
+pub fn is_valid_session_string(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_SESSION_STRING_LEN && !value.contains('\0')
+}
+
+/// Returns whether `session_id` is a canonical 32-character lowercase
+/// hexadecimal non-zero app session ID minted by `wprsd`.
+pub fn is_valid_app_session_id(session_id: &str) -> bool {
+    session_id.len() == 32
+        && session_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && parse_id_128_hex(session_id).is_some_and(|id| id != [0u8; 16])
+}
+
+/// Formats an unambiguous host session key `"app:<session_id>:<name>"` for an
+/// app-managed toplevel.
+///
+/// Unambiguous even when `name` contains `:` because `session_id` is always 32
+/// lowercase hexadecimal characters with no `:`.
+pub fn format_app_session_key(session_id: &str, name: &str) -> String {
+    format!("{APP_SESSION_KEY_PREFIX}{session_id}:{name}")
+}
+
+/// Returns whether `key` belongs to `wprsd`'s `"app:"` toplevel key namespace.
+pub fn is_app_session_key(key: &str) -> bool {
+    key.starts_with(APP_SESSION_KEY_PREFIX)
+}
+
+/// Returns whether `name` is non-empty, contains no NUL bytes, and produces an
+/// `"app:<session_id>:<name>"` key within [`MAX_SESSION_STRING_LEN`].
+pub fn is_valid_app_toplevel_name(session_id: &str, name: &str) -> bool {
+    let prefix_len = APP_SESSION_KEY_PREFIX
+        .len()
+        .saturating_add(session_id.len())
+        .saturating_add(1);
+    !name.is_empty()
+        && !name.contains('\0')
+        && prefix_len.saturating_add(name.len()) <= MAX_SESSION_STRING_LEN
+}
+
+/// Returns the current Unix epoch timestamp in seconds (`0` if system clock
+/// predates `UNIX_EPOCH`).
+pub(crate) fn unix_epoch_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 /// Resolves the `wprs` XDG state directory from explicit `XDG_STATE_HOME` and
 /// home-directory inputs.

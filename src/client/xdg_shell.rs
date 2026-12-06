@@ -62,6 +62,8 @@ use crate::serialization::xdg_shell::DecorationMode;
 use crate::serialization::xdg_shell::DialogHint;
 use crate::serialization::xdg_shell::FullscreenState;
 use crate::serialization::xdg_shell::ToplevelConfigure;
+use crate::serialization::xdg_shell::ToplevelSessionBinding;
+use crate::serialization::xdg_shell::ToplevelSessionMode;
 use crate::serialization::xdg_shell::XdgPositioner;
 use crate::serialization::xdg_shell::normalize_toplevel_tag_string;
 
@@ -250,6 +252,7 @@ pub struct RemoteXdgToplevel {
     host_dialog: Option<HostXdgDialog>,
     pub local_window: Window,
     pub(crate) session_restored: bool,
+    pub(crate) pending_session_restored: bool,
     // TODO: add configured field to Window, have it be set before dispatching
     // first configure;
     pub configured: bool,
@@ -328,25 +331,50 @@ impl RemoteXdgToplevel {
         let local_window =
             xdg_shell_state.create_window(local_surface, WindowDecorations::ServerDefault, qh);
 
-        let (host_toplevel_session, registered_session_key) =
-            match (host_session, server_instance_id) {
-                (Some(session), Some(inst_id)) => {
-                    let key = format_surface_session_key(inst_id, surface_id);
-                    match session.restore_toplevel(
-                        local_window.xdg_toplevel(),
-                        key.clone(),
-                        HostXdgToplevelSessionData {
-                            client_id,
-                            surface_id,
-                        },
-                        qh,
-                    ) {
-                        Some(toplevel_session) => (Some(toplevel_session), Some(key)),
+        let udata = HostXdgToplevelSessionData {
+            client_id,
+            surface_id,
+        };
+        let (host_toplevel_session, registered_session_key) = match host_session {
+            Some(session) => match &toplevel_state.session_binding {
+                Some(ToplevelSessionBinding { key, mode }) => {
+                    let ts = match mode {
+                        ToplevelSessionMode::Restore => session.restore_toplevel(
+                            local_window.xdg_toplevel(),
+                            key.clone(),
+                            udata,
+                            qh,
+                        ),
+                        ToplevelSessionMode::Add => session.add_toplevel(
+                            local_window.xdg_toplevel(),
+                            key.clone(),
+                            udata,
+                            qh,
+                        ),
+                    };
+                    match ts {
+                        Some(toplevel_session) => (Some(toplevel_session), Some(key.clone())),
                         None => (None, None),
                     }
                 },
-                _ => (None, None),
-            };
+                None => match server_instance_id {
+                    Some(inst_id) => {
+                        let key = format_surface_session_key(inst_id, surface_id);
+                        match session.restore_toplevel(
+                            local_window.xdg_toplevel(),
+                            key.clone(),
+                            udata,
+                            qh,
+                        ) {
+                            Some(toplevel_session) => (Some(toplevel_session), Some(key)),
+                            None => (None, None),
+                        }
+                    },
+                    None => (None, None),
+                },
+            },
+            None => (None, None),
+        };
 
         if let Some(parent_window) = parent_window {
             local_window.set_parent(Some(parent_window));
@@ -376,6 +404,7 @@ impl RemoteXdgToplevel {
             host_dialog: None,
             local_window,
             session_restored: false,
+            pending_session_restored: false,
             configured: false,
             reconnecting: false,
             last_host_configure: None,
@@ -409,6 +438,14 @@ impl RemoteXdgToplevel {
 
     pub(crate) fn host_toplevel_session(&self) -> Option<&HostXdgToplevelSession> {
         self.host_toplevel_session.as_ref()
+    }
+
+    pub(crate) fn host_toplevel_session_mut(&mut self) -> Option<&mut HostXdgToplevelSession> {
+        self.host_toplevel_session.as_mut()
+    }
+
+    pub(crate) fn set_host_toplevel_session(&mut self, session: HostXdgToplevelSession) {
+        self.host_toplevel_session = Some(session);
     }
 
     pub(crate) fn clear_host_toplevel_session(&mut self) -> Option<String> {

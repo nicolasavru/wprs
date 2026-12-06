@@ -172,6 +172,7 @@ use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::normalize_alpha_multiplier;
 use crate::serialization::wayland::normalize_blur_region;
+use crate::serialization::xdg_shell::ToplevelSessionBinding;
 use crate::sharding_compression::ShardingDecompressor;
 use crate::sharding_compression::default_worker_count;
 use crate::time::BootTime;
@@ -269,6 +270,8 @@ use xdg_session::HostXdgSession;
 use xdg_session::HostXdgSessionManager;
 use xdg_session::HostXdgToplevelSession;
 use xdg_session::HostXdgToplevelSessionData;
+use xdg_session::format_surface_session_key;
+use xdg_session::is_app_session_key;
 use xdg_session::is_surface_session_key;
 use xdg_session::is_valid_session_string;
 use xdg_session::normalize_desktop_env;
@@ -1760,6 +1763,7 @@ pub struct WprsClientState {
     state_dir: Option<PathBuf>,
     desktop_env: String,
     host_session_store: HostSessionStore,
+    pending_authoritative_app_keys: Option<HashSet<String>>,
     current_remote_host_id: Option<[u8; 16]>,
     host_session_replaced_count: u64,
     pub(crate) current_server_instance_id: Option<[u8; 16]>,
@@ -1851,6 +1855,7 @@ impl WprsClientState {
             state_dir: options.state_dir,
             desktop_env,
             host_session_store,
+            pending_authoritative_app_keys: None,
             current_remote_host_id: None,
             host_session_replaced_count: 0,
             current_server_instance_id: None,
@@ -3817,10 +3822,12 @@ impl WprsClientState {
         }
         let key = session.key().clone();
         let active_surf_keys = session.active_surface_keys();
+        let active_app_keys = session.active_app_keys();
         self.host_session_store.record_created(
             key,
             session_id,
             active_surf_keys,
+            active_app_keys,
             unix_epoch_secs_now(),
         );
         self.save_host_session_store();
@@ -3844,10 +3851,12 @@ impl WprsClientState {
         };
         let key = session.key().clone();
         let active_surf_keys = session.active_surface_keys();
+        let active_app_keys = session.active_app_keys();
         self.host_session_store.record_restored(
             &key,
             &session_id,
             &active_surf_keys,
+            &active_app_keys,
             unix_epoch_secs_now(),
         );
         self.save_host_session_store();
@@ -3886,10 +3895,52 @@ impl WprsClientState {
             .is_some_and(|session| session.proxy() == proxy)
         {
             toplevel.session_restored = true;
+            toplevel.pending_session_restored = true;
         }
     }
 
-    pub(crate) fn record_host_session_surface_key(&mut self, surf_key: String) {
+    /// Destroys (`xdg_toplevel_session_v1.destroy`, never `remove_toplevel`)
+    /// any existing live toplevel's handle holding `app_key` (except
+    /// `skip_target`), so a cross-client session takeover (`replaced`) can
+    /// immediately claim `app_key` on the new window without `name_in_use`.
+    pub(crate) fn release_active_app_session_holder(
+        &mut self,
+        app_key: &str,
+        skip_target: Option<(ClientId, WlSurfaceId)>,
+    ) {
+        if !is_app_session_key(app_key)
+            || !self
+                .host_session
+                .as_ref()
+                .is_some_and(|session| session.is_active_name(app_key))
+        {
+            return;
+        }
+        for (&cid, client) in &mut self.remote_display.clients {
+            for (&sid, surface) in &mut client.surfaces {
+                if skip_target == Some((cid, sid)) {
+                    continue;
+                }
+                if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
+                    && toplevel
+                        .host_toplevel_session()
+                        .is_some_and(|ts| ts.name() == app_key)
+                {
+                    let _ = toplevel.clear_host_toplevel_session();
+                }
+            }
+        }
+        if let Some(session) = self.host_session.as_mut() {
+            session.release_active_name(app_key);
+        }
+    }
+
+    pub(crate) fn record_host_session_key(&mut self, session_key: String) {
+        if is_app_session_key(&session_key)
+            && let Some(pending) = self.pending_authoritative_app_keys.as_mut()
+        {
+            pending.insert(session_key.clone());
+        }
         let Some(key) = self
             .host_session
             .as_ref()
@@ -3897,15 +3948,29 @@ impl WprsClientState {
         else {
             return;
         };
-        if self
-            .host_session_store
-            .insert_tracked_surface_key(&key, surf_key, unix_epoch_secs_now())
-        {
+        let now = unix_epoch_secs_now();
+        let modified = if is_surface_session_key(&session_key) {
+            self.host_session_store
+                .insert_tracked_surface_key(&key, session_key, now)
+        } else if is_app_session_key(&session_key) {
+            self.host_session_store
+                .insert_tracked_app_key(&key, session_key, now)
+        } else {
+            false
+        };
+        if modified {
             self.save_host_session_store();
         }
     }
 
-    pub(crate) fn remove_host_session_toplevel_keys(&mut self, names: &[String]) {
+    /// Updates `host_session` and `host_session_store` when one or more remote
+    /// toplevels close or disconnect.
+    ///
+    /// Purges `"surf:..."` keys immediately via `remove_toplevel`, while ONLY
+    /// releasing `"app:..."` keys from `active_names` (`wprsd` is authoritative
+    /// for removing `"app:..."` entries via `RemoveAppSessionKeys` and
+    /// `ActiveAppSessionKeys`).
+    pub(crate) fn on_remote_toplevel_session_detached(&mut self, names: &[String]) {
         if names.is_empty() {
             return;
         }
@@ -3915,12 +3980,16 @@ impl WprsClientState {
         let key = session.key().clone();
         let mut store_modified = false;
         for name in names {
-            session.remove_toplevel(name);
-            if self
-                .host_session_store
-                .remove_tracked_surface_key(&key, name)
-            {
-                store_modified = true;
+            if is_surface_session_key(name) {
+                session.remove_toplevel(name);
+                if self
+                    .host_session_store
+                    .remove_tracked_surface_key(&key, name)
+                {
+                    store_modified = true;
+                }
+            } else {
+                session.release_active_name(name);
             }
         }
         if store_modified {
@@ -3929,7 +3998,167 @@ impl WprsClientState {
         let _ = self.conn.flush();
     }
 
+    pub(crate) fn apply_toplevel_session_binding(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+        binding: Option<ToplevelSessionBinding>,
+    ) {
+        if let Some(binding) = &binding {
+            if !is_valid_session_string(&binding.key) {
+                warn!(key = %binding.key, "Ignoring invalid toplevel session binding key.");
+                return;
+            }
+            self.release_active_app_session_holder(&binding.key, Some((client_id, surface_id)));
+        }
+        let Some(session) = self.host_session.as_mut() else {
+            return;
+        };
+        let host_key = session.key().clone();
+        let Some(toplevel) = self
+            .remote_display
+            .clients
+            .get_mut(&client_id)
+            .and_then(|client| client.surfaces.get_mut(&surface_id))
+            .and_then(|surface| surface.role.as_mut())
+            .and_then(Role::as_xdg_toplevel_mut)
+        else {
+            return;
+        };
+        let now = unix_epoch_secs_now();
+        let mut store_modified = false;
+        match binding {
+            Some(ToplevelSessionBinding { key: new_key, .. }) => {
+                if let Some(ts) = toplevel.host_toplevel_session_mut() {
+                    if let Some(old_name) = session.rename_toplevel(ts, new_key.clone()) {
+                        if is_surface_session_key(&old_name) {
+                            store_modified |= self
+                                .host_session_store
+                                .remove_tracked_surface_key(&host_key, &old_name);
+                        } else if is_app_session_key(&old_name) {
+                            store_modified |= self
+                                .host_session_store
+                                .remove_tracked_app_key(&host_key, &old_name);
+                            if let Some(pending) = self.pending_authoritative_app_keys.as_mut() {
+                                pending.remove(&old_name);
+                            }
+                        }
+                        if is_app_session_key(&new_key) {
+                            if let Some(pending) = self.pending_authoritative_app_keys.as_mut() {
+                                pending.insert(new_key.clone());
+                            }
+                            store_modified |= self
+                                .host_session_store
+                                .insert_tracked_app_key(&host_key, new_key, now);
+                        }
+                    }
+                } else if let Some(ts) = session.add_toplevel(
+                    toplevel.local_window.xdg_toplevel(),
+                    new_key.clone(),
+                    HostXdgToplevelSessionData {
+                        client_id,
+                        surface_id,
+                    },
+                    &self.qh,
+                ) {
+                    toplevel.set_host_toplevel_session(ts);
+                    if is_app_session_key(&new_key) {
+                        if let Some(pending) = self.pending_authoritative_app_keys.as_mut() {
+                            pending.insert(new_key.clone());
+                        }
+                        store_modified |= self
+                            .host_session_store
+                            .insert_tracked_app_key(&host_key, new_key, now);
+                    }
+                }
+            },
+            None => {
+                if toplevel
+                    .host_toplevel_session()
+                    .is_some_and(|ts| is_surface_session_key(ts.name()))
+                {
+                    return;
+                }
+                // Detach the `"app:..."` handle via `destroy()` (never
+                // `remove_toplevel`) so `xdg_session_v1.destroy()` / `replaced`
+                // preserve the saved host placement while stopping further
+                // updates; explicit deletions always arrive via
+                // `RemoveAppSessionKeys` or `ActiveAppSessionKeys`.
+                if let Some(old_name) = toplevel.clear_host_toplevel_session() {
+                    session.release_active_name(&old_name);
+                }
+                if let Some(inst_id) = self.current_server_instance_id {
+                    let surf_key = format_surface_session_key(inst_id, surface_id);
+                    if let Some(ts) = session.add_toplevel(
+                        toplevel.local_window.xdg_toplevel(),
+                        surf_key.clone(),
+                        HostXdgToplevelSessionData {
+                            client_id,
+                            surface_id,
+                        },
+                        &self.qh,
+                    ) {
+                        toplevel.set_host_toplevel_session(ts);
+                        store_modified |= self
+                            .host_session_store
+                            .insert_tracked_surface_key(&host_key, surf_key, now);
+                    }
+                }
+            },
+        }
+        if store_modified {
+            self.save_host_session_store();
+        }
+        let _ = self.conn.flush();
+    }
+
+    pub(crate) fn handle_remove_app_session_keys(&mut self, keys: Vec<String>) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut store_modified = false;
+        for key in keys {
+            if !is_app_session_key(&key) || !is_valid_session_string(&key) {
+                continue;
+            }
+            if let Some(pending) = self.pending_authoritative_app_keys.as_mut() {
+                pending.remove(&key);
+            }
+            for client in self.remote_display.clients.values_mut() {
+                for surface in client.surfaces.values_mut() {
+                    if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
+                        && toplevel
+                            .host_toplevel_session()
+                            .is_some_and(|ts| ts.name() == key)
+                    {
+                        let _ = toplevel.clear_host_toplevel_session();
+                    }
+                }
+            }
+            if let Some(session) = self.host_session.as_mut() {
+                let host_key = session.key().clone();
+                session.remove_toplevel(&key);
+                store_modified |= self
+                    .host_session_store
+                    .remove_tracked_app_key(&host_key, &key);
+            }
+        }
+        if store_modified {
+            self.save_host_session_store();
+        }
+        let _ = self.conn.flush();
+    }
+
+    pub(crate) fn handle_active_app_session_keys(&mut self, keys: Vec<String>) {
+        let authoritative = keys
+            .into_iter()
+            .filter(|k| is_app_session_key(k) && is_valid_session_string(k))
+            .collect();
+        self.pending_authoritative_app_keys = Some(authoritative);
+    }
+
     pub(crate) fn reconcile_host_session_after_initial_sync(&mut self) {
+        let auth_app_keys = self.pending_authoritative_app_keys.take();
         let Some(key) = self
             .host_session
             .as_ref()
@@ -3937,29 +4166,45 @@ impl WprsClientState {
         else {
             return;
         };
-        let live_surf_keys: HashSet<String> = self
-            .remote_display
-            .clients
-            .values()
-            .flat_map(|client| client.surfaces.values())
-            .filter_map(|surface| match &surface.role {
-                Some(Role::XdgToplevel(toplevel)) => toplevel
-                    .host_toplevel_session()
-                    .map(HostXdgToplevelSession::name)
-                    .filter(|name| is_surface_session_key(name))
-                    .map(str::to_owned),
-                _ => None,
-            })
-            .collect();
-        let (stale, modified) = self.host_session_store.reconcile_surface_keys(
-            &key,
-            &live_surf_keys,
-            unix_epoch_secs_now(),
-        );
-        if !stale.is_empty()
+        let mut live_surf_keys = HashSet::new();
+        let mut live_app_keys = HashSet::new();
+        for client in self.remote_display.clients.values() {
+            for surface in client.surfaces.values() {
+                if let Some(Role::XdgToplevel(toplevel)) = &surface.role
+                    && let Some(ts) = toplevel.host_toplevel_session()
+                {
+                    let name = ts.name();
+                    if is_surface_session_key(name) {
+                        live_surf_keys.insert(name.to_owned());
+                    } else if is_app_session_key(name) {
+                        live_app_keys.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        let now = unix_epoch_secs_now();
+        let (stale_surf, mut modified) =
+            self.host_session_store
+                .reconcile_surface_keys(&key, &live_surf_keys, now);
+        let stale_app = if let Some(auth_app_keys) = auth_app_keys {
+            let (stale, app_mod) = self.host_session_store.reconcile_app_keys(
+                &key,
+                &auth_app_keys,
+                &live_app_keys,
+                now,
+            );
+            modified |= app_mod;
+            stale
+        } else {
+            Vec::new()
+        };
+        if (!stale_surf.is_empty() || !stale_app.is_empty())
             && let Some(session) = self.host_session.as_mut()
         {
-            for name in &stale {
+            for name in &stale_surf {
+                session.remove_toplevel(name);
+            }
+            for name in &stale_app {
                 session.remove_toplevel(name);
             }
         }
@@ -4156,6 +4401,7 @@ impl WprsClientState {
             .or(self.preserved_server_instance_id);
         self.current_server_instance_id = None;
         self.current_remote_host_id = None;
+        self.pending_authoritative_app_keys = None;
         let preserve_windows =
             should_preserve_windows_on_disconnect(auto_reconnect, &reason, preserve_instance_id);
 

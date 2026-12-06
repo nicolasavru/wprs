@@ -174,6 +174,15 @@ pub enum Request {
     Tablet(tablet::TabletRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
+    /// Immediate deletion of one or more `"app:<session_id>:<name>"` keys from
+    /// `wprsc`'s host `xdg_session_v1` (explicit app removal, `xx` explicit
+    /// toplevel destroy, or TTL/LRU eviction).
+    RemoveAppSessionKeys(Vec<String>),
+    /// Authoritative sorted snapshot of all persisted `"app:<session_id>:<name>"`
+    /// keys currently retained by `wprsd`, emitted strictly prior to
+    /// [`Request::InitialSyncComplete`] so `wprsc` reconciles stale `"app:..."`
+    /// entries on reconnect.
+    ActiveAppSessionKeys(Vec<String>),
     /// Non-coalescing FIFO boundary emitted by `wprsd` once every surface tree
     /// from the initial post-connect sync has committed on the wire.
     InitialSyncComplete,
@@ -307,6 +316,8 @@ impl Serializable for Request {
             | Self::Tablet(_)
             | Self::ClientDisconnected(_)
             | Self::Capabilities(_)
+            | Self::RemoveAppSessionKeys(_)
+            | Self::ActiveAppSessionKeys(_)
             | Self::InitialSyncComplete => OutboundPriority::Normal,
         }
     }

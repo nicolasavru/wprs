@@ -437,6 +437,12 @@ impl WprsServerState {
             Some(BufferAssignment::Removed) | None => {},
         }
 
+        if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state_to_send.role {
+            toplevel_state.session_binding = self
+                .session_management_state
+                .binding_for_wire(surface, true);
+        }
+
         let client = surface_state_to_send.client;
         self.serializer
             .writer()
@@ -616,6 +622,11 @@ impl WprsServerState {
             surface_state_to_send.damage = damage_to_send;
             if let Some(Role::XdgToplevel(toplevel_state)) = &mut surface_state_to_send.role {
                 toplevel_state.icon = tracked.pending_icon_update(was_committed, icon_dirty);
+                if !was_committed {
+                    toplevel_state.session_binding = self
+                        .session_management_state
+                        .binding_for_wire(surface_id, true);
+                }
             }
 
             let client = surface_state_to_send.client;
@@ -2106,10 +2117,10 @@ impl WprsServerState {
     }
 
     #[instrument(skip_all, level = "debug")]
-    fn handle_toplevel_configure(&self, configure: &ToplevelConfigure) -> Result<()> {
-        let surfaces = self.xdg_shell_state.toplevel_surfaces();
-        // TODO: we can replace this with a hashmap lookup now
-        surfaces
+    fn handle_toplevel_configure(&mut self, configure: &ToplevelConfigure) -> Result<()> {
+        let surface = self
+            .xdg_shell_state
+            .toplevel_surfaces()
             .iter()
             .find(|surface| {
                 let surface_id = WlSurfaceId::new(surface.wl_surface());
@@ -2119,45 +2130,47 @@ impl WprsServerState {
                 );
                 surface_id == configure.surface_id
             })
-            .map(|surface| {
-                let surface_id = WlSurfaceId::new(surface.wl_surface());
-                debug!("matched surface {surface_id:?}");
-                let size = Some(
-                    (
-                        configure.new_size.w.map_or(0i32, |w| u32::from(w) as i32),
-                        configure.new_size.h.map_or(0i32, |h| u32::from(h) as i32),
-                    )
-                        .into(),
-                );
-                let states: ToplevelStateSet = configure.state.into();
-                let fullscreen_output = if states.contains(xdg_toplevel::State::Fullscreen) {
-                    let requested_output_id =
-                        compositor::with_states(surface.wl_surface(), |surface_data| {
-                            surface_data
-                                .data_map
-                                .get::<LockedSurfaceState>()
-                                .and_then(|locked| match &locked.0.lock().unwrap().state.role {
-                                    Some(Role::XdgToplevel(tl)) => match tl.fullscreen {
-                                        Some(FullscreenState::Set(output_id)) => output_id,
-                                        _ => None,
-                                    },
+            .cloned();
+        if let Some(surface) = surface {
+            let surface_id = WlSurfaceId::new(surface.wl_surface());
+            debug!("matched surface {surface_id:?}");
+            let size = Some(
+                (
+                    configure.new_size.w.map_or(0i32, |w| u32::from(w) as i32),
+                    configure.new_size.h.map_or(0i32, |h| u32::from(h) as i32),
+                )
+                    .into(),
+            );
+            let states: ToplevelStateSet = configure.state.into();
+            let fullscreen_output = if states.contains(xdg_toplevel::State::Fullscreen) {
+                let requested_output_id =
+                    compositor::with_states(surface.wl_surface(), |surface_data| {
+                        surface_data
+                            .data_map
+                            .get::<LockedSurfaceState>()
+                            .and_then(|locked| match &locked.0.lock().unwrap().state.role {
+                                Some(Role::XdgToplevel(tl)) => match tl.fullscreen {
+                                    Some(FullscreenState::Set(output_id)) => output_id,
                                     _ => None,
-                                })
-                        });
-                    requested_output_id
-                        .and_then(|id| self.client_wl_output_for_id(surface.wl_surface(), id))
-                } else {
-                    None
-                };
-                surface.with_pending_state(|ref mut state| {
-                    state.size = size;
-                    state.states = states;
-                    state.fullscreen_output = fullscreen_output;
-                    state.decoration_mode = Some(configure.decoration_mode.into());
-                });
-                surface.send_configure();
-                debug!("sent configure to surface {surface:?}");
+                                },
+                                _ => None,
+                            })
+                    });
+                requested_output_id
+                    .and_then(|id| self.client_wl_output_for_id(surface.wl_surface(), id))
+            } else {
+                None
+            };
+            surface.with_pending_state(|ref mut state| {
+                state.size = size;
+                state.states = states;
+                state.fullscreen_output = fullscreen_output;
+                state.decoration_mode = Some(configure.decoration_mode.into());
             });
+            self.emit_toplevel_restored_if_pending(surface_id, configure.session_restored);
+            surface.send_configure();
+            debug!("sent configure to surface {surface:?}");
+        }
 
         Ok(())
     }
@@ -2511,6 +2524,9 @@ impl WprsServerState {
         self.resync_idle_inhibitors();
         self.resync_idle_notifications();
         self.resync_keyboard_shortcuts_inhibitors();
+        let _ = self
+            .session_management_state
+            .prune_stale_inactive_sessions();
         self.session_mut().finish_initial_sync_building();
         self.maybe_emit_initial_sync_complete();
 

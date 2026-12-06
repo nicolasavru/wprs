@@ -183,6 +183,18 @@ use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1;
 use smithay_client_toolkit::reexports::protocols::xwayland::keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1;
 use smithay_client_toolkit::reexports::protocols::xwayland::keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1;
+use wayland_protocols_experimental::session_management::v1::client::xx_session_manager_v1;
+use wayland_protocols_experimental::session_management::v1::client::xx_session_manager_v1::XxSessionManagerV1;
+use wayland_protocols_experimental::session_management::v1::client::xx_session_v1;
+use wayland_protocols_experimental::session_management::v1::client::xx_session_v1::XxSessionV1;
+use wayland_protocols_experimental::session_management::v1::client::xx_toplevel_session_v1;
+use wayland_protocols_experimental::session_management::v1::client::xx_toplevel_session_v1::XxToplevelSessionV1;
+use wprs::xdg_session_protocol::client::xdg_session_manager_v1;
+use wprs::xdg_session_protocol::client::xdg_session_manager_v1::XdgSessionManagerV1;
+use wprs::xdg_session_protocol::client::xdg_session_v1;
+use wprs::xdg_session_protocol::client::xdg_session_v1::XdgSessionV1;
+use wprs::xdg_session_protocol::client::xdg_toplevel_session_v1;
+use wprs::xdg_session_protocol::client::xdg_toplevel_session_v1::XdgToplevelSessionV1;
 
 use crate::pipe_io::AsyncPipeReader;
 use crate::pipe_io::AsyncPipeWriter;
@@ -196,6 +208,31 @@ pub enum AppRegistryEvent {
     },
     GlobalRemove {
         name: u32,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AppSessionEvent {
+    Created(String),
+    Restored,
+    Replaced,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AppSessionConfigureTrace {
+    XdgToplevelSessionRestored(ObjectId),
+    XxToplevelSessionRestored {
+        session_id: ObjectId,
+        toplevel_id: ObjectId,
+    },
+    XdgToplevelConfigure {
+        xdg_surface_id: ObjectId,
+        width: i32,
+        height: i32,
+    },
+    XdgSurfaceConfigure {
+        xdg_surface_id: ObjectId,
+        serial: u32,
     },
 }
 
@@ -627,6 +664,15 @@ pub struct AppClientState {
     toplevel_tag_manager: Option<XdgToplevelTagManagerV1>,
     xdg_dialog_global: Option<(u32, u32)>,
     xdg_wm_dialog: Option<XdgWmDialogV1>,
+    xdg_session_manager_global: Option<(u32, u32)>,
+    xdg_session_manager: Option<XdgSessionManagerV1>,
+    xx_session_manager_global: Option<(u32, u32)>,
+    xx_session_manager: Option<XxSessionManagerV1>,
+    pub xdg_session_events: Vec<(ObjectId, AppSessionEvent)>,
+    pub xx_session_events: Vec<(ObjectId, AppSessionEvent)>,
+    pub xdg_toplevel_restored: Vec<ObjectId>,
+    pub xx_toplevel_restored: Vec<(ObjectId, ObjectId)>,
+    pub session_and_configure_trace: Vec<AppSessionConfigureTrace>,
     xdg_toplevel_drag_global: Option<(u32, u32)>,
     xdg_toplevel_drag_manager: Option<XdgToplevelDragManagerV1>,
     pub data_source_drop_performed: Vec<ObjectId>,
@@ -941,6 +987,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 "xdg_wm_dialog_v1" => {
                     state.xdg_dialog_global = Some((name, version));
                     state.xdg_wm_dialog = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "xdg_session_manager_v1" => {
+                    state.xdg_session_manager_global = Some((name, version));
+                    state.xdg_session_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "xx_session_manager_v1" => {
+                    state.xx_session_manager_global = Some((name, version));
+                    state.xx_session_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "xdg_toplevel_drag_manager_v1" => {
                     state.xdg_toplevel_drag_global = Some((name, version));
@@ -2530,6 +2584,12 @@ impl Dispatch<XdgSurface, ()> for AppClientState {
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             let id = xdg_surface.id();
+            state
+                .session_and_configure_trace
+                .push(AppSessionConfigureTrace::XdgSurfaceConfigure {
+                    xdg_surface_id: id.clone(),
+                    serial,
+                });
             if let Some(pending) = state.pending_toplevel_configures.remove(&id) {
                 state.toplevel_configures.push(AppToplevelConfigure {
                     xdg_surface_id: id,
@@ -2569,6 +2629,13 @@ impl Dispatch<XdgToplevel, ObjectId> for AppClientState {
                 height,
                 states,
             } => {
+                state.session_and_configure_trace.push(
+                    AppSessionConfigureTrace::XdgToplevelConfigure {
+                        xdg_surface_id: xdg_surface_id.clone(),
+                        width,
+                        height,
+                    },
+                );
                 let parsed_states = states
                     .as_chunks::<4>()
                     .0
@@ -2602,6 +2669,107 @@ impl Dispatch<ZxdgDecorationManagerV1, ()> for AppClientState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<XdgSessionManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgSessionManagerV1,
+        _event: xdg_session_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgSessionV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &XdgSessionV1,
+        event: xdg_session_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let ev = match event {
+            xdg_session_v1::Event::Created { session_id } => AppSessionEvent::Created(session_id),
+            xdg_session_v1::Event::Restored => AppSessionEvent::Restored,
+            xdg_session_v1::Event::Replaced => AppSessionEvent::Replaced,
+            _ => return,
+        };
+        state.xdg_session_events.push((proxy.id(), ev));
+    }
+}
+
+impl Dispatch<XdgToplevelSessionV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &XdgToplevelSessionV1,
+        event: xdg_toplevel_session_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, xdg_toplevel_session_v1::Event::Restored) {
+            state.xdg_toplevel_restored.push(proxy.id());
+            state.session_and_configure_trace.push(
+                AppSessionConfigureTrace::XdgToplevelSessionRestored(proxy.id()),
+            );
+        }
+    }
+}
+
+impl Dispatch<XxSessionManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XxSessionManagerV1,
+        _event: xx_session_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XxSessionV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &XxSessionV1,
+        event: xx_session_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let ev = match event {
+            xx_session_v1::Event::Created { id } => AppSessionEvent::Created(id),
+            xx_session_v1::Event::Restored => AppSessionEvent::Restored,
+            xx_session_v1::Event::Replaced => AppSessionEvent::Replaced,
+            _ => return,
+        };
+        state.xx_session_events.push((proxy.id(), ev));
+    }
+}
+
+impl Dispatch<XxToplevelSessionV1, ()> for AppClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &XxToplevelSessionV1,
+        event: xx_toplevel_session_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xx_toplevel_session_v1::Event::Restored { surface } = event {
+            state.xx_toplevel_restored.push((proxy.id(), surface.id()));
+            state.session_and_configure_trace.push(
+                AppSessionConfigureTrace::XxToplevelSessionRestored {
+                    session_id: proxy.id(),
+                    toplevel_id: surface.id(),
+                },
+            );
+        }
     }
 }
 
@@ -4211,6 +4379,142 @@ impl RemoteApp {
             pool,
             _file: file,
         }
+    }
+
+    pub fn create_toplevel_uncommitted(
+        &self,
+        title: &str,
+        app_id: &str,
+        decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
+    ) -> AppToplevel {
+        let compositor = self
+            .state
+            .compositor
+            .as_ref()
+            .expect("Remote app has not bound wl_compositor.");
+        let xdg_wm_base = self
+            .state
+            .xdg_wm_base
+            .as_ref()
+            .expect("Remote app has not bound xdg_wm_base.");
+        let surface = compositor.create_surface(&self.qh, ());
+        let xdg_surface = xdg_wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let xdg_id = xdg_surface.id();
+        let xdg_toplevel = xdg_surface.get_toplevel(&self.qh, xdg_id.clone());
+        xdg_toplevel.set_title(title.to_string());
+        xdg_toplevel.set_app_id(app_id.to_string());
+
+        let decoration = decoration_mode.map(|mode| {
+            let mgr = self
+                .state
+                .xdg_decoration_manager
+                .as_ref()
+                .expect("Remote app has not bound zxdg_decoration_manager_v1.");
+            let deco = mgr.get_toplevel_decoration(&xdg_toplevel, &self.qh, xdg_id);
+            deco.set_mode(mode);
+            deco
+        });
+
+        AppToplevel {
+            surface,
+            xdg_surface,
+            xdg_toplevel,
+            decoration,
+        }
+    }
+
+    pub fn xdg_session_manager_version(&self) -> Option<u32> {
+        self.state.xdg_session_manager_global.map(|(_, v)| v)
+    }
+
+    pub fn xx_session_manager_version(&self) -> Option<u32> {
+        self.state.xx_session_manager_global.map(|(_, v)| v)
+    }
+
+    pub fn xdg_get_session(
+        &self,
+        reason: xdg_session_manager_v1::Reason,
+        session_id: Option<&str>,
+    ) -> XdgSessionV1 {
+        let mgr = self
+            .state
+            .xdg_session_manager
+            .as_ref()
+            .expect("Remote app has not bound xdg_session_manager_v1.");
+        let session = mgr.get_session(reason, session_id.map(str::to_owned), &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush xdg_session_manager_v1.get_session.");
+        session
+    }
+
+    pub fn xdg_add_toplevel(
+        &self,
+        session: &XdgSessionV1,
+        toplevel: &AppToplevel,
+        name: &str,
+    ) -> XdgToplevelSessionV1 {
+        let ts = session.add_toplevel(&toplevel.xdg_toplevel, name.to_owned(), &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush xdg_session_v1.add_toplevel.");
+        ts
+    }
+
+    pub fn xdg_restore_toplevel(
+        &self,
+        session: &XdgSessionV1,
+        toplevel: &AppToplevel,
+        name: &str,
+    ) -> XdgToplevelSessionV1 {
+        let ts = session.restore_toplevel(&toplevel.xdg_toplevel, name.to_owned(), &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush xdg_session_v1.restore_toplevel.");
+        ts
+    }
+
+    pub fn xx_get_session(
+        &self,
+        reason: xx_session_manager_v1::Reason,
+        session_id: Option<&str>,
+    ) -> XxSessionV1 {
+        let mgr = self
+            .state
+            .xx_session_manager
+            .as_ref()
+            .expect("Remote app has not bound xx_session_manager_v1.");
+        let session = mgr.get_session(reason, session_id.map(str::to_owned), &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush xx_session_manager_v1.get_session.");
+        session
+    }
+
+    pub fn xx_add_toplevel(
+        &self,
+        session: &XxSessionV1,
+        toplevel: &AppToplevel,
+        name: &str,
+    ) -> XxToplevelSessionV1 {
+        let ts = session.add_toplevel(&toplevel.xdg_toplevel, name.to_owned(), &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush xx_session_v1.add_toplevel.");
+        ts
+    }
+
+    pub fn xx_restore_toplevel(
+        &self,
+        session: &XxSessionV1,
+        toplevel: &AppToplevel,
+        name: &str,
+    ) -> XxToplevelSessionV1 {
+        let ts = session.restore_toplevel(&toplevel.xdg_toplevel, name.to_owned(), &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush xx_session_v1.restore_toplevel.");
+        ts
     }
 
     pub fn create_toplevel(

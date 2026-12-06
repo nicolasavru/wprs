@@ -144,6 +144,11 @@ impl WprsClientState {
             return Ok(());
         }
 
+        if let ToplevelRequestPayload::SetSessionBinding(binding) = request.payload {
+            self.apply_toplevel_session_binding(request.client, request.surface, binding);
+            return Ok(());
+        }
+
         let primary_seat = matches!(
             request.payload,
             ToplevelRequestPayload::ShowWindowMenu { .. }
@@ -164,7 +169,9 @@ impl WprsClientState {
 
         if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
             match request.payload {
-                ToplevelRequestPayload::Destroyed | ToplevelRequestPayload::SetParent(_) => {
+                ToplevelRequestPayload::Destroyed
+                | ToplevelRequestPayload::SetParent(_)
+                | ToplevelRequestPayload::SetSessionBinding(_) => {
                     unreachable!()
                 },
                 ToplevelRequestPayload::SetMaximized => {
