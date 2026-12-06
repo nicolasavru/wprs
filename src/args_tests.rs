@@ -498,6 +498,24 @@ fn test_force_and_allow_force_disconnect_cli_parsing() {
             .run_inner(&["--force-disconnect", "--no-force-disconnect"][..])
             .is_err()
     );
+
+    let reconnect_opts = auto_reconnect().to_options();
+    assert_eq!(reconnect_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        reconnect_opts
+            .run_inner(&["--no-auto-reconnect"][..])
+            .unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        reconnect_opts.run_inner(&["--auto-reconnect"][..]).unwrap(),
+        Some(true)
+    );
+    assert!(
+        reconnect_opts
+            .run_inner(&["--auto-reconnect", "--no-auto-reconnect"][..])
+            .is_err()
+    );
 }
 
 #[test]

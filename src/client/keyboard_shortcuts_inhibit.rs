@@ -246,6 +246,13 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
         deactivated
     }
 
+    /// Drops every materialized host proxy in deterministic `(client, surface)`
+    /// order and forgets all desired surfaces (used on transport disconnect).
+    pub(crate) fn clear(&mut self) {
+        let _ = self.clear_all_proxies();
+        self.surfaces.clear();
+    }
+
     /// Drops every materialized host proxy belonging to removed `seat` in
     /// deterministic `(client, surface)` order, returning surfaces that
     /// transitioned from active to inactive.

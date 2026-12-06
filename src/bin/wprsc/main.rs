@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::fs;
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
@@ -23,8 +24,6 @@ use serde_derive::Deserialize;
 use serde_derive::Serialize;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::calloop::channel::Event;
-use smithay::reexports::calloop::timer::TimeoutAction;
-use smithay::reexports::calloop::timer::Timer;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::ConnectError;
 use smithay_client_toolkit::reexports::client::Connection;
@@ -39,10 +38,10 @@ use wprs::args::SerializableLevel;
 use wprs::args::TileCacheL1MiB;
 use wprs::args::TileCacheL2MiB;
 use wprs::client::ClientOptions;
-use wprs::client::HeartbeatTickAction;
+use wprs::client::ReconnectConfig;
 use wprs::client::SessionLockMonitor;
 use wprs::client::WprsClientState;
-use wprs::constants;
+use wprs::client::should_retry_disconnect;
 use wprs::control_server;
 use wprs::prelude::*;
 use wprs::serialization::ClientConnectOptions;
@@ -51,6 +50,7 @@ use wprs::serialization::DisconnectReason;
 use wprs::serialization::JpegSubsamp;
 use wprs::serialization::Serializer;
 use wprs::serialization::TileCacheConfig;
+use wprs::systemd::TerminationSignalSource;
 use wprs::utils;
 
 #[optional_struct]
@@ -77,6 +77,7 @@ pub struct WprscConfig {
     pub tile_cache_l1_mib: TileCacheL1MiB,
     pub tile_cache_l2_mib: TileCacheL2MiB,
     pub force: bool,
+    pub auto_reconnect: bool,
 }
 
 impl WprscConfig {
@@ -113,6 +114,7 @@ impl Default for WprscConfig {
             tile_cache_l1_mib: TileCacheL1MiB::default(),
             tile_cache_l2_mib: TileCacheL2MiB::default(),
             force: true,
+            auto_reconnect: true,
         }
     }
 }
@@ -140,6 +142,7 @@ impl OptionalWprscConfig {
         let tile_cache_l1_mib = args::tile_cache_l1_mib();
         let tile_cache_l2_mib = args::tile_cache_l2_mib();
         let force = args::force();
+        let auto_reconnect = args::auto_reconnect();
         bpaf::construct!(Self {
             print_default_config_and_exit,
             config_file,
@@ -156,6 +159,7 @@ impl OptionalWprscConfig {
             tile_cache_l1_mib,
             tile_cache_l2_mib,
             force,
+            auto_reconnect,
         })
     }
 }
@@ -174,6 +178,19 @@ impl OptionalConfig<WprscConfig> for OptionalWprscConfig {
     }
 }
 
+fn format_connect_error(socket: &Path, force: bool, reason: DisconnectReason) -> anyhow::Error {
+    match reason {
+        DisconnectReason::AlreadyConnected if !force => anyhow!(
+            "Another wprsc client is already connected to wprsd (omit --no-force to replace it)."
+        ),
+        DisconnectReason::AlreadyConnected => anyhow!(
+            "Another wprsc client is already connected to wprsd and wprsd disallows force-disconnect."
+        ),
+        DisconnectReason::VersionMismatch { .. } => anyhow!("{reason}"),
+        other => anyhow!("Serializer unable to connect to socket {socket:?}: {other}"),
+    }
+}
+
 fn main() -> Result<()> {
     let config = args::init_config::<WprscConfig, OptionalWprscConfig>();
     let compression_mode = config.resolved_compression_mode();
@@ -188,8 +205,10 @@ fn main() -> Result<()> {
     .location(loc!())?;
     utils::exit_on_thread_panic();
 
+    let termination_signals = TerminationSignalSource::install().location(loc!())?;
+
     let conn = Connection::connect_to_env().map_err(|e| match e {
-        // give a more helpful/actionable message, since people who aren't familiar with wayland will run into this
+        // Give a more helpful/actionable message, since people who aren't familiar with Wayland will run into this.
         ConnectError::NoCompositor => {
             anyhow!("{e}, make sure you're running wprs from a wayland desktop environment")
         },
@@ -199,26 +218,24 @@ fn main() -> Result<()> {
     let (globals, event_queue) = registry_queue_init(&conn)?;
 
     fs::create_dir_all(config.socket.parent().location(loc!())?).location(loc!())?;
-    let mut serializer = Serializer::new_client_with_options(
-        &config.socket,
-        ClientConnectOptions {
-            force: config.force,
-        },
-    )
-    .map_err(|reason| match reason {
-        DisconnectReason::AlreadyConnected if !config.force => anyhow!(
-            "Another wprsc client is already connected to wprsd (omit --no-force to replace it)."
-        ),
-        DisconnectReason::AlreadyConnected => anyhow!(
-            "Another wprsc client is already connected to wprsd and wprsd disallows force-disconnect."
-        ),
-        DisconnectReason::VersionMismatch { .. } => anyhow!("{reason}"),
-        other => anyhow!(
-            "Serializer unable to connect to socket {:?}: {other}",
-            config.socket
-        ),
-    })?;
-    let reader = serializer.reader().location(loc!())?;
+    let connect_options = ClientConnectOptions {
+        force: config.force,
+    };
+    let (serializer, initial_retry_reason) =
+        match Serializer::new_client_with_options(&config.socket, connect_options) {
+            Ok(serializer) => (serializer, None),
+            Err(reason) if should_retry_disconnect(config.auto_reconnect, &reason) => {
+                info!(
+                    socket = %config.socket.display(),
+                    %reason,
+                    "Waiting for wprsd; will connect automatically once available.",
+                );
+                (Serializer::new_disconnected_client(), Some(reason))
+            },
+            Err(reason) => {
+                return Err(format_connect_error(&config.socket, config.force, reason));
+            },
+        };
 
     let mut event_loop = EventLoop::try_new()?;
 
@@ -239,21 +256,39 @@ fn main() -> Result<()> {
     .location(loc!())?;
     let decode_results = state.take_decode_result_channel().location(loc!())?;
 
-    let reader_loop_signal = event_loop.get_signal();
+    let reconnect_config = ReconnectConfig::new(
+        config.socket.clone(),
+        connect_options,
+        config.auto_reconnect,
+    );
+    match initial_retry_reason {
+        None => state
+            .start_connected_transport(
+                reconnect_config,
+                Some(event_loop.get_signal()),
+                Instant::now(),
+            )
+            .location(loc!())?,
+        Some(reason) => state.start_reconnecting_transport(
+            reconnect_config,
+            Some(event_loop.get_signal()),
+            reason,
+            Instant::now(),
+        ),
+    }
 
+    let term_loop_signal = event_loop.get_signal();
     event_loop
         .handle()
         .insert_source(
-            reader,
-            move |event, _metadata, state: &mut WprsClientState| match event {
-                Event::Msg((_, msg)) => state.handle_request(msg),
-                Event::Closed => {
-                    state.on_transport_closed();
-                    reader_loop_signal.stop();
-                },
+            termination_signals,
+            move |signal, _metadata, state: &mut WprsClientState| {
+                info!(?signal, "Received termination signal; shutting down wprsc.");
+                state.stop_for_shutdown();
+                term_loop_signal.stop();
             },
         )
-        .unwrap();
+        .location(loc!())?;
 
     let decode_loop_signal = event_loop.get_signal();
     event_loop
@@ -263,27 +298,9 @@ fn main() -> Result<()> {
             move |event, _metadata, state: &mut WprsClientState| match event {
                 Event::Msg(result) => state.handle_decode_result(result),
                 Event::Closed => {
-                    error!("decode worker channel closed unexpectedly");
+                    error!("Decode worker channel closed unexpectedly.");
+                    state.stop_for_shutdown();
                     decode_loop_signal.stop();
-                },
-            },
-        )
-        .unwrap();
-
-    let heartbeat_loop_signal = event_loop.get_signal();
-    event_loop
-        .handle()
-        .insert_source(
-            Timer::from_duration(constants::HEARTBEAT_INTERVAL),
-            move |_deadline, _metadata, state: &mut WprsClientState| match state
-                .handle_heartbeat_tick(Instant::now())
-            {
-                HeartbeatTickAction::Continue => {
-                    TimeoutAction::ToDuration(constants::HEARTBEAT_INTERVAL)
-                },
-                HeartbeatTickAction::TimedOut => {
-                    heartbeat_loop_signal.stop();
-                    TimeoutAction::Drop
                 },
             },
         )
@@ -331,7 +348,7 @@ fn main() -> Result<()> {
             Ok(())
         },
         Some(DisconnectReason::LocalClose) | None => Ok(()),
-        Some(reason) => bail!("{reason}"),
+        Some(reason) => Err(format_connect_error(&config.socket, config.force, reason)),
     }
 }
 

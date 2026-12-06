@@ -440,6 +440,15 @@ impl<S> HostTextInputTracker<S> {
         None
     }
 
+    /// Clears all per-session remote text-input focus and active state on
+    /// transport disconnect while keeping the host `zwp_text_input_v3` proxy
+    /// and its monotonic `host_commit_serial` intact.
+    pub(crate) fn reset_for_disconnect(&mut self) -> bool {
+        self.host_entered_surface = None;
+        self.forwarded_enter = None;
+        self.disable_if_enabled()
+    }
+
     /// Tears down tracker state when the host proxy or seat is removed,
     /// returning a synthetic `Leave` if a surface was previously forwarded.
     pub(crate) fn on_proxy_removed(&mut self) -> Option<TextInputEvent> {
@@ -566,6 +575,12 @@ impl HostTextInput {
         is_surface_alive: impl FnOnce(ClientSurface) -> bool,
     ) -> Option<TextInputEvent> {
         self.tracker.on_session_unlocked(is_surface_alive)
+    }
+
+    pub(crate) fn reset_for_disconnect(&mut self) {
+        if self.tracker.reset_for_disconnect() {
+            self.send_disable_and_commit();
+        }
     }
 
     pub(crate) fn on_proxy_removed(&mut self) -> Option<TextInputEvent> {

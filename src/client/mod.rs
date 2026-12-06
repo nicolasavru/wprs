@@ -144,15 +144,19 @@ use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::DataSourceEvent;
 use crate::serialization::wayland::IdleNotifyEvent;
 use crate::serialization::wayland::IdleNotifyKey;
+use crate::serialization::wayland::KeyboardEvent;
 use crate::serialization::wayland::KeyboardShortcutsInhibitEvent;
 use crate::serialization::wayland::MAX_PENDING_ACTIVATION_TOKENS;
 use crate::serialization::wayland::MAX_TOPLEVEL_ICON_SIZES;
+use crate::serialization::wayland::OutputEvent;
 use crate::serialization::wayland::PointerConstraintEvent;
 use crate::serialization::wayland::PointerConstraintId;
 use crate::serialization::wayland::PointerConstraintKind;
 use crate::serialization::wayland::PointerGestureEvent;
 use crate::serialization::wayland::PointerRelativeMotionEvent;
+use crate::serialization::wayland::RawModifiers;
 use crate::serialization::wayland::Region;
+use crate::serialization::wayland::RepeatInfo;
 use crate::serialization::wayland::SelectionKind;
 use crate::serialization::wayland::SelectionMessage;
 use crate::serialization::wayland::SinglePixelBuffer;
@@ -179,6 +183,7 @@ mod keyboard_shortcuts_inhibit;
 mod pointer_constraints;
 mod pointer_gestures;
 mod pointer_warp;
+pub mod reconnect;
 mod relative_pointer;
 pub mod server_handlers;
 pub mod session_lock;
@@ -227,6 +232,10 @@ use pointer_gestures::HostPointerGestures;
 use pointer_gestures::HostPointerGesturesManager;
 use pointer_gestures::PointerGestureTracker;
 use pointer_warp::HostPointerWarpManager;
+use reconnect::ClientTransportDriver;
+pub use reconnect::ReconnectBackoff;
+pub use reconnect::ReconnectConfig;
+pub use reconnect::should_retry_disconnect;
 use relative_pointer::HostRelativePointer;
 use relative_pointer::HostRelativePointerManager;
 use relative_pointer::RelativePointerFrameState;
@@ -289,6 +298,10 @@ impl CapabilitiesLatch {
         Ok(())
     }
 
+    pub fn clear(&self) {
+        *self.state.lock().unwrap() = None;
+    }
+
     pub fn get(&self, timeout: Duration) -> Option<Capabilities> {
         let guard = self.state.lock().unwrap();
         let (guard, _) = self
@@ -347,6 +360,12 @@ impl ClientHeartbeatState {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.next_seq = 1;
+        self.oldest_unacked_sent_at = None;
+        self.input_stalled_logged = false;
+    }
+
     pub(crate) fn is_input_stalled(&mut self, now: Instant) -> bool {
         let stalled = self.oldest_unacked_sent_at.is_some_and(|sent_at| {
             now.saturating_duration_since(sent_at) >= self.stale_input_threshold
@@ -379,6 +398,7 @@ impl ClientHeartbeatState {
 #[derive(Debug, Default)]
 pub(crate) struct ToplevelIconSizeCollector {
     pending: Vec<u32>,
+    last_done: Option<Vec<u32>>,
 }
 
 impl ToplevelIconSizeCollector {
@@ -401,7 +421,13 @@ impl ToplevelIconSizeCollector {
     }
 
     pub(crate) fn on_done(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.pending)
+        let sizes = std::mem::take(&mut self.pending);
+        self.last_done = Some(sizes.clone());
+        sizes
+    }
+
+    pub(crate) fn last_done(&self) -> Option<&[u32]> {
+        self.last_done.as_deref()
     }
 }
 
@@ -435,6 +461,10 @@ impl HostToplevelIconManager {
 
     pub(crate) fn on_done(&mut self) -> Vec<u32> {
         self.sizes.on_done()
+    }
+
+    pub(crate) fn last_icon_sizes(&self) -> Option<&[u32]> {
+        self.sizes.last_done()
     }
 }
 
@@ -896,6 +926,10 @@ impl HostPointer {
         self.relative_motion_state.clear_pending();
     }
 
+    pub(crate) fn clear_relative_pointer_focus_for_disconnect(&mut self) {
+        self.relative_motion_state.clear_focus_for_disconnect();
+    }
+
     pub(crate) fn clear_relative_pointer_focus_for_surface(
         &mut self,
         client_id: ClientId,
@@ -956,6 +990,9 @@ impl HostPointer {
 pub(crate) struct InputState {
     pub(crate) seat_objects:
         Vec<SeatObject<HostPointer, HostDataControlDevice, HostTextInput, HostTouch>>,
+    pub(crate) last_keymap: Option<String>,
+    pub(crate) last_repeat_info: Option<RepeatInfo>,
+    pub(crate) last_modifiers: Option<(u32, RawModifiers, u32)>,
     pub(crate) last_enter_serial: Option<u32>,
     pub(crate) last_implicit_grab_serial: Option<u32>,
     pub(crate) last_mouse_down_serial: Option<u32>,
@@ -973,6 +1010,27 @@ pub(crate) struct InputState {
 impl InputState {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn clear_cached_keyboard_state(&mut self) {
+        self.last_keymap = None;
+        self.last_repeat_info = None;
+        self.last_modifiers = None;
+    }
+
+    pub(crate) fn reset_session_state(&mut self) {
+        self.last_enter_serial = None;
+        self.last_implicit_grab_serial = None;
+        self.last_mouse_down_serial = None;
+        self.pressed_buttons.clear();
+        self.sent_pressed_keys.clear();
+        self.sent_pressed_buttons.clear();
+        let _ = self.pointer_gestures.cancel_all();
+        self.pointer_constraints = ClientPointerConstraintState::new();
+        let _ = self.touch.cancel_all();
+        self.touch_capability_advertised = false;
+        self.current_cursor_image = None;
+        self.last_cursor_seq = 0;
     }
 
     pub(crate) fn selection_serial(
@@ -1332,9 +1390,72 @@ impl FractionalScaleTracker {
     }
 }
 
+fn popup_depth(surfaces: &HashMap<WlSurfaceId, RemoteSurface>, id: WlSurfaceId) -> usize {
+    let max_depth = surfaces.len();
+    let mut depth = 0usize;
+    let mut cur = id;
+    while depth < max_depth {
+        let Some(Role::XdgPopup(popup)) = surfaces.get(&cur).and_then(|s| s.role.as_ref()) else {
+            break;
+        };
+        depth += 1;
+        cur = popup.parent;
+    }
+    depth
+}
+
+fn clear_remote_display_clients_ordered(clients: &mut HashMap<ClientId, RemoteClient>) {
+    for client in clients.values_mut() {
+        for surface in client.surfaces.values_mut() {
+            if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                toplevel.apply_parent_update(None, None);
+            }
+        }
+    }
+
+    let mut client_ids: Vec<ClientId> = clients.keys().copied().collect();
+    client_ids.sort_unstable_by_key(|id| id.0);
+    for client_id in client_ids {
+        let Some(mut client) = clients.remove(&client_id) else {
+            continue;
+        };
+        subsurface::detach_all_subsurfaces(&mut client.surfaces);
+
+        let mut popups: Vec<(usize, WlSurfaceId)> = client
+            .surfaces
+            .iter()
+            .filter(|(_, surface)| matches!(surface.role, Some(Role::XdgPopup(_))))
+            .map(|(&id, _)| (popup_depth(&client.surfaces, id), id))
+            .collect();
+        popups.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+        for (_, popup_id) in popups {
+            let _ = client.surfaces.remove(&popup_id);
+        }
+
+        let mut remaining: Vec<WlSurfaceId> = client.surfaces.keys().copied().collect();
+        remaining.sort_unstable_by_key(|id| id.0);
+        for surface_id in remaining {
+            let _ = client.surfaces.remove(&surface_id);
+        }
+    }
+}
+
+/// Tears down all remote clients and surfaces in strict Wayland protocol order:
+/// `xdg_toplevel.set_parent(None)`, `wl_subsurface.destroy`, `xdg_popup.destroy`
+/// (deepest child first), and finally remaining `xdg_toplevel`/`wl_surface`
+/// proxies, clearing `object_bimap` afterwards.
+fn clear_remote_display_ordered(
+    remote_display: &mut RemoteDisplay,
+    object_bimap: &mut ObjectBimap,
+) {
+    clear_remote_display_clients_ordered(&mut remote_display.clients);
+    object_bimap.clear();
+}
+
 pub struct WprsClientState {
     qh: QueueHandle<Self>,
     conn: Connection,
+    pub(crate) lh: LoopHandle<'static, Self>,
     pub capabilities: Arc<CapabilitiesLatch>,
 
     // Declared ahead of `globals`, `input`, and `remote_display` (and also
@@ -1352,15 +1473,19 @@ pub struct WprsClientState {
     selection: SelectionState,
     pub(crate) pipe_pump: PipePump<Self>,
 
-    serializer: Serializer<Event, Request>,
+    pub(crate) serializer: Serializer<Event, Request>,
     remote_display: RemoteDisplay,
     // Left: remote object IDs; right: local "native" object IDs.
     pub object_bimap: ObjectBimap,
 
     pub(crate) heartbeat: ClientHeartbeatState,
     session_locked: bool,
-    transport_closed: bool,
+    pub(crate) transport_closed: bool,
+    pub(crate) last_disconnect_reason: Option<DisconnectReason>,
+    pub(crate) transport_driver: Option<ClientTransportDriver>,
     title_prefix: String,
+    pub(crate) compression_mode: CompressionMode,
+    pub(crate) tile_cache_l2: TileCacheConfig,
 
     // Declared after `serializer` and `remote_display` so the active socket
     // shuts down and all `ShmBuffer`s drop before `DecodePipeline::drop` clears
@@ -1405,10 +1530,12 @@ impl WprsClientState {
         );
         let decode_pipeline =
             DecodePipeline::new(pool, decompressor, tile_cache).location(loc!())?;
+        let initially_connected = serializer.other_end_connected();
 
         let mut state = Self {
             qh,
             conn,
+            lh: lh.clone(),
             capabilities: Arc::default(),
             idle_inhibit: ClientIdleInhibitState::new(),
             idle_notify: ClientIdleNotifyState::new(),
@@ -1426,8 +1553,12 @@ impl WprsClientState {
                 constants::STALL_TIMEOUT,
             ),
             session_locked: false,
-            transport_closed: false,
+            transport_closed: !initially_connected,
+            last_disconnect_reason: None,
+            transport_driver: None,
             title_prefix: options.title_prefix,
+            compression_mode: options.compression_mode,
+            tile_cache_l2: options.tile_cache_l2,
             decode_pipeline,
             _host_registry_teardown: host_registry_teardown,
         };
@@ -1435,18 +1566,20 @@ impl WprsClientState {
         for seat in initial_seats {
             state.ensure_seat_object(seat);
         }
-        state
-            .serializer
-            .writer()
-            .send(SendType::Object(Event::SetCompressionMode(
-                options.compression_mode,
-            )));
-        state
-            .serializer
-            .writer()
-            .send(SendType::Object(Event::SetTileCacheConfig(
-                options.tile_cache_l2,
-            )));
+        if initially_connected {
+            state
+                .serializer
+                .writer()
+                .send(SendType::Object(Event::SetCompressionMode(
+                    state.compression_mode,
+                )));
+            state
+                .serializer
+                .writer()
+                .send(SendType::Object(Event::SetTileCacheConfig(
+                    state.tile_cache_l2,
+                )));
+        }
         Ok(state)
     }
 
@@ -1556,6 +1689,9 @@ impl WprsClientState {
 
     pub(crate) fn record_server_activity(&mut self) {
         self.heartbeat.on_server_activity();
+        if let Some(driver) = self.transport_driver.as_mut() {
+            driver.on_server_message(Instant::now());
+        }
     }
 
     pub(crate) fn is_input_stalled(&mut self, now: Instant) -> bool {
@@ -1791,6 +1927,7 @@ impl WprsClientState {
             .writer()
             .send(SendType::Object(Event::SessionLocked(locked)));
         if locked {
+            self.input.last_modifiers = None;
             self.cancel_all_pointer_gestures();
             self.cancel_all_touches();
             self.cancel_all_tablet_focus();
@@ -1857,6 +1994,9 @@ impl WprsClientState {
     }
 
     pub fn handle_heartbeat_tick(&mut self, now: Instant) -> HeartbeatTickAction {
+        if self.transport_closed {
+            return HeartbeatTickAction::Continue;
+        }
         match self.heartbeat.on_tick(now) {
             ClientHeartbeatTick::SendHeartbeat(seq) => {
                 if self.is_input_stalled(now) {
@@ -3194,6 +3334,191 @@ impl WprsClientState {
         self.globals.xdg_toplevel_drag_manager = None;
     }
 
+    fn reset_all_host_text_inputs_for_disconnect(&mut self) {
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_ti) = seat_obj.text_input.as_mut() {
+                host_ti.reset_for_disconnect();
+            }
+        }
+    }
+
+    fn clear_host_selection_peer_sources_for_disconnect(&mut self) {
+        for (kind, previous) in self.selection.coordinator.clear_all_peer() {
+            if let Some(seat_obj) = self.input.seat_objects.last() {
+                match &previous {
+                    HostSelectionSource::DataControl(_) => {
+                        if let Some(device) = &seat_obj.data_control_device
+                            && device.handles(kind)
+                        {
+                            device.set_selection(kind, None);
+                        }
+                    },
+                    HostSelectionSource::Clipboard(_) => {
+                        if let Some(serial) = self.input.selection_serial(kind, None) {
+                            seat_obj.data_device.unset_selection(serial);
+                        }
+                    },
+                    HostSelectionSource::Primary(_) => {
+                        if let (Some(device), Some(serial)) = (
+                            &seat_obj.primary_selection_device,
+                            self.input.selection_serial(kind, None),
+                        ) {
+                            device.unset_selection(serial);
+                        }
+                    },
+                }
+            }
+            drop(previous);
+        }
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn send_initial_session_state(&mut self) {
+        let writer = self.serializer.writer();
+        writer.send(SendType::Object(Event::SetCompressionMode(
+            self.compression_mode,
+        )));
+        writer.send(SendType::Object(Event::SetTileCacheConfig(
+            self.tile_cache_l2,
+        )));
+        if self.session_locked {
+            writer.send(SendType::Object(Event::SessionLocked(true)));
+        }
+
+        let mut outputs: Vec<_> = self
+            .globals
+            .output_state
+            .outputs()
+            .filter_map(|output| self.globals.output_state.info(&output))
+            .collect();
+        outputs.sort_unstable_by_key(|info| info.id);
+        for info in outputs {
+            writer.send(SendType::Object(Event::Output(OutputEvent::New(
+                info.into(),
+            ))));
+        }
+
+        if let Some(sizes) = self
+            .globals
+            .toplevel_icon_manager
+            .as_ref()
+            .and_then(HostToplevelIconManager::last_icon_sizes)
+        {
+            writer.send(SendType::Object(Event::ToplevelIconSizes(sizes.to_vec())));
+        }
+
+        if let Some(keymap) = self.input.last_keymap.clone() {
+            writer.send(SendType::Object(Event::KeyboardEvent(
+                KeyboardEvent::Keymap(keymap),
+            )));
+        }
+        if let Some(repeat_info) = self.input.last_repeat_info {
+            writer.send(SendType::Object(Event::KeyboardEvent(
+                KeyboardEvent::RepeatInfo(repeat_info),
+            )));
+        }
+        if !self.session_locked
+            && let Some((serial, raw_modifiers, layout_index)) = self.input.last_modifiers
+        {
+            writer.send(SendType::Object(Event::KeyboardEvent(
+                KeyboardEvent::Modifiers {
+                    serial,
+                    raw_modifiers,
+                    layout_index,
+                },
+            )));
+        }
+
+        let has_touch = self
+            .input
+            .seat_objects
+            .iter()
+            .any(|seat| seat.touch.is_some());
+        self.input.touch_capability_advertised = has_touch;
+        if has_touch {
+            self.send_touch_event(TouchEvent::Capability(true));
+        }
+
+        let tablet_events = self.tablet.replay_announced_devices();
+        self.send_tablet_events(tablet_events);
+
+        if !self.session_locked {
+            for offer in self.selection.coordinator.resync_local_offers() {
+                self.send_selection_message(offer);
+            }
+        }
+    }
+
+    /// Resets all per-connection remote session state in strict Wayland RAII
+    /// destroy order while preserving host Wayland globals, seats, outputs,
+    /// cached keyboard/tablet/selection state, and the decode worker thread.
+    #[instrument(skip(self), level = "debug")]
+    pub fn reset_for_disconnect(&mut self, fallback_reason: DisconnectReason) -> DisconnectReason {
+        let reason = self
+            .serializer
+            .disconnect_reason()
+            .unwrap_or(fallback_reason);
+        self.last_disconnect_reason = Some(reason.clone());
+        self.serializer.disconnect_active_connection();
+        self.serializer = Serializer::new_disconnected_client();
+        self.transport_closed = true;
+        self.heartbeat.reset();
+
+        self.decode_pipeline.reset_session().log_and_ignore(loc!());
+        self.pipe_pump.cancel_all(false);
+        self.capabilities.clear();
+
+        // Destroy per-surface and per-session host extension proxies strictly
+        // BEFORE destroying host `xdg_toplevel` and `wl_surface` objects while
+        // keeping host manager globals, seats, outputs, and `wl_registry` alive.
+        self.clear_all_host_constraint_proxies();
+        self.reset_all_host_text_inputs_for_disconnect();
+        self.idle_inhibit.clear();
+        self.idle_notify.clear();
+        self.keyboard_shortcuts_inhibit.clear();
+        self.tablet.reset_focus_for_disconnect();
+        self.clear_all_host_alpha_modifiers();
+        self.clear_all_host_background_effects();
+        self.clear_all_host_xdg_dialogs();
+        if let Some(activation) = self.globals.xdg_activation.as_mut() {
+            let _ = activation.cancel_all_pending();
+        }
+
+        self.selection.clear_dnd_source();
+        // `active_dnd_offer` is owned by SCTK until `wl_data_device.leave`;
+        // `dropped_dnd_offers` are owned by `wprsc` and destroyed explicitly.
+        self.selection.active_dnd_offer = None;
+        for (_, offer) in self.selection.dropped_dnd_offers.drain() {
+            if offer.inner().is_alive() {
+                offer.destroy();
+            }
+        }
+        self.clear_host_selection_peer_sources_for_disconnect();
+
+        for seat_obj in &mut self.input.seat_objects {
+            if let Some(host_pointer) = seat_obj.pointer.as_mut() {
+                host_pointer.clear_relative_pointer_focus_for_disconnect();
+            }
+        }
+        self.input.reset_session_state();
+
+        clear_remote_display_ordered(&mut self.remote_display, &mut self.object_bimap);
+        let _ = self.conn.flush();
+        reason
+    }
+
+    /// Installs a freshly connected transport `Serializer` and replays all
+    /// persistent host state (compression/cache config, outputs, keyboard,
+    /// touch, tablets, icon sizes, lock state, and local selections) to `wprsd`.
+    #[instrument(skip(self, serializer), level = "debug")]
+    pub fn on_transport_reconnected(&mut self, serializer: Serializer<Event, Request>) {
+        self.serializer = serializer;
+        self.last_disconnect_reason = None;
+        self.transport_closed = false;
+        self.heartbeat.reset();
+        self.send_initial_session_state();
+    }
+
     pub fn on_transport_closed(&mut self) {
         self.transport_closed = true;
     }
@@ -3203,7 +3528,9 @@ impl WprsClientState {
     }
 
     pub fn disconnect_reason(&self) -> Option<DisconnectReason> {
-        self.serializer.disconnect_reason()
+        self.serializer
+            .disconnect_reason()
+            .or_else(|| self.last_disconnect_reason.clone())
     }
 
     pub fn timed_out(&self) -> bool {
@@ -3224,6 +3551,9 @@ impl WprsClientState {
 
 impl Drop for WprsClientState {
     fn drop(&mut self) {
+        if let Some(driver) = self.transport_driver.as_ref() {
+            driver.cancel_for_drop();
+        }
         // Shut down any active socket before `decode_pipeline` drops and joins
         // `"wprsc-decode"` so `read_loop` exits and closes any in-flight
         // `CompressedTileStream` tile channel instead of hanging shutdown.
@@ -4625,6 +4955,12 @@ impl RemoteDisplay {
                 .and_then(|toplevel| toplevel.applied_parent);
         }
         true
+    }
+}
+
+impl Drop for RemoteDisplay {
+    fn drop(&mut self) {
+        clear_remote_display_clients_ordered(&mut self.clients);
     }
 }
 

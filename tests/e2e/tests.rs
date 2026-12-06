@@ -52,6 +52,8 @@ use wprs::args::VideoModeConfig;
 use wprs::client::ClientOptions;
 use wprs::client::HOST_FRAME_WITHHELD_THRESHOLD;
 use wprs::client::HeartbeatTickAction;
+use wprs::client::ReconnectConfig;
+use wprs::constants;
 use wprs::selection::DataControlProtocol;
 use wprs::serialization::ClientConnectOptions;
 use wprs::serialization::CompressionMode;
@@ -14711,4 +14713,475 @@ fn e2e_wprsd_cli_wayland_fd_and_socket_preservation() {
     assert!(wayland_sock.exists());
     assert!(!wayland_sock.with_extension("lock").exists());
     drop((manager_wayland, notify_rx));
+}
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_wprsc_auto_reconnect_across_stall_and_wprsd_restart() {
+    const KEY_A: u32 = 30;
+    const KEY_B: u32 = 48;
+
+    let mut h =
+        E2eHarness::with_auto_reconnect("auto-reconnect-restart", ClientOptions::default(), true);
+    assert_eq!(h.client.as_ref().unwrap().state.connected_sessions(), 1);
+    assert_eq!(h.client.as_ref().unwrap().state.reconnect_attempts(), 0);
+    assert!(!h.client.as_ref().unwrap().state.is_transport_stopped());
+
+    // Map a remote window and verify bit-exact pixels + keyboard input.
+    let pixels1 = make_pattern_frame(192, 128, 31);
+    let (toplevel1, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Before Stall",
+        "org.wprs.e2e.reconn",
+        None,
+        192,
+        128,
+        &pixels1,
+    );
+    let app_surface1_id = toplevel1.surface.id();
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Initial toplevel buffer missing.")
+            .pixels,
+        pixels1,
+    );
+
+    let host_surface1 = h.host.toplevel_surface(0);
+    h.host.keyboard_focus(Some(&host_surface1));
+    h.pump_until(DEFAULT_TIMEOUT, "initial keyboard enter", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface1_id
+            )
+        })
+    });
+    h.host.keyboard_key(KEY_A, true);
+    h.host.keyboard_key(KEY_A, false);
+    h.pump_until(DEFAULT_TIMEOUT, "initial KEY_A press/release", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Key {
+                    key: KEY_A,
+                    pressed: false,
+                    ..
+                }
+            )
+        })
+    });
+
+    // Part A: Deterministic heartbeat stall timeout -> wprsc tears down host
+    // windows, stays alive on the SAME MockHost Wayland connection, and
+    // automatically reconnects to the SAME wprsd #1 so RemoteApp #1's window
+    // reappears with bit-exact pixels and working keyboard input.
+    let t0 = Instant::now();
+    assert_eq!(
+        h.client.as_mut().unwrap().state.drive_heartbeat_tick(t0),
+        HeartbeatTickAction::Continue,
+    );
+    assert_eq!(
+        h.client
+            .as_mut()
+            .unwrap()
+            .state
+            .drive_heartbeat_tick(t0 + constants::STALL_TIMEOUT),
+        HeartbeatTickAction::TimedOut,
+    );
+    assert!(h.client.as_ref().unwrap().state.is_transport_closed());
+    assert!(!h.client.as_ref().unwrap().state.is_transport_stopped());
+    assert_eq!(
+        h.client.as_ref().unwrap().state.disconnect_reason(),
+        Some(DisconnectReason::StallTimeout),
+    );
+    h.host.dispatch();
+    assert_eq!(
+        h.host.toplevel_count(),
+        0,
+        "Host windows must be torn down immediately on disconnect reset.",
+    );
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "auto-reconnect after stall timeout and window resync",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            client.state.connected_sessions() == 2
+                && !client.state.is_transport_closed()
+                && client.state.capabilities.get(Duration::ZERO).is_some()
+                && h.host.toplevel_count() == 1
+                && h.host.toplevel_buffer(0).is_some()
+        },
+    );
+    assert!(h.client.as_ref().unwrap().state.reconnect_attempts() >= 1);
+    assert_eq!(h.host.toplevel_title(0).as_deref(), Some("Before Stall"),);
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Resynced toplevel buffer after stall reconnect missing.")
+            .pixels,
+        pixels1,
+    );
+
+    // Keyboard input works again on the reconnected session.
+    let host_surface_after_stall = h.host.toplevel_surface(0);
+    h.host.keyboard_focus(Some(&host_surface_after_stall));
+    h.pump_until(DEFAULT_TIMEOUT, "post-stall keyboard enter", |h| {
+        h.app
+            .state
+            .keyboard_events
+            .iter()
+            .filter(|ev| matches!(ev, AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface1_id))
+            .count()
+            >= 2
+    });
+    h.host.keyboard_key(KEY_B, true);
+    h.host.keyboard_key(KEY_B, false);
+    h.pump_until(DEFAULT_TIMEOUT, "post-stall KEY_B release", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Key {
+                    key: KEY_B,
+                    pressed: false,
+                    ..
+                }
+            )
+        })
+    });
+
+    // Part B: Kill wprsd #1 completely, verify wprsc tears down host windows
+    // and keeps retrying in backoff while wprsd is down, then bring up wprsd #2
+    // on the SAME socket path and verify seamless auto-reconnect on the SAME
+    // MockHost connection!
+    drop(toplevel1);
+    let attempts_before_restart = h.client.as_ref().unwrap().state.reconnect_attempts();
+    h.stop_server();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc detects wprsd #1 shutdown, tears down windows, and retries in backoff",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            client.state.is_transport_closed()
+                && !client.state.is_transport_stopped()
+                && h.host.toplevel_count() == 0
+                && client.state.reconnect_attempts() > attempts_before_restart
+        },
+    );
+
+    h.start_restarted_server(ServerOptions::default());
+    h.wait_for_reconnected_session(CompressionMode::default(), TileCacheConfig::DEFAULT);
+    assert_eq!(h.client.as_ref().unwrap().state.connected_sessions(), 3);
+    assert!(!h.client.as_ref().unwrap().state.is_transport_closed());
+
+    let pixels2 = make_pattern_frame(160, 96, 73);
+    let (toplevel2, _buf2) = map_initial_toplevel(
+        &mut h,
+        "After Restart",
+        "org.wprs.e2e.reconn2",
+        None,
+        160,
+        96,
+        &pixels2,
+    );
+    let app_surface2_id = toplevel2.surface.id();
+    assert_eq!(h.host.toplevel_title(0).as_deref(), Some("After Restart"));
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Restarted wprsd #2 toplevel buffer missing.")
+            .pixels,
+        pixels2,
+    );
+
+    let host_surface2 = h.host.toplevel_surface(0);
+    h.host.keyboard_focus(Some(&host_surface2));
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd #2 keyboard enter", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface2_id
+            )
+        })
+    });
+    h.host.keyboard_key(KEY_A, true);
+    h.host.keyboard_key(KEY_A, false);
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd #2 KEY_A release", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Key {
+                    key: KEY_A,
+                    pressed: false,
+                    ..
+                }
+            )
+        })
+    });
+}
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_wprsc_auto_reconnect_stops_on_displaced_and_no_force() {
+    let mut h =
+        E2eHarness::with_auto_reconnect("auto-reconnect-displaced", ClientOptions::default(), true);
+    let pixels = make_pattern_frame(128, 96, 47);
+    let (_toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Displaced Auto",
+        "org.wprs.e2e.disp",
+        None,
+        128,
+        96,
+        &pixels,
+    );
+    assert_eq!(h.host.toplevel_count(), 1);
+
+    // 1. `--no-force` with `auto_reconnect = true` fails immediately with
+    //    `DisconnectReason::AlreadyConnected` without entering backoff.
+    let mut rejected_host = MockHost::new();
+    let no_force_config = ReconnectConfig {
+        socket_path: h.socket_path(),
+        connect_options: ClientConnectOptions { force: false },
+        auto_reconnect: true,
+        initial_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(100),
+        stability_window: Duration::from_secs(5),
+        heartbeat_interval: Duration::from_secs(60),
+    };
+    let reject_err = crate::harness::WprscNode::connect_with_reconnect_config(
+        &mut rejected_host,
+        ClientOptions::default(),
+        no_force_config,
+    )
+    .err()
+    .expect("--no-force must fail immediately against an occupied wprsd.");
+    assert_eq!(reject_err, DisconnectReason::AlreadyConnected);
+    assert!(!reject_err.should_reconnect());
+    assert_eq!(h.client.as_ref().unwrap().state.connected_sessions(), 1);
+    assert_eq!(h.client.as_ref().unwrap().state.reconnect_attempts(), 0);
+
+    // 2. Displacing wprsc #1 (which has auto_reconnect = true) with wprsc #2
+    //    must stop wprsc #1 permanently with `DisconnectReason::Displaced`,
+    //    tear down host #1's windows, and NEVER ping-pong against wprsc #2.
+    let (mut old_client, mut old_host, _old_host_client) =
+        h.displace_client_on_fresh_host(ClientOptions::default());
+
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !old_client.state.is_transport_stopped() || old_host.toplevel_count() > 0 {
+        old_client.pump();
+        old_host.dispatch();
+        h.pump_once();
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for displaced auto-reconnect wprsc #1 to stop and tear down windows.",
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        old_client.state.disconnect_reason(),
+        Some(DisconnectReason::Displaced),
+    );
+    assert!(old_client.state.is_transport_closed());
+    assert_eq!(old_client.state.reconnect_attempts(), 0);
+    assert_eq!(old_client.state.connected_sessions(), 1);
+    assert_eq!(old_host.toplevel_count(), 0);
+
+    // Pump both clients past multiple 20 ms backoff intervals and verify zero
+    // reconnect attempts from displaced wprsc #1 and an undisturbed wprsc #2.
+    let observe_until = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < observe_until {
+        old_client.pump();
+        old_host.dispatch();
+        h.pump_once();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(old_client.state.reconnect_attempts(), 0);
+    assert_eq!(old_client.state.connected_sessions(), 1);
+    assert!(old_client.state.is_transport_stopped());
+    assert!(h.server.state().serializer.other_end_connected());
+    assert!(!h.client.as_ref().unwrap().state.is_transport_closed());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc #2 receives resynced toplevel",
+        |h| h.host.toplevel_count() == 1 && h.host.toplevel_buffer(0).is_some(),
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("wprsc #2 toplevel buffer missing.")
+            .pixels,
+        pixels,
+    );
+
+    old_client.close();
+
+    // 3. With `auto_reconnect = false`, even a retryable server shutdown stops
+    //    the client immediately without attempting any reconnect.
+    let mut no_retry =
+        E2eHarness::with_auto_reconnect("no-auto-reconnect-stop", ClientOptions::default(), false);
+    no_retry.stop_server();
+    no_retry.pump_until(
+        DEFAULT_TIMEOUT,
+        "no-auto-reconnect client stops immediately on server close",
+        |h| h.client.as_ref().unwrap().state.is_transport_stopped(),
+    );
+    let no_retry_state = &no_retry.client.as_ref().unwrap().state;
+    assert_eq!(no_retry_state.reconnect_attempts(), 0);
+    assert_eq!(no_retry_state.connected_sessions(), 1);
+    assert!(no_retry_state.is_transport_closed());
+    assert!(
+        no_retry_state
+            .disconnect_reason()
+            .is_some_and(|r| r.should_reconnect())
+    );
+}
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_wprsc_auto_reconnect_waits_for_wprsd_startup() {
+    let temp_dir = SystemdTempDir::new("auto-reconnect-startup");
+    let socket_path = temp_dir.path().join("wprs.sock");
+
+    // With auto_reconnect disabled, connecting before wprsd exists fails immediately.
+    let mut fail_host = MockHost::new();
+    let fail_cfg = ReconnectConfig {
+        socket_path: socket_path.clone(),
+        connect_options: ClientConnectOptions::default(),
+        auto_reconnect: false,
+        initial_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(100),
+        stability_window: Duration::from_secs(5),
+        heartbeat_interval: Duration::from_secs(60),
+    };
+    let err = crate::harness::WprscNode::connect_with_reconnect_config(
+        &mut fail_host,
+        ClientOptions::default(),
+        fail_cfg,
+    )
+    .err()
+    .expect("--no-auto-reconnect must fail immediately when socket does not exist.");
+    assert!(matches!(err, DisconnectReason::TransportError(_)));
+
+    // With auto_reconnect enabled, wprsc starts cleanly in backoff mode before
+    // wprsd binds the socket, retries non-blockingly, and connects + renders
+    // once wprsd starts.
+    let mut host = MockHost::new();
+    let cfg = ReconnectConfig {
+        socket_path: socket_path.clone(),
+        connect_options: ClientConnectOptions::default(),
+        auto_reconnect: true,
+        initial_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(100),
+        stability_window: Duration::from_secs(5),
+        heartbeat_interval: Duration::from_secs(60),
+    };
+    let (mut client, _host_client) = crate::harness::WprscNode::connect_with_reconnect_config(
+        &mut host,
+        ClientOptions::default(),
+        cfg,
+    )
+    .expect("auto-reconnect wprsc should start waiting for wprsd.");
+    assert!(client.state.is_transport_closed());
+    assert!(!client.state.is_transport_stopped());
+    assert_eq!(client.state.connected_sessions(), 0);
+
+    let retry_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while client.state.reconnect_attempts() == 0 {
+        client.pump();
+        host.dispatch();
+        assert!(
+            Instant::now() < retry_deadline,
+            "Timed out waiting for startup reconnect attempt while wprsd is absent.",
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!client.state.is_transport_stopped());
+
+    // Now start wprsd + RemoteApp on that socket path.
+    let mut server =
+        crate::harness::WprsdNode::new_with_options(&socket_path, ServerOptions::default());
+    let (server_app_sock, client_app_sock) =
+        std::os::unix::net::UnixStream::pair().expect("UnixStream::pair failed.");
+    server.insert_app_client(server_app_sock);
+    let mut app =
+        crate::remote_app::RemoteApp::from_socket(client_app_sock, temp_dir.path().to_path_buf());
+
+    let connect_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while client.state.connected_sessions() != 1
+        || client.state.capabilities.get(Duration::ZERO).is_none()
+        || server.state().outputs.is_empty()
+        || !app.state.is_ready()
+    {
+        app.pump();
+        server.pump();
+        client.pump();
+        host.dispatch();
+        assert!(
+            Instant::now() < connect_deadline,
+            "Timed out waiting for wprsc to connect after wprsd started.",
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let toplevel = app.create_toplevel("Startup Reconnect", "org.wprs.e2e.startup", None);
+    let xdg_id = toplevel.xdg_surface.id();
+    let cfg_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !app
+        .state
+        .toplevel_configures
+        .iter()
+        .any(|cfg| cfg.xdg_surface_id == xdg_id)
+    {
+        app.pump();
+        server.pump();
+        client.pump();
+        host.dispatch();
+        assert!(
+            Instant::now() < cfg_deadline,
+            "Timed out waiting for toplevel configure after startup auto-connect.",
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let serial = app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == xdg_id)
+        .unwrap()
+        .serial;
+    toplevel.xdg_surface.ack_configure(serial);
+
+    let pixels = make_pattern_frame(128, 96, 89);
+    let buf = app.create_shm_buffer(128, 96, wl_shm::Format::Argb8888, &pixels);
+    toplevel.surface.attach(Some(&buf.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 128, 96);
+    toplevel.surface.commit();
+    app.flush();
+
+    let frame_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while host.toplevel_buffer(0).is_none() {
+        app.pump();
+        server.pump();
+        client.pump();
+        host.dispatch();
+        assert!(
+            Instant::now() < frame_deadline,
+            "Timed out waiting for frame after startup auto-connect.",
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        host.toplevel_buffer(0)
+            .expect("Startup auto-connect frame missing.")
+            .pixels,
+        pixels,
+    );
+
+    client.close();
+    drop(app);
+    drop(server);
+    drop(host);
 }

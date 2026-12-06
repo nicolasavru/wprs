@@ -144,6 +144,14 @@ impl RelativePointerFrameState {
         self.pending_frame_events.clear();
     }
 
+    /// Clears active remote surface focus and buffered relative motion on
+    /// transport disconnect while keeping `last_dispatched_*_serial` aligned
+    /// with SCTK's live host `PointerData`.
+    pub(crate) fn clear_focus_for_disconnect(&mut self) {
+        self.entered_surface = None;
+        self.pending_frame_events.clear();
+    }
+
     pub(crate) fn clear_for_surface(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
         if self.entered_surface == Some((client_id, surface_id)) {
             self.entered_surface = None;

@@ -636,6 +636,7 @@ impl RemoteXdgToplevel {
 #[derive(Debug)]
 pub struct RemoteXdgPopup {
     pub local_popup: popup::Popup,
+    pub(crate) parent: WlSurfaceId,
     // TODO: add configured field to Popup, have it be set before dispatching
     // first configure;
     pub configured: bool,
@@ -735,6 +736,7 @@ impl RemoteXdgPopup {
 
         let new_popup = Self {
             local_popup,
+            parent: popup_state.parent_surface_id,
             configured: false,
             positioner: popup_state.positioner,
             last_reposition_token: popup_state.reposition_token,

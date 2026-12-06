@@ -38,7 +38,9 @@ use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use wprs::client::ClientOptions;
+use wprs::client::ReconnectConfig;
 use wprs::client::WprsClientState;
+use wprs::client::should_retry_disconnect;
 use wprs::serialization::ClientConnectOptions;
 use wprs::serialization::CompressionMode;
 use wprs::serialization::DisconnectReason;
@@ -106,7 +108,7 @@ pub struct WprsdNode {
 }
 
 impl WprsdNode {
-    fn new_with_options(socket_path: &Path, server_options: ServerOptions) -> Self {
+    pub fn new_with_options(socket_path: &Path, server_options: ServerOptions) -> Self {
         let mut serializer: Serializer<Request, Event> = {
             let _guard = UMASK_LOCK.lock().unwrap();
             Serializer::new_server_with_options(socket_path, server_options)
@@ -164,7 +166,7 @@ impl WprsdNode {
             .expect("WprsdNode state already dropped.")
     }
 
-    fn insert_app_client(&self, stream: UnixStream) {
+    pub fn insert_app_client(&self, stream: UnixStream) {
         let writer = self.state().serializer.writer();
         self.display
             .as_ref()
@@ -174,8 +176,20 @@ impl WprsdNode {
             .expect("Failed to insert remote app client into wprsd Display.");
     }
 
-    fn pump(&mut self) {
-        let display = self.display.as_mut().expect("WprsdNode display dropped.");
+    pub fn is_running(&self) -> bool {
+        self.state.is_some()
+    }
+
+    pub fn stop(&mut self) {
+        self.event_loop.take();
+        self.state.take();
+        self.display.take();
+    }
+
+    pub fn pump(&mut self) {
+        let Some(display) = self.display.as_mut() else {
+            return;
+        };
         let event_loop = self
             .event_loop
             .as_mut()
@@ -275,6 +289,94 @@ impl WprscNode {
                 },
             )
             .expect("Failed to register wprsc reader on EventLoop.");
+
+        event_loop
+            .handle()
+            .insert_source(
+                decode_results,
+                |event, _metadata, state: &mut WprsClientState| {
+                    if let ChannelEvent::Msg(result) = event {
+                        state.handle_decode_result(result);
+                    }
+                },
+            )
+            .expect("Failed to register wprsc decode_results on EventLoop.");
+
+        WaylandSource::new(conn.clone(), event_queue)
+            .insert(event_loop.handle())
+            .expect("Failed to insert wprsc WaylandSource into EventLoop.");
+
+        Ok((
+            Self {
+                state,
+                event_loop,
+                conn,
+            },
+            host_client,
+        ))
+    }
+
+    /// Connects `wprsc` using the shared production `calloop` transport and
+    /// auto-reconnect driver (`WprsClientState::start_connected_transport` /
+    /// `start_reconnecting_transport`), matching `src/bin/wprsc/main.rs`.
+    pub fn connect_with_reconnect_config(
+        host: &mut MockHost,
+        options: ClientOptions,
+        reconnect_config: ReconnectConfig,
+    ) -> std::result::Result<(Self, Client), DisconnectReason> {
+        let (serializer, initial_retry_reason) = match Serializer::new_client_with_options(
+            &reconnect_config.socket_path,
+            reconnect_config.connect_options,
+        ) {
+            Ok(serializer) => (serializer, None),
+            Err(reason) if should_retry_disconnect(reconnect_config.auto_reconnect, &reason) => {
+                (Serializer::new_disconnected_client(), Some(reason))
+            },
+            Err(reason) => return Err(reason),
+        };
+
+        let (host_sock, client_sock) =
+            UnixStream::pair().expect("Failed to create UnixStream pair for wprsc <-> host.");
+        let host_client = host.insert_client(host_sock);
+        let conn = Connection::from_socket(client_sock)
+            .expect("Failed to wrap client UnixStream in Connection.");
+
+        let (globals, event_queue) = thread::scope(|scope| {
+            let init = scope.spawn(|| {
+                registry_queue_init::<WprsClientState>(&conn)
+                    .expect("wprsc registry_queue_init against MockHost failed.")
+            });
+            while !init.is_finished() {
+                host.dispatch();
+                thread::yield_now();
+            }
+            init.join().expect("registry_queue_init thread panicked.")
+        });
+
+        let event_loop: EventLoop<WprsClientState> =
+            EventLoop::try_new().expect("Failed to create wprsc EventLoop.");
+
+        let mut state = WprsClientState::new(
+            event_queue.handle(),
+            globals,
+            conn.clone(),
+            serializer,
+            event_loop.handle(),
+            options,
+        )
+        .expect("WprsClientState::new failed.");
+        let decode_results = state
+            .take_decode_result_channel()
+            .expect("WprsClientState missing decode result channel.");
+
+        match initial_retry_reason {
+            None => state
+                .start_connected_transport(reconnect_config, None, Instant::now())
+                .expect("start_connected_transport failed."),
+            Some(reason) => {
+                state.start_reconnecting_transport(reconnect_config, None, reason, Instant::now());
+            },
+        }
 
         event_loop
             .handle()
@@ -405,6 +507,84 @@ impl E2eHarness {
         server_options: ServerOptions,
     ) -> Self {
         Self::with_mock_host_focus(tag, options, server_options, MockHost::new(), true)
+    }
+
+    /// Creates an E2E harness whose `wprsc` runs the shared production
+    /// `calloop` auto-reconnect driver with short test backoff bounds.
+    pub fn with_auto_reconnect(tag: &str, options: ClientOptions, auto_reconnect: bool) -> Self {
+        let expected_mode = options.compression_mode;
+        let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
+
+        let temp_dir = TempSocketDir::new(tag);
+        let socket_path = temp_dir.path().join("wprs.sock");
+        let server = WprsdNode::new_with_options(&socket_path, ServerOptions::default());
+
+        let (server_app_sock, client_app_sock) =
+            UnixStream::pair().expect("Failed to create UnixStream pair for app <-> wprsd.");
+        server.insert_app_client(server_app_sock);
+        let app = RemoteApp::from_socket(client_app_sock, temp_dir.path().to_path_buf());
+
+        let mut host = MockHost::new();
+        let reconnect_config = ReconnectConfig {
+            socket_path,
+            connect_options: ClientConnectOptions::default(),
+            auto_reconnect,
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(100),
+            stability_window: Duration::from_secs(5),
+            heartbeat_interval: Duration::from_secs(60),
+        };
+        let (client, host_client) =
+            WprscNode::connect_with_reconnect_config(&mut host, options, reconnect_config)
+                .expect("wprsc connect_with_reconnect_config failed.");
+
+        let mut harness = Self {
+            client: Some(client),
+            app,
+            extra_apps: Vec::new(),
+            server,
+            host,
+            host_client: Some(host_client),
+            temp_dir,
+        };
+        harness.wait_for_session_ready(expected_mode, expected_tile_cache_l2, true);
+        harness.pump_until(DEFAULT_TIMEOUT, "remote app initial globals", |h| {
+            h.app.state.is_ready()
+        });
+        harness.roundtrip_app();
+        harness
+    }
+
+    /// Stops `wprsd` while keeping `wprsc` and `MockHost` alive so tests can
+    /// verify automatic disconnect cleanup, backoff retries, and reconnection
+    /// once `start_restarted_server` binds a new `wprsd` on the same socket.
+    pub fn stop_server(&mut self) {
+        self.extra_apps.clear();
+        self.server.stop();
+    }
+
+    /// Starts a fresh `wprsd` and `RemoteApp` on the existing socket path while
+    /// keeping `wprsc` and `MockHost` untouched.
+    pub fn start_restarted_server(&mut self, server_options: ServerOptions) {
+        let socket_path = self.socket_path();
+        self.server = WprsdNode::new_with_options(&socket_path, server_options);
+        let (server_app_sock, client_app_sock) =
+            UnixStream::pair().expect("Failed to create UnixStream pair for restarted app.");
+        self.server.insert_app_client(server_app_sock);
+        self.app = RemoteApp::from_socket(client_app_sock, self.temp_dir.path().to_path_buf());
+        self.extra_apps.clear();
+    }
+
+    pub fn wait_for_reconnected_session(
+        &mut self,
+        expected_mode: CompressionMode,
+        expected_tile_cache_l2: TileCacheConfig,
+    ) {
+        self.wait_for_session_ready(expected_mode, expected_tile_cache_l2, true);
+        self.pump_until(DEFAULT_TIMEOUT, "restarted app initial globals", |h| {
+            h.app.state.is_ready()
+        });
+        self.roundtrip_app();
     }
 
     pub fn socket_path(&self) -> PathBuf {
@@ -544,11 +724,13 @@ impl E2eHarness {
     }
 
     pub fn pump_once(&mut self) {
-        self.app.pump();
-        for extra in &mut self.extra_apps {
-            extra.pump();
+        if self.server.is_running() {
+            self.app.pump();
+            for extra in &mut self.extra_apps {
+                extra.pump();
+            }
+            self.server.pump();
         }
-        self.server.pump();
         if let Some(client) = &mut self.client {
             client.pump();
         }
@@ -556,10 +738,12 @@ impl E2eHarness {
         if let Some(client) = &mut self.client {
             client.pump();
         }
-        self.server.pump();
-        self.app.pump();
-        for extra in &mut self.extra_apps {
-            extra.pump();
+        if self.server.is_running() {
+            self.server.pump();
+            self.app.pump();
+            for extra in &mut self.extra_apps {
+                extra.pump();
+            }
         }
     }
 

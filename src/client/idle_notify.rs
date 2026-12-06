@@ -253,6 +253,13 @@ impl<S, P> ClientIdleNotifyState<S, P> {
         resumed
     }
 
+    /// Drops every materialized host proxy in deterministic key order and
+    /// forgets all desired subscriptions (used on transport disconnect).
+    pub(crate) fn clear(&mut self) {
+        let _ = self.clear_all_proxies();
+        self.keys.clear();
+    }
+
     /// Drops every materialized host proxy belonging to removed `seat` in
     /// deterministic key order, returning `(key, now_idled)` for every key
     /// whose aggregate idle state changed (either `idled -> resumed` when the

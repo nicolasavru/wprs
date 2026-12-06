@@ -17,6 +17,7 @@
 mod async_decode;
 mod data;
 mod protocol;
+mod reconnect;
 mod swapchain;
 
 use std::collections::HashMap;

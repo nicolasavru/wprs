@@ -56,6 +56,7 @@ pub(crate) struct DecodedFrame {
 /// Completed frame-decode outcome returned from the `"wprsc-decode"` worker to
 /// `wprsc`'s main `calloop` thread.
 pub struct DecodeResult {
+    pub(crate) session_gen: u64,
     pub(crate) client_id: ClientId,
     pub(crate) surface_id: WlSurfaceId,
     pub(crate) frame_seq: u64,
@@ -64,6 +65,7 @@ pub struct DecodeResult {
 
 enum DecodeCommand {
     DecodeFrame {
+        session_gen: u64,
         client_id: ClientId,
         surface_id: WlSurfaceId,
         frame_seq: u64,
@@ -71,6 +73,7 @@ enum DecodeCommand {
         prev_buffer: Option<RemoteBuffer>,
     },
     DecodeVideoFrame {
+        session_gen: u64,
         client_id: ClientId,
         surface_id: WlSurfaceId,
         frame_seq: u64,
@@ -309,6 +312,7 @@ fn decode_worker_loop(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             DecodeCommand::DecodeFrame {
+                session_gen,
                 client_id,
                 surface_id,
                 frame_seq,
@@ -326,6 +330,7 @@ fn decode_worker_loop(
                 );
                 if result_tx
                     .send(DecodeResult {
+                        session_gen,
                         client_id,
                         surface_id,
                         frame_seq,
@@ -337,6 +342,7 @@ fn decode_worker_loop(
                 }
             },
             DecodeCommand::DecodeVideoFrame {
+                session_gen,
                 client_id,
                 surface_id,
                 frame_seq,
@@ -352,6 +358,7 @@ fn decode_worker_loop(
                 );
                 if result_tx
                     .send(DecodeResult {
+                        session_gen,
                         client_id,
                         surface_id,
                         frame_seq,
@@ -396,6 +403,7 @@ fn decode_worker_loop(
 }
 
 pub(crate) struct DecodePipeline {
+    session_gen: u64,
     in_flight: bool,
     // Declared before `cmd_tx`/`result_rx`/`worker` and cleared first in
     // `Drop` so queued `RawBuffer` tile receivers drop before closing the
@@ -422,6 +430,7 @@ impl DecodePipeline {
             .context(loc!(), "failed to spawn wprsc-decode worker thread")?;
 
         Ok(Self {
+            session_gen: 1,
             in_flight: false,
             pending_ordered_requests: VecDeque::new(),
             cmd_tx: Some(cmd_tx),
@@ -462,12 +471,32 @@ impl DecodePipeline {
             .flatten()
     }
 
-    pub(crate) fn finish_in_flight(&mut self) {
+    /// Advances the session generation on transport disconnect so any stale
+    /// in-flight `DecodeResult` from the dropped session is discarded cleanly
+    /// while queuing a worker-side tile-cache and video-decoder reset strictly
+    /// ahead of any future session's decodes.
+    pub(crate) fn reset_session(&mut self) -> Result<()> {
+        self.pending_ordered_requests.clear();
+        self.session_gen = self
+            .session_gen
+            .checked_add(1)
+            .expect("DecodePipeline session generation overflowed u64");
+        self.in_flight = false;
+        self.clear_tile_cache()
+    }
+
+    /// Marks the current session's in-flight decode completed, returning
+    /// `false` if `session_gen` belongs to an earlier disconnected session.
+    pub(crate) fn finish_in_flight(&mut self, session_gen: u64) -> bool {
+        if session_gen != self.session_gen {
+            return false;
+        }
         assert!(
             self.in_flight,
             "Received DecodeResult while no decode was in flight.",
         );
         self.in_flight = false;
+        true
     }
 
     pub(crate) fn decode_frame(
@@ -486,6 +515,7 @@ impl DecodePipeline {
             .as_ref()
             .context(loc!(), "decode worker command channel closed")?
             .send(DecodeCommand::DecodeFrame {
+                session_gen: self.session_gen,
                 client_id,
                 surface_id,
                 frame_seq,
@@ -514,6 +544,7 @@ impl DecodePipeline {
             .as_ref()
             .context(loc!(), "decode worker command channel closed")?
             .send(DecodeCommand::DecodeVideoFrame {
+                session_gen: self.session_gen,
                 client_id,
                 surface_id,
                 frame_seq,

@@ -1630,6 +1630,71 @@ impl<S: Eq + Hash + Clone> ClientTabletTracker<S> {
             }
         }
     }
+
+    /// Clears active tool and pad remote focus on transport disconnect without
+    /// emitting wire events, keeping host device descriptors intact for replay
+    /// on reconnect.
+    pub(crate) fn reset_focus_for_disconnect(&mut self) {
+        for tool in self.tools.values_mut() {
+            tool.focus = None;
+            tool.frame_dirty = false;
+        }
+        for pad in self.pads.values_mut() {
+            pad.focus = None;
+        }
+    }
+
+    /// Re-emits `TabletAdded`, `ToolAdded`, and `PadAdded` events in
+    /// deterministic ID order for every already-announced host tablet device
+    /// so a reconnected `wprsd` receives the complete host tablet inventory.
+    pub(crate) fn replay_announced_devices(&self) -> Vec<TabletEvent> {
+        let mut out = Vec::new();
+        let mut tablet_ids: Vec<TabletId> = self
+            .tablets
+            .iter()
+            .filter_map(|(&id, tablet)| tablet.announced.then_some(id))
+            .collect();
+        tablet_ids.sort_unstable();
+        for id in tablet_ids {
+            if let Some(tablet) = self.tablets.get(&id) {
+                out.push(TabletEvent::TabletAdded {
+                    id,
+                    descriptor: tablet.descriptor.clone(),
+                });
+            }
+        }
+
+        let mut tool_ids: Vec<TabletToolId> = self
+            .tools
+            .iter()
+            .filter_map(|(&id, tool)| tool.announced.then_some(id))
+            .collect();
+        tool_ids.sort_unstable();
+        for id in tool_ids {
+            if let Some(tool) = self.tools.get(&id) {
+                out.push(TabletEvent::ToolAdded {
+                    id,
+                    descriptor: tool.descriptor.clone(),
+                });
+            }
+        }
+
+        let mut pad_ids: Vec<TabletPadId> = self
+            .pads
+            .iter()
+            .filter_map(|(&id, pad)| pad.announced.then_some(id))
+            .collect();
+        pad_ids.sort_unstable();
+        for id in pad_ids {
+            if let Some(pad) = self.pads.get(&id) {
+                out.push(TabletEvent::PadAdded {
+                    id,
+                    descriptor: pad.descriptor.clone(),
+                });
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug)]
@@ -1989,6 +2054,14 @@ impl ClientTabletState {
 
     pub(crate) fn on_client_disconnected(&mut self, client_id: ClientId) {
         self.tracker.on_client_disconnected(client_id);
+    }
+
+    pub(crate) fn reset_focus_for_disconnect(&mut self) {
+        self.tracker.reset_focus_for_disconnect();
+    }
+
+    pub(crate) fn replay_announced_devices(&self) -> Vec<TabletEvent> {
+        self.tracker.replay_announced_devices()
     }
 
     pub(crate) fn set_tool_cursor(
