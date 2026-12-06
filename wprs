@@ -1,247 +1,482 @@
 #!/usr/bin/env python3
 import argparse
-import collections
+from collections.abc import Mapping, Sequence
 import dataclasses
 import hashlib
 import json
 import os
-import os.path
-import pathlib
+import secrets
 import shlex
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import time
-from types import TracebackType
+from types import FrameType, TracebackType
 
 import psutil
 
 
 original_excepthook = sys.excepthook
+_print_stacktrace: bool = True
 
-# ignore traceback unless we set debug
-def exception_handler(exception_type: type[BaseException],
-                      exception: BaseException,
-                      traceback: TracebackType | None) -> None:
-  if args and args.debug:
+
+def exception_handler(
+    exception_type: type[BaseException],
+    exception: BaseException,
+    traceback: TracebackType | None,
+) -> None:
+  if _print_stacktrace:
     original_excepthook(exception_type, exception, traceback)
   else:
-    print(f"{exception_type.__name__}: {exception}")
-
-sys.excepthook = exception_handler
+    print(f'{exception_type.__name__}: {exception}', file=sys.stderr)
 
 
 def boolean(arg: str) -> bool:
-  arg = arg.lower()
-  if arg == 'true':
+  lowered = arg.lower()
+  if lowered == 'true':
     return True
-  elif arg == 'false':
+  elif lowered == 'false':
     return False
   else:
-    raise ValueError(f"{arg!r} is not 'true' or 'false'.")
-
-
-parser = argparse.ArgumentParser(
-  prog='wprs',
-  description='A launcher/control script for wprsc.')
-
-parser.add_argument('--pulseaudio-forwarding',
-                    type=boolean,
-                    choices=[True, False],
-                    default=True)
-parser.add_argument('--wprsc-path',
-                    default='wprsc')
-parser.add_argument('--wprsc-wayland-debug',
-                    type=boolean,
-                    choices=[True, False],
-                    default=False)
-parser.add_argument('--wprsc-args',
-                    type=shlex.split,
-                    default='')
-parser.add_argument('--additional-ssh-tunnel-args',
-                    type=shlex.split,
-                    default='')
-parser.add_argument('--additional-ssh-command-args',
-                    type=shlex.split,
-                    default='')
-parser.add_argument('--additional-command-env-vars',
-                    default='')
-parser.add_argument('--command-wayland-debug',
-                    type=boolean,
-                    choices=[True, False],
-                    default=False)
-parser.add_argument('--wprsd-wayland-display',
-                    default='wprs-0',
-                    help='The WAYLAND_DISPLAY wprsd is listening on.')
-parser.add_argument('--xwayland',
-                    type=boolean,
-                    choices=[True, False],
-                    default=True)
-parser.add_argument('--wprsd-xwayland-display',
-                    default=':100',
-                    help='The DISPLAY wprsd is listening on.')
-parser.add_argument('--print-stacktrace',
-                    type=boolean,
-                    choices=[True, False],
-                    default=True,
-                    dest='debug',
-                    help='Adds python stacktrace context to errors.')
-
-title_prefix_group = parser.add_mutually_exclusive_group()
-title_prefix_group.add_argument('--title-prefix',
-                    type=str,
-                    help='Prefix window titles with a string.',
-                    default='')
-title_prefix_group.add_argument('--title-prefix-hostname',
-                    type=boolean,
-                    help='Prefix window titles with the remote hostname.',
-                    default='false')
-title_prefix_group.add_argument('--title-prefix-fqdn',
-                    type=boolean,
-                    help='Prefix window titles with the remote fqdn.',
-                    default='false')
-
-parser.add_argument('destination')
-
-subparsers = parser.add_subparsers(title='subcommands', dest='subcommands')
-
-parser_attach = subparsers.add_parser(
-  'attach',
-  help='Start wprsc and connect to a remote wprsd session.')
-parser_detach = subparsers.add_parser(
-  'detach',
-  help='Stop wrpsc. The remote wprsd session will persist.')
-
-parser_run = subparsers.add_parser(
-  'run',
-  help='Run a remote application under wprs, attaching if necessary.')
-parser_run.add_argument('remote_command')
-parser_run.add_argument('argument', nargs='*')
-
-parser_restart_wprsd = subparsers.add_parser(
-  'restart-wprsd',
-  help=('Restart the remote wprsd, useful if it is stuck or in a bad state. '
-        'This will terminate any remote applications running against wprsd.'))
+    raise ValueError(f"Expected 'true' or 'false', got {arg!r}.")
 
 
 def xdg_runtime_dir() -> str | None:
   return os.getenv('XDG_RUNTIME_DIR')
 
 
+def _ensure_private_dir(path: str) -> None:
+  os.makedirs(path, mode=0o700, exist_ok=True)
+  fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+  try:
+    st = os.fstat(fd)
+    if st.st_uid != os.getuid():
+      raise PermissionError(
+          f'Directory {path!r} must be owned by UID {os.getuid()}.'
+      )
+
+    if stat.S_IMODE(st.st_mode) != 0o700:
+      os.fchmod(fd, 0o700)
+
+  finally:
+    os.close(fd)
+
+
+def _private_tmp_dir(prefix: str) -> str:
+  path = os.path.join('/tmp', f'{prefix}-{os.getuid()}')
+  _ensure_private_dir(path)
+  return path
+
+
 def socket_dir() -> str:
-  return xdg_runtime_dir() or os.getenv('TMPDIR') or '/tmp'
+  if xrd := xdg_runtime_dir():
+    return xrd
+
+  base = os.getenv('TMPDIR') or '/tmp'
+  path = os.path.join(base, f'wprs-{os.getuid()}')
+  _ensure_private_dir(path)
+  return path
 
 
-def get_hashed_destination_params() -> str:
-  """This allows keeping file paths for sockets etc unique.
+def unlink_if_exists(path: str) -> None:
+  try:
+    os.unlink(path)
+  except FileNotFoundError:
+    pass
 
-  This is conceptually inspired by %C, see ControlPath and TOKENS in
-  `man ssh_config`. However, it is not expected to be compatible with
-  the SSH implementation.
+
+_UNIX_SUN_PATH_MAX = 103 if sys.platform == 'darwin' else 107
+# OpenSSH expands %C to 40 hex chars and appends a 17-char bind suffix.
+_OPENSSH_CONTROL_EXPANSION_LEN = 57
+
+
+def _ssh_control_socket_dir() -> str:
+  candidate = os.path.join(socket_dir(), 'ssh')
+  expanded_len = (
+      len(os.fsencode(os.path.join(candidate, 'wprs-')))
+      + _OPENSSH_CONTROL_EXPANSION_LEN
+  )
+  if expanded_len <= _UNIX_SUN_PATH_MAX:
+    return candidate
+  else:
+    return _private_tmp_dir('wprs-ssh')
+
+
+def _ssh_control_path() -> str:
+  return os.path.join(_ssh_control_socket_dir(), 'wprs-%C')
+
+
+def _hashed_socket_path(prefix: str, destination_hash: str) -> str:
+  base_dir = socket_dir()
+  full_path = os.path.join(base_dir, f'{prefix}_{destination_hash}.sock')
+  if len(os.fsencode(full_path)) <= _UNIX_SUN_PATH_MAX:
+    return full_path
+
+  short_name = f'{prefix}_{destination_hash[:16]}.sock'
+  short_path = os.path.join(base_dir, short_name)
+  if len(os.fsencode(short_path)) <= _UNIX_SUN_PATH_MAX:
+    return short_path
+  else:
+    return os.path.join(_private_tmp_dir('wprs'), short_name)
+
+
+def _validate_destination(destination: str) -> str:
+  if not destination:
+    raise ValueError('Destination must not be empty.')
+
+  if destination.startswith('-'):
+    raise ValueError(f'Destination {destination!r} must not start with "-".')
+
+  if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in destination):
+    raise ValueError(
+        f'Destination {destination!r} must not contain control characters.'
+    )
+
+  return destination
+
+
+def _ssh_target_args(destination: str) -> list[str]:
+  return ['--', _validate_destination(destination)]
+
+
+_SSH_MUX_TIMEOUT_S = 10
+
+
+def ssh_common_args(persist: bool = True) -> list[str]:
+  control_master = 'auto' if persist else 'no'
+  control_persist = 'yes' if persist else 'no'
+  return [
+      'ssh',
+      '-o', f'ControlMaster={control_master}',
+      '-o', f'ControlPath={_ssh_control_path()}',
+      '-o', f'ControlPersist={control_persist}',
+      '-o', 'Compression=no',
+      '-o', 'StreamLocalBindUnlink=yes',
+  ]
+
+
+def _ssh_mux_base_args(
+    args: argparse.Namespace, *, persist: bool = True
+) -> list[str]:
+  return ssh_common_args(persist=persist) + list(
+      args.additional_ssh_tunnel_args
+  )
+
+
+def _ssh_command_prefix(
+    args: argparse.Namespace, *, persist: bool = True
+) -> list[str]:
+  return _ssh_mux_base_args(args, persist=persist) + list(
+      args.additional_ssh_command_args
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class _DestinationCacheKey:
+  destination: str
+  ssh_tunnel_args: tuple[str, ...]
+  ssh_command_args: tuple[str, ...] = ()
+
+
+_hashed_destination_cache: dict[_DestinationCacheKey, str] = {}
+_remote_socket_dir_cache: dict[_DestinationCacheKey, str] = {}
+
+
+def clear_caches() -> None:
+  _hashed_destination_cache.clear()
+  _remote_socket_dir_cache.clear()
+
+
+def get_hashed_destination_params(args: argparse.Namespace) -> str:
+  """Returns a stable hash identifying the SSH destination parameters.
+
+  This keeps local socket and PID file paths unique per destination. It is
+  conceptually inspired by OpenSSH's %C token (see ControlPath and TOKENS in
+  `man ssh_config`), though it is not expected to be byte-compatible with
+  OpenSSH's implementation.
   """
-  cmd = SSH_COMMON_ARGS + ['-G', args.destination]
-  proc = subprocess.run(cmd, env=os.environ, check=True,
-                        start_new_session=True, capture_output=True,
-                        text=True)
+  key = _DestinationCacheKey(
+      args.destination,
+      tuple(args.additional_ssh_tunnel_args),
+  )
+  cached = _hashed_destination_cache.get(key)
+  if cached is not None:
+    return cached
+
+  cmd = (
+      _ssh_mux_base_args(args, persist=False)
+      + ['-G']
+      + _ssh_target_args(args.destination)
+  )
+  proc = subprocess.run(
+      cmd,
+      env=os.environ,
+      check=True,
+      start_new_session=True,
+      capture_output=True,
+      encoding='utf-8',
+      errors='replace',
+  )
 
   ssh_config_dict = {}
   for line in proc.stdout.splitlines():
     if not line.strip():
       continue
-    # The output of `ssh -G` may contain lines that do not contain config values.
+
+    # `ssh -G` may emit lines without a value.
     try:
       config_key, config_value = line.split(maxsplit=1)
     except ValueError:
       config_key, config_value = line.strip(), ''
+
     ssh_config_dict[config_key] = config_value
 
   local_hostname = socket.gethostname()
   ssh_connection_params = (
-      f'{local_hostname}{ssh_config_dict["hostname"]}{ssh_config_dict["port"]}{ssh_config_dict["user"]}{ssh_config_dict.get("proxyjump", "")}'
+      f'{local_hostname}'
+      f'{ssh_config_dict["hostname"]}'
+      f'{ssh_config_dict["port"]}'
+      f'{ssh_config_dict["user"]}'
+      f'{ssh_config_dict.get("proxyjump", "")}'
   )
-  return (
-      hashlib.sha256(ssh_connection_params.encode()).hexdigest()
+  digest = hashlib.sha256(ssh_connection_params.encode()).hexdigest()
+  _hashed_destination_cache[key] = digest
+  return digest
+
+
+def get_wprs_socket_path(args: argparse.Namespace) -> str:
+  return _hashed_socket_path('wprs', get_hashed_destination_params(args))
+
+
+def get_wprs_control_socket_path(args: argparse.Namespace) -> str:
+  return _hashed_socket_path('wprsc-ctrl', get_hashed_destination_params(args))
+
+
+def get_wprs_pid_file(args: argparse.Namespace) -> str:
+  return os.path.join(
+      socket_dir(), f'wprsc_{get_hashed_destination_params(args)}.pid'
   )
 
 
-def get_wprs_socket_path() -> str:
-  return os.path.join(socket_dir(), f'wprs_{get_hashed_destination_params()}.sock')
+def _unlink_local_wprs_sockets(args: argparse.Namespace) -> None:
+  unlink_if_exists(get_wprs_socket_path(args))
+  unlink_if_exists(get_wprs_control_socket_path(args))
 
 
-def get_wprs_control_socket_path() -> str:
-  return os.path.join(socket_dir(),
-                      f'wprsc-ctrl_{get_hashed_destination_params()}.sock')
-
-
-SSH_COMMON_ARGS = [
-  'ssh',
-  '-o', 'ControlMaster=auto',
-  '-o', f'ControlPath={socket_dir()}/ssh/wprs-%C',
-  '-o', 'ControlPersist=yes',
-]
-
-
-def start_ssh_tunnel() -> None:
-  ssh_socket_dir = os.path.join(socket_dir(), 'ssh')
-  os.makedirs(ssh_socket_dir, exist_ok=True)
-  os.chmod(ssh_socket_dir, stat.S_IRUSR|stat.S_IWUSR|stat.S_IXUSR)
-  cmd = (SSH_COMMON_ARGS +
-         ['-f', '-N', '-T'] +
-         args.additional_ssh_tunnel_args +
-         [args.destination])
+def start_ssh_tunnel(args: argparse.Namespace) -> None:
+  _ensure_private_dir(_ssh_control_socket_dir())
+  cmd = (
+      _ssh_mux_base_args(args)
+      + ['-f', '-N', '-T']
+      + _ssh_target_args(args.destination)
+  )
   print(f'Starting SSH tunnel: {cmd!r}')
   subprocess.run(cmd, env=os.environ, check=True, start_new_session=True)
 
 
-def stop_ssh_tunnel() -> None:
-  cmd = (SSH_COMMON_ARGS +
-         ['-O', 'exit'] +
-         [args.destination])
+def stop_ssh_tunnel(args: argparse.Namespace) -> None:
+  cmd = (
+      _ssh_mux_base_args(args, persist=False)
+      + ['-O', 'exit']
+      + _ssh_target_args(args.destination)
+  )
   print(f'Stopping SSH tunnel: {cmd!r}')
-  subprocess.run(cmd, env=os.environ)
   try:
-    os.unlink(get_wprs_socket_path())
-    os.unlink(get_wprs_control_socket_path())
-  except FileNotFoundError:
-    pass
+    subprocess.run(cmd, env=os.environ, timeout=_SSH_MUX_TIMEOUT_S)
+  except (subprocess.TimeoutExpired, OSError) as ex:
+    print(f'Warning: failed to stop SSH tunnel cleanly: {ex}', file=sys.stderr)
+
+  _unlink_local_wprs_sockets(args)
 
 
-def check_ssh_tunnel() -> bool:
-  cmd = (SSH_COMMON_ARGS +
-         ['-O', 'check'] +
-         [args.destination])
+def check_ssh_tunnel(args: argparse.Namespace) -> bool:
+  cmd = (
+      _ssh_mux_base_args(args, persist=False)
+      + ['-O', 'check']
+      + _ssh_target_args(args.destination)
+  )
   print(f'Checking SSH tunnel: {cmd!r}')
-  return subprocess.run(cmd, env=os.environ).returncode == 0
+  try:
+    return (
+        subprocess.run(
+            cmd, env=os.environ, timeout=_SSH_MUX_TIMEOUT_S
+        ).returncode
+        == 0
+    )
+  except subprocess.TimeoutExpired:
+    return False
 
 
-def remote_env_var(var: str) -> str:
-  return run_remote_command_with_stdout(['sh', '-c', f'"echo ${var}"'])
+def wait_for_ssh_tunnel(
+    args: argparse.Namespace,
+    timeout_s: float = 5.0,
+    poll_interval_s: float = 0.1,
+) -> None:
+  deadline = time.monotonic() + timeout_s
+  while not check_ssh_tunnel(args):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+      raise TimeoutError(
+          f'Timed out after {timeout_s:g}s waiting for SSH tunnel to'
+          f' {args.destination}.'
+      )
 
-def run_remote_command_with_stdout(remote_cmd: list[str]) -> str:
-  cmd = (SSH_COMMON_ARGS +
-        args.additional_ssh_command_args +
-        [args.destination] + remote_cmd)
+    time.sleep(min(poll_interval_s, remaining))
+
+
+_REMOTE_DIR_RESOLVE = (
+    'uid=$(id -u);'
+    ' if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then'
+    ' dir=$XDG_RUNTIME_DIR;'
+    ' elif [ -n "$uid" ] && [ -d "/run/user/$uid" ]'
+    ' && [ -w "/run/user/$uid" ]; then'
+    ' dir="/run/user/$uid";'
+    ' else'
+    ' if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then'
+    ' base=${TMPDIR%/};'
+    ' else base=/tmp; fi;'
+    ' dir="${base}/wprs-${uid:?}";'
+    ' (umask 077 && mkdir -p "$dir")'
+    ' && [ ! -L "$dir" ] && [ -d "$dir" ] && [ -O "$dir" ]'
+    ' && chmod 0700 "$dir" || exit 1;'
+    ' fi'
+)
+_REMOTE_SOCKET_DIR_PROBE = f'{_REMOTE_DIR_RESOLVE}; printf "%s\\n" "$dir"'
+
+
+def run_remote_command_with_stdout(
+    args: argparse.Namespace,
+    remote_cmd: Sequence[str],
+    *,
+    persist: bool = False,
+) -> str:
+  cmd = (
+      _ssh_command_prefix(args, persist=persist)
+      + _ssh_target_args(args.destination)
+      + [shlex.join(remote_cmd)]
+  )
   print(f'Running remote command with stdout: {remote_cmd!r}')
   return subprocess.run(
-    cmd,
-    env=os.environ,
-    check=True,
-    stdout=subprocess.PIPE,
-    text=True).stdout.strip()
+      cmd,
+      env=os.environ,
+      check=True,
+      stdout=subprocess.PIPE,
+      encoding='utf-8',
+      errors='replace',
+  ).stdout.strip()
 
-def remote_socket_dir() -> str:
-  return remote_env_var('XDG_RUNTIME_DIR') or remote_env_var('TEMPDIR') or '/tmp'
+
+def remote_socket_dir(args: argparse.Namespace) -> str:
+  key = _DestinationCacheKey(
+      args.destination,
+      tuple(args.additional_ssh_tunnel_args),
+      tuple(args.additional_ssh_command_args),
+  )
+  cached = _remote_socket_dir_cache.get(key)
+  if cached is not None:
+    return cached
+
+  probed = run_remote_command_with_stdout(
+      args, ['sh', '-c', _REMOTE_SOCKET_DIR_PROBE]
+  )
+  if not probed.startswith('/') or '\n' in probed:
+    raise RuntimeError(f'Invalid remote runtime directory: {probed!r}.')
+
+  remote_dir = probed.rstrip('/') or '/'
+  _remote_socket_dir_cache[key] = remote_dir
+  return remote_dir
 
 
-def forward_wprs_sock() -> None:
-  cmd = (SSH_COMMON_ARGS +
-         ['-O', 'forward',
-          '-L', f'{get_wprs_socket_path()}:{remote_socket_dir()}/wprs.sock',
-          '-L', f'{get_wprs_control_socket_path()}:{remote_socket_dir()}/wprsc-ctrl.sock']
-         + [args.destination])
+_ENV_OPTIONS_WITH_VALUE = frozenset(('-u', '--unset', '-C', '--chdir'))
+
+
+def _build_remote_env_argv(
+    args: argparse.Namespace,
+    cmd: Sequence[str],
+    env: Mapping[str, str],
+) -> list[str]:
+  leading_opts: list[str] = []
+  trailing_env: list[str] = []
+  unset_vars: set[str] = set()
+  if args.additional_command_env_vars:
+    tokens = shlex.split(args.additional_command_env_vars)
+    idx = 0
+    while (
+        idx < len(tokens)
+        and tokens[idx].startswith('-')
+        and tokens[idx] != '--'
+    ):
+      token = tokens[idx]
+      leading_opts.append(token)
+      idx += 1
+      if token in _ENV_OPTIONS_WITH_VALUE and idx < len(tokens):
+        value = tokens[idx]
+        leading_opts.append(value)
+        if token in ('-u', '--unset'):
+          unset_vars.add(value)
+
+        idx += 1
+      elif token.startswith('--unset='):
+        unset_vars.add(token.removeprefix('--unset='))
+      elif token.startswith('-u') and len(token) > 2:
+        unset_vars.add(token[2:])
+
+    if idx < len(tokens) and tokens[idx] == '--':
+      idx += 1
+
+    trailing_env = tokens[idx:]
+
+  env_vars = [f'{k}={v}' for k, v in env.items() if k not in unset_vars]
+  if not (leading_opts or env_vars or trailing_env):
+    return list(cmd)
+
+  # In POSIX/GNU env, `--` terminates options before NAME=VALUE operands;
+  # wrap commands whose basename contains `=` so env does not parse them as
+  # variable assignments.
+  if cmd and '=' in cmd[0]:
+    target_cmd = ['sh', '-c', 'exec "$@"', '_', *cmd]
+  else:
+    target_cmd = list(cmd)
+
+  return ['env'] + leading_opts + ['--'] + env_vars + trailing_env + target_cmd
+
+
+def run_remote_command(
+    args: argparse.Namespace,
+    cmd: Sequence[str],
+    env: Mapping[str, str],
+    *,
+    persist: bool = True,
+) -> int:
+  remote_argv = _build_remote_env_argv(args, cmd, env)
+  ssh_cmd = (
+      _ssh_command_prefix(args, persist=persist)
+      + _ssh_target_args(args.destination)
+      + [shlex.join(remote_argv)]
+  )
+  print(f'Executing remote command: {ssh_cmd!r}')
+  return subprocess.run(ssh_cmd, env=os.environ).returncode
+
+
+def _wprs_socket_forward_args(args: argparse.Namespace) -> list[str]:
+  remote_dir = remote_socket_dir(args)
+  return [
+      '-L', f'{get_wprs_socket_path(args)}:{remote_dir}/wprs.sock',
+      '-L', f'{get_wprs_control_socket_path(args)}:{remote_dir}/wprsc-ctrl.sock',
+  ]
+
+
+def forward_wprs_sock(args: argparse.Namespace) -> None:
+  cmd = (
+      _ssh_mux_base_args(args, persist=False)
+      + ['-O', 'forward']
+      + _wprs_socket_forward_args(args)
+      + _ssh_target_args(args.destination)
+  )
   print(f'Forwarding wprs sockets: {cmd!r}')
-  subprocess.run(cmd, env=os.environ, check=True)
+  subprocess.run(cmd, env=os.environ, check=True, timeout=_SSH_MUX_TIMEOUT_S)
 
 
 def pulse_socket() -> str:
@@ -250,79 +485,128 @@ def pulse_socket() -> str:
     if pulse_server.startswith('unix:'):
       return pulse_server.removeprefix('unix:')
     else:
-      raise RuntimeError(f'PulseAudio server path {pulse_server} not supported.')
+      raise RuntimeError(
+          f'PulseAudio server path {pulse_server!r} is not supported.'
+      )
+
+  xrd = xdg_runtime_dir()
+  if xrd is None:
+    raise RuntimeError('PULSE_SERVER and XDG_RUNTIME_DIR are both unset.')
   else:
-    xrd = xdg_runtime_dir()
-    if xrd is None:
-      raise RuntimeError(f'PULSE_SERVER and XDG_RUNTIME_DIR are both unset.')
-    else:
-      return f'{xrd}/pulse/native'
+    return f'{xrd}/pulse/native'
 
 
-def forward_pulse_sock() -> None:
-  run_remote_command(['rm', '-fv', f'{remote_socket_dir()}/wprs-pulse'], {})
-  cmd = (SSH_COMMON_ARGS +
-         ['-O', 'forward',
-          '-R', f'{remote_socket_dir()}/wprs-pulse:{pulse_socket()}']
-         + [args.destination])
+def forward_pulse_sock(args: argparse.Namespace) -> None:
+  remote_pulse = f'{remote_socket_dir(args)}/wprs-pulse'
+  run_remote_command(args, ['rm', '-fv', remote_pulse], {}, persist=False)
+  cmd = (
+      _ssh_mux_base_args(args, persist=False)
+      + [
+          '-O', 'forward',
+          '-R', f'{remote_pulse}:{pulse_socket()}',
+      ]
+      + _ssh_target_args(args.destination)
+  )
   print(f'Forwarding pulseaudio socket: {cmd!r}')
-  subprocess.run(cmd, env=os.environ, check=True)
+  subprocess.run(cmd, env=os.environ, check=True, timeout=_SSH_MUX_TIMEOUT_S)
 
 
-def create_ssh_auth_sock_symlink() -> None:
-  cmd = (SSH_COMMON_ARGS +
-         [args.destination,
-          'sh', '-c', f'"ln -sf $SSH_AUTH_SOCK {remote_socket_dir()}/wprs-ssh-auth.sock"'])
+def forward_sockets(args: argparse.Namespace) -> None:
+  forward_wprs_sock(args)
+  if args.pulseaudio_forwarding:
+    forward_pulse_sock(args)
+
+
+def cancel_socket_forwards(args: argparse.Namespace) -> None:
+  forward_args = _wprs_socket_forward_args(args)
+  if args.pulseaudio_forwarding:
+    try:
+      local_pulse = pulse_socket()
+    except RuntimeError:
+      local_pulse = None
+
+    if local_pulse is not None:
+      forward_args.extend(
+          ['-R', f'{remote_socket_dir(args)}/wprs-pulse:{local_pulse}']
+      )
+
+  cmd = (
+      _ssh_mux_base_args(args, persist=False)
+      + ['-O', 'cancel']
+      + forward_args
+      + _ssh_target_args(args.destination)
+  )
+  print(f'Canceling stale SSH socket forwards: {cmd!r}')
+  try:
+    subprocess.run(cmd, env=os.environ, timeout=_SSH_MUX_TIMEOUT_S)
+  except subprocess.TimeoutExpired as ex:
+    print(
+        f'Warning: timed out canceling SSH socket forwards: {ex}',
+        file=sys.stderr,
+    )
+
+
+def create_ssh_auth_sock_symlink(args: argparse.Namespace) -> None:
+  symlink_path = f'{remote_socket_dir(args)}/wprs-ssh-auth.sock'
+  remote_cmd = [
+      'sh',
+      '-c',
+      'if [ -n "${SSH_AUTH_SOCK:-}" ]; then ln -sf "$SSH_AUTH_SOCK" "$1"; fi',
+      '_',
+      symlink_path,
+  ]
+  cmd = (
+      _ssh_command_prefix(args, persist=False)
+      + _ssh_target_args(args.destination)
+      + [shlex.join(remote_cmd)]
+  )
   print(f'Creating SSH_AUTH_SOCK symlink: {cmd!r}')
   subprocess.run(cmd, env=os.environ, check=True)
 
 
-def get_wprs_pid_file() -> str:
-  return os.path.join(socket_dir(),
-                      f'wprsc_{get_hashed_destination_params()}.pid')
-
-
-def wprsc_pid() -> int | None:
+def wprsc_pid(args: argparse.Namespace) -> int | None:
   try:
-    with open(get_wprs_pid_file(), 'r') as f:
+    with open(get_wprs_pid_file(args), 'r', encoding='utf-8') as f:
       return int(f.read().strip())
+
   except (FileNotFoundError, ValueError):
     return None
 
 
-def wprsc_proc() -> psutil.Process | None:
-  pid = wprsc_pid()
+def wprsc_proc(args: argparse.Namespace) -> psutil.Process | None:
+  pid = wprsc_pid(args)
   if pid is None:
     return None
 
   try:
-    return  psutil.Process(pid)
+    return psutil.Process(pid)
   except psutil.NoSuchProcess:
     return None
 
 
 def wprsc_env(wayland_debug: bool) -> dict[str, str]:
-  return {'WAYLAND_DEBUG': str(int(wayland_debug)),
-          'RUST_BACKTRACE': '1'}
+  return {
+      'WAYLAND_DEBUG': str(int(wayland_debug)),
+      'RUST_BACKTRACE': '1',
+  }
 
 
-def start_wprsc(cmd: list[str], wayland_debug: bool) -> None:
+def start_wprsc(
+    args: argparse.Namespace, cmd: list[str], wayland_debug: bool
+) -> None:
   env = os.environ | wprsc_env(wayland_debug)
   print(f'Executing wprsc: {cmd!r}')
   proc = subprocess.Popen(cmd, env=env, start_new_session=True)
-  with open(get_wprs_pid_file(), 'w') as f:
+  with open(get_wprs_pid_file(args), 'w', encoding='utf-8') as f:
     f.write(str(proc.pid))
 
 
-def stop_wprsc() -> None:
-  if (proc := wprsc_proc()) is not None:
-    print(f'Stopping wprsc ({proc.pid})')
+def stop_wprsc(args: argparse.Namespace) -> None:
+  if (proc := wprsc_proc(args)) is not None:
+    print(f'Stopping wprsc ({proc.pid}).')
     proc.terminate()
 
-  try:
-    os.unlink(get_wprs_pid_file())
-  except FileNotFoundError:
-    pass
+  unlink_if_exists(get_wprs_pid_file(args))
 
 
 @dataclasses.dataclass
@@ -354,45 +638,56 @@ class Capabilities:
     return cls(**d) if d is not None else None
 
 
-def query_capabilities() -> Capabilities | None:
-  # wait for wprsc to start and create the control socket
-  i = 0
-  while True:
+def query_capabilities(args: argparse.Namespace) -> Capabilities | None:
+  # Wait for wprsc to start and connect through the control socket.
+  for attempt in range(11):
     try:
       with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.connect(get_wprs_control_socket_path())
-        with s.makefile('rw') as f:
+        s.connect(get_wprs_control_socket_path(args))
+        with s.makefile('rw', encoding='utf-8') as f:
           f.write('caps\n')
           f.flush()
           resp = Response.from_json(f.readline().strip())
           return Capabilities.from_json(resp.payload_if_ok())
+
     except ConnectionError:
-      if i == 10:
+      if attempt == 10:
         raise
-      i+=1
+
       time.sleep(1)
 
-def get_title_prefix() -> list[str]:
+  raise RuntimeError('Failed to query wprsc capabilities.')
+
+
+def get_title_prefix(args: argparse.Namespace) -> list[str]:
   param = '--title-prefix='
   if args.title_prefix:
     return [f'{param}{args.title_prefix}: ']
   elif args.title_prefix_hostname:
-    return [f"{param}{run_remote_command_with_stdout(['hostname', '-f'])}: "]
+    hostname = run_remote_command_with_stdout(args, ['hostname', '-s'])
+    return [f'{param}{hostname}: ']
   elif args.title_prefix_fqdn:
-    return [f"{param}{run_remote_command_with_stdout(['hostname', '-s'])}: "]
+    fqdn = run_remote_command_with_stdout(args, ['hostname', '-f'])
+    return [f'{param}{fqdn}: ']
   else:
     return []
 
-def maybe_start_wprsc() -> Capabilities | None:
-  # Using different names for the forwarded socket paths allows e.g.
-  # running multiple instances without conflicts.
-  socket_args = [f'--socket={get_wprs_socket_path()}',
-                 f'--control-socket={get_wprs_control_socket_path()}']
 
-  cmd = ([args.wprsc_path] + args.wprsc_args + get_title_prefix()
-         + socket_args)
+def maybe_start_wprsc(args: argparse.Namespace) -> Capabilities | None:
+  # Using different names for the forwarded socket paths allows running
+  # multiple instances without conflicts.
+  socket_args = [
+      f'--socket={get_wprs_socket_path(args)}',
+      f'--control-socket={get_wprs_control_socket_path(args)}',
+  ]
+  cmd = (
+      [args.wprsc_path]
+      + list(args.wprsc_args)
+      + get_title_prefix(args)
+      + socket_args
+  )
   should_start_wprsc = False
-  proc = wprsc_proc()
+  proc = wprsc_proc(args)
 
   if proc is None:
     should_start_wprsc = True
@@ -406,29 +701,11 @@ def maybe_start_wprsc() -> Capabilities | None:
         should_start_wprsc = True
 
   if should_start_wprsc:
-    stop_wprsc()
-    start_wprsc(cmd, args.wprsc_wayland_debug)
+    stop_wprsc(args)
+    start_wprsc(args, cmd, args.wprsc_wayland_debug)
 
-  return query_capabilities()
+  return query_capabilities(args)
 
-
-def run_remote_command(cmd: list[str], env: dict[str, str]) -> None:
-  env_cmd = (
-    ['env'] +
-    [f'{k}={v}' for k, v in env.items()] +
-    args.additional_command_env_vars.split()
-  )
-
-  cmd = (
-    SSH_COMMON_ARGS +
-    args.additional_ssh_command_args +
-    [args.destination] +
-    env_cmd +
-    cmd
-  )
-
-  print(f'Executing remote command: {cmd!r}')
-  subprocess.run(cmd, env=os.environ)
 
 def get_x_cursor_size() -> str:
   default = '24'
@@ -440,8 +717,14 @@ def get_x_cursor_size() -> str:
   print(f'Executing local command: {cmd!r}')
 
   try:
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=sys.stderr,
-                            close_fds=True, text=True)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=sys.stderr,
+        close_fds=True,
+        encoding='utf-8',
+        errors='replace',
+    )
   except FileNotFoundError:
     return default
 
@@ -453,88 +736,370 @@ def get_x_cursor_size() -> str:
 
   except subprocess.TimeoutExpired:
     proc.kill()
-    (stdout, _) = proc.communicate()
-  except Exception:
+    proc.communicate()
+  except (OSError, UnicodeDecodeError):
     proc.terminate()
+    proc.wait()
 
   return default
 
+
 def get_env_vars_to_forward() -> dict[str, str]:
-    vars = ['KDE_FULL_SESSION', 'KDE_SESSION_VERSION']
-    return {var: os.environ[var] for var in vars if var in os.environ}
+  env_names = ['KDE_FULL_SESSION', 'KDE_SESSION_VERSION']
+  return {var: os.environ[var] for var in env_names if var in os.environ}
 
-def start_remote_command(caps: Capabilities | None) -> None:
+
+# Run the remote command in a foreground child shell that records its own PID
+# before exec'ing `env ... <cmd>` so SIGINT/SIGQUIT keep default disposition
+# (POSIX non-interactive shells ignore SIGINT on `&` background jobs), stdin
+# stays attached, and the outer shell removes the pidfile on exit.
+_REMOTE_RUN_OUTER = (
+    'pidfile=$1; inner=$2; shift 2;'
+    ' trap \'rm -f "$pidfile"\' EXIT;'
+    ' trap \'rm -f "$pidfile"; exit 130\' INT;'
+    ' trap \'rm -f "$pidfile"; exit 143\' TERM;'
+    ' trap \'rm -f "$pidfile"; exit 129\' HUP;'
+    ' sh -c "$inner" _ "$pidfile" "$@";'
+    ' rc=$?; rm -f "$pidfile"; exit "$rc"'
+)
+_REMOTE_RUN_INNER = 'printf "%s\\n" "$$" > "$1"; shift; exec "$@"'
+
+
+class _TerminationSignal(BaseException):
+  """Raised internally when SIGTERM or SIGHUP interrupts a remote command."""
+
+  def __init__(self, signum: int) -> None:
+    super().__init__(signum)
+    self.signum = signum
+
+
+def _raise_termination_signal(signum: int, _frame: FrameType | None) -> None:
+  raise _TerminationSignal(signum)
+
+
+def _signal_remote_pid(
+    args: argparse.Namespace,
+    pidfile: str,
+    signal_name: str,
+    *,
+    remove_pidfile: bool = False,
+) -> None:
+  cleanup = ' rm -f "$1";' if remove_pidfile else ''
+  script = (
+      f'if [ -f "$1" ]; then pid=$(cat "$1");{cleanup}'
+      f' [ -n "$pid" ] && kill -{signal_name} "$pid" 2>/dev/null; fi'
+  )
+  remote_cmd = ['sh', '-c', script, '_', pidfile]
+  cmd = (
+      _ssh_command_prefix(args, persist=False)
+      + _ssh_target_args(args.destination)
+      + [shlex.join(remote_cmd)]
+  )
+  try:
+    subprocess.run(cmd, env=os.environ, timeout=5)
+  except (subprocess.TimeoutExpired, OSError):
+    pass
+
+
+def start_remote_command(
+    args: argparse.Namespace, caps: Capabilities | None
+) -> int:
+  remote_dir = remote_socket_dir(args)
   env = {
-    'WAYLAND_DEBUG': str(int(args.command_wayland_debug)),
-    'WAYLAND_DISPLAY': args.wprsd_wayland_display,
-    'SSH_AUTH_SOCK': f'{remote_socket_dir()}/wprs-ssh-auth.sock',
-    'XCURSOR_SIZE': get_x_cursor_size(),
-    'XDG_SESSION_TYPE': 'wayland', # Ensure session type is set to wayland for Qt apps.
+      'XDG_RUNTIME_DIR': remote_dir,
+      'WAYLAND_DEBUG': str(int(args.command_wayland_debug)),
+      'WAYLAND_DISPLAY': args.wprsd_wayland_display,
+      'SSH_AUTH_SOCK': f'{remote_dir}/wprs-ssh-auth.sock',
+      'XCURSOR_SIZE': get_x_cursor_size(),
+      # Ensure session type is set to wayland for Qt apps.
+      'XDG_SESSION_TYPE': 'wayland',
   }
-
   env.update(get_env_vars_to_forward())
 
   if args.xwayland:
     if caps and caps.xwayland:
       env['DISPLAY'] = args.wprsd_xwayland_display
     else:
-      print('WARNING: xwayland requested but wprsd has xwayland disabled.',
-            file=sys.stderr)
+      print(
+          'Warning: xwayland requested, but wprsd has xwayland disabled.',
+          file=sys.stderr,
+      )
 
   if args.pulseaudio_forwarding:
-    env['PULSE_SERVER'] = f'unix:{remote_socket_dir()}/wprs-pulse'
+    env['PULSE_SERVER'] = f'unix:{remote_dir}/wprs-pulse'
 
-  cmd = [args.remote_command] + args.argument
+  pidfile = f'{remote_dir}/wprs-cmd-{secrets.token_hex(8)}.pid'
+  remote_argv = (
+      ['sh', '-c', _REMOTE_RUN_OUTER, '_', pidfile, _REMOTE_RUN_INNER]
+      + _build_remote_env_argv(
+          args, [args.remote_command] + list(args.argument), env
+      )
+  )
+  ssh_cmd = (
+      _ssh_command_prefix(args, persist=False)
+      + _ssh_target_args(args.destination)
+      + [shlex.join(remote_argv)]
+  )
+  print(f'Executing remote command: {ssh_cmd!r}')
 
-  # TODO: maybe make ctrl+c kill the remote process.
-  run_remote_command(cmd, env)
-
-
-def forward_sockets() -> None:
-  forward_wprs_sock()
-  if args.pulseaudio_forwarding:
-    forward_pulse_sock()
-
-
-def attach() -> Capabilities | None:
-  if not check_ssh_tunnel():
-    start_ssh_tunnel()
-
-  # Sometimes forwarding the sockets doesn't work and restarting the ssh
-  # connection helps. TODO: try to make this less flaky.
+  # Isolate ssh in its own session so terminal SIGINT hits wprs first instead
+  # of killing ssh before SIGTERM escalation and pidfile cleanup can run.
+  proc = subprocess.Popen(ssh_cmd, env=os.environ, start_new_session=True)
+  prev_sigint = signal.getsignal(signal.SIGINT)
+  prev_sigterm = signal.signal(signal.SIGTERM, _raise_termination_signal)
+  prev_sighup = signal.signal(signal.SIGHUP, _raise_termination_signal)
   try:
-    forward_sockets()
-  except subprocess.CalledProcessError:
-    detach()
-    start_ssh_tunnel()
-    forward_sockets()
+    try:
+      return proc.wait()
+    except (KeyboardInterrupt, _TerminationSignal) as ex:
+      signal.signal(signal.SIGINT, signal.SIG_IGN)
+      signal.signal(signal.SIGTERM, signal.SIG_IGN)
+      signal.signal(signal.SIGHUP, signal.SIG_IGN)
+      signum = (
+          ex.signum if isinstance(ex, _TerminationSignal) else signal.SIGINT
+      )
+      _signal_remote_pid(args, pidfile, 'INT')
+      try:
+        proc.wait(timeout=3)
+      except subprocess.TimeoutExpired:
+        _signal_remote_pid(args, pidfile, 'TERM', remove_pidfile=True)
+        try:
+          proc.terminate()
+        except ProcessLookupError:
+          pass
 
-  create_ssh_auth_sock_symlink()
+        try:
+          proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+          try:
+            proc.kill()
+          except ProcessLookupError:
+            pass
 
-  return maybe_start_wprsc()
+          proc.wait()
+
+      return 128 + int(signum)
+
+  finally:
+    signal.signal(signal.SIGINT, prev_sigint)
+    signal.signal(signal.SIGTERM, prev_sigterm)
+    signal.signal(signal.SIGHUP, prev_sighup)
 
 
-def detach() -> None:
-  stop_wprsc()
-  stop_ssh_tunnel()
+def detach(args: argparse.Namespace) -> None:
+  stop_wprsc(args)
+  stop_ssh_tunnel(args)
+  clear_caches()
 
 
-def run() -> None:
-  start_remote_command(attach())
+def attach(args: argparse.Namespace) -> Capabilities | None:
+  started_tunnel = False
+  if not check_ssh_tunnel(args):
+    _unlink_local_wprs_sockets(args)
+    start_ssh_tunnel(args)
+    started_tunnel = True
+
+  succeeded = False
+  try:
+    if started_tunnel:
+      wait_for_ssh_tunnel(args)
+
+    try:
+      forward_sockets(args)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+      retried = False
+      if check_ssh_tunnel(args):
+        time.sleep(0.25)
+        try:
+          cancel_socket_forwards(args)
+          _unlink_local_wprs_sockets(args)
+          forward_sockets(args)
+          retried = True
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+          retried = False
+
+      if not retried:
+        started_tunnel = False
+        detach(args)
+        start_ssh_tunnel(args)
+        started_tunnel = True
+        wait_for_ssh_tunnel(args)
+        forward_sockets(args)
+
+    create_ssh_auth_sock_symlink(args)
+
+    caps = maybe_start_wprsc(args)
+    succeeded = True
+    return caps
+
+  finally:
+    if started_tunnel and not succeeded:
+      stop_ssh_tunnel(args)
 
 
-def restart_wprsd() -> None:
-  run_remote_command(['systemctl', '--user', 'restart', 'wprsd.service'], {})
-  detach()
+def run(args: argparse.Namespace) -> int:
+  return start_remote_command(args, attach(args))
 
 
-parser_attach.set_defaults(func=attach)
-parser_detach.set_defaults(func=detach)
-parser_run.set_defaults(func=run)
-parser_restart_wprsd.set_defaults(func=restart_wprsd)
+def restart_wprsd(args: argparse.Namespace) -> None:
+  run_remote_command(
+      args,
+      ['systemctl', '--user', 'restart', 'wprsd.service'],
+      {},
+      persist=False,
+  )
+  detach(args)
 
-args = parser.parse_args()
-print(f'Args: {args}')
-if not args.subcommands:
-  raise parser.error("A subcommand must be provided.")
-args.func()
+
+def build_parser() -> argparse.ArgumentParser:
+  parser = argparse.ArgumentParser(
+      prog='wprs',
+      description='A launcher/control script for wprsc.',
+  )
+  parser.add_argument(
+      '--pulseaudio-forwarding',
+      type=boolean,
+      choices=[True, False],
+      default=True,
+  )
+  parser.add_argument(
+      '--wprsc-path',
+      default='wprsc',
+  )
+  parser.add_argument(
+      '--wprsc-wayland-debug',
+      type=boolean,
+      choices=[True, False],
+      default=False,
+  )
+  parser.add_argument(
+      '--wprsc-args',
+      type=shlex.split,
+      default='',
+  )
+  parser.add_argument(
+      '--additional-ssh-tunnel-args',
+      type=shlex.split,
+      default='',
+  )
+  parser.add_argument(
+      '--additional-ssh-command-args',
+      type=shlex.split,
+      default='',
+  )
+  parser.add_argument(
+      '--additional-command-env-vars',
+      default='',
+  )
+  parser.add_argument(
+      '--command-wayland-debug',
+      type=boolean,
+      choices=[True, False],
+      default=False,
+  )
+  parser.add_argument(
+      '--wprsd-wayland-display',
+      default='wprs-0',
+      help='The WAYLAND_DISPLAY wprsd is listening on.',
+  )
+  parser.add_argument(
+      '--xwayland',
+      type=boolean,
+      choices=[True, False],
+      default=True,
+  )
+  parser.add_argument(
+      '--wprsd-xwayland-display',
+      default=':100',
+      help='The DISPLAY wprsd is listening on.',
+  )
+  parser.add_argument(
+      '--print-stacktrace',
+      type=boolean,
+      choices=[True, False],
+      default=True,
+      dest='debug',
+      help='Adds python stacktrace context to errors.',
+  )
+
+  title_prefix_group = parser.add_mutually_exclusive_group()
+  title_prefix_group.add_argument(
+      '--title-prefix',
+      type=str,
+      help='Prefix window titles with a string.',
+      default='',
+  )
+  title_prefix_group.add_argument(
+      '--title-prefix-hostname',
+      type=boolean,
+      choices=[True, False],
+      help='Prefix window titles with the remote hostname.',
+      default=False,
+  )
+  title_prefix_group.add_argument(
+      '--title-prefix-fqdn',
+      type=boolean,
+      choices=[True, False],
+      help='Prefix window titles with the remote fqdn.',
+      default=False,
+  )
+
+  parser.add_argument('destination')
+
+  subparsers = parser.add_subparsers(title='subcommands', dest='subcommands')
+  subparsers.add_parser(
+      'attach',
+      help='Start wprsc and connect to a remote wprsd session.',
+  )
+  subparsers.add_parser(
+      'detach',
+      help='Stop wprsc. The remote wprsd session will persist.',
+  )
+
+  parser_run = subparsers.add_parser(
+      'run',
+      help='Run a remote application under wprs, attaching if necessary.',
+  )
+  parser_run.add_argument('remote_command')
+  parser_run.add_argument('argument', nargs='*')
+
+  subparsers.add_parser(
+      'restart-wprsd',
+      help=(
+          'Restart the remote wprsd, useful if it is stuck or in a bad state.'
+          ' This will terminate any remote applications running against wprsd.'
+      ),
+  )
+  return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+  global _print_stacktrace
+  _print_stacktrace = True
+  parser = build_parser()
+  parsed_args = parser.parse_args(argv)
+  try:
+    _validate_destination(parsed_args.destination)
+  except ValueError as ex:
+    parser.error(str(ex))
+
+  _print_stacktrace = parsed_args.debug
+  print(f'Args: {parsed_args}')
+  if parsed_args.subcommands == 'attach':
+    attach(parsed_args)
+    return 0
+  elif parsed_args.subcommands == 'detach':
+    detach(parsed_args)
+    return 0
+  elif parsed_args.subcommands == 'run':
+    return run(parsed_args)
+  elif parsed_args.subcommands == 'restart-wprsd':
+    restart_wprsd(parsed_args)
+    return 0
+  else:
+    parser.error('A subcommand must be provided.')
+
+
+if __name__ == '__main__':
+  sys.excepthook = exception_handler
+  sys.exit(main())
