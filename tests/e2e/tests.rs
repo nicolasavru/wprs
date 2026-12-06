@@ -13315,3 +13315,436 @@ fn e2e_xdg_foreign_v2_importer_destroy_and_abrupt_exporter_disconnect_clear_host
     });
     assert!(h.app.protocol_error().is_none());
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_toplevel_drag_v1_tab_tear_pre_commit_live_reattach_and_existing_window_drag() {
+    const BTN_LEFT: u32 = 0x110;
+    const MIME_TAB: &str = "application/x-wprs-tab";
+
+    let mut h = E2eHarness::with_mock_host(
+        "xdg-toplevel-drag-v1",
+        ClientOptions::default(),
+        MockHost::with_xdg_toplevel_drag(true),
+    );
+    assert_eq!(h.app.xdg_toplevel_drag_global_version(), Some(1));
+    assert_eq!(h.host.state.xdg_toplevel_drag_bind_count, 1);
+
+    let find_host_idx = |h: &E2eHarness, app_id: &str| -> Option<usize> {
+        (0..h.host.toplevel_count())
+            .find(|&idx| h.host.toplevel_app_id(idx).as_deref() == Some(app_id))
+    };
+
+    // Map the origin browser window.
+    let origin_frame = make_pattern_frame(200, 140, 83);
+    let (origin, _origin_buf) = map_initial_toplevel(
+        &mut h,
+        "Origin Browser",
+        "org.wprs.e2e.toplevel_drag.origin",
+        None,
+        200,
+        140,
+        &origin_frame,
+    );
+    let origin_idx = find_host_idx(&h, "org.wprs.e2e.toplevel_drag.origin")
+        .expect("Origin toplevel must exist on host.");
+    let origin_host_surface = h.host.toplevel_surface(origin_idx);
+    let origin_host_surface_id = h.host.toplevel_surface_id(origin_idx);
+
+    // 1. Flow A (Chrome-style tab tearing): press BTN_LEFT, create data_source
+    //    + xdg_toplevel_drag_v1 before start_drag, create an uncommitted tear
+    //    toplevel, attach it BEFORE its initial wl_surface.commit(), commit it,
+    //    map it, unmap it, re-attach it live, and finish with a validated drop.
+    h.host.pointer_motion(&origin_host_surface, 60.0, 40.0);
+    h.host.pointer_button(BTN_LEFT, true);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives initial BTN_LEFT press",
+        |h| {
+            h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Button {
+                        button: BTN_LEFT,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        },
+    );
+    let serial1 = h
+        .app
+        .state
+        .pointer_events
+        .iter()
+        .rev()
+        .find_map(|ev| match ev {
+            AppPointerEvent::Button {
+                serial,
+                button: BTN_LEFT,
+                pressed: true,
+            } => Some(*serial),
+            _ => None,
+        })
+        .expect("BTN_LEFT press serial missing.");
+
+    let source1 = h
+        .app
+        .create_dnd_source(&[MIME_TAB], ClientDndAction::Move, b"tab-1".to_vec());
+    let source1_id = source1.id();
+    let drag1 = h.app.get_xdg_toplevel_drag(&source1);
+    h.app.start_drag(&source1, &origin, serial1);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host starts drag1 and creates xdg_toplevel_drag_v1",
+        |h| {
+            h.host.state.client_dnd_started_count == 1
+                && h.host.state.xdg_toplevel_drag_created == 1
+        },
+    );
+    assert!(h.host.state.xdg_toplevel_drag_attaches.is_empty());
+
+    // Create uncommitted torn-tab toplevel and attach BEFORE its initial commit.
+    let tear = h
+        .app
+        .create_uncommitted_toplevel("Torn Tab", "org.wprs.e2e.toplevel_drag.tear");
+    let tear_xdg_id = tear.xdg_surface.id();
+    drag1.attach(&tear.xdg_toplevel, -45, -16);
+    h.app.flush();
+    h.roundtrip_app();
+    assert!(
+        h.host.state.xdg_toplevel_drag_attaches.is_empty(),
+        "Pre-commit attach must wait for tear toplevel's initial wl_surface.commit().",
+    );
+
+    // Initial bufferless commit flushes attach strictly before initial host commit.
+    tear.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives pre-commit attach and tear receives initial configure",
+        |h| {
+            h.host.state.xdg_toplevel_drag_attaches.len() == 1
+                && h.app
+                    .state
+                    .toplevel_configures
+                    .iter()
+                    .any(|cfg| cfg.xdg_surface_id == tear_xdg_id)
+        },
+    );
+    let tear_idx = find_host_idx(&h, "org.wprs.e2e.toplevel_drag.tear")
+        .expect("Tear toplevel must exist on host.");
+    let tear_host_surface_id = h.host.toplevel_surface_id(tear_idx);
+    assert_eq!(h.host.state.xdg_toplevel_drag_attaches.len(), 1);
+    let rec0 = &h.host.state.xdg_toplevel_drag_attaches[0];
+    assert_eq!(rec0.surface_id, tear_host_surface_id);
+    assert_eq!((rec0.x_offset, rec0.y_offset), (-45, -16));
+    assert!(
+        rec0.before_initial_commit,
+        "Pre-commit tab-tear attach must arrive on host before the initial wl_surface.commit().",
+    );
+    assert!(!rec0.before_start_drag);
+
+    // Map `tear` with pixels.
+    let tear_serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == tear_xdg_id)
+        .expect("Tear configure missing.")
+        .serial;
+    let tear_frame = make_pattern_frame(160, 100, 89);
+    let tear_buf = h
+        .app
+        .create_shm_buffer(160, 100, wl_shm::Format::Argb8888, &tear_frame);
+    tear.xdg_surface.ack_configure(tear_serial);
+    tear.xdg_surface.set_window_geometry(0, 0, 160, 100);
+    tear.surface.attach(Some(&tear_buf.wl_buffer), 0, 0);
+    tear.surface.damage_buffer(0, 0, 160, 100);
+    tear.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "tear frame rendered on host", |h| {
+        find_host_idx(h, "org.wprs.e2e.toplevel_drag.tear")
+            .and_then(|idx| h.host.toplevel_buffer(idx))
+            .is_some_and(|b| b.pixels == tear_frame)
+    });
+
+    // Unmap `tear` (auto-detaches) and re-attach it live with a new offset.
+    tear.surface.attach(None, 0, 0);
+    tear.surface.commit();
+    drag1.attach(&tear.xdg_toplevel, 14, 22);
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives live re-attach after tear unmap",
+        |h| h.host.state.xdg_toplevel_drag_attaches.len() == 2,
+    );
+    let rec1 = &h.host.state.xdg_toplevel_drag_attaches[1];
+    assert_eq!(rec1.surface_id, tear_host_surface_id);
+    assert_eq!((rec1.x_offset, rec1.y_offset), (14, 22));
+    assert!(!rec1.before_initial_commit);
+    assert!(!rec1.before_start_drag);
+
+    // Move pointer over `origin`, accept the DnD offer, and drop -> validated
+    // drop delivers `dnd_drop_performed`, app destroys `drag1` cleanly, then
+    // finishes the offer -> `dnd_finished`.
+    h.host.pointer_motion(&origin_host_surface, 70.0, 50.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives DnD enter on origin",
+        |h| {
+            h.app
+                .state
+                .dnd_events
+                .iter()
+                .any(|ev| matches!(ev, AppDndEvent::Enter { .. }))
+        },
+    );
+    let enter_serial = h
+        .app
+        .state
+        .dnd_events
+        .iter()
+        .rev()
+        .find_map(|ev| match ev {
+            AppDndEvent::Enter { serial, .. } => Some(*serial),
+            _ => None,
+        })
+        .expect("DnD enter serial missing.");
+    h.app
+        .accept_dnd_offer(enter_serial, MIME_TAB, ClientDndAction::Move);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "DnD Move action negotiated before drop",
+        |h| {
+            h.app
+                .state
+                .dnd_events
+                .iter()
+                .any(|ev| matches!(ev, AppDndEvent::Action(ClientDndAction::Move)))
+        },
+    );
+    h.host.dnd_drop();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "source1 receives dnd_drop_performed and host drops xdg_toplevel_drag_v1",
+        |h| {
+            h.app.state.data_source_drop_performed.contains(&source1_id)
+                && h.host.state.xdg_toplevel_drag_destroyed == 1
+        },
+    );
+    drag1.destroy();
+    h.app.finish_dnd_offer();
+    h.pump_until(DEFAULT_TIMEOUT, "source1 receives dnd_finished", |h| {
+        h.app.state.data_source_finished.contains(&source1_id)
+    });
+    source1.destroy();
+    h.app.flush();
+    h.roundtrip_app();
+
+    // 2. Flow B (existing window drag): attach already-mapped `origin` BEFORE
+    //    `start_drag`, then cancel the drag (drop with no target).
+    let prev_btn_count = h.app.state.pointer_events.len();
+    h.host.pointer_motion(&origin_host_surface, 80.0, 45.0);
+    h.host.pointer_button(BTN_LEFT, true);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives second BTN_LEFT press",
+        |h| {
+            h.app.state.pointer_events[prev_btn_count..]
+                .iter()
+                .any(|ev| {
+                    matches!(
+                        ev,
+                        AppPointerEvent::Button {
+                            button: BTN_LEFT,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                })
+        },
+    );
+    let serial2 = h.app.state.pointer_events[prev_btn_count..]
+        .iter()
+        .rev()
+        .find_map(|ev| match ev {
+            AppPointerEvent::Button {
+                serial,
+                button: BTN_LEFT,
+                pressed: true,
+            } => Some(*serial),
+            _ => None,
+        })
+        .expect("Second BTN_LEFT press serial missing.");
+
+    let source2 = h
+        .app
+        .create_dnd_source(&[MIME_TAB], ClientDndAction::Move, b"win-drag".to_vec());
+    let source2_id = source2.id();
+    let drag2 = h.app.get_xdg_toplevel_drag(&source2);
+    drag2.attach(&origin.xdg_toplevel, -12, -8);
+    h.app.start_drag(&source2, &origin, serial2);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives pre-start_drag attach for existing origin window",
+        |h| {
+            h.host.state.client_dnd_started_count == 2
+                && h.host.state.xdg_toplevel_drag_created == 2
+                && h.host.state.xdg_toplevel_drag_attaches.len() == 3
+        },
+    );
+    let rec2 = &h.host.state.xdg_toplevel_drag_attaches[2];
+    assert_eq!(rec2.surface_id, origin_host_surface_id);
+    assert_eq!((rec2.x_offset, rec2.y_offset), (-12, -8));
+    assert!(!rec2.before_initial_commit);
+    assert!(
+        rec2.before_start_drag,
+        "Existing-window attach issued before start_drag must reach host before wl_data_device.start_drag.",
+    );
+
+    // Move pointer off surfaces and release -> cancelled.
+    h.host.pointer_leave();
+    h.host.dnd_drop();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "source2 receives cancelled and host destroys drag2",
+        |h| {
+            h.app.state.data_source_cancelled.contains(&source2_id)
+                && h.host.state.xdg_toplevel_drag_destroyed == 2
+        },
+    );
+    drag2.destroy();
+    source2.destroy();
+    tear.destroy();
+    origin.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "toplevel drag windows torn down", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+
+    // Disconnect `wprsc` and verify clean RAII manager teardown and zero errors.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes xdg_toplevel_drag_manager_v1.destroy",
+        |h| h.host.state.xdg_toplevel_drag_manager_destroyed == 1,
+    );
+    assert_eq!(h.host.state.xdg_toplevel_drag_invalid_source_errors, 0);
+    assert_eq!(h.host.state.xdg_toplevel_drag_toplevel_attached_errors, 0);
+    assert_eq!(h.host.state.xdg_toplevel_drag_ongoing_drag_errors, 0);
+    assert!(h.app.protocol_error().is_none());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_xdg_toplevel_drag_v1_missing_host_global_degrades_gracefully() {
+    const BTN_LEFT: u32 = 0x110;
+    const MIME_TAB: &str = "application/x-wprs-tab";
+
+    let mut h = E2eHarness::with_mock_host(
+        "xdg-toplevel-drag-missing-host",
+        ClientOptions::default(),
+        MockHost::with_xdg_toplevel_drag(false),
+    );
+    assert_eq!(h.app.xdg_toplevel_drag_global_version(), Some(1));
+    assert_eq!(h.host.state.xdg_toplevel_drag_bind_count, 0);
+
+    let origin_frame = make_pattern_frame(160, 120, 97);
+    let (origin, _origin_buf) = map_initial_toplevel(
+        &mut h,
+        "Origin Without Host Drag",
+        "org.wprs.e2e.toplevel_drag.no_host.origin",
+        None,
+        160,
+        120,
+        &origin_frame,
+    );
+    let origin_host_surface = h.host.toplevel_surface(0);
+
+    h.host.pointer_motion(&origin_host_surface, 40.0, 30.0);
+    h.host.pointer_button(BTN_LEFT, true);
+    h.pump_until(DEFAULT_TIMEOUT, "remote app receives BTN_LEFT press", |h| {
+        h.app.state.pointer_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppPointerEvent::Button {
+                    button: BTN_LEFT,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+    });
+    let serial = h
+        .app
+        .state
+        .pointer_events
+        .iter()
+        .rev()
+        .find_map(|ev| match ev {
+            AppPointerEvent::Button {
+                serial,
+                button: BTN_LEFT,
+                pressed: true,
+            } => Some(*serial),
+            _ => None,
+        })
+        .expect("BTN_LEFT press serial missing.");
+
+    let source = h
+        .app
+        .create_dnd_source(&[MIME_TAB], ClientDndAction::Move, b"fallback".to_vec());
+    let source_id = source.id();
+    let drag = h.app.get_xdg_toplevel_drag(&source);
+    h.app.start_drag(&source, &origin, serial);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "normal DnD starts on host without xdg_toplevel_drag_v1",
+        |h| h.host.state.client_dnd_started_count == 1,
+    );
+
+    // Pre-commit attach + commit must not fail when host lacks the global.
+    let tear = h
+        .app
+        .create_uncommitted_toplevel("Fallback Tear", "org.wprs.e2e.toplevel_drag.no_host.tear");
+    let tear_xdg_id = tear.xdg_surface.id();
+    drag.attach(&tear.xdg_toplevel, -20, -10);
+    tear.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "tear toplevel still receives configure on host without xdg_toplevel_drag_v1",
+        |h| {
+            h.host.toplevel_count() == 2
+                && h.app
+                    .state
+                    .toplevel_configures
+                    .iter()
+                    .any(|cfg| cfg.xdg_surface_id == tear_xdg_id)
+        },
+    );
+
+    h.host.pointer_leave();
+    h.host.dnd_drop();
+    h.pump_until(DEFAULT_TIMEOUT, "fallback drag cancelled cleanly", |h| {
+        h.app.state.data_source_cancelled.contains(&source_id)
+    });
+
+    drag.destroy();
+    source.destroy();
+    tear.destroy();
+    origin.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "fallback test windows torn down", |h| {
+        h.host.toplevel_count() == 0
+    });
+    h.roundtrip_app();
+
+    assert_eq!(h.host.state.xdg_toplevel_drag_created, 0);
+    assert!(h.host.state.xdg_toplevel_drag_attaches.is_empty());
+    assert!(h.app.protocol_error().is_none());
+}

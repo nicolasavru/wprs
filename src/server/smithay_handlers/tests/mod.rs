@@ -34,6 +34,7 @@ mod touch;
 mod xdg_dialog;
 mod xdg_foreign;
 mod xdg_shell;
+mod xdg_toplevel_drag;
 
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
@@ -58,6 +59,12 @@ use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_callback;
 use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_device;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::WlDataDeviceManager;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_offer::WlDataOffer;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_source;
+use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource;
 use smithay_client_toolkit::reexports::client::protocol::wl_fixes::WlFixes;
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
 use smithay_client_toolkit::reexports::client::protocol::wl_output;
@@ -132,6 +139,8 @@ use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surfac
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 use smithay_client_toolkit::reexports::protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_v1::XdgToplevelDragV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
@@ -376,6 +385,13 @@ pub(super) struct WireClientData {
     pub(super) toplevel_tag_manager: Option<XdgToplevelTagManagerV1>,
     pub(super) xdg_dialog_global: Option<(u32, u32)>,
     pub(super) xdg_wm_dialog: Option<XdgWmDialogV1>,
+    pub(super) data_device_manager: Option<WlDataDeviceManager>,
+    pub(super) data_device: Option<WlDataDevice>,
+    pub(super) data_source_drop_performed: usize,
+    pub(super) data_source_cancelled: usize,
+    pub(super) data_source_finished: usize,
+    pub(super) xdg_toplevel_drag_global: Option<(u32, u32)>,
+    pub(super) xdg_toplevel_drag_manager: Option<XdgToplevelDragManagerV1>,
     pub(super) xdg_exporter_global: Option<(u32, u32)>,
     pub(super) xdg_exporter: Option<ZxdgExporterV2>,
     pub(super) xdg_importer_global: Option<(u32, u32)>,
@@ -547,10 +563,30 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                             (),
                         ));
                 },
+                "wl_data_device_manager" => {
+                    let mgr =
+                        registry.bind::<WlDataDeviceManager, _, _>(name, version.min(3), qh, ());
+                    if let Some(seat) = state.seat.as_ref()
+                        && state.data_device.is_none()
+                    {
+                        state.data_device = Some(mgr.get_data_device(seat, qh, ()));
+                    }
+                    state.data_device_manager = Some(mgr);
+                },
                 "xdg_wm_dialog_v1" => {
                     state.xdg_dialog_global = Some((name, version));
                     state.xdg_wm_dialog =
                         Some(registry.bind::<XdgWmDialogV1, _, _>(name, version.min(1), qh, ()));
+                },
+                "xdg_toplevel_drag_manager_v1" => {
+                    state.xdg_toplevel_drag_global = Some((name, version));
+                    state.xdg_toplevel_drag_manager =
+                        Some(registry.bind::<XdgToplevelDragManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
                 },
                 "zxdg_exporter_v2" => {
                     state.xdg_exporter_global = Some((name, version));
@@ -927,6 +963,11 @@ impl Dispatch<client_seat::WlSeat, ()> for WireClientData {
             capabilities: smithay_client_toolkit::reexports::client::WEnum::Value(caps),
         } = event
         {
+            if let Some(mgr) = state.data_device_manager.as_ref()
+                && state.data_device.is_none()
+            {
+                state.data_device = Some(mgr.get_data_device(seat, qh, ()));
+            }
             state.seat_capabilities.push(caps);
             if caps.contains(client_seat::Capability::Pointer) && state.pointer.is_none() {
                 state.pointer = Some(seat.get_pointer(qh, ()));
@@ -1568,6 +1609,88 @@ impl Dispatch<XdgDialogV1, ()> for WireClientData {
         _state: &mut Self,
         _proxy: &XdgDialogV1,
         _event: <XdgDialogV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlDataDeviceManager, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlDataDeviceManager,
+        _event: <WlDataDeviceManager as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlDataDevice, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlDataDevice,
+        _event: wl_data_device::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+
+    event_created_child!(WireClientData, WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<WlDataOffer, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlDataOffer,
+        _event: <WlDataOffer as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlDataSource, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlDataSource,
+        event: wl_data_source::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::DndDropPerformed => state.data_source_drop_performed += 1,
+            wl_data_source::Event::Cancelled => state.data_source_cancelled += 1,
+            wl_data_source::Event::DndFinished => state.data_source_finished += 1,
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<XdgToplevelDragManagerV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgToplevelDragManagerV1,
+        _event: <XdgToplevelDragManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgToplevelDragV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgToplevelDragV1,
+        _event: <XdgToplevelDragV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,

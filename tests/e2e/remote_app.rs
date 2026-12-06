@@ -175,6 +175,8 @@ use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplev
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 use smithay_client_toolkit::reexports::protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_v1::XdgToplevelDragV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
@@ -625,6 +627,11 @@ pub struct AppClientState {
     toplevel_tag_manager: Option<XdgToplevelTagManagerV1>,
     xdg_dialog_global: Option<(u32, u32)>,
     xdg_wm_dialog: Option<XdgWmDialogV1>,
+    xdg_toplevel_drag_global: Option<(u32, u32)>,
+    xdg_toplevel_drag_manager: Option<XdgToplevelDragManagerV1>,
+    pub data_source_drop_performed: Vec<ObjectId>,
+    pub data_source_cancelled: Vec<ObjectId>,
+    pub data_source_finished: Vec<ObjectId>,
     xdg_exporter_global: Option<(u32, u32)>,
     xdg_exporter: Option<ZxdgExporterV2>,
     xdg_importer_global: Option<(u32, u32)>,
@@ -933,6 +940,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 "xdg_wm_dialog_v1" => {
                     state.xdg_dialog_global = Some((name, version));
                     state.xdg_wm_dialog = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "xdg_toplevel_drag_manager_v1" => {
+                    state.xdg_toplevel_drag_global = Some((name, version));
+                    state.xdg_toplevel_drag_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "zxdg_exporter_v2" => {
                     state.xdg_exporter_global = Some((name, version));
@@ -1289,6 +1301,30 @@ impl Dispatch<XdgDialogV1, ()> for AppClientState {
         _state: &mut Self,
         _proxy: &XdgDialogV1,
         _event: <XdgDialogV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgToplevelDragManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgToplevelDragManagerV1,
+        _event: <XdgToplevelDragManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgToplevelDragV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &XdgToplevelDragV1,
+        _event: <XdgToplevelDragV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -2665,7 +2701,14 @@ impl Dispatch<WlDataSource, ()> for AppClientState {
                     .clone();
                 state.active_writers.push(AsyncPipeWriter::new(fd, payload));
             },
+            wl_data_source::Event::DndDropPerformed => {
+                state.data_source_drop_performed.push(source.id());
+            },
+            wl_data_source::Event::DndFinished => {
+                state.data_source_finished.push(source.id());
+            },
             wl_data_source::Event::Cancelled => {
+                state.data_source_cancelled.push(source.id());
                 state.source_payloads.remove(&source.id());
                 source.destroy();
             },
@@ -3186,7 +3229,7 @@ impl Drop for AppShmBuffer {
 pub struct AppToplevel {
     pub surface: WlSurface,
     pub xdg_surface: XdgSurface,
-    xdg_toplevel: XdgToplevel,
+    pub xdg_toplevel: XdgToplevel,
     decoration: Option<ZxdgToplevelDecorationV1>,
 }
 
@@ -3851,6 +3894,78 @@ impl RemoteApp {
 
     pub fn xdg_dialog_global_version(&self) -> Option<u32> {
         self.state.xdg_dialog_global.map(|(_, version)| version)
+    }
+
+    pub fn xdg_toplevel_drag_global_version(&self) -> Option<u32> {
+        self.state
+            .xdg_toplevel_drag_global
+            .map(|(_, version)| version)
+    }
+
+    pub fn create_dnd_source(
+        &mut self,
+        mime_types: &[&str],
+        dnd_actions: DndAction,
+        payload: Vec<u8>,
+    ) -> WlDataSource {
+        let mgr = self
+            .state
+            .data_device_manager
+            .as_ref()
+            .expect("Remote app has not bound wl_data_device_manager.");
+        let source = mgr.create_data_source(&self.qh, ());
+        for mime in mime_types {
+            source.offer((*mime).to_string());
+        }
+        source.set_actions(dnd_actions);
+        self.state.source_payloads.insert(source.id(), payload);
+        source
+    }
+
+    pub fn get_xdg_toplevel_drag(&self, source: &WlDataSource) -> XdgToplevelDragV1 {
+        let mgr = self
+            .state
+            .xdg_toplevel_drag_manager
+            .as_ref()
+            .expect("Remote app does not have a bound xdg_toplevel_drag_manager_v1.");
+        mgr.get_xdg_toplevel_drag(source, &self.qh, ())
+    }
+
+    pub fn start_drag(&self, source: &WlDataSource, origin: &AppToplevel, serial: u32) {
+        let device = self
+            .state
+            .data_device
+            .as_ref()
+            .expect("Remote app has not created wl_data_device.");
+        device.start_drag(Some(source), &origin.surface, None, serial);
+        self.conn
+            .flush()
+            .expect("Failed to flush wl_data_device.start_drag.");
+    }
+
+    pub fn create_uncommitted_toplevel(&self, title: &str, app_id: &str) -> AppToplevel {
+        let compositor = self
+            .state
+            .compositor
+            .as_ref()
+            .expect("Remote app has not bound wl_compositor.");
+        let xdg_wm_base = self
+            .state
+            .xdg_wm_base
+            .as_ref()
+            .expect("Remote app has not bound xdg_wm_base.");
+        let surface = compositor.create_surface(&self.qh, ());
+        let xdg_surface = xdg_wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let xdg_id = xdg_surface.id();
+        let xdg_toplevel = xdg_surface.get_toplevel(&self.qh, xdg_id);
+        xdg_toplevel.set_title(title.to_string());
+        xdg_toplevel.set_app_id(app_id.to_string());
+        AppToplevel {
+            surface,
+            xdg_surface,
+            xdg_toplevel,
+            decoration: None,
+        }
     }
 
     pub fn xdg_exporter_global_version(&self) -> Option<u32> {

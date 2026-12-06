@@ -15,6 +15,7 @@
 //! Minimal in-process Smithay mock host compositor for `tests/e2e`.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::mem;
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
@@ -39,6 +40,7 @@ use smithay::input::dnd::DndGrabHandler;
 use smithay::input::dnd::DndTarget;
 use smithay::input::dnd::Source as DndSource;
 use smithay::input::dnd::SourceMetadata as DndSourceMetadata;
+use smithay::input::dnd::GrabType as DndGrabType;
 use smithay::input::keyboard::FilterResult;
 use smithay::input::keyboard::Keycode;
 use smithay::input::keyboard::XkbContext;
@@ -130,6 +132,10 @@ use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_wm_dialo
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_protocols::xdg::system_bell::v1::server::xdg_system_bell_v1;
 use smithay::reexports::wayland_protocols::xdg::system_bell::v1::server::xdg_system_bell_v1::XdgSystemBellV1;
+use smithay::reexports::wayland_protocols::xdg::toplevel_drag::v1::server::xdg_toplevel_drag_manager_v1;
+use smithay::reexports::wayland_protocols::xdg::toplevel_drag::v1::server::xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1;
+use smithay::reexports::wayland_protocols::xdg::toplevel_drag::v1::server::xdg_toplevel_drag_v1;
+use smithay::reexports::wayland_protocols::xdg::toplevel_drag::v1::server::xdg_toplevel_drag_v1::XdgToplevelDragV1;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay::reexports::wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_v1;
@@ -160,6 +166,7 @@ use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
+use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -295,6 +302,7 @@ pub struct HostSurfaceRecord {
     pub single_pixel_buffer: Option<HostSinglePixelSnapshot>,
     active_buffer: Option<WlBuffer>,
     pub commit_count: usize,
+    pub total_commit_count: usize,
     pub subsurface_location: Option<(i32, i32)>,
     pub subsurface_sync: Option<bool>,
     pub z_order: Vec<ObjectId>,
@@ -573,6 +581,22 @@ impl MockHostDcSelection {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostXdgToplevelDragAttachRecord {
+    pub surface_id: ObjectId,
+    pub x_offset: i32,
+    pub y_offset: i32,
+    pub before_initial_commit: bool,
+    pub before_start_drag: bool,
+}
+
+struct MockHostXdgToplevelDragEntry {
+    data_source: WlDataSource,
+    active: bool,
+    ended: bool,
+    attached_surface: Option<ObjectId>,
+}
+
 #[derive(Default)]
 struct MockHostToplevelIconData {
     name: Option<String>,
@@ -693,6 +717,7 @@ pub struct MockHostState {
     toplevel_icon_global: Option<GlobalId>,
     toplevel_tag_global: Option<GlobalId>,
     xdg_dialog_global: Option<GlobalId>,
+    xdg_toplevel_drag_global: Option<GlobalId>,
     _activation_global: Option<GlobalId>,
     pointer_gestures_global: Option<GlobalId>,
     pointer_gestures_version: Option<u32>,
@@ -793,6 +818,18 @@ pub struct MockHostState {
     pub xdg_dialog_destroyed_after_toplevel: usize,
     pub xdg_dialog_already_used_errors: usize,
     pub xdg_dialog_events: Vec<(ObjectId, wprs::serialization::xdg_shell::DialogHint)>,
+    xdg_toplevel_drag_proxies: Vec<XdgToplevelDragManagerV1>,
+    xdg_toplevel_drags: HashMap<ObjectId, MockHostXdgToplevelDragEntry>,
+    xdg_toplevel_drag_used_sources: HashSet<ObjectId>,
+    pub xdg_toplevel_drag_bind_count: usize,
+    pub xdg_toplevel_drag_created: usize,
+    pub xdg_toplevel_drag_destroyed: usize,
+    pub xdg_toplevel_drag_manager_destroyed: usize,
+    pub xdg_toplevel_drag_invalid_source_errors: usize,
+    pub xdg_toplevel_drag_toplevel_attached_errors: usize,
+    pub xdg_toplevel_drag_ongoing_drag_errors: usize,
+    pub xdg_toplevel_drag_attaches: Vec<HostXdgToplevelDragAttachRecord>,
+    pub client_dnd_started_count: usize,
     tablet_managers: Vec<ZwpTabletManagerV2>,
     tablet_seats: Vec<ZwpTabletSeatV2>,
     pub tablet_cursor_requests: Vec<(u32, Option<ObjectId>, i32, i32)>,
@@ -970,6 +1007,11 @@ impl MockHostState {
                         }
                         record.buffer = None;
                         record.single_pixel_buffer = None;
+                        for entry in self.xdg_toplevel_drags.values_mut() {
+                            if entry.attached_surface.as_ref() == Some(&surface.id()) {
+                                entry.attached_surface = None;
+                            }
+                        }
                     },
                     None => {},
                 }
@@ -1165,6 +1207,10 @@ impl CompositorHandler for MockHostState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        self.surfaces
+            .entry(surface.id())
+            .or_default()
+            .total_commit_count += 1;
         if let Some(constraint) = self.pc_constraints.get_mut(&surface.id()) {
             if let Some(pending_region) = constraint.pending_region.take() {
                 constraint.committed_region = pending_region;
@@ -1178,6 +1224,11 @@ impl CompositorHandler for MockHostState {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        for entry in self.xdg_toplevel_drags.values_mut() {
+            if entry.attached_surface.as_ref() == Some(&surface.id()) {
+                entry.attached_surface = None;
+            }
+        }
         if self.pc_constraints.remove(&surface.id()).is_some() {
             self.pc_destroyed_after_surface += 1;
         }
@@ -1279,6 +1330,11 @@ impl XdgShellHandler for MockHostState {
         let surface_id = surface.wl_surface().id();
         if self.xdg_dialogs.contains_key(&surface_id) {
             self.xdg_dialog_destroyed_after_toplevel += 1;
+        }
+        for entry in self.xdg_toplevel_drags.values_mut() {
+            if entry.attached_surface.as_ref() == Some(&surface_id) {
+                entry.attached_surface = None;
+            }
         }
         self.toplevels.retain(|tl| tl != &surface);
     }
@@ -1402,7 +1458,32 @@ impl DataDeviceHandler for MockHostState {
     }
 }
 
-impl WaylandDndGrabHandler for MockHostState {}
+impl WaylandDndGrabHandler for MockHostState {
+    fn dnd_requested<S: DndSource>(
+        &mut self,
+        source: S,
+        _icon: Option<WlSurface>,
+        seat: Seat<Self>,
+        serial: Serial,
+        type_: DndGrabType,
+    ) {
+        if type_ == DndGrabType::Pointer
+            && let Some(pointer) = seat.get_pointer()
+            && let Some(start_data) = pointer.grab_start_data()
+        {
+            self.client_dnd_started_count += 1;
+            for entry in self.xdg_toplevel_drags.values_mut() {
+                if !entry.active && !entry.ended && entry.data_source.is_alive() {
+                    entry.active = true;
+                }
+            }
+            let grab = DnDGrab::new_pointer(&self.dh, start_data, source, seat);
+            pointer.set_grab(self, grab, serial, Focus::Clear);
+        } else {
+            source.cancel();
+        }
+    }
+}
 
 impl DndGrabHandler for MockHostState {
     fn dropped(
@@ -1413,6 +1494,23 @@ impl DndGrabHandler for MockHostState {
         _location: smithay::utils::Point<f64, Logical>,
     ) {
         self.last_dnd_drop_validated = Some(validated);
+        for entry in self.xdg_toplevel_drags.values_mut() {
+            if entry.active {
+                entry.active = false;
+                entry.ended = true;
+                entry.attached_surface = None;
+            }
+        }
+    }
+
+    fn cancelled(&mut self, _seat: Seat<Self>, _location: smithay::utils::Point<f64, Logical>) {
+        for entry in self.xdg_toplevel_drags.values_mut() {
+            if entry.active {
+                entry.active = false;
+                entry.ended = true;
+                entry.attached_surface = None;
+            }
+        }
     }
 }
 
@@ -2823,6 +2921,141 @@ impl Dispatch<XdgToplevelTagManagerV1, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<XdgToplevelDragManagerV1, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<XdgToplevelDragManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        state.xdg_toplevel_drag_bind_count += 1;
+        state.xdg_toplevel_drag_proxies.push(mgr);
+    }
+}
+
+impl Dispatch<XdgToplevelDragManagerV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &XdgToplevelDragManagerV1,
+        request: xdg_toplevel_drag_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_toplevel_drag_manager_v1::Request::GetXdgToplevelDrag { id, data_source } => {
+                let source_id = data_source.id();
+                if !data_source.is_alive()
+                    || !state.xdg_toplevel_drag_used_sources.insert(source_id)
+                {
+                    state.xdg_toplevel_drag_invalid_source_errors += 1;
+                    resource.post_error(
+                        xdg_toplevel_drag_manager_v1::Error::InvalidSource,
+                        "wl_data_source already used or invalid for toplevel drag",
+                    );
+                    data_init.init(id, ());
+                    return;
+                }
+                let drag = data_init.init(id, ());
+                state.xdg_toplevel_drag_created += 1;
+                state.xdg_toplevel_drags.insert(
+                    drag.id(),
+                    MockHostXdgToplevelDragEntry {
+                        data_source,
+                        active: false,
+                        ended: false,
+                        attached_surface: None,
+                    },
+                );
+            },
+            xdg_toplevel_drag_manager_v1::Request::Destroy => {
+                state.xdg_toplevel_drag_manager_destroyed += 1;
+                state
+                    .xdg_toplevel_drag_proxies
+                    .retain(|mgr| mgr != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<XdgToplevelDragV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &XdgToplevelDragV1,
+        request: xdg_toplevel_drag_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_toplevel_drag_v1::Request::Attach {
+                toplevel,
+                x_offset,
+                y_offset,
+            } => {
+                let surface_id = state
+                    .xdg_shell_state
+                    .get_toplevel(&toplevel)
+                    .expect("MockHost xdg_toplevel_drag.attach received unknown xdg_toplevel.")
+                    .wl_surface()
+                    .id();
+                let before_initial_commit = state
+                    .surfaces
+                    .get(&surface_id)
+                    .is_none_or(|rec| rec.total_commit_count == 0);
+                let Some(entry) = state.xdg_toplevel_drags.get_mut(&resource.id()) else {
+                    return;
+                };
+                if entry.ended {
+                    return;
+                }
+                if entry.attached_surface.is_some() {
+                    state.xdg_toplevel_drag_toplevel_attached_errors += 1;
+                    resource.post_error(
+                        xdg_toplevel_drag_v1::Error::ToplevelAttached,
+                        "A toplevel is already attached to this xdg_toplevel_drag_v1.",
+                    );
+                    return;
+                }
+                let before_start_drag = !entry.active;
+                entry.attached_surface = Some(surface_id.clone());
+                state
+                    .xdg_toplevel_drag_attaches
+                    .push(HostXdgToplevelDragAttachRecord {
+                        surface_id,
+                        x_offset,
+                        y_offset,
+                        before_initial_commit,
+                        before_start_drag,
+                    });
+            },
+            xdg_toplevel_drag_v1::Request::Destroy => {
+                if let Some(entry) = state.xdg_toplevel_drags.remove(&resource.id()) {
+                    if entry.active && entry.data_source.is_alive() {
+                        state.xdg_toplevel_drag_ongoing_drag_errors += 1;
+                        resource.post_error(
+                            xdg_toplevel_drag_v1::Error::OngoingDrag,
+                            "xdg_toplevel_drag_v1 destroyed while drag is ongoing.",
+                        );
+                    }
+                    state.xdg_toplevel_drag_destroyed += 1;
+                }
+            },
+            _ => {},
+        }
+    }
+
+    fn destroyed(state: &mut Self, _client: ClientId, resource: &XdgToplevelDragV1, _data: &()) {
+        state.xdg_toplevel_drags.remove(&resource.id());
+    }
+}
+
 impl GlobalDispatch<XdgWmDialogV1, ()> for MockHostState {
     fn bind(
         state: &mut Self,
@@ -3516,6 +3749,16 @@ impl MockHost {
         host
     }
 
+    pub fn with_xdg_toplevel_drag(advertise_xdg_toplevel_drag: bool) -> Self {
+        let mut host = Self::new();
+        if !advertise_xdg_toplevel_drag
+            && let Some(global) = host.state.xdg_toplevel_drag_global.take()
+        {
+            host.display.handle().remove_global::<MockHostState>(global);
+        }
+        host
+    }
+
     pub fn with_pointer_warp(advertise_pointer_warp: bool) -> Self {
         let mut host = Self::new();
         if !advertise_pointer_warp && let Some(global) = host.state.pointer_warp_global.take() {
@@ -3687,6 +3930,9 @@ impl MockHost {
                 dh.create_global::<MockHostState, XdgToplevelTagManagerV1, _>(1, ()),
             ),
             xdg_dialog_global: Some(dh.create_global::<MockHostState, XdgWmDialogV1, _>(1, ())),
+            xdg_toplevel_drag_global: Some(
+                dh.create_global::<MockHostState, XdgToplevelDragManagerV1, _>(1, ()),
+            ),
             _activation_global: advertise_xdg_activation
                 .then(|| dh.create_global::<MockHostState, XdgActivationV1, _>(1, ())),
             pointer_gestures_global: pointer_gestures_version.map(|version| {
@@ -3802,6 +4048,18 @@ impl MockHost {
             xdg_dialog_destroyed_after_toplevel: 0,
             xdg_dialog_already_used_errors: 0,
             xdg_dialog_events: Vec::new(),
+            xdg_toplevel_drag_proxies: Vec::new(),
+            xdg_toplevel_drags: HashMap::new(),
+            xdg_toplevel_drag_used_sources: HashSet::new(),
+            xdg_toplevel_drag_bind_count: 0,
+            xdg_toplevel_drag_created: 0,
+            xdg_toplevel_drag_destroyed: 0,
+            xdg_toplevel_drag_manager_destroyed: 0,
+            xdg_toplevel_drag_invalid_source_errors: 0,
+            xdg_toplevel_drag_toplevel_attached_errors: 0,
+            xdg_toplevel_drag_ongoing_drag_errors: 0,
+            xdg_toplevel_drag_attaches: Vec::new(),
+            client_dnd_started_count: 0,
             tablet_managers: Vec::new(),
             tablet_seats: Vec::new(),
             tablet_cursor_requests: Vec::new(),
@@ -4875,6 +5133,20 @@ impl MockHost {
         }
         self.state
             .xdg_dialog_proxies
+            .iter()
+            .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
+    }
+
+    pub fn advertises_xdg_toplevel_drag(&self) -> bool {
+        self.state.xdg_toplevel_drag_global.is_some()
+    }
+
+    pub fn client_has_bound_xdg_toplevel_drag(&self, client: &Client) -> bool {
+        if self.state.xdg_toplevel_drag_global.is_none() {
+            return true;
+        }
+        self.state
+            .xdg_toplevel_drag_proxies
             .iter()
             .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
     }

@@ -1367,6 +1367,9 @@ pub fn commit_impl(
 
     let client = surface_state_to_send.client;
     let surface = surface_state_to_send.id;
+    if matches!(surface_state_to_send.role, Some(Role::XdgToplevel(_))) {
+        state.flush_pending_xdg_toplevel_drag_attach(surface);
+    }
     state
         .serializer
         .writer()
@@ -1476,6 +1479,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     }
     if outcome.unmapped_xdg_surface {
         state.on_xdg_foreign_child_unmapped(surface_id);
+        state.on_xdg_toplevel_drag_surface_unmapped(surface_id);
     }
     on_commit_buffer_handler::<WprsServerState>(surface);
     state.commit_pointer_constraints(surface_id);

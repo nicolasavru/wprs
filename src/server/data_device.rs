@@ -64,6 +64,8 @@ use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::z
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
+use smithay::reexports::wayland_protocols::xdg::toplevel_drag::v1::server::xdg_toplevel_drag_manager_v1;
+use smithay::reexports::wayland_protocols::xdg::toplevel_drag::v1::server::xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1;
 use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1;
@@ -129,6 +131,9 @@ use crate::server::WprsServerState;
 struct DataSourceInner {
     mime_types: Vec<String>,
     dnd_actions: DndAction,
+    used_for_selection: bool,
+    used_for_drag: bool,
+    toplevel_drag_manager: Option<Weak<XdgToplevelDragManagerV1>>,
 }
 
 #[derive(Debug)]
@@ -143,6 +148,9 @@ impl DataSourceUserData {
             inner: Mutex::new(DataSourceInner {
                 mime_types: Vec::new(),
                 dnd_actions: DndAction::None,
+                used_for_selection: false,
+                used_for_drag: false,
+                toplevel_drag_manager: None,
             }),
             alive: AtomicBool::new(true),
         }
@@ -234,6 +242,47 @@ fn source_is_alive(source: &WlDataSource) -> bool {
     source
         .data::<DataSourceUserData>()
         .is_some_and(|data| data.alive.load(Ordering::Acquire))
+}
+
+pub(crate) fn data_source_is_alive(source: &WlDataSource) -> bool {
+    source_is_alive(source)
+}
+
+/// Claims `source` for `xdg_toplevel_drag_v1` if it has not already been used
+/// for selection, drag-and-drop, or another toplevel drag.
+pub(crate) fn claim_data_source_for_toplevel_drag(
+    source: &WlDataSource,
+    manager: &XdgToplevelDragManagerV1,
+) -> bool {
+    let Some(data) = source.data::<DataSourceUserData>() else {
+        return false;
+    };
+    let mut guard = data.inner.lock().unwrap();
+    if guard.used_for_selection || guard.used_for_drag || guard.toplevel_drag_manager.is_some() {
+        return false;
+    }
+    guard.toplevel_drag_manager = Some(manager.downgrade());
+    true
+}
+
+fn mark_data_source_used_for_selection(
+    source: &WlDataSource,
+) -> std::result::Result<(), Option<XdgToplevelDragManagerV1>> {
+    let Some(data) = source.data::<DataSourceUserData>() else {
+        return Ok(());
+    };
+    let mut guard = data.inner.lock().unwrap();
+    if let Some(manager) = &guard.toplevel_drag_manager {
+        return Err(manager.upgrade().ok().filter(Resource::is_alive));
+    }
+    guard.used_for_selection = true;
+    Ok(())
+}
+
+fn mark_data_source_used_for_drag(source: &WlDataSource) {
+    if let Some(data) = source.data::<DataSourceUserData>() {
+        data.inner.lock().unwrap().used_for_drag = true;
+    }
 }
 
 fn primary_source_is_alive(source: &ZwpPrimarySelectionSourceV1) -> bool {
@@ -1544,6 +1593,7 @@ impl WprsServerState {
     }
 
     fn on_data_source_destroyed(&mut self, source: &WlDataSource) {
+        self.on_xdg_toplevel_drag_ended(source);
         if self
             .data_device_state
             .active_dnd_source
@@ -1682,6 +1732,10 @@ impl WprsServerState {
         icon: Option<WlSurface>,
         serial: Serial,
     ) {
+        if let Some(source) = &source {
+            mark_data_source_used_for_drag(source);
+        }
+
         let pointer = self.seat.get_pointer();
         let pointer_grab_start = pointer
             .as_ref()
@@ -1705,6 +1759,7 @@ impl WprsServerState {
         if pointer_grab_start.is_none() && touch_grab_loc.is_none() {
             debug!(?serial, "denying drag from client without implicit grab");
             if let Some(source) = source {
+                self.on_xdg_toplevel_drag_ended(&source);
                 source.cancelled();
             }
             return;
@@ -1734,17 +1789,27 @@ impl WprsServerState {
 
         let Some(session) = self.active_session() else {
             debug!("denying drag while disconnected from wprsc");
+            self.on_xdg_toplevel_drag_ended(&source);
             source.cancelled();
             return;
         };
 
+        if session.session_locked {
+            debug!("denying drag while session is locked");
+            self.on_xdg_toplevel_drag_ended(&source);
+            source.cancelled();
+            return;
+        }
+
         let Some(host_serial) = session.serial_map.get(serial) else {
             warn!("denying drag with unknown serial {serial:?}");
+            self.on_xdg_toplevel_drag_ended(&source);
             source.cancelled();
             return;
         };
 
         let Ok(origin_surface) = ClientSurface::new(&origin).log(loc!()) else {
+            self.on_xdg_toplevel_drag_ended(&source);
             source.cancelled();
             return;
         };
@@ -1758,6 +1823,7 @@ impl WprsServerState {
 
         let metadata = source_metadata(&source);
         if let Some(old) = self.data_device_state.active_dnd_source.take() {
+            self.on_xdg_toplevel_drag_ended_by_source_id(old.id);
             if old.source != source && source_is_alive(&old.source) {
                 old.source.cancelled();
             }
@@ -1769,6 +1835,7 @@ impl WprsServerState {
         }
 
         let source_id = self.data_device_state.allocate_source_id();
+        let toplevel_drag = self.on_xdg_toplevel_drag_started(&source, source_id);
         self.data_device_state.active_dnd_source = Some(ActiveDndSource {
             id: source_id,
             source,
@@ -1794,6 +1861,7 @@ impl WprsServerState {
                     origin: origin_surface,
                     icon: icon_surface,
                     serial: host_serial,
+                    toplevel_drag,
                 }),
             ))));
     }
@@ -2044,6 +2112,7 @@ impl WprsServerState {
             {
                 active.source.dnd_drop_performed();
             }
+            self.on_xdg_toplevel_drag_ended_by_source_id(source_id);
             if self.data_device_state.active_incoming_dnd.is_none() {
                 self.release_pressed_buttons_and_unset_dnd_grab();
             }
@@ -2071,6 +2140,23 @@ impl WprsServerState {
                     active.source.cancelled();
                 }
             }
+            self.on_xdg_toplevel_drag_ended_by_source_id(source_id);
+            if self.data_device_state.active_incoming_dnd.is_none() {
+                self.release_pressed_buttons_and_unset_dnd_grab();
+            }
+        }
+    }
+
+    pub(crate) fn cancel_undropped_dnd_source_for_lock(&mut self) {
+        if let Some(active) = self
+            .data_device_state
+            .active_dnd_source
+            .take_if(|active| !active.dropped)
+        {
+            if source_is_alive(&active.source) {
+                active.source.cancelled();
+            }
+            self.on_xdg_toplevel_drag_ended_by_source_id(active.id);
             if self.data_device_state.active_incoming_dnd.is_none() {
                 self.release_pressed_buttons_and_unset_dnd_grab();
             }
@@ -2078,10 +2164,11 @@ impl WprsServerState {
     }
 
     pub(crate) fn reset_dnd_state(&mut self, pressed_buttons: &mut HashSet<u32>) {
-        if let Some(active) = self.data_device_state.active_dnd_source.take()
-            && source_is_alive(&active.source)
-        {
-            active.source.cancelled();
+        if let Some(active) = self.data_device_state.active_dnd_source.take() {
+            if source_is_alive(&active.source) {
+                active.source.cancelled();
+            }
+            self.on_xdg_toplevel_drag_ended_by_source_id(active.id);
         }
         self.leave_active_incoming_dnd();
         for (_, dropped) in self.data_device_state.dropped_dnd_offers.drain() {
@@ -2222,6 +2309,22 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for WprsServerState {
                 state.handle_start_drag(resource, source, origin, icon, Serial::from(serial));
             },
             wl_data_device::Request::SetSelection { source, serial } => {
+                if let Some(data_source) = &source
+                    && let Err(manager) = mark_data_source_used_for_selection(data_source)
+                {
+                    if let Some(manager) = manager {
+                        manager.post_error(
+                            xdg_toplevel_drag_manager_v1::Error::InvalidSource,
+                            "Cannot use a wl_data_source associated with an xdg_toplevel_drag_v1 for selection.",
+                        );
+                    } else {
+                        warn!(
+                            ?client,
+                            "Rejecting wl_data_device.set_selection for a wl_data_source bound to xdg_toplevel_drag_v1.",
+                        );
+                    }
+                    return;
+                }
                 let has_focus = state
                     .seat
                     .get_keyboard()

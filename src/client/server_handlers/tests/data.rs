@@ -282,6 +282,7 @@ fn test_wprsc_start_drag_origin_subsurface_leave_and_silent_host_reject() {
                     surface: WlSurfaceId(12),
                 }),
                 serial: 11,
+                toplevel_drag: None,
             }),
         ))));
     h.sync();
@@ -328,6 +329,7 @@ fn test_wprsc_start_drag_origin_subsurface_leave_and_silent_host_reject() {
                 },
                 icon: None,
                 serial: 11,
+                toplevel_drag: None,
             }),
         ))));
     h.sync();
@@ -360,6 +362,7 @@ fn test_wprsc_start_drag_origin_subsurface_leave_and_silent_host_reject() {
                 },
                 icon: None,
                 serial: 20,
+                toplevel_drag: None,
             }),
         ))));
     h.sync();

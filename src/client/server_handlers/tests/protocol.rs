@@ -8313,3 +8313,576 @@ fn test_cross_client_toplevel_parent_initial_live_deferred_cycle_and_teardown() 
         ]
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_xdg_toplevel_drag_v1_pre_commit_live_pre_start_and_teardown_order_wire() {
+    use smithay::reexports::wayland_server::protocol::wl_data_device_manager::DndAction as ServerDndAction;
+    use smithay::reexports::wayland_server::protocol::wl_pointer as server_pointer;
+
+    use super::HostXdgToplevelDragLifecycleReq;
+    use crate::serialization::geometry::Point;
+    use crate::serialization::wayland::DataRequest;
+    use crate::serialization::wayland::DataSourceRequest;
+    use crate::serialization::wayland::SourceMetadata;
+    use crate::serialization::wayland::StartDrag;
+    use crate::serialization::wayland::ToplevelDragAttach;
+    use crate::serialization::wayland::ToplevelDragStart;
+
+    let mut h = ClientDndHarness::new_with_xdg_toplevel_drag(true, true);
+    assert_eq!(h.host.xdg_toplevel_drag_bind_count, 1);
+
+    let client_id = ClientId(1);
+    let sid_origin = WlSurfaceId(10);
+    let sid_tear = WlSurfaceId(11);
+    let sid_existing = WlSurfaceId(12);
+
+    // Commit origin and existing toplevels so they exist on the host.
+    for sid in [sid_origin, sid_existing] {
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: sid,
+                payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                    client_id,
+                    sid,
+                    Some(wayland::Role::XdgToplevel(Default::default())),
+                )),
+            })));
+    }
+    h.sync();
+    let origin_host = h
+        .host
+        .surfaces
+        .iter()
+        .find(|s| {
+            s.id().protocol_id()
+                == h.client
+                    .remote_display
+                    .client(&client_id)
+                    .surfaces
+                    .get(&sid_origin)
+                    .unwrap()
+                    .wl_surface()
+                    .id()
+                    .protocol_id()
+        })
+        .unwrap()
+        .clone();
+    let proto_existing = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&sid_existing)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    let ptr = h.host.pointer.clone().unwrap();
+
+    // Press pointer button on origin so `wprsc` accepts `StartDrag`.
+    ptr.enter(10, &origin_host, 5.0, 5.0);
+    ptr.button(11, 1, 0x110, server_pointer::ButtonState::Pressed);
+    ptr.frame();
+    h.sync();
+    h.drain_events();
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+
+    // 1. Tab-tear flow: StartDrag(initial_attach: None) -> pre-commit
+    //    ToplevelDragAttach -> Commit(sid_tear) -> live ToplevelDragAttach ->
+    //    dnd_drop_performed -> dnd_finished.
+    h.client
+        .handle_request(RecvType::Object(Request::Data(DataRequest::SourceRequest(
+            DataSourceRequest::StartDrag(StartDrag {
+                source_id: 1,
+                source: SourceMetadata {
+                    mime_types: vec!["application/x-tab".to_string()],
+                    dnd_actions: ServerDndAction::Move.into(),
+                },
+                origin: ClientSurface {
+                    client: client_id,
+                    surface: sid_origin,
+                },
+                icon: None,
+                serial: 11,
+                toplevel_drag: Some(ToplevelDragStart {
+                    initial_attach: None,
+                }),
+            }),
+        ))));
+    h.sync();
+    let src1 = h.host.last_source.clone().unwrap();
+    let src1_id = src1.id().protocol_id();
+    assert_eq!(
+        h.host.xdg_toplevel_drag_lifecycle,
+        vec![
+            HostXdgToplevelDragLifecycleReq::GetXdgToplevelDrag { source_id: src1_id },
+            HostXdgToplevelDragLifecycleReq::StartDrag {
+                source_id: src1_id,
+                serial: 11,
+            },
+        ]
+    );
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+
+    // Pre-commit ToplevelDragAttach before sid_tear has been committed.
+    h.client
+        .handle_request(RecvType::Object(Request::Data(DataRequest::SourceRequest(
+            DataSourceRequest::ToplevelDragAttach {
+                source_id: 1,
+                attach: ToplevelDragAttach {
+                    toplevel: ClientSurface {
+                        client: client_id,
+                        surface: sid_tear,
+                    },
+                    offset: Point { x: -50, y: -14 },
+                },
+            },
+        ))));
+    h.sync();
+    assert!(h.host.xdg_toplevel_drag_lifecycle.is_empty());
+
+    // Initial commit of sid_tear must emit Attach STRICTLY BEFORE WlSurfaceCommit!
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_id,
+            surface: sid_tear,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                sid_tear,
+                Some(wayland::Role::XdgToplevel(Default::default())),
+            )),
+        })));
+    h.sync();
+    let proto_tear = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&sid_tear)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.xdg_toplevel_drag_lifecycle,
+        vec![
+            HostXdgToplevelDragLifecycleReq::Attach {
+                source_id: src1_id,
+                surface_id: proto_tear,
+                x_offset: -50,
+                y_offset: -14,
+            },
+            HostXdgToplevelDragLifecycleReq::WlSurfaceCommit(proto_tear),
+        ]
+    );
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+
+    // Live mapped-window attach issues Attach immediately with zero unsolicited commits.
+    h.client
+        .handle_request(RecvType::Object(Request::Data(DataRequest::SourceRequest(
+            DataSourceRequest::ToplevelDragAttach {
+                source_id: 1,
+                attach: ToplevelDragAttach {
+                    toplevel: ClientSurface {
+                        client: client_id,
+                        surface: sid_existing,
+                    },
+                    offset: Point { x: 20, y: 30 },
+                },
+            },
+        ))));
+    h.sync();
+    assert_eq!(
+        h.host.xdg_toplevel_drag_lifecycle,
+        vec![HostXdgToplevelDragLifecycleReq::Attach {
+            source_id: src1_id,
+            surface_id: proto_existing,
+            x_offset: 20,
+            y_offset: 30,
+        }]
+    );
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+
+    // Host `dnd_drop_performed` immediately destroys `xdg_toplevel_drag_v1`
+    // while keeping `wl_data_source` alive until `dnd_finished`.
+    h.end_host_drag_for_source(&src1, true);
+    assert_eq!(
+        h.host.xdg_toplevel_drag_lifecycle,
+        vec![HostXdgToplevelDragLifecycleReq::DragDestroy { source_id: src1_id }]
+    );
+    src1.dnd_finished();
+    h.sync();
+    assert_eq!(
+        h.host.xdg_toplevel_drag_lifecycle,
+        vec![
+            HostXdgToplevelDragLifecycleReq::DragDestroy { source_id: src1_id },
+            HostXdgToplevelDragLifecycleReq::DataSourceDestroy { source_id: src1_id },
+        ]
+    );
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+
+    // 2. Existing-window pre-start attach: GetXdgToplevelDrag -> Attach -> StartDrag,
+    //    then normal host `cancelled` drops DragDestroy BEFORE DataSourceDestroy.
+    ptr.button(21, 2, 0x110, server_pointer::ButtonState::Pressed);
+    ptr.frame();
+    h.sync();
+    h.client
+        .handle_request(RecvType::Object(Request::Data(DataRequest::SourceRequest(
+            DataSourceRequest::StartDrag(StartDrag {
+                source_id: 2,
+                source: SourceMetadata {
+                    mime_types: vec!["application/x-window".to_string()],
+                    dnd_actions: ServerDndAction::Move.into(),
+                },
+                origin: ClientSurface {
+                    client: client_id,
+                    surface: sid_origin,
+                },
+                icon: None,
+                serial: 21,
+                toplevel_drag: Some(ToplevelDragStart {
+                    initial_attach: Some(ToplevelDragAttach {
+                        toplevel: ClientSurface {
+                            client: client_id,
+                            surface: sid_existing,
+                        },
+                        offset: Point { x: -12, y: -8 },
+                    }),
+                }),
+            }),
+        ))));
+    h.sync();
+    let src2 = h.host.last_source.clone().unwrap();
+    let src2_id = src2.id().protocol_id();
+    assert_eq!(
+        h.host.xdg_toplevel_drag_lifecycle,
+        vec![
+            HostXdgToplevelDragLifecycleReq::GetXdgToplevelDrag { source_id: src2_id },
+            HostXdgToplevelDragLifecycleReq::Attach {
+                source_id: src2_id,
+                surface_id: proto_existing,
+                x_offset: -12,
+                y_offset: -8,
+            },
+            HostXdgToplevelDragLifecycleReq::StartDrag {
+                source_id: src2_id,
+                serial: 21,
+            },
+        ]
+    );
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+    h.end_host_drag_for_source(&src2, false);
+    assert_eq!(
+        h.host.xdg_toplevel_drag_lifecycle,
+        vec![
+            HostXdgToplevelDragLifecycleReq::DragDestroy { source_id: src2_id },
+            HostXdgToplevelDragLifecycleReq::DataSourceDestroy { source_id: src2_id },
+        ]
+    );
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+
+    // 3. Forced CancelDrag mid-drag destroys wl_data_source BEFORE xdg_toplevel_drag_v1
+    //    so host never raises `ongoing_drag`.
+    ptr.button(31, 3, 0x110, server_pointer::ButtonState::Pressed);
+    ptr.frame();
+    h.sync();
+    h.client
+        .handle_request(RecvType::Object(Request::Data(DataRequest::SourceRequest(
+            DataSourceRequest::StartDrag(StartDrag {
+                source_id: 3,
+                source: SourceMetadata {
+                    mime_types: vec!["text/plain".to_string()],
+                    dnd_actions: ServerDndAction::Move.into(),
+                },
+                origin: ClientSurface {
+                    client: client_id,
+                    surface: sid_origin,
+                },
+                icon: None,
+                serial: 31,
+                toplevel_drag: Some(ToplevelDragStart {
+                    initial_attach: None,
+                }),
+            }),
+        ))));
+    h.sync();
+    let src3_id = h.host.last_source.as_ref().unwrap().id().protocol_id();
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Data(DataRequest::SourceRequest(
+            DataSourceRequest::CancelDrag(3),
+        ))));
+    h.sync();
+    assert_eq!(
+        h.host.xdg_toplevel_drag_lifecycle,
+        vec![
+            HostXdgToplevelDragLifecycleReq::DataSourceDestroy { source_id: src3_id },
+            HostXdgToplevelDragLifecycleReq::DragDestroy { source_id: src3_id },
+        ]
+    );
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+
+    // 4. RAII Drop mid-drag: DataSourceDestroy -> DragDestroy -> ManagerDestroy ->
+    //    ToplevelDestroy -> WlSurfaceDestroy -> FixesDestroyRegistry.
+    ptr.button(41, 4, 0x110, server_pointer::ButtonState::Pressed);
+    ptr.frame();
+    h.sync();
+    h.client
+        .handle_request(RecvType::Object(Request::Data(DataRequest::SourceRequest(
+            DataSourceRequest::StartDrag(StartDrag {
+                source_id: 4,
+                source: SourceMetadata {
+                    mime_types: vec!["text/plain".to_string()],
+                    dnd_actions: ServerDndAction::Move.into(),
+                },
+                origin: ClientSurface {
+                    client: client_id,
+                    surface: sid_origin,
+                },
+                icon: None,
+                serial: 41,
+                toplevel_drag: Some(ToplevelDragStart {
+                    initial_attach: None,
+                }),
+            }),
+        ))));
+    h.sync();
+    let src4_id = h.host.last_source.as_ref().unwrap().id().protocol_id();
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    assert!(conn.protocol_error().is_none());
+
+    assert!(
+        host.xdg_toplevel_drag_errors.is_empty(),
+        "Host must observe zero xdg_toplevel_drag_v1 errors: {:?}",
+        host.xdg_toplevel_drag_errors
+    );
+    let pos_src = host
+        .xdg_toplevel_drag_lifecycle
+        .iter()
+        .position(|r| {
+            *r == HostXdgToplevelDragLifecycleReq::DataSourceDestroy { source_id: src4_id }
+        })
+        .expect("Missing DataSourceDestroy on Drop");
+    let pos_drag = host
+        .xdg_toplevel_drag_lifecycle
+        .iter()
+        .position(|r| *r == HostXdgToplevelDragLifecycleReq::DragDestroy { source_id: src4_id })
+        .expect("Missing DragDestroy on Drop");
+    let pos_mgr = host
+        .xdg_toplevel_drag_lifecycle
+        .iter()
+        .position(|r| *r == HostXdgToplevelDragLifecycleReq::ManagerDestroy)
+        .expect("Missing ManagerDestroy on Drop");
+    let pos_tl = host
+        .xdg_toplevel_drag_lifecycle
+        .iter()
+        .position(|r| matches!(r, HostXdgToplevelDragLifecycleReq::ToplevelDestroy(_)))
+        .expect("Missing ToplevelDestroy on Drop");
+    let pos_fixes = host
+        .xdg_toplevel_drag_lifecycle
+        .iter()
+        .position(|r| *r == HostXdgToplevelDragLifecycleReq::FixesDestroyRegistry)
+        .expect("Missing FixesDestroyRegistry on Drop");
+    assert!(
+        pos_src < pos_drag && pos_drag < pos_mgr && pos_mgr < pos_tl && pos_tl < pos_fixes,
+        "Unexpected RAII drop order: {:?}",
+        host.xdg_toplevel_drag_lifecycle
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_xdg_toplevel_drag_v1_missing_global_and_dynamic_registry_lifecycle_wire() {
+    use smithay::reexports::wayland_server::protocol::wl_data_device_manager::DndAction as ServerDndAction;
+    use smithay::reexports::wayland_server::protocol::wl_pointer as server_pointer;
+
+    use super::HostXdgToplevelDragLifecycleReq;
+    use crate::serialization::geometry::Point;
+    use crate::serialization::wayland::DataRequest;
+    use crate::serialization::wayland::DataSourceRequest;
+    use crate::serialization::wayland::SourceMetadata;
+    use crate::serialization::wayland::StartDrag;
+    use crate::serialization::wayland::ToplevelDragAttach;
+    use crate::serialization::wayland::ToplevelDragStart;
+
+    let mut h = ClientDndHarness::new_with_xdg_toplevel_drag(false, false);
+    assert_eq!(h.host.xdg_toplevel_drag_bind_count, 0);
+
+    let client_id = ClientId(1);
+    let sid_origin = WlSurfaceId(20);
+    let sid_target = WlSurfaceId(21);
+    for sid in [sid_origin, sid_target] {
+        h.client
+            .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+                client: client_id,
+                surface: sid,
+                payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                    client_id,
+                    sid,
+                    Some(wayland::Role::XdgToplevel(Default::default())),
+                )),
+            })));
+    }
+    h.sync();
+    let origin_host = h
+        .host
+        .surfaces
+        .iter()
+        .find(|s| {
+            s.id().protocol_id()
+                == h.client
+                    .remote_display
+                    .client(&client_id)
+                    .surfaces
+                    .get(&sid_origin)
+                    .unwrap()
+                    .wl_surface()
+                    .id()
+                    .protocol_id()
+        })
+        .unwrap()
+        .clone();
+    let proto_target = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&sid_target)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    let ptr = h.host.pointer.clone().unwrap();
+
+    // 1. Missing host global: StartDrag + ToplevelDragAttach degrade to normal
+    //    DnD without sending any xdg_toplevel_drag_v1 requests.
+    ptr.enter(10, &origin_host, 1.0, 1.0);
+    ptr.button(11, 1, 0x110, server_pointer::ButtonState::Pressed);
+    ptr.frame();
+    h.sync();
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+
+    h.client
+        .handle_request(RecvType::Object(Request::Data(DataRequest::SourceRequest(
+            DataSourceRequest::StartDrag(StartDrag {
+                source_id: 1,
+                source: SourceMetadata {
+                    mime_types: vec!["text/plain".to_string()],
+                    dnd_actions: ServerDndAction::Move.into(),
+                },
+                origin: ClientSurface {
+                    client: client_id,
+                    surface: sid_origin,
+                },
+                icon: None,
+                serial: 11,
+                toplevel_drag: Some(ToplevelDragStart {
+                    initial_attach: Some(ToplevelDragAttach {
+                        toplevel: ClientSurface {
+                            client: client_id,
+                            surface: sid_target,
+                        },
+                        offset: Point { x: 4, y: 5 },
+                    }),
+                }),
+            }),
+        ))));
+    h.sync();
+    let src1 = h.host.last_source.clone().unwrap();
+    let src1_id = src1.id().protocol_id();
+    assert_eq!(
+        h.host.xdg_toplevel_drag_lifecycle,
+        vec![HostXdgToplevelDragLifecycleReq::StartDrag {
+            source_id: src1_id,
+            serial: 11,
+        }]
+    );
+    h.end_host_drag_for_source(&src1, false);
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+
+    // 2. Dynamic global advertisement binds manager; active drag survives
+    //    mid-drag global removal without `ongoing_drag` and still accepts
+    //    `ToplevelDragAttach` before cleanly ending on `cancelled`.
+    h.publish_xdg_toplevel_drag_global();
+    assert_eq!(h.host.xdg_toplevel_drag_bind_count, 1);
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+
+    ptr.button(21, 2, 0x110, server_pointer::ButtonState::Pressed);
+    ptr.frame();
+    h.sync();
+    h.client
+        .handle_request(RecvType::Object(Request::Data(DataRequest::SourceRequest(
+            DataSourceRequest::StartDrag(StartDrag {
+                source_id: 2,
+                source: SourceMetadata {
+                    mime_types: vec!["text/plain".to_string()],
+                    dnd_actions: ServerDndAction::Move.into(),
+                },
+                origin: ClientSurface {
+                    client: client_id,
+                    surface: sid_origin,
+                },
+                icon: None,
+                serial: 21,
+                toplevel_drag: Some(ToplevelDragStart {
+                    initial_attach: None,
+                }),
+            }),
+        ))));
+    h.sync();
+    let src2 = h.host.last_source.clone().unwrap();
+    let src2_id = src2.id().protocol_id();
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+
+    h.remove_xdg_toplevel_drag_global();
+    assert_eq!(
+        h.host.xdg_toplevel_drag_lifecycle,
+        vec![HostXdgToplevelDragLifecycleReq::ManagerDestroy]
+    );
+    h.host.xdg_toplevel_drag_lifecycle.clear();
+
+    // In-flight `xdg_toplevel_drag_v1` remains valid after manager destroy.
+    h.client
+        .handle_request(RecvType::Object(Request::Data(DataRequest::SourceRequest(
+            DataSourceRequest::ToplevelDragAttach {
+                source_id: 2,
+                attach: ToplevelDragAttach {
+                    toplevel: ClientSurface {
+                        client: client_id,
+                        surface: sid_target,
+                    },
+                    offset: Point { x: 8, y: 9 },
+                },
+            },
+        ))));
+    h.sync();
+    assert_eq!(
+        h.host.xdg_toplevel_drag_lifecycle,
+        vec![HostXdgToplevelDragLifecycleReq::Attach {
+            source_id: src2_id,
+            surface_id: proto_target,
+            x_offset: 8,
+            y_offset: 9,
+        }]
+    );
+    h.end_host_drag_for_source(&src2, false);
+    assert!(h.host.xdg_toplevel_drag_errors.is_empty());
+
+    // 3. Re-publishing binds again and serves subsequent drags.
+    h.publish_xdg_toplevel_drag_global();
+    assert_eq!(h.host.xdg_toplevel_drag_bind_count, 2);
+}

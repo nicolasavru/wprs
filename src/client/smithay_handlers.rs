@@ -81,6 +81,8 @@ use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::x
 use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
 use smithay_client_toolkit::reexports::protocols::xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1;
+use smithay_client_toolkit::reexports::protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_v1::XdgToplevelDragV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
@@ -131,6 +133,7 @@ use crate::client::HostTabletManager;
 use crate::client::HostTextInputManager;
 use crate::client::HostToplevelTagManager;
 use crate::client::HostTouch;
+use crate::client::HostXdgToplevelDragManager;
 use crate::client::HostXdgWmDialog;
 use crate::client::IconShmBufferData;
 use crate::client::RemoteClient;
@@ -1363,6 +1366,8 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpKe
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpTabletManagerV2);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelIconV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelTagManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelDragManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelDragV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgDialogV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgActivationV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgSystemBellV1);
@@ -1389,6 +1394,7 @@ impl ProvidesRegistryState for WprsClientState {
         HostSystemBell,
         HostTabletManager,
         HostToplevelTagManager,
+        HostXdgToplevelDragManager,
         HostXdgWmDialog,
     ];
 }

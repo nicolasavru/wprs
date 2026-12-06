@@ -2525,6 +2525,21 @@ pub enum SelectionMessage {
     },
 }
 
+/// `xdg_toplevel_drag_v1.attach` payload tying a remote toplevel surface to an
+/// `xdg_toplevel_drag_v1` with a surface-local cursor offset hint.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct ToplevelDragAttach {
+    pub toplevel: ClientSurface,
+    pub offset: Point<i32>,
+}
+
+/// Optional `xdg_toplevel_drag_v1` configuration created on a drag source
+/// strictly before `wl_data_device.start_drag`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct ToplevelDragStart {
+    pub initial_attach: Option<ToplevelDragAttach>,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct StartDrag {
     pub source_id: u64,
@@ -2532,6 +2547,7 @@ pub struct StartDrag {
     pub origin: ClientSurface,
     pub icon: Option<ClientSurface>,
     pub serial: u32,
+    pub toplevel_drag: Option<ToplevelDragStart>,
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -2595,6 +2611,11 @@ pub enum DataSourceRequest {
     // wl_data_device drag-and-drop requests
     StartDrag(StartDrag),
     CancelDrag(u64),
+    // xdg_toplevel_drag_v1 requests
+    ToplevelDragAttach {
+        source_id: u64,
+        attach: ToplevelDragAttach,
+    },
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]

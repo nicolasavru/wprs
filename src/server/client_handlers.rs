@@ -2933,6 +2933,7 @@ impl WprsServerState {
             }
             self.pipe_pump.cancel_all(false);
             self.clear_host_selections();
+            self.cancel_undropped_dnd_source_for_lock();
             self.activation_manager_state
                 .complete_all_pending_with_fallback();
             self.deactivate_all_pointer_constraints();

@@ -32,6 +32,7 @@ pub(crate) mod xdg_activation;
 pub(crate) mod xdg_dialog;
 pub(crate) mod xdg_foreign;
 mod xdg_shell;
+pub(crate) mod xdg_toplevel_drag;
 
 pub use idle_inhibit::IdleInhibitManagerState;
 pub use idle_notify::IdleNotifyManagerState;
@@ -73,6 +74,7 @@ pub use xdg_dialog::XdgDialogManagerState;
 pub use xdg_foreign::XdgForeignManagerState;
 pub use xdg_shell::set_xdg_surface_attributes;
 pub use xdg_shell::set_xdg_toplevel_attributes;
+pub use xdg_toplevel_drag::XdgToplevelDragManagerState;
 
 use crate::prelude::*;
 use crate::serialization::ClientId;
