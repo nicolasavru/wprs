@@ -5,6 +5,9 @@ use smithay::utils::Logical;
 use smithay::utils::Rectangle;
 use smithay::utils::Serial;
 use smithay::xwayland::X11Surface;
+use smithay::xwayland::xwm::MwmDecorationsHint;
+use smithay::xwayland::xwm::MwmFunctionsHint;
+use smithay::xwayland::xwm::MwmHints;
 use smithay_client_toolkit::compositor::SurfaceData;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Proxy;
@@ -16,6 +19,7 @@ use smithay_client_toolkit::reexports::csd_frame::DecorationsFrame;
 use smithay_client_toolkit::reexports::csd_frame::FrameAction;
 use smithay_client_toolkit::reexports::csd_frame::FrameClick;
 use smithay_client_toolkit::reexports::csd_frame::ResizeEdge;
+use smithay_client_toolkit::reexports::csd_frame::WindowManagerCapabilities;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge as SctkResizeEdge;
 use smithay_client_toolkit::seat::pointer::BTN_LEFT;
 use smithay_client_toolkit::seat::pointer::BTN_RIGHT;
@@ -23,6 +27,7 @@ use smithay_client_toolkit::seat::pointer::PointerData;
 use smithay_client_toolkit::seat::pointer::PointerEvent;
 use smithay_client_toolkit::seat::pointer::PointerEventKind;
 use smithay_client_toolkit::shell::xdg::fallback_frame::FallbackFrame;
+use smithay_client_toolkit::shell::xdg::window::DecorationMode;
 use tracing::warn;
 
 use crate::prelude::*;
@@ -31,7 +36,141 @@ use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::client::WprsClientState;
 use crate::xwayland_xdg_shell::client::XWaylandSubSurface;
 use crate::xwayland_xdg_shell::client::XWaylandXdgToplevel;
+use crate::xwayland_xdg_shell::compositor::DecorationBehavior;
 use crate::xwayland_xdg_shell::xsurface_from_client_surface;
+
+/// Window-decoration and window-management capabilities derived from an X11
+/// window's `_MOTIF_WM_HINTS` property.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) struct MotifDecorationPolicy {
+    pub(crate) wants_wm_decorations: bool,
+    pub(crate) resizable: bool,
+    pub(crate) movable: bool,
+    pub(crate) allow_minimize: bool,
+    pub(crate) allow_maximize: bool,
+    pub(crate) allow_menu: bool,
+    pub(crate) allow_close: bool,
+}
+
+const ALL_MWM_DECOR_PARTS: MwmDecorationsHint = MwmDecorationsHint::BORDER
+    .union(MwmDecorationsHint::RESIZEH)
+    .union(MwmDecorationsHint::TITLE)
+    .union(MwmDecorationsHint::MENU)
+    .union(MwmDecorationsHint::MINIMIZE)
+    .union(MwmDecorationsHint::MAXIMIZE);
+
+const ALL_MWM_FUNCTIONS: MwmFunctionsHint = MwmFunctionsHint::RESIZE
+    .union(MwmFunctionsHint::MOVE)
+    .union(MwmFunctionsHint::MINIMIZE)
+    .union(MwmFunctionsHint::MAXIMIZE)
+    .union(MwmFunctionsHint::CLOSE);
+
+fn effective_mwm_decorations(decorations: Option<MwmDecorationsHint>) -> MwmDecorationsHint {
+    match decorations {
+        None => ALL_MWM_DECOR_PARTS,
+        Some(bits) if bits.contains(MwmDecorationsHint::ALL) => {
+            ALL_MWM_DECOR_PARTS.difference(bits)
+        },
+        Some(bits) => bits.intersection(ALL_MWM_DECOR_PARTS),
+    }
+}
+
+fn effective_mwm_functions(functions: Option<MwmFunctionsHint>) -> MwmFunctionsHint {
+    match functions {
+        None => ALL_MWM_FUNCTIONS,
+        Some(bits) if bits.contains(MwmFunctionsHint::ALL) => ALL_MWM_FUNCTIONS.difference(bits),
+        Some(bits) => bits.intersection(ALL_MWM_FUNCTIONS),
+    }
+}
+
+impl MotifDecorationPolicy {
+    /// Evaluates `_MOTIF_WM_HINTS`, honoring Motif `MWM_DECOR_ALL` /
+    /// `MWM_FUNC_ALL` exclusion semantics.
+    pub(crate) fn from_hints(hints: &MwmHints) -> Self {
+        let decor = effective_mwm_decorations(hints.decorations);
+        let funcs = effective_mwm_functions(hints.functions);
+        Self {
+            // Wayland SSD and `FallbackFrame` always draw a titlebar, so
+            // windows that omit `MWM_DECOR_TITLE` (including `decorations == 0`
+            // and border-only windows) stay undecorated under `Auto`.
+            wants_wm_decorations: decor.contains(MwmDecorationsHint::TITLE),
+            resizable: decor.contains(MwmDecorationsHint::RESIZEH)
+                && funcs.contains(MwmFunctionsHint::RESIZE),
+            movable: funcs.contains(MwmFunctionsHint::MOVE),
+            allow_minimize: decor.contains(MwmDecorationsHint::MINIMIZE)
+                && funcs.contains(MwmFunctionsHint::MINIMIZE),
+            allow_maximize: decor.contains(MwmDecorationsHint::MAXIMIZE)
+                && funcs.contains(MwmFunctionsHint::MAXIMIZE),
+            allow_menu: decor.contains(MwmDecorationsHint::MENU),
+            allow_close: funcs.contains(MwmFunctionsHint::CLOSE),
+        }
+    }
+
+    pub(crate) fn for_x11_surface(surface: &X11Surface) -> Self {
+        Self::from_hints(&surface.motif_hints())
+    }
+
+    pub(crate) fn filter_wm_capabilities(
+        &self,
+        mut capabilities: WindowManagerCapabilities,
+    ) -> WindowManagerCapabilities {
+        if !self.allow_minimize {
+            capabilities.remove(WindowManagerCapabilities::MINIMIZE);
+        }
+        if !self.allow_maximize {
+            capabilities.remove(WindowManagerCapabilities::MAXIMIZE);
+        }
+        if !self.allow_menu {
+            capabilities.remove(WindowManagerCapabilities::WINDOW_MENU);
+        }
+        capabilities
+    }
+
+    pub(crate) fn allows_frame_action(&self, action: &FrameAction) -> bool {
+        match action {
+            FrameAction::Move => self.movable,
+            FrameAction::Resize(_) => self.resizable,
+            FrameAction::Minimize => self.allow_minimize,
+            FrameAction::Maximize | FrameAction::UnMaximize => self.allow_maximize,
+            FrameAction::ShowMenu(_, _) => self.allow_menu,
+            FrameAction::Close => self.allow_close,
+            _ => true,
+        }
+    }
+}
+
+/// Determines whether `xwayland-xdg-shell` should draw its `FallbackFrame` for
+/// a configured `xdg_toplevel` given the host's configured decoration mode.
+pub(crate) fn should_decorate_toplevel(
+    behavior: DecorationBehavior,
+    host_mode: DecorationMode,
+    policy: MotifDecorationPolicy,
+) -> bool {
+    match behavior {
+        DecorationBehavior::Auto => {
+            host_mode == DecorationMode::Client && policy.wants_wm_decorations
+        },
+        DecorationBehavior::AlwaysEnabled => true,
+        DecorationBehavior::AlwaysDisabled => false,
+    }
+}
+
+/// Determines whether `xwayland-xdg-shell` should draw a `FallbackFrame` on a
+/// transient X11 subsurface.
+pub(crate) fn should_decorate_subsurface(
+    behavior: DecorationBehavior,
+    is_override_redirect: bool,
+    policy: MotifDecorationPolicy,
+) -> bool {
+    if is_override_redirect {
+        return false;
+    }
+    match behavior {
+        DecorationBehavior::Auto => policy.wants_wm_decorations,
+        DecorationBehavior::AlwaysEnabled => true,
+        DecorationBehavior::AlwaysDisabled => false,
+    }
+}
 
 /// Active interactive resize state for a decorated [`XWaylandSubSurface`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -276,6 +415,9 @@ impl FramedSurface for XWaylandXdgToplevel {
         action: FrameAction,
         _position: (f64, f64),
     ) -> Result<()> {
+        if !MotifDecorationPolicy::for_x11_surface(x11_surface).allows_frame_action(&action) {
+            return Ok(());
+        }
         let window = &self.local_window;
         let pointer_data = client_pointer.data::<PointerData<()>>().unwrap();
         let client_seat = pointer_data.seat();
@@ -383,6 +525,9 @@ impl FramedSurface for XWaylandSubSurface {
         action: FrameAction,
         position: (f64, f64),
     ) -> Result<()> {
+        if !MotifDecorationPolicy::for_x11_surface(x11_surface).allows_frame_action(&action) {
+            return Ok(());
+        }
         match action {
             FrameAction::Close => {
                 x11_surface.close().location(loc!())?;

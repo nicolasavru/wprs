@@ -39,6 +39,7 @@ use crate::prelude::*;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
+use crate::xwayland_xdg_shell::decoration::MotifDecorationPolicy;
 use crate::xwayland_xdg_shell::xsurface_from_x11_surface;
 
 pub(crate) fn x11_resize_edge_to_xdg(edge: X11ResizeEdge) -> SctkResizeEdge {
@@ -506,49 +507,61 @@ impl XwmHandler for WprsState {
                     toplevel.sync_size_hints(&window);
                 }
             },
-            WmWindowProperty::MotifHints => match &mut xwayland_surface.role {
-                Some(Role::XdgToplevel(toplevel)) => {
-                    if !toplevel.sync_decoration_mode(window.is_decorated()) {
-                        return;
-                    }
-                    if !toplevel.configured {
-                        return;
-                    }
-                    let host_in_client_mode = toplevel
-                        .last_configure
-                        .as_ref()
-                        .is_some_and(|c| c.decoration_mode == DecorationMode::Client);
-                    if host_in_client_mode
-                        && (!has_xdg_decoration
-                            || toplevel.requested_decoration_mode == DecorationMode::Client)
-                    {
-                        let last_configure = toplevel.last_configure.clone();
-                        let cur_loc = window.geometry().loc;
-                        toplevel
-                            .apply_decoration(
+            WmWindowProperty::MotifHints => {
+                let policy = MotifDecorationPolicy::for_x11_surface(&window);
+                match &mut xwayland_surface.role {
+                    Some(Role::XdgToplevel(toplevel)) => {
+                        let mode_changed = toplevel.sync_decoration_mode(policy);
+                        if !toplevel.configured {
+                            return;
+                        }
+                        if mode_changed {
+                            let host_in_client_mode = toplevel
+                                .last_configure
+                                .as_ref()
+                                .is_some_and(|c| c.decoration_mode == DecorationMode::Client);
+                            if host_in_client_mode
+                                && (!has_xdg_decoration
+                                    || toplevel.requested_decoration_mode == DecorationMode::Client)
+                            {
+                                let last_configure = toplevel.last_configure.clone();
+                                let cur_loc = window.geometry().loc;
+                                toplevel
+                                    .apply_decoration(
+                                        &window,
+                                        last_configure.as_ref(),
+                                        xwayland_surface.buffer.as_ref().map(|b| &b.metadata),
+                                        |_, _| cur_loc.into(),
+                                    )
+                                    .log_and_ignore(loc!());
+                                if !toplevel.window_frame.is_hidden()
+                                    && toplevel.window_frame.is_dirty()
+                                {
+                                    toplevel.window_frame.draw();
+                                }
+                            }
+                            toplevel.local_window.wl_surface().commit();
+                        } else if !toplevel.window_frame.is_hidden() {
+                            toplevel.sync_frame_motif_policy(policy);
+                            if toplevel.window_frame.is_dirty() {
+                                toplevel.window_frame.draw();
+                            }
+                            toplevel.local_window.wl_surface().commit();
+                        }
+                    },
+                    Some(Role::SubSurface(subsurface)) => {
+                        subsurface
+                            .update_decorations(
                                 &window,
-                                last_configure.as_ref(),
-                                xwayland_surface.buffer.as_ref().map(|b| &b.metadata),
-                                |_, _| cur_loc.into(),
+                                self.compositor_state.decoration_behavior,
+                                &self.client_state.shm_state,
+                                self.client_state.subcompositor_state.clone(),
+                                &self.client_state.qh,
                             )
                             .log_and_ignore(loc!());
-                        if !toplevel.window_frame.is_hidden() && toplevel.window_frame.is_dirty() {
-                            toplevel.window_frame.draw();
-                        }
-                    }
-                    toplevel.local_window.wl_surface().commit();
-                },
-                Some(Role::SubSurface(subsurface)) => {
-                    subsurface
-                        .update_decorations(
-                            &window,
-                            &self.client_state.shm_state,
-                            self.client_state.subcompositor_state.clone(),
-                            &self.client_state.qh,
-                        )
-                        .log_and_ignore(loc!());
-                },
-                _ => {},
+                    },
+                    _ => {},
+                }
             },
             _ => {},
         }

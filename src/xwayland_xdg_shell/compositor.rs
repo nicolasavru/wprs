@@ -29,6 +29,7 @@ use smithay::input::Seat;
 use smithay::input::SeatHandler;
 use smithay::input::SeatState;
 use smithay::input::dnd::DndGrabHandler;
+use smithay::input::dnd::DndTarget;
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::pointer::CursorImageSurfaceData;
 use smithay::output::Output;
@@ -43,6 +44,7 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::IsAlive;
 use smithay::utils::Logical;
+use smithay::utils::Point as SmithayPoint;
 use smithay::utils::Rectangle;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor;
@@ -92,6 +94,7 @@ use crate::utils::SerialMap;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
 use crate::xwayland_xdg_shell::client::Role;
+use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
 use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabServerState;
 use crate::xwayland_xdg_shell::wmname;
 
@@ -470,7 +473,21 @@ impl PrimarySelectionHandler for WprsState {
     }
 }
 
-impl DndGrabHandler for WprsState {}
+impl DndGrabHandler for WprsState {
+    fn dropped(
+        &mut self,
+        _target: Option<DndTarget<'_, Self>>,
+        _validated: bool,
+        _seat: Seat<Self>,
+        _location: SmithayPoint<f64, Logical>,
+    ) {
+        self.on_inner_dnd_grab_dropped();
+    }
+
+    fn cancelled(&mut self, _seat: Seat<Self>, _location: SmithayPoint<f64, Logical>) {
+        self.on_inner_dnd_grab_cancelled();
+    }
+}
 impl WaylandDndGrabHandler for WprsState {}
 
 impl XWaylandShellHandler for WprsState {
@@ -936,6 +953,7 @@ pub fn associate_x11_surface(
                 x11_surface,
                 wayland_window_type,
                 parent,
+                &state.client_state.compositor_state,
                 &state.client_state.xdg_shell_state,
                 &state.client_state.shm_state,
                 state.client_state.subcompositor_state.clone(),
@@ -1097,8 +1115,8 @@ impl ShmHandler for WprsState {
 
 impl SeatHandler for WprsState {
     type KeyboardFocus = X11Surface;
-    type PointerFocus = X11Surface;
-    type TouchFocus = X11Surface;
+    type PointerFocus = XWaylandPointerFocus;
+    type TouchFocus = XWaylandPointerFocus;
 
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.compositor_state.seat_state
