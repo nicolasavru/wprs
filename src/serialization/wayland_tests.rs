@@ -2213,3 +2213,81 @@ fn test_keyboard_shortcuts_inhibit_wire_priority_non_coalescing_and_roundtrip() 
         assert_eq!(decoded, ev);
     }
 }
+
+#[test]
+fn test_idle_notify_wire_priority_non_coalescing_and_roundtrip() {
+    use crate::serialization::CoalesceOutcome;
+    use crate::serialization::Event;
+    use crate::serialization::OutboundPriority;
+    use crate::serialization::Request;
+    use crate::serialization::Serializable;
+
+    let keys = [
+        IdleNotifyKey {
+            timeout_ms: 0,
+            ignore_inhibitors: false,
+        },
+        IdleNotifyKey {
+            timeout_ms: 0,
+            ignore_inhibitors: true,
+        },
+        IdleNotifyKey {
+            timeout_ms: 300_000,
+            ignore_inhibitors: false,
+        },
+        IdleNotifyKey {
+            timeout_ms: u32::MAX,
+            ignore_inhibitors: true,
+        },
+    ];
+
+    for key in keys {
+        let req_sub = Request::IdleNotify(key.request(true));
+        let req_unsub = Request::IdleNotify(key.request(false));
+        assert_eq!(key.request(true).key(), key);
+        assert_eq!(key.request(false).key(), key);
+        assert_eq!(req_sub.priority(), OutboundPriority::Normal);
+        assert_eq!(req_unsub.priority(), OutboundPriority::Normal);
+
+        let mut older_req = req_sub.clone();
+        assert_eq!(
+            older_req.try_coalesce(req_unsub.clone()),
+            CoalesceOutcome::KeepSeparate(req_unsub.clone())
+        );
+        let mut older_same_req = req_sub.clone();
+        assert_eq!(
+            older_same_req.try_coalesce(req_sub.clone()),
+            CoalesceOutcome::KeepSeparate(req_sub.clone())
+        );
+
+        for req in [req_sub, req_unsub] {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+            let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+            assert_eq!(decoded, req);
+        }
+
+        let ev_idled = Event::IdleNotify(key.event(true));
+        let ev_resumed = Event::IdleNotify(key.event(false));
+        assert_eq!(key.event(true).key(), key);
+        assert_eq!(key.event(false).key(), key);
+        assert_eq!(ev_idled.priority(), OutboundPriority::Normal);
+        assert_eq!(ev_resumed.priority(), OutboundPriority::Normal);
+
+        let mut older_ev = ev_idled.clone();
+        assert_eq!(
+            older_ev.try_coalesce(ev_resumed.clone()),
+            CoalesceOutcome::KeepSeparate(ev_resumed.clone())
+        );
+        let mut older_same_ev = ev_idled.clone();
+        assert_eq!(
+            older_same_ev.try_coalesce(ev_idled.clone()),
+            CoalesceOutcome::KeepSeparate(ev_idled.clone())
+        );
+
+        for ev in [ev_idled, ev_resumed] {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&ev).unwrap();
+            let decoded = rkyv::from_bytes::<Event, rkyv::rancor::Error>(&bytes).unwrap();
+            assert_eq!(decoded, ev);
+        }
+    }
+}

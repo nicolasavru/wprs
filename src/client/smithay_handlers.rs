@@ -54,6 +54,7 @@ use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
 use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
+use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
 use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
@@ -109,6 +110,7 @@ use crate::client::ActivationTokenData;
 use crate::client::HostAlphaModifierManager;
 use crate::client::HostDataControlDevice;
 use crate::client::HostIdleInhibitManager;
+use crate::client::HostIdleNotifier;
 use crate::client::HostKeyboardShortcutsInhibitManager;
 use crate::client::HostPointer;
 use crate::client::HostPointerConstraintsManager;
@@ -565,8 +567,10 @@ impl SeatHandler for WprsClientState {
                 text_input_leaves.push(leave);
             }
         }
-        // Destroy host `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly
-        // before releasing `wl_seat`.
+        // Destroy host `ext_idle_notification_v1` and
+        // `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly before
+        // releasing `wl_seat`.
+        self.on_host_seat_removed_idle_notify(&seat.id());
         self.on_host_seat_removed_keyboard_shortcuts_inhibit(&seat.id());
         self.input.seat_objects.retain(|s| s.seat != seat);
         if seat.version() >= 5 && seat.is_alive() {
@@ -1340,6 +1344,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpPo
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpTextInputManagerV3);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpIdleInhibitManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpIdleInhibitorV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtIdleNotifierV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwpKeyboardShortcutsInhibitManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelIconV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgToplevelTagManagerV1);
@@ -1361,6 +1366,7 @@ impl ProvidesRegistryState for WprsClientState {
         HostPointerConstraintsManager,
         HostTextInputManager,
         HostIdleInhibitManager,
+        HostIdleNotifier,
         HostKeyboardShortcutsInhibitManager,
         HostSystemBell,
         HostToplevelTagManager,

@@ -132,6 +132,7 @@ pub enum Request {
     PointerConstraint(wayland::PointerConstraintRequest),
     TextInput(wayland::TextInputRequest),
     IdleInhibit(wayland::IdleInhibitRequest),
+    IdleNotify(wayland::IdleNotifyRequest),
     KeyboardShortcutsInhibit(wayland::KeyboardShortcutsInhibitRequest),
     SystemBell(wayland::SystemBellRequest),
     ClientDisconnected(ClientId),
@@ -148,6 +149,7 @@ pub enum Event {
     PointerConstraint(wayland::PointerConstraintEvent),
     Touch(wayland::TouchEvent),
     TextInput(wayland::TextInputEvent),
+    IdleNotify(wayland::IdleNotifyEvent),
     KeyboardShortcutsInhibit(wayland::KeyboardShortcutsInhibitEvent),
     KeyboardEvent(wayland::KeyboardEvent),
     Toplevel(xdg_shell::ToplevelEvent),
@@ -255,6 +257,7 @@ impl Serializable for Request {
             | Self::PointerConstraint(_)
             | Self::TextInput(_)
             | Self::IdleInhibit(_)
+            | Self::IdleNotify(_)
             | Self::KeyboardShortcutsInhibit(_)
             | Self::SystemBell(_)
             | Self::ClientDisconnected(_)
@@ -293,6 +296,7 @@ impl Serializable for Event {
             | Self::PointerConstraint(_)
             | Self::Touch(_)
             | Self::TextInput(_)
+            | Self::IdleNotify(_)
             | Self::KeyboardShortcutsInhibit(_)
             | Self::KeyboardEvent(_)
             | Self::Toplevel(_)

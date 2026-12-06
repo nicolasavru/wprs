@@ -15,6 +15,7 @@
 //! Handlers for events from Smithay.
 
 pub(crate) mod idle_inhibit;
+pub(crate) mod idle_notify;
 pub(crate) mod keyboard_shortcuts_inhibit;
 pub(crate) mod pointer_constraints;
 mod seat;
@@ -29,6 +30,7 @@ pub(crate) mod xdg_activation;
 mod xdg_shell;
 
 pub use idle_inhibit::IdleInhibitManagerState;
+pub use idle_notify::IdleNotifyManagerState;
 pub use keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitManagerState;
 pub use pointer_constraints::PointerConstraintsManagerState;
 use smithay::output::Output;

@@ -1943,6 +1943,69 @@ pub struct IdleInhibitRequest {
     pub inhibit: bool,
 }
 
+/// Deduplication key for `ext_idle_notify_v1` subscriptions across remote
+/// Wayland clients on `wprsd` and host seats on `wprsc`.
+#[derive(Debug, Copy, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
+pub struct IdleNotifyKey {
+    pub timeout_ms: u32,
+    pub ignore_inhibitors: bool,
+}
+
+impl IdleNotifyKey {
+    pub const fn request(self, active: bool) -> IdleNotifyRequest {
+        IdleNotifyRequest {
+            timeout_ms: self.timeout_ms,
+            ignore_inhibitors: self.ignore_inhibitors,
+            active,
+        }
+    }
+
+    pub const fn event(self, idled: bool) -> IdleNotifyEvent {
+        IdleNotifyEvent {
+            timeout_ms: self.timeout_ms,
+            ignore_inhibitors: self.ignore_inhibitors,
+            idled,
+        }
+    }
+}
+
+/// `ext_idle_notify_v1` subscription toggle forwarded from `wprsd` to `wprsc`
+/// on `0 -> 1` (`active = true`) and `1 -> 0` (`active = false`) refcount
+/// transitions (and reconnect resync).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct IdleNotifyRequest {
+    pub timeout_ms: u32,
+    pub ignore_inhibitors: bool,
+    pub active: bool,
+}
+
+impl IdleNotifyRequest {
+    pub const fn key(self) -> IdleNotifyKey {
+        IdleNotifyKey {
+            timeout_ms: self.timeout_ms,
+            ignore_inhibitors: self.ignore_inhibitors,
+        }
+    }
+}
+
+/// Host `ext_idle_notification_v1` `idled` (`idled = true`) / `resumed`
+/// (`idled = false`) transition forwarded from `wprsc` to `wprsd`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct IdleNotifyEvent {
+    pub timeout_ms: u32,
+    pub ignore_inhibitors: bool,
+    pub idled: bool,
+}
+
+impl IdleNotifyEvent {
+    pub const fn key(self) -> IdleNotifyKey {
+        IdleNotifyKey {
+            timeout_ms: self.timeout_ms,
+            ignore_inhibitors: self.ignore_inhibitors,
+        }
+    }
+}
+
 /// `zwp_keyboard_shortcuts_inhibit_v1` (and bridged
 /// `zwp_xwayland_keyboard_grab_v1`) surface inhibition toggle forwarded from
 /// `wprsd` to `wprsc` on `0 -> 1` (`inhibit = true`) and `1 -> 0`

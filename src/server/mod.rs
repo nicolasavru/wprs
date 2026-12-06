@@ -106,6 +106,7 @@ use link_estimator::DegradedQuads;
 use link_estimator::FrameDeliverySample;
 use link_estimator::LinkEstimator;
 use smithay_handlers::IdleInhibitManagerState;
+use smithay_handlers::IdleNotifyManagerState;
 use smithay_handlers::KeyboardShortcutsInhibitManagerState;
 use smithay_handlers::PointerConstraintsManagerState;
 use smithay_handlers::TextInputManagerState;
@@ -1201,6 +1202,7 @@ pub struct WprsServerState {
     pub pointer_constraints_state: PointerConstraintsManagerState,
     pub text_input_manager_state: TextInputManagerState,
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
+    pub idle_notify_manager_state: IdleNotifyManagerState,
     pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitManagerState,
     pub xdg_system_bell_state: XdgSystemBellState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
@@ -1343,6 +1345,7 @@ impl WprsServerState {
             pointer_constraints_state: PointerConstraintsManagerState::new(&dh),
             text_input_manager_state: TextInputManagerState::new(&dh),
             idle_inhibit_manager_state: IdleInhibitManagerState::new(&dh),
+            idle_notify_manager_state: IdleNotifyManagerState::new(&dh),
             keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitManagerState::new(&dh),
             xdg_system_bell_state: XdgSystemBellState::new::<Self>(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),

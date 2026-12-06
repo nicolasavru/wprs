@@ -41,6 +41,10 @@ use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_da
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1 as ServerExtDcOffer;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1 as server_ext_dc_source;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1 as ServerExtDcSource;
+use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notification_v1 as server_in;
+use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notification_v1::ExtIdleNotificationV1 as ServerIn;
+use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notifier_v1 as server_in_mgr;
+use smithay::reexports::wayland_protocols::ext::idle_notify::v1::server::ext_idle_notifier_v1::ExtIdleNotifierV1 as ServerInManager;
 use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_surface_v1 as server_am_surface;
 use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1 as ServerAlphaModifierSurface;
 use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_v1 as server_am_mgr;
@@ -369,6 +373,25 @@ enum HostIdleInhibitLifecycleReq {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostIdleNotifyLifecycleReq {
+    GetIdleNotification {
+        timeout_ms: u32,
+        seat_id: u32,
+    },
+    GetInputIdleNotification {
+        timeout_ms: u32,
+        seat_id: u32,
+    },
+    Destroy {
+        timeout_ms: u32,
+        ignore_inhibitors: bool,
+        seat_id: u32,
+    },
+    ManagerDestroy,
+    SeatRelease(u32),
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostKeyboardShortcutsInhibitLifecycleReq {
     Create { surface_id: u32, seat_id: u32 },
     Destroy { surface_id: u32, seat_id: u32 },
@@ -505,6 +528,9 @@ struct MockHostState {
     ti_reqs: Vec<HostTextInputReq>,
     ii_global: Option<ServerGlobalId>,
     ii_lifecycle: Vec<HostIdleInhibitLifecycleReq>,
+    in_global: Option<ServerGlobalId>,
+    in_proxies: Vec<(u32, bool, u32, ServerIn)>,
+    in_lifecycle: Vec<HostIdleNotifyLifecycleReq>,
     ksi_global: Option<ServerGlobalId>,
     ksi_proxies: Vec<(u32, u32, ServerKsi)>,
     ksi_lifecycle: Vec<HostKeyboardShortcutsInhibitLifecycleReq>,
@@ -1488,6 +1514,11 @@ impl ServerDispatch<ServerWlSeat, ()> for MockHostState {
                     .push(HostKeyboardShortcutsInhibitLifecycleReq::SeatRelease(
                         resource.id().protocol_id(),
                     ));
+                state
+                    .in_lifecycle
+                    .push(HostIdleNotifyLifecycleReq::SeatRelease(
+                        resource.id().protocol_id(),
+                    ));
             },
             _ => {},
         }
@@ -2011,6 +2042,85 @@ impl ServerDispatch<ServerIi, u32> for MockHostState {
             state
                 .ii_lifecycle
                 .push(HostIdleInhibitLifecycleReq::Destroy(surface_id));
+        }
+    }
+}
+
+impl GlobalDispatch<ServerInManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerInManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerInManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerInManager,
+        request: server_in_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_in_mgr::Request::GetIdleNotification { id, timeout, seat } => {
+                let seat_id = seat.id().protocol_id();
+                state
+                    .in_lifecycle
+                    .push(HostIdleNotifyLifecycleReq::GetIdleNotification {
+                        timeout_ms: timeout,
+                        seat_id,
+                    });
+                let proxy = data_init.init(id, (timeout, false, seat_id));
+                state.in_proxies.push((timeout, false, seat_id, proxy));
+            },
+            server_in_mgr::Request::GetInputIdleNotification { id, timeout, seat } => {
+                let seat_id = seat.id().protocol_id();
+                state
+                    .in_lifecycle
+                    .push(HostIdleNotifyLifecycleReq::GetInputIdleNotification {
+                        timeout_ms: timeout,
+                        seat_id,
+                    });
+                let proxy = data_init.init(id, (timeout, true, seat_id));
+                state.in_proxies.push((timeout, true, seat_id, proxy));
+            },
+            server_in_mgr::Request::Destroy => {
+                state
+                    .in_lifecycle
+                    .push(HostIdleNotifyLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerIn, (u32, bool, u32)> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerIn,
+        request: server_in::Request,
+        &(timeout_ms, ignore_inhibitors, seat_id): &(u32, bool, u32),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_in::Request::Destroy = request {
+            state
+                .in_lifecycle
+                .push(HostIdleNotifyLifecycleReq::Destroy {
+                    timeout_ms,
+                    ignore_inhibitors,
+                    seat_id,
+                });
+            state.in_proxies.retain(|(_, _, _, p)| p != resource);
         }
     }
 }
@@ -2808,6 +2918,7 @@ impl ClientDndHarness {
             advertise_pointer_constraints,
             advertise_text_input,
             advertise_idle_inhibit,
+            None,
             false,
             advertise_system_bell,
             false,
@@ -2831,6 +2942,7 @@ impl ClientDndHarness {
         advertise_pointer_constraints: bool,
         advertise_text_input: bool,
         advertise_idle_inhibit: bool,
+        idle_notify_version: Option<u32>,
         advertise_keyboard_shortcuts_inhibit: bool,
         advertise_system_bell: bool,
         advertise_alpha_modifier: bool,
@@ -2868,6 +2980,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerTiManager, _>(1, ()));
         let ii_global = advertise_idle_inhibit
             .then(|| dh.create_global::<MockHostState, ServerIiManager, _>(1, ()));
+        let in_global = idle_notify_version
+            .map(|version| dh.create_global::<MockHostState, ServerInManager, _>(version, ()));
         let ksi_global = advertise_keyboard_shortcuts_inhibit
             .then(|| dh.create_global::<MockHostState, ServerKsiManager, _>(1, ()));
         let sb_global = advertise_system_bell
@@ -2910,6 +3024,7 @@ impl ClientDndHarness {
             pc_global,
             ti_global,
             ii_global,
+            in_global,
             ksi_global,
             sb_global,
             am_global,
@@ -3001,6 +3116,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             false,
@@ -3024,6 +3140,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             advertise_keyboard_shortcuts_inhibit,
             false,
             false,
@@ -3047,6 +3164,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             advertise_alpha_modifier,
@@ -3070,10 +3188,35 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             false,
             advertise_toplevel_tag,
+            7,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_idle_notify(idle_notify_version: Option<u32>) -> Self {
+        Self::new_with_config_and_seat(
+            5,
+            HostDataControlMode::None,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            idle_notify_version,
+            false,
+            false,
+            false,
+            false,
             7,
             false,
         )
@@ -3371,6 +3514,47 @@ impl ClientDndHarness {
         self.host.seat_global = Some(global);
         self.sync();
         self.sync();
+    }
+
+    fn publish_extra_seat_global(&mut self, seat_version: u32) -> (ServerGlobalId, u32) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerWlSeat, _>(seat_version, ());
+        self.sync();
+        self.sync();
+        let seat_id = self
+            .host
+            .seat
+            .as_ref()
+            .expect("extra seat must bind")
+            .id()
+            .protocol_id();
+        (global, seat_id)
+    }
+
+    fn remove_extra_seat_global(&mut self, global: ServerGlobalId) {
+        self.display.handle().remove_global::<MockHostState>(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn publish_idle_notify_global(&mut self, version: u32) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerInManager, _>(version, ());
+        self.host.in_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_idle_notify_global(&mut self) {
+        if let Some(global) = self.host.in_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
     }
 
     fn publish_idle_inhibit_global(&mut self) {

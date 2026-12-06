@@ -19,6 +19,7 @@ mod alpha_modifier;
 mod async_encode;
 mod buffer_encode;
 mod idle_inhibit;
+mod idle_notify;
 mod keyboard_shortcuts_inhibit;
 mod pointer_constraints;
 mod surface;
@@ -61,6 +62,9 @@ use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSub
 use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch;
+use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notification_v1;
+use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::ExtIdleNotificationV1;
+use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
 use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
@@ -140,6 +144,12 @@ pub(super) struct WireOutputSnapshot {
     pub(super) xdg_logical_position: Option<(i32, i32)>,
     pub(super) xdg_logical_size: Option<(i32, i32)>,
     pub(super) xdg_name: Option<String>,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) enum WireIdleNotifyEvent {
+    Idled,
+    Resumed,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -240,6 +250,9 @@ pub(super) struct WireClientData {
     pub(super) text_input_manager: Option<ZwpTextInputManagerV3>,
     pub(super) idle_inhibit_global: Option<(u32, u32)>,
     pub(super) idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
+    pub(super) idle_notify_global: Option<(u32, u32)>,
+    pub(super) idle_notifier: Option<ExtIdleNotifierV1>,
+    pub(super) extra_seats: Vec<client_seat::WlSeat>,
     pub(super) keyboard_shortcuts_inhibit_global: Option<(u32, u32)>,
     pub(super) keyboard_shortcuts_inhibit_manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     pub(super) xwayland_keyboard_grab_global: Option<(u32, u32)>,
@@ -286,18 +299,23 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                         Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
                 },
                 "wl_seat" => {
-                    state.seat_global = Some((name, version));
                     let max_version = if state.seat_max_version == 0 {
                         7
                     } else {
                         state.seat_max_version
                     };
-                    state.seat = Some(registry.bind::<client_seat::WlSeat, _, _>(
+                    let bound = registry.bind::<client_seat::WlSeat, _, _>(
                         name,
                         version.min(max_version),
                         qh,
                         (),
-                    ));
+                    );
+                    if state.seat.is_none() {
+                        state.seat_global = Some((name, version));
+                        state.seat = Some(bound);
+                    } else {
+                        state.extra_seats.push(bound);
+                    }
                 },
                 "xdg_wm_base" => {
                     state.xdg_wm_base =
@@ -399,6 +417,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                             qh,
                             (),
                         ));
+                },
+                "ext_idle_notifier_v1" => {
+                    state.idle_notify_global = Some((name, version));
+                    state.idle_notifier = Some(registry.bind::<ExtIdleNotifierV1, _, _>(
+                        name,
+                        version.min(2),
+                        qh,
+                        (),
+                    ));
                 },
                 "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
                     state.keyboard_shortcuts_inhibit_global = Some((name, version));
@@ -1132,6 +1159,39 @@ impl Dispatch<ZwpIdleInhibitorV1, ()> for WireClientData {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<ExtIdleNotifierV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtIdleNotifierV1,
+        _event: <ExtIdleNotifierV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtIdleNotificationV1, Arc<Mutex<Vec<WireIdleNotifyEvent>>>> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtIdleNotificationV1,
+        event: ext_idle_notification_v1::Event,
+        events: &Arc<Mutex<Vec<WireIdleNotifyEvent>>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_idle_notification_v1::Event::Idled => {
+                events.lock().unwrap().push(WireIdleNotifyEvent::Idled);
+            },
+            ext_idle_notification_v1::Event::Resumed => {
+                events.lock().unwrap().push(WireIdleNotifyEvent::Resumed);
+            },
+            _ => {},
+        }
     }
 }
 
