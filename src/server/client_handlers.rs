@@ -72,12 +72,14 @@ use crate::filtering;
 use crate::pipe_pump;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
+use crate::serialization::ClientAttachInfo;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::TileCacheConfig;
+use crate::serialization::decide_tile_cache_resume;
 use crate::serialization::geometry::Rectangle as WprsRectangle;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
@@ -140,6 +142,7 @@ use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::smithay_handlers::take_dirty_sync_descendants;
 use crate::server::touch::ServerTouchState;
 use crate::systemd;
+use crate::time::BootTime;
 
 pub(crate) enum UnknownSurfaceErr {
     ObjectId(WlSurfaceId),
@@ -1330,7 +1333,6 @@ impl WprsServerState {
         if let Some(in_flight) = &mut self.encode_in_flight {
             in_flight.discard_shadow = true;
         }
-        self.clear_tile_cache();
         self.for_each_mapped_surface(|_, _, tracked| {
             tracked.pending_buffer_delta = None;
             tracked.pending_damage = PendingDamage::None;
@@ -1354,7 +1356,7 @@ impl WprsServerState {
         self.end_session_inner(true);
     }
 
-    pub(crate) fn check_client_stall(&mut self, now: Instant) -> bool {
+    pub(crate) fn check_client_stall(&mut self, now: BootTime) -> bool {
         let Some(session) = self.active_session() else {
             return false;
         };
@@ -2363,8 +2365,8 @@ impl WprsServerState {
         Ok(())
     }
 
-    #[instrument(skip_all, level = "debug")]
-    fn handle_connect(&mut self, conn_id: u64) -> Result<()> {
+    #[instrument(skip(self), level = "debug")]
+    fn handle_connect(&mut self, conn_id: u64, attach_info: ClientAttachInfo) -> Result<()> {
         // End any prior session that was not explicitly torn down via
         // `RecvType::Disconnected`, then start a fresh `ClientSession`.
         self.end_session_inner(false);
@@ -2398,13 +2400,10 @@ impl WprsServerState {
             self.dh.remove_global::<Self>(global_id);
         }
         self.refresh_target_framerate();
-        // Start conservative (`Lossless`, tile cache disabled) on every new
-        // connection so initial sync frames never exceed a reconnecting
-        // client's configured budget before `Event::SetTileCacheConfig` arrives.
         self.compression_mode = CompressionMode::Lossless;
         self.session = Some(ClientSession::new(
             conn_id,
-            Instant::now(),
+            BootTime::now(),
             self.adaptive_hybrid.clone(),
             self.compression_mode,
             self.worker_count,
@@ -2414,12 +2413,49 @@ impl WprsServerState {
         if let Some(in_flight) = &mut self.encode_in_flight {
             in_flight.discard_shadow = true;
         }
-        self.reconfigure_tile_cache(TileCacheConfig::DISABLED);
+
+        let target_tile_cache = attach_info.tile_cache_l2.clamped();
+        let has_live_cache = self.encode_in_flight.is_none()
+            && self
+                .tile_cache
+                .as_ref()
+                .is_some_and(|c| c.is_enabled() && !c.is_reset_pending());
+        let tile_cache_resumed = decide_tile_cache_resume(
+            has_live_cache,
+            self.tile_cache_config,
+            target_tile_cache,
+            self.tile_cache_session_id,
+            self.tile_cache_committed_seq,
+            attach_info.cache_resume,
+        );
+        if tile_cache_resumed {
+            self.tile_cache_last_connect_resumed = true;
+            let occupied_slots = self
+                .tile_cache
+                .as_ref()
+                .map_or(0, filtering::ServerTileCache::occupied_slots);
+            info!(
+                conn_id,
+                committed_seq = self.tile_cache_committed_seq,
+                occupied_slots,
+                "Resumed warm RAM tile cache on client reconnect.",
+            );
+        } else {
+            self.reset_tile_cache_session_for_cold_connect(target_tile_cache);
+            debug!(
+                conn_id,
+                ?target_tile_cache,
+                client_resume_seq = attach_info.cache_resume.last_applied_seq,
+                "Starting cold RAM tile cache session for attached client.",
+            );
+        }
 
         self.serializer
             .writer()
             .send(SendType::Object(Request::Capabilities(Capabilities {
                 xwayland: self.xwayland_enabled,
+                tile_cache_session_id: self.tile_cache_session_id,
+                tile_cache_resumed,
             })));
 
         let toplevel_surfaces: Vec<WlSurface> = self
@@ -3008,7 +3044,7 @@ impl WprsServerState {
     #[instrument(skip(self), level = "debug")]
     pub fn handle_event(&mut self, conn_id: u64, event: RecvType<Event>) {
         match event {
-            RecvType::Connected => {
+            RecvType::Connected(_) => {
                 if !self.serializer.activate_connection(conn_id) {
                     debug!("ignoring Connected from already-disconnected session {conn_id}");
                     return;
@@ -3032,12 +3068,12 @@ impl WprsServerState {
                     session.conn_id, conn_id,
                     "active serializer connection ID diverged from ClientSession"
                 );
-                session.heartbeat.on_activity(Instant::now());
+                session.heartbeat.on_activity(BootTime::now());
             },
         }
 
         match event {
-            RecvType::Connected => self.handle_connect(conn_id),
+            RecvType::Connected(attach_info) => self.handle_connect(conn_id, attach_info),
             RecvType::Disconnected => unreachable!(),
             RecvType::Object(Event::Toplevel(toplevel)) => self.handle_toplevel(toplevel),
             RecvType::Object(Event::Popup(popup)) => self.handle_popup(popup),

@@ -899,6 +899,7 @@ fn test_wprsc_single_pixel_native_reuse_ordering_and_destroy_no_leaks() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -1609,7 +1610,6 @@ fn test_wprsc_pointer_gestures_version_gating_dynamic_global_and_raii_order() {
 #[cfg_attr(miri, ignore)]
 fn test_wprsc_pointer_gestures_lifecycle_lock_stall_destroy_and_pointer_churn() {
     use std::time::Duration;
-    use std::time::Instant;
 
     use smithay::reexports::wayland_server::protocol::wl_seat as server_seat;
 
@@ -1820,14 +1820,14 @@ fn test_wprsc_pointer_gestures_lifecycle_lock_stall_destroy_and_pointer_churn() 
     let _ = h.drain_events();
 
     let stalled_sent_at =
-        Instant::now() - constants::STALE_INPUT_THRESHOLD - Duration::from_secs(1);
+        crate::time::BootTime::now() - constants::STALE_INPUT_THRESHOLD - Duration::from_secs(1);
     assert_eq!(
         h.client.handle_heartbeat_tick(stalled_sent_at),
         HeartbeatTickAction::Continue
     );
     let _ = h.drain_events();
     assert_eq!(
-        h.client.handle_heartbeat_tick(Instant::now()),
+        h.client.handle_heartbeat_tick(crate::time::BootTime::now()),
         HeartbeatTickAction::Continue
     );
     let stall_events = h.drain_events();
@@ -1986,7 +1986,6 @@ fn test_wprsc_relative_pointer_dynamic_global_and_raii_order() {
 #[cfg_attr(miri, ignore)]
 fn test_wprsc_relative_pointer_frame_ordering_standalone_churn_lock_stall_and_filters() {
     use std::time::Duration;
-    use std::time::Instant;
 
     use smithay::reexports::wayland_server::protocol::wl_pointer as server_pointer;
     use smithay::reexports::wayland_server::protocol::wl_seat as server_seat;
@@ -2160,13 +2159,13 @@ fn test_wprsc_relative_pointer_frame_ordering_standalone_churn_lock_stall_and_fi
     // 7. Heartbeat stale-input suppression drops relative motion until server
     //    activity recovers.
     let stalled_sent_at =
-        Instant::now() - constants::STALE_INPUT_THRESHOLD - Duration::from_secs(1);
+        crate::time::BootTime::now() - constants::STALE_INPUT_THRESHOLD - Duration::from_secs(1);
     assert_eq!(
         h.client.handle_heartbeat_tick(stalled_sent_at),
         HeartbeatTickAction::Continue
     );
     assert_eq!(
-        h.client.handle_heartbeat_tick(Instant::now()),
+        h.client.handle_heartbeat_tick(crate::time::BootTime::now()),
         HeartbeatTickAction::Continue
     );
     let _ = h.drain_events();

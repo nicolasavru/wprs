@@ -15,20 +15,60 @@
 use std::io::Cursor;
 
 use super::*;
+use crate::serialization::framing::MAX_TILE_CACHE_L2_BYTES;
+
+#[test]
+fn test_tile_cache_resume_token_24_byte_wire_roundtrip() {
+    assert_eq!(TILE_CACHE_RESUME_TOKEN_LEN, 24);
+    assert!(TileCacheResumeToken::NONE.is_none());
+    assert_eq!(TileCacheResumeToken::NONE.to_bytes(), [0u8; 24]);
+    assert_eq!(
+        TileCacheResumeToken::from_bytes([0u8; 24]),
+        TileCacheResumeToken::NONE,
+    );
+
+    let session_id = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32,
+        0x10,
+    ];
+    let token = TileCacheResumeToken {
+        session_id,
+        last_applied_seq: 0x0102_0304_0506_0708,
+    };
+    assert!(!token.is_none());
+    let wire = token.to_bytes();
+    assert_eq!(&wire[0..16], &session_id);
+    assert_eq!(&wire[16..24], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(TileCacheResumeToken::from_bytes(wire), token);
+}
 
 #[test]
 fn test_client_and_server_handshake_roundtrip_and_trailing_bytes() {
+    let resume = TileCacheResumeToken {
+        session_id: [0xA5; 16],
+        last_applied_seq: 42,
+    };
     for force in [false, true] {
-        let client_hs = ClientHandshake::new(force, "deadbeef01234567");
-        let mut wire = Vec::new();
-        client_hs.write_to(&mut wire).unwrap();
-        // Append trailing post-handshake payload to ensure exact unbuffered read.
-        wire.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        for (token, cfg) in [
+            (TileCacheResumeToken::NONE, TileCacheConfig::DISABLED),
+            (resume, TileCacheConfig::DEFAULT),
+            (resume, TileCacheConfig::from_l2_bytes(64 * 1024 * 1024)),
+        ] {
+            let client_hs = ClientHandshake::new(force, "deadbeef01234567", token, cfg);
+            let mut wire = Vec::new();
+            client_hs.write_to(&mut wire).unwrap();
+            assert_eq!(
+                wire.len(),
+                HANDSHAKE_HEADER_LEN + "deadbeef01234567".len() + CLIENT_HANDSHAKE_TRAILER_LEN,
+            );
+            // Append trailing post-handshake payload to ensure exact unbuffered read.
+            wire.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
 
-        let mut cursor = Cursor::new(&wire);
-        let decoded = ClientHandshake::read_from(&mut cursor).unwrap();
-        assert_eq!(decoded, client_hs);
-        assert_eq!(&wire[cursor.position() as usize..], &[0xAA, 0xBB, 0xCC]);
+            let mut cursor = Cursor::new(&wire);
+            let decoded = ClientHandshake::read_from(&mut cursor).unwrap();
+            assert_eq!(decoded, client_hs);
+            assert_eq!(&wire[cursor.position() as usize..], &[0xAA, 0xBB, 0xCC]);
+        }
     }
 
     for status in [
@@ -53,25 +93,49 @@ fn test_client_and_server_handshake_roundtrip_and_trailing_bytes() {
 
 #[test]
 fn test_handshake_validation_rejects_malformed_inputs() {
-    // Write bounds: empty or oversized version fails loudly.
+    let no_resume = TileCacheResumeToken::NONE;
+    let disabled = TileCacheConfig::DISABLED;
+
+    // Write bounds: empty/oversized version or malformed TileCacheConfig fails loudly.
     let mut wire = Vec::new();
-    assert!(ClientHandshake::new(true, "").write_to(&mut wire).is_err());
     assert!(
-        ClientHandshake::new(true, "a".repeat(MAX_HANDSHAKE_VERSION_BYTES + 1))
+        ClientHandshake::new(true, "", no_resume, disabled)
             .write_to(&mut wire)
             .is_err()
+    );
+    assert!(
+        ClientHandshake::new(
+            true,
+            "a".repeat(MAX_HANDSHAKE_VERSION_BYTES + 1),
+            no_resume,
+            disabled,
+        )
+        .write_to(&mut wire)
+        .is_err()
+    );
+    assert!(
+        ClientHandshake::new(
+            true,
+            "v2",
+            no_resume,
+            TileCacheConfig {
+                l2_budget_bytes: MAX_TILE_CACHE_L2_BYTES as u32 + 1,
+                max_slots: 64,
+            },
+        )
+        .write_to(&mut wire)
+        .is_err()
     );
     assert!(ServerHandshake::accepted("").write_to(&mut wire).is_err());
 
     // Valid max-length version succeeds.
     let max_ver = "f".repeat(MAX_HANDSHAKE_VERSION_BYTES);
     let mut max_wire = Vec::new();
-    ClientHandshake::new(true, max_ver.clone())
-        .write_to(&mut max_wire)
-        .unwrap();
+    let max_hs = ClientHandshake::new(true, max_ver, no_resume, TileCacheConfig::DEFAULT);
+    max_hs.write_to(&mut max_wire).unwrap();
     assert_eq!(
         ClientHandshake::read_from(&mut max_wire.as_slice()).unwrap(),
-        ClientHandshake::new(true, max_ver)
+        max_hs
     );
 
     // Invalid magic (HTTP probe, old u32 length prefix, short EOF).
@@ -85,17 +149,19 @@ fn test_handshake_validation_rejects_malformed_inputs() {
         assert!(ServerHandshake::read_from(&mut Cursor::new(bad)).is_err());
     }
 
-    // Unsupported protocol version.
-    let mut bad_proto = Vec::new();
-    ClientHandshake::new(true, "v1")
-        .write_to(&mut bad_proto)
-        .unwrap();
-    bad_proto[4] = HANDSHAKE_PROTOCOL_VERSION + 1;
-    assert!(ClientHandshake::read_from(&mut bad_proto.as_slice()).is_err());
+    // Unsupported protocol version (both older v1 and future v3).
+    for bad_ver in [1u8, HANDSHAKE_PROTOCOL_VERSION + 1] {
+        let mut bad_proto = Vec::new();
+        ClientHandshake::new(true, "v2", no_resume, disabled)
+            .write_to(&mut bad_proto)
+            .unwrap();
+        bad_proto[4] = bad_ver;
+        assert!(ClientHandshake::read_from(&mut bad_proto.as_slice()).is_err());
+    }
 
     // Unknown client flags bits.
     let mut bad_flags = Vec::new();
-    ClientHandshake::new(true, "v1")
+    ClientHandshake::new(true, "v2", no_resume, disabled)
         .write_to(&mut bad_flags)
         .unwrap();
     bad_flags[5] = 0x02;
@@ -116,16 +182,30 @@ fn test_handshake_validation_rejects_malformed_inputs() {
     ];
     assert!(ClientHandshake::read_from(&mut over_len.as_slice()).is_err());
 
-    // Truncated version bytes.
+    // Truncated trailer or version bytes.
     let mut trunc = Vec::new();
-    ClientHandshake::new(false, "abcdef")
+    ClientHandshake::new(false, "abcdef", no_resume, disabled)
         .write_to(&mut trunc)
         .unwrap();
     trunc.pop();
     assert!(ClientHandshake::read_from(&mut trunc.as_slice()).is_err());
+    assert!(
+        ClientHandshake::read_from(&mut &trunc[..HANDSHAKE_HEADER_LEN + 6]).is_err(),
+        "ClientHandshake missing 32-byte resume/config trailer must fail",
+    );
+
+    // Malformed TileCacheConfig inside trailer on wire (budget=0 with max_slots=1).
+    let mut bad_cfg_wire = Vec::new();
+    ClientHandshake::new(true, "v2", no_resume, disabled)
+        .write_to(&mut bad_cfg_wire)
+        .unwrap();
+    let tail_start = bad_cfg_wire.len() - TILE_CACHE_CONFIG_WIRE_LEN;
+    bad_cfg_wire[tail_start..tail_start + 4].copy_from_slice(&0u32.to_be_bytes());
+    bad_cfg_wire[tail_start + 4..].copy_from_slice(&1u32.to_be_bytes());
+    assert!(ClientHandshake::read_from(&mut bad_cfg_wire.as_slice()).is_err());
 
     // Non-UTF-8 version bytes.
-    let bad_utf8 = [
+    let mut bad_utf8 = vec![
         b'W',
         b'P',
         b'R',
@@ -137,6 +217,7 @@ fn test_handshake_validation_rejects_malformed_inputs() {
         0xFF,
         0xFE,
     ];
+    bad_utf8.extend_from_slice(&[0u8; CLIENT_HANDSHAKE_TRAILER_LEN]);
     assert!(ClientHandshake::read_from(&mut bad_utf8.as_slice()).is_err());
 
     // Unknown server status tag.
@@ -150,7 +231,7 @@ fn test_handshake_validation_rejects_malformed_inputs() {
         0,
         2,
         b'v',
-        b'1',
+        b'2',
     ];
     assert!(ServerHandshake::read_from(&mut bad_status.as_slice()).is_err());
 }
@@ -190,6 +271,128 @@ fn test_decide_handshake_exhaustive_truth_table() {
 }
 
 #[test]
+fn test_decide_tile_cache_resume_exhaustive_invariants() {
+    let sid_a = [0x11u8; 16];
+    let sid_b = [0x22u8; 16];
+    let cfg_default = TileCacheConfig::DEFAULT;
+    let cfg_small = TileCacheConfig::from_l2_bytes(32 * 1024 * 1024);
+    let token_ok = TileCacheResumeToken {
+        session_id: sid_a,
+        last_applied_seq: 7,
+    };
+
+    // Exact match across all invariants -> resume!
+    assert!(decide_tile_cache_resume(
+        true,
+        cfg_default,
+        cfg_default,
+        sid_a,
+        7,
+        token_ok,
+    ));
+
+    // Unclamped configs that clamp to the exact same effective config match.
+    let unclamped = TileCacheConfig {
+        l2_budget_bytes: u32::MAX,
+        max_slots: u32::MAX,
+    };
+    assert!(decide_tile_cache_resume(
+        true,
+        unclamped.clamped(),
+        unclamped,
+        sid_a,
+        7,
+        token_ok,
+    ));
+
+    // Every single violated invariant must reject resume (`false`).
+    assert!(!decide_tile_cache_resume(
+        false,
+        cfg_default,
+        cfg_default,
+        sid_a,
+        7,
+        token_ok,
+    ));
+    assert!(!decide_tile_cache_resume(
+        true,
+        TileCacheConfig::DISABLED,
+        TileCacheConfig::DISABLED,
+        sid_a,
+        7,
+        token_ok,
+    ));
+    assert!(!decide_tile_cache_resume(
+        true,
+        cfg_default,
+        cfg_small,
+        sid_a,
+        7,
+        token_ok,
+    ));
+    assert!(!decide_tile_cache_resume(
+        true,
+        cfg_default,
+        cfg_default,
+        [0u8; 16],
+        7,
+        TileCacheResumeToken {
+            session_id: [0u8; 16],
+            last_applied_seq: 7,
+        },
+    ));
+    assert!(!decide_tile_cache_resume(
+        true,
+        cfg_default,
+        cfg_default,
+        sid_a,
+        7,
+        TileCacheResumeToken {
+            session_id: sid_b,
+            last_applied_seq: 7,
+        },
+    ));
+    assert!(!decide_tile_cache_resume(
+        true,
+        cfg_default,
+        cfg_default,
+        sid_a,
+        0,
+        TileCacheResumeToken {
+            session_id: sid_a,
+            last_applied_seq: 0,
+        },
+    ));
+    // Client behind server committed_seq.
+    assert!(!decide_tile_cache_resume(
+        true,
+        cfg_default,
+        cfg_default,
+        sid_a,
+        8,
+        token_ok,
+    ));
+    // Client ahead of server committed_seq.
+    assert!(!decide_tile_cache_resume(
+        true,
+        cfg_default,
+        cfg_default,
+        sid_a,
+        6,
+        token_ok,
+    ));
+    // Empty NONE token.
+    assert!(!decide_tile_cache_resume(
+        true,
+        cfg_default,
+        cfg_default,
+        sid_a,
+        7,
+        TileCacheResumeToken::NONE,
+    ));
+}
+
+#[test]
 fn test_disconnect_reason_should_reconnect_and_display() {
     let non_reconnectable = [
         DisconnectReason::LocalClose,
@@ -216,5 +419,15 @@ fn test_disconnect_reason_should_reconnect_and_display() {
     }
 
     assert!(ServerOptions::default().allow_force_disconnect);
-    assert!(ClientConnectOptions::default().force);
+    let default_client = ClientConnectOptions::default();
+    assert!(default_client.force);
+    assert_eq!(default_client.tile_cache_l2, TileCacheConfig::DISABLED);
+    assert_eq!(default_client.cache_resume, TileCacheResumeToken::NONE);
+    assert_eq!(
+        ClientAttachInfo::default(),
+        ClientAttachInfo {
+            cache_resume: TileCacheResumeToken::NONE,
+            tile_cache_l2: TileCacheConfig::DISABLED,
+        },
+    );
 }

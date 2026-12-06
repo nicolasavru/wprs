@@ -61,6 +61,7 @@ use wprs::serialization::DisconnectReason;
 use wprs::serialization::JpegSubsamp;
 use wprs::serialization::ServerOptions;
 use wprs::serialization::TileCacheConfig;
+use wprs::serialization::TileCacheResumeToken;
 use wprs::serialization::geometry::Rectangle as WireRectangle;
 use wprs::serialization::wayland::BufferFormat;
 use wprs::serialization::wayland::ContentType;
@@ -76,6 +77,7 @@ use wprs::serialization::wayland::TextInputContentType;
 use wprs::serialization::wayland::TextInputSurroundingText;
 use wprs::serialization::wayland::ToplevelIcon;
 use wprs::serialization::wayland::ToplevelIconBuffer;
+use wprs::time::BootTime;
 
 use crate::harness::DEFAULT_TIMEOUT;
 use crate::harness::E2eHarness;
@@ -2665,7 +2667,7 @@ fn e2e_lock_screen_pauses_all_surfaces_blocks_clipboard_and_resumes_on_unlock() 
             .as_mut()
             .expect("wprsc must be connected.")
             .state
-            .handle_heartbeat_tick(Instant::now()),
+            .handle_heartbeat_tick(BootTime::now()),
         HeartbeatTickAction::Continue,
     );
 
@@ -14009,7 +14011,10 @@ fn e2e_no_force_and_server_policy_reject_second_client_without_disrupting_active
             .try_connect_extra_client(
                 &mut rejected_host,
                 ClientOptions::default(),
-                ClientConnectOptions { force: false },
+                ClientConnectOptions {
+                    force: false,
+                    ..Default::default()
+                },
             )
             .err()
             .expect("Incoming --no-force client must be rejected.");
@@ -14096,7 +14101,10 @@ fn e2e_no_force_and_server_policy_reject_second_client_without_disrupting_active
             .try_connect_extra_client(
                 &mut rejected_host,
                 ClientOptions::default(),
-                ClientConnectOptions { force: true },
+                ClientConnectOptions {
+                    force: true,
+                    ..Default::default()
+                },
             )
             .err()
             .expect("Server disallowing force-disconnect must reject second client.");
@@ -14776,7 +14784,7 @@ fn e2e_wprsc_auto_reconnect_across_stall_and_wprsd_restart() {
     // windows, stays alive on the SAME MockHost Wayland connection, and
     // automatically reconnects to the SAME wprsd #1 so RemoteApp #1's window
     // reappears with bit-exact pixels and working keyboard input.
-    let t0 = Instant::now();
+    let t0 = BootTime::now();
     assert_eq!(
         h.client.as_mut().unwrap().state.drive_heartbeat_tick(t0),
         HeartbeatTickAction::Continue,
@@ -14944,7 +14952,10 @@ fn e2e_wprsc_auto_reconnect_stops_on_displaced_and_no_force() {
     let mut rejected_host = MockHost::new();
     let no_force_config = ReconnectConfig {
         socket_path: h.socket_path(),
-        connect_options: ClientConnectOptions { force: false },
+        connect_options: ClientConnectOptions {
+            force: false,
+            ..Default::default()
+        },
         auto_reconnect: true,
         initial_backoff: Duration::from_millis(20),
         max_backoff: Duration::from_millis(100),
@@ -15184,4 +15195,420 @@ fn e2e_wprsc_auto_reconnect_waits_for_wprsd_startup() {
     drop(app);
     drop(server);
     drop(host);
+}
+
+#[cfg(not(miri))]
+fn make_unique_tile_frame(width: usize, height: usize, seed: u64) -> Vec<u8> {
+    // Deterministic per-pixel pseudo-random texture so every 128x128 quadrant
+    // across the entire frame is unique (zero intra-frame cache hits on cold
+    // send) and incompressible enough to exercise real tile-cache wire savings.
+    let mut pixels = vec![0u8; width * height * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let mut h = ((x as u64) << 32) ^ (y as u64) ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            h ^= h >> 31;
+            let idx = (y * width + x) * 4;
+            pixels[idx] = (h & 0xFF) as u8;
+            pixels[idx + 1] = ((h >> 8) & 0xFF) as u8;
+            pixels[idx + 2] = ((h >> 16) & 0xFF) as u8;
+            pixels[idx + 3] = 0xFF;
+        }
+    }
+    pixels
+}
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_reconnect_preserves_ram_tile_cache_on_same_wprsd() {
+    let mut h = E2eHarness::with_auto_reconnect(
+        "reconnect-warm-tile-cache",
+        ClientOptions::default(),
+        true,
+    );
+
+    // Map a 512x512 multi-tile unique colorful window so initial sync populates
+    // all 4x 256x256 tiles (16x unique 128x128 quadrants) in both
+    // ServerTileCache and ClientTileCache with 0 intra-frame hits.
+    let pixels1 = make_unique_tile_frame(512, 512, 41);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Warm Cache Window",
+        "org.wprs.e2e.warmcache",
+        None,
+        512,
+        512,
+        &pixels1,
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Initial 512x512 buffer missing.")
+            .pixels,
+        pixels1,
+    );
+
+    // Wait until Phase-B completion has updated server tile-cache stats and
+    // wprsc holds the exact matching 24-byte resume token.
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "initial frame commits warm RAM tile cache on server and client",
+        |h| {
+            let s = h.server.state().tile_cache_stats();
+            let c_tok = h.client.as_ref().unwrap().state.tile_cache_resume_token();
+            s.committed_seq > 0
+                && s.session_id != [0u8; 16]
+                && c_tok.session_id == s.session_id
+                && c_tok.last_applied_seq == s.committed_seq
+        },
+    );
+
+    let cold_stats = h.server.state().tile_cache_stats();
+    assert!(!cold_stats.last_connect_resumed);
+    assert_ne!(cold_stats.session_id, [0u8; 16]);
+    assert_eq!(cold_stats.last_frame_hits, 0);
+    assert!(
+        cold_stats.last_frame_puts >= 4,
+        "Expected cold 512x512 frame to insert >= 4 tiles into cache, got {cold_stats:?}",
+    );
+    let cold_wire_bytes = cold_stats.last_frame_wire_bytes;
+    assert!(
+        cold_wire_bytes > 500_000,
+        "Cold 512x512 incompressible texture frame should exceed 500 KiB on wire, got {cold_wire_bytes}",
+    );
+    let initial_session_id = cold_stats.session_id;
+    let initial_token = h.client.as_ref().unwrap().state.tile_cache_resume_token();
+    assert_eq!(
+        initial_token,
+        TileCacheResumeToken {
+            session_id: initial_session_id,
+            last_applied_seq: cold_stats.committed_seq,
+        },
+    );
+
+    // Simulate a 1-hour laptop lid-close suspend jump RIGHT AFTER healthy
+    // server activity (`oldest_unacked_sent_at == None`): a single
+    // `CLOCK_BOOTTIME` tick detects timeout immediately without waiting
+    // another `STALL_TIMEOUT`, tears down host windows, and preserves the
+    // 24-byte resume token.
+    let wake_boot_time = BootTime::now() + Duration::from_secs(3600);
+    assert_eq!(
+        h.client
+            .as_mut()
+            .unwrap()
+            .state
+            .drive_heartbeat_tick(wake_boot_time),
+        HeartbeatTickAction::TimedOut,
+    );
+    assert!(h.client.as_ref().unwrap().state.is_transport_closed());
+    assert_eq!(
+        h.client.as_ref().unwrap().state.tile_cache_resume_token(),
+        initial_token,
+        "Retryable disconnect while idle must preserve the 24-byte resume token.",
+    );
+    h.host.dispatch();
+    assert_eq!(h.host.toplevel_count(), 0);
+
+    // Wait for auto-reconnect to the SAME wprsd and full window resync.
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "auto-reconnect resumes warm RAM tile cache and resyncs 512x512 window",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            let s = h.server.state().tile_cache_stats();
+            client.state.connected_sessions() == 2
+                && !client.state.is_transport_closed()
+                && client.state.capabilities.get(Duration::ZERO).is_some()
+                && h.host.toplevel_count() == 1
+                && h.host.toplevel_buffer(0).is_some()
+                && s.committed_seq > initial_token.last_applied_seq
+        },
+    );
+
+    let resumed_stats = h.server.state().tile_cache_stats();
+    assert!(
+        resumed_stats.last_connect_resumed,
+        "Same-wprsd reconnect with matching 24-byte token must resume RAM tile cache: {resumed_stats:?}",
+    );
+    assert_eq!(resumed_stats.session_id, initial_session_id);
+    assert_eq!(
+        resumed_stats.last_frame_hits, 4,
+        "Reconnect resync frame must serve all 4x 256x256 tiles from cache: {resumed_stats:?}",
+    );
+    assert_eq!(
+        resumed_stats.last_frame_puts, 0,
+        "Unchanged window resync after warm resume must insert 0 new tiles: {resumed_stats:?}",
+    );
+    // Exact wire size: 42 B fixed header + 8 B cache_seq + 4 * 16 B TileRects
+    // + 4 * 9 B CacheHit tiles = 150 B (vs >500 KiB cold).
+    assert_eq!(
+        resumed_stats.last_frame_wire_bytes, 150,
+        "Warm cache-hit reconnect frame wire size mismatch (cold={cold_wire_bytes} B).",
+    );
+    let client_caps = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .capabilities
+        .get(Duration::ZERO)
+        .expect("Reconnected Capabilities missing.");
+    assert!(client_caps.tile_cache_resumed);
+    assert_eq!(client_caps.tile_cache_session_id, initial_session_id);
+    assert!(
+        h.client
+            .as_ref()
+            .unwrap()
+            .state
+            .last_connect_tile_cache_resumed()
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("Resumed toplevel buffer missing.")
+            .pixels,
+        pixels1,
+    );
+
+    // Subsequent incremental frame after warm resume stays bit-exact and keeps
+    // S3-FIFO lockstep intact for a second reconnect as well.
+    let mut pixels2 = pixels1.clone();
+    patch_ui_rect(
+        &mut pixels2,
+        512,
+        16,
+        16,
+        96,
+        96,
+        [0x10, 0xE0, 0x30, 0xFF],
+        [0xE0, 0x20, 0x50, 0xFF],
+    );
+    let prev_commits = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let _buf2 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        512,
+        512,
+        (0, 0, 128, 128),
+        &pixels2,
+        prev_commits + 1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels2);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "incremental update advances lockstep cache sequence",
+        |h| {
+            let s = h.server.state().tile_cache_stats();
+            let c_tok = h.client.as_ref().unwrap().state.tile_cache_resume_token();
+            s.committed_seq > resumed_stats.committed_seq
+                && c_tok.session_id == initial_session_id
+                && c_tok.last_applied_seq == s.committed_seq
+        },
+    );
+    let seq_before_second_reconnect = h.server.state().tile_cache_stats().committed_seq;
+
+    // Second suspend-wake reconnect resumes AGAIN with 100% cache hits and bit-exact pixels2.
+    assert_eq!(
+        h.client
+            .as_mut()
+            .unwrap()
+            .state
+            .drive_heartbeat_tick(BootTime::now() + Duration::from_secs(7200)),
+        HeartbeatTickAction::TimedOut,
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "second warm reconnect resumes cache and renders updated pixels2",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            let s = h.server.state().tile_cache_stats();
+            client.state.connected_sessions() == 3
+                && !client.state.is_transport_closed()
+                && h.host.toplevel_count() == 1
+                && h.host.toplevel_buffer(0).is_some()
+                && s.committed_seq > seq_before_second_reconnect
+        },
+    );
+    let second_stats = h.server.state().tile_cache_stats();
+    assert!(second_stats.last_connect_resumed);
+    assert_eq!(second_stats.session_id, initial_session_id);
+    assert!(second_stats.last_frame_hits >= 4);
+    assert_eq!(second_stats.last_frame_puts, 0);
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels2);
+}
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_reconnect_resets_tile_cache_on_wprsd_restart_or_seq_mismatch() {
+    let mut h = E2eHarness::with_auto_reconnect(
+        "reconnect-cold-reset-cache",
+        ClientOptions::default(),
+        true,
+    );
+
+    let pixels1 = make_unique_tile_frame(512, 512, 53);
+    let (toplevel1, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Before Restart Cache",
+        "org.wprs.e2e.coldcache",
+        None,
+        512,
+        512,
+        &pixels1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels1);
+    h.pump_until(DEFAULT_TIMEOUT, "session 1 commits tile cache", |h| {
+        let s = h.server.state().tile_cache_stats();
+        let c_tok = h.client.as_ref().unwrap().state.tile_cache_resume_token();
+        s.committed_seq > 0
+            && c_tok.session_id == s.session_id
+            && c_tok.last_applied_seq == s.committed_seq
+    });
+    let session_id_1 = h.server.state().tile_cache_stats().session_id;
+    assert_ne!(session_id_1, [0u8; 16]);
+
+    // Part A: Restart wprsd -> reconnecting wprsc sends old 24-byte token,
+    // fresh wprsd rejects resume (`tile_cache_resumed == false`, new session ID),
+    // client clears stale cache cleanly, and fresh window renders bit-exact.
+    drop(toplevel1);
+    h.stop_server();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc detects wprsd #1 exit and enters backoff",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            client.state.is_transport_closed() && !client.state.is_transport_stopped()
+        },
+    );
+
+    h.start_restarted_server(ServerOptions::default());
+    h.wait_for_reconnected_session(CompressionMode::default(), TileCacheConfig::DEFAULT);
+    assert_eq!(h.client.as_ref().unwrap().state.connected_sessions(), 2);
+    let stats_after_restart = h.server.state().tile_cache_stats();
+    assert!(!stats_after_restart.last_connect_resumed);
+    assert_ne!(stats_after_restart.session_id, [0u8; 16]);
+    assert_ne!(stats_after_restart.session_id, session_id_1);
+    assert!(
+        !h.client
+            .as_ref()
+            .unwrap()
+            .state
+            .last_connect_tile_cache_resumed()
+    );
+
+    let pixels2 = make_unique_tile_frame(512, 512, 67);
+    let (_toplevel2, _buf2) = map_initial_toplevel(
+        &mut h,
+        "After Restart Cache",
+        "org.wprs.e2e.coldcache2",
+        None,
+        512,
+        512,
+        &pixels2,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels2);
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd #2 commits tile cache", |h| {
+        h.server.state().tile_cache_stats().committed_seq > 0
+    });
+    let stats_s2 = h.server.state().tile_cache_stats();
+    assert!(stats_s2.committed_seq >= 1);
+
+    // Part B: Sequence mismatch (client sends matching session_id_2 but stale
+    // `last_applied_seq = committed_seq - 1`) -> wprsd rejects resume, mints a
+    // new session ID, sends cold full sync, and renders 100% bit-exact pixels.
+    let mut seq_mismatch_host = MockHost::new();
+    let (mut seq_mismatch_client, _hc_seq) = h
+        .try_connect_extra_client(
+            &mut seq_mismatch_host,
+            ClientOptions::default(),
+            ClientConnectOptions {
+                force: true,
+                tile_cache_l2: TileCacheConfig::DEFAULT,
+                cache_resume: TileCacheResumeToken {
+                    session_id: stats_s2.session_id,
+                    last_applied_seq: stats_s2.committed_seq - 1,
+                },
+            },
+        )
+        .expect("Sequence-mismatch replacement client must attach cleanly.");
+
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while seq_mismatch_host.toplevel_count() < 1
+        || seq_mismatch_host.toplevel_buffer(0).is_none()
+        || h.server.state().tile_cache_stats().committed_seq == 0
+    {
+        h.server.pump();
+        seq_mismatch_client.pump();
+        seq_mismatch_host.dispatch();
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for cold resync after sequence mismatch.",
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let stats_s3 = h.server.state().tile_cache_stats();
+    assert!(!stats_s3.last_connect_resumed);
+    assert_ne!(stats_s3.session_id, stats_s2.session_id);
+    assert_eq!(stats_s3.last_frame_hits, 0);
+    assert!(stats_s3.last_frame_puts >= 4);
+    assert!(!seq_mismatch_client.state.last_connect_tile_cache_resumed());
+    assert_eq!(
+        seq_mismatch_host.toplevel_buffer(0).unwrap().pixels,
+        pixels2
+    );
+
+    // Part C: TileCacheConfig budget mismatch (client sends matching
+    // `(session_id_3, committed_seq_3)` but requests 32 MiB instead of default
+    // 128 MiB) -> wprsd rejects resume, reconfigures to 32 MiB, and renders
+    // 100% bit-exact pixels.
+    let small_l2 = TileCacheConfig::from_l2_bytes(32 * 1024 * 1024);
+    let mut cfg_mismatch_host = MockHost::new();
+    let (mut cfg_mismatch_client, _hc_cfg) = h
+        .try_connect_extra_client(
+            &mut cfg_mismatch_host,
+            ClientOptions {
+                tile_cache_l2: small_l2,
+                ..Default::default()
+            },
+            ClientConnectOptions {
+                force: true,
+                tile_cache_l2: small_l2,
+                cache_resume: TileCacheResumeToken {
+                    session_id: stats_s3.session_id,
+                    last_applied_seq: stats_s3.committed_seq,
+                },
+            },
+        )
+        .expect("Config-mismatch replacement client must attach cleanly.");
+
+    let deadline2 = Instant::now() + DEFAULT_TIMEOUT;
+    while cfg_mismatch_host.toplevel_count() < 1
+        || cfg_mismatch_host.toplevel_buffer(0).is_none()
+        || h.server.state().tile_cache_stats().committed_seq == 0
+    {
+        h.server.pump();
+        cfg_mismatch_client.pump();
+        cfg_mismatch_host.dispatch();
+        assert!(
+            Instant::now() < deadline2,
+            "Timed out waiting for cold resync after TileCacheConfig mismatch.",
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let stats_s4 = h.server.state().tile_cache_stats();
+    assert!(!stats_s4.last_connect_resumed);
+    assert_ne!(stats_s4.session_id, stats_s3.session_id);
+    assert_eq!(h.server.state().current_tile_cache_config(), small_l2);
+    assert_eq!(stats_s4.last_frame_hits, 0);
+    assert!(stats_s4.last_frame_puts >= 4);
+    assert!(!cfg_mismatch_client.state.last_connect_tile_cache_resumed());
+    assert_eq!(
+        cfg_mismatch_host.toplevel_buffer(0).unwrap().pixels,
+        pixels2
+    );
+
+    cfg_mismatch_client.close();
+    seq_mismatch_client.close();
 }

@@ -714,7 +714,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     let mut wprsc1 = UnixStream::connect(&sock_path).unwrap();
     crate::serialization::test_client_handshake(&mut wprsc1, true).unwrap();
     let (conn1, msg1) = reader.recv().unwrap();
-    assert_matches!(msg1, RecvType::Connected);
+    assert_matches!(msg1, RecvType::Connected(_));
     state.handle_event(conn1, msg1);
 
     // Compile a 2-layout keymap where evdev keycode 58 (CapsLock) is remapped
@@ -1006,7 +1006,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     let mut wprsc2 = UnixStream::connect(&sock_path).unwrap();
     crate::serialization::test_client_handshake(&mut wprsc2, true).unwrap();
     let (conn2, msg2) = reader.recv().unwrap();
-    assert_matches!(msg2, RecvType::Connected);
+    assert_matches!(msg2, RecvType::Connected(_));
     state.handle_event(conn2, msg2);
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
 
@@ -1125,7 +1125,7 @@ fn test_set_compression_mode_and_connect_reset() {
     let mut client1 = UnixStream::connect(&sock_path).unwrap();
     crate::serialization::test_client_handshake(&mut client1, true).unwrap();
     let (conn1, msg1) = reader.recv().unwrap();
-    assert_matches!(msg1, RecvType::Connected);
+    assert_matches!(msg1, RecvType::Connected(_));
     state.handle_event(conn1, msg1);
     assert_eq!(state.compression_mode, CompressionMode::Lossless);
     assert_eq!(state.current_tile_cache_config(), TileCacheConfig::DISABLED);
@@ -1185,7 +1185,7 @@ fn test_set_compression_mode_and_connect_reset() {
     let mut client2 = UnixStream::connect(&sock_path).unwrap();
     crate::serialization::test_client_handshake(&mut client2, true).unwrap();
     let (conn2, msg2) = reader.recv().unwrap();
-    assert_matches!(msg2, RecvType::Connected);
+    assert_matches!(msg2, RecvType::Connected(_));
     state.handle_event(conn2, msg2);
     assert_eq!(state.compression_mode, CompressionMode::Lossless);
     assert_eq!(state.current_tile_cache_config(), TileCacheConfig::DISABLED);
@@ -1272,7 +1272,10 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
         Duration::from_millis(16),
         false,
     );
-    test_state.handle_event(test_conn_id, RecvType::Connected);
+    test_state.handle_event(
+        test_conn_id,
+        RecvType::Connected(ClientAttachInfo::default()),
+    );
     while test_rx.try_recv().is_ok() {}
     test_state.handle_event(test_conn_id, RecvType::Object(Event::Heartbeat { seq: 42 }));
     let ack = test_rx.try_recv().unwrap();
@@ -1287,7 +1290,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     let mut wprsc1 = UnixStream::connect(&sock_path).unwrap();
     crate::serialization::test_client_handshake(&mut wprsc1, true).unwrap();
     let (conn1, msg1) = reader.recv().unwrap();
-    assert_matches!(msg1, RecvType::Connected);
+    assert_matches!(msg1, RecvType::Connected(_));
     state.handle_event(conn1, msg1);
 
     state.handle_event(
@@ -1332,7 +1335,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
 
     // Heartbeat refreshes activity timestamp; before timeout no disconnect.
     state.handle_event(conn1, RecvType::Object(Event::Heartbeat { seq: 1 }));
-    let now = Instant::now();
+    let now = BootTime::now();
     assert!(
         !state.check_client_stall(now + crate::constants::STALL_TIMEOUT - Duration::from_secs(1))
     );
@@ -1365,7 +1368,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
     let mut wprsc2 = UnixStream::connect(&sock_path).unwrap();
     crate::serialization::test_client_handshake(&mut wprsc2, true).unwrap();
     let (conn2, msg2) = reader.recv().unwrap();
-    assert_matches!(msg2, RecvType::Connected);
+    assert_matches!(msg2, RecvType::Connected(_));
     assert!(conn2 > conn1);
     state.handle_event(conn2, msg2);
     assert!(state.serializer.other_end_connected());
@@ -1417,7 +1420,7 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
         Duration::from_millis(16),
         false,
     );
-    state.handle_event(conn1, RecvType::Connected);
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     let client_state = Arc::new(ClientState::new(state.serializer.writer()));
@@ -1565,7 +1568,7 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
     assert!(state.active_session().is_none());
 
     let (conn2, _rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn2, RecvType::Connected);
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
     assert_eq!(
         state
             .active_session()
@@ -1615,7 +1618,7 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
         Duration::from_millis(16),
         false,
     );
-    state.handle_event(conn1, RecvType::Connected);
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     let client_state = Arc::new(ClientState::new(state.serializer.writer()));
@@ -1709,7 +1712,7 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
     // Reconnect resyncs current cursor status with `serial: None` (no stale 777).
     state.handle_event(conn1, RecvType::Disconnected);
     let (conn2, rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn2, RecvType::Connected);
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
     let reconnect_cursors = drain_cursors(&rx2);
     assert_eq!(reconnect_cursors.len(), 1);
     assert_eq!(reconnect_cursors[0].serial, None);
@@ -1743,7 +1746,7 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
         false,
     );
     state.seat.add_pointer();
-    state.handle_event(conn1, RecvType::Connected);
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
@@ -2153,7 +2156,7 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
         false,
     );
     state.seat.add_pointer();
-    state.handle_event(conn1, RecvType::Connected);
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
 
     // Connect two independent remote Wayland apps to verify client focus isolation.
     let (server_sock_a, client_sock_a) = UnixStream::pair().unwrap();

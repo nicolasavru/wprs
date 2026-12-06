@@ -121,6 +121,7 @@ fn test_wprsc_frame_ack_no_leak_on_valid_unknown_and_corrupt_buffer() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -146,8 +147,6 @@ fn test_wprsc_frame_ack_no_leak_on_valid_unknown_and_corrupt_buffer() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_wprsc_heartbeat_stale_input_suppression_and_timeout_wire() {
-    use std::time::Instant;
-
     use smithay_client_toolkit::seat::keyboard::KeyEvent;
     use smithay_client_toolkit::seat::keyboard::KeyboardHandler;
     use smithay_client_toolkit::seat::keyboard::Keysym;
@@ -216,7 +215,7 @@ fn test_wprsc_heartbeat_stale_input_suppression_and_timeout_wire() {
     // 2. Send a heartbeat stamped `STALE_INPUT_THRESHOLD + 1s` in the past so
     //    input is immediately considered stalled without sleeping.
     let stalled_sent_at =
-        Instant::now() - constants::STALE_INPUT_THRESHOLD - Duration::from_secs(1);
+        crate::time::BootTime::now() - constants::STALE_INPUT_THRESHOLD - Duration::from_secs(1);
     assert_eq!(
         h.client.handle_heartbeat_tick(stalled_sent_at),
         HeartbeatTickAction::Continue
@@ -292,7 +291,7 @@ fn test_wprsc_heartbeat_stale_input_suppression_and_timeout_wire() {
 
     // 5. Unacked heartbeat past `STALL_TIMEOUT` returns `TimedOut`, sets
     //    `timed_out()`, and disconnects the serializer cleanly.
-    let t_start = Instant::now();
+    let t_start = crate::time::BootTime::now();
     assert_eq!(
         h.client.handle_heartbeat_tick(t_start),
         HeartbeatTickAction::Continue
@@ -568,6 +567,7 @@ fn test_wprsc_scroll_blit_end_to_end_swapchain_damage_and_resync() {
                     h: height as u32 - 16,
                 }],
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![],
             },
             tiles: rx,
@@ -860,6 +860,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![put_rect],
             },
             tiles: rx,
@@ -901,6 +902,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![
                     TileRect {
                         x: 0,
@@ -953,6 +955,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -995,6 +998,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: Some(TileCacheConfig::DEFAULT),
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -1014,6 +1018,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
     h.client
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: false,
+            ..Default::default()
         })));
     assert_eq!(
         h.client
@@ -1396,6 +1401,7 @@ fn test_wprsc_tight_decoded_damage_full_app_damage_scroll_dedup_and_coalescing()
                     incremental,
                     copy_rects,
                     reset_tile_cache: None,
+                    cache_seq: 0,
                     tile_rects,
                 },
                 tiles: rx,

@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::mem;
 use std::num::NonZeroU32;
 use std::sync::Mutex;
@@ -87,6 +89,7 @@ use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::default_worker_count;
 use crate::systemd::SystemdNotifier;
+use crate::time::BootTime;
 use crate::utils::SerialMap;
 use crate::video::svt_av1::Av1Encoder;
 use crate::video::tracker::SpeshkaFrameObservation;
@@ -536,27 +539,27 @@ pub(crate) struct HeldFrameCallbacks {
     pub(crate) callbacks: Vec<WlCallback>,
 }
 
-/// Tracks client activity timestamps on `wprsd` to detect silently stalled
-/// `wprsc` peers.
+/// Tracks client activity timestamps on `wprsd` using suspend-aware
+/// [`BootTime`] to detect silently stalled `wprsc` peers.
 #[derive(Debug)]
 pub(crate) struct ServerHeartbeatState {
     stall_timeout: Duration,
-    last_client_activity: Instant,
+    last_client_activity: BootTime,
 }
 
 impl ServerHeartbeatState {
-    pub(crate) fn new(stall_timeout: Duration, connected_at: Instant) -> Self {
+    pub(crate) fn new(stall_timeout: Duration, connected_at: BootTime) -> Self {
         Self {
             stall_timeout,
             last_client_activity: connected_at,
         }
     }
 
-    pub(crate) fn on_activity(&mut self, now: Instant) {
+    pub(crate) fn on_activity(&mut self, now: BootTime) {
         self.last_client_activity = now;
     }
 
-    pub(crate) fn is_stalled(&self, now: Instant) -> bool {
+    pub(crate) fn is_stalled(&self, now: BootTime) -> bool {
         now.saturating_duration_since(self.last_client_activity) >= self.stall_timeout
     }
 
@@ -708,7 +711,7 @@ pub(crate) struct ClientSession {
 impl ClientSession {
     pub(crate) fn new(
         conn_id: u64,
-        connected_at: Instant,
+        connected_at: BootTime,
         adaptive_hybrid: AdaptiveHybridConfig,
         base_mode: CompressionMode,
         worker_count: usize,
@@ -1149,11 +1152,10 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
 }
 
 /// Tile-cache mutation requested while [`ServerTileCache`] is checked out to
-/// `"wprsd-encode"`, ordered in a 3-level subsumption lattice
-/// (`Clear < ResetForPeer < Reconfigure`).
+/// `"wprsd-encode"`, ordered in a 2-level subsumption lattice
+/// (`ResetForPeer < Reconfigure`).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) enum PendingTileCacheOp {
-    Clear,
     ResetForPeer,
     Reconfigure(TileCacheConfig),
 }
@@ -1162,13 +1164,37 @@ impl PendingTileCacheOp {
     fn merge(slot: &mut Option<Self>, next: Self) {
         match (*slot, next) {
             (None, op) => *slot = Some(op),
-            (Some(Self::Clear), Self::Clear) => {},
-            (Some(Self::Clear), Self::ResetForPeer) => *slot = Some(Self::ResetForPeer),
-            (Some(Self::ResetForPeer), Self::Clear | Self::ResetForPeer) => {},
-            (Some(Self::Reconfigure(_)), Self::Clear | Self::ResetForPeer) => {},
+            (Some(Self::ResetForPeer), Self::ResetForPeer) => {},
+            (Some(Self::Reconfigure(_)), Self::ResetForPeer) => {},
             (_, Self::Reconfigure(cfg)) => *slot = Some(Self::Reconfigure(cfg)),
         }
     }
+}
+
+fn mint_tile_cache_session_id(prev: [u8; 16]) -> [u8; 16] {
+    loop {
+        let lo = RandomState::new().hash_one(0u64);
+        let hi = RandomState::new().hash_one(1u64);
+        let mut id = [0u8; 16];
+        id[0..8].copy_from_slice(&lo.to_le_bytes());
+        id[8..16].copy_from_slice(&hi.to_le_bytes());
+        if id != [0u8; 16] && id != prev {
+            return id;
+        }
+    }
+}
+
+/// Observable RAM tile-cache session and hit/put counters on `wprsd`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub struct ServerTileCacheStats {
+    pub last_connect_resumed: bool,
+    pub session_id: [u8; 16],
+    pub committed_seq: u64,
+    pub last_frame_hits: u32,
+    pub last_frame_puts: u32,
+    pub last_frame_wire_bytes: u64,
+    pub total_hits: u64,
+    pub total_puts: u64,
 }
 
 /// Tracking state for a single Phase-B frame encode currently running on
@@ -1178,6 +1204,8 @@ pub(crate) struct InFlightEncode {
     pub(crate) conn_id: u64,
     pub(crate) surface_id: WlSurfaceId,
     pub(crate) generation: u64,
+    pub(crate) cache_session_id: [u8; 16],
+    pub(crate) cache_seq: u64,
     pub(crate) discard_shadow: bool,
     pub(crate) discard_video_encoder: bool,
     pub(crate) clear_degraded_on_return: bool,
@@ -1248,6 +1276,20 @@ pub struct WprsServerState {
     /// Logical negotiated tile cache config (remains up to date even while
     /// `tile_cache` is checked out to `"wprsd-encode"`).
     tile_cache_config: TileCacheConfig,
+    /// Server-minted 128-bit identifier for the current RAM tile-cache session.
+    pub(crate) tile_cache_session_id: [u8; 16],
+    /// Monotonic cache sequence number last cleanly committed to `tile_cache`
+    /// with no subsequent reset/clear (`0` when cold or invalidated).
+    pub(crate) tile_cache_committed_seq: u64,
+    /// Next monotonic cache sequence number to assign within `tile_cache_session_id`.
+    pub(crate) tile_cache_next_seq: u64,
+    /// Whether the most recent `handle_connect` resumed a warm RAM tile cache.
+    pub(crate) tile_cache_last_connect_resumed: bool,
+    tile_cache_last_frame_hits: u32,
+    tile_cache_last_frame_puts: u32,
+    tile_cache_last_frame_wire_bytes: u64,
+    tile_cache_total_hits: u64,
+    tile_cache_total_puts: u64,
     /// Active off-main-thread Phase-B encode job, if any.
     pub(crate) encode_in_flight: Option<InFlightEncode>,
     pub(crate) next_encode_generation: u64,
@@ -1313,7 +1355,7 @@ impl WprsServerState {
         lh.insert_source(
             Timer::from_duration(constants::HEARTBEAT_INTERVAL),
             |_, _, state| {
-                state.check_client_stall(Instant::now());
+                state.check_client_stall(BootTime::now());
                 TimeoutAction::ToDuration(constants::HEARTBEAT_INTERVAL)
             },
         )
@@ -1391,6 +1433,15 @@ impl WprsServerState {
             compression_mode: CompressionMode::Lossless,
             tile_cache: Some(ServerTileCache::with_config(TileCacheConfig::DISABLED)),
             tile_cache_config: TileCacheConfig::DISABLED,
+            tile_cache_session_id: [0u8; 16],
+            tile_cache_committed_seq: 0,
+            tile_cache_next_seq: 0,
+            tile_cache_last_connect_resumed: false,
+            tile_cache_last_frame_hits: 0,
+            tile_cache_last_frame_puts: 0,
+            tile_cache_last_frame_wire_bytes: 0,
+            tile_cache_total_hits: 0,
+            tile_cache_total_puts: 0,
             encode_in_flight: None,
             next_encode_generation: 0,
             #[cfg(test)]
@@ -1720,6 +1771,37 @@ impl WprsServerState {
         self.tile_cache_config
     }
 
+    /// Returns observable RAM tile-cache session and hit/put counters.
+    #[inline]
+    pub fn tile_cache_stats(&self) -> ServerTileCacheStats {
+        ServerTileCacheStats {
+            last_connect_resumed: self.tile_cache_last_connect_resumed,
+            session_id: self.tile_cache_session_id,
+            committed_seq: self.tile_cache_committed_seq,
+            last_frame_hits: self.tile_cache_last_frame_hits,
+            last_frame_puts: self.tile_cache_last_frame_puts,
+            last_frame_wire_bytes: self.tile_cache_last_frame_wire_bytes,
+            total_hits: self.tile_cache_total_hits,
+            total_puts: self.tile_cache_total_puts,
+        }
+    }
+
+    pub(crate) fn allocate_tile_cache_seq(&mut self) -> u64 {
+        self.tile_cache_next_seq = self
+            .tile_cache_next_seq
+            .checked_add(1)
+            .expect("tile_cache_next_seq counter overflowed u64");
+        self.tile_cache_next_seq
+    }
+
+    pub(crate) fn reset_tile_cache_session_for_cold_connect(&mut self, config: TileCacheConfig) {
+        self.tile_cache_last_connect_resumed = false;
+        self.tile_cache_session_id = mint_tile_cache_session_id(self.tile_cache_session_id);
+        self.tile_cache_committed_seq = 0;
+        self.tile_cache_next_seq = 0;
+        self.reconfigure_tile_cache(config);
+    }
+
     /// Returns the number of surfaces currently marked paused in the active
     /// `wprsc` session.
     pub fn paused_surface_count(&self) -> usize {
@@ -1756,15 +1838,8 @@ impl WprsServerState {
         self.discard_in_flight_shadow_for(surface_id);
     }
 
-    pub(crate) fn clear_tile_cache(&mut self) {
-        if let Some(tile_cache) = self.tile_cache.as_mut() {
-            tile_cache.clear();
-        } else if let Some(in_flight) = &mut self.encode_in_flight {
-            PendingTileCacheOp::merge(&mut in_flight.pending_cache_op, PendingTileCacheOp::Clear);
-        }
-    }
-
     pub(crate) fn reset_tile_cache_for_peer(&mut self) {
+        self.tile_cache_committed_seq = 0;
         if let Some(tile_cache) = self.tile_cache.as_mut() {
             tile_cache.reset_for_peer();
         } else if let Some(in_flight) = &mut self.encode_in_flight {
@@ -1778,6 +1853,7 @@ impl WprsServerState {
     pub(crate) fn reconfigure_tile_cache(&mut self, config: TileCacheConfig) {
         let clamped = config.clamped();
         self.tile_cache_config = clamped;
+        self.tile_cache_committed_seq = 0;
         if let Some(tile_cache) = self.tile_cache.as_mut() {
             tile_cache.reconfigure(clamped);
         } else if let Some(in_flight) = &mut self.encode_in_flight {
@@ -1803,12 +1879,37 @@ impl WprsServerState {
 
         self.compressor = Some(done.compressor);
         let mut tile_cache = done.tile_cache;
+        if let EncodeJobOutcome::Tiles {
+            disconnected,
+            cache_hits,
+            cache_puts,
+            ..
+        } = &done.outcome
+        {
+            self.tile_cache_last_frame_hits = *cache_hits;
+            self.tile_cache_last_frame_puts = *cache_puts;
+            self.tile_cache_last_frame_wire_bytes = done.wire_bytes;
+            self.tile_cache_total_hits = self
+                .tile_cache_total_hits
+                .saturating_add(u64::from(*cache_hits));
+            self.tile_cache_total_puts = self
+                .tile_cache_total_puts
+                .saturating_add(u64::from(*cache_puts));
+            if in_flight.cache_session_id == self.tile_cache_session_id && in_flight.cache_seq != 0
+            {
+                if *disconnected {
+                    self.tile_cache_committed_seq = 0;
+                } else {
+                    self.tile_cache_committed_seq = in_flight.cache_seq;
+                }
+            }
+        }
         if let Some(op) = in_flight.pending_cache_op {
             match op {
-                PendingTileCacheOp::Clear => tile_cache.clear(),
                 PendingTileCacheOp::ResetForPeer => tile_cache.reset_for_peer(),
                 PendingTileCacheOp::Reconfigure(cfg) => tile_cache.reconfigure(cfg),
             }
+            self.tile_cache_committed_seq = 0;
         }
         self.tile_cache = Some(tile_cache);
 
@@ -1852,6 +1953,7 @@ impl WprsServerState {
                     had_copy_rects,
                     has_translucent_alpha,
                     content_type,
+                    ..
                 } => {
                     if !in_flight.discard_shadow
                         && matches!(self.compression_mode, CompressionMode::Hybrid { .. })

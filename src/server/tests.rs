@@ -311,7 +311,7 @@ fn test_pending_damage_merge_cap_and_full() {
 #[test]
 fn test_server_heartbeat_state() {
     let timeout = Duration::from_secs(20);
-    let t0 = Instant::now();
+    let t0 = BootTime::from_duration(Duration::from_secs(100));
     let mut hb = ServerHeartbeatState::new(timeout, t0);
     assert!(!hb.is_stalled(t0 + timeout - Duration::from_millis(1)));
     assert!(hb.is_stalled(t0 + timeout));
@@ -320,6 +320,10 @@ fn test_server_heartbeat_state() {
     hb.on_activity(t1);
     assert!(!hb.is_stalled(t0 + timeout));
     assert!(hb.is_stalled(t1 + timeout));
+
+    // Multi-hour suspend jump on `CLOCK_BOOTTIME` immediately marks peer stalled.
+    hb.on_activity(t1);
+    assert!(hb.is_stalled(t1 + Duration::from_secs(3600)));
 }
 
 #[test]
@@ -329,7 +333,7 @@ fn test_client_session_remove_surface_and_pruning() {
     let t0 = Instant::now();
     let mut session = ClientSession::new(
         7,
-        t0,
+        BootTime::from_duration(Duration::from_secs(10)),
         AdaptiveHybridConfig::default(),
         CompressionMode::Lossless,
         4,
@@ -422,7 +426,7 @@ fn test_client_session_remove_surface_and_pruning() {
 fn test_client_session_is_surface_paused_combines_session_locked_and_surface_paused() {
     let mut session = ClientSession::new(
         9,
-        Instant::now(),
+        BootTime::from_duration(Duration::from_secs(10)),
         AdaptiveHybridConfig::default(),
         CompressionMode::Lossless,
         4,
@@ -531,7 +535,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
 
     let mut session = ClientSession::new(
         1,
-        t0,
+        BootTime::from_duration(Duration::from_secs(10)),
         AdaptiveHybridConfig::default(),
         CompressionMode::Lossless,
         4,
@@ -696,6 +700,7 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
     use smithay::reexports::calloop::EventLoop;
     use smithay::reexports::wayland_server::Display;
 
+    use crate::serialization::ClientAttachInfo;
     use crate::serialization::RecvType;
     use crate::systemd;
 
@@ -733,7 +738,7 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
     state.set_systemd_notifier(notifier);
 
     // Connect emits attached status without a spurious detached message.
-    state.handle_event(conn1, RecvType::Connected);
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
     assert_eq!(
         recv_status(),
         format!("STATUS={}", systemd::STATUS_ATTACHED)
@@ -749,14 +754,15 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
 
     // Stall timeout also emits detached status.
     let (conn2, _rx2) = state.serializer.connect_test_client();
-    state.handle_event(conn2, RecvType::Connected);
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
     assert_eq!(
         recv_status(),
         format!("STATUS={}", systemd::STATUS_ATTACHED)
     );
     assert!(
-        state
-            .check_client_stall(Instant::now() + constants::STALL_TIMEOUT + Duration::from_secs(1))
+        state.check_client_stall(
+            BootTime::now() + constants::STALL_TIMEOUT + Duration::from_secs(1)
+        )
     );
     assert_eq!(
         recv_status(),

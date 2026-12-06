@@ -766,7 +766,10 @@ impl DndHarness {
         let (conn_id, rx) = self.state.serializer.connect_test_client();
         self.conn_id = Some(conn_id);
         self.rx = Some(rx);
-        self.state.handle_event(conn_id, RecvType::Connected);
+        self.state.handle_event(
+            conn_id,
+            RecvType::Connected(crate::serialization::ClientAttachInfo::default()),
+        );
     }
 
     fn add_client(&mut self) -> WireClient {

@@ -61,6 +61,10 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
 use crate::serialization::TileCacheConfig;
+use crate::serialization::TileCacheResumeToken;
+use crate::serialization::framing::CacheHitRef;
+use crate::serialization::framing::CacheHitRegion;
+use crate::serialization::framing::CachePut;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::LeafPayload;
@@ -172,6 +176,7 @@ fn test_wprsc_reset_for_disconnect_raii_order_and_preserves_host_globals() {
     h.client
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: true,
+            ..Default::default()
         })));
     h.client.input.last_cursor_seq = 99;
 
@@ -771,6 +776,7 @@ fn test_wprsc_on_transport_reconnected_replays_host_state_and_respects_session_l
     h.client
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: false,
+            ..Default::default()
         })));
     h.client
         .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
@@ -859,10 +865,14 @@ fn test_wprsc_on_transport_reconnected_replays_host_state_and_respects_session_l
     h.client
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: true,
+            ..Default::default()
         })));
     assert_eq!(
         h.client.capabilities.get(Duration::ZERO),
-        Some(Capabilities { xwayland: true })
+        Some(Capabilities {
+            xwayland: true,
+            ..Default::default()
+        })
     );
     h.client
         .handle_request(RecvType::Object(Request::CursorImage(CursorImage {
@@ -918,6 +928,7 @@ fn test_wprsc_stale_decode_result_from_disconnected_session_is_discarded() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -969,6 +980,7 @@ fn test_wprsc_stale_decode_result_from_disconnected_session_is_discarded() {
     h.client
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: false,
+            ..Default::default()
         })));
     let (new_stream, new_tx, new_tile) = make_stream(new_sid, 1, [40, 50, 60, 255]);
     new_tx.send(Ok(new_tile)).unwrap();
@@ -986,5 +998,237 @@ fn test_wprsc_stale_decode_result_from_disconnected_session_is_discarded() {
     assert!(
         drain_receiver(&new_rx).contains(&Event::FrameAck { seq: 1 }),
         "new session decode must emit its own FrameAck",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_tile_cache_resume_token_preservation_and_dirty_invalidation() {
+    let mut h = ClientDndHarness::new();
+    let client_id = ClientId(1);
+    let sid = WlSurfaceId(700);
+    let meta = BufferMetadata {
+        width: 8,
+        height: 8,
+        stride: 32,
+        format: BufferFormat::Xrgb8888,
+    };
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 8,
+        h: 8,
+    };
+    let session_id = [0x42u8; 16];
+
+    // 1. Cold session Capabilities + frame 1 with CachePut populates cache and
+    //    advances the 24-byte resume token to `(session_id, 1)`.
+    h.client
+        .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
+            xwayland: false,
+            tile_cache_session_id: session_id,
+            tile_cache_resumed: false,
+        })));
+    assert_eq!(
+        h.client.tile_cache_resume_token(),
+        TileCacheResumeToken::NONE
+    );
+
+    let (tx1, rx1) = crossbeam_channel::unbounded();
+    tx1.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut::small(1)),
+        payload: TilePayload::Leaf(LeafPayload::Solid([11, 22, 33, 255])),
+    }))
+    .unwrap();
+    drop(tx1);
+    h.client
+        .handle_request(RecvType::RawBuffer(CompressedTileStream {
+            header: RawBufferHeader {
+                frame_seq: 1,
+                client: client_id,
+                surface: sid,
+                metadata: meta,
+                incremental: false,
+                copy_rects: Vec::new(),
+                reset_tile_cache: Some(TileCacheConfig::DEFAULT),
+                cache_seq: 1,
+                tile_rects: vec![rect],
+            },
+            tiles: rx1,
+        }));
+    h.client.drain_pending_decode();
+    assert_eq!(
+        h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
+        1
+    );
+    assert_eq!(
+        h.client.tile_cache_resume_token(),
+        TileCacheResumeToken {
+            session_id,
+            last_applied_seq: 1,
+        },
+    );
+
+    // 2. Retryable disconnect (StallTimeout) while idle preserves BOTH
+    //    ClientTileCache entries and the 24-byte resume token.
+    assert_eq!(
+        h.client
+            .reset_for_disconnect(DisconnectReason::StallTimeout),
+        DisconnectReason::StallTimeout,
+    );
+    assert_eq!(
+        h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
+        1
+    );
+    assert_eq!(
+        h.client.tile_cache_resume_token(),
+        TileCacheResumeToken {
+            session_id,
+            last_applied_seq: 1,
+        },
+    );
+
+    // 3. Server confirms resume -> ClientTileCache stays warm and serves a
+    //    CacheHit tile directly on cache_seq = 2.
+    let (new_ser, _new_rx) = Serializer::new_test_client();
+    h.client.on_transport_reconnected(new_ser);
+    h.client
+        .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
+            xwayland: false,
+            tile_cache_session_id: session_id,
+            tile_cache_resumed: true,
+        })));
+    assert!(h.client.last_connect_tile_cache_resumed());
+    assert_eq!(
+        h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
+        1
+    );
+
+    let (tx2, rx2) = crossbeam_channel::unbounded();
+    tx2.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::CacheHit(CacheHitRef {
+            slot_id: 1,
+            region: CacheHitRegion::Full,
+        }),
+    }))
+    .unwrap();
+    drop(tx2);
+    h.client
+        .handle_request(RecvType::RawBuffer(CompressedTileStream {
+            header: RawBufferHeader {
+                frame_seq: 1,
+                client: client_id,
+                surface: sid,
+                metadata: meta,
+                incremental: false,
+                copy_rects: Vec::new(),
+                reset_tile_cache: None,
+                cache_seq: 2,
+                tile_rects: vec![rect],
+            },
+            tiles: rx2,
+        }));
+    h.client.drain_pending_decode();
+    assert_eq!(
+        h.client.tile_cache_resume_token(),
+        TileCacheResumeToken {
+            session_id,
+            last_applied_seq: 2,
+        },
+    );
+    let pixels = h
+        .client
+        .copy_active_buffer_bytes_for_test(client_id, sid)
+        .unwrap();
+    assert_eq!(&pixels[0..4], &[11, 22, 33, 255]);
+
+    // 4. Mid-frame decode error (truncated tile stream) marks the cache dirty
+    //    -> resume token becomes NONE and disconnect clears ClientTileCache.
+    let (tx_err, rx_err) = crossbeam_channel::unbounded();
+    drop(tx_err);
+    h.client
+        .handle_request(RecvType::RawBuffer(CompressedTileStream {
+            header: RawBufferHeader {
+                frame_seq: 2,
+                client: client_id,
+                surface: sid,
+                metadata: meta,
+                incremental: false,
+                copy_rects: Vec::new(),
+                reset_tile_cache: None,
+                cache_seq: 3,
+                tile_rects: vec![rect],
+            },
+            tiles: rx_err,
+        }));
+    h.client.drain_pending_decode();
+    assert_eq!(
+        h.client.tile_cache_resume_token(),
+        TileCacheResumeToken::NONE
+    );
+
+    let _ = h.client.reset_for_disconnect(DisconnectReason::PeerClosed);
+    assert_eq!(
+        h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
+        0
+    );
+    assert_eq!(
+        h.client.tile_cache_resume_token(),
+        TileCacheResumeToken::NONE
+    );
+
+    // 5. Terminal disconnect (`Displaced`) clears a warm ClientTileCache immediately.
+    let (ser3, _rx3) = Serializer::new_test_client();
+    h.client.on_transport_reconnected(ser3);
+    let sid2 = [0x99u8; 16];
+    h.client
+        .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
+            xwayland: false,
+            tile_cache_session_id: sid2,
+            tile_cache_resumed: false,
+        })));
+    let (tx3, rx3) = crossbeam_channel::unbounded();
+    tx3.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut::small(1)),
+        payload: TilePayload::Leaf(LeafPayload::Solid([44, 55, 66, 255])),
+    }))
+    .unwrap();
+    drop(tx3);
+    h.client
+        .handle_request(RecvType::RawBuffer(CompressedTileStream {
+            header: RawBufferHeader {
+                frame_seq: 1,
+                client: client_id,
+                surface: sid,
+                metadata: meta,
+                incremental: false,
+                copy_rects: Vec::new(),
+                reset_tile_cache: Some(TileCacheConfig::DEFAULT),
+                cache_seq: 1,
+                tile_rects: vec![rect],
+            },
+            tiles: rx3,
+        }));
+    h.client.drain_pending_decode();
+    assert_eq!(
+        h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
+        1
+    );
+
+    assert_eq!(
+        h.client.reset_for_disconnect(DisconnectReason::Displaced),
+        DisconnectReason::Displaced,
+    );
+    assert_eq!(
+        h.client.with_tile_cache_for_test(|tc| tc.occupied_slots()),
+        0
+    );
+    assert_eq!(
+        h.client.tile_cache_resume_token(),
+        TileCacheResumeToken::NONE
     );
 }

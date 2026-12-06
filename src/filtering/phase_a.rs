@@ -3830,6 +3830,12 @@ impl PreparedFrame {
         self.incremental
     }
 
+    /// Whether this frame participates in `ServerTileCache` lockstep tracking.
+    #[inline]
+    pub fn has_tile_cache_plan(&self) -> bool {
+        self.cache_plan.is_some()
+    }
+
     /// Enables or disables two-pass optimal JPEG Huffman coding for lossy tiles
     /// encoded from this frame (off by default; zero wire-format change).
     #[inline]
@@ -4307,6 +4313,7 @@ pub fn finalize_incremental_frame(
         incremental: true,
         copy_rects: snapshot.copy_rects,
         reset_tile_cache,
+        cache_seq: 0,
         tile_rects,
     };
 
@@ -4666,6 +4673,7 @@ pub fn finalize_full_frame(
         incremental: false,
         copy_rects: Vec::new(),
         reset_tile_cache,
+        cache_seq: 0,
         tile_rects,
     };
 
@@ -4838,6 +4846,7 @@ pub fn prepare_shadow_refresh_frame(
         incremental: true,
         copy_rects: Vec::new(),
         reset_tile_cache,
+        cache_seq: 0,
         tile_rects: header_tile_rects,
     };
     let prepared = PreparedFrame {

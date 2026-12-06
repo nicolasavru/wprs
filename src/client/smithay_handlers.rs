@@ -170,6 +170,7 @@ use crate::serialization::xdg_shell::PopupEvent;
 use crate::serialization::xdg_shell::ToplevelClose;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::ToplevelEvent;
+use crate::time::BootTime;
 
 impl WprsClientState {
     fn send_surface_outputs(&self, surface: &WlSurface) {
@@ -637,7 +638,7 @@ impl KeyboardHandler for WprsClientState {
             return;
         };
 
-        let (keycodes, keysyms) = if self.is_input_stalled(Instant::now()) {
+        let (keycodes, keysyms) = if self.is_input_stalled(BootTime::now()) {
             self.input.sent_pressed_keys.clear();
             (Vec::new(), Vec::new())
         } else {
@@ -688,7 +689,7 @@ impl KeyboardHandler for WprsClientState {
         serial: u32,
         event: KeyEvent,
     ) {
-        if self.is_session_locked() || self.is_input_stalled(Instant::now()) {
+        if self.is_session_locked() || self.is_input_stalled(BootTime::now()) {
             return;
         }
         self.input.last_implicit_grab_serial = Some(serial);
@@ -721,7 +722,7 @@ impl KeyboardHandler for WprsClientState {
         serial: u32,
         event: KeyEvent,
     ) {
-        if self.is_session_locked() || self.is_input_stalled(Instant::now()) {
+        if self.is_session_locked() || self.is_input_stalled(BootTime::now()) {
             return;
         }
         if args::get_log_priv_data() {
@@ -753,7 +754,7 @@ impl KeyboardHandler for WprsClientState {
         event: KeyEvent,
     ) {
         let was_sent = self.input.sent_pressed_keys.remove(&event.raw_code);
-        if (self.is_session_locked() || self.is_input_stalled(Instant::now())) && !was_sent {
+        if (self.is_session_locked() || self.is_input_stalled(BootTime::now())) && !was_sent {
             return;
         }
         if args::get_log_priv_data() {
@@ -841,7 +842,7 @@ impl PointerHandler for WprsClientState {
         pointer: &WlPointer,
         events: &[PointerEvent],
     ) {
-        let suppress = self.is_session_locked() || self.is_input_stalled(Instant::now());
+        let suppress = self.is_session_locked() || self.is_input_stalled(BootTime::now());
         if suppress {
             self.cancel_all_pointer_gestures();
         }

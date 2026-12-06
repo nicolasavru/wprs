@@ -1490,7 +1490,7 @@ fn test_client_session_remove_surface_returns_held_callbacks_and_disconnect_rese
     assert!(kbd.current_focus().is_none());
     assert!(
         !h.state
-            .check_client_stall(Instant::now() + constants::STALL_TIMEOUT * 2)
+            .check_client_stall(crate::time::BootTime::now() + constants::STALL_TIMEOUT * 2)
     );
     assert_eq!(
         h.state
@@ -1520,7 +1520,7 @@ fn test_client_session_remove_surface_returns_held_callbacks_and_disconnect_rese
     assert!(session.serial_map.get(old_button_serial.into()).is_none());
     assert!(session.pressed_keys.is_empty());
     assert!(session.pressed_buttons.is_empty());
-    assert!(!session.heartbeat.is_stalled(Instant::now()));
+    assert!(!session.heartbeat.is_stalled(crate::time::BootTime::now()));
     assert!(h.state.pipe_pump.is_empty());
 }
 

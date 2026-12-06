@@ -141,7 +141,9 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
         .handle()
         .insert_source(
             Timer::from_duration(Duration::from_millis(15)),
-            |_, _, state: &mut WprsClientState| match state.handle_heartbeat_tick(Instant::now()) {
+            |_, _, state: &mut WprsClientState| match state
+                .handle_heartbeat_tick(crate::time::BootTime::now())
+            {
                 HeartbeatTickAction::Continue => {
                     TimeoutAction::ToDuration(Duration::from_millis(15))
                 },
@@ -188,6 +190,7 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -773,6 +776,7 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![full_rect],
             },
             tiles: rx1,
@@ -795,6 +799,7 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![full_rect],
             },
             tiles: rx2,
@@ -873,6 +878,7 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![full_rect],
             },
             tiles: rx_sub,
@@ -903,6 +909,7 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![full_rect],
             },
             tiles: rx_par,
@@ -1026,6 +1033,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![full_rect],
             },
             tiles: rx1,
@@ -1096,6 +1104,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![full_rect],
             },
             tiles: rx1b,
@@ -1152,6 +1161,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![full_rect],
             },
             tiles: rx_err,
@@ -1174,6 +1184,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![full_rect],
             },
             tiles: rx_ok,
@@ -1244,6 +1255,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![full_rect],
             },
             tiles: rx_cap,
@@ -1251,6 +1263,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
     h.client
         .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
             xwayland: true,
+            ..Default::default()
         })));
     assert_eq!(
         h.client.capabilities.get(Duration::ZERO),
@@ -1269,7 +1282,10 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
     assert_eq!(h.drain_events(), vec![Event::FrameAck { seq: 4 }]);
     assert_eq!(
         h.client.capabilities.get(Duration::ZERO),
-        Some(Capabilities { xwayland: true })
+        Some(Capabilities {
+            xwayland: true,
+            ..Default::default()
+        })
     );
     assert_eq!(
         h.client
@@ -1290,6 +1306,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![full_rect],
             },
             tiles: rx_dest,
@@ -1348,6 +1365,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![full_rect],
             },
             tiles: rx_disc,
@@ -1393,7 +1411,7 @@ fn test_drop_wprs_client_state_mid_decode_unblocks_stalled_socket() {
 
     // Activate server connection.
     let (conn_id, msg) = server_rx.recv().unwrap();
-    assert!(matches!(msg, RecvType::Connected));
+    assert!(matches!(msg, RecvType::Connected(_)));
     assert!(server.activate_connection(conn_id));
 
     // Build a minimal host Wayland display + WprsClientState bound to `client_ser`.
@@ -1463,6 +1481,7 @@ fn test_drop_wprs_client_state_mid_decode_unblocks_stalled_socket() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![crate::serialization::framing::TileRect {
                     x: 0,
                     y: 0,
@@ -1523,6 +1542,7 @@ fn test_drop_wprs_client_state_drops_queued_raw_buffer_before_joining_worker() {
         incremental: false,
         copy_rects: Vec::new(),
         reset_tile_cache: None,
+        cache_seq: 0,
         tile_rects: vec![TileRect {
             x: 0,
             y: 0,

@@ -18,7 +18,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::Hash;
-use std::time::Instant;
 
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
@@ -38,6 +37,7 @@ use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::DataSourceEvent;
 use crate::serialization::wayland::TouchEvent;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::time::BootTime;
 
 /// Returns whether a bound `wl_touch` at `version` supports the v3 `release`
 /// destructor request.
@@ -390,7 +390,7 @@ impl Dispatch<WlTouch, HostTouchData> for WprsClientState {
         if !state.is_live_host_touch(proxy) {
             return;
         }
-        let suppress = state.is_session_locked() || state.is_input_stalled(Instant::now());
+        let suppress = state.is_session_locked() || state.is_input_stalled(BootTime::now());
         let proxy_id = proxy.id();
 
         match event {

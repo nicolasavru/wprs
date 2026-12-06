@@ -382,6 +382,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: two_tiles.tile_rects.clone(),
             },
             tiles: rx_short,
@@ -415,6 +416,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![],
             },
             // Non-incremental with CopyRect.
@@ -433,6 +435,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                     h: 60,
                 }],
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -456,6 +459,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                     h: 64,
                 }],
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![],
             },
             // Incremental with out-of-bounds CopyRect.
@@ -474,6 +478,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                     h: 60,
                 }],
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![],
             },
             // Incremental with overlapping CopyRect footprints.
@@ -502,6 +507,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                     },
                 ],
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![],
             },
             // Non-incremental covering only half the frame.
@@ -513,6 +519,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: false,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -529,6 +536,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![
                     TileRect {
                         x: 0,
@@ -553,6 +561,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 32,
                     y: 0,
@@ -569,6 +578,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![TileRect {
                     x: 0,
                     y: 0,
@@ -590,6 +600,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 incremental: true,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects: vec![
                     TileRect {
                         x: 0,

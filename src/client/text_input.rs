@@ -17,7 +17,6 @@
 
 use std::collections::VecDeque;
 use std::mem;
-use std::time::Instant;
 
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Dispatch;
@@ -45,6 +44,7 @@ use crate::serialization::wayland::TextInputEvent;
 use crate::serialization::wayland::TextInputId;
 use crate::serialization::wayland::TextInputPreedit;
 use crate::serialization::wayland::TextInputStateUpdate;
+use crate::time::BootTime;
 
 /// Bounded ring capacity for `host_commit_serial -> (TextInputId, remote_commit_serial)`
 /// mappings on a single host `zwp_text_input_v3`.
@@ -783,7 +783,7 @@ impl Dispatch<ZwpTextInputV3, HostTextInputProxyData> for WprsClientState {
             },
             zwp_text_input_v3::Event::Done { serial } => {
                 let suppressed =
-                    state.is_session_locked() || state.is_input_stalled(Instant::now());
+                    state.is_session_locked() || state.is_input_stalled(BootTime::now());
                 let Some(host_ti) = state
                     .input
                     .host_text_input_for_mut(&data.seat_id)

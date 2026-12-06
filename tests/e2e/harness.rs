@@ -49,8 +49,10 @@ use wprs::serialization::Request;
 use wprs::serialization::Serializer;
 use wprs::serialization::ServerOptions;
 use wprs::serialization::TileCacheConfig;
+use wprs::serialization::TileCacheResumeToken;
 use wprs::server::WprsServerState;
 use wprs::server::smithay_handlers::ClientState;
+use wprs::time::BootTime;
 
 use crate::mock_host::MockHost;
 use crate::pipe_io::AsyncPipeReader;
@@ -371,10 +373,10 @@ impl WprscNode {
 
         match initial_retry_reason {
             None => state
-                .start_connected_transport(reconnect_config, None, Instant::now())
+                .start_connected_transport(reconnect_config, None, BootTime::now())
                 .expect("start_connected_transport failed."),
             Some(reason) => {
-                state.start_reconnecting_transport(reconnect_config, None, reason, Instant::now());
+                state.start_reconnecting_transport(reconnect_config, None, reason, BootTime::now());
             },
         }
 
@@ -405,7 +407,12 @@ impl WprscNode {
     }
 
     fn connect(socket_path: &Path, host: &mut MockHost, options: ClientOptions) -> (Self, Client) {
-        Self::try_connect(socket_path, host, options, ClientConnectOptions::default())
+        let connect_options = ClientConnectOptions {
+            force: true,
+            tile_cache_l2: options.tile_cache_l2.clamped(),
+            cache_resume: TileCacheResumeToken::NONE,
+        };
+        Self::try_connect(socket_path, host, options, connect_options)
             .expect("wprsc Serializer::new_client_with_options failed.")
     }
 
@@ -527,7 +534,11 @@ impl E2eHarness {
         let mut host = MockHost::new();
         let reconnect_config = ReconnectConfig {
             socket_path,
-            connect_options: ClientConnectOptions::default(),
+            connect_options: ClientConnectOptions {
+                force: true,
+                tile_cache_l2: options.tile_cache_l2.clamped(),
+                cache_resume: TileCacheResumeToken::NONE,
+            },
             auto_reconnect,
             initial_backoff: Duration::from_millis(20),
             max_backoff: Duration::from_millis(100),

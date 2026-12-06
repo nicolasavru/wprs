@@ -26,12 +26,20 @@ use num_enum::IntoPrimitive;
 use num_enum::TryFromPrimitive;
 
 use crate::prelude::*;
+use crate::serialization::framing::TileCacheConfig;
 
 pub(crate) const HANDSHAKE_MAGIC: [u8; 4] = *b"WPRS";
-pub(crate) const HANDSHAKE_PROTOCOL_VERSION: u8 = 1;
+pub(crate) const HANDSHAKE_PROTOCOL_VERSION: u8 = 2;
 pub(crate) const HANDSHAKE_FLAG_FORCE: u8 = 0x01;
 pub(crate) const HANDSHAKE_FLAGS_VALID: u8 = HANDSHAKE_FLAG_FORCE;
 const HANDSHAKE_HEADER_LEN: usize = 8;
+
+/// Wire size of [`TileCacheResumeToken`]: 16-byte session ID + 8-byte
+/// big-endian `last_applied_seq`.
+pub const TILE_CACHE_RESUME_TOKEN_LEN: usize = 24;
+const TILE_CACHE_CONFIG_WIRE_LEN: usize = 8;
+const CLIENT_HANDSHAKE_TRAILER_LEN: usize =
+    TILE_CACHE_RESUME_TOKEN_LEN + TILE_CACHE_CONFIG_WIRE_LEN;
 
 /// Maximum accepted length of a handshake schema version string in bytes.
 /// Actual `SERIALIZATION_TREE_HASH` values are 64 ASCII hex bytes.
@@ -68,17 +76,92 @@ impl Default for ServerOptions {
     }
 }
 
+/// 24-byte reconnect resume token sent in the wire handshake so a reconnecting
+/// `wprsc` and running `wprsd` can verify bit-for-bit RAM tile-cache lockstep
+/// before reusing cached tiles.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Default)]
+pub struct TileCacheResumeToken {
+    /// Server-minted 128-bit tile-cache session identifier (`[0; 16]` when none).
+    pub session_id: [u8; 16],
+    /// Monotonic cache sequence number last cleanly applied by `wprsc`.
+    pub last_applied_seq: u64,
+}
+
+impl TileCacheResumeToken {
+    /// Empty resume token indicating no reusable client tile cache.
+    pub const NONE: Self = Self {
+        session_id: [0u8; 16],
+        last_applied_seq: 0,
+    };
+
+    /// Returns `true` when this token carries no session ID or sequence number.
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        u128::from_ne_bytes(self.session_id) == 0 && self.last_applied_seq == 0
+    }
+
+    /// Serializes the token into its exact 24-byte wire representation.
+    #[inline]
+    pub fn to_bytes(self) -> [u8; TILE_CACHE_RESUME_TOKEN_LEN] {
+        let mut bytes = [0u8; TILE_CACHE_RESUME_TOKEN_LEN];
+        bytes[0..16].copy_from_slice(&self.session_id);
+        bytes[16..24].copy_from_slice(&self.last_applied_seq.to_be_bytes());
+        bytes
+    }
+
+    /// Decodes a token from its exact 24-byte wire representation.
+    #[inline]
+    pub fn from_bytes(bytes: [u8; TILE_CACHE_RESUME_TOKEN_LEN]) -> Self {
+        let mut session_id = [0u8; 16];
+        session_id.copy_from_slice(&bytes[0..16]);
+        let last_applied_seq = u64::from_be_bytes(bytes[16..24].try_into().unwrap());
+        Self {
+            session_id,
+            last_applied_seq,
+        }
+    }
+}
+
+/// Validated client attachment parameters extracted from the wire handshake
+/// and delivered to `wprsd` via [`crate::serialization::RecvType::Connected`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct ClientAttachInfo {
+    /// 24-byte reconnect tile-cache resume token from the previous session.
+    pub cache_resume: TileCacheResumeToken,
+    /// Client's negotiated L2 RAM tile-cache budget.
+    pub tile_cache_l2: TileCacheConfig,
+}
+
+impl Default for ClientAttachInfo {
+    fn default() -> Self {
+        Self {
+            cache_resume: TileCacheResumeToken::NONE,
+            tile_cache_l2: TileCacheConfig::DISABLED,
+        }
+    }
+}
+
 /// Client-side connection options for [`crate::serialization::Serializer`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct ClientConnectOptions {
     /// Whether to displace an already-connected `wprsc` peer on `wprsd`
     /// (default: `true`; cleared by `--no-force`).
     pub force: bool,
+    /// Client's desired L2 RAM tile-cache budget negotiated upfront in the
+    /// handshake so `wprsd` validates and uses (or resumes) the cache on the
+    /// very first initial-sync frame.
+    pub tile_cache_l2: TileCacheConfig,
+    /// Optional 24-byte reconnect resume token from the previous session.
+    pub cache_resume: TileCacheResumeToken,
 }
 
 impl Default for ClientConnectOptions {
     fn default() -> Self {
-        Self { force: true }
+        Self {
+            force: true,
+            tile_cache_l2: TileCacheConfig::DISABLED,
+            cache_resume: TileCacheResumeToken::NONE,
+        }
     }
 }
 
@@ -163,6 +246,8 @@ pub(crate) enum HandshakeStatus {
 pub(crate) struct ClientHandshake {
     pub(crate) force: bool,
     pub(crate) version: String,
+    pub(crate) cache_resume: TileCacheResumeToken,
+    pub(crate) tile_cache_l2: TileCacheConfig,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -171,7 +256,12 @@ pub(crate) struct ServerHandshake {
     pub(crate) server_version: String,
 }
 
-fn write_handshake_frame<W: Write>(byte5: u8, version: &str, stream: &mut W) -> Result<()> {
+fn write_handshake_frame_with_trailer<W: Write>(
+    byte5: u8,
+    version: &str,
+    trailer: &[u8],
+    stream: &mut W,
+) -> Result<()> {
     let ver_bytes = version.as_bytes();
     if ver_bytes.is_empty() || ver_bytes.len() > MAX_HANDSHAKE_VERSION_BYTES {
         bail!(
@@ -179,14 +269,26 @@ fn write_handshake_frame<W: Write>(byte5: u8, version: &str, stream: &mut W) -> 
             ver_bytes.len()
         );
     }
-    let mut buf = [0u8; HANDSHAKE_HEADER_LEN + MAX_HANDSHAKE_VERSION_BYTES];
+    assert!(
+        trailer.len() <= CLIENT_HANDSHAKE_TRAILER_LEN,
+        "Handshake trailer length {} exceeds maximum {CLIENT_HANDSHAKE_TRAILER_LEN}.",
+        trailer.len(),
+    );
+    let mut buf =
+        [0u8; HANDSHAKE_HEADER_LEN + MAX_HANDSHAKE_VERSION_BYTES + CLIENT_HANDSHAKE_TRAILER_LEN];
     buf[0..4].copy_from_slice(&HANDSHAKE_MAGIC);
     buf[4] = HANDSHAKE_PROTOCOL_VERSION;
     buf[5] = byte5;
     buf[6..8].copy_from_slice(&(ver_bytes.len() as u16).to_be_bytes());
-    let total_len = HANDSHAKE_HEADER_LEN + ver_bytes.len();
-    buf[HANDSHAKE_HEADER_LEN..total_len].copy_from_slice(ver_bytes);
+    let ver_end = HANDSHAKE_HEADER_LEN + ver_bytes.len();
+    buf[HANDSHAKE_HEADER_LEN..ver_end].copy_from_slice(ver_bytes);
+    let total_len = ver_end + trailer.len();
+    buf[ver_end..total_len].copy_from_slice(trailer);
     stream.write_all(&buf[..total_len]).location(loc!())
+}
+
+fn write_handshake_frame<W: Write>(byte5: u8, version: &str, stream: &mut W) -> Result<()> {
+    write_handshake_frame_with_trailer(byte5, version, &[], stream)
 }
 
 fn read_handshake_frame<R: Read>(stream: &mut R) -> Result<(u8, String)> {
@@ -218,16 +320,30 @@ fn read_handshake_frame<R: Read>(stream: &mut R) -> Result<(u8, String)> {
 }
 
 impl ClientHandshake {
-    pub(crate) fn new(force: bool, version: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        force: bool,
+        version: impl Into<String>,
+        cache_resume: TileCacheResumeToken,
+        tile_cache_l2: TileCacheConfig,
+    ) -> Self {
         Self {
             force,
             version: version.into(),
+            cache_resume,
+            tile_cache_l2,
         }
     }
 
     pub(crate) fn write_to<W: Write>(&self, stream: &mut W) -> Result<()> {
+        self.tile_cache_l2.validate().location(loc!())?;
         let flags = if self.force { HANDSHAKE_FLAG_FORCE } else { 0 };
-        write_handshake_frame(flags, &self.version, stream)
+        let mut trailer = [0u8; CLIENT_HANDSHAKE_TRAILER_LEN];
+        trailer[0..TILE_CACHE_RESUME_TOKEN_LEN].copy_from_slice(&self.cache_resume.to_bytes());
+        trailer[TILE_CACHE_RESUME_TOKEN_LEN..TILE_CACHE_RESUME_TOKEN_LEN + 4]
+            .copy_from_slice(&self.tile_cache_l2.l2_budget_bytes.to_be_bytes());
+        trailer[TILE_CACHE_RESUME_TOKEN_LEN + 4..CLIENT_HANDSHAKE_TRAILER_LEN]
+            .copy_from_slice(&self.tile_cache_l2.max_slots.to_be_bytes());
+        write_handshake_frame_with_trailer(flags, &self.version, &trailer, stream)
     }
 
     pub(crate) fn read_from<R: Read>(stream: &mut R) -> Result<Self> {
@@ -235,9 +351,29 @@ impl ClientHandshake {
         if (flags & !HANDSHAKE_FLAGS_VALID) != 0 {
             bail!("Invalid client handshake flags: 0x{flags:02x}.");
         }
+        let mut trailer = [0u8; CLIENT_HANDSHAKE_TRAILER_LEN];
+        stream.read_exact(&mut trailer).location(loc!())?;
+        let token_bytes: [u8; TILE_CACHE_RESUME_TOKEN_LEN] =
+            trailer[0..TILE_CACHE_RESUME_TOKEN_LEN].try_into().unwrap();
+        let cache_resume = TileCacheResumeToken::from_bytes(token_bytes);
+        let tile_cache_l2 = TileCacheConfig {
+            l2_budget_bytes: u32::from_be_bytes(
+                trailer[TILE_CACHE_RESUME_TOKEN_LEN..TILE_CACHE_RESUME_TOKEN_LEN + 4]
+                    .try_into()
+                    .unwrap(),
+            ),
+            max_slots: u32::from_be_bytes(
+                trailer[TILE_CACHE_RESUME_TOKEN_LEN + 4..CLIENT_HANDSHAKE_TRAILER_LEN]
+                    .try_into()
+                    .unwrap(),
+            ),
+        };
+        tile_cache_l2.validate().location(loc!())?;
         Ok(Self {
             force: (flags & HANDSHAKE_FLAG_FORCE) != 0,
             version,
+            cache_resume,
+            tile_cache_l2,
         })
     }
 }
@@ -316,6 +452,38 @@ pub(crate) fn decide_handshake(
     } else {
         HandshakeDecision::RejectAlreadyConnected
     }
+}
+
+/// Pure lockstep decision for whether `wprsd` may preserve and resume its
+/// warm RAM tile cache for a reconnecting `wprsc` peer.
+///
+/// Returns `true` only when every invariant proving bit-for-bit S3-FIFO state
+/// equivalence holds:
+/// 1. `has_live_cache` is `true` (server owns a quiescent, enabled
+///    `ServerTileCache` with no pending in-band reset and no in-flight Phase-B
+///    encode whose commit outcome is unresolved).
+/// 2. The client's clamped L2 config is enabled and matches the server's active
+///    clamped L2 config.
+/// 3. `server_session_id` is non-zero and equals `resume.session_id`.
+/// 4. `server_committed_seq > 0` and equals `resume.last_applied_seq`.
+#[inline]
+pub(crate) fn decide_tile_cache_resume(
+    has_live_cache: bool,
+    server_config: TileCacheConfig,
+    client_config: TileCacheConfig,
+    server_session_id: [u8; 16],
+    server_committed_seq: u64,
+    resume: TileCacheResumeToken,
+) -> bool {
+    let client_clamped = client_config.clamped();
+    let server_clamped = server_config.clamped();
+    has_live_cache
+        && client_clamped.is_enabled()
+        && client_clamped == server_clamped
+        && server_session_id != [0u8; 16]
+        && resume.session_id == server_session_id
+        && server_committed_seq > 0
+        && resume.last_applied_seq == server_committed_seq
 }
 
 #[cfg(test)]

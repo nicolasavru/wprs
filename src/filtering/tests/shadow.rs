@@ -936,6 +936,7 @@ fn test_uninit_shadow_full_frame_and_puts_only_soundness() {
                     incremental: true,
                     copy_rects: Vec::new(),
                     reset_tile_cache: None,
+                    cache_seq: 0,
                     tile_rects: vec![r64],
                 },
                 tiles: rx,

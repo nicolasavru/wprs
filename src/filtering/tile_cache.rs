@@ -1645,6 +1645,13 @@ impl ServerTileCache {
         self.reset_for_peer();
     }
 
+    /// Returns `true` if an in-band reset has been armed and not yet emitted
+    /// on a wire frame header.
+    #[inline]
+    pub fn is_reset_pending(&self) -> bool {
+        self.reset_pending
+    }
+
     /// Marks the next emitted [`crate::serialization::framing::RawBufferHeader`]
     /// to carry `reset_tile_cache = Some(self.config)` so `wprsc` clears its
     /// cache in band.

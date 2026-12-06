@@ -103,6 +103,7 @@ pub use framing::VideoCodec;
 pub use framing::VideoColorSpace;
 pub use framing::VideoFrame;
 use handshake::CLIENT_HANDSHAKE_TIMEOUT;
+pub use handshake::ClientAttachInfo;
 pub use handshake::ClientConnectOptions;
 use handshake::ClientHandshake;
 pub use handshake::DisconnectReason;
@@ -113,7 +114,10 @@ use handshake::SERVER_CONTROL_WRITE_TIMEOUT;
 use handshake::SERVER_HANDSHAKE_READ_TIMEOUT;
 use handshake::ServerHandshake;
 pub use handshake::ServerOptions;
+pub use handshake::TILE_CACHE_RESUME_TOKEN_LEN;
+pub use handshake::TileCacheResumeToken;
 use handshake::decide_handshake;
+pub(crate) use handshake::decide_tile_cache_resume;
 
 #[derive(Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq)]
 pub struct ClientId(pub u64);
@@ -134,9 +138,13 @@ impl ClientId {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize, serde_derive::Serialize)]
+#[derive(
+    Debug, Default, Clone, Eq, PartialEq, Archive, Deserialize, Serialize, serde_derive::Serialize,
+)]
 pub struct Capabilities {
     pub xwayland: bool,
+    pub tile_cache_session_id: [u8; 16],
+    pub tile_cache_resumed: bool,
 }
 
 // TODO: https://github.com/rust-lang/rfcs/pull/2593 - simplify all the enums.
@@ -408,9 +416,14 @@ pub(crate) fn serialization_version() -> &'static str {
 
 #[cfg(test)]
 pub(crate) fn test_client_handshake(stream: &mut UnixStream, force: bool) -> Result<()> {
-    ClientHandshake::new(force, serialization_version())
-        .write_to(stream)
-        .location(loc!())?;
+    ClientHandshake::new(
+        force,
+        serialization_version(),
+        TileCacheResumeToken::NONE,
+        TileCacheConfig::DISABLED,
+    )
+    .write_to(stream)
+    .location(loc!())?;
     stream.flush().location(loc!())?;
     let reply = ServerHandshake::read_from(stream).location(loc!())?;
     if reply.status != HandshakeStatus::Accepted {
@@ -472,7 +485,7 @@ where
     RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
-    Connected,
+    Connected(ClientAttachInfo),
     Disconnected,
     Object(RT),
     RawBuffer(CompressedTileStream),
@@ -487,7 +500,7 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Connected => write!(f, "Connected"),
+            Self::Connected(info) => write!(f, "Connected({info:?})"),
             Self::Disconnected => write!(f, "Disconnected"),
             Self::Object(obj) => write!(f, "Object({obj:?})"),
             Self::RawBuffer(stream) => write!(f, "RawBuffer([{:?}])", stream.header),
@@ -2039,9 +2052,13 @@ fn server_coordinator_loop<ST, RT>(
                             };
                         let (conn_tx, conn_rx) = priority_channel();
                         let conn_id = slot.begin_connection(conn_tx, Some(slot_stream));
+                        let attach_info = ClientAttachInfo {
+                            cache_resume: handshake.cache_resume,
+                            tile_cache_l2: handshake.tile_cache_l2,
+                        };
                         info!(conn_id, "wprs client connected");
                         if read_channel_tx
-                            .send((conn_id, RecvType::Connected))
+                            .send((conn_id, RecvType::Connected(attach_info)))
                             .is_err()
                         {
                             slot.end_connection(conn_id);
@@ -2340,14 +2357,19 @@ where
             })?;
 
         let client_version = serialization_version();
-        ClientHandshake::new(options.force, client_version)
-            .write_to(&mut stream)
-            .and_then(|()| stream.flush().location(loc!()))
-            .map_err(|err| {
-                DisconnectReason::TransportError(format!(
-                    "Failed to send client handshake to wprsd: {err:#}"
-                ))
-            })?;
+        ClientHandshake::new(
+            options.force,
+            client_version,
+            options.cache_resume,
+            options.tile_cache_l2.clamped(),
+        )
+        .write_to(&mut stream)
+        .and_then(|()| stream.flush().location(loc!()))
+        .map_err(|err| {
+            DisconnectReason::TransportError(format!(
+                "Failed to send client handshake to wprsd: {err:#}"
+            ))
+        })?;
 
         let reply = ServerHandshake::read_from(&mut stream).map_err(|err| {
             DisconnectReason::TransportError(format!(

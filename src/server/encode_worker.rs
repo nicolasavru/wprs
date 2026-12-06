@@ -100,6 +100,9 @@ pub(crate) enum EncodeJobOutcome {
         had_copy_rects: bool,
         has_translucent_alpha: bool,
         content_type: ContentType,
+        disconnected: bool,
+        cache_hits: u32,
+        cache_puts: u32,
     },
     Video {
         encoder: Option<Av1Encoder>,
@@ -202,6 +205,9 @@ fn run_encode_job(mut job: EncodeJob, downscale_scratch: &mut Vec<u8>) -> Encode
                     had_copy_rects,
                     has_translucent_alpha: stats.has_translucent_alpha,
                     content_type,
+                    disconnected: stats.disconnected,
+                    cache_hits: stats.cache_hits,
+                    cache_puts: stats.cache_puts,
                 },
             }
         },

@@ -33,6 +33,7 @@ mod xdg_shell;
 use crate::client::DecodeResult;
 use crate::client::RemoteSurface;
 use crate::client::WprsClientState;
+use crate::client::decode_worker::TileCacheDecodeOutcome;
 use crate::client::subsurface;
 use crate::fallible_entry::FallibleEntryExt;
 use crate::prelude::*;
@@ -76,7 +77,31 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn handle_capabilities(&mut self, caps: Capabilities) -> Result<()> {
-        self.decode_pipeline.clear_tile_cache().location(loc!())?;
+        let can_resume = caps.tile_cache_resumed
+            && !self.tile_cache_dirty
+            && self.tile_cache_session_id != [0u8; 16]
+            && caps.tile_cache_session_id == self.tile_cache_session_id
+            && self.last_applied_cache_seq > 0;
+        if can_resume {
+            self.last_connect_tile_cache_resumed = true;
+            info!(
+                last_applied_seq = self.last_applied_cache_seq,
+                "Server confirmed warm RAM tile cache resume.",
+            );
+        } else {
+            if caps.tile_cache_resumed {
+                warn!(
+                    last_applied_seq = self.last_applied_cache_seq,
+                    dirty = self.tile_cache_dirty,
+                    "Server reported tile cache resume despite mismatched local client state; clearing cache.",
+                );
+            }
+            self.last_connect_tile_cache_resumed = false;
+            self.decode_pipeline.clear_tile_cache().location(loc!())?;
+            self.tile_cache_session_id = caps.tile_cache_session_id;
+            self.last_applied_cache_seq = 0;
+            self.tile_cache_dirty = false;
+        }
         self.capabilities.set(caps).location(loc!())
     }
 
@@ -110,6 +135,7 @@ impl WprsClientState {
             buffer_stream,
             prev_buffer,
         ) {
+            self.tile_cache_dirty = true;
             if let Some(client) = self.remote_display.clients.get_mut(&client_id)
                 && let Some(remote_surface) = client.surfaces.get_mut(&surface_id)
             {
@@ -201,7 +227,7 @@ impl WprsClientState {
             "Ordered request dispatched while decode is in flight.",
         );
         match request {
-            RecvType::Connected => unreachable!("client never receives RecvType::Connected"),
+            RecvType::Connected(_) => unreachable!("client never receives RecvType::Connected"),
             RecvType::Disconnected => unreachable!("client never receives RecvType::Disconnected"),
             RecvType::Object(Request::Surface(surface)) => self.handle_surface(surface),
             RecvType::Object(Request::Toplevel(toplevel)) => self.handle_toplevel(toplevel),
@@ -264,10 +290,25 @@ impl WprsClientState {
             surface_id,
             frame_seq,
             outcome,
+            cache_outcome,
         } = result;
         if !self.decode_pipeline.finish_in_flight(session_gen) {
             debug!("Discarding stale decode result from a disconnected session.");
             return;
+        }
+        match cache_outcome {
+            TileCacheDecodeOutcome::Unchanged => {},
+            TileCacheDecodeOutcome::Applied { seq, reset_applied } => {
+                if reset_applied {
+                    self.tile_cache_dirty = false;
+                }
+                if !self.tile_cache_dirty {
+                    self.last_applied_cache_seq = seq;
+                }
+            },
+            TileCacheDecodeOutcome::Dirty => {
+                self.tile_cache_dirty = true;
+            },
         }
 
         let apply_res: Result<()> = match outcome {

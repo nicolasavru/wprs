@@ -163,6 +163,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
                 incremental,
                 copy_rects: Vec::new(),
                 reset_tile_cache: None,
+                cache_seq: 0,
                 tile_rects,
             };
             let mut wire = Vec::new();
@@ -486,6 +487,7 @@ fn test_streaming_compressed_tiles_and_errors() {
         incremental: true,
         copy_rects: Vec::new(),
         reset_tile_cache: None,
+        cache_seq: 0,
         tile_rects: vec![rect0, rect1],
     };
     let tile0 = CompressedTile {
@@ -674,6 +676,7 @@ fn test_streaming_compressed_tiles_and_errors() {
         incremental: false,
         copy_rects: Vec::new(),
         reset_tile_cache: None,
+        cache_seq: 0,
         tile_rects: large_rects.to_vec(),
     };
     let mut expected_hdr_wire = Vec::new();
@@ -1274,6 +1277,7 @@ fn test_copy_rects_framing_and_malformed_bounds() {
             incremental: true,
             copy_rects: rects.clone(),
             reset_tile_cache: None,
+            cache_seq: 0,
             tile_rects: tiles.clone(),
         };
         let mut wire = Vec::new();
@@ -1296,6 +1300,7 @@ fn test_copy_rects_framing_and_malformed_bounds() {
         incremental: true,
         copy_rects: Vec::new(),
         reset_tile_cache: None,
+        cache_seq: 0,
         tile_rects: vec![],
     };
     let mut plain_wire = Vec::new();
@@ -1319,6 +1324,7 @@ fn test_copy_rects_framing_and_malformed_bounds() {
         incremental: false,
         copy_rects: vec![valid_cr],
         reset_tile_cache: None,
+        cache_seq: 0,
         tile_rects: vec![],
     };
     assert!(bad_non_inc.framed_write(&mut Vec::new()).is_err());
@@ -1510,6 +1516,7 @@ fn test_copy_rects_framing_and_malformed_bounds() {
             incremental: true,
             copy_rects: pair.clone(),
             reset_tile_cache: None,
+            cache_seq: 0,
             tile_rects: vec![],
         };
         assert!(bad_hdr.framed_write(&mut Vec::new()).is_err());
@@ -1543,9 +1550,9 @@ fn test_copy_rects_framing_and_malformed_bounds() {
         assert!(RawBufferHeader::framed_read(&mut wire.as_slice()).is_err());
     }
 
-    // Invalid flags (`0x02` = non-incremental + copy_rects, `0x08`/`0x10` = reserved bits)
+    // Invalid flags (`0x02` = non-incremental + copy_rects, `0x10`/`0x20` = reserved bits)
     // and truncated payload must fail cleanly.
-    for bad_flag in [HEADER_FLAG_COPY_RECTS, 0x08, 0x10, 0xFF] {
+    for bad_flag in [HEADER_FLAG_COPY_RECTS, 0x10, 0x20, 0xFF] {
         let mut wire = make_raw_prefix(640, 480, bad_flag);
         wire.push(1);
         valid_cr.write_framed(&mut wire).unwrap();
@@ -1664,6 +1671,7 @@ fn test_tile_cache_framing_and_malformed_bounds() {
             incremental: false,
             copy_rects: Vec::new(),
             reset_tile_cache: Some(cfg),
+            cache_seq: 0,
             tile_rects: vec![rect_256],
         };
         let mut wire = Vec::new();
@@ -1674,7 +1682,43 @@ fn test_tile_cache_framing_and_malformed_bounds() {
             RawBufferHeader::framed_read(&mut wire.as_slice()).unwrap(),
             reset_hdr
         );
+
+        let seq_hdr = RawBufferHeader {
+            cache_seq: 0x0102_0304_0506_0708,
+            ..reset_hdr.clone()
+        };
+        let mut seq_wire = Vec::new();
+        seq_hdr.framed_write(&mut seq_wire).unwrap();
+        assert_eq!(
+            seq_wire.len(),
+            RAW_BUFFER_HEADER_LEN + 8 + 8 + TILE_RECT_LEN
+        );
+        assert_eq!(
+            seq_wire.len() as u64,
+            crate::filtering::header_wire_bytes(&seq_hdr)
+        );
+        assert_eq!(
+            seq_wire[37],
+            HEADER_FLAG_RESET_TILE_CACHE | HEADER_FLAG_CACHE_SEQ
+        );
+        assert_eq!(
+            RawBufferHeader::framed_read(&mut seq_wire.as_slice()).unwrap(),
+            seq_hdr
+        );
     }
+
+    // Zero cache_seq with HEADER_FLAG_CACHE_SEQ set or truncated 8-byte seq must fail.
+    let mut zero_seq_wire = [0u8; RAW_BUFFER_HEADER_LEN].to_vec();
+    zero_seq_wire[24..28].copy_from_slice(&512i32.to_be_bytes());
+    zero_seq_wire[28..32].copy_from_slice(&512i32.to_be_bytes());
+    zero_seq_wire[32..36].copy_from_slice(&(512i32 * 4).to_be_bytes());
+    zero_seq_wire[36] = 1;
+    zero_seq_wire[37] = HEADER_FLAG_CACHE_SEQ;
+    zero_seq_wire.extend_from_slice(&0u64.to_be_bytes());
+    assert!(RawBufferHeader::framed_read(&mut zero_seq_wire.as_slice()).is_err());
+    assert!(
+        RawBufferHeader::framed_read(&mut &zero_seq_wire[..RAW_BUFFER_HEADER_LEN + 4]).is_err()
+    );
 
     // Malformed `reset_tile_cache` rejected on both write and read.
     let bad_reset_cfg = TileCacheConfig {
@@ -1689,6 +1733,7 @@ fn test_tile_cache_framing_and_malformed_bounds() {
         incremental: false,
         copy_rects: Vec::new(),
         reset_tile_cache: Some(bad_reset_cfg),
+        cache_seq: 0,
         tile_rects: Vec::new(),
     };
     assert!(bad_reset_hdr.framed_write(&mut Vec::new()).is_err());
@@ -1970,6 +2015,7 @@ fn test_streaming_compressed_tiles_interleave_and_invalid_marker() {
         incremental: true,
         copy_rects: Vec::new(),
         reset_tile_cache: None,
+        cache_seq: 0,
         tile_rects: Vec::new(),
     };
     let mut expected_hdr = Vec::new();
@@ -2011,6 +2057,7 @@ fn test_streaming_compressed_tiles_interleave_and_invalid_marker() {
         incremental: false,
         copy_rects: Vec::new(),
         reset_tile_cache: None,
+        cache_seq: 0,
         tile_rects: vec![rect0, rect1],
     };
     let (tx, rx) = crossbeam_channel::unbounded();

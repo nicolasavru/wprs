@@ -21,7 +21,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use smithay::reexports::calloop::LoopSignal;
 use smithay::reexports::calloop::RegistrationToken;
@@ -39,6 +38,7 @@ use crate::serialization::DisconnectReason;
 use crate::serialization::Event;
 use crate::serialization::Request;
 use crate::serialization::Serializer;
+use crate::time::BootTime;
 
 /// Default initial reconnect backoff after a retryable disconnect or startup
 /// connect failure.
@@ -78,7 +78,7 @@ pub struct ReconnectBackoff {
     stability_window: Duration,
     current_delay: Duration,
     attempts: u32,
-    connected_since: Option<Instant>,
+    connected_since: Option<BootTime>,
     received_server_message: bool,
 }
 
@@ -123,7 +123,7 @@ impl ReconnectBackoff {
     ///
     /// Backoff is intentionally not reset immediately so an immediate post-
     /// accept crash continues backing off instead of spinning at `initial`.
-    pub fn on_connected(&mut self, now: Instant) {
+    pub fn on_connected(&mut self, now: BootTime) {
         self.connected_since = Some(now);
         self.received_server_message = false;
     }
@@ -131,7 +131,7 @@ impl ReconnectBackoff {
     /// Records that at least one protocol message arrived from `wprsd` at
     /// `now`, resetting backoff once the session satisfies the stability
     /// window.
-    pub fn on_server_message(&mut self, now: Instant) {
+    pub fn on_server_message(&mut self, now: BootTime) {
         self.received_server_message = true;
         if self.is_session_stable(now) {
             self.current_delay = self.initial;
@@ -141,7 +141,7 @@ impl ReconnectBackoff {
 
     /// Returns whether the current connection has received server traffic and
     /// stayed alive for at least `stability_window`.
-    pub fn is_session_stable(&self, now: Instant) -> bool {
+    pub fn is_session_stable(&self, now: BootTime) -> bool {
         self.received_server_message
             && self
                 .connected_since
@@ -150,7 +150,7 @@ impl ReconnectBackoff {
 
     /// Records a retryable disconnect or failed connect attempt at `now` and
     /// returns the delay to wait before the next attempt.
-    pub fn on_disconnect_or_failure(&mut self, now: Instant) -> Duration {
+    pub fn on_disconnect_or_failure(&mut self, now: BootTime) -> Duration {
         if self.is_session_stable(now) {
             self.current_delay = self.initial;
             self.attempts = 0;
@@ -272,7 +272,7 @@ impl ClientTransportDriver {
         generation
     }
 
-    pub(crate) fn on_server_message(&mut self, now: Instant) {
+    pub(crate) fn on_server_message(&mut self, now: BootTime) {
         self.backoff.on_server_message(now);
     }
 
@@ -338,7 +338,7 @@ impl WprsClientState {
         }
     }
 
-    fn attach_connected_driver_sources(&mut self, now: Instant, is_reconnect: bool) -> Result<()> {
+    fn attach_connected_driver_sources(&mut self, now: BootTime, is_reconnect: bool) -> Result<()> {
         let reader = self
             .serializer
             .reader()
@@ -365,7 +365,7 @@ impl WprsClientState {
                             session_id,
                             DisconnectSource::ReaderClosed,
                             DisconnectReason::PeerClosed,
-                            Instant::now(),
+                            BootTime::now(),
                         );
                     },
                 }
@@ -376,7 +376,7 @@ impl WprsClientState {
         let heartbeat_token = match self.lh.insert_source(
             Timer::from_duration(heartbeat_interval),
             move |_deadline, _metadata, state: &mut Self| {
-                state.on_heartbeat_timer_fired(session_id, Instant::now())
+                state.on_heartbeat_timer_fired(session_id, BootTime::now())
             },
         ) {
             Ok(token) => token,
@@ -412,7 +412,7 @@ impl WprsClientState {
     }
 
     #[instrument(skip(self, now, reason), level = "debug")]
-    fn schedule_reconnect_backoff(&mut self, now: Instant, reason: &DisconnectReason) {
+    fn schedule_reconnect_backoff(&mut self, now: BootTime, reason: &DisconnectReason) {
         let (delay, attempt, backoff_id, socket_path) = {
             let Some(driver) = self.transport_driver.as_mut() else {
                 return;
@@ -468,7 +468,7 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn on_backoff_timer_fired(&mut self, expected_backoff_id: u64) {
-        let Some((attempt_id, socket_path, connect_options)) =
+        let Some((attempt_id, socket_path, mut connect_options)) =
             self.transport_driver.as_mut().and_then(|driver| {
                 if !matches!(
                     driver.phase,
@@ -494,6 +494,8 @@ impl WprsClientState {
         else {
             return;
         };
+        connect_options.tile_cache_l2 = self.tile_cache_l2.clamped();
+        connect_options.cache_resume = self.tile_cache_resume_token();
 
         let (result_tx, result_rx) = channel::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -520,7 +522,7 @@ impl WprsClientState {
                 "Failed to spawn wprsc reconnect worker thread: {err}"
             ));
             self.last_disconnect_reason = Some(reason.clone());
-            self.schedule_reconnect_backoff(Instant::now(), &reason);
+            self.schedule_reconnect_backoff(BootTime::now(), &reason);
             return;
         }
 
@@ -528,10 +530,10 @@ impl WprsClientState {
             result_rx,
             move |event, _metadata, state: &mut Self| match event {
                 ChannelEvent::Msg(outcome) => {
-                    state.on_connect_outcome(attempt_id, outcome, Instant::now());
+                    state.on_connect_outcome(attempt_id, outcome, BootTime::now());
                 },
                 ChannelEvent::Closed => {
-                    state.on_connect_channel_closed(attempt_id, Instant::now());
+                    state.on_connect_channel_closed(attempt_id, BootTime::now());
                 },
             },
         ) {
@@ -557,7 +559,7 @@ impl WprsClientState {
         &mut self,
         expected_attempt_id: u64,
         outcome: std::result::Result<Serializer<Event, Request>, DisconnectReason>,
-        now: Instant,
+        now: BootTime,
     ) {
         let Some((result_token, auto_reconnect)) =
             self.transport_driver.as_mut().and_then(|driver| {
@@ -606,7 +608,7 @@ impl WprsClientState {
         }
     }
 
-    fn on_connect_channel_closed(&mut self, expected_attempt_id: u64, now: Instant) {
+    fn on_connect_channel_closed(&mut self, expected_attempt_id: u64, now: BootTime) {
         let Some(auto_reconnect) = self.transport_driver.as_mut().and_then(|driver| {
             if !matches!(
                 driver.phase,
@@ -638,7 +640,7 @@ impl WprsClientState {
         expected_session_id: u64,
         source: DisconnectSource,
         fallback_reason: DisconnectReason,
-        now: Instant,
+        now: BootTime,
     ) {
         let Some((reader_token, heartbeat_token, auto_reconnect)) =
             self.transport_driver.as_mut().and_then(|driver| {
@@ -686,7 +688,7 @@ impl WprsClientState {
     fn on_heartbeat_timer_fired(
         &mut self,
         expected_session_id: u64,
-        now: Instant,
+        now: BootTime,
     ) -> TimeoutAction {
         let Some(interval) = self
             .transport_driver
@@ -723,7 +725,7 @@ impl WprsClientState {
         &mut self,
         config: ReconnectConfig,
         stop_loop_signal: Option<LoopSignal>,
-        now: Instant,
+        now: BootTime,
     ) -> Result<()> {
         assert!(
             self.transport_driver.is_none(),
@@ -745,7 +747,7 @@ impl WprsClientState {
         config: ReconnectConfig,
         stop_loop_signal: Option<LoopSignal>,
         initial_reason: DisconnectReason,
-        now: Instant,
+        now: BootTime,
     ) {
         assert!(
             self.transport_driver.is_none(),
@@ -767,7 +769,7 @@ impl WprsClientState {
 
     /// Drives a heartbeat tick at `now`, triggering the transport driver's
     /// disconnect and reconnect/stop transition immediately on stall timeout.
-    pub fn drive_heartbeat_tick(&mut self, now: Instant) -> HeartbeatTickAction {
+    pub fn drive_heartbeat_tick(&mut self, now: BootTime) -> HeartbeatTickAction {
         let action = self.handle_heartbeat_tick(now);
         if action == HeartbeatTickAction::TimedOut
             && let Some(session_id) = self
