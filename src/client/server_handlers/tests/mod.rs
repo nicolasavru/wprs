@@ -89,6 +89,24 @@ use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zw
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1 as ServerRp;
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1 as server_spb_mgr;
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 as ServerSinglePixelManager;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_manager_v2 as server_tablet_mgr;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_manager_v2::ZwpTabletManagerV2 as ServerTabletManager;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_dial_v2 as server_tablet_dial;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_dial_v2::ZwpTabletPadDialV2 as ServerTabletDial;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_group_v2 as server_tablet_group;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_group_v2::ZwpTabletPadGroupV2 as ServerTabletGroup;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_ring_v2 as server_tablet_ring;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_ring_v2::ZwpTabletPadRingV2 as ServerTabletRing;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_strip_v2 as server_tablet_strip;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_strip_v2::ZwpTabletPadStripV2 as ServerTabletStrip;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_v2 as server_tablet_pad;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_v2::ZwpTabletPadV2 as ServerTabletPad;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_seat_v2 as server_tablet_seat;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_seat_v2::ZwpTabletSeatV2 as ServerTabletSeat;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_tool_v2 as server_tablet_tool;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_tool_v2::ZwpTabletToolV2 as ServerTabletTool;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_v2 as server_tablet;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_v2::ZwpTabletV2 as ServerTablet;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3 as server_ti_mgr;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3 as ServerTiManager;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3 as server_ti;
@@ -438,6 +456,44 @@ enum HostTouchLifecycleReq {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
+enum HostTabletLifecycleReq {
+    GetTabletSeat(u32),
+    ManagerDestroy,
+    TabletSeatDestroy,
+    TabletDestroy,
+    ToolDestroy,
+    ToolSetCursor {
+        serial: u32,
+        surface_id: Option<u32>,
+        hotspot_x: i32,
+        hotspot_y: i32,
+    },
+    PadDestroy,
+    PadSetFeedback {
+        button: u32,
+        description: String,
+        serial: u32,
+    },
+    GroupDestroy,
+    RingDestroy,
+    RingSetFeedback {
+        description: String,
+        serial: u32,
+    },
+    StripDestroy,
+    StripSetFeedback {
+        description: String,
+        serial: u32,
+    },
+    DialDestroy,
+    DialSetFeedback {
+        description: String,
+        serial: u32,
+    },
+    SeatRelease(u32),
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
 enum HostTextInputReq {
     Enable,
     Disable,
@@ -541,6 +597,9 @@ struct MockHostState {
     am_lifecycle: Vec<HostAlphaModifierLifecycleReq>,
     toplevel_tag_global: Option<ServerGlobalId>,
     toplevel_tag_reqs: Vec<HostToplevelTagReq>,
+    tablet_global: Option<ServerGlobalId>,
+    tablet_seats: Vec<(u32, ServerTabletSeat)>,
+    tablet_lifecycle: Vec<HostTabletLifecycleReq>,
     toplevel_titles: Vec<(u32, String)>,
     regions_created: usize,
     regions_destroyed: usize,
@@ -1517,6 +1576,11 @@ impl ServerDispatch<ServerWlSeat, ()> for MockHostState {
                 state
                     .in_lifecycle
                     .push(HostIdleNotifyLifecycleReq::SeatRelease(
+                        resource.id().protocol_id(),
+                    ));
+                state
+                    .tablet_lifecycle
+                    .push(HostTabletLifecycleReq::SeatRelease(
                         resource.id().protocol_id(),
                     ));
             },
@@ -2832,6 +2896,268 @@ impl ServerDispatch<ServerWlrDcOffer, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerTabletManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerTabletManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerTabletManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerTabletManager,
+        request: server_tablet_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_tablet_mgr::Request::GetTabletSeat { tablet_seat, seat } => {
+                let seat_id = seat.id().protocol_id();
+                let res = data_init.init(tablet_seat, ());
+                state.tablet_seats.push((seat_id, res));
+                state
+                    .tablet_lifecycle
+                    .push(HostTabletLifecycleReq::GetTabletSeat(seat_id));
+            },
+            server_tablet_mgr::Request::Destroy => {
+                state
+                    .tablet_lifecycle
+                    .push(HostTabletLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerTabletSeat, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerTabletSeat,
+        request: server_tablet_seat::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_tablet_seat::Request::Destroy = request {
+            state
+                .tablet_lifecycle
+                .push(HostTabletLifecycleReq::TabletSeatDestroy);
+        }
+    }
+}
+
+impl ServerDispatch<ServerTablet, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerTablet,
+        request: server_tablet::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_tablet::Request::Destroy = request {
+            state
+                .tablet_lifecycle
+                .push(HostTabletLifecycleReq::TabletDestroy);
+        }
+    }
+}
+
+impl ServerDispatch<ServerTabletTool, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerTabletTool,
+        request: server_tablet_tool::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_tablet_tool::Request::SetCursor {
+                serial,
+                surface,
+                hotspot_x,
+                hotspot_y,
+            } => {
+                state
+                    .tablet_lifecycle
+                    .push(HostTabletLifecycleReq::ToolSetCursor {
+                        serial,
+                        surface_id: surface.map(|s| s.id().protocol_id()),
+                        hotspot_x,
+                        hotspot_y,
+                    });
+            },
+            server_tablet_tool::Request::Destroy => {
+                state
+                    .tablet_lifecycle
+                    .push(HostTabletLifecycleReq::ToolDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerTabletPad, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerTabletPad,
+        request: server_tablet_pad::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_tablet_pad::Request::SetFeedback {
+                button,
+                description,
+                serial,
+            } => {
+                state
+                    .tablet_lifecycle
+                    .push(HostTabletLifecycleReq::PadSetFeedback {
+                        button,
+                        description,
+                        serial,
+                    });
+            },
+            server_tablet_pad::Request::Destroy => {
+                state
+                    .tablet_lifecycle
+                    .push(HostTabletLifecycleReq::PadDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerTabletGroup, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerTabletGroup,
+        request: server_tablet_group::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let server_tablet_group::Request::Destroy = request {
+            state
+                .tablet_lifecycle
+                .push(HostTabletLifecycleReq::GroupDestroy);
+        }
+    }
+}
+
+impl ServerDispatch<ServerTabletRing, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerTabletRing,
+        request: server_tablet_ring::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_tablet_ring::Request::SetFeedback {
+                description,
+                serial,
+            } => {
+                state
+                    .tablet_lifecycle
+                    .push(HostTabletLifecycleReq::RingSetFeedback {
+                        description,
+                        serial,
+                    });
+            },
+            server_tablet_ring::Request::Destroy => {
+                state
+                    .tablet_lifecycle
+                    .push(HostTabletLifecycleReq::RingDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerTabletStrip, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerTabletStrip,
+        request: server_tablet_strip::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_tablet_strip::Request::SetFeedback {
+                description,
+                serial,
+            } => {
+                state
+                    .tablet_lifecycle
+                    .push(HostTabletLifecycleReq::StripSetFeedback {
+                        description,
+                        serial,
+                    });
+            },
+            server_tablet_strip::Request::Destroy => {
+                state
+                    .tablet_lifecycle
+                    .push(HostTabletLifecycleReq::StripDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerTabletDial, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerTabletDial,
+        request: server_tablet_dial::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_tablet_dial::Request::SetFeedback {
+                description,
+                serial,
+            } => {
+                state
+                    .tablet_lifecycle
+                    .push(HostTabletLifecycleReq::DialSetFeedback {
+                        description,
+                        serial,
+                    });
+            },
+            server_tablet_dial::Request::Destroy => {
+                state
+                    .tablet_lifecycle
+                    .push(HostTabletLifecycleReq::DialDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
 struct ClientDndHarness {
     display: Display<MockHostState>,
     host: MockHostState,
@@ -2923,6 +3249,7 @@ impl ClientDndHarness {
             advertise_system_bell,
             false,
             false,
+            None,
             7,
             false,
         );
@@ -2947,6 +3274,7 @@ impl ClientDndHarness {
         advertise_system_bell: bool,
         advertise_alpha_modifier: bool,
         advertise_toplevel_tag: bool,
+        tablet_version: Option<u32>,
         seat_version: u32,
         advertise_touch: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>, Vec<bool>) {
@@ -2990,6 +3318,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerAlphaModifierManager, _>(1, ()));
         let toplevel_tag_global = advertise_toplevel_tag
             .then(|| dh.create_global::<MockHostState, ServerToplevelTagManager, _>(1, ()));
+        let tablet_global = tablet_version
+            .map(|version| dh.create_global::<MockHostState, ServerTabletManager, _>(version, ()));
         match data_control_mode {
             HostDataControlMode::None => {},
             HostDataControlMode::ExtV1 => {
@@ -3029,6 +3359,7 @@ impl ClientDndHarness {
             sb_global,
             am_global,
             toplevel_tag_global,
+            tablet_global,
             ..Default::default()
         };
 
@@ -3121,6 +3452,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             seat_version,
             advertise_touch,
         );
@@ -3145,6 +3477,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             7,
             false,
         )
@@ -3169,6 +3502,7 @@ impl ClientDndHarness {
             false,
             advertise_alpha_modifier,
             false,
+            None,
             7,
             false,
         )
@@ -3193,6 +3527,7 @@ impl ClientDndHarness {
             false,
             false,
             advertise_toplevel_tag,
+            None,
             7,
             false,
         )
@@ -3217,6 +3552,32 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
+            7,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_tablet(tablet_version: Option<u32>) -> Self {
+        Self::new_with_config_and_seat(
+            5,
+            HostDataControlMode::None,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            tablet_version,
             7,
             false,
         )
@@ -3555,6 +3916,98 @@ impl ClientDndHarness {
             self.sync();
             self.sync();
         }
+    }
+
+    fn publish_tablet_global(&mut self, version: u32) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerTabletManager, _>(version, ());
+        self.host.tablet_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_tablet_global(&mut self) {
+        if let Some(global) = self.host.tablet_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn create_host_tablet(&self, seat_idx: usize) -> ServerTablet {
+        let client = self.host.client.as_ref().unwrap();
+        let (_, seat) = &self.host.tablet_seats[seat_idx];
+        let tablet = client
+            .create_resource::<ServerTablet, _, MockHostState>(
+                &self.display.handle(),
+                seat.version(),
+                (),
+            )
+            .unwrap();
+        seat.tablet_added(&tablet);
+        tablet
+    }
+
+    fn create_host_tablet_tool(&self, seat_idx: usize) -> ServerTabletTool {
+        let client = self.host.client.as_ref().unwrap();
+        let (_, seat) = &self.host.tablet_seats[seat_idx];
+        let tool = client
+            .create_resource::<ServerTabletTool, _, MockHostState>(
+                &self.display.handle(),
+                seat.version(),
+                (),
+            )
+            .unwrap();
+        seat.tool_added(&tool);
+        tool
+    }
+
+    fn create_host_tablet_pad(
+        &self,
+        seat_idx: usize,
+        with_dial: bool,
+    ) -> (
+        ServerTabletPad,
+        ServerTabletGroup,
+        ServerTabletRing,
+        ServerTabletStrip,
+        Option<ServerTabletDial>,
+    ) {
+        let client = self.host.client.as_ref().unwrap();
+        let (_, seat) = &self.host.tablet_seats[seat_idx];
+        let v = seat.version();
+        let pad = client
+            .create_resource::<ServerTabletPad, _, MockHostState>(&self.display.handle(), v, ())
+            .unwrap();
+        seat.pad_added(&pad);
+        let group = client
+            .create_resource::<ServerTabletGroup, _, MockHostState>(&self.display.handle(), v, ())
+            .unwrap();
+        pad.group(&group);
+        let ring = client
+            .create_resource::<ServerTabletRing, _, MockHostState>(&self.display.handle(), v, ())
+            .unwrap();
+        group.ring(&ring);
+        let strip = client
+            .create_resource::<ServerTabletStrip, _, MockHostState>(&self.display.handle(), v, ())
+            .unwrap();
+        group.strip(&strip);
+        let dial = if with_dial && v >= 2 {
+            let d = client
+                .create_resource::<ServerTabletDial, _, MockHostState>(
+                    &self.display.handle(),
+                    v,
+                    (),
+                )
+                .unwrap();
+            group.dial(&d);
+            Some(d)
+        } else {
+            None
+        };
+        (pad, group, ring, strip, dial)
     }
 
     fn publish_idle_inhibit_global(&mut self) {

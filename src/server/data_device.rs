@@ -1688,11 +1688,16 @@ impl WprsServerState {
             .filter(|p| p.has_grab(serial))
             .and_then(PointerHandle::grab_start_data);
         let touch_grab_loc = if pointer_grab_start.is_none() {
-            self.active_session().and_then(|session| {
-                session
-                    .touch
-                    .grab_location_for_serial(u32::from(serial), |surface| surface == &origin)
-            })
+            self.active_session()
+                .and_then(|session| {
+                    session
+                        .touch
+                        .grab_location_for_serial(u32::from(serial), |surface| surface == &origin)
+                })
+                .or_else(|| {
+                    self.tablet_manager_state
+                        .grab_location_for_serial(u32::from(serial), |surface| surface == &origin)
+                })
         } else {
             None
         };

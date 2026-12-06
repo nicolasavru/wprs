@@ -234,7 +234,8 @@ impl WprsClientState {
             DataRequest::SourceRequest(DataSourceRequest::StartDrag(start_drag)) => {
                 if self.is_session_locked()
                     || (self.input.pressed_buttons.is_empty()
-                        && !self.input.touch.has_active_slots())
+                        && !self.input.touch.has_active_slots()
+                        && !self.tablet.has_active_tool_grab())
                 {
                     debug!(
                         "Cancelling StartDrag {} because session is locked or no pointer button or touch point is active on host.",

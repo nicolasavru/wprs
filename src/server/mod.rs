@@ -109,6 +109,7 @@ use smithay_handlers::IdleInhibitManagerState;
 use smithay_handlers::IdleNotifyManagerState;
 use smithay_handlers::KeyboardShortcutsInhibitManagerState;
 use smithay_handlers::PointerConstraintsManagerState;
+use smithay_handlers::TabletManagerState;
 use smithay_handlers::TextInputManagerState;
 use smithay_handlers::XdgActivationManagerState;
 use smithay_handlers::XdgToplevelIconManagerState;
@@ -1131,6 +1132,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
     }
     state.cancel_active_pointer_gesture_for_surface(surface_id);
     state.on_touch_surface_destroyed(surface_id);
+    state.on_tablet_surface_destroyed(surface, surface_id);
     state.on_dnd_surface_destroyed(surface);
 }
 
@@ -1205,6 +1207,7 @@ pub struct WprsServerState {
     pub idle_notify_manager_state: IdleNotifyManagerState,
     pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitManagerState,
     pub xdg_system_bell_state: XdgSystemBellState,
+    pub tablet_manager_state: TabletManagerState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub toplevel_icon_manager_state: XdgToplevelIconManagerState,
@@ -1348,6 +1351,7 @@ impl WprsServerState {
             idle_notify_manager_state: IdleNotifyManagerState::new(&dh),
             keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitManagerState::new(&dh),
             xdg_system_bell_state: XdgSystemBellState::new::<Self>(&dh),
+            tablet_manager_state: TabletManagerState::new(&dh),
             fractional_scale_manager_state: FractionalScaleManagerState::new::<Self>(&dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<Self>(&dh),
             toplevel_icon_manager_state: XdgToplevelIconManagerState::new(&dh),

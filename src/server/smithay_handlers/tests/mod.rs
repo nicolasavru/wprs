@@ -24,6 +24,7 @@ mod keyboard_shortcuts_inhibit;
 mod pointer_constraints;
 mod surface;
 mod system_bell;
+mod tablet;
 mod text_input;
 mod toplevel_tag;
 mod touch;
@@ -45,7 +46,9 @@ use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::EventQueue;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::WEnum;
 use smithay_client_toolkit::reexports::client::backend::protocol::ProtocolError;
+use smithay_client_toolkit::reexports::client::event_created_child;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_callback;
@@ -78,6 +81,23 @@ use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_dial_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_dial_v2::ZwpTabletPadDialV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_group_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_group_v2::ZwpTabletPadGroupV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_ring_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_ring_v2::ZwpTabletPadRingV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_strip_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_strip_v2::ZwpTabletPadStripV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_v2::ZwpTabletPadV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSeatV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2::ZwpTabletToolV2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_v2;
+use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_v2::ZwpTabletV2;
 use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3;
 use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
@@ -217,6 +237,86 @@ pub(super) enum WireTouchEvent {
     },
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum WireTabletEvent {
+    TabletAdded(u32),
+    TabletName(String),
+    TabletId(u32, u32),
+    TabletPath(String),
+    TabletBustype(u32),
+    TabletDone,
+    TabletRemoved(u32),
+    ToolAdded(u32),
+    ToolType(u32),
+    ToolHardwareSerial(u32, u32),
+    ToolHardwareIdWacom(u32, u32),
+    ToolCapability(u32),
+    ToolDone,
+    ToolRemoved(u32),
+    ToolProximityIn {
+        serial: u32,
+        tablet_proto_id: u32,
+        surface_proto_id: u32,
+    },
+    ToolProximityOut,
+    ToolDown(u32),
+    ToolUp,
+    ToolMotion(f64, f64),
+    ToolPressure(u32),
+    ToolDistance(u32),
+    ToolTilt(f64, f64),
+    ToolRotation(f64),
+    ToolSlider(i32),
+    ToolWheel(f64, i32),
+    ToolButton {
+        serial: u32,
+        button: u32,
+        pressed: bool,
+    },
+    ToolFrame(u32),
+    PadAdded(u32),
+    PadPath(String),
+    PadButtons(u32),
+    PadDone,
+    PadRemoved(u32),
+    PadEnter {
+        serial: u32,
+        tablet_proto_id: u32,
+        surface_proto_id: u32,
+    },
+    PadLeave {
+        serial: u32,
+        surface_proto_id: u32,
+    },
+    PadButton {
+        time: u32,
+        button: u32,
+        pressed: bool,
+    },
+    PadGroupAdded(u32),
+    PadGroupButtons(Vec<u32>),
+    PadGroupModes(u32),
+    PadGroupDone,
+    PadGroupModeSwitch {
+        time: u32,
+        serial: u32,
+        mode: u32,
+    },
+    PadRingAdded(u32),
+    PadRingSource(u32),
+    PadRingAngle(f64),
+    PadRingStop,
+    PadRingFrame(u32),
+    PadStripAdded(u32),
+    PadStripSource(u32),
+    PadStripPosition(u32),
+    PadStripStop,
+    PadStripFrame(u32),
+    PadDialAdded(u32),
+    PadDialDelta(i32),
+    PadDialFrame(u32),
+}
+
 #[derive(Default)]
 pub(super) struct WireClientData {
     pub(super) registry: Option<wl_registry::WlRegistry>,
@@ -261,6 +361,16 @@ pub(super) struct WireClientData {
     pub(super) system_bell: Option<XdgSystemBellV1>,
     pub(super) alpha_modifier_global: Option<(u32, u32)>,
     pub(super) alpha_modifier: Option<WpAlphaModifierV1>,
+    pub(super) tablet_manager_global: Option<(u32, u32)>,
+    pub(super) tablet_manager: Option<ZwpTabletManagerV2>,
+    pub(super) tablet_proxies: Vec<ZwpTabletV2>,
+    pub(super) tool_proxies: Vec<ZwpTabletToolV2>,
+    pub(super) pad_proxies: Vec<ZwpTabletPadV2>,
+    pub(super) pad_group_proxies: Vec<ZwpTabletPadGroupV2>,
+    pub(super) pad_ring_proxies: Vec<ZwpTabletPadRingV2>,
+    pub(super) pad_strip_proxies: Vec<ZwpTabletPadStripV2>,
+    pub(super) pad_dial_proxies: Vec<ZwpTabletPadDialV2>,
+    pub(super) tablet_events: Vec<WireTabletEvent>,
     pub(super) single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     pub(super) viewporter: Option<WpViewporter>,
     pub(super) wl_outputs: HashMap<u32, wl_output::WlOutput>,
@@ -457,6 +567,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                     state.alpha_modifier = Some(registry.bind::<WpAlphaModifierV1, _, _>(
                         name,
                         version.min(1),
+                        qh,
+                        (),
+                    ));
+                },
+                "zwp_tablet_manager_v2" => {
+                    state.tablet_manager_global = Some((name, version));
+                    state.tablet_manager = Some(registry.bind::<ZwpTabletManagerV2, _, _>(
+                        name,
+                        version.min(2),
                         qh,
                         (),
                     ));
@@ -1364,6 +1483,460 @@ impl Dispatch<ZwpTextInputV3, Arc<Mutex<Vec<WireTextInputEvent>>>> for WireClien
                     .lock()
                     .unwrap()
                     .push(WireTextInputEvent::Done(serial));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletManagerV2, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpTabletManagerV2,
+        _event: smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTabletSeatV2, ()> for WireClientData {
+    event_created_child!(WireClientData, ZwpTabletSeatV2, [
+        zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE => (ZwpTabletV2, ()),
+        zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE => (ZwpTabletToolV2, ()),
+        zwp_tablet_seat_v2::EVT_PAD_ADDED_OPCODE => (ZwpTabletPadV2, ()),
+    ]);
+
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTabletSeatV2,
+        event: zwp_tablet_seat_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_seat_v2::Event::TabletAdded { id } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::TabletAdded(id.id().protocol_id()));
+                state.tablet_proxies.push(id);
+            },
+            zwp_tablet_seat_v2::Event::ToolAdded { id } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::ToolAdded(id.id().protocol_id()));
+                state.tool_proxies.push(id);
+            },
+            zwp_tablet_seat_v2::Event::PadAdded { id } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadAdded(id.id().protocol_id()));
+                state.pad_proxies.push(id);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletV2, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwpTabletV2,
+        event: zwp_tablet_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_v2::Event::Name { name } => {
+                state.tablet_events.push(WireTabletEvent::TabletName(name));
+            },
+            zwp_tablet_v2::Event::Id { vid, pid } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::TabletId(vid, pid));
+            },
+            zwp_tablet_v2::Event::Path { path } => {
+                state.tablet_events.push(WireTabletEvent::TabletPath(path));
+            },
+            zwp_tablet_v2::Event::Bustype { bustype } => {
+                let raw = match bustype {
+                    WEnum::Value(v) => v as u32,
+                    WEnum::Unknown(u) => u,
+                };
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::TabletBustype(raw));
+            },
+            zwp_tablet_v2::Event::Done => state.tablet_events.push(WireTabletEvent::TabletDone),
+            zwp_tablet_v2::Event::Removed => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::TabletRemoved(proxy.id().protocol_id()));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletToolV2, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwpTabletToolV2,
+        event: zwp_tablet_tool_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_tool_v2::Event::Type { tool_type } => {
+                let raw = match tool_type {
+                    WEnum::Value(v) => v as u32,
+                    WEnum::Unknown(u) => u,
+                };
+                state.tablet_events.push(WireTabletEvent::ToolType(raw));
+            },
+            zwp_tablet_tool_v2::Event::HardwareSerial {
+                hardware_serial_hi,
+                hardware_serial_lo,
+            } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::ToolHardwareSerial(
+                        hardware_serial_hi,
+                        hardware_serial_lo,
+                    ));
+            },
+            zwp_tablet_tool_v2::Event::HardwareIdWacom {
+                hardware_id_hi,
+                hardware_id_lo,
+            } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::ToolHardwareIdWacom(
+                        hardware_id_hi,
+                        hardware_id_lo,
+                    ));
+            },
+            zwp_tablet_tool_v2::Event::Capability { capability } => {
+                let raw = match capability {
+                    WEnum::Value(v) => v as u32,
+                    WEnum::Unknown(u) => u,
+                };
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::ToolCapability(raw));
+            },
+            zwp_tablet_tool_v2::Event::Done => state.tablet_events.push(WireTabletEvent::ToolDone),
+            zwp_tablet_tool_v2::Event::Removed => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::ToolRemoved(proxy.id().protocol_id()));
+            },
+            zwp_tablet_tool_v2::Event::ProximityIn {
+                serial,
+                tablet,
+                surface,
+            } => {
+                state.tablet_events.push(WireTabletEvent::ToolProximityIn {
+                    serial,
+                    tablet_proto_id: tablet.id().protocol_id(),
+                    surface_proto_id: surface.id().protocol_id(),
+                });
+            },
+            zwp_tablet_tool_v2::Event::ProximityOut => {
+                state.tablet_events.push(WireTabletEvent::ToolProximityOut);
+            },
+            zwp_tablet_tool_v2::Event::Down { serial } => {
+                state.tablet_events.push(WireTabletEvent::ToolDown(serial));
+            },
+            zwp_tablet_tool_v2::Event::Up => state.tablet_events.push(WireTabletEvent::ToolUp),
+            zwp_tablet_tool_v2::Event::Motion { x, y } => {
+                state.tablet_events.push(WireTabletEvent::ToolMotion(x, y));
+            },
+            zwp_tablet_tool_v2::Event::Pressure { pressure } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::ToolPressure(pressure));
+            },
+            zwp_tablet_tool_v2::Event::Distance { distance } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::ToolDistance(distance));
+            },
+            zwp_tablet_tool_v2::Event::Tilt { tilt_x, tilt_y } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::ToolTilt(tilt_x, tilt_y));
+            },
+            zwp_tablet_tool_v2::Event::Rotation { degrees } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::ToolRotation(degrees));
+            },
+            zwp_tablet_tool_v2::Event::Slider { position } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::ToolSlider(position));
+            },
+            zwp_tablet_tool_v2::Event::Wheel { degrees, clicks } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::ToolWheel(degrees, clicks));
+            },
+            zwp_tablet_tool_v2::Event::Button {
+                serial,
+                button,
+                state: btn_state,
+            } => {
+                let pressed = matches!(
+                    btn_state,
+                    WEnum::Value(zwp_tablet_tool_v2::ButtonState::Pressed)
+                );
+                state.tablet_events.push(WireTabletEvent::ToolButton {
+                    serial,
+                    button,
+                    pressed,
+                });
+            },
+            zwp_tablet_tool_v2::Event::Frame { time } => {
+                state.tablet_events.push(WireTabletEvent::ToolFrame(time));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletPadV2, ()> for WireClientData {
+    event_created_child!(WireClientData, ZwpTabletPadV2, [
+        zwp_tablet_pad_v2::EVT_GROUP_OPCODE => (ZwpTabletPadGroupV2, ()),
+    ]);
+
+    fn event(
+        state: &mut Self,
+        proxy: &ZwpTabletPadV2,
+        event: zwp_tablet_pad_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_pad_v2::Event::Group { pad_group } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadGroupAdded(pad_group.id().protocol_id()));
+                state.pad_group_proxies.push(pad_group);
+            },
+            zwp_tablet_pad_v2::Event::Path { path } => {
+                state.tablet_events.push(WireTabletEvent::PadPath(path));
+            },
+            zwp_tablet_pad_v2::Event::Buttons { buttons } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadButtons(buttons));
+            },
+            zwp_tablet_pad_v2::Event::Done => state.tablet_events.push(WireTabletEvent::PadDone),
+            zwp_tablet_pad_v2::Event::Removed => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadRemoved(proxy.id().protocol_id()));
+            },
+            zwp_tablet_pad_v2::Event::Enter {
+                serial,
+                tablet,
+                surface,
+            } => {
+                state.tablet_events.push(WireTabletEvent::PadEnter {
+                    serial,
+                    tablet_proto_id: tablet.id().protocol_id(),
+                    surface_proto_id: surface.id().protocol_id(),
+                });
+            },
+            zwp_tablet_pad_v2::Event::Leave { serial, surface } => {
+                state.tablet_events.push(WireTabletEvent::PadLeave {
+                    serial,
+                    surface_proto_id: surface.id().protocol_id(),
+                });
+            },
+            zwp_tablet_pad_v2::Event::Button {
+                time,
+                button,
+                state: btn_state,
+            } => {
+                let pressed = matches!(
+                    btn_state,
+                    WEnum::Value(zwp_tablet_pad_v2::ButtonState::Pressed)
+                );
+                state.tablet_events.push(WireTabletEvent::PadButton {
+                    time,
+                    button,
+                    pressed,
+                });
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletPadGroupV2, ()> for WireClientData {
+    event_created_child!(WireClientData, ZwpTabletPadGroupV2, [
+        zwp_tablet_pad_group_v2::EVT_RING_OPCODE => (ZwpTabletPadRingV2, ()),
+        zwp_tablet_pad_group_v2::EVT_STRIP_OPCODE => (ZwpTabletPadStripV2, ()),
+        zwp_tablet_pad_group_v2::EVT_DIAL_OPCODE => (ZwpTabletPadDialV2, ()),
+    ]);
+
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTabletPadGroupV2,
+        event: zwp_tablet_pad_group_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_pad_group_v2::Event::Buttons { buttons } => {
+                let decoded: Vec<u32> = buttons
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes)
+                    .collect();
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadGroupButtons(decoded));
+            },
+            zwp_tablet_pad_group_v2::Event::Ring { ring } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadRingAdded(ring.id().protocol_id()));
+                state.pad_ring_proxies.push(ring);
+            },
+            zwp_tablet_pad_group_v2::Event::Strip { strip } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadStripAdded(strip.id().protocol_id()));
+                state.pad_strip_proxies.push(strip);
+            },
+            zwp_tablet_pad_group_v2::Event::Dial { dial } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadDialAdded(dial.id().protocol_id()));
+                state.pad_dial_proxies.push(dial);
+            },
+            zwp_tablet_pad_group_v2::Event::Modes { modes } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadGroupModes(modes));
+            },
+            zwp_tablet_pad_group_v2::Event::Done => {
+                state.tablet_events.push(WireTabletEvent::PadGroupDone);
+            },
+            zwp_tablet_pad_group_v2::Event::ModeSwitch { time, serial, mode } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadGroupModeSwitch { time, serial, mode });
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletPadRingV2, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTabletPadRingV2,
+        event: zwp_tablet_pad_ring_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_pad_ring_v2::Event::Source { source } => {
+                let raw = match source {
+                    WEnum::Value(v) => v as u32,
+                    WEnum::Unknown(u) => u,
+                };
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadRingSource(raw));
+            },
+            zwp_tablet_pad_ring_v2::Event::Angle { degrees } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadRingAngle(degrees));
+            },
+            zwp_tablet_pad_ring_v2::Event::Stop => {
+                state.tablet_events.push(WireTabletEvent::PadRingStop);
+            },
+            zwp_tablet_pad_ring_v2::Event::Frame { time } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadRingFrame(time));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletPadStripV2, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTabletPadStripV2,
+        event: zwp_tablet_pad_strip_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_pad_strip_v2::Event::Source { source } => {
+                let raw = match source {
+                    WEnum::Value(v) => v as u32,
+                    WEnum::Unknown(u) => u,
+                };
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadStripSource(raw));
+            },
+            zwp_tablet_pad_strip_v2::Event::Position { position } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadStripPosition(position));
+            },
+            zwp_tablet_pad_strip_v2::Event::Stop => {
+                state.tablet_events.push(WireTabletEvent::PadStripStop);
+            },
+            zwp_tablet_pad_strip_v2::Event::Frame { time } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadStripFrame(time));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletPadDialV2, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTabletPadDialV2,
+        event: zwp_tablet_pad_dial_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_pad_dial_v2::Event::Delta { value120 } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadDialDelta(value120));
+            },
+            zwp_tablet_pad_dial_v2::Event::Frame { time } => {
+                state
+                    .tablet_events
+                    .push(WireTabletEvent::PadDialFrame(time));
             },
             _ => {},
         }

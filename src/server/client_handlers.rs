@@ -1260,6 +1260,7 @@ impl WprsServerState {
         self.deactivate_all_pointer_constraints();
         self.deactivate_all_keyboard_shortcuts_inhibitors();
         self.on_idle_notify_disconnected();
+        self.on_tablet_disconnected();
         self.clear_text_input_focus();
         let Some(mut session) = self.session.take() else {
             return;
@@ -2860,6 +2861,7 @@ impl WprsServerState {
         if locked {
             self.cancel_active_pointer_gesture();
             self.cancel_all_touches();
+            self.on_tablet_session_locked();
             self.session_mut().drop_all_video_encoders();
             if let Some(in_flight) = &mut self.encode_in_flight {
                 in_flight.discard_video_encoder = true;
@@ -2974,6 +2976,7 @@ impl WprsServerState {
                 self.handle_pointer_constraint(event)
             },
             RecvType::Object(Event::Touch(event)) => self.handle_touch_event(event),
+            RecvType::Object(Event::Tablet(event)) => self.handle_tablet_event(event),
             RecvType::Object(Event::TextInput(event)) => self.handle_text_input(event),
             RecvType::Object(Event::IdleNotify(event)) => self.handle_idle_notify(event),
             RecvType::Object(Event::KeyboardShortcutsInhibit(event)) => {

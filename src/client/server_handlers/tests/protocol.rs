@@ -5889,3 +5889,649 @@ fn test_wprsc_ext_idle_notify_missing_global_dynamic_churn_and_multi_seat_aggreg
     assert_eq!(h.drain_events(), vec![Event::IdleNotify(key.event(false))]);
     assert_eq!(h.client.active_idle_notification_count(), 0);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_zwp_tablet_v2_descriptor_buffering_filtering_lock_cursor_and_feedback_wire() {
+    use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_ring_v2 as server_ring;
+    use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_strip_v2 as server_strip;
+    use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_v2 as server_pad;
+    use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_tool_v2 as server_tool;
+    use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_v2 as server_tablet;
+    use smithay::reexports::wayland_server::Resource;
+
+    use super::HostTabletLifecycleReq;
+    use crate::serialization::geometry::Point;
+    use crate::serialization::tablet::TabletBusType;
+    use crate::serialization::tablet::TabletButtonState;
+    use crate::serialization::tablet::TabletCursorSurface;
+    use crate::serialization::tablet::TabletDescriptor;
+    use crate::serialization::tablet::TabletEvent;
+    use crate::serialization::tablet::TabletFeedbackTarget;
+    use crate::serialization::tablet::TabletPadDescriptor;
+    use crate::serialization::tablet::TabletPadGroupDescriptor;
+    use crate::serialization::tablet::TabletPadSource;
+    use crate::serialization::tablet::TabletRequest;
+    use crate::serialization::tablet::TabletToolCapability;
+    use crate::serialization::tablet::TabletToolDescriptor;
+    use crate::serialization::tablet::TabletToolType;
+    use crate::serialization::wayland::ClientSurface;
+
+    let mut h = ClientDndHarness::new_with_tablet(Some(2));
+    assert_eq!(
+        h.client
+            .globals
+            .tablet_manager
+            .as_ref()
+            .map(crate::client::tablet::HostTabletManager::version),
+        Some(2)
+    );
+    assert_eq!(h.client.tablet.active_seat_count(), 1);
+    assert_eq!(h.host.tablet_seats.len(), 1);
+
+    // 1. Descriptor buffering until `done()`: nothing emitted before `done()`.
+    let tablet = h.create_host_tablet(0);
+    tablet.name("Intuos Pro".to_string());
+    tablet.id(0x056a, 0x0357);
+    tablet.path("/dev/input/event10".to_string());
+    tablet.bustype(server_tablet::Bustype::Usb);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+    tablet.done();
+    h.sync();
+    let evs = h.drain_events();
+    let tablet_id = match &evs[..] {
+        [Event::Tablet(TabletEvent::TabletAdded { id, descriptor })] => {
+            assert_eq!(
+                descriptor,
+                &TabletDescriptor {
+                    name: Some("Intuos Pro".to_string()),
+                    vid_pid: Some((0x056a, 0x0357)),
+                    paths: vec!["/dev/input/event10".to_string()],
+                    bustype: Some(TabletBusType::Usb),
+                }
+            );
+            *id
+        },
+        other => panic!("Expected single TabletAdded event, got {other:?}"),
+    };
+
+    let tool = h.create_host_tablet_tool(0);
+    tool._type(server_tool::Type::Pen);
+    tool.hardware_serial(0x1111, 0x2222);
+    tool.hardware_id_wacom(0, 0x802);
+    tool.capability(server_tool::Capability::Pressure);
+    tool.capability(server_tool::Capability::Tilt);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+    tool.done();
+    h.sync();
+    let evs = h.drain_events();
+    let tool_id = match &evs[..] {
+        [Event::Tablet(TabletEvent::ToolAdded { id, descriptor })] => {
+            assert_eq!(
+                descriptor,
+                &TabletToolDescriptor {
+                    tool_type: Some(TabletToolType::Pen),
+                    hardware_serial: Some((0x1111u64 << 32) | 0x2222),
+                    hardware_id_wacom: Some(0x802),
+                    capabilities: vec![TabletToolCapability::Pressure, TabletToolCapability::Tilt,],
+                }
+            );
+            *id
+        },
+        other => panic!("Expected single ToolAdded event, got {other:?}"),
+    };
+
+    // Pad: send `pad.done()` BEFORE `group.done()` to verify both-done gating!
+    let (pad, group, ring, strip, dial) = h.create_host_tablet_pad(0, true);
+    let dial = dial.expect("v2 tablet seat must create dial");
+    let mut btn_bytes = Vec::new();
+    btn_bytes.extend_from_slice(&0u32.to_ne_bytes());
+    btn_bytes.extend_from_slice(&1u32.to_ne_bytes());
+    group.buttons(btn_bytes);
+    group.modes(2);
+    pad.path("/dev/input/event11".to_string());
+    pad.buttons(4);
+    pad.done();
+    h.sync();
+    assert!(h.drain_events().is_empty());
+    group.done();
+    h.sync();
+    let evs = h.drain_events();
+    let pad_id = match &evs[..] {
+        [Event::Tablet(TabletEvent::PadAdded { id, descriptor })] => {
+            assert_eq!(
+                descriptor,
+                &TabletPadDescriptor {
+                    paths: vec!["/dev/input/event11".to_string()],
+                    buttons: Some(4),
+                    groups: vec![TabletPadGroupDescriptor {
+                        buttons: vec![0, 1],
+                        rings: 1,
+                        strips: 1,
+                        dials: 1,
+                        modes: Some(2),
+                    }],
+                }
+            );
+            *id
+        },
+        other => panic!("Expected single PadAdded event, got {other:?}"),
+    };
+
+    // 2. Non-remote surface filtering: create a host wl_surface NOT in
+    //    `object_bimap` (like an internal cursor/host surface) and send full
+    //    stylus + pad sequences -> ZERO wire events (no empty frames!).
+    let _unmapped_local = h
+        .client
+        .globals
+        .compositor_state
+        .create_surface(&h.client.qh);
+    h.sync();
+    let unmapped_host = h.host.surfaces.last().unwrap().clone();
+    tool.proximity_in(10, &tablet, &unmapped_host);
+    tool.motion(50.0, 60.0);
+    tool.down(11);
+    tool.pressure(30000);
+    tool.frame(100);
+    tool.up();
+    tool.proximity_out();
+    tool.frame(101);
+    pad.enter(12, &tablet, &unmapped_host);
+    ring.source(server_ring::Source::Finger);
+    ring.angle(45.0);
+    ring.frame(102);
+    pad.leave(13, &unmapped_host);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    // 3. Remote surface forwarding + last_implicit_grab_serial on down/button.
+    let remote_surf = h.create_remote_surface(1, 500);
+    tool.proximity_in(20, &tablet, &remote_surf);
+    tool.motion(12.5, 34.25);
+    tool.down(21);
+    tool.pressure(40000);
+    tool.button(22, 0x14b, server_tool::ButtonState::Pressed);
+    tool.frame(200);
+    pad.enter(30, &tablet, &remote_surf);
+    group.mode_switch(201, 31, 1);
+    pad.button(202, 0, server_pad::ButtonState::Pressed);
+    ring.source(server_ring::Source::Finger);
+    ring.angle(90.0);
+    ring.frame(203);
+    strip.source(server_strip::Source::Finger);
+    strip.position(12345);
+    strip.frame(204);
+    dial.delta(120);
+    dial.frame(205);
+    h.sync();
+    assert_eq!(h.client.input.last_implicit_grab_serial, Some(22));
+    let evs = h.drain_events();
+    assert_eq!(
+        evs,
+        vec![
+            Event::Tablet(TabletEvent::ToolProximityIn {
+                tool: tool_id,
+                tablet: tablet_id,
+                surface_id: WlSurfaceId(500),
+                serial: 20,
+            }),
+            Event::Tablet(TabletEvent::ToolMotion {
+                tool: tool_id,
+                position: Point { x: 12.5, y: 34.25 },
+            }),
+            Event::Tablet(TabletEvent::ToolDown {
+                tool: tool_id,
+                serial: 21,
+            }),
+            Event::Tablet(TabletEvent::ToolPressure {
+                tool: tool_id,
+                pressure: 40000,
+            }),
+            Event::Tablet(TabletEvent::ToolButton {
+                tool: tool_id,
+                serial: Some(22),
+                button: 0x14b,
+                state: TabletButtonState::Pressed,
+            }),
+            Event::Tablet(TabletEvent::ToolFrame {
+                tool: tool_id,
+                time: 200,
+            }),
+            Event::Tablet(TabletEvent::PadEnter {
+                pad: pad_id,
+                tablet: tablet_id,
+                surface_id: WlSurfaceId(500),
+                serial: 30,
+            }),
+            Event::Tablet(TabletEvent::PadGroupModeSwitch {
+                pad: pad_id,
+                group: 0,
+                time: 201,
+                serial: 31,
+                mode: 1,
+            }),
+            Event::Tablet(TabletEvent::PadButton {
+                pad: pad_id,
+                time: 202,
+                button: 0,
+                state: TabletButtonState::Pressed,
+            }),
+            Event::Tablet(TabletEvent::PadRingSource {
+                pad: pad_id,
+                group: 0,
+                ring: 0,
+                source: TabletPadSource::Finger,
+            }),
+            Event::Tablet(TabletEvent::PadRingAngle {
+                pad: pad_id,
+                group: 0,
+                ring: 0,
+                degrees: 90.0,
+            }),
+            Event::Tablet(TabletEvent::PadRingFrame {
+                pad: pad_id,
+                group: 0,
+                ring: 0,
+                time: 203,
+            }),
+            Event::Tablet(TabletEvent::PadStripSource {
+                pad: pad_id,
+                group: 0,
+                strip: 0,
+                source: TabletPadSource::Finger,
+            }),
+            Event::Tablet(TabletEvent::PadStripPosition {
+                pad: pad_id,
+                group: 0,
+                strip: 0,
+                position: 12345,
+            }),
+            Event::Tablet(TabletEvent::PadStripFrame {
+                pad: pad_id,
+                group: 0,
+                strip: 0,
+                time: 204,
+            }),
+            Event::Tablet(TabletEvent::PadDialDelta {
+                pad: pad_id,
+                group: 0,
+                dial: 0,
+                value120: 120,
+            }),
+            Event::Tablet(TabletEvent::PadDialFrame {
+                pad: pad_id,
+                group: 0,
+                dial: 0,
+                time: 205,
+            }),
+        ]
+    );
+
+    // 4. Forward SetCursor (surface + hide) and SetFeedback (button/ring/strip/dial)
+    //    and reject interior NUL bytes without panicking.
+    let cursor_host = h.create_remote_surface(1, 501);
+    h.host.tablet_lifecycle.clear();
+    h.client.handle_request(RecvType::Object(Request::Tablet(
+        TabletRequest::SetCursor {
+            tool: tool_id,
+            serial: 20,
+            cursor: Some(TabletCursorSurface {
+                surface: ClientSurface {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(501),
+                },
+                hotspot: Point { x: 4, y: 7 },
+            }),
+        },
+    )));
+    h.client.handle_request(RecvType::Object(Request::Tablet(
+        TabletRequest::SetCursor {
+            tool: tool_id,
+            serial: 20,
+            cursor: None,
+        },
+    )));
+    h.client.handle_request(RecvType::Object(Request::Tablet(
+        TabletRequest::SetFeedback {
+            pad: pad_id,
+            target: TabletFeedbackTarget::Button { button: 0 },
+            description: "Undo".to_string(),
+            serial: 31,
+        },
+    )));
+    h.client.handle_request(RecvType::Object(Request::Tablet(
+        TabletRequest::SetFeedback {
+            pad: pad_id,
+            target: TabletFeedbackTarget::Button { button: 0 },
+            description: "bad\0nul".to_string(),
+            serial: 31,
+        },
+    )));
+    h.client.handle_request(RecvType::Object(Request::Tablet(
+        TabletRequest::SetFeedback {
+            pad: pad_id,
+            target: TabletFeedbackTarget::Ring { group: 0, ring: 0 },
+            description: "Zoom".to_string(),
+            serial: 31,
+        },
+    )));
+    h.client.handle_request(RecvType::Object(Request::Tablet(
+        TabletRequest::SetFeedback {
+            pad: pad_id,
+            target: TabletFeedbackTarget::Strip { group: 0, strip: 0 },
+            description: "Opacity".to_string(),
+            serial: 31,
+        },
+    )));
+    h.client.handle_request(RecvType::Object(Request::Tablet(
+        TabletRequest::SetFeedback {
+            pad: pad_id,
+            target: TabletFeedbackTarget::Dial { group: 0, dial: 0 },
+            description: "Rotate".to_string(),
+            serial: 31,
+        },
+    )));
+    h.sync();
+    assert_eq!(
+        h.host.tablet_lifecycle,
+        vec![
+            HostTabletLifecycleReq::ToolSetCursor {
+                serial: 20,
+                surface_id: Some(cursor_host.id().protocol_id()),
+                hotspot_x: 4,
+                hotspot_y: 7,
+            },
+            HostTabletLifecycleReq::ToolSetCursor {
+                serial: 20,
+                surface_id: None,
+                hotspot_x: 0,
+                hotspot_y: 0,
+            },
+            HostTabletLifecycleReq::PadSetFeedback {
+                button: 0,
+                description: "Undo".to_string(),
+                serial: 31,
+            },
+            HostTabletLifecycleReq::RingSetFeedback {
+                description: "Zoom".to_string(),
+                serial: 31,
+            },
+            HostTabletLifecycleReq::StripSetFeedback {
+                description: "Opacity".to_string(),
+                serial: 31,
+            },
+            HostTabletLifecycleReq::DialSetFeedback {
+                description: "Rotate".to_string(),
+                serial: 31,
+            },
+        ]
+    );
+
+    // 5. SessionLocked(true) cleanly tears down active stylus + pad focus while
+    //    keeping devices alive, and suppresses live input until unlock.
+    h.client.set_session_locked(true);
+    let lock_evs = h.drain_events();
+    assert_eq!(lock_evs[0], Event::SessionLocked(true));
+    assert!(lock_evs.contains(&Event::Tablet(TabletEvent::ToolUp { tool: tool_id })));
+    assert!(
+        lock_evs.contains(&Event::Tablet(TabletEvent::ToolProximityOut {
+            tool: tool_id,
+        }))
+    );
+    assert!(lock_evs.contains(&Event::Tablet(TabletEvent::PadRingStop {
+        pad: pad_id,
+        group: 0,
+        ring: 0,
+    })));
+    assert!(lock_evs.contains(&Event::Tablet(TabletEvent::PadStripStop {
+        pad: pad_id,
+        group: 0,
+        strip: 0,
+    })));
+    assert!(lock_evs.contains(&Event::Tablet(TabletEvent::PadLeave {
+        pad: pad_id,
+        serial: None,
+    })));
+    // Suppressed input while locked emits nothing.
+    tool.proximity_in(40, &tablet, &remote_surf);
+    tool.frame(300);
+    h.sync();
+    assert!(h.drain_events().is_empty());
+
+    h.client.set_session_locked(false);
+    let _ = h.drain_events();
+
+    // 6. Host `pad.removed()` destroys ring/strip/dial -> group -> pad strictly
+    //    in child-before-parent order and emits `PadRemoved`.
+    h.host.tablet_lifecycle.clear();
+    pad.removed();
+    h.sync();
+    assert_eq!(
+        h.drain_events(),
+        vec![Event::Tablet(TabletEvent::PadRemoved(pad_id))]
+    );
+    let ring_d = h
+        .host
+        .tablet_lifecycle
+        .iter()
+        .position(|r| *r == HostTabletLifecycleReq::RingDestroy)
+        .expect("ring.destroy expected");
+    let strip_d = h
+        .host
+        .tablet_lifecycle
+        .iter()
+        .position(|r| *r == HostTabletLifecycleReq::StripDestroy)
+        .expect("strip.destroy expected");
+    let dial_d = h
+        .host
+        .tablet_lifecycle
+        .iter()
+        .position(|r| *r == HostTabletLifecycleReq::DialDestroy)
+        .expect("dial.destroy expected");
+    let group_d = h
+        .host
+        .tablet_lifecycle
+        .iter()
+        .position(|r| *r == HostTabletLifecycleReq::GroupDestroy)
+        .expect("group.destroy expected");
+    let pad_d = h
+        .host
+        .tablet_lifecycle
+        .iter()
+        .position(|r| *r == HostTabletLifecycleReq::PadDestroy)
+        .expect("pad.destroy expected");
+    assert!(ring_d < group_d && strip_d < group_d && dial_d < group_d);
+    assert!(group_d < pad_d);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_zwp_tablet_v2_missing_global_dynamic_churn_and_raii_drop_ordering_wire() {
+    use super::HostTabletLifecycleReq;
+    use crate::serialization::tablet::TabletEvent;
+    use crate::serialization::tablet::TabletFeedbackTarget;
+    use crate::serialization::tablet::TabletPadId;
+    use crate::serialization::tablet::TabletRequest;
+    use crate::serialization::tablet::TabletToolId;
+
+    // 1. Missing host global is a graceful no-op.
+    let mut h = ClientDndHarness::new_with_tablet(None);
+    assert!(h.client.globals.tablet_manager.is_none());
+    assert_eq!(h.client.tablet.active_seat_count(), 0);
+    h.client.handle_request(RecvType::Object(Request::Tablet(
+        TabletRequest::SetCursor {
+            tool: TabletToolId(1),
+            serial: 1,
+            cursor: None,
+        },
+    )));
+    h.client.handle_request(RecvType::Object(Request::Tablet(
+        TabletRequest::SetFeedback {
+            pad: TabletPadId(1),
+            target: TabletFeedbackTarget::Button { button: 0 },
+            description: "noop".to_string(),
+            serial: 1,
+        },
+    )));
+    h.sync();
+    assert!(h.host.tablet_lifecycle.is_empty());
+
+    // 2. Dynamic global publish attaches a tablet seat to existing host seat.
+    h.publish_tablet_global(2);
+    assert_eq!(h.client.tablet.active_seat_count(), 1);
+    assert_eq!(h.host.tablet_seats.len(), 1);
+
+    let t1 = h.create_host_tablet(0);
+    t1.done();
+    let tool1 = h.create_host_tablet_tool(0);
+    tool1.done();
+    let (pad1, group1, _ring1, _strip1, _dial1) = h.create_host_tablet_pad(0, true);
+    group1.done();
+    pad1.done();
+    h.sync();
+    let _ = h.drain_events();
+
+    // 3. Dynamic global removal emits PadRemoved -> ToolRemoved -> TabletRemoved
+    //    and destroys ring/strip/dial -> group -> pad, tool, tablet -> tablet_seat
+    //    strictly BEFORE zwp_tablet_manager_v2.destroy().
+    h.host.tablet_lifecycle.clear();
+    h.remove_tablet_global();
+    assert_eq!(h.client.tablet.active_seat_count(), 0);
+    let evs = h.drain_events();
+    assert_eq!(evs.len(), 3);
+    assert!(matches!(evs[0], Event::Tablet(TabletEvent::PadRemoved(_))));
+    assert!(matches!(evs[1], Event::Tablet(TabletEvent::ToolRemoved(_))));
+    assert!(matches!(
+        evs[2],
+        Event::Tablet(TabletEvent::TabletRemoved(_))
+    ));
+    let pos = |req: &HostTabletLifecycleReq| {
+        h.host
+            .tablet_lifecycle
+            .iter()
+            .position(|r| r == req)
+            .unwrap_or_else(|| panic!("Missing {req:?} in {:?}", h.host.tablet_lifecycle))
+    };
+    let ring_d = pos(&HostTabletLifecycleReq::RingDestroy);
+    let strip_d = pos(&HostTabletLifecycleReq::StripDestroy);
+    let dial_d = pos(&HostTabletLifecycleReq::DialDestroy);
+    let group_d = pos(&HostTabletLifecycleReq::GroupDestroy);
+    let pad_d = pos(&HostTabletLifecycleReq::PadDestroy);
+    let tool_d = pos(&HostTabletLifecycleReq::ToolDestroy);
+    let tablet_d = pos(&HostTabletLifecycleReq::TabletDestroy);
+    let tseat_d = pos(&HostTabletLifecycleReq::TabletSeatDestroy);
+    let mgr_d = pos(&HostTabletLifecycleReq::ManagerDestroy);
+    assert!(ring_d < group_d && strip_d < group_d && dial_d < group_d);
+    assert!(group_d < pad_d);
+    assert!(pad_d < tseat_d && tool_d < tseat_d && tablet_d < tseat_d);
+    assert!(tseat_d < mgr_d);
+
+    // 4. Re-publish global + add extra seat; removing the extra seat destroys
+    //    its tablet children -> tablet_seat strictly BEFORE wl_seat.release().
+    h.host.tablet_seats.clear();
+    h.publish_tablet_global(2);
+    let (extra_seat_global, extra_seat_id) = h.publish_extra_seat_global(7);
+    assert_eq!(h.client.tablet.active_seat_count(), 2);
+    let extra_idx = h
+        .host
+        .tablet_seats
+        .iter()
+        .position(|(sid, _)| *sid == extra_seat_id)
+        .expect("extra seat must get a tablet_seat");
+    let t2 = h.create_host_tablet(extra_idx);
+    t2.done();
+    let (pad2, group2, _r2, _s2, _d2) = h.create_host_tablet_pad(extra_idx, true);
+    group2.done();
+    pad2.done();
+    h.sync();
+    let _ = h.drain_events();
+
+    h.host.tablet_lifecycle.clear();
+    h.remove_extra_seat_global(extra_seat_global);
+    assert_eq!(h.client.tablet.active_seat_count(), 1);
+    let evs = h.drain_events();
+    assert_eq!(evs.len(), 2);
+    assert!(matches!(evs[0], Event::Tablet(TabletEvent::PadRemoved(_))));
+    assert!(matches!(
+        evs[1],
+        Event::Tablet(TabletEvent::TabletRemoved(_))
+    ));
+    let pad_d = h
+        .host
+        .tablet_lifecycle
+        .iter()
+        .position(|r| *r == HostTabletLifecycleReq::PadDestroy)
+        .unwrap();
+    let tablet_d = h
+        .host
+        .tablet_lifecycle
+        .iter()
+        .position(|r| *r == HostTabletLifecycleReq::TabletDestroy)
+        .unwrap();
+    let tseat_d = h
+        .host
+        .tablet_lifecycle
+        .iter()
+        .position(|r| *r == HostTabletLifecycleReq::TabletSeatDestroy)
+        .unwrap();
+    let seat_rel = h
+        .host
+        .tablet_lifecycle
+        .iter()
+        .position(|r| *r == HostTabletLifecycleReq::SeatRelease(extra_seat_id))
+        .unwrap();
+    assert!(pad_d < tseat_d && tablet_d < tseat_d && tseat_d < seat_rel);
+
+    // 5. `WprsClientState::drop` destroys all remaining tablet children ->
+    //    tablet_seat strictly BEFORE `wl_seat.release()` AND BEFORE
+    //    `zwp_tablet_manager_v2.destroy()`.
+    let seat0_idx = h
+        .host
+        .tablet_seats
+        .iter()
+        .position(|(sid, _)| *sid != extra_seat_id)
+        .unwrap();
+    let seat0_id = h.host.tablet_seats[seat0_idx].0;
+    let t3 = h.create_host_tablet(seat0_idx);
+    t3.done();
+    let tool3 = h.create_host_tablet_tool(seat0_idx);
+    tool3.done();
+    let (pad3, group3, _r3, _s3, _d3) = h.create_host_tablet_pad(seat0_idx, true);
+    group3.done();
+    pad3.done();
+    h.sync();
+    h.host.tablet_lifecycle.clear();
+
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+
+    let pos_drop = |req: &HostTabletLifecycleReq| {
+        host.tablet_lifecycle
+            .iter()
+            .position(|r| r == req)
+            .unwrap_or_else(|| panic!("Missing {req:?} on drop in {:?}", host.tablet_lifecycle))
+    };
+    let ring_d = pos_drop(&HostTabletLifecycleReq::RingDestroy);
+    let group_d = pos_drop(&HostTabletLifecycleReq::GroupDestroy);
+    let pad_d = pos_drop(&HostTabletLifecycleReq::PadDestroy);
+    let tool_d = pos_drop(&HostTabletLifecycleReq::ToolDestroy);
+    let tablet_d = pos_drop(&HostTabletLifecycleReq::TabletDestroy);
+    let tseat_d = pos_drop(&HostTabletLifecycleReq::TabletSeatDestroy);
+    let seat_rel = pos_drop(&HostTabletLifecycleReq::SeatRelease(seat0_id));
+    let mgr_d = pos_drop(&HostTabletLifecycleReq::ManagerDestroy);
+    assert!(ring_d < group_d && group_d < pad_d);
+    assert!(pad_d < tseat_d && tool_d < tseat_d && tablet_d < tseat_d);
+    assert!(tseat_d < seat_rel);
+    assert!(tseat_d < mgr_d);
+}

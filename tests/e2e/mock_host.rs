@@ -94,6 +94,24 @@ use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zw
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1;
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1::ZwpRelativePointerV1;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_manager_v2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_manager_v2::ZwpTabletManagerV2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_dial_v2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_dial_v2::ZwpTabletPadDialV2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_group_v2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_group_v2::ZwpTabletPadGroupV2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_ring_v2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_ring_v2::ZwpTabletPadRingV2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_strip_v2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_strip_v2::ZwpTabletPadStripV2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_v2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_pad_v2::ZwpTabletPadV2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_seat_v2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_seat_v2::ZwpTabletSeatV2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_tool_v2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_tool_v2::ZwpTabletToolV2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_v2;
+use smithay::reexports::wayland_protocols::wp::tablet::zv2::server::zwp_tablet_v2::ZwpTabletV2;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3;
@@ -601,6 +619,39 @@ struct MockHostTextInputData {
     pending_cursor_rectangle: Option<WireRectangle<i32>>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostTabletFeedbackRecord {
+    Button {
+        button: u32,
+        description: String,
+        serial: u32,
+    },
+    Ring {
+        description: String,
+        serial: u32,
+    },
+    Strip {
+        description: String,
+        serial: u32,
+    },
+    Dial {
+        description: String,
+        serial: u32,
+    },
+}
+
+pub struct MockHostPadGroup {
+    pub group: ZwpTabletPadGroupV2,
+    pub rings: Vec<ZwpTabletPadRingV2>,
+    pub strips: Vec<ZwpTabletPadStripV2>,
+    pub dials: Vec<ZwpTabletPadDialV2>,
+}
+
+pub struct MockHostPad {
+    pub pad: ZwpTabletPadV2,
+    pub groups: Vec<MockHostPadGroup>,
+}
+
 /// Inner state driven by Smithay's `Display<MockHostState>`.
 pub struct MockHostState {
     dh: DisplayHandle,
@@ -632,6 +683,7 @@ pub struct MockHostState {
     text_input_global: Option<GlobalId>,
     idle_inhibit_global: Option<GlobalId>,
     idle_notify_global: Option<GlobalId>,
+    tablet_manager_global: Option<GlobalId>,
     keyboard_shortcuts_inhibit_global: Option<GlobalId>,
     system_bell_global: Option<GlobalId>,
     initial_fractional_scale: Option<f64>,
@@ -709,6 +761,19 @@ pub struct MockHostState {
     pub toplevel_tag_sets: Vec<(ObjectId, String)>,
     pub toplevel_description_sets: Vec<(ObjectId, String)>,
     pub toplevel_tag_manager_destroyed: usize,
+    tablet_managers: Vec<ZwpTabletManagerV2>,
+    tablet_seats: Vec<ZwpTabletSeatV2>,
+    pub tablet_cursor_requests: Vec<(u32, Option<ObjectId>, i32, i32)>,
+    pub tablet_feedback_requests: Vec<HostTabletFeedbackRecord>,
+    pub tablet_manager_destroyed: usize,
+    pub tablet_seat_destroyed: usize,
+    pub tablet_destroyed: usize,
+    pub tablet_tool_destroyed: usize,
+    pub tablet_pad_destroyed: usize,
+    pub tablet_pad_group_destroyed: usize,
+    pub tablet_pad_ring_destroyed: usize,
+    pub tablet_pad_strip_destroyed: usize,
+    pub tablet_pad_dial_destroyed: usize,
     pub last_pointer_button_serial: Option<u32>,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
@@ -2648,6 +2713,247 @@ impl Dispatch<XdgToplevelTagManagerV1, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ZwpTabletManagerV2, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwpTabletManagerV2>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        state.tablet_managers.push(mgr);
+    }
+}
+
+impl Dispatch<ZwpTabletManagerV2, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpTabletManagerV2,
+        request: zwp_tablet_manager_v2::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_tablet_manager_v2::Request::GetTabletSeat { tablet_seat, .. } => {
+                let seat = data_init.init(tablet_seat, ());
+                state.tablet_seats.push(seat);
+            },
+            zwp_tablet_manager_v2::Request::Destroy => {
+                state.tablet_manager_destroyed += 1;
+                state.tablet_managers.retain(|mgr| mgr != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletSeatV2, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpTabletSeatV2,
+        request: zwp_tablet_seat_v2::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zwp_tablet_seat_v2::Request::Destroy = request {
+            state.tablet_seat_destroyed += 1;
+            state.tablet_seats.retain(|seat| seat != resource);
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletV2, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpTabletV2,
+        request: zwp_tablet_v2::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zwp_tablet_v2::Request::Destroy = request {
+            state.tablet_destroyed += 1;
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletToolV2, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpTabletToolV2,
+        request: zwp_tablet_tool_v2::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_tablet_tool_v2::Request::SetCursor {
+                serial,
+                surface,
+                hotspot_x,
+                hotspot_y,
+            } => {
+                state.tablet_cursor_requests.push((
+                    serial,
+                    surface.map(|s| s.id()),
+                    hotspot_x,
+                    hotspot_y,
+                ));
+            },
+            zwp_tablet_tool_v2::Request::Destroy => {
+                state.tablet_tool_destroyed += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletPadV2, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpTabletPadV2,
+        request: zwp_tablet_pad_v2::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_tablet_pad_v2::Request::SetFeedback {
+                button,
+                description,
+                serial,
+            } => {
+                state
+                    .tablet_feedback_requests
+                    .push(HostTabletFeedbackRecord::Button {
+                        button,
+                        description,
+                        serial,
+                    });
+            },
+            zwp_tablet_pad_v2::Request::Destroy => {
+                state.tablet_pad_destroyed += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletPadGroupV2, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpTabletPadGroupV2,
+        request: zwp_tablet_pad_group_v2::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zwp_tablet_pad_group_v2::Request::Destroy = request {
+            state.tablet_pad_group_destroyed += 1;
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletPadRingV2, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpTabletPadRingV2,
+        request: zwp_tablet_pad_ring_v2::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_tablet_pad_ring_v2::Request::SetFeedback {
+                description,
+                serial,
+            } => {
+                state
+                    .tablet_feedback_requests
+                    .push(HostTabletFeedbackRecord::Ring {
+                        description,
+                        serial,
+                    });
+            },
+            zwp_tablet_pad_ring_v2::Request::Destroy => {
+                state.tablet_pad_ring_destroyed += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletPadStripV2, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpTabletPadStripV2,
+        request: zwp_tablet_pad_strip_v2::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_tablet_pad_strip_v2::Request::SetFeedback {
+                description,
+                serial,
+            } => {
+                state
+                    .tablet_feedback_requests
+                    .push(HostTabletFeedbackRecord::Strip {
+                        description,
+                        serial,
+                    });
+            },
+            zwp_tablet_pad_strip_v2::Request::Destroy => {
+                state.tablet_pad_strip_destroyed += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletPadDialV2, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZwpTabletPadDialV2,
+        request: zwp_tablet_pad_dial_v2::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_tablet_pad_dial_v2::Request::SetFeedback {
+                description,
+                serial,
+            } => {
+                state
+                    .tablet_feedback_requests
+                    .push(HostTabletFeedbackRecord::Dial {
+                        description,
+                        serial,
+                    });
+            },
+            zwp_tablet_pad_dial_v2::Request::Destroy => {
+                state.tablet_pad_dial_destroyed += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
 smithay::delegate_dispatch2!(MockHostState);
 
 /// Minimal Smithay mock host compositor driving the host end of `wprsc`.
@@ -2960,6 +3266,21 @@ impl MockHost {
         host
     }
 
+    pub fn with_tablet(version: Option<u32>) -> Self {
+        let mut host = Self::new();
+        if let Some(global) = host.state.tablet_manager_global.take() {
+            host.display.handle().remove_global::<MockHostState>(global);
+        }
+        if let Some(version) = version {
+            host.state.tablet_manager_global = Some(
+                host.display
+                    .handle()
+                    .create_global::<MockHostState, ZwpTabletManagerV2, _>(version, ()),
+            );
+        }
+        host
+    }
+
     pub fn with_data_control(data_control: MockHostDataControl) -> Self {
         Self::with_config(
             true,
@@ -3097,6 +3418,9 @@ impl MockHost {
             idle_notify_global: Some(
                 dh.create_global::<MockHostState, ExtIdleNotifierV1, _>(2, ()),
             ),
+            tablet_manager_global: Some(
+                dh.create_global::<MockHostState, ZwpTabletManagerV2, _>(2, ()),
+            ),
             keyboard_shortcuts_inhibit_global: Some(
                 dh.create_global::<MockHostState, ZwpKeyboardShortcutsInhibitManagerV1, _>(1, ()),
             ),
@@ -3178,6 +3502,19 @@ impl MockHost {
             toplevel_tag_sets: Vec::new(),
             toplevel_description_sets: Vec::new(),
             toplevel_tag_manager_destroyed: 0,
+            tablet_managers: Vec::new(),
+            tablet_seats: Vec::new(),
+            tablet_cursor_requests: Vec::new(),
+            tablet_feedback_requests: Vec::new(),
+            tablet_manager_destroyed: 0,
+            tablet_seat_destroyed: 0,
+            tablet_destroyed: 0,
+            tablet_tool_destroyed: 0,
+            tablet_pad_destroyed: 0,
+            tablet_pad_group_destroyed: 0,
+            tablet_pad_ring_destroyed: 0,
+            tablet_pad_strip_destroyed: 0,
+            tablet_pad_dial_destroyed: 0,
             last_pointer_button_serial: None,
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
@@ -3884,6 +4221,166 @@ impl MockHost {
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn advertises_tablet(&self) -> bool {
+        self.state.tablet_manager_global.is_some()
+    }
+
+    pub fn client_has_bound_tablet(&self, client: &Client) -> bool {
+        if self.state.tablet_manager_global.is_none() {
+            return true;
+        }
+        self.state
+            .tablet_seats
+            .iter()
+            .any(|seat| seat.is_alive() && seat.client().as_ref() == Some(client))
+    }
+
+    pub fn next_serial(&self) -> u32 {
+        SERIAL_COUNTER.next_serial().into()
+    }
+
+    pub fn flush_clients(&mut self) {
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn create_tablet(&mut self) -> ZwpTabletV2 {
+        let seat = self
+            .state
+            .tablet_seats
+            .iter()
+            .find(|s| s.is_alive())
+            .cloned()
+            .expect("Mock host missing live zwp_tablet_seat_v2.");
+        let client = seat
+            .client()
+            .expect("Mock host zwp_tablet_seat_v2 missing client.");
+        let tablet = client
+            .create_resource::<ZwpTabletV2, _, MockHostState>(&self.state.dh, seat.version(), ())
+            .expect("Failed to create mock host zwp_tablet_v2.");
+        seat.tablet_added(&tablet);
+        tablet
+    }
+
+    pub fn create_tablet_tool(&mut self) -> ZwpTabletToolV2 {
+        let seat = self
+            .state
+            .tablet_seats
+            .iter()
+            .find(|s| s.is_alive())
+            .cloned()
+            .expect("Mock host missing live zwp_tablet_seat_v2.");
+        let client = seat
+            .client()
+            .expect("Mock host zwp_tablet_seat_v2 missing client.");
+        let tool = client
+            .create_resource::<ZwpTabletToolV2, _, MockHostState>(
+                &self.state.dh,
+                seat.version(),
+                (),
+            )
+            .expect("Failed to create mock host zwp_tablet_tool_v2.");
+        seat.tool_added(&tool);
+        tool
+    }
+
+    pub fn create_tablet_pad(
+        &mut self,
+        path: &str,
+        buttons: u32,
+        group_specs: &[(Vec<u32>, u32, u32, u32, u32)],
+    ) -> MockHostPad {
+        let seat = self
+            .state
+            .tablet_seats
+            .iter()
+            .find(|s| s.is_alive())
+            .cloned()
+            .expect("Mock host missing live zwp_tablet_seat_v2.");
+        let client = seat
+            .client()
+            .expect("Mock host zwp_tablet_seat_v2 missing client.");
+        let version = seat.version();
+        let pad = client
+            .create_resource::<ZwpTabletPadV2, _, MockHostState>(&self.state.dh, version, ())
+            .expect("Failed to create mock host zwp_tablet_pad_v2.");
+        seat.pad_added(&pad);
+        pad.path(path.to_string());
+        pad.buttons(buttons);
+
+        let mut groups = Vec::with_capacity(group_specs.len());
+        for (group_buttons, ring_count, strip_count, dial_count, modes) in group_specs {
+            let group = client
+                .create_resource::<ZwpTabletPadGroupV2, _, MockHostState>(
+                    &self.state.dh,
+                    version,
+                    (),
+                )
+                .expect("Failed to create mock host zwp_tablet_pad_group_v2.");
+            pad.group(&group);
+            let mut raw_buttons = Vec::with_capacity(group_buttons.len() * 4);
+            for button in group_buttons {
+                raw_buttons.extend_from_slice(&button.to_ne_bytes());
+            }
+            group.buttons(raw_buttons);
+
+            let mut rings = Vec::with_capacity(*ring_count as usize);
+            for _ in 0..*ring_count {
+                let ring = client
+                    .create_resource::<ZwpTabletPadRingV2, _, MockHostState>(
+                        &self.state.dh,
+                        version,
+                        (),
+                    )
+                    .expect("Failed to create mock host zwp_tablet_pad_ring_v2.");
+                group.ring(&ring);
+                rings.push(ring);
+            }
+
+            let mut strips = Vec::with_capacity(*strip_count as usize);
+            for _ in 0..*strip_count {
+                let strip = client
+                    .create_resource::<ZwpTabletPadStripV2, _, MockHostState>(
+                        &self.state.dh,
+                        version,
+                        (),
+                    )
+                    .expect("Failed to create mock host zwp_tablet_pad_strip_v2.");
+                group.strip(&strip);
+                strips.push(strip);
+            }
+
+            let mut dials = Vec::new();
+            if version >= 2 {
+                for _ in 0..*dial_count {
+                    let dial = client
+                        .create_resource::<ZwpTabletPadDialV2, _, MockHostState>(
+                            &self.state.dh,
+                            version,
+                            (),
+                        )
+                        .expect("Failed to create mock host zwp_tablet_pad_dial_v2.");
+                    group.dial(&dial);
+                    dials.push(dial);
+                }
+            }
+
+            group.modes(*modes);
+            group.done();
+            groups.push(MockHostPadGroup {
+                group,
+                rings,
+                strips,
+                dials,
+            });
+        }
+
+        pad.done();
+        self.flush_clients();
+        MockHostPad { pad, groups }
     }
 
     pub fn advertises_keyboard_shortcuts_inhibit(&self) -> bool {
