@@ -75,6 +75,8 @@ use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zw
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1 as ServerPgSwipe;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1 as server_pg_mgr;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1::ZwpPointerGesturesV1 as ServerPgManager;
+use smithay::reexports::wayland_protocols::wp::pointer_warp::v1::server::wp_pointer_warp_v1 as server_pw;
+use smithay::reexports::wayland_protocols::wp::pointer_warp::v1::server::wp_pointer_warp_v1::WpPointerWarpV1 as ServerPointerWarp;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1 as server_primary_mgr;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 as ServerPrimaryManager;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1 as server_primary_device;
@@ -424,6 +426,18 @@ enum HostSystemBellReq {
     Destroy,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq)]
+enum HostPointerWarpReq {
+    Warp {
+        surface_id: u32,
+        pointer_id: u32,
+        x: f64,
+        y: f64,
+        serial: u32,
+    },
+    Destroy,
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostAlphaModifierLifecycleReq {
     GetSurface(u32),
@@ -592,6 +606,8 @@ struct MockHostState {
     ksi_lifecycle: Vec<HostKeyboardShortcutsInhibitLifecycleReq>,
     sb_global: Option<ServerGlobalId>,
     sb_reqs: Vec<HostSystemBellReq>,
+    pw_global: Option<ServerGlobalId>,
+    pw_reqs: Vec<HostPointerWarpReq>,
     am_global: Option<ServerGlobalId>,
     am_proxies: Vec<(u32, ServerAlphaModifierSurface)>,
     am_lifecycle: Vec<HostAlphaModifierLifecycleReq>,
@@ -2305,6 +2321,53 @@ impl ServerDispatch<ServerSystemBell, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerPointerWarp, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerPointerWarp>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerPointerWarp, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        _resource: &ServerPointerWarp,
+        request: server_pw::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_pw::Request::WarpPointer {
+                surface,
+                pointer,
+                x,
+                y,
+                serial,
+            } => {
+                state.pw_reqs.push(HostPointerWarpReq::Warp {
+                    surface_id: surface.id().protocol_id(),
+                    pointer_id: pointer.id().protocol_id(),
+                    x,
+                    y,
+                    serial,
+                });
+            },
+            server_pw::Request::Destroy => {
+                state.pw_reqs.push(HostPointerWarpReq::Destroy);
+            },
+            _ => {},
+        }
+    }
+}
+
 impl GlobalDispatch<ServerAlphaModifierManager, ()> for MockHostState {
     fn bind(
         _state: &mut Self,
@@ -3249,6 +3312,7 @@ impl ClientDndHarness {
             advertise_system_bell,
             false,
             false,
+            false,
             None,
             7,
             false,
@@ -3272,6 +3336,7 @@ impl ClientDndHarness {
         idle_notify_version: Option<u32>,
         advertise_keyboard_shortcuts_inhibit: bool,
         advertise_system_bell: bool,
+        advertise_pointer_warp: bool,
         advertise_alpha_modifier: bool,
         advertise_toplevel_tag: bool,
         tablet_version: Option<u32>,
@@ -3314,6 +3379,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerKsiManager, _>(1, ()));
         let sb_global = advertise_system_bell
             .then(|| dh.create_global::<MockHostState, ServerSystemBell, _>(1, ()));
+        let pw_global = advertise_pointer_warp
+            .then(|| dh.create_global::<MockHostState, ServerPointerWarp, _>(1, ()));
         let am_global = advertise_alpha_modifier
             .then(|| dh.create_global::<MockHostState, ServerAlphaModifierManager, _>(1, ()));
         let toplevel_tag_global = advertise_toplevel_tag
@@ -3357,6 +3424,7 @@ impl ClientDndHarness {
             in_global,
             ksi_global,
             sb_global,
+            pw_global,
             am_global,
             toplevel_tag_global,
             tablet_global,
@@ -3452,6 +3520,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             None,
             seat_version,
             advertise_touch,
@@ -3474,6 +3543,7 @@ impl ClientDndHarness {
             false,
             None,
             advertise_keyboard_shortcuts_inhibit,
+            false,
             false,
             false,
             false,
@@ -3500,6 +3570,7 @@ impl ClientDndHarness {
             None,
             false,
             false,
+            false,
             advertise_alpha_modifier,
             false,
             None,
@@ -3523,6 +3594,7 @@ impl ClientDndHarness {
             false,
             false,
             None,
+            false,
             false,
             false,
             false,
@@ -3552,6 +3624,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             None,
             7,
             false,
@@ -3577,7 +3650,34 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             tablet_version,
+            7,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_pointer_warp(advertise_pointer_warp: bool) -> Self {
+        Self::new_with_config_and_seat(
+            5,
+            HostDataControlMode::None,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            advertise_pointer_warp,
+            false,
+            false,
+            None,
             7,
             false,
         )
@@ -3807,6 +3907,24 @@ impl ClientDndHarness {
 
     fn remove_system_bell_global(&mut self) {
         if let Some(global) = self.host.sb_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn publish_pointer_warp_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerPointerWarp, _>(1, ());
+        self.host.pw_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_pointer_warp_global(&mut self) {
+        if let Some(global) = self.host.pw_global.take() {
             self.display.handle().remove_global::<MockHostState>(global);
             self.sync();
             self.sync();

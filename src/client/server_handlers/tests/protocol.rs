@@ -6535,3 +6535,332 @@ fn test_wprsc_zwp_tablet_v2_missing_global_dynamic_churn_and_raii_drop_ordering_
     assert!(tseat_d < seat_rel);
     assert!(tseat_d < mgr_d);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_pointer_warp_forwarding_focus_preference_lock_guards_and_drop() {
+    use smithay::reexports::wayland_server::protocol::wl_seat as server_seat;
+
+    use super::HostPointerWarpReq;
+    use super::HostXdgReq;
+    use crate::serialization::geometry::Point;
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::PointerWarpRequest;
+
+    let mut h = ClientDndHarness::new_with_pointer_warp(true);
+    let surf_a = h.create_remote_surface(1, 1040);
+    let surf_b = h.create_remote_surface(1, 1041);
+    let proto_a = surf_a.id().protocol_id();
+    let proto_b = surf_b.id().protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1040),
+    };
+    let cs_b = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1041),
+    };
+    let cs_unknown = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1042),
+    };
+    let ptr0 = h.host.pointer.clone().expect("seat0 must bind wl_pointer");
+    let seat0 = h.host.seat.clone().expect("seat0 must bind wl_seat");
+    let ptr0_id = ptr0.id().protocol_id();
+    h.host.pw_reqs.clear();
+    h.host.xdg_reqs.clear();
+
+    // 1. `Request::PointerWarp` stays ordered through `dispatch_ordered_request`
+    //    so warps never race ahead of surface creation/destruction, and forwards
+    //    without issuing an unsolicited `wl_surface.commit()`.
+    let warp_req = PointerWarpRequest {
+        surface: cs_a,
+        position: Point { x: 42.5, y: 19.25 },
+        serial: 700,
+    };
+    assert!(
+        !WprsClientState::is_immediate_request(&RecvType::Object(Request::PointerWarp(warp_req))),
+        "Request::PointerWarp must stay ordered with surface create/destroy."
+    );
+    h.client
+        .handle_request(RecvType::Object(Request::PointerWarp(warp_req)));
+    h.sync();
+    assert_eq!(
+        h.host.pw_reqs,
+        vec![HostPointerWarpReq::Warp {
+            surface_id: proto_a,
+            pointer_id: ptr0_id,
+            x: 42.5,
+            y: 19.25,
+            serial: 700,
+        }]
+    );
+    assert!(
+        !h.host.xdg_reqs.iter().any(
+            |req| matches!(req, HostXdgReq::SurfaceCommit { surface_id } if *surface_id == proto_a)
+        ),
+        "Pointer warp must not issue an unsolicited wl_surface.commit: {:?}",
+        h.host.xdg_reqs
+    );
+
+    // 2. Multi-seat preference: when a second host seat's pointer has entered
+    //    `surf_a`, warps targeting `surf_a` (or same-client `surf_b`) prefer
+    //    that seat's `wl_pointer` over seat 0's pointer.
+    let (_seat1_global, _seat1_id) = h.publish_extra_seat_global(7);
+    let seat1 = h.host.seat.clone().expect("seat1 must bind wl_seat");
+    let ptr1 = h.host.pointer.clone().expect("seat1 must bind wl_pointer");
+    let ptr1_id = ptr1.id().protocol_id();
+    assert_ne!(ptr0_id, ptr1_id);
+    let host_surf_a = h
+        .host
+        .surfaces
+        .iter()
+        .find(|s| s.id().protocol_id() == proto_a)
+        .expect("host wl_surface for surf_a must exist")
+        .clone();
+    ptr1.enter(808, &host_surf_a, 10.0, 20.0);
+    ptr1.frame();
+    h.sync();
+    h.host.pw_reqs.clear();
+
+    h.client
+        .handle_request(RecvType::Object(Request::PointerWarp(PointerWarpRequest {
+            surface: cs_a,
+            position: Point { x: 11.5, y: 22.5 },
+            serial: 808,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::PointerWarp(PointerWarpRequest {
+            surface: cs_b,
+            position: Point { x: 33.0, y: 44.0 },
+            serial: 808,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.pw_reqs,
+        vec![
+            HostPointerWarpReq::Warp {
+                surface_id: proto_a,
+                pointer_id: ptr1_id,
+                x: 11.5,
+                y: 22.5,
+                serial: 808,
+            },
+            HostPointerWarpReq::Warp {
+                surface_id: proto_b,
+                pointer_id: ptr1_id,
+                x: 33.0,
+                y: 44.0,
+                serial: 808,
+            },
+        ]
+    );
+
+    // 3. `SessionLocked(true)` suppresses warps; `SessionLocked(false)` resumes
+    //    without replay.
+    h.host.pw_reqs.clear();
+    h.client.set_session_locked(true);
+    h.client
+        .handle_request(RecvType::Object(Request::PointerWarp(PointerWarpRequest {
+            surface: cs_a,
+            position: Point { x: 5.0, y: 6.0 },
+            serial: 808,
+        })));
+    h.sync();
+    assert!(
+        h.host.pw_reqs.is_empty(),
+        "Host pointer warp must be suppressed while SessionLocked(true): {:?}",
+        h.host.pw_reqs
+    );
+
+    h.client.set_session_locked(false);
+    h.sync();
+    assert!(
+        h.host.pw_reqs.is_empty(),
+        "Unlocking must not replay suppressed pointer warps: {:?}",
+        h.host.pw_reqs
+    );
+    h.client
+        .handle_request(RecvType::Object(Request::PointerWarp(PointerWarpRequest {
+            surface: cs_a,
+            position: Point { x: 7.5, y: 8.5 },
+            serial: 808,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.pw_reqs,
+        vec![HostPointerWarpReq::Warp {
+            surface_id: proto_a,
+            pointer_id: ptr1_id,
+            x: 7.5,
+            y: 8.5,
+            serial: 808,
+        }]
+    );
+
+    // 4. Non-finite coordinates, unknown surface, and destroyed surface are
+    //    clean no-ops without passing a dead proxy.
+    h.host.pw_reqs.clear();
+    for (x, y) in [
+        (f64::NAN, 1.0),
+        (1.0, f64::INFINITY),
+        (f64::NEG_INFINITY, 0.0),
+    ] {
+        h.client
+            .handle_request(RecvType::Object(Request::PointerWarp(PointerWarpRequest {
+                surface: cs_a,
+                position: Point { x, y },
+                serial: 808,
+            })));
+    }
+    h.client
+        .handle_request(RecvType::Object(Request::PointerWarp(PointerWarpRequest {
+            surface: cs_unknown,
+            position: Point { x: 1.0, y: 2.0 },
+            serial: 808,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: cs_a.client,
+            surface: cs_a.surface,
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::PointerWarp(PointerWarpRequest {
+            surface: cs_a,
+            position: Point { x: 1.0, y: 2.0 },
+            serial: 808,
+        })));
+    h.sync();
+    assert!(
+        h.host.pw_reqs.is_empty(),
+        "Non-finite/unknown/destroyed surface warps must be ignored: {:?}",
+        h.host.pw_reqs
+    );
+
+    // 5. Removing pointer capability from every host seat degrades cleanly to a
+    //    no-op when no live host `wl_pointer` exists.
+    seat0.capabilities(server_seat::Capability::Keyboard);
+    seat1.capabilities(server_seat::Capability::Keyboard);
+    h.sync();
+    h.host.pw_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::PointerWarp(PointerWarpRequest {
+            surface: cs_b,
+            position: Point { x: 9.0, y: 10.0 },
+            serial: 808,
+        })));
+    h.sync();
+    assert!(
+        h.host.pw_reqs.is_empty(),
+        "Warp with zero live host wl_pointer must be a clean no-op: {:?}",
+        h.host.pw_reqs
+    );
+
+    // 6. `WprsClientState::drop` sends `wp_pointer_warp_v1.destroy` via RAII.
+    h.host.pw_reqs.clear();
+    let ClientDndHarness {
+        mut display,
+        mut host,
+        conn,
+        client,
+        ..
+    } = h;
+    drop(client);
+    let _ = conn.flush();
+    display.dispatch_clients(&mut host).unwrap();
+    display.flush_clients().unwrap();
+    assert_eq!(host.pw_reqs, vec![HostPointerWarpReq::Destroy]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_pointer_warp_missing_global_and_dynamic_global_lifecycle() {
+    use super::HostPointerWarpReq;
+    use crate::serialization::geometry::Point;
+    use crate::serialization::wayland::ClientSurface;
+    use crate::serialization::wayland::PointerWarpRequest;
+
+    // 1. Missing global at startup is a clean no-op.
+    let mut h = ClientDndHarness::new_with_pointer_warp(false);
+    let surf_a = h.create_remote_surface(1, 1045);
+    let proto_a = surf_a.id().protocol_id();
+    let ptr0_id = h
+        .host
+        .pointer
+        .as_ref()
+        .expect("seat0 must bind wl_pointer")
+        .id()
+        .protocol_id();
+    let cs_a = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(1045),
+    };
+    assert!(h.client.globals.pointer_warp_manager.is_none());
+    h.client
+        .handle_request(RecvType::Object(Request::PointerWarp(PointerWarpRequest {
+            surface: cs_a,
+            position: Point { x: 10.0, y: 20.0 },
+            serial: 900,
+        })));
+    h.sync();
+    assert!(h.host.pw_reqs.is_empty());
+
+    // 2. Dynamic global advertisement binds v1 and enables forwarding.
+    h.publish_pointer_warp_global();
+    assert!(h.client.globals.pointer_warp_manager.is_some());
+    h.client
+        .handle_request(RecvType::Object(Request::PointerWarp(PointerWarpRequest {
+            surface: cs_a,
+            position: Point { x: 10.0, y: 20.0 },
+            serial: 900,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.pw_reqs,
+        vec![HostPointerWarpReq::Warp {
+            surface_id: proto_a,
+            pointer_id: ptr0_id,
+            x: 10.0,
+            y: 20.0,
+            serial: 900,
+        }]
+    );
+
+    // 3. Dynamic global removal destroys the proxy via RAII and returns to no-op.
+    h.host.pw_reqs.clear();
+    h.remove_pointer_warp_global();
+    assert!(h.client.globals.pointer_warp_manager.is_none());
+    assert_eq!(h.host.pw_reqs, vec![HostPointerWarpReq::Destroy]);
+
+    h.host.pw_reqs.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::PointerWarp(PointerWarpRequest {
+            surface: cs_a,
+            position: Point { x: 15.0, y: 25.0 },
+            serial: 901,
+        })));
+    h.sync();
+    assert!(h.host.pw_reqs.is_empty());
+
+    // 4. Re-advertising binds cleanly again and resumes forwarding.
+    h.publish_pointer_warp_global();
+    assert!(h.client.globals.pointer_warp_manager.is_some());
+    h.client
+        .handle_request(RecvType::Object(Request::PointerWarp(PointerWarpRequest {
+            surface: cs_a,
+            position: Point { x: 30.25, y: 40.75 },
+            serial: 902,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.pw_reqs,
+        vec![HostPointerWarpReq::Warp {
+            surface_id: proto_a,
+            pointer_id: ptr0_id,
+            x: 30.25,
+            y: 40.75,
+            serial: 902,
+        }]
+    );
+}

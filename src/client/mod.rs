@@ -169,6 +169,7 @@ mod idle_notify;
 mod keyboard_shortcuts_inhibit;
 mod pointer_constraints;
 mod pointer_gestures;
+mod pointer_warp;
 mod relative_pointer;
 pub mod server_handlers;
 pub mod session_lock;
@@ -210,6 +211,7 @@ use pointer_constraints::HostPointerConstraintsManager;
 use pointer_gestures::HostPointerGestures;
 use pointer_gestures::HostPointerGesturesManager;
 use pointer_gestures::PointerGestureTracker;
+use pointer_warp::HostPointerWarpManager;
 use relative_pointer::HostRelativePointer;
 use relative_pointer::HostRelativePointerManager;
 use relative_pointer::RelativePointerFrameState;
@@ -540,6 +542,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) pointer_gestures_manager: Option<HostPointerGesturesManager>,
     pub(crate) relative_pointer_manager: Option<HostRelativePointerManager>,
     pub(crate) pointer_constraints_manager: Option<HostPointerConstraintsManager>,
+    pub(crate) pointer_warp_manager: Option<HostPointerWarpManager>,
     pub(crate) text_input_manager: Option<HostTextInputManager>,
     pub(crate) idle_inhibit_manager: Option<HostIdleInhibitManager>,
     pub(crate) idle_notifier: Option<HostIdleNotifier>,
@@ -596,6 +599,7 @@ impl WaylandGlobals {
             pointer_gestures_manager: HostPointerGesturesManager::bind(globals, qh),
             relative_pointer_manager: HostRelativePointerManager::bind(globals, qh),
             pointer_constraints_manager: HostPointerConstraintsManager::bind(globals, qh),
+            pointer_warp_manager: HostPointerWarpManager::bind(globals, qh),
             text_input_manager: HostTextInputManager::bind(globals, qh),
             idle_inhibit_manager: HostIdleInhibitManager::bind(globals, qh),
             idle_notifier: HostIdleNotifier::bind(globals, qh),
@@ -816,6 +820,10 @@ impl HostPointer {
             .and_then(PointerData::latest_enter_serial)
     }
 
+    pub(crate) fn entered_surface(&self) -> Option<(ClientId, WlSurfaceId)> {
+        self.relative_motion_state.entered_surface()
+    }
+
     pub(crate) fn latest_button_serial(&self) -> Option<u32> {
         self.pointer()
             .data::<PointerData<()>>()
@@ -964,6 +972,31 @@ impl InputState {
                 .as_mut()
                 .filter(|host_pointer| host_pointer.pointer().id() == *pointer_id)
         })
+    }
+
+    pub(crate) fn host_pointer_for_warp(
+        &self,
+        surface: ClientSurface,
+        serial: u32,
+    ) -> Option<&WlPointer> {
+        let target = (surface.client, surface.surface);
+        let live_pointers = || {
+            self.seat_objects
+                .iter()
+                .filter_map(|seat| seat.pointer.as_ref())
+                .filter(|hp| hp.pointer().is_alive())
+        };
+        live_pointers()
+            .find(|hp| hp.entered_surface() == Some(target))
+            .or_else(|| {
+                live_pointers().find(|hp| {
+                    hp.entered_surface()
+                        .is_some_and(|(cid, _)| cid == surface.client)
+                })
+            })
+            .or_else(|| live_pointers().find(|hp| hp.latest_enter_serial() == Some(serial)))
+            .or_else(|| live_pointers().next())
+            .map(HostPointer::pointer)
     }
 
     pub(crate) fn host_text_input_for_mut(
@@ -2759,6 +2792,28 @@ impl WprsClientState {
             .is_some_and(|bell| bell.global_name() == name)
         {
             self.globals.system_bell = None;
+        }
+    }
+
+    pub(crate) fn on_pointer_warp_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        if self.globals.pointer_warp_manager.is_some() {
+            return;
+        }
+        if let Some(manager) =
+            HostPointerWarpManager::bind_runtime(&self.globals.registry_state, qh, name)
+        {
+            self.globals.pointer_warp_manager = Some(manager);
+        }
+    }
+
+    pub(crate) fn on_pointer_warp_global_removed(&mut self, name: u32) {
+        if self
+            .globals
+            .pointer_warp_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.global_name() == name)
+        {
+            self.globals.pointer_warp_manager = None;
         }
     }
 

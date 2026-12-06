@@ -119,6 +119,7 @@ use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::cli
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1;
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
@@ -627,6 +628,7 @@ pub struct AppClientState {
     keyboard_shortcuts_inhibit_manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     xwayland_keyboard_grab_manager: Option<ZwpXwaylandKeyboardGrabManagerV1>,
     system_bell: Option<XdgSystemBellV1>,
+    pointer_warp: Option<WpPointerWarpV1>,
     single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
@@ -747,6 +749,7 @@ impl AppClientState {
             && self.relative_pointer_manager.is_some()
             && self.relative_pointer.is_some()
             && self.pointer_constraints.is_some()
+            && self.pointer_warp.is_some()
             && self.text_input_manager.is_some()
             && self.idle_inhibit_manager.is_some()
             && self.idle_notifier.is_some()
@@ -864,6 +867,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 },
                 "xdg_system_bell_v1" => {
                     state.system_bell = Some(registry.bind(name, version.min(1), qh, ()));
+                },
+                "wp_pointer_warp_v1" => {
+                    state.pointer_warp = Some(registry.bind(name, version.min(1), qh, ()));
                 },
                 "xdg_toplevel_tag_manager_v1" => {
                     state.toplevel_tag_global = Some((name, version));
@@ -2866,6 +2872,18 @@ impl Dispatch<XdgSystemBellV1, ()> for AppClientState {
     }
 }
 
+impl Dispatch<WpPointerWarpV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpPointerWarpV1,
+        _event: <WpPointerWarpV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl Dispatch<ZwpTextInputV3, u32> for AppClientState {
     fn event(
         state: &mut Self,
@@ -3391,6 +3409,21 @@ impl RemoteApp {
             .expect("Remote app has not bound xdg_system_bell_v1.");
         bell.ring(surface);
         self.conn.flush().expect("Failed to flush ring.");
+    }
+
+    pub fn warp_pointer(&self, surface: &WlSurface, x: f64, y: f64, serial: u32) {
+        let warp = self
+            .state
+            .pointer_warp
+            .as_ref()
+            .expect("Remote app has not bound wp_pointer_warp_v1.");
+        let pointer = self
+            .state
+            .pointer
+            .as_ref()
+            .expect("Remote app has not received wl_pointer.");
+        warp.warp_pointer(surface, pointer, x, y, serial);
+        self.conn.flush().expect("Failed to flush warp_pointer.");
     }
 
     pub fn get_fractional_scale(&self, surface: &WlSurface) -> WpFractionalScaleV1 {

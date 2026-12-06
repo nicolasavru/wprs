@@ -45,6 +45,7 @@ use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
+use smithay::wayland::pointer_warp::PointerWarpManager;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::XdgShellState;
@@ -1202,6 +1203,7 @@ pub struct WprsServerState {
     pub pointer_gestures_state: PointerGesturesState,
     pub relative_pointer_manager_state: RelativePointerManagerState,
     pub pointer_constraints_state: PointerConstraintsManagerState,
+    pub pointer_warp_manager: PointerWarpManager,
     pub text_input_manager_state: TextInputManagerState,
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
     pub idle_notify_manager_state: IdleNotifyManagerState,
@@ -1346,6 +1348,7 @@ impl WprsServerState {
             pointer_gestures_state: PointerGesturesState::new::<Self>(&dh),
             relative_pointer_manager_state: RelativePointerManagerState::new::<Self>(&dh),
             pointer_constraints_state: PointerConstraintsManagerState::new(&dh),
+            pointer_warp_manager: PointerWarpManager::new::<Self>(&dh),
             text_input_manager_state: TextInputManagerState::new(&dh),
             idle_inhibit_manager_state: IdleInhibitManagerState::new(&dh),
             idle_notify_manager_state: IdleNotifyManagerState::new(&dh),

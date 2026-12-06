@@ -22,6 +22,7 @@ mod idle_inhibit;
 mod idle_notify;
 mod keyboard_shortcuts_inhibit;
 mod pointer_constraints;
+mod pointer_warp;
 mod surface;
 mod system_bell;
 mod tablet;
@@ -80,6 +81,7 @@ use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
+use smithay_client_toolkit::reexports::protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 use smithay_client_toolkit::reexports::protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
 use smithay_client_toolkit::reexports::protocols::wp::tablet::zv2::client::zwp_tablet_pad_dial_v2;
@@ -331,6 +333,7 @@ pub(super) struct WireClientData {
     pub(super) keyboard: Option<wl_keyboard::WlKeyboard>,
     pub(super) touch: Option<wl_touch::WlTouch>,
     pub(super) touch_events: Vec<WireTouchEvent>,
+    pub(super) last_pointer_enter_serial: Option<u32>,
     pub(super) last_button_serial: Option<u32>,
     pub(super) pointer_motions: Vec<(f64, f64)>,
     pub(super) key_events: Vec<(u32, bool)>,
@@ -346,6 +349,8 @@ pub(super) struct WireClientData {
     pub(super) xdg_activation: Option<XdgActivationV1>,
     pub(super) pointer_constraints_global: Option<(u32, u32)>,
     pub(super) pointer_constraints: Option<ZwpPointerConstraintsV1>,
+    pub(super) pointer_warp_global: Option<(u32, u32)>,
+    pub(super) pointer_warp: Option<WpPointerWarpV1>,
     pub(super) text_input_global: Option<(u32, u32)>,
     pub(super) text_input_manager: Option<ZwpTextInputManagerV3>,
     pub(super) idle_inhibit_global: Option<(u32, u32)>,
@@ -508,6 +513,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                             qh,
                             (),
                         ));
+                },
+                "wp_pointer_warp_v1" => {
+                    state.pointer_warp_global = Some((name, version));
+                    state.pointer_warp =
+                        Some(registry.bind::<WpPointerWarpV1, _, _>(name, version.min(1), qh, ()));
                 },
                 "zwp_text_input_manager_v3" => {
                     state.text_input_global = Some((name, version));
@@ -865,6 +875,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WireClientData {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
+            wl_pointer::Event::Enter { serial, .. } => {
+                state.last_pointer_enter_serial = Some(serial);
+            },
             wl_pointer::Event::Button { serial, .. } => {
                 state.last_button_serial = Some(serial);
             },
@@ -1384,6 +1397,18 @@ impl Dispatch<XdgSystemBellV1, ()> for WireClientData {
         _state: &mut Self,
         _proxy: &XdgSystemBellV1,
         _event: <XdgSystemBellV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpPointerWarpV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpPointerWarpV1,
+        _event: <WpPointerWarpV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,

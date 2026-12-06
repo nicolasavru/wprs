@@ -131,6 +131,7 @@ pub enum Request {
     Data(wayland::DataRequest),
     Activation(wayland::ActivationRequest),
     PointerConstraint(wayland::PointerConstraintRequest),
+    PointerWarp(wayland::PointerWarpRequest),
     TextInput(wayland::TextInputRequest),
     IdleInhibit(wayland::IdleInhibitRequest),
     IdleNotify(wayland::IdleNotifyRequest),
@@ -258,6 +259,7 @@ impl Serializable for Request {
             )
             | Self::Activation(_)
             | Self::PointerConstraint(_)
+            | Self::PointerWarp(_)
             | Self::TextInput(_)
             | Self::IdleInhibit(_)
             | Self::IdleNotify(_)

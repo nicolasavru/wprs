@@ -21,6 +21,7 @@ mod idle_inhibit;
 mod idle_notify;
 mod keyboard_shortcuts_inhibit;
 mod pointer_constraints;
+mod pointer_warp;
 mod surface;
 mod system_bell;
 mod tablet;
@@ -211,6 +212,7 @@ impl WprsClientState {
             RecvType::Object(Request::PointerConstraint(constraint)) => {
                 self.handle_pointer_constraint(constraint)
             },
+            RecvType::Object(Request::PointerWarp(warp)) => self.handle_pointer_warp(warp),
             RecvType::Object(Request::TextInput(text_input)) => self.handle_text_input(text_input),
             RecvType::Object(Request::IdleInhibit(idle_inhibit)) => {
                 self.handle_idle_inhibit(idle_inhibit)

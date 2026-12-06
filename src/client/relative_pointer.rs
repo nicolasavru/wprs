@@ -63,7 +63,6 @@ pub(crate) struct RelativePointerFrameState {
 }
 
 impl RelativePointerFrameState {
-    #[cfg(test)]
     pub(crate) fn entered_surface(&self) -> Option<(ClientId, WlSurfaceId)> {
         self.entered_surface
     }

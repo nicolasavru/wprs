@@ -90,6 +90,8 @@ use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zw
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1;
 use smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use smithay::reexports::wayland_protocols::wp::pointer_warp::v1::server::wp_pointer_warp_v1;
+use smithay::reexports::wayland_protocols::wp::pointer_warp::v1::server::wp_pointer_warp_v1::WpPointerWarpV1;
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1;
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use smithay::reexports::wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v1;
@@ -680,6 +682,7 @@ pub struct MockHostState {
     pointer_gestures_version: Option<u32>,
     relative_pointer_global: Option<GlobalId>,
     pointer_constraints_global: Option<GlobalId>,
+    pointer_warp_global: Option<GlobalId>,
     text_input_global: Option<GlobalId>,
     idle_inhibit_global: Option<GlobalId>,
     idle_notify_global: Option<GlobalId>,
@@ -757,6 +760,9 @@ pub struct MockHostState {
     sb_proxies: Vec<XdgSystemBellV1>,
     pub sb_rings: Vec<Option<ObjectId>>,
     pub sb_destroyed: usize,
+    pw_proxies: Vec<WpPointerWarpV1>,
+    pub pw_warps: Vec<HostPointerWarpRecord>,
+    pub pw_destroyed: usize,
     toplevel_tag_proxies: Vec<XdgToplevelTagManagerV1>,
     pub toplevel_tag_sets: Vec<(ObjectId, String)>,
     pub toplevel_description_sets: Vec<(ObjectId, String)>,
@@ -774,6 +780,7 @@ pub struct MockHostState {
     pub tablet_pad_ring_destroyed: usize,
     pub tablet_pad_strip_destroyed: usize,
     pub tablet_pad_dial_destroyed: usize,
+    pub last_pointer_enter_serial: Option<u32>,
     pub last_pointer_button_serial: Option<u32>,
     pub cursor_events: Vec<HostCursorEvent>,
     pub surfaces: HashMap<ObjectId, HostSurfaceRecord>,
@@ -2645,6 +2652,65 @@ impl Dispatch<XdgSystemBellV1, ()> for MockHostState {
     }
 }
 
+/// Recorded `wp_pointer_warp_v1.warp_pointer` request received by [`MockHost`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostPointerWarpRecord {
+    pub surface: ObjectId,
+    pub pointer: ObjectId,
+    pub x: f64,
+    pub y: f64,
+    pub serial: u32,
+}
+
+impl GlobalDispatch<WpPointerWarpV1, ()> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<WpPointerWarpV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        state.pw_proxies.push(mgr);
+    }
+}
+
+impl Dispatch<WpPointerWarpV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &WpPointerWarpV1,
+        request: wp_pointer_warp_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            wp_pointer_warp_v1::Request::WarpPointer {
+                surface,
+                pointer,
+                x,
+                y,
+                serial,
+            } => {
+                state.pw_warps.push(HostPointerWarpRecord {
+                    surface: surface.id(),
+                    pointer: pointer.id(),
+                    x,
+                    y,
+                    serial,
+                });
+            },
+            wp_pointer_warp_v1::Request::Destroy => {
+                state.pw_destroyed += 1;
+                state.pw_proxies.retain(|mgr| mgr != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
 impl GlobalDispatch<XdgToplevelTagManagerV1, ()> for MockHostState {
     fn bind(
         state: &mut Self,
@@ -3251,6 +3317,14 @@ impl MockHost {
         host
     }
 
+    pub fn with_pointer_warp(advertise_pointer_warp: bool) -> Self {
+        let mut host = Self::new();
+        if !advertise_pointer_warp && let Some(global) = host.state.pointer_warp_global.take() {
+            host.display.handle().remove_global::<MockHostState>(global);
+        }
+        host
+    }
+
     pub fn with_idle_notify(version: Option<u32>) -> Self {
         let mut host = Self::new();
         if let Some(global) = host.state.idle_notify_global.take() {
@@ -3411,6 +3485,7 @@ impl MockHost {
                 .then(|| dh.create_global::<MockHostState, ZwpRelativePointerManagerV1, _>(1, ())),
             pointer_constraints_global: advertise_pointer_constraints
                 .then(|| dh.create_global::<MockHostState, ZwpPointerConstraintsV1, _>(1, ())),
+            pointer_warp_global: Some(dh.create_global::<MockHostState, WpPointerWarpV1, _>(1, ())),
             text_input_global: advertise_text_input
                 .then(|| dh.create_global::<MockHostState, ZwpTextInputManagerV3, _>(1, ())),
             idle_inhibit_global: advertise_idle_inhibit
@@ -3498,6 +3573,9 @@ impl MockHost {
             sb_proxies: Vec::new(),
             sb_rings: Vec::new(),
             sb_destroyed: 0,
+            pw_proxies: Vec::new(),
+            pw_warps: Vec::new(),
+            pw_destroyed: 0,
             toplevel_tag_proxies: Vec::new(),
             toplevel_tag_sets: Vec::new(),
             toplevel_description_sets: Vec::new(),
@@ -3515,6 +3593,7 @@ impl MockHost {
             tablet_pad_ring_destroyed: 0,
             tablet_pad_strip_destroyed: 0,
             tablet_pad_dial_destroyed: 0,
+            last_pointer_enter_serial: None,
             last_pointer_button_serial: None,
             cursor_events: Vec::new(),
             surfaces: HashMap::new(),
@@ -4030,6 +4109,9 @@ impl MockHost {
             .get_pointer()
             .expect("Mock host seat missing pointer.");
         let serial = SERIAL_COUNTER.next_serial();
+        if pointer.current_focus().as_ref() != Some(surface) {
+            self.state.last_pointer_enter_serial = Some(serial.into());
+        }
         let time = self.state.now_input_time();
         pointer.motion(
             &mut self.state,
@@ -4100,6 +4182,20 @@ impl MockHost {
         }
         self.state
             .pc_managers
+            .iter()
+            .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
+    }
+
+    pub fn advertises_pointer_warp(&self) -> bool {
+        self.state.pointer_warp_global.is_some()
+    }
+
+    pub fn client_has_bound_pointer_warp(&self, client: &Client) -> bool {
+        if self.state.pointer_warp_global.is_none() {
+            return true;
+        }
+        self.state
+            .pw_proxies
             .iter()
             .any(|mgr| mgr.is_alive() && mgr.client().as_ref() == Some(client))
     }
@@ -4567,6 +4663,9 @@ impl MockHost {
             .get_pointer()
             .expect("Mock host seat missing pointer.");
         let serial = SERIAL_COUNTER.next_serial();
+        if pointer.current_focus().as_ref() != Some(surface) {
+            self.state.last_pointer_enter_serial = Some(serial.into());
+        }
         let time = self.state.now_input_time();
         pointer.motion(
             &mut self.state,
@@ -4784,6 +4883,9 @@ impl MockHost {
             .get_pointer()
             .expect("Mock host seat missing pointer.");
         let serial = SERIAL_COUNTER.next_serial();
+        if pointer.current_focus().as_ref() != Some(surface) {
+            self.state.last_pointer_enter_serial = Some(serial.into());
+        }
         let time = self.state.now_input_time();
         pointer.motion(
             &mut self.state,

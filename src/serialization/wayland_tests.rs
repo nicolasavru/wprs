@@ -2291,3 +2291,73 @@ fn test_idle_notify_wire_priority_non_coalescing_and_roundtrip() {
         }
     }
 }
+
+#[test]
+fn test_pointer_warp_wire_priority_non_coalescing_finite_and_roundtrip() {
+    use crate::serialization::CoalesceOutcome;
+    use crate::serialization::OutboundPriority;
+    use crate::serialization::Request;
+    use crate::serialization::Serializable;
+
+    let surface_a = ClientSurface {
+        client: ClientId(7),
+        surface: WlSurfaceId(42),
+    };
+    let surface_b = ClientSurface {
+        client: ClientId(7),
+        surface: WlSurfaceId(43),
+    };
+    let warp_a = PointerWarpRequest {
+        surface: surface_a,
+        position: Point { x: 12.5, y: 34.25 },
+        serial: 101,
+    };
+    let warp_b = PointerWarpRequest {
+        surface: surface_b,
+        position: Point { x: -4.0, y: 0.0 },
+        serial: 102,
+    };
+    assert!(warp_a.has_finite_floats());
+    assert!(warp_b.has_finite_floats());
+
+    for (x, y) in [
+        (f64::NAN, 1.0),
+        (1.0, f64::NAN),
+        (f64::INFINITY, 1.0),
+        (1.0, f64::INFINITY),
+        (f64::NEG_INFINITY, 1.0),
+        (1.0, f64::NEG_INFINITY),
+    ] {
+        let bad = PointerWarpRequest {
+            surface: surface_a,
+            position: Point { x, y },
+            serial: 101,
+        };
+        assert!(
+            !bad.has_finite_floats(),
+            "Expected non-finite for ({x}, {y})"
+        );
+    }
+
+    let req_a = Request::PointerWarp(warp_a);
+    let req_b = Request::PointerWarp(warp_b);
+    assert_eq!(req_a.priority(), OutboundPriority::Normal);
+    assert_eq!(req_b.priority(), OutboundPriority::Normal);
+
+    let mut older = req_a.clone();
+    assert_eq!(
+        older.try_coalesce(req_a.clone()),
+        CoalesceOutcome::KeepSeparate(req_a.clone())
+    );
+    let mut older_diff = req_a.clone();
+    assert_eq!(
+        older_diff.try_coalesce(req_b.clone()),
+        CoalesceOutcome::KeepSeparate(req_b.clone())
+    );
+
+    for req in [req_a, req_b] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, req);
+    }
+}
