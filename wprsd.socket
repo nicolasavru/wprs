@@ -1,0 +1,21 @@
+[Unit]
+Description=wprsd client transport socket
+Documentation=https://github.com/wayland-transpositor/wprs
+
+[Socket]
+ListenStream=%t/wprs.sock
+FileDescriptorName=wprs
+SocketMode=0600
+RemoveOnStop=no
+# To also have systemd pre-bind the Wayland display socket (so remote apps can
+# queue connections before wprsd starts or across restarts), install a second
+# socket unit (for example wprsd-wayland.socket) with:
+#   [Socket]
+#   ListenStream=%t/wprs-0
+#   FileDescriptorName=wayland
+#   Service=wprsd.service
+#   SocketMode=0600
+#   RemoveOnStop=no
+
+[Install]
+WantedBy=sockets.target

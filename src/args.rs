@@ -17,6 +17,7 @@ use std::fmt;
 use std::fmt::Debug;
 use std::fs;
 use std::num::NonZeroU32;
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
@@ -43,6 +44,7 @@ use crate::serialization::framing::MAX_JPEG_QUALITY;
 use crate::serialization::framing::MAX_TILE_CACHE_L1_MIB;
 use crate::serialization::framing::MAX_TILE_CACHE_L2_MIB;
 use crate::serialization::framing::MIN_JPEG_QUALITY;
+use crate::systemd::SD_LISTEN_FDS_START;
 
 pub trait Config: Debug + Default + Serialize {
     fn config_file(&self) -> PathBuf;
@@ -156,6 +158,29 @@ pub fn wayland_display() -> impl Parser<Option<String>> {
     bpaf::long("wayland-display")
         .argument::<String>("NAME")
         .optional()
+}
+
+pub fn parse_wayland_fd(raw: &str) -> Result<RawFd> {
+    let fd: RawFd = raw.parse().with_context(loc!(), || {
+        format!(
+            "Invalid --wayland-fd {raw:?}: expected an inherited file descriptor >= {SD_LISTEN_FDS_START}."
+        )
+    })?;
+    if fd < SD_LISTEN_FDS_START {
+        bail!(
+            "Invalid --wayland-fd {fd}: expected an inherited file descriptor >= {SD_LISTEN_FDS_START}."
+        );
+    }
+    Ok(fd)
+}
+
+pub fn wayland_fd() -> impl Parser<Option<Option<RawFd>>> {
+    bpaf::long("wayland-fd")
+        .argument::<String>("FD")
+        .help("Adopt a pre-bound listening AF_UNIX SOCK_STREAM file descriptor (>= 3) for the Wayland display socket instead of binding --wayland-display.")
+        .parse(|s| parse_wayland_fd(&s))
+        .optional()
+        .map(|fd| fd.map(Some))
 }
 
 fn socket_dir() -> PathBuf {

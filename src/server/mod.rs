@@ -86,6 +86,7 @@ use crate::serialization::wayland::ToplevelIconUpdate;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingCompressor;
 use crate::sharding_compression::default_worker_count;
+use crate::systemd::SystemdNotifier;
 use crate::utils::SerialMap;
 use crate::video::svt_av1::Av1Encoder;
 use crate::video::tracker::SpeshkaFrameObservation;
@@ -1266,6 +1267,9 @@ pub struct WprsServerState {
     /// Per-connection session state for the active `wprsc` peer, or `None`
     /// while detached.
     pub(crate) session: Option<ClientSession>,
+    /// Optional systemd `sd_notify` handle for live `STATUS=...` updates on
+    /// client attach/detach.
+    systemd_notifier: Option<SystemdNotifier>,
 }
 
 impl PipePumpHost for WprsServerState {
@@ -1397,6 +1401,19 @@ impl WprsServerState {
             next_cursor_seq: 1,
             outputs: HashMap::new(),
             session: None,
+            systemd_notifier: None,
+        }
+    }
+
+    /// Installs a [`SystemdNotifier`] used to emit live `STATUS=...` updates
+    /// when a `wprsc` client attaches or detaches.
+    pub fn set_systemd_notifier(&mut self, notifier: SystemdNotifier) {
+        self.systemd_notifier = notifier.is_enabled().then_some(notifier);
+    }
+
+    pub(crate) fn notify_systemd_status(&self, status: &str) {
+        if let Some(notifier) = &self.systemd_notifier {
+            notifier.notify_status(status);
         }
     }
 

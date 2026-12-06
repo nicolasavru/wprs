@@ -139,6 +139,7 @@ use crate::server::smithay_handlers::has_deferred_sync_descendant;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::smithay_handlers::take_dirty_sync_descendants;
 use crate::server::touch::ServerTouchState;
+use crate::systemd;
 
 pub(crate) enum UnknownSurfaceErr {
     ObjectId(WlSurfaceId),
@@ -1299,7 +1300,7 @@ impl WprsServerState {
         );
     }
 
-    fn end_session(&mut self) {
+    fn end_session_inner(&mut self, notify_detached: bool) {
         self.idle_refresh_timer_deadline = None;
         self.idle_refresh_timer_gen = self.idle_refresh_timer_gen.wrapping_add(1);
         self.toplevel_icon_manager_state.clear_host_icon_sizes();
@@ -1313,6 +1314,9 @@ impl WprsServerState {
         let Some(mut session) = self.session.take() else {
             return;
         };
+        if notify_detached {
+            self.notify_systemd_status(systemd::STATUS_DETACHED);
+        }
         self.pipe_pump.cancel_all(false);
         self.clear_host_selections();
         self.reset_dnd_state(&mut session.pressed_buttons);
@@ -1344,6 +1348,10 @@ impl WprsServerState {
         // Dropping `session` discards all remaining per-session state
         // (`surfaces`, `frame_backpressure`, `heartbeat`, `last_pointer_pos`,
         // `serial_map`).
+    }
+
+    fn end_session(&mut self) {
+        self.end_session_inner(true);
     }
 
     pub(crate) fn check_client_stall(&mut self, now: Instant) -> bool {
@@ -2359,7 +2367,7 @@ impl WprsServerState {
     fn handle_connect(&mut self, conn_id: u64) -> Result<()> {
         // End any prior session that was not explicitly torn down via
         // `RecvType::Disconnected`, then start a fresh `ClientSession`.
-        self.end_session();
+        self.end_session_inner(false);
 
         let old_outputs: Vec<_> = self.outputs.drain().collect();
         // Clear all previous-session `output_ids` unconditionally (including IDs
@@ -2402,6 +2410,7 @@ impl WprsServerState {
             self.worker_count,
             self.resolve_base_framerate_hz(),
         ));
+        self.notify_systemd_status(systemd::STATUS_ATTACHED);
         if let Some(in_flight) = &mut self.encode_in_flight {
             in_flight.discard_shadow = true;
         }

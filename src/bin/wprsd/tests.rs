@@ -400,3 +400,36 @@ fn test_wprsd_config_allow_force_disconnect_ron_and_cli() {
             .is_err()
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_config_wayland_fd_cli_and_default_ron() {
+    let default_cfg = WprsdConfig::default();
+    assert_eq!(default_cfg.wayland_fd, None);
+
+    // `wayland_fd` is process-local and must not be emitted in default RON configs.
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    assert!(
+        !printed.contains("wayland_fd"),
+        "printed RON should omit wayland_fd:\n{printed}"
+    );
+
+    let cli_opt = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(&["--wayland-fd", "4"][..])
+        .unwrap();
+    let mut cfg = WprsdConfig::default();
+    cli_opt.apply_to(&mut cfg);
+    assert_eq!(cfg.wayland_fd, Some(4));
+
+    for bad in ["-1", "0", "1", "2", "abc"] {
+        assert!(
+            OptionalWprsdConfig::args_parser()
+                .to_options()
+                .run_inner(&["--wayland-fd", bad][..])
+                .is_err(),
+            "expected error for --wayland-fd {bad:?}"
+        );
+    }
+}

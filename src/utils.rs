@@ -143,11 +143,13 @@ pub fn bind_user_socket<P: AsRef<Path>>(sock_path: P) -> Result<UnixListener> {
         fs::remove_file(&sock_path).location(loc!())?;
     }
 
+    static UMASK_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = UMASK_LOCK.lock().expect("UMASK_LOCK mutex poisoned");
     let old_umask = stat::umask(Mode::S_IXUSR | Mode::S_IRWXG | Mode::S_IRWXO);
-    let listener = UnixListener::bind(sock_path).location(loc!())?;
+    let listener = UnixListener::bind(sock_path);
     stat::umask(old_umask);
 
-    Ok(listener)
+    listener.location(loc!())
 }
 
 // https://github.com/nvzqz/static-assertions/issues/21
