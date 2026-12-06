@@ -4,4 +4,5 @@ target/release-lto/wprsd usr/bin
 target/release-lto/xwayland-xdg-shell usr/bin
 wprsd.service usr/lib/systemd/user
 wprsd.socket usr/lib/systemd/user
+xwayland-xdg-shell.service usr/lib/systemd/user
 debian/50-wprsd.preset usr/lib/systemd/user-preset

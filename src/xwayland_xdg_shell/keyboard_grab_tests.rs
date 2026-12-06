@@ -766,7 +766,6 @@ mod wire {
             let inner_proto_id = inner_surface.id().protocol_id();
             let comp_id = self
                 .state
-                .client_state
                 .keyboard_shortcuts_inhibit_bridge
                 .grabbed_surfaces()
                 .into_iter()
@@ -776,13 +775,16 @@ mod wire {
                 .state
                 .compositor_surface_from_id(&comp_id)
                 .expect("live internal wl_surface");
-            let xws = XWaylandSurface::new(
-                &comp_surface,
-                &self.state.client_state.compositor_state,
-                &self.state.client_state.qh,
-                &mut self.state.surface_bimap,
-            )
-            .unwrap();
+            let xws = {
+                let outer = self.state.outer.as_ref().unwrap();
+                XWaylandSurface::new(
+                    &comp_surface,
+                    &outer.client_state.compositor_state,
+                    &outer.client_state.qh,
+                    &mut self.state.surface_bimap,
+                )
+                .unwrap()
+            };
             let outer_proto_id = xws.wl_surface().id().protocol_id();
             self.state.surfaces.insert(comp_id.clone(), xws);
             self.state
@@ -793,7 +795,8 @@ mod wire {
 
         fn outer_seat_proto_id(&self) -> u32 {
             self.state
-                .client_state
+                .client_state()
+                .unwrap()
                 .seat_state
                 .seats()
                 .next()
@@ -833,10 +836,7 @@ mod wire {
         h.roundtrip_inner(&mut xwayland);
         assert!(h.outer_host.events.is_empty());
         assert_eq!(
-            h.state
-                .client_state
-                .keyboard_shortcuts_inhibit_bridge
-                .live_grab_count(),
+            h.state.keyboard_shortcuts_inhibit_bridge.live_grab_count(),
             1
         );
 
@@ -855,10 +855,7 @@ mod wire {
         h.roundtrip_inner(&mut xwayland);
         assert!(h.outer_host.events.is_empty());
         assert_eq!(
-            h.state
-                .client_state
-                .keyboard_shortcuts_inhibit_bridge
-                .live_grab_count(),
+            h.state.keyboard_shortcuts_inhibit_bridge.live_grab_count(),
             2
         );
 
@@ -941,12 +938,7 @@ mod wire {
         // 7. X11 unmap (`remove_surface`) destroys outer inhibitor strictly
         //    BEFORE `wl_surface.destroy()`, while retaining `g2` for remap.
         h.outer_host.events.clear();
-        let s1_comp_id = h
-            .state
-            .client_state
-            .keyboard_shortcuts_inhibit_bridge
-            .grabbed_surfaces()[0]
-            .clone();
+        let s1_comp_id = h.state.keyboard_shortcuts_inhibit_bridge.grabbed_surfaces()[0].clone();
         h.state.remove_surface(&s1_comp_id);
         h.sync_outer();
         assert_eq!(
@@ -982,12 +974,7 @@ mod wire {
                 seat_id: seat_id_2,
             }]
         );
-        assert!(
-            h.state
-                .client_state
-                .keyboard_shortcuts_inhibit_bridge
-                .is_empty()
-        );
+        assert!(h.state.keyboard_shortcuts_inhibit_bridge.is_empty());
 
         // 9. Abrupt Xwayland disconnect with an active grab tears down the
         //    outer inhibitor strictly BEFORE destroying the outer surface.
@@ -1031,12 +1018,7 @@ mod wire {
             "outer inhibitor destroy must precede outer wl_surface.destroy: {:?}",
             h.outer_host.events
         );
-        assert!(
-            h.state
-                .client_state
-                .keyboard_shortcuts_inhibit_bridge
-                .is_empty()
-        );
+        assert!(h.state.keyboard_shortcuts_inhibit_bridge.is_empty());
 
         // 10. `WprsState::drop` with a live grab destroys outer inhibitor
         //     strictly BEFORE outer manager destroy AND outer surface destroy.

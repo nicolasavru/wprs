@@ -17826,3 +17826,332 @@ fn e2e_wprsd_xx_session_manager_v1_chrome_restore_crash_vs_close() {
     );
     assert_eq!(h.host.total_xdg_session_protocol_errors(), 0);
 }
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_xwayland_xdg_shell_survives_wprsd_restart() {
+    use std::ffi::OsStr;
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+    use std::process::Stdio;
+
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+    use wprs::xwayland_xdg_shell::WprsState;
+    use wprs::xwayland_xdg_shell::compositor::DecorationBehavior;
+    use wprs::xwayland_xdg_shell::compositor::XwaylandOptions;
+    use wprs::xwayland_xdg_shell::reconnect::OuterReconnectConfig;
+    use x11rb::connection::Connection as X11Connection;
+    use x11rb::protocol::Event as X11Event;
+    use x11rb::protocol::xproto::AtomEnum;
+    use x11rb::protocol::xproto::ConnectionExt as XprotoExt;
+    use x11rb::protocol::xproto::CreateGCAux;
+    use x11rb::protocol::xproto::CreateWindowAux;
+    use x11rb::protocol::xproto::EventMask;
+    use x11rb::protocol::xproto::MapState;
+    use x11rb::protocol::xproto::PropMode;
+    use x11rb::protocol::xproto::Rectangle as X11Rect;
+    use x11rb::protocol::xproto::WindowClass;
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as WrapperExt;
+
+    use crate::mock_host::HostBufferSnapshot;
+
+    match Command::new("Xwayland")
+        .arg("-help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(_) => {},
+        Err(err) if err.kind() == ErrorKind::NotFound => return,
+        Err(err) => panic!("Failed probing Xwayland binary: {err}"),
+    }
+
+    let mut h =
+        E2eHarness::with_auto_reconnect("xwayland-wprsd-restart", ClientOptions::default(), true);
+    let wayland_sock = h.socket_path().with_file_name("wprs-xwayland-e2e.sock");
+    let bind_wayland_listener = |path: &Path| -> UnixListener {
+        let _ = fs::remove_file(path);
+        let listener = UnixListener::bind(path).expect("Failed to bind E2E Wayland socket.");
+        listener
+            .set_nonblocking(true)
+            .expect("Failed to set Wayland listener nonblocking.");
+        listener
+    };
+    let mut wl_listener = Some(bind_wayland_listener(&wayland_sock));
+
+    let mut xw_loop: EventLoop<WprsState> =
+        EventLoop::try_new().expect("Failed to create xwayland-xdg-shell EventLoop.");
+    let mut xw_display: Display<WprsState> =
+        Display::new().expect("Failed to create xwayland-xdg-shell inner Display.");
+    let mut xw_state = WprsState::new_detached(
+        xw_display.handle(),
+        xw_loop.handle(),
+        DecorationBehavior::AlwaysDisabled,
+        XwaylandOptions {
+            display: None,
+            env: [] as [(&OsStr, &OsStr); 0],
+        },
+    );
+    xw_state
+        .compositor_state
+        .seat
+        .add_keyboard(Default::default(), 200, 200)
+        .expect("Failed to add keyboard to xwayland-xdg-shell inner seat.");
+    xw_state.compositor_state.seat.add_pointer();
+
+    let mut reconnect_cfg = OuterReconnectConfig::for_socket_path(wayland_sock.clone(), true);
+    reconnect_cfg.initial_backoff = Duration::from_millis(25);
+    reconnect_cfg.max_backoff = Duration::from_millis(100);
+    xw_state.start_outer_wayland_reconnect(reconnect_cfg, None);
+
+    fn pump_all_until(
+        h: &mut E2eHarness,
+        wl_listener: &Option<UnixListener>,
+        xw_loop: &mut EventLoop<WprsState>,
+        xw_display: &mut Display<WprsState>,
+        xw_state: &mut WprsState,
+        timeout: Duration,
+        description: &str,
+        mut pred: impl FnMut(&E2eHarness, &WprsState) -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(listener) = wl_listener
+                && h.server.is_running()
+            {
+                while let Ok((stream, _)) = listener.accept() {
+                    h.server.insert_app_client(stream);
+                }
+            }
+            xw_display
+                .dispatch_clients(xw_state)
+                .expect("xw_display dispatch_clients failed.");
+            xw_loop
+                .dispatch(Some(Duration::ZERO), xw_state)
+                .expect("xw_loop dispatch failed.");
+            xw_display
+                .flush_clients()
+                .expect("xw_display flush_clients failed.");
+            h.pump_once();
+            if pred(h, xw_state) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Timed out after {timeout:?} waiting for: {description}",
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    pump_all_until(
+        &mut h,
+        &wl_listener,
+        &mut xw_loop,
+        &mut xw_display,
+        &mut xw_state,
+        DEFAULT_TIMEOUT,
+        "Xwayland ready and xwayland-xdg-shell connected to wprsd #1",
+        |_, xw| {
+            xw.compositor_state.x11_display_number.is_some()
+                && xw.outer.is_some()
+                && xw.connected_outer_sessions() == 1
+                && !xw.compositor_state.outputs.is_empty()
+        },
+    );
+
+    let x11_display = xw_state
+        .compositor_state
+        .x11_display_number
+        .expect("Xwayland display number missing.");
+    let (x11_conn, screen_num) = RustConnection::connect(Some(&format!(":{x11_display}")))
+        .expect("Failed to connect x11rb client to Xwayland.");
+    let screen = &x11_conn.setup().roots[screen_num];
+    let win = x11_conn.generate_id().unwrap();
+    let gc_left = x11_conn.generate_id().unwrap();
+    let gc_right = x11_conn.generate_id().unwrap();
+    x11_conn
+        .create_window(
+            screen.root_depth,
+            win,
+            screen.root,
+            0,
+            0,
+            96,
+            64,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new()
+                .background_pixel(0x0033_88CC)
+                .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY),
+        )
+        .unwrap();
+    x11_conn
+        .change_property8(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"X11 Survives wprsd Restart",
+        )
+        .unwrap();
+    x11_conn
+        .change_property8(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"xapp\0XApp\0",
+        )
+        .unwrap();
+    x11_conn
+        .create_gc(gc_left, win, &CreateGCAux::new().foreground(0x0033_88CC))
+        .unwrap();
+    x11_conn
+        .create_gc(gc_right, win, &CreateGCAux::new().foreground(0x00EE_5522))
+        .unwrap();
+    x11_conn.map_window(win).unwrap();
+    x11_conn.flush().unwrap();
+
+    // Paint once as soon as Xwayland sends Expose, then keep the X11 app idle
+    // across the entire wprsd restart to verify RetainedBuffer pixel survival.
+    let mut painted = false;
+    let pixels_match = |buf: &HostBufferSnapshot| -> bool {
+        if buf.width != 96 || buf.height != 64 || buf.pixels.len() < 96 * 64 * 4 {
+            return false;
+        }
+        let stride = (buf.width as usize) * 4;
+        for y in [4usize, 32, 60] {
+            let left = &buf.pixels[y * stride + 12 * 4..y * stride + 12 * 4 + 3];
+            let right = &buf.pixels[y * stride + 72 * 4..y * stride + 72 * 4 + 3];
+            if left != [0xCC, 0x88, 0x33] || right != [0x22, 0x55, 0xEE] {
+                return false;
+            }
+        }
+        true
+    };
+
+    pump_all_until(
+        &mut h,
+        &wl_listener,
+        &mut xw_loop,
+        &mut xw_display,
+        &mut xw_state,
+        DEFAULT_TIMEOUT,
+        "X11 window mapped on MockHost through wprsd #1 -> wprsc with expected pixels",
+        |h, _| {
+            while let Ok(Some(ev)) = x11_conn.poll_for_event() {
+                if matches!(ev, X11Event::Expose(_)) && !painted {
+                    x11_conn
+                        .poly_fill_rectangle(
+                            win,
+                            gc_left,
+                            &[X11Rect {
+                                x: 0,
+                                y: 0,
+                                width: 48,
+                                height: 64,
+                            }],
+                        )
+                        .unwrap();
+                    x11_conn
+                        .poly_fill_rectangle(
+                            win,
+                            gc_right,
+                            &[X11Rect {
+                                x: 48,
+                                y: 0,
+                                width: 48,
+                                height: 64,
+                            }],
+                        )
+                        .unwrap();
+                    x11_conn.flush().unwrap();
+                    painted = true;
+                }
+            }
+            painted
+                && h.host.toplevel_count() == 1
+                && h.host.toplevel_title(0).as_deref() == Some("X11 Survives wprsd Restart")
+                && h.host.toplevel_app_id(0).as_deref() == Some("XApp")
+                && h.host.toplevel_buffer(0).is_some_and(pixels_match)
+        },
+    );
+    let initial_host_surface_id = h.host.toplevel_surface_id(0);
+
+    // Stop wprsd #1 completely (dropping both transport and Wayland sockets).
+    wl_listener = None;
+    let _ = fs::remove_file(&wayland_sock);
+    h.stop_server();
+
+    pump_all_until(
+        &mut h,
+        &wl_listener,
+        &mut xw_loop,
+        &mut xw_display,
+        &mut xw_state,
+        DEFAULT_TIMEOUT,
+        "both xwayland-xdg-shell and wprsc detect wprsd #1 shutdown and retain state",
+        |h, xw| {
+            xw.outer.is_none()
+                && !xw.surfaces.is_empty()
+                && h.client
+                    .as_ref()
+                    .is_some_and(|c| c.state.is_transport_closed())
+        },
+    );
+
+    // Verify X11 app and window are still alive and viewable while detached,
+    // without repainting.
+    let attrs = x11_conn
+        .get_window_attributes(win)
+        .unwrap()
+        .reply()
+        .expect("X11 window should remain alive while wprsd is down.");
+    assert_eq!(attrs.map_state, MapState::VIEWABLE);
+
+    // Start wprsd #2 on the same transport and Wayland socket paths.
+    h.start_restarted_server(ServerOptions::default());
+    wl_listener = Some(bind_wayland_listener(&wayland_sock));
+
+    pump_all_until(
+        &mut h,
+        &wl_listener,
+        &mut xw_loop,
+        &mut xw_display,
+        &mut xw_state,
+        DEFAULT_TIMEOUT,
+        "both wprsc and xwayland-xdg-shell auto-reconnect to wprsd #2 and restore idle X11 pixels on MockHost",
+        |h, xw| {
+            h.client.as_ref().is_some_and(|c| {
+                c.state.connected_sessions() == 2 && !c.state.is_transport_closed()
+            }) && xw.outer.is_some()
+                && xw.connected_outer_sessions() == 2
+                && h.host.toplevel_count() == 1
+                && h.host.toplevel_surface_id(0) != initial_host_surface_id
+                && h.host.toplevel_title(0).as_deref() == Some("X11 Survives wprsd Restart")
+                && h.host.toplevel_app_id(0).as_deref() == Some("XApp")
+                && h.host.toplevel_buffer(0).is_some_and(pixels_match)
+        },
+    );
+
+    // Verify X11 client remained healthy across the full restart.
+    let post_attrs = x11_conn
+        .get_window_attributes(win)
+        .unwrap()
+        .reply()
+        .expect("X11 window should remain alive after wprsd #2 reconnect.");
+    assert_eq!(post_attrs.map_state, MapState::VIEWABLE);
+
+    drop(x11_conn);
+    xw_state.stop_for_shutdown();
+    drop(xw_state);
+    drop(xw_loop);
+    drop(xw_display);
+    drop(wl_listener);
+    let _ = fs::remove_file(&wayland_sock);
+}

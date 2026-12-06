@@ -842,18 +842,27 @@ fn test_xwayland_xdg_shell_internal_fixes_v1_and_outer_teardown_order_wire() {
     let comp_wl_surface: OuterWlSurface = inner_server_client
         .object_from_protocol_id(&h.state.dh, inner_surface.id().protocol_id())
         .unwrap();
-    let xws = XWaylandSurface::new(
-        &comp_wl_surface,
-        &h.state.client_state.compositor_state,
-        &h.state.client_state.qh,
-        &mut h.state.surface_bimap,
-    )
-    .unwrap();
+    let xws = {
+        let outer = h.state.outer.as_ref().unwrap();
+        XWaylandSurface::new(
+            &comp_wl_surface,
+            &outer.client_state.compositor_state,
+            &outer.client_state.qh,
+            &mut h.state.surface_bimap,
+        )
+        .unwrap()
+    };
     let outer_surface_proto_id = xws.wl_surface().id().protocol_id();
     h.state.surfaces.insert(comp_wl_surface.id(), xws);
     h.sync_outer();
 
-    let outer_registry = h.state.client_state.registry_state.registry().clone();
+    let outer_registry = h
+        .state
+        .client_state()
+        .unwrap()
+        .registry_state
+        .registry()
+        .clone();
     assert_eq!(
         outer_registry.id(),
         h.global_list_registry_id,
@@ -944,7 +953,13 @@ fn test_xwayland_xdg_shell_outer_fixes_missing_and_dynamic_add_wire() {
     assert!(h.outer_host.events.is_empty());
     assert_eq!(h.outer_object_count("wl_registry"), 1);
     assert_eq!(h.outer_object_count("wl_fixes"), 0);
-    let outer_registry = h.state.client_state.registry_state.registry().clone();
+    let outer_registry = h
+        .state
+        .client_state()
+        .unwrap()
+        .registry_state
+        .registry()
+        .clone();
 
     let FixesHarness {
         mut outer_display,
@@ -995,7 +1010,13 @@ fn test_xwayland_xdg_shell_outer_fixes_missing_and_dynamic_add_wire() {
     );
     assert_eq!(h2.outer_object_count("wl_fixes"), 1);
 
-    let outer_registry2 = h2.state.client_state.registry_state.registry().clone();
+    let outer_registry2 = h2
+        .state
+        .client_state()
+        .unwrap()
+        .registry_state
+        .registry()
+        .clone();
     let outer_reg2_proto_id = outer_registry2.id().protocol_id();
     h2.outer_host.events.clear();
 

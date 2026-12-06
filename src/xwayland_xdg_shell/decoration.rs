@@ -309,6 +309,9 @@ pub fn handle_window_frame_pointer_event(
         return Ok(());
     };
 
+    let Some(outer) = state.outer.as_mut() else {
+        return Ok(());
+    };
     let Some(x11_surface) = xwayland_surface.x11_surface.as_ref().cloned() else {
         return Ok(());
     };
@@ -316,7 +319,7 @@ pub fn handle_window_frame_pointer_event(
         Some(Role::SubSurface(subsurface)) => {
             subsurface
                 .handle_pointer_event(
-                    &mut state.client_state,
+                    &mut outer.client_state,
                     &x11_surface,
                     conn,
                     qh,
@@ -328,7 +331,7 @@ pub fn handle_window_frame_pointer_event(
         Some(Role::XdgToplevel(toplevel)) => {
             toplevel
                 .handle_pointer_event(
-                    &mut state.client_state,
+                    &mut outer.client_state,
                     &x11_surface,
                     conn,
                     qh,

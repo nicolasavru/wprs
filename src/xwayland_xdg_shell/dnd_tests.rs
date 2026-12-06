@@ -1391,13 +1391,16 @@ mod wire {
                 .object_from_protocol_id(&self.state.dh, inner_surface.id().protocol_id())
                 .unwrap();
             let comp_id = comp_wl_surface.id();
-            let xws = XWaylandSurface::new(
-                &comp_wl_surface,
-                &self.state.client_state.compositor_state,
-                &self.state.client_state.qh,
-                &mut self.state.surface_bimap,
-            )
-            .unwrap();
+            let xws = {
+                let outer = self.state.outer.as_ref().unwrap();
+                XWaylandSurface::new(
+                    &comp_wl_surface,
+                    &outer.client_state.compositor_state,
+                    &outer.client_state.qh,
+                    &mut self.state.surface_bimap,
+                )
+                .unwrap()
+            };
             let outer_proto_id = xws.wl_surface().id().protocol_id();
             self.state.surfaces.insert(comp_id.clone(), xws);
             self.inner_clients.push((inner_conn, inner_surface));
@@ -1438,9 +1441,12 @@ mod wire {
     fn test_xwayland_dnd_outgoing_lifecycle_and_pipe_relay_wire() {
         let mut h = DndHarness::new();
         let (comp_id, outer_origin_id) = h.register_test_surface();
-        let seat = h.state.client_state.seat_objects[0].seat.clone();
-        h.state.client_state.last_pointer_press = Some((seat, 777));
-        h.state.client_state.last_pointer_press_surface = Some(comp_id);
+        let seat = h.state.client_state().unwrap().seat_objects[0].seat.clone();
+        h.state.client_state_mut().unwrap().last_pointer_press = Some((seat, 777));
+        h.state
+            .client_state_mut()
+            .unwrap()
+            .last_pointer_press_surface = Some(comp_id);
 
         // 96 KiB payload (>64 KiB Linux pipe buffer) exercises backpressured PipePump relay.
         let payload: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 251) as u8).collect();
@@ -1620,9 +1626,12 @@ mod wire {
         assert!(src_no_serial.state.lock().unwrap().cancelled_count >= 1);
 
         // 2. Outer `wl_data_source.cancelled` cancels active drag cleanly.
-        let seat = h.state.client_state.seat_objects[0].seat.clone();
-        h.state.client_state.last_pointer_press = Some((seat.clone(), 888));
-        h.state.client_state.last_pointer_press_surface = Some(comp_id.clone());
+        let seat = h.state.client_state().unwrap().seat_objects[0].seat.clone();
+        h.state.client_state_mut().unwrap().last_pointer_press = Some((seat.clone(), 888));
+        h.state
+            .client_state_mut()
+            .unwrap()
+            .last_pointer_press_surface = Some(comp_id.clone());
         let src_cancel = MockInnerX11Source::new(vec!["text/plain".to_owned()], Vec::new());
         src_cancel.set_actions(&[SmithayDndAction::Copy]);
         h.install_mock_x11_drag(src_cancel.clone());
@@ -1650,8 +1659,11 @@ mod wire {
 
         // 3. Dropping `WprsState` mid-drag destroys outer `wl_data_source`
         //    strictly BEFORE `wl_fixes.destroy_registry` and `wl_fixes.destroy`.
-        h.state.client_state.last_pointer_press = Some((seat, 999));
-        h.state.client_state.last_pointer_press_surface = Some(comp_id);
+        h.state.client_state_mut().unwrap().last_pointer_press = Some((seat, 999));
+        h.state
+            .client_state_mut()
+            .unwrap()
+            .last_pointer_press_surface = Some(comp_id);
         let src_drop = MockInnerX11Source::new(vec!["text/plain".to_owned()], Vec::new());
         src_drop.set_actions(&[SmithayDndAction::Copy]);
         h.install_mock_x11_drag(src_drop.clone());
@@ -1665,7 +1677,8 @@ mod wire {
         let outer_src_2_pid = h.outer_host.sources.last().unwrap().id().protocol_id();
         let outer_registry_pid = h
             .state
-            .client_state
+            .client_state()
+            .unwrap()
             .registry_state
             .registry()
             .id()
@@ -1776,9 +1789,12 @@ mod wire {
             .clone()
             .expect("outer wl_pointer must exist");
 
-        let seat = h.state.client_state.seat_objects[0].seat.clone();
-        h.state.client_state.last_pointer_press = Some((seat.clone(), 555));
-        h.state.client_state.last_pointer_press_surface = Some(comp_id.clone());
+        let seat = h.state.client_state().unwrap().seat_objects[0].seat.clone();
+        h.state.client_state_mut().unwrap().last_pointer_press = Some((seat.clone(), 555));
+        h.state
+            .client_state_mut()
+            .unwrap()
+            .last_pointer_press_surface = Some(comp_id.clone());
 
         // Start an outgoing drag from X11.
         let src = MockInnerX11Source::new(vec!["text/plain".to_owned()], Vec::new());
@@ -1822,8 +1838,11 @@ mod wire {
 
         // Seat removal mid-drag also cleans up outgoing state cleanly.
         let (comp_id_2, _) = h.register_test_surface();
-        h.state.client_state.last_pointer_press = Some((seat.clone(), 556));
-        h.state.client_state.last_pointer_press_surface = Some(comp_id_2);
+        h.state.client_state_mut().unwrap().last_pointer_press = Some((seat.clone(), 556));
+        h.state
+            .client_state_mut()
+            .unwrap()
+            .last_pointer_press_surface = Some(comp_id_2);
         let src_2 = MockInnerX11Source::new(vec!["text/plain".to_owned()], Vec::new());
         src_2.set_actions(&[SmithayDndAction::Copy]);
         h.install_mock_x11_drag(src_2.clone());
@@ -2366,7 +2385,9 @@ mod wire {
         assert!(
             wait_for(&mut h, Duration::from_secs(5), |h| {
                 h.state.compositor_state.pressed_buttons.contains(&BTN_LEFT)
-                    && h.state.client_state.last_pointer_press.is_some()
+                    && h.state
+                        .client_state()
+                        .is_some_and(|cs| cs.last_pointer_press.is_some())
             }),
             "outer pointer press was not recorded"
         );

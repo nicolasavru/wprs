@@ -1,0 +1,1507 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Reconnectable outer Wayland connection driver, zero-steady-state-overhead
+//! pixel retention, and topological window re-materialization for
+//! `xwayland-xdg-shell`.
+
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fmt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::Duration;
+
+use calloop::EventSource;
+use calloop::LoopSignal;
+use calloop::Poll;
+use calloop::PostAction;
+use calloop::Readiness;
+use calloop::RegistrationToken;
+use calloop::Token;
+use calloop::TokenFactory;
+use calloop::channel;
+use calloop::channel::Event as ChannelEvent;
+use calloop::timer::TimeoutAction;
+use calloop::timer::Timer;
+use smithay::backend::input::ButtonState;
+use smithay::backend::input::InputTime;
+use smithay::input::pointer::ButtonEvent;
+use smithay::input::pointer::MotionEvent;
+use smithay::reexports::wayland_server::backend::ObjectId as CompositorObjectId;
+use smithay::utils::IsAlive;
+use smithay::utils::SERIAL_COUNTER;
+use smithay::wayland::compositor;
+use smithay::wayland::compositor::SurfaceAttributes;
+use smithay::wayland::selection::SelectionTarget;
+use smithay::wayland::selection::data_device;
+use smithay::wayland::selection::primary_selection;
+use smithay::xwayland::xwm::WmWindowType;
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::reexports::client::Connection;
+use smithay_client_toolkit::reexports::client::Dispatch;
+use smithay_client_toolkit::reexports::client::DispatchError;
+use smithay_client_toolkit::reexports::client::EventQueue;
+use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::globals::GlobalList;
+use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
+use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+use smithay_client_toolkit::reexports::client::protocol::wl_callback::WlCallback;
+
+use crate::buffer_pointer::BufferPointer;
+use crate::client::reconnect::DEFAULT_INITIAL_BACKOFF;
+use crate::client::reconnect::DEFAULT_MAX_BACKOFF;
+use crate::client::reconnect::DEFAULT_STABILITY_WINDOW;
+use crate::client::reconnect::ReconnectBackoff;
+use crate::client_utils::FrameDamage;
+use crate::client_utils::HostRegistryTeardown;
+use crate::filtering;
+use crate::prelude::*;
+use crate::serialization::geometry::Rectangle as SerRectangle;
+use crate::serialization::wayland::BufferMetadata;
+use crate::time::BootTime;
+use crate::xwayland_xdg_shell::OuterWaylandSession;
+use crate::xwayland_xdg_shell::WaylandWindowType;
+use crate::xwayland_xdg_shell::WprsState;
+use crate::xwayland_xdg_shell::classify_wayland_window_type;
+use crate::xwayland_xdg_shell::client::Role;
+use crate::xwayland_xdg_shell::client::WprsClientState;
+use crate::xwayland_xdg_shell::client::copy_row_bands_or_full;
+use crate::xwayland_xdg_shell::compositor::associate_x11_surface;
+
+/// Result of establishing a fresh outer Wayland connection and completing
+/// initial `wl_registry` global enumeration.
+pub type OuterWaylandConnectResult = Result<(Connection, GlobalList, EventQueue<WprsState>)>;
+
+/// Pluggable factory that connects to the outer Wayland compositor and runs
+/// `registry_queue_init`.
+pub type OuterWaylandConnector = Arc<dyn Fn() -> OuterWaylandConnectResult + Send + Sync + 'static>;
+
+/// Snapshot of an `XWaylandSurface`'s latest committed pixels held ONLY while
+/// detached from the outer Wayland compositor (`None` during steady-state
+/// connected operation).
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct RetainedBuffer {
+    pub metadata: BufferMetadata,
+    pub pixels: Vec<u8>,
+}
+
+impl RetainedBuffer {
+    /// Returns `stride * height` in bytes for `metadata`, or `None` if any
+    /// dimension is non-positive or overflows `usize`.
+    pub fn byte_len(metadata: BufferMetadata) -> Option<usize> {
+        let _width = usize::try_from(metadata.width).ok().filter(|&w| w > 0)?;
+        let stride = usize::try_from(metadata.stride).ok().filter(|&s| s > 0)?;
+        let height = usize::try_from(metadata.height).ok().filter(|&h| h > 0)?;
+        stride.checked_mul(height)
+    }
+
+    /// Copies the first `stride * height` bytes from `raw` into a
+    /// [`RetainedBuffer`], returning `None` if `raw` is shorter or empty.
+    pub fn from_slice(metadata: BufferMetadata, raw: &[u8]) -> Option<Self> {
+        let len = Self::byte_len(metadata)?;
+        if len == 0 || raw.len() < len {
+            return None;
+        }
+        Some(Self {
+            metadata,
+            pixels: raw[..len].to_vec(),
+        })
+    }
+
+    /// Copies a full frame from `data` into a newly allocated
+    /// [`RetainedBuffer`].
+    pub fn from_buffer_pointer(metadata: BufferMetadata, data: BufferPointer<u8>) -> Result<Self> {
+        metadata.validate().location(loc!())?;
+        let len = Self::byte_len(metadata).context(loc!(), "Retained buffer size overflow.")?;
+        if data.len() < len {
+            bail!(
+                "Buffer data shorter than metadata ({} < {len}).",
+                data.len()
+            );
+        }
+        let mut pixels = vec![0u8; len];
+        let (src, _) = data.split_at(len);
+        src.copy_to_nonoverlapping(&mut pixels);
+        Ok(Self { metadata, pixels })
+    }
+
+    /// Updates `self` in place from `data` when `metadata` matches (copying
+    /// only dirty row bands when partial damage applies), or reallocates on
+    /// dimension, stride, or format changes.
+    pub fn update_from_buffer_pointer(
+        &mut self,
+        metadata: BufferMetadata,
+        data: BufferPointer<u8>,
+        damage: &[SerRectangle<i32>],
+    ) -> Result<()> {
+        metadata.validate().location(loc!())?;
+        let len = Self::byte_len(metadata).context(loc!(), "Retained buffer size overflow.")?;
+        if data.len() < len {
+            bail!(
+                "Buffer data shorter than metadata ({} < {len}).",
+                data.len()
+            );
+        }
+        let (src, _) = data.split_at(len);
+        if self.metadata == metadata && self.pixels.len() == len {
+            let bands =
+                filtering::compute_partial_row_bands(damage, metadata.width, metadata.height);
+            copy_row_bands_or_full(
+                src,
+                bands.as_deref(),
+                metadata.stride as usize,
+                &mut self.pixels,
+            );
+        } else {
+            self.metadata = metadata;
+            self.pixels.resize(len, 0);
+            src.copy_to_nonoverlapping(&mut self.pixels);
+        }
+        Ok(())
+    }
+}
+
+/// Descriptor of a surviving X11 surface used to compute deterministic
+/// parent-before-child topological re-materialization order.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct RematerializeNode<Id> {
+    pub surface_id: Id,
+    pub x11_window_id: u32,
+    pub transient_for: Option<u32>,
+    pub window_type: Option<WmWindowType>,
+    pub is_override_redirect: bool,
+}
+
+/// Orders surviving X11 surfaces deterministically for outer re-materialization:
+///
+/// 1. Standalone toplevels (sorted by `x11_window_id`).
+/// 2. Iterative passes for subsurfaces and explicit-parent popups whose
+///    surviving `WM_TRANSIENT_FOR` parent is already materialized.
+/// 3. Implicit-parent popups (override-redirect or popup types with no
+///    surviving `WM_TRANSIENT_FOR` parent) once toplevels and explicit-parent
+///    subsurfaces are materialized.
+/// 4. Any remaining nodes (such as a mutual `WM_TRANSIENT_FOR` cycle), emitted
+///    in `x11_window_id` order so the first falls back to `Toplevel`.
+pub fn order_surfaces_for_rematerialization<Id>(mut nodes: Vec<RematerializeNode<Id>>) -> Vec<Id> {
+    nodes.sort_by_key(|node| node.x11_window_id);
+
+    let known_windows: HashSet<u32> = nodes.iter().map(|node| node.x11_window_id).collect();
+    let mut ordered = Vec::with_capacity(nodes.len());
+    let mut materialized_windows = HashSet::with_capacity(nodes.len());
+
+    struct PendingNode<Id> {
+        surface_id: Id,
+        x11_window_id: u32,
+        explicit_parent_window: Option<u32>,
+    }
+
+    let mut explicit_dependents = Vec::new();
+    let mut implicit_popups = Vec::new();
+
+    for node in nodes {
+        let explicit_parent_window = node
+            .transient_for
+            .filter(|&parent| parent != node.x11_window_id && known_windows.contains(&parent));
+        let target_type = classify_wayland_window_type(
+            node.window_type,
+            node.is_override_redirect,
+            explicit_parent_window.is_some(),
+        );
+        match target_type {
+            WaylandWindowType::Toplevel => {
+                materialized_windows.insert(node.x11_window_id);
+                ordered.push(node.surface_id);
+            },
+            WaylandWindowType::SubSurface | WaylandWindowType::Popup => {
+                if explicit_parent_window.is_some() {
+                    explicit_dependents.push(PendingNode {
+                        surface_id: node.surface_id,
+                        x11_window_id: node.x11_window_id,
+                        explicit_parent_window,
+                    });
+                } else {
+                    implicit_popups.push(PendingNode {
+                        surface_id: node.surface_id,
+                        x11_window_id: node.x11_window_id,
+                        explicit_parent_window: None,
+                    });
+                }
+            },
+        }
+    }
+
+    // Resolve nested explicit `WM_TRANSIENT_FOR` chains iteratively.
+    loop {
+        let mut progressed = false;
+        let mut next_pending = Vec::new();
+        for node in explicit_dependents {
+            if node
+                .explicit_parent_window
+                .is_some_and(|parent| materialized_windows.contains(&parent))
+            {
+                materialized_windows.insert(node.x11_window_id);
+                ordered.push(node.surface_id);
+                progressed = true;
+            } else {
+                next_pending.push(node);
+            }
+        }
+        explicit_dependents = next_pending;
+        if !progressed || explicit_dependents.is_empty() {
+            break;
+        }
+    }
+
+    // Emit implicit-parent popups after toplevels and explicit-parent dialogs.
+    for node in implicit_popups {
+        materialized_windows.insert(node.x11_window_id);
+        ordered.push(node.surface_id);
+    }
+
+    // Fallback for cyclic or unresolved `WM_TRANSIENT_FOR` chains.
+    for node in explicit_dependents {
+        ordered.push(node.surface_id);
+    }
+
+    ordered
+}
+
+/// Resolves an outer Wayland display name (from `--outer-wayland-display` or
+/// `$WAYLAND_DISPLAY`) and optional `$XDG_RUNTIME_DIR` into a Unix socket path.
+pub fn resolve_outer_wayland_socket_path(
+    outer_wayland_display: Option<&str>,
+    env_wayland_display: Option<&OsStr>,
+    xdg_runtime_dir: Option<&OsStr>,
+) -> Result<PathBuf> {
+    let display = outer_wayland_display
+        .filter(|s| !s.is_empty())
+        .map(OsStr::new)
+        .or_else(|| env_wayland_display.filter(|s| !s.is_empty()))
+        .context(
+            loc!(),
+            "Neither --outer-wayland-display nor WAYLAND_DISPLAY is set.",
+        )?;
+
+    let path = PathBuf::from(display);
+    if path.is_absolute() {
+        return Ok(path);
+    }
+
+    let runtime_dir = xdg_runtime_dir
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .with_context(loc!(), || {
+            format!(
+                "Cannot resolve relative outer Wayland display {display:?}: XDG_RUNTIME_DIR is not set."
+            )
+        })?;
+    if !runtime_dir.is_absolute() {
+        bail!(
+            "Cannot resolve relative outer Wayland display {display:?}: XDG_RUNTIME_DIR {runtime_dir:?} is not absolute."
+        );
+    }
+    Ok(runtime_dir.join(path))
+}
+
+/// Connects to an outer Wayland compositor at `socket_path` and completes the
+/// initial `wl_registry` global enumeration roundtrip.
+#[instrument(level = "debug")]
+pub fn connect_outer_wayland_path(socket_path: &Path) -> OuterWaylandConnectResult {
+    let stream = UnixStream::connect(socket_path).with_context(loc!(), || {
+        format!(
+            "Failed to connect to outer Wayland socket {}.",
+            socket_path.display()
+        )
+    })?;
+    let conn = Connection::from_socket(stream).with_context(loc!(), || {
+        format!(
+            "Failed to initialize Wayland client backend on {}.",
+            socket_path.display()
+        )
+    })?;
+    let (globals, event_queue) = registry_queue_init(&conn).with_context(loc!(), || {
+        format!(
+            "Failed to enumerate globals on outer Wayland socket {}.",
+            socket_path.display()
+        )
+    })?;
+    Ok((conn, globals, event_queue))
+}
+
+/// Builds an [`OuterWaylandConnector`] that connects to `socket_path`.
+pub fn connector_for_socket_path(socket_path: PathBuf) -> OuterWaylandConnector {
+    Arc::new(move || connect_outer_wayland_path(&socket_path))
+}
+
+/// Event yielded by [`ReconnectableWaylandSource`].
+#[derive(Debug)]
+pub(crate) enum OuterWaylandEvent {
+    Dispatch,
+    Disconnected(String),
+}
+
+// TODO: Drop `ReconnectableWaylandSource` once upstream
+// `calloop-wayland-source` surfaces compositor disconnect as an event instead
+// of returning `Err` from `before_sleep`/`process_events` (which aborts
+// `EventLoop::run`) and ignoring `WaylandError::Protocol` in
+// `flush_queue`/`before_handle_events`.
+/// `calloop` [`EventSource`] wrapping [`WaylandSource`] so outer compositor
+/// disconnects and protocol errors deliver [`OuterWaylandEvent::Disconnected`]
+/// and remove only this source instead of aborting the event loop.
+#[derive(Debug)]
+pub(crate) struct ReconnectableWaylandSource<D> {
+    inner: WaylandSource<D>,
+    disconnect_token: Option<Token>,
+    pending_disconnect: Option<String>,
+    disconnected: bool,
+}
+
+impl<D> ReconnectableWaylandSource<D> {
+    pub(crate) fn new(conn: Connection, queue: EventQueue<D>) -> Self {
+        Self {
+            inner: WaylandSource::new(conn, queue),
+            disconnect_token: None,
+            pending_disconnect: None,
+            disconnected: false,
+        }
+    }
+}
+
+impl<D> EventSource for ReconnectableWaylandSource<D> {
+    type Event = OuterWaylandEvent;
+    type Metadata = EventQueue<D>;
+    type Ret = std::result::Result<usize, DispatchError>;
+    type Error = calloop::Error;
+
+    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+
+    fn process_events<F>(
+        &mut self,
+        readiness: Readiness,
+        token: Token,
+        mut callback: F,
+    ) -> calloop::Result<PostAction>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        if self.disconnected {
+            return Ok(PostAction::Remove);
+        }
+
+        if let Some(reason) = self.pending_disconnect.take() {
+            self.disconnected = true;
+            let _ = callback(OuterWaylandEvent::Disconnected(reason), self.inner.queue());
+            return Ok(PostAction::Remove);
+        }
+
+        let res = self.inner.process_events(readiness, token, |(), queue| {
+            callback(OuterWaylandEvent::Dispatch, queue)
+        });
+
+        let disconnect_reason = match res {
+            Ok(_) => self
+                .inner
+                .connection()
+                .backend()
+                .last_error()
+                .map(|err| err.to_string()),
+            Err(err) => Some(err.to_string()),
+        };
+
+        if let Some(reason) = disconnect_reason {
+            self.disconnected = true;
+            let _ = callback(OuterWaylandEvent::Disconnected(reason), self.inner.queue());
+            return Ok(PostAction::Remove);
+        }
+
+        Ok(PostAction::Continue)
+    }
+
+    fn register(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.disconnect_token = Some(token_factory.token());
+        self.inner.register(poll, token_factory)
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.inner.reregister(poll, token_factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.inner.unregister(poll)
+    }
+
+    fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
+        if self.disconnected {
+            return Ok(None);
+        }
+        if let Some(err) = self.inner.connection().backend().last_error() {
+            self.pending_disconnect = Some(err.to_string());
+            return Ok(Some((
+                Readiness::EMPTY,
+                self.disconnect_token
+                    .expect("ReconnectableWaylandSource registered before before_sleep"),
+            )));
+        }
+        match self.inner.before_sleep() {
+            Ok(synthetic) => Ok(synthetic),
+            Err(err) => {
+                self.pending_disconnect = Some(err.to_string());
+                Ok(Some((
+                    Readiness::EMPTY,
+                    self.disconnect_token
+                        .expect("ReconnectableWaylandSource registered before before_sleep"),
+                )))
+            },
+        }
+    }
+
+    fn before_handle_events(&mut self, events: calloop::EventIterator<'_>) {
+        if self.disconnected || self.pending_disconnect.is_some() {
+            return;
+        }
+        self.inner.before_handle_events(events);
+    }
+}
+
+/// Configuration for `xwayland-xdg-shell`'s outer Wayland reconnect driver.
+#[derive(Clone)]
+pub struct OuterReconnectConfig {
+    pub connector: OuterWaylandConnector,
+    pub target_description: String,
+    pub auto_reconnect: bool,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub stability_window: Duration,
+}
+
+impl fmt::Debug for OuterReconnectConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OuterReconnectConfig")
+            .field("target_description", &self.target_description)
+            .field("auto_reconnect", &self.auto_reconnect)
+            .field("initial_backoff", &self.initial_backoff)
+            .field("max_backoff", &self.max_backoff)
+            .field("stability_window", &self.stability_window)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OuterReconnectConfig {
+    /// Creates an [`OuterReconnectConfig`] with the default exponential
+    /// backoff parameters (`200 ms` initial, `5 s` max, `5 s` stability
+    /// window).
+    pub fn new(
+        connector: OuterWaylandConnector,
+        target_description: impl Into<String>,
+        auto_reconnect: bool,
+    ) -> Self {
+        Self {
+            connector,
+            target_description: target_description.into(),
+            auto_reconnect,
+            initial_backoff: DEFAULT_INITIAL_BACKOFF,
+            max_backoff: DEFAULT_MAX_BACKOFF,
+            stability_window: DEFAULT_STABILITY_WINDOW,
+        }
+    }
+
+    /// Creates an [`OuterReconnectConfig`] targeting `socket_path`.
+    pub fn for_socket_path(socket_path: PathBuf, auto_reconnect: bool) -> Self {
+        let description = socket_path.display().to_string();
+        Self::new(
+            connector_for_socket_path(socket_path),
+            description,
+            auto_reconnect,
+        )
+    }
+}
+
+#[derive(Debug)]
+enum OuterConnectionPhase {
+    Connected {
+        session_id: u64,
+        wayland_source_token: RegistrationToken,
+    },
+    WaitingBackoff {
+        backoff_id: u64,
+        timer_token: RegistrationToken,
+    },
+    Connecting {
+        attempt_id: u64,
+        result_token: RegistrationToken,
+        cancelled: Arc<AtomicBool>,
+    },
+    Stopped,
+}
+
+#[derive(Debug)]
+pub(crate) struct OuterReconnectDriver {
+    config: OuterReconnectConfig,
+    backoff: ReconnectBackoff,
+    phase: OuterConnectionPhase,
+    next_generation: u64,
+    connected_sessions: u64,
+    reconnect_attempts: u64,
+    stop_loop_signal: Option<LoopSignal>,
+    terminal_error: Option<anyhow::Error>,
+}
+
+impl OuterReconnectDriver {
+    fn new(config: OuterReconnectConfig, stop_loop_signal: Option<LoopSignal>) -> Self {
+        let backoff = ReconnectBackoff::new(
+            config.initial_backoff,
+            config.max_backoff,
+            config.stability_window,
+        );
+        Self {
+            config,
+            backoff,
+            phase: OuterConnectionPhase::Stopped,
+            next_generation: 1,
+            connected_sessions: 0,
+            reconnect_attempts: 0,
+            stop_loop_signal,
+            terminal_error: None,
+        }
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        let generation = self.next_generation;
+        self.next_generation = self
+            .next_generation
+            .checked_add(1)
+            .expect("OuterReconnectDriver generation overflowed u64");
+        generation
+    }
+
+    fn is_stopped(&self) -> bool {
+        matches!(self.phase, OuterConnectionPhase::Stopped)
+    }
+}
+
+/// Callback user data for the non-blocking `wl_display.sync` issued right after
+/// attaching a new outer Wayland connection.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct InitialOuterSyncData {
+    session_id: u64,
+}
+
+impl Dispatch<WlCallback, InitialOuterSyncData> for WprsState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlCallback,
+        event: wl_callback::Event,
+        data: &InitialOuterSyncData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            state.on_initial_outer_sync_done(data.session_id);
+        }
+    }
+}
+
+impl WprsState {
+    fn is_active_outer_session(&self, expected_session_id: u64) -> bool {
+        self.outer_reconnect_driver.as_ref().is_some_and(|driver| {
+            matches!(
+                driver.phase,
+                OuterConnectionPhase::Connected { session_id, .. }
+                    if session_id == expected_session_id
+            )
+        })
+    }
+
+    /// Records that at least one outer Wayland protocol event was dispatched at
+    /// `now`, resetting reconnect backoff once the stability window elapses.
+    pub(crate) fn note_outer_wayland_message(&mut self, now: BootTime) {
+        if let Some(driver) = self.outer_reconnect_driver.as_mut() {
+            driver.backoff.on_server_message(now);
+        }
+    }
+
+    /// Prunes every cached pre-disconnect inner output ID still present in
+    /// `stale_cached_output_ids` except any ID in `keep_ids`.
+    pub(crate) fn prune_stale_cached_outputs(&mut self, keep_ids: &HashSet<u32>) {
+        if self.stale_cached_output_ids.is_empty() {
+            return;
+        }
+        let stale: Vec<u32> = self
+            .stale_cached_output_ids
+            .iter()
+            .copied()
+            .filter(|id| !keep_ids.contains(id))
+            .collect();
+        self.stale_cached_output_ids.clear();
+        for output_id in stale {
+            let removed = self.compositor_state.destroy_output_by_id(output_id);
+            self.remove_output_from_surfaces(output_id, removed.as_ref());
+        }
+    }
+
+    fn on_initial_outer_sync_done(&mut self, session_id: u64) {
+        let live_output_ids: HashSet<u32> = {
+            let Some(outer) = self.outer.as_mut() else {
+                return;
+            };
+            if outer.session_id != session_id {
+                return;
+            }
+            outer.initial_sync_done = true;
+            outer
+                .client_state
+                .output_state
+                .outputs()
+                .filter_map(|output| {
+                    outer
+                        .client_state
+                        .output_state
+                        .info(&output)
+                        .map(|info| info.id)
+                })
+                .collect()
+        };
+
+        // Only prune cached pre-disconnect outputs once the new outer
+        // compositor advertises at least one real output so Xwayland does not
+        // collapse RandR to 0 outputs while a restarted compositor is waiting
+        // for a client to attach.
+        if !live_output_ids.is_empty() {
+            self.prune_stale_cached_outputs(&live_output_ids);
+        }
+    }
+
+    fn drain_inner_surface_frame_callbacks(&self) {
+        let elapsed_ms = self.compositor_state.start_time.elapsed().as_millis() as u32;
+        for surface_id in self.surfaces.keys() {
+            if let Some(wl_surface) = self.compositor_surface_from_id(surface_id) {
+                compositor::with_states(&wl_surface, |surface_data| {
+                    for callback in surface_data
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .current()
+                        .frame_callbacks
+                        .drain(..)
+                    {
+                        callback.done(elapsed_ms);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Detaches and tears down the active outer Wayland session while keeping
+    /// persistent inner `Xwayland`, `X11Wm`, surviving `XWaylandSurface` pixel
+    /// snapshots, live inner keyboard grabs, and cached inner outputs alive.
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn detach_outer_session(&mut self) {
+        if self.outer.is_none() {
+            return;
+        }
+
+        // 1. Cancel active DnD grabs and destroy outer DnD proxies strictly
+        //    before releasing seats, surfaces, and managers.
+        self.teardown_dnd();
+        self.release_inner_dnd_grab_and_buttons();
+
+        // 2. Drop all outer `zwp_keyboard_shortcuts_inhibitor_v1` proxies
+        //    strictly before dropping outer surfaces, seats, and managers,
+        //    while keeping live inner `zwp_xwayland_keyboard_grab_v1` handles.
+        self.clear_all_outer_keyboard_shortcuts_inhibitors();
+
+        // 3. Release pressed keys/buttons and clear inner focus so X11 apps do
+        //    not observe stuck input across disconnect.
+        self.release_all_pressed_keys().log_and_ignore(loc!());
+        if let Some(pointer) = self.compositor_state.seat.get_pointer() {
+            let time = InputTime::from_millis(
+                self.compositor_state.start_time.elapsed().as_millis() as u32,
+            );
+            if !self.compositor_state.pressed_buttons.is_empty() {
+                let serial = SERIAL_COUNTER.next_serial();
+                let buttons: Vec<u32> = self.compositor_state.pressed_buttons.drain().collect();
+                for button in buttons {
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            time,
+                            button,
+                            serial,
+                            state: ButtonState::Released,
+                        },
+                    );
+                }
+            }
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: (0.0, 0.0).into(),
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            pointer.frame(self);
+        }
+        if let Some(keyboard) = self.compositor_state.seat.get_keyboard()
+            && keyboard.is_focused()
+        {
+            keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+        }
+        data_device::set_data_device_focus(
+            &self.compositor_state.dh,
+            &self.compositor_state.seat,
+            None,
+        );
+        primary_selection::set_primary_focus(
+            &self.compositor_state.dh,
+            &self.compositor_state.seat,
+            None,
+        );
+
+        // 4. Clear forwarded outer selection offers on XWM ONLY when an outer
+        //    offer was active so X11-owned selections remain intact.
+        let (had_clipboard_offer, had_primary_offer) =
+            self.outer.as_ref().map_or((false, false), |outer| {
+                (
+                    outer.client_state.selection_offer.is_some(),
+                    outer.client_state.primary_selection_offer.is_some(),
+                )
+            });
+        if had_clipboard_offer && let Some(xwm) = &mut self.compositor_state.xwm {
+            xwm.new_selection(SelectionTarget::Clipboard, None)
+                .log_and_ignore(loc!());
+        }
+        if had_primary_offer && let Some(xwm) = &mut self.compositor_state.xwm {
+            xwm.new_selection(SelectionTarget::Primary, None)
+                .log_and_ignore(loc!());
+        }
+
+        // 5. Remember cached inner outputs so they stay alive during reconnect
+        //    and get reconciled against the new outer compositor's outputs.
+        self.stale_cached_output_ids
+            .extend(self.compositor_state.outputs.keys().copied());
+
+        // 6. Drain pending inner frame callbacks so apps waiting on an outer
+        //    frame event from the dead compositor do not stall.
+        self.drain_inner_surface_frame_callbacks();
+
+        // 7. Snapshot pixels from the old `SlotPool` into `RetainedBuffer` for
+        //    every surviving non-cursor surface and clear all outer surface
+        //    resources strictly BEFORE dropping `WprsClientState` (`SlotPool`,
+        //    seats, managers) and `HostRegistryTeardown`.
+        let mut drop_ids = Vec::new();
+        for (surface_id, xwayland_surface) in &self.surfaces {
+            let inner_alive = self
+                .compositor_surface_from_id(surface_id)
+                .is_some_and(|surface| surface.alive());
+            let x11_dead = xwayland_surface
+                .x11_surface
+                .as_ref()
+                .is_some_and(|surface| !surface.alive());
+            if matches!(xwayland_surface.role, Some(Role::Cursor)) || !inner_alive || x11_dead {
+                drop_ids.push(surface_id.clone());
+            }
+        }
+        for surface_id in drop_ids {
+            let _ = self.surfaces.remove(&surface_id);
+        }
+
+        let mut old_pool = self
+            .outer
+            .as_mut()
+            .and_then(|outer| outer.client_state.pool.take());
+        let surface_ids: Vec<CompositorObjectId> = self.surfaces.keys().cloned().collect();
+        for surface_id in surface_ids {
+            let inner_surface = self.compositor_surface_from_id(&surface_id);
+            let Some(xwayland_surface) = self.surfaces.get_mut(&surface_id) else {
+                continue;
+            };
+            if let Some(x11_surface) = &xwayland_surface.x11_surface {
+                x11_surface.set_activated(false).log_and_ignore(loc!());
+            }
+            if let Some(inner_surface) = inner_surface {
+                for output_id in xwayland_surface.output_ids.drain() {
+                    if let Some((output, _)) = self.compositor_state.outputs.get(&output_id) {
+                        output.leave(&inner_surface);
+                    }
+                }
+            } else {
+                xwayland_surface.output_ids.clear();
+            }
+
+            if let Some(buffer) = &xwayland_surface.buffer
+                && let Some(pool) = old_pool.as_mut()
+            {
+                // TODO: Use a read-only `SlotPool` accessor once upstream
+                // `smithay-client-toolkit` exposes non-mutating reads for
+                // active slots (`SlotPool::canvas` returns `None` for active
+                // unreleased buffers on a dead compositor, leaving
+                // `raw_data_mut(&slot)` as the only safe readback path).
+                let slot = buffer.active_buffer.slot();
+                let raw = pool.raw_data_mut(&slot);
+                if let Some(retained) = RetainedBuffer::from_slice(buffer.metadata, raw) {
+                    xwayland_surface.retained_buffer = Some(retained);
+                }
+            }
+
+            // Destroy outer role (`xdg_toplevel`/`xdg_popup`/`wl_subsurface`),
+            // outer `wl_surface`, and outer `wl_buffer` strictly before
+            // dropping the old `SlotPool` and `WprsClientState`.
+            xwayland_surface.role = None;
+            xwayland_surface.local_surface = None;
+            xwayland_surface.buffer = None;
+            xwayland_surface.buffer_attached = false;
+            xwayland_surface.parent_id = None;
+            xwayland_surface.children.clear();
+            xwayland_surface.damage = FrameDamage::Empty;
+        }
+        drop(old_pool);
+
+        // 8. Clear the inner<->outer surface bimap and drop the outer session.
+        self.surface_bimap.clear();
+        if let Some(mut outer) = self.outer.take() {
+            for token in outer.session_tokens.drain(..) {
+                self.event_loop_handle.remove(token);
+            }
+            drop(outer);
+        }
+    }
+
+    /// Re-materializes every surviving mapped X11 surface in topological
+    /// parent-before-child order onto the newly attached outer Wayland session.
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn rematerialize_surfaces(&mut self) {
+        if self.outer.is_none() {
+            return;
+        }
+
+        // Prune surfaces whose inner `wl_surface` or `X11Surface` died while
+        // detached.
+        let mut dead_ids = Vec::new();
+        for (surface_id, xwayland_surface) in &self.surfaces {
+            let inner_alive = self
+                .compositor_surface_from_id(surface_id)
+                .is_some_and(|surface| surface.alive());
+            let x11_dead = xwayland_surface
+                .x11_surface
+                .as_ref()
+                .is_some_and(|surface| !surface.alive());
+            if !inner_alive || x11_dead {
+                dead_ids.push(surface_id.clone());
+            }
+        }
+        for surface_id in dead_ids {
+            let _ = self.surfaces.remove(&surface_id);
+        }
+
+        let nodes: Vec<RematerializeNode<CompositorObjectId>> = self
+            .surfaces
+            .iter()
+            .filter_map(|(surface_id, xwayland_surface)| {
+                let x11_surface = xwayland_surface.x11_surface.as_ref()?;
+                Some(RematerializeNode {
+                    surface_id: surface_id.clone(),
+                    x11_window_id: x11_surface.window_id(),
+                    transient_for: x11_surface.is_transient_for(),
+                    window_type: x11_surface.window_type(),
+                    is_override_redirect: x11_surface.is_override_redirect(),
+                })
+            })
+            .collect();
+
+        let ordered_ids = order_surfaces_for_rematerialization(nodes);
+        debug!(
+            surface_count = ordered_ids.len(),
+            "Re-materializing surviving X11 surfaces on outer Wayland session."
+        );
+
+        for surface_id in ordered_ids {
+            let Some(inner_surface) = self.compositor_surface_from_id(&surface_id) else {
+                continue;
+            };
+            let Some(x11_surface) = self
+                .surfaces
+                .get(&surface_id)
+                .and_then(|surface| surface.x11_surface.clone())
+            else {
+                continue;
+            };
+            associate_x11_surface(self, &inner_surface, x11_surface).log_and_ignore(loc!());
+        }
+
+        self.materialize_all_outer_keyboard_shortcuts_inhibitors();
+    }
+
+    /// Installs an outer Wayland connection without starting the reconnect
+    /// driver (used by synchronous construction and existing unit/wire tests).
+    #[instrument(skip(self, globals, qh, conn), level = "debug")]
+    pub(crate) fn attach_outer_session_without_source(
+        &mut self,
+        globals: GlobalList,
+        qh: QueueHandle<Self>,
+        conn: Connection,
+        session_id: u64,
+    ) -> Result<()> {
+        if self.outer.is_some() {
+            self.detach_outer_session();
+        }
+
+        let outer_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
+        let mut session_tokens = Vec::new();
+        let client_state = match WprsClientState::new(
+            outer_registry_teardown.globals(),
+            qh.clone(),
+            conn.clone(),
+            &self.event_loop_handle,
+            &mut session_tokens,
+        ) {
+            Ok(client_state) => client_state,
+            Err(err) => {
+                for token in session_tokens {
+                    self.event_loop_handle.remove(token);
+                }
+                return Err(err).location(loc!());
+            },
+        };
+
+        // Issue a non-blocking `wl_display.sync` right after binding
+        // `OutputState` and `SeatState` so initial output reconciliation runs
+        // once all initial `wl_output` events have arrived.
+        let _initial_sync = conn
+            .display()
+            .sync(&qh, InitialOuterSyncData { session_id });
+
+        self.outer = Some(OuterWaylandSession {
+            client_state,
+            session_id,
+            initial_sync_done: false,
+            session_tokens,
+            _outer_registry_teardown: outer_registry_teardown,
+        });
+
+        self.rematerialize_surfaces();
+        let _ = conn.flush();
+        Ok(())
+    }
+
+    #[instrument(skip(self, conn, globals, event_queue, now), level = "debug")]
+    fn attach_outer_session_with_driver(
+        &mut self,
+        conn: Connection,
+        globals: GlobalList,
+        event_queue: EventQueue<Self>,
+        now: BootTime,
+        is_reconnect: bool,
+    ) -> Result<()> {
+        let session_id = self
+            .outer_reconnect_driver
+            .as_mut()
+            .context(loc!(), "Outer reconnect driver is not initialized.")?
+            .next_generation();
+
+        let qh = event_queue.handle();
+        self.attach_outer_session_without_source(globals, qh, conn.clone(), session_id)
+            .location(loc!())?;
+
+        let source = ReconnectableWaylandSource::new(conn, event_queue);
+        let wayland_source_token = match self.event_loop_handle.insert_source(
+            source,
+            move |event, queue, state: &mut Self| {
+                if !state.is_active_outer_session(session_id) {
+                    return Ok(0);
+                }
+                match event {
+                    OuterWaylandEvent::Dispatch => {
+                        let count = queue.dispatch_pending(state)?;
+                        if count > 0 {
+                            state.note_outer_wayland_message(BootTime::now());
+                        }
+                        Ok(count)
+                    },
+                    OuterWaylandEvent::Disconnected(reason) => {
+                        state.handle_outer_wayland_disconnect(session_id, reason, BootTime::now());
+                        Ok(0)
+                    },
+                }
+            },
+        ) {
+            Ok(token) => token,
+            Err(err) => {
+                self.detach_outer_session();
+                return Err(anyhow!(
+                    "Failed to register outer Wayland event source: {err}"
+                ))
+                .location(loc!());
+            },
+        };
+
+        let (connected_sessions, target) = {
+            let driver = self
+                .outer_reconnect_driver
+                .as_mut()
+                .expect("Outer reconnect driver initialized above.");
+            driver.backoff.on_connected(now);
+            driver.connected_sessions = driver
+                .connected_sessions
+                .checked_add(1)
+                .expect("connected_sessions counter overflowed u64");
+            driver.phase = OuterConnectionPhase::Connected {
+                session_id,
+                wayland_source_token,
+            };
+            (
+                driver.connected_sessions,
+                driver.config.target_description.clone(),
+            )
+        };
+
+        if is_reconnect {
+            info!(
+                session = connected_sessions,
+                target = %target,
+                "Reconnected to outer Wayland compositor.",
+            );
+        } else {
+            info!(
+                session = connected_sessions,
+                target = %target,
+                "Connected to outer Wayland compositor.",
+            );
+        }
+        self.update_systemd_status();
+        Ok(())
+    }
+
+    #[instrument(skip(self, now), level = "debug")]
+    fn schedule_outer_reconnect_backoff(&mut self, now: BootTime, reason: &str) {
+        let (delay, attempt, backoff_id, target) = {
+            let Some(driver) = self.outer_reconnect_driver.as_mut() else {
+                return;
+            };
+            let delay = driver.backoff.on_disconnect_or_failure(now);
+            let attempt = driver.backoff.attempts();
+            let backoff_id = driver.next_generation();
+            (
+                delay,
+                attempt,
+                backoff_id,
+                driver.config.target_description.clone(),
+            )
+        };
+
+        if attempt == 1 {
+            info!(
+                delay = ?delay,
+                target = %target,
+                %reason,
+                "Outer Wayland compositor unavailable; scheduling automatic reconnect.",
+            );
+        } else {
+            debug!(
+                attempt,
+                delay = ?delay,
+                target = %target,
+                %reason,
+                "Outer Wayland reconnect attempt failed; scheduling retry.",
+            );
+        }
+        self.update_systemd_status();
+
+        match self.event_loop_handle.insert_source(
+            Timer::from_duration(delay),
+            move |_deadline, _metadata, state: &mut Self| {
+                state.on_outer_backoff_timer_fired(backoff_id);
+                TimeoutAction::Drop
+            },
+        ) {
+            Ok(timer_token) => {
+                if let Some(driver) = self.outer_reconnect_driver.as_mut() {
+                    driver.phase = OuterConnectionPhase::WaitingBackoff {
+                        backoff_id,
+                        timer_token,
+                    };
+                }
+            },
+            Err(err) => {
+                error!("Failed to register outer Wayland reconnect backoff timer: {err}");
+                if let Some(driver) = self.outer_reconnect_driver.as_mut() {
+                    driver.terminal_error = Some(anyhow!(
+                        "Failed to register outer Wayland reconnect backoff timer: {err}"
+                    ));
+                }
+                self.stop_outer_reconnect_driver();
+            },
+        }
+    }
+
+    fn spawn_outer_connect_worker(&mut self) {
+        let Some((attempt_id, connector)) = self.outer_reconnect_driver.as_mut().map(|driver| {
+            driver.reconnect_attempts = driver
+                .reconnect_attempts
+                .checked_add(1)
+                .expect("reconnect_attempts counter overflowed u64");
+            let attempt_id = driver.next_generation();
+            (attempt_id, Arc::clone(&driver.config.connector))
+        }) else {
+            return;
+        };
+
+        let (result_tx, result_rx) = channel::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+
+        if let Err(err) = thread::Builder::new()
+            .name("xwayland-outer-connect".to_string())
+            .spawn(move || {
+                let outcome = connector();
+                if worker_cancelled.load(Ordering::Acquire) {
+                    drop(outcome);
+                    return;
+                }
+                if let Err(send_err) = result_tx.send(outcome) {
+                    drop(send_err.0);
+                }
+            })
+        {
+            warn!("Failed to spawn outer Wayland connect worker thread: {err}");
+            let reason = format!("Failed to spawn outer Wayland connect worker thread: {err}");
+            let auto_reconnect = self
+                .outer_reconnect_driver
+                .as_ref()
+                .is_some_and(|driver| driver.config.auto_reconnect);
+            if auto_reconnect {
+                self.schedule_outer_reconnect_backoff(BootTime::now(), &reason);
+            } else {
+                if let Some(driver) = self.outer_reconnect_driver.as_mut() {
+                    driver.terminal_error = Some(anyhow!("{reason}"));
+                }
+                self.stop_outer_reconnect_driver();
+            }
+            return;
+        }
+
+        match self.event_loop_handle.insert_source(
+            result_rx,
+            move |event, _metadata, state: &mut Self| match event {
+                ChannelEvent::Msg(outcome) => {
+                    state.on_outer_connect_outcome(attempt_id, outcome, BootTime::now());
+                },
+                ChannelEvent::Closed => {
+                    state.on_outer_connect_channel_closed(attempt_id, BootTime::now());
+                },
+            },
+        ) {
+            Ok(result_token) => {
+                if let Some(driver) = self.outer_reconnect_driver.as_mut() {
+                    driver.phase = OuterConnectionPhase::Connecting {
+                        attempt_id,
+                        result_token,
+                        cancelled,
+                    };
+                }
+            },
+            Err(err) => {
+                cancelled.store(true, Ordering::Release);
+                error!("Failed to register outer Wayland connect result channel: {err}");
+                if let Some(driver) = self.outer_reconnect_driver.as_mut() {
+                    driver.terminal_error = Some(anyhow!(
+                        "Failed to register outer Wayland connect result channel: {err}"
+                    ));
+                }
+                self.stop_outer_reconnect_driver();
+            },
+        }
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn on_outer_backoff_timer_fired(&mut self, expected_backoff_id: u64) {
+        let should_connect = self.outer_reconnect_driver.as_mut().is_some_and(|driver| {
+            if !matches!(
+                driver.phase,
+                OuterConnectionPhase::WaitingBackoff { backoff_id, .. }
+                    if backoff_id == expected_backoff_id
+            ) {
+                return false;
+            }
+            // Timer callback returns `TimeoutAction::Drop`, so calloop
+            // removes `timer_token` itself.
+            driver.phase = OuterConnectionPhase::Stopped;
+            true
+        });
+        if should_connect {
+            self.spawn_outer_connect_worker();
+        }
+    }
+
+    #[instrument(skip(self, outcome, now), level = "debug")]
+    fn on_outer_connect_outcome(
+        &mut self,
+        expected_attempt_id: u64,
+        outcome: OuterWaylandConnectResult,
+        now: BootTime,
+    ) {
+        let Some((result_token, auto_reconnect, is_reconnect)) =
+            self.outer_reconnect_driver.as_mut().and_then(|driver| {
+                if !matches!(
+                    driver.phase,
+                    OuterConnectionPhase::Connecting { attempt_id, .. }
+                        if attempt_id == expected_attempt_id
+                ) {
+                    return None;
+                }
+                let OuterConnectionPhase::Connecting { result_token, .. } =
+                    std::mem::replace(&mut driver.phase, OuterConnectionPhase::Stopped)
+                else {
+                    unreachable!("phase matched OuterConnectionPhase::Connecting");
+                };
+                Some((
+                    result_token,
+                    driver.config.auto_reconnect,
+                    driver.connected_sessions > 0,
+                ))
+            })
+        else {
+            drop(outcome);
+            return;
+        };
+        self.event_loop_handle.remove(result_token);
+
+        match outcome {
+            Ok((conn, globals, event_queue)) => {
+                if let Err(err) = self.attach_outer_session_with_driver(
+                    conn,
+                    globals,
+                    event_queue,
+                    now,
+                    is_reconnect,
+                ) {
+                    self.detach_outer_session();
+                    if auto_reconnect {
+                        warn!("Failed to initialize reconnected outer Wayland session: {err:#}");
+                        self.schedule_outer_reconnect_backoff(now, &err.to_string());
+                    } else {
+                        error!("Failed to initialize outer Wayland session: {err:#}");
+                        if let Some(driver) = self.outer_reconnect_driver.as_mut() {
+                            driver.terminal_error = Some(err);
+                        }
+                        self.stop_outer_reconnect_driver();
+                    }
+                }
+            },
+            Err(err) => {
+                if auto_reconnect {
+                    self.schedule_outer_reconnect_backoff(now, &err.to_string());
+                } else {
+                    if let Some(driver) = self.outer_reconnect_driver.as_mut() {
+                        driver.terminal_error = Some(err);
+                    }
+                    self.stop_outer_reconnect_driver();
+                }
+            },
+        }
+    }
+
+    fn on_outer_connect_channel_closed(&mut self, expected_attempt_id: u64, now: BootTime) {
+        let Some(auto_reconnect) = self.outer_reconnect_driver.as_mut().and_then(|driver| {
+            if !matches!(
+                driver.phase,
+                OuterConnectionPhase::Connecting { attempt_id, .. }
+                    if attempt_id == expected_attempt_id
+            ) {
+                return None;
+            }
+            driver.phase = OuterConnectionPhase::Stopped;
+            Some(driver.config.auto_reconnect)
+        }) else {
+            return;
+        };
+
+        let reason = "Outer Wayland connect worker exited without reporting an outcome.";
+        if auto_reconnect {
+            self.schedule_outer_reconnect_backoff(now, reason);
+        } else {
+            if let Some(driver) = self.outer_reconnect_driver.as_mut() {
+                driver.terminal_error = Some(anyhow!("{reason}"));
+            }
+            self.stop_outer_reconnect_driver();
+        }
+    }
+
+    #[instrument(skip(self, now), level = "debug")]
+    fn handle_outer_wayland_disconnect(
+        &mut self,
+        expected_session_id: u64,
+        reason: String,
+        now: BootTime,
+    ) {
+        let Some(auto_reconnect) = self.outer_reconnect_driver.as_mut().and_then(|driver| {
+            if !matches!(
+                driver.phase,
+                OuterConnectionPhase::Connected { session_id, .. }
+                    if session_id == expected_session_id
+            ) {
+                return None;
+            }
+            // `ReconnectableWaylandSource` returned `PostAction::Remove`, so
+            // calloop already removes `wayland_source_token`.
+            driver.phase = OuterConnectionPhase::Stopped;
+            Some(driver.config.auto_reconnect)
+        }) else {
+            return;
+        };
+
+        self.detach_outer_session();
+
+        if auto_reconnect {
+            warn!(%reason, "Outer Wayland compositor disconnected; keeping Xwayland alive and reconnecting.");
+            self.schedule_outer_reconnect_backoff(now, &reason);
+        } else {
+            info!(%reason, "Outer Wayland compositor disconnected; stopping event loop.");
+            if let Some(driver) = self.outer_reconnect_driver.as_mut() {
+                driver.terminal_error =
+                    Some(anyhow!("Outer Wayland compositor disconnected: {reason}"));
+            }
+            self.stop_outer_reconnect_driver();
+        }
+    }
+
+    /// Cancels any active outer reconnect timer, worker, or Wayland source, and
+    /// signals the event loop to stop if a [`LoopSignal`] was configured.
+    pub(crate) fn stop_outer_reconnect_driver(&mut self) {
+        let Some(driver) = self.outer_reconnect_driver.as_mut() else {
+            return;
+        };
+        let old_phase = std::mem::replace(&mut driver.phase, OuterConnectionPhase::Stopped);
+        let stop_signal = driver.stop_loop_signal.clone();
+        match old_phase {
+            OuterConnectionPhase::Connected {
+                wayland_source_token,
+                ..
+            } => {
+                self.event_loop_handle.remove(wayland_source_token);
+            },
+            OuterConnectionPhase::WaitingBackoff { timer_token, .. } => {
+                self.event_loop_handle.remove(timer_token);
+            },
+            OuterConnectionPhase::Connecting {
+                result_token,
+                cancelled,
+                ..
+            } => {
+                cancelled.store(true, Ordering::Release);
+                self.event_loop_handle.remove(result_token);
+            },
+            OuterConnectionPhase::Stopped => {},
+        }
+        if let Some(signal) = stop_signal {
+            signal.stop();
+        }
+    }
+
+    /// Registers an already-connected outer Wayland session with the reconnect
+    /// driver (`auto_reconnect` controls whether later disconnects retry or
+    /// stop the event loop).
+    #[instrument(
+        skip(self, conn, globals, event_queue, config, stop_loop_signal, now),
+        level = "debug"
+    )]
+    pub fn start_outer_wayland_connected(
+        &mut self,
+        conn: Connection,
+        globals: GlobalList,
+        event_queue: EventQueue<Self>,
+        config: OuterReconnectConfig,
+        stop_loop_signal: Option<LoopSignal>,
+        now: BootTime,
+    ) -> Result<()> {
+        assert!(
+            self.outer_reconnect_driver.is_none(),
+            "Outer reconnect driver was already started.",
+        );
+        self.outer_reconnect_driver = Some(OuterReconnectDriver::new(config, stop_loop_signal));
+        self.attach_outer_session_with_driver(conn, globals, event_queue, now, false)
+    }
+
+    /// Starts the non-blocking outer Wayland connector immediately in detached
+    /// mode (allowing `Xwayland` to run while waiting for the outer compositor).
+    #[instrument(skip(self, config, stop_loop_signal), level = "debug")]
+    pub fn start_outer_wayland_reconnect(
+        &mut self,
+        config: OuterReconnectConfig,
+        stop_loop_signal: Option<LoopSignal>,
+    ) {
+        assert!(
+            self.outer_reconnect_driver.is_none(),
+            "Outer reconnect driver was already started.",
+        );
+        self.outer_reconnect_driver = Some(OuterReconnectDriver::new(config, stop_loop_signal));
+        self.update_systemd_status();
+        self.spawn_outer_connect_worker();
+    }
+
+    /// Stops the outer reconnect driver cleanly for local shutdown
+    /// (`SIGINT`/`SIGTERM`).
+    pub fn stop_for_shutdown(&mut self) {
+        self.stop_outer_reconnect_driver();
+    }
+
+    /// Takes any terminal outer connection/disconnect error recorded when
+    /// running with `auto_reconnect == false`.
+    pub fn take_outer_terminal_error(&mut self) -> Option<anyhow::Error> {
+        self.outer_reconnect_driver
+            .as_mut()
+            .and_then(|driver| driver.terminal_error.take())
+    }
+
+    /// Returns whether the outer reconnect driver has permanently stopped.
+    pub fn is_outer_reconnect_stopped(&self) -> bool {
+        self.outer_reconnect_driver
+            .as_ref()
+            .is_some_and(OuterReconnectDriver::is_stopped)
+    }
+
+    /// Returns the total number of outer Wayland sessions established (`1`
+    /// after initial connect, `2` after the first reconnect, etc.).
+    pub fn connected_outer_sessions(&self) -> u64 {
+        self.outer_reconnect_driver
+            .as_ref()
+            .map_or(0, |driver| driver.connected_sessions)
+    }
+
+    /// Returns the number of background connect attempts initiated by the outer
+    /// reconnect driver.
+    pub fn outer_reconnect_attempts(&self) -> u64 {
+        self.outer_reconnect_driver
+            .as_ref()
+            .map_or(0, |driver| driver.reconnect_attempts)
+    }
+}
+
+#[cfg(test)]
+#[path = "reconnect_tests.rs"]
+mod tests;

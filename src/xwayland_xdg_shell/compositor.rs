@@ -94,6 +94,7 @@ use crate::utils::SerialMap;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
 use crate::xwayland_xdg_shell::client::Role;
+use crate::xwayland_xdg_shell::client::XWaylandBuffer;
 use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
 use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabServerState;
 use crate::xwayland_xdg_shell::wmname;
@@ -273,6 +274,7 @@ pub struct WprsCompositorState {
     pub(crate) pressed_buttons: HashSet<u32>,
 
     pub xwm: Option<X11Wm>,
+    pub x11_display_number: Option<u32>,
 }
 
 #[cfg(all(test, not(miri)))]
@@ -315,6 +317,7 @@ impl WprsCompositorState {
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             xwm: None,
+            x11_display_number: None,
         }
     }
 
@@ -369,6 +372,7 @@ impl WprsCompositorState {
                     .expect("Failed to set WM name.");
 
                 data.compositor_state.xwm = Some(wm);
+                data.on_xwayland_ready(display_number);
             },
             XWaylandEvent::Error => {
                 let _ = data.compositor_state.xwm.take();
@@ -416,13 +420,18 @@ impl WprsCompositorState {
     }
 
     #[instrument(skip(self), level = "debug")]
-    pub(crate) fn destroy_output(&mut self, output: OutputInfo) -> Option<Output> {
-        if let Some((_, (local_output, global_id))) = self.outputs.remove_entry(&output.id) {
+    pub(crate) fn destroy_output_by_id(&mut self, output_id: u32) -> Option<Output> {
+        if let Some((_, (local_output, global_id))) = self.outputs.remove_entry(&output_id) {
             self.dh.remove_global::<WprsState>(global_id);
             Some(local_output)
         } else {
             None
         }
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn destroy_output(&mut self, output: OutputInfo) -> Option<Output> {
+        self.destroy_output_by_id(output.id)
     }
 }
 
@@ -884,13 +893,19 @@ fn resolve_x11_parent(
     x11_surface: &X11Surface,
 ) -> Option<X11Parent> {
     let candidates = parent_candidates(state);
+    let last_pointer = state
+        .client_state()
+        .and_then(|cs| cs.last_pointer_surface.as_ref());
+    let last_keyboard = state
+        .client_state()
+        .and_then(|cs| cs.last_keyboard_surface.as_ref());
     let parent_id = select_x11_parent_id(
         child_id,
         x11_surface.is_transient_for(),
         x11_surface.pid(),
         x11_surface.geometry(),
-        state.client_state.last_pointer_surface.as_ref(),
-        state.client_state.last_keyboard_surface.as_ref(),
+        last_pointer,
+        last_keyboard,
         &candidates,
     )?
     .clone();
@@ -904,6 +919,15 @@ pub fn associate_x11_surface(
     x11_surface: X11Surface,
 ) -> Result<()> {
     if !surface.alive() {
+        return Ok(());
+    }
+
+    if state.outer.is_none() {
+        let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
+        xwayland_surface.x11_surface = Some(x11_surface.clone());
+        // Send a synthetic configure so newly-mapped X11 windows do not block
+        // waiting for initial ConfigureNotify while detached.
+        x11_surface.configure(None).log_and_ignore(loc!());
         return Ok(());
     }
 
@@ -924,6 +948,11 @@ pub fn associate_x11_surface(
     };
 
     let assigned_parent_id = {
+        let outer = state
+            .outer
+            .as_mut()
+            .expect("Outer session verified present above.");
+        let client_state = &mut outer.client_state;
         let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
         if !xwayland_surface.has_client_surface() {
             let needs_subsurface_parent =
@@ -941,8 +970,8 @@ pub fn associate_x11_surface(
                 .update_local_surface(
                     surface,
                     subsurface_parent,
-                    &state.client_state.compositor_state,
-                    &state.client_state.qh,
+                    &client_state.compositor_state,
+                    &client_state.qh,
                     &mut state.surface_bimap,
                 )
                 .location(loc!())?;
@@ -953,14 +982,27 @@ pub fn associate_x11_surface(
                 x11_surface,
                 wayland_window_type,
                 parent,
-                &state.client_state.compositor_state,
-                &state.client_state.xdg_shell_state,
-                &state.client_state.shm_state,
-                state.client_state.subcompositor_state.clone(),
-                &state.client_state.qh,
+                &client_state.compositor_state,
+                &client_state.xdg_shell_state,
+                &client_state.shm_state,
+                client_state.subcompositor_state.clone(),
+                &client_state.qh,
                 state.compositor_state.decoration_behavior,
             )
             .location(loc!())?;
+
+        if xwayland_surface.buffer.is_none()
+            && let Some(retained) = xwayland_surface.retained_buffer.as_ref()
+            && let Some(pool) = client_state.pool.as_mut()
+        {
+            let buffer = XWaylandBuffer::from_slice(retained.metadata, &retained.pixels, pool)
+                .location(loc!())?;
+            xwayland_surface.buffer = Some(buffer);
+            xwayland_surface.retained_buffer = None;
+            xwayland_surface.damage = FrameDamage::Full;
+            xwayland_surface.buffer_attached = false;
+        }
+
         xwayland_surface.parent_id.clone()
     };
 
@@ -978,14 +1020,16 @@ pub fn associate_x11_surface(
         parent_xwayland_surface.children.insert(surface.id());
     }
 
-    // If `wl_surface.commit` arrived before `WL_SURFACE_SERIAL`, flush any
-    // queued buffer for roles that are immediately ready (subsurfaces).
-    // Toplevels and popups flush their queued buffer once the host sends their
-    // initial configure in response to the commit sent by `set_role`.
+    // If `wl_surface.commit` arrived before `WL_SURFACE_SERIAL` (or pixels
+    // were retained across an outer disconnect), flush any queued buffer for
+    // roles that are immediately ready (subsurfaces). Toplevels and popups
+    // flush their queued buffer once the host sends their initial configure in
+    // response to the commit sent by `set_role`.
     if let Some(xwayland_surface) = state.surfaces.get_mut(&surface.id())
         && xwayland_surface.ready()
         && !xwayland_surface.buffer_attached
         && xwayland_surface.buffer.is_some()
+        && let Some(outer) = state.outer.as_ref()
     {
         if let Some(Role::SubSurface(subsurface)) = &mut xwayland_surface.role
             && let Some(frame) = &mut subsurface.frame
@@ -994,7 +1038,7 @@ pub fn associate_x11_surface(
         {
             frame.draw();
         }
-        xwayland_surface.commit_buffer(&state.client_state.qh);
+        xwayland_surface.commit_buffer(&outer.client_state.qh);
     }
 
     Ok(())
@@ -1019,6 +1063,46 @@ pub fn commit_inner(
 
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
 
+    let Some(outer) = state.outer.as_mut() else {
+        match &surface_attributes.buffer {
+            Some(BufferAssignment::NewBuffer(buffer)) => {
+                compositor_utils::with_buffer_contents(buffer, |data, spec| -> Result<()> {
+                    let damage = compositor_utils::damage_to_buffer_rects(
+                        &surface_attributes.damage,
+                        surface_attributes.buffer_scale,
+                        surface_attributes.buffer_transform.into(),
+                        None,
+                        (spec.width, spec.height),
+                    );
+                    xwayland_surface
+                        .update_retained_buffer(&spec, data, &damage)
+                        .location(loc!())?;
+                    Ok(())
+                })
+                .location(loc!())?
+                .location(loc!())?;
+                surface_attributes.damage.clear();
+            },
+            Some(BufferAssignment::Removed) => {
+                surface_attributes.damage.clear();
+                xwayland_surface.retained_buffer = None;
+            },
+            None => {},
+        }
+
+        // Fire frame callbacks immediately while detached so X11 applications
+        // do not stall waiting on an absent outer compositor.
+        compositor_utils::send_frames(
+            surface,
+            &surface_data.data_map,
+            surface_attributes,
+            state.compositor_state.start_time.elapsed(),
+            Duration::ZERO,
+        )
+        .location(loc!())?;
+        return Ok(());
+    };
+
     match &surface_attributes.buffer {
         Some(BufferAssignment::NewBuffer(buffer)) => {
             let damage =
@@ -1037,7 +1121,7 @@ pub fn commit_inner(
                         &spec,
                         data,
                         &damage,
-                        state.client_state.pool.as_mut().location(loc!())?,
+                        outer.client_state.pool.as_mut().location(loc!())?,
                     )?;
                     Ok(damage)
                 })
@@ -1053,6 +1137,7 @@ pub fn commit_inner(
         Some(BufferAssignment::Removed) => {
             surface_attributes.damage.clear();
             xwayland_surface.buffer = None;
+            xwayland_surface.retained_buffer = None;
             xwayland_surface.buffer_attached = false;
             xwayland_surface.damage = FrameDamage::Empty;
             if xwayland_surface.has_client_surface() {
@@ -1083,10 +1168,10 @@ pub fn commit_inner(
     if xwayland_surface.ready() {
         if let Some(Role::SubSurface(subsurface)) = &mut xwayland_surface.role {
             if !subsurface.pending_frame_callback {
-                xwayland_surface.frame(&state.client_state.qh);
+                xwayland_surface.frame(&outer.client_state.qh);
             }
         } else {
-            xwayland_surface.frame(&state.client_state.qh);
+            xwayland_surface.frame(&outer.client_state.qh);
         }
 
         xwayland_surface.try_draw_buffer();
@@ -1124,9 +1209,12 @@ impl SeatHandler for WprsState {
 
     #[instrument(skip(self, _seat), level = "debug")]
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        let Some(outer) = self.outer.as_mut() else {
+            return;
+        };
+        let client_state = &mut outer.client_state;
         // TODO: support multiple seats
-        let Some(themed_pointer) = self
-            .client_state
+        let Some(themed_pointer) = client_state
             .seat_objects
             .last()
             .and_then(|seat| seat.pointer.as_ref())
@@ -1164,14 +1252,25 @@ impl SeatHandler for WprsState {
                     log_and_return!(xwayland_surface.update_local_surface(
                         &surface,
                         None,
-                        &self.client_state.compositor_state,
-                        &self.client_state.qh,
+                        &client_state.compositor_state,
+                        &client_state.qh,
                         &mut self.surface_bimap,
                     ));
                 }
 
                 xwayland_surface.role = Some(Role::Cursor);
                 xwayland_surface.sync_buffer_scale_and_transform(buffer_scale, buffer_transform);
+                if xwayland_surface.buffer.is_none()
+                    && let Some(retained) = xwayland_surface.retained_buffer.as_ref()
+                    && let Some(pool) = client_state.pool.as_mut()
+                    && let Ok(buffer) =
+                        XWaylandBuffer::from_slice(retained.metadata, &retained.pixels, pool)
+                {
+                    xwayland_surface.buffer = Some(buffer);
+                    xwayland_surface.retained_buffer = None;
+                    xwayland_surface.damage = FrameDamage::Full;
+                    xwayland_surface.buffer_attached = false;
+                }
                 if !xwayland_surface.buffer_attached && xwayland_surface.buffer.is_some() {
                     xwayland_surface.try_draw_buffer();
                     xwayland_surface.commit();
@@ -1180,7 +1279,7 @@ impl SeatHandler for WprsState {
                 // TODO: expose serial to this function, then remove
                 // last_enter_serial on client.
                 pointer.set_cursor(
-                    self.client_state.last_enter_serial,
+                    client_state.last_enter_serial,
                     Some(xwayland_surface.wl_surface()),
                     hotspot.x,
                     hotspot.y,
@@ -1188,7 +1287,7 @@ impl SeatHandler for WprsState {
             },
             CursorImageStatus::Named(name) => {
                 themed_pointer
-                    .set_cursor(&self.client_state.conn, name)
+                    .set_cursor(&client_state.conn, name)
                     .log_and_ignore(loc!());
             },
         }

@@ -38,6 +38,7 @@ use smithay_client_toolkit::shell::xdg::window::DecorationMode;
 use crate::prelude::*;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::client::Role;
+use crate::xwayland_xdg_shell::client::WprsClientState;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
 use crate::xwayland_xdg_shell::decoration::MotifDecorationPolicy;
 use crate::xwayland_xdg_shell::xsurface_from_x11_surface;
@@ -198,6 +199,9 @@ impl XwmHandler for WprsState {
         geometry: Rectangle<i32, Logical>,
         _above: Option<u32>,
     ) {
+        if self.outer.is_none() {
+            return;
+        }
         let Some(surface_id) = self.surfaces.iter().find_map(|(id, xws)| {
             xws.x11_surface
                 .as_ref()
@@ -221,6 +225,10 @@ impl XwmHandler for WprsState {
                 _ => None,
             });
 
+        let Some(outer) = self.outer.as_ref() else {
+            return;
+        };
+        let client_state = &outer.client_state;
         let Some(xwayland_surface) = self.surfaces.get_mut(&surface_id) else {
             return;
         };
@@ -239,13 +247,13 @@ impl XwmHandler for WprsState {
                     frame.resize(width, height);
                     frame.draw();
                 }
-                subsurface.move_(geometry.loc.x, geometry.loc.y, &self.client_state.qh);
+                subsurface.move_(geometry.loc.x, geometry.loc.y, &client_state.qh);
             },
             Some(Role::XdgPopup(popup)) => {
                 if let Some((parent_x11_loc, parent_frame_offset)) = parent_origin {
                     popup
                         .reposition(
-                            &self.client_state.xdg_shell_state,
+                            &client_state.xdg_shell_state,
                             geometry,
                             parent_x11_loc,
                             parent_frame_offset,
@@ -266,6 +274,10 @@ impl XwmHandler for WprsState {
     // need to worry about that saving the old geometry and restoring it here.
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.outer.is_none() {
+            window.set_maximized(true).log_and_ignore(loc!());
+            return;
+        }
         if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
             if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role {
                 toplevel.local_window.set_maximized();
@@ -278,6 +290,10 @@ impl XwmHandler for WprsState {
     }
 
     fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.outer.is_none() {
+            window.set_maximized(false).log_and_ignore(loc!());
+            return;
+        }
         if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
             if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role {
                 toplevel.local_window.unset_maximized();
@@ -290,6 +306,10 @@ impl XwmHandler for WprsState {
     }
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.outer.is_none() {
+            window.set_fullscreen(true).log_and_ignore(loc!());
+            return;
+        }
         if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
             if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
                 toplevel.local_window.set_fullscreen(None);
@@ -302,6 +322,10 @@ impl XwmHandler for WprsState {
     }
 
     fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.outer.is_none() {
+            window.set_fullscreen(false).log_and_ignore(loc!());
+            return;
+        }
         if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
             if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
                 toplevel.local_window.unset_fullscreen();
@@ -314,6 +338,9 @@ impl XwmHandler for WprsState {
     }
 
     fn minimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.outer.is_none() {
+            return;
+        }
         if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
             if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role {
                 toplevel.local_window.set_minimized();
@@ -332,8 +359,13 @@ impl XwmHandler for WprsState {
         _button: u32,
         edges: X11ResizeEdge,
     ) {
-        let Some((seat, serial)) = self.client_state.interactive_grab_seat_and_serial() else {
-            warn!("Received resize request without an active seat/serial.");
+        let Some((seat, serial)) = self
+            .client_state()
+            .and_then(WprsClientState::interactive_grab_seat_and_serial)
+        else {
+            if self.outer.is_some() {
+                warn!("Received resize request without an active seat/serial.");
+            }
             return;
         };
         if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
@@ -350,8 +382,13 @@ impl XwmHandler for WprsState {
     }
 
     fn move_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32) {
-        let Some((seat, serial)) = self.client_state.interactive_grab_seat_and_serial() else {
-            warn!("Received move request without an active seat/serial.");
+        let Some((seat, serial)) = self
+            .client_state()
+            .and_then(WprsClientState::interactive_grab_seat_and_serial)
+        else {
+            if self.outer.is_some() {
+                warn!("Received move request without an active seat/serial.");
+            }
             return;
         };
         if let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) {
@@ -367,10 +404,11 @@ impl XwmHandler for WprsState {
 
     #[instrument(skip(self, _xwm), level = "debug")]
     fn allow_selection_access(&mut self, _xwm: XwmId, selection: SelectionTarget) -> bool {
-        match selection {
-            SelectionTarget::Clipboard => self.client_state.selection_offer.is_some(),
-            SelectionTarget::Primary => self.client_state.primary_selection_offer.is_some(),
-        }
+        self.client_state()
+            .is_some_and(|client_state| match selection {
+                SelectionTarget::Clipboard => client_state.selection_offer.is_some(),
+                SelectionTarget::Primary => client_state.primary_selection_offer.is_some(),
+            })
     }
 
     #[instrument(skip(self, _xwm), level = "debug")]
@@ -381,9 +419,12 @@ impl XwmHandler for WprsState {
         mime_type: String,
         fd: OwnedFd,
     ) {
+        let Some(client_state) = self.client_state() else {
+            return;
+        };
         let read_pipe = match selection {
             SelectionTarget::Primary => {
-                let Some(cur_offer) = self.client_state.primary_selection_offer.clone() else {
+                let Some(cur_offer) = client_state.primary_selection_offer.clone() else {
                     warn!("primary_selection_offer was empty");
                     return;
                 };
@@ -391,7 +432,7 @@ impl XwmHandler for WprsState {
                 cur_offer.receive(mime_type.clone()).ok()
             },
             SelectionTarget::Clipboard => {
-                let Some(cur_offer) = self.client_state.selection_offer.clone() else {
+                let Some(cur_offer) = client_state.selection_offer.clone() else {
                     warn!("selection_offer was empty");
                     return;
                 };
@@ -412,44 +453,46 @@ impl XwmHandler for WprsState {
         selection: SelectionTarget,
         mut mime_types: Vec<String>,
     ) {
-        if let Some(seat_obj) = self.client_state.seat_objects.last() {
+        let Some(client_state) = self.client_state_mut() else {
+            return;
+        };
+        if let Some(seat_obj) = client_state.seat_objects.last() {
             mime_types.push("_xwayland_xdg_shell_marker".to_owned());
 
             match selection {
                 SelectionTarget::Clipboard => {
-                    self.client_state.selection_offer = None;
-                    let source = self
-                        .client_state
+                    client_state.selection_offer = None;
+                    let source = client_state
                         .data_device_manager_state
                         .create_copy_paste_source(
-                            &self.client_state.qh,
+                            &client_state.qh,
                             mime_types.iter().map(String::as_str),
                         );
 
                     source.set_selection(
                         &seat_obj.data_device,
-                        self.client_state.last_implicit_grab_serial,
+                        client_state.last_implicit_grab_serial,
                     );
 
-                    self.client_state.selection_source = Some(source);
+                    client_state.selection_source = Some(source);
                 },
                 SelectionTarget::Primary => {
-                    self.client_state.primary_selection_offer = None;
+                    client_state.primary_selection_offer = None;
                     if let (Some(primary_selection_manager_state), Some(primary_selection_device)) = (
-                        &self.client_state.primary_selection_manager_state,
+                        &client_state.primary_selection_manager_state,
                         &seat_obj.primary_selection_device,
                     ) {
                         let source = primary_selection_manager_state.create_selection_source(
-                            &self.client_state.qh,
+                            &client_state.qh,
                             mime_types.iter().map(String::as_str),
                         );
 
                         source.set_selection(
                             primary_selection_device,
-                            self.client_state.last_implicit_grab_serial,
+                            client_state.last_implicit_grab_serial,
                         );
 
-                        self.client_state.primary_selection_source = Some(source);
+                        client_state.primary_selection_source = Some(source);
                     }
                 },
             };
@@ -458,19 +501,22 @@ impl XwmHandler for WprsState {
 
     #[instrument(skip(self, _xwm), level = "debug")]
     fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
-        let serial = self.client_state.last_implicit_grab_serial;
+        let Some(client_state) = self.client_state_mut() else {
+            return;
+        };
+        let serial = client_state.last_implicit_grab_serial;
         match selection {
             SelectionTarget::Clipboard => {
-                if let Some(source) = self.client_state.selection_source.take() {
-                    if let Some(seat_obj) = self.client_state.seat_objects.last() {
+                if let Some(source) = client_state.selection_source.take() {
+                    if let Some(seat_obj) = client_state.seat_objects.last() {
                         seat_obj.data_device.unset_selection(serial);
                     }
                     drop(source);
                 }
             },
             SelectionTarget::Primary => {
-                if let Some(source) = self.client_state.primary_selection_source.take() {
-                    if let Some(seat_obj) = self.client_state.seat_objects.last()
+                if let Some(source) = client_state.primary_selection_source.take() {
+                    if let Some(seat_obj) = client_state.seat_objects.last()
                         && let Some(primary_selection_device) = &seat_obj.primary_selection_device
                     {
                         primary_selection_device.unset_selection(serial);
@@ -482,9 +528,13 @@ impl XwmHandler for WprsState {
     }
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        let Some(outer) = self.outer.as_ref() else {
+            return;
+        };
+        let client_state = &outer.client_state;
         let has_xdg_decoration =
             <XdgShell as ProvidesBoundGlobal<ZxdgDecorationManagerV1, 1>>::bound_global(
-                &self.client_state.xdg_shell_state,
+                &client_state.xdg_shell_state,
             )
             .is_ok();
         let Some(xwayland_surface) = xsurface_from_x11_surface(&mut self.surfaces, &window) else {
@@ -554,9 +604,9 @@ impl XwmHandler for WprsState {
                             .update_decorations(
                                 &window,
                                 self.compositor_state.decoration_behavior,
-                                &self.client_state.shm_state,
-                                self.client_state.subcompositor_state.clone(),
-                                &self.client_state.qh,
+                                &client_state.shm_state,
+                                client_state.subcompositor_state.clone(),
+                                &client_state.qh,
                             )
                             .log_and_ignore(loc!());
                     },

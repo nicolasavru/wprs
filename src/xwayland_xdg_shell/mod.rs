@@ -61,6 +61,7 @@ use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
 use crate::serialization::wayland::KeyState;
+use crate::systemd::SystemdNotifier;
 use crate::xwayland_xdg_shell::client::XWaylandSubSurface;
 
 pub mod client;
@@ -71,6 +72,7 @@ pub mod dnd;
 #[path = "fixes_tests.rs"]
 mod fixes_tests;
 pub(crate) mod keyboard_grab;
+pub mod reconnect;
 #[cfg(test)]
 mod tests;
 pub mod wmname;
@@ -85,6 +87,10 @@ use compositor::DecorationBehavior;
 use compositor::WprsCompositorState;
 use compositor::X11Parent;
 use compositor::XwaylandOptions;
+use keyboard_grab::OuterKeyboardShortcutsInhibitor;
+use keyboard_grab::XWaylandKeyboardGrabBridge;
+use reconnect::OuterReconnectDriver;
+use reconnect::RetainedBuffer;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum WaylandWindowType {
@@ -143,6 +149,7 @@ pub(crate) fn classify_wayland_window_type(
 pub struct XWaylandSurface {
     pub(crate) x11_surface: Option<X11Surface>,
     pub(crate) buffer: Option<XWaylandBuffer>,
+    pub(crate) retained_buffer: Option<RetainedBuffer>,
     pub(crate) buffer_attached: bool,
     pub(crate) buffer_scale: i32,
     pub(crate) buffer_transform: SctkTransform,
@@ -160,6 +167,7 @@ impl Default for XWaylandSurface {
         Self {
             x11_surface: None,
             buffer: None,
+            retained_buffer: None,
             buffer_attached: false,
             buffer_scale: 1,
             buffer_transform: SctkTransform::Normal,
@@ -254,6 +262,9 @@ impl XWaylandSurface {
     }
 
     fn ready(&self) -> bool {
+        if !self.has_client_surface() {
+            return false;
+        }
         match &self.role {
             Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => false,
             Some(Role::XdgPopup(popup)) if !popup.configured => false,
@@ -428,21 +439,45 @@ impl WaylandSurface for XWaylandSurface {
     }
 }
 
+/// Ephemeral outer Wayland connection state torn down on outer compositor
+/// disconnect and recreated on reconnect while inner `Xwayland` state persists.
+#[derive(Debug)]
+pub struct OuterWaylandSession {
+    pub client_state: WprsClientState,
+    pub(crate) session_id: u64,
+    pub(crate) initial_sync_done: bool,
+    pub(crate) session_tokens: Vec<RegistrationToken>,
+    // Declared LAST so outer `wl_fixes.destroy_registry`, `wl_fixes.destroy`,
+    // and the final `Connection::flush` run strictly after every outer proxy,
+    // manager global, seat, buffer, and surface in `client_state` has dropped.
+    _outer_registry_teardown: HostRegistryTeardown,
+}
+
 #[derive(Debug)]
 pub struct WprsState {
     pub dh: DisplayHandle,
     pub event_loop_handle: LoopHandle<'static, Self>,
     pub registration_tokens: Vec<RegistrationToken>,
-    pub client_state: WprsClientState,
     pub compositor_state: WprsCompositorState,
     pub pipe_pump: PipePump<Self>,
     pub surface_bimap: BiMap<CompositorObjectId, ClientObjectId>,
+    // Declared ahead of `surfaces` and `outer` so outer
+    // `zwp_keyboard_shortcuts_inhibitor_v1` proxies drop strictly before outer
+    // `wl_surface`s, `WprsClientState`, and `HostRegistryTeardown`.
+    pub(crate) keyboard_shortcuts_inhibit_bridge: XWaylandKeyboardGrabBridge<
+        CompositorObjectId,
+        ClientObjectId,
+        OuterKeyboardShortcutsInhibitor,
+    >,
+    // Declared ahead of `outer` so outer roles, `wl_surface`s, and `wl_buffer`s
+    // drop strictly before `WprsClientState` (`SlotPool`, seats, managers) and
+    // `HostRegistryTeardown`.
     pub surfaces: HashMap<CompositorObjectId, XWaylandSurface>,
-    // Declared LAST so outer `wl_fixes.destroy_registry`, `wl_fixes.destroy`,
-    // and the final `Connection::flush` run strictly after every outer proxy,
-    // manager global, seat, buffer, and surface in `client_state` and
-    // `surfaces` has dropped.
-    _outer_registry_teardown: HostRegistryTeardown,
+    pub outer: Option<OuterWaylandSession>,
+    pub(crate) outer_reconnect_driver: Option<OuterReconnectDriver>,
+    pub(crate) stale_cached_output_ids: HashSet<u32>,
+    systemd_notifier: SystemdNotifier,
+    notified_ready: bool,
 }
 
 impl PipePumpHost for WprsState {
@@ -453,6 +488,29 @@ impl PipePumpHost for WprsState {
 
 impl WprsState {
     #[cfg(all(test, not(miri)))]
+    pub(crate) fn new_detached_for_test(
+        dh: DisplayHandle,
+        event_loop_handle: LoopHandle<'static, Self>,
+        decoration_behavior: DecorationBehavior,
+    ) -> Self {
+        Self {
+            dh: dh.clone(),
+            event_loop_handle: event_loop_handle.clone(),
+            registration_tokens: Vec::new(),
+            compositor_state: WprsCompositorState::new_for_test(dh, decoration_behavior),
+            pipe_pump: PipePump::new(event_loop_handle),
+            surface_bimap: BiMap::new(),
+            keyboard_shortcuts_inhibit_bridge: XWaylandKeyboardGrabBridge::new(),
+            surfaces: HashMap::new(),
+            outer: None,
+            outer_reconnect_driver: None,
+            stale_cached_output_ids: HashSet::new(),
+            systemd_notifier: SystemdNotifier::default(),
+            notified_ready: false,
+        }
+    }
+
+    #[cfg(all(test, not(miri)))]
     pub(crate) fn new_for_test(
         dh: DisplayHandle,
         globals: GlobalList,
@@ -461,27 +519,49 @@ impl WprsState {
         event_loop_handle: LoopHandle<'static, Self>,
         decoration_behavior: DecorationBehavior,
     ) -> Result<Self> {
-        let outer_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
+        let mut state = Self::new_detached_for_test(dh, event_loop_handle, decoration_behavior);
+        state
+            .attach_outer_session_without_source(globals, qh, conn, 1)
+            .location(loc!())?;
+        Ok(state)
+    }
+
+    /// Creates a `WprsState` with persistent inner `Xwayland` state and no
+    /// outer Wayland connection yet (for standalone reconnectable startup).
+    pub fn new_detached<K, V, I>(
+        dh: DisplayHandle,
+        event_loop_handle: LoopHandle<'static, Self>,
+        decoration_behavior: DecorationBehavior,
+        xwayland_options: XwaylandOptions<K, V, I>,
+    ) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
         let mut registration_tokens = Vec::new();
-        let client_state = WprsClientState::new(
-            outer_registry_teardown.globals(),
-            qh,
-            conn,
+        let compositor_state = WprsCompositorState::new(
+            dh.clone(),
             &event_loop_handle,
+            decoration_behavior,
+            xwayland_options,
             &mut registration_tokens,
-        )
-        .location(loc!())?;
-        Ok(Self {
-            dh: dh.clone(),
+        );
+        Self {
+            dh,
             event_loop_handle: event_loop_handle.clone(),
             registration_tokens,
-            client_state,
-            compositor_state: WprsCompositorState::new_for_test(dh, decoration_behavior),
+            compositor_state,
             pipe_pump: PipePump::new(event_loop_handle),
             surface_bimap: BiMap::new(),
+            keyboard_shortcuts_inhibit_bridge: XWaylandKeyboardGrabBridge::new(),
             surfaces: HashMap::new(),
-            _outer_registry_teardown: outer_registry_teardown,
-        })
+            outer: None,
+            outer_reconnect_driver: None,
+            stale_cached_output_ids: HashSet::new(),
+            systemd_notifier: SystemdNotifier::default(),
+            notified_ready: false,
+        }
     }
 
     pub fn new<K, V, I>(
@@ -498,34 +578,90 @@ impl WprsState {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        let outer_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
-        let mut registration_tokens = vec![];
-        let client_state = WprsClientState::new(
-            outer_registry_teardown.globals(),
-            qh,
-            conn,
-            &event_loop_handle,
-            &mut registration_tokens,
-        )
-        .location(loc!())?;
-        let compositor_state = WprsCompositorState::new(
-            dh.clone(),
-            &event_loop_handle,
-            decoration_behavior,
-            xwayland_options,
-            &mut registration_tokens,
-        );
-        Ok(Self {
-            dh,
-            event_loop_handle: event_loop_handle.clone(),
-            registration_tokens,
-            client_state,
-            compositor_state,
-            pipe_pump: PipePump::new(event_loop_handle),
-            surface_bimap: BiMap::new(),
-            surfaces: HashMap::new(),
-            _outer_registry_teardown: outer_registry_teardown,
-        })
+        let mut state =
+            Self::new_detached(dh, event_loop_handle, decoration_behavior, xwayland_options);
+        state
+            .attach_outer_session_without_source(globals, qh, conn, 1)
+            .location(loc!())?;
+        Ok(state)
+    }
+
+    pub fn client_state(&self) -> Option<&WprsClientState> {
+        self.outer.as_ref().map(|outer| &outer.client_state)
+    }
+
+    pub fn client_state_mut(&mut self) -> Option<&mut WprsClientState> {
+        self.outer.as_mut().map(|outer| &mut outer.client_state)
+    }
+
+    pub(crate) fn expect_client_state(&self) -> &WprsClientState {
+        &self
+            .outer
+            .as_ref()
+            .expect("Outer Wayland callback invoked while detached.")
+            .client_state
+    }
+
+    pub(crate) fn expect_client_state_mut(&mut self) -> &mut WprsClientState {
+        &mut self
+            .outer
+            .as_mut()
+            .expect("Outer Wayland callback invoked while detached.")
+            .client_state
+    }
+
+    pub fn set_systemd_notifier(&mut self, notifier: SystemdNotifier) {
+        self.systemd_notifier = notifier;
+    }
+
+    pub(crate) fn format_systemd_status(&self) -> String {
+        let display_suffix = self
+            .compositor_state
+            .x11_display_number
+            .map(|num| format!(" (X11 :{num})"))
+            .unwrap_or_default();
+        if self.outer.is_some() {
+            format!("Connected{display_suffix}")
+        } else if self.connected_outer_sessions() > 0 {
+            format!("Reconnecting to Wayland compositor{display_suffix}...")
+        } else {
+            format!("Waiting for Wayland compositor{display_suffix}...")
+        }
+    }
+
+    pub(crate) fn update_systemd_status(&self) {
+        if self.notified_ready {
+            self.systemd_notifier
+                .notify_status(&self.format_systemd_status());
+        }
+    }
+
+    pub(crate) fn on_xwayland_ready(&mut self, display_number: u32) {
+        self.compositor_state.x11_display_number = Some(display_number);
+        let status = self.format_systemd_status();
+        if !self.notified_ready {
+            self.notified_ready = true;
+            self.systemd_notifier.notify_ready(&status);
+        } else {
+            self.systemd_notifier.notify_status(&status);
+        }
+    }
+
+    fn teardown_outer_session_for_drop(&mut self) {
+        // Destroy all outer DnD (`wl_data_source` / `wl_data_offer`) and
+        // `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly BEFORE outer
+        // surfaces, manager `destroy()`, outer `wl_data_device.release()`,
+        // outer `wl_seat.release()`, and `HostRegistryTeardown`.
+        self.teardown_dnd();
+        self.clear_all_outer_keyboard_shortcuts_inhibitors();
+        self.surfaces.clear();
+        self.surface_bimap.clear();
+        if let Some(mut outer) = self.outer.take() {
+            for token in outer.session_tokens.drain(..) {
+                self.event_loop_handle.remove(token);
+            }
+            drop(outer);
+        }
     }
 
     #[instrument(skip(self), level = "debug")]
@@ -559,14 +695,16 @@ impl WprsState {
         }
 
         let fallback_focus = removed_parent_id.filter(|id| self.surfaces.contains_key(id));
-        if self.client_state.last_pointer_surface.as_ref() == Some(surface_id) {
-            self.client_state.last_pointer_surface = fallback_focus.clone();
-        }
-        if self.client_state.last_pointer_press_surface.as_ref() == Some(surface_id) {
-            self.client_state.last_pointer_press_surface = None;
-        }
-        if self.client_state.last_keyboard_surface.as_ref() == Some(surface_id) {
-            self.client_state.last_keyboard_surface = fallback_focus;
+        if let Some(client_state) = self.client_state_mut() {
+            if client_state.last_pointer_surface.as_ref() == Some(surface_id) {
+                client_state.last_pointer_surface = fallback_focus.clone();
+            }
+            if client_state.last_pointer_press_surface.as_ref() == Some(surface_id) {
+                client_state.last_pointer_press_surface = None;
+            }
+            if client_state.last_keyboard_surface.as_ref() == Some(surface_id) {
+                client_state.last_keyboard_surface = fallback_focus;
+            }
         }
 
         // this MUST come after removing xwayland_surface, because xwayland_surface's role needs
@@ -785,13 +923,8 @@ impl WprsState {
 
 impl Drop for WprsState {
     fn drop(&mut self) {
-        // Destroy all outer DnD (`wl_data_source` / `wl_data_offer`) and
-        // `zwp_keyboard_shortcuts_inhibitor_v1` proxies strictly BEFORE outer
-        // manager `destroy()`, outer `wl_data_device.release()`, outer
-        // `wl_seat.release()`, outer `wl_surface.destroy()`, and
-        // `HostRegistryTeardown`.
-        self.teardown_dnd();
-        self.clear_all_outer_keyboard_shortcuts_inhibitors();
+        self.stop_outer_reconnect_driver();
+        self.teardown_outer_session_for_drop();
         for token in self.registration_tokens.drain(..) {
             self.event_loop_handle.remove(token);
         }
