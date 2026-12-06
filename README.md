@@ -29,7 +29,7 @@ Building from source also requires:
 The launcher (`wprs`) requires:
 
 * python3
-* ssh client
+* ssh client (for remote destinations)
 
 ## Packaging
 
@@ -103,6 +103,10 @@ wprs detach --all
 # attaches to remote wprs session (starts ssh connection, forwards sockets, starts wprsc)
 wprs <remote_host> attach
 
+# connects directly to a local wprsd without SSH (also accepts 127.0.0.1, ::1, or the local hostname)
+wprs localhost attach
+wprs localhost run <application>
+
 # lists recorded local wprs sessions and their status
 wprs list
 
@@ -114,6 +118,12 @@ When a systemd user session is available, `wprs` launches `wprsc` as a transient
 user service via `systemd-run --user` (detached from the launching terminal and
 logging to the user journal); otherwise it falls back to spawning `wprsc` in a
 detached session logging to `$XDG_STATE_HOME/wprs/` (or `~/.local/state/wprs/`).
+
+For local destinations (`localhost`, `127.0.0.1`, `::1`, or the local hostname),
+`wprs` connects directly to the local `wprsd` socket without invoking `ssh`.
+Explicit SSH overrides (such as `user@localhost`, `ssh://...`,
+`--additional-ssh-tunnel-args`, or `--additional-ssh-command-args`) still use
+SSH.
 
 ## System Tuning
 

@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import getpass
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -1981,8 +1982,10 @@ class ListLogsAndDetachAllTest(_WprsTestCase):
       unit_name: str | None = None,
       pid: int | None = None,
       log_file: str | None = None,
+      socket_path: str | None = None,
       ssh_tunnel_args: list[str] | None = None,
       started_at: str = '2026-12-06T23:00:00Z',
+      transport: str = 'ssh',
   ) -> tuple[str, Any]:
     record = wprs.SessionRecord(
         version=1,
@@ -1992,9 +1995,8 @@ class ListLogsAndDetachAllTest(_WprsTestCase):
         unit_name=unit_name,
         pid=pid,
         log_file=log_file,
-        socket_path=os.path.join(
-            self.runtime_dir, f'wprs_{destination_hash}.sock'
-        ),
+        socket_path=socket_path
+        or os.path.join(self.runtime_dir, f'wprs_{destination_hash}.sock'),
         control_socket_path=os.path.join(
             self.runtime_dir, f'wprsc-ctrl_{destination_hash}.sock'
         ),
@@ -2002,6 +2004,7 @@ class ListLogsAndDetachAllTest(_WprsTestCase):
         wprsc_env={'WAYLAND_DEBUG': '0', 'RUST_BACKTRACE': '1'},
         ssh_tunnel_args=ssh_tunnel_args or [],
         started_at=started_at,
+        transport=transport,
     )
     path = wprs.save_session_record(record)
     return path, record
@@ -2025,6 +2028,16 @@ class ListLogsAndDetachAllTest(_WprsTestCase):
         started_at='2026-12-06T22:50:00Z',
     )
     self._save_session(
+        destination='localhost',
+        destination_hash='33333333333333333333333333333333',
+        supervisor='systemd',
+        unit_name='wprs-wprsc-333333333333.service',
+        pid=9999,
+        socket_path=os.path.join(self.runtime_dir, 'wprs.sock'),
+        started_at='2026-12-06T23:05:00Z',
+        transport='local',
+    )
+    self._save_session(
         destination='alpha',
         destination_hash='11111111111111111111111111111111',
         supervisor='systemd',
@@ -2041,7 +2054,7 @@ class ListLogsAndDetachAllTest(_WprsTestCase):
             wprs,
             'is_session_alive',
             autospec=True,
-            side_effect=lambda rec: rec.destination == 'alpha',
+            side_effect=lambda rec: rec.destination in ('alpha', 'localhost'),
         )
     )
     stdout_buf = io.StringIO()
@@ -2056,9 +2069,10 @@ class ListLogsAndDetachAllTest(_WprsTestCase):
     self.assertEqual(
         lines,
         [
-            'DESTINATION  STATUS   SUPERVISOR  TARGET                           STARTED',
-            'alpha        active   systemd     wprs-wprsc-111111111111.service  2026-12-06T23:00:00Z',
-            'zeta         stopped  detached    pid=7777                         2026-12-06T22:50:00Z',
+            'DESTINATION  TRANSPORT  STATUS   SUPERVISOR  TARGET                           STARTED',
+            'alpha        ssh        active   systemd     wprs-wprsc-111111111111.service  2026-12-06T23:00:00Z',
+            'localhost    local      active   systemd     wprs-wprsc-333333333333.service  2026-12-06T23:05:00Z',
+            'zeta         ssh        stopped  detached    pid=7777                         2026-12-06T22:50:00Z',
         ],
     )
     self.assertIn('broken.json', stderr_buf.getvalue())
@@ -2405,6 +2419,944 @@ class CliDisambiguationTest(_WprsTestCase):
         self.parse_args(bad_argv)
 
       self.assertEqual(cm.exception.code, 2, f'Expected exit 2 for {bad_argv!r}')
+
+
+class LocalDirectConnectionTest(_WprsTestCase):
+
+  def test_is_local_destination_matches_loopback_and_hostnames_without_dns(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            socket, 'gethostname', autospec=True, return_value='Workstation'
+        )
+    )
+    mock_getfqdn = self.enter_context(
+        mock.patch.object(
+            socket,
+            'getfqdn',
+            autospec=True,
+            return_value='workstation.example.com',
+        )
+    )
+
+    for dest in (
+        'localhost',
+        'LOCALHOST',
+        'LOCALHOST.',
+        'localhost.localdomain',
+        'Localhost.Localdomain.',
+        '127.0.0.1',
+        '::1',
+        '[::1]',
+        'workstation',
+        'WORKSTATION.',
+    ):
+      args = self.parse_args([dest, 'attach'])
+      self.assertTrue(
+          wprs.is_local_destination(args), f'Expected {dest!r} to be local.'
+      )
+
+    self.assertEqual(mock_getfqdn.mock_calls, [])
+
+    # Remote destinations must not trigger a getfqdn() lookup.
+    for remote in (
+        'remote',
+        'remote.example.com',
+        'workstation2.example.com',
+        'user@localhost',
+        'alice@127.0.0.1',
+        'ssh://localhost:2222',
+        'ssh://127.0.0.1',
+        '.',
+        'localhost..',
+        '127.0.0.1.',
+    ):
+      args = self.parse_args([remote, 'attach'])
+      self.assertFalse(
+          wprs.is_local_destination(args), f'Expected {remote!r} to be remote.'
+      )
+
+    self.assertEqual(mock_getfqdn.mock_calls, [])
+
+    # Explicit SSH overrides force SSH even for loopback destinations.
+    for argv in (
+        ['--additional-ssh-tunnel-args=-p 2222', 'localhost', 'attach'],
+        ['--additional-ssh-command-args=-J bastion', 'localhost', 'attach'],
+        ['--additional-ssh-tunnel-args=-p 2222', '127.0.0.1', 'run', 'true'],
+    ):
+      self.assertFalse(wprs.is_local_destination(self.parse_args(argv)))
+
+    self.assertEqual(mock_getfqdn.mock_calls, [])
+
+    # Own FQDN uses getfqdn() only when prefix matches `<local_short>.`.
+    self.assertTrue(
+        wprs.is_local_destination(
+            self.parse_args(['workstation.example.com', 'attach'])
+        )
+    )
+    self.assertTrue(
+        wprs.is_local_destination(
+            self.parse_args(['WORKSTATION.EXAMPLE.COM.', 'attach'])
+        )
+    )
+    self.assertFalse(
+        wprs.is_local_destination(
+            self.parse_args(['workstation.other.com', 'attach'])
+        )
+    )
+    self.assertEqual(
+        mock_getfqdn.mock_calls, [mock.call(), mock.call(), mock.call()]
+    )
+
+  def test_is_local_destination_handles_fqdn_gethostname_without_getfqdn(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            socket,
+            'gethostname',
+            autospec=True,
+            return_value='devbox.lab.example',
+        )
+    )
+    mock_getfqdn = self.enter_context(
+        mock.patch.object(socket, 'getfqdn', autospec=True)
+    )
+
+    for dest in ('devbox', 'DEVBOX.', 'devbox.lab.example', 'DEVBOX.LAB.EXAMPLE.'):
+      self.assertTrue(
+          wprs.is_local_destination(self.parse_args([dest, 'attach']))
+      )
+
+    self.assertEqual(mock_getfqdn.mock_calls, [])
+
+  def test_local_aliases_share_canonical_hash_and_socket_without_ssh(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            socket, 'gethostname', autospec=True, return_value='workstation'
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            socket,
+            'getfqdn',
+            autospec=True,
+            return_value='workstation.example.com',
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+
+    expected_hash = hashlib.sha256(
+        f'local:workstation:{self.runtime_dir}'.encode()
+    ).hexdigest()
+    expected_sock = os.path.join(self.runtime_dir, 'wprs.sock')
+    expected_ctrl = os.path.join(
+        self.runtime_dir, f'wprsc-ctrl_{expected_hash}.sock'
+    )
+
+    for alias in (
+        'localhost',
+        'LOCALHOST.',
+        'localhost.localdomain',
+        '127.0.0.1',
+        '::1',
+        '[::1]',
+        'workstation',
+        'workstation.example.com',
+    ):
+      args = self.parse_args([alias, 'attach'])
+      self.assertEqual(wprs.get_hashed_destination_params(args), expected_hash)
+      self.assertEqual(wprs.get_wprs_socket_path(args), expected_sock)
+      self.assertEqual(wprs.get_wprs_control_socket_path(args), expected_ctrl)
+      self.assertEqual(wprs.remote_socket_dir(args), self.runtime_dir)
+
+    self.assertEqual(mock_run.mock_calls, [])
+
+    # Explicit SSH tunnel override on localhost uses SSH hashing & distinct socket.
+    mock_run.return_value = subprocess.CompletedProcess(
+        args=['ssh'],
+        returncode=0,
+        stdout='hostname 127.0.0.1\nport 2222\nuser alice\n',
+    )
+    ssh_local_args = self.parse_args(
+        ['--additional-ssh-tunnel-args=-p 2222', 'localhost', 'attach']
+    )
+    ssh_hash = wprs.get_hashed_destination_params(ssh_local_args)
+    self.assertNotEqual(ssh_hash, expected_hash)
+    self.assertEqual(
+        wprs.get_wprs_socket_path(ssh_local_args),
+        os.path.join(self.runtime_dir, f'wprs_{ssh_hash}.sock'),
+    )
+    self.assertEqual(len(mock_run.mock_calls), 1)
+
+  def test_local_wprsd_socket_dir_fallback_order(self) -> None:
+    # 1. XDG_RUNTIME_DIR wins when set.
+    self.assertEqual(wprs.local_wprsd_socket_dir(), self.runtime_dir)
+
+    # Clear XDG_RUNTIME_DIR to test fallback probes.
+    tmp_root = self.enter_context(tempfile.TemporaryDirectory())
+    self.enter_context(
+        mock.patch.dict(os.environ, {'TMPDIR': tmp_root}, clear=True)
+    )
+    self.enter_context(
+        mock.patch.object(os, 'getuid', autospec=True, return_value=424242)
+    )
+
+    # 2. Existing /run/user/<uid>/wprs.sock wins when XDG_RUNTIME_DIR is unset.
+    real_exists = os.path.exists
+    run_user_dir = '/run/user/424242'
+    run_user_sock = f'{run_user_dir}/wprs.sock'
+    mock_exists = self.enter_context(
+        mock.patch.object(
+            os.path,
+            'exists',
+            autospec=True,
+            side_effect=lambda p: True if p == run_user_sock else real_exists(p),
+        )
+    )
+    self.assertEqual(wprs.local_wprsd_socket_dir(), run_user_dir)
+
+    # 3. Existing <TMPDIR>/<username>/wprs.sock matches wprsd's fallback.
+    mock_exists.side_effect = real_exists
+    mock_getuser = self.enter_context(
+        mock.patch.object(
+            getpass, 'getuser', autospec=True, return_value='alice'
+        )
+    )
+    alice_dir = os.path.join(tmp_root, 'alice')
+    os.makedirs(alice_dir)
+    alice_sock = os.path.join(alice_dir, 'wprs.sock')
+    with open(alice_sock, 'w', encoding='utf-8') as f:
+      f.write('')
+
+    self.assertEqual(wprs.local_wprsd_socket_dir(), alice_dir)
+
+    # 4. Falls back to numeric <uid> when getpass.getuser() fails.
+    os.unlink(alice_sock)
+    uid_dir = os.path.join(tmp_root, '424242')
+    os.makedirs(uid_dir)
+    uid_sock = os.path.join(uid_dir, 'wprs.sock')
+    with open(uid_sock, 'w', encoding='utf-8') as f:
+      f.write('')
+
+    for exc in (OSError('no passwd entry'), KeyError(424242)):
+      mock_getuser.side_effect = exc
+      self.assertEqual(wprs.local_wprsd_socket_dir(), uid_dir)
+
+    # 5. When no socket exists, prefers writable /run/user/<uid>.
+    os.unlink(uid_sock)
+    mock_isdir = self.enter_context(
+        mock.patch.object(
+            os.path,
+            'isdir',
+            autospec=True,
+            side_effect=lambda p: p == run_user_dir,
+        )
+    )
+    mock_access = self.enter_context(
+        mock.patch.object(
+            os,
+            'access',
+            autospec=True,
+            side_effect=lambda p, mode: p == run_user_dir and mode == os.W_OK,
+        )
+    )
+    self.assertEqual(wprs.local_wprsd_socket_dir(), run_user_dir)
+
+    # 6. Otherwise falls back to socket_dir() (TMPDIR).
+    mock_isdir.side_effect = lambda _p: False
+    mock_access.side_effect = lambda _p, _m: False
+    self.assertEqual(wprs.local_wprsd_socket_dir(), tmp_root)
+
+  def test_local_attach_fails_fast_when_wprs_sock_missing(self) -> None:
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+    mock_maybe = self.enter_context(
+        mock.patch.object(wprs, 'maybe_start_wprsc', autospec=True)
+    )
+    expected_sock = os.path.join(self.runtime_dir, 'wprs.sock')
+
+    args = self.parse_args(['localhost', 'attach'])
+    with self.assertRaisesRegex(
+        FileNotFoundError,
+        re.escape(f'Local wprsd socket not found at {expected_sock}.'),
+    ):
+      wprs.attach(args)
+
+    self.assertEqual(mock_run.mock_calls, [])
+    self.assertEqual(mock_maybe.mock_calls, [])
+
+  def test_local_attach_starts_wprsc_directly_records_local_and_reuses_alias(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            socket, 'gethostname', autospec=True, return_value='workstation'
+        )
+    )
+    local_sock = os.path.join(self.runtime_dir, 'wprs.sock')
+    with open(local_sock, 'w', encoding='utf-8') as f:
+      f.write('')
+
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'has_systemd_user', autospec=True, return_value=False
+        )
+    )
+    fake_proc = mock.create_autospec(subprocess.Popen, instance=True)
+    fake_proc.pid = 77777
+    mock_popen = self.enter_context(
+        mock.patch.object(
+            subprocess, 'Popen', autospec=True, return_value=fake_proc
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+    expected_caps = wprs.Capabilities(xwayland=True)
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'query_capabilities', autospec=True, return_value=expected_caps
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'is_session_alive', autospec=True, return_value=True
+        )
+    )
+
+    args_localhost = self.parse_args(['localhost', 'attach'])
+    caps1 = wprs.attach(args_localhost)
+
+    self.assertEqual(caps1, expected_caps)
+    self.assertEqual(mock_run.mock_calls, [])
+    self.assertEqual(len(mock_popen.mock_calls), 1)
+    dest_hash = wprs.get_hashed_destination_params(args_localhost)
+    expected_ctrl = os.path.join(
+        self.runtime_dir, f'wprsc-ctrl_{dest_hash}.sock'
+    )
+    self.assertEqual(
+        mock_popen.call_args.args[0],
+        [
+            'wprsc',
+            f'--socket={local_sock}',
+            f'--control-socket={expected_ctrl}',
+        ],
+    )
+
+    sessions = wprs.load_all_sessions()
+    self.assertEqual(len(sessions), 1)
+    _, record = sessions[0]
+    self.assertEqual(record.transport, 'local')
+    self.assertEqual(record.ssh_tunnel_args, [])
+    self.assertEqual(record.socket_path, local_sock)
+    self.assertEqual(record.control_socket_path, expected_ctrl)
+
+    # Re-attaching via 127.0.0.1 reuses the running local wprsc without respawn.
+    args_ip = self.parse_args(['127.0.0.1', 'attach'])
+    caps2 = wprs.attach(args_ip)
+    self.assertEqual(caps2, expected_caps)
+    self.assertEqual(len(mock_popen.mock_calls), 1)
+    self.assertEqual(mock_run.mock_calls, [])
+
+  def test_local_run_preserves_host_sockets_sets_wayland_and_extra_env(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {
+                'PATH': os.environ['PATH'],
+                'HOME': '/home/alice',
+                'XDG_RUNTIME_DIR': self.runtime_dir,
+                'XCURSOR_SIZE': '32',
+                'SSH_AUTH_SOCK': '/run/user/1000/ssh-agent.sock',
+                'PULSE_SERVER': 'unix:/run/user/1000/pulse/native',
+                'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/1000/bus',
+                'DISPLAY': ':0',
+            },
+            clear=True,
+        )
+    )
+    out_file = os.path.join(self.runtime_dir, 'local_env.txt')
+    args = self.parse_args([
+        '--command-wayland-debug=true',
+        '--additional-command-env-vars',
+        "CUSTOM_VAR='value with spaces' OTHER=1",
+        'localhost',
+        'run',
+        '--',
+        'sh',
+        '-c',
+        (
+            'printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n"'
+            ' "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY" "$WAYLAND_DEBUG"'
+            ' "$XCURSOR_SIZE" "$XDG_SESSION_TYPE" "$DISPLAY"'
+            ' "$SSH_AUTH_SOCK" "$PULSE_SERVER" "$DBUS_SESSION_BUS_ADDRESS"'
+            ' "$CUSTOM_VAR" "$OTHER" > "$1"; exit 29'
+        ),
+        '_',
+        out_file,
+    ])
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+
+    rc = wprs.start_remote_command(args, wprs.Capabilities(xwayland=True))
+
+    self.assertEqual(rc, 29)
+    self.assertEqual(mock_run.mock_calls, [])
+    with open(out_file, 'r', encoding='utf-8') as f:
+      output = f.read().strip()
+
+    self.assertEqual(
+        output,
+        f'{self.runtime_dir}|wprs-0|1|32|wayland|:100'
+        '|/run/user/1000/ssh-agent.sock'
+        '|unix:/run/user/1000/pulse/native'
+        '|unix:path=/run/user/1000/bus'
+        '|value with spaces|1',
+    )
+
+  def test_local_run_strips_host_display_when_xwayland_disabled_or_unavailable(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {
+                'PATH': os.environ['PATH'],
+                'XDG_RUNTIME_DIR': self.runtime_dir,
+                'XCURSOR_SIZE': '24',
+                'DISPLAY': ':0',
+            },
+            clear=True,
+        )
+    )
+    out_file = os.path.join(self.runtime_dir, 'display.txt')
+
+    # --xwayland=false strips DISPLAY silently.
+    stderr_buf = io.StringIO()
+    self.enter_context(mock.patch.object(sys, 'stderr', stderr_buf))
+    args_off = self.parse_args([
+        '--xwayland=false',
+        'localhost',
+        'run',
+        '--',
+        'sh',
+        '-c',
+        'printf "%s" "${DISPLAY-UNSET}" > "$1"',
+        '_',
+        out_file,
+    ])
+    rc_off = wprs.start_remote_command(args_off, wprs.Capabilities(xwayland=True))
+    self.assertEqual(rc_off, 0)
+    self.assertEqual(stderr_buf.getvalue(), '')
+    with open(out_file, 'r', encoding='utf-8') as f:
+      self.assertEqual(f.read(), 'UNSET')
+
+    # --xwayland=true with caps.xwayland=False warns and strips DISPLAY.
+    args_unavail = self.parse_args([
+        '--xwayland=true',
+        'localhost',
+        'run',
+        '--',
+        'sh',
+        '-c',
+        'printf "%s" "${DISPLAY-UNSET}" > "$1"',
+        '_',
+        out_file,
+    ])
+    rc_unavail = wprs.start_remote_command(
+        args_unavail, wprs.Capabilities(xwayland=False)
+    )
+    self.assertEqual(rc_unavail, 0)
+    self.assertIn(
+        'Warning: xwayland requested, but wprsd has xwayland disabled.',
+        stderr_buf.getvalue(),
+    )
+    with open(out_file, 'r', encoding='utf-8') as f:
+      self.assertEqual(f.read(), 'UNSET')
+
+  def test_local_run_wraps_with_env_when_additional_env_has_flags(self) -> None:
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {
+                'PATH': os.environ['PATH'],
+                'XDG_RUNTIME_DIR': self.runtime_dir,
+                'XCURSOR_SIZE': '24',
+                'DROP_ME': 'secret',
+            },
+            clear=True,
+        )
+    )
+    out_file = os.path.join(self.runtime_dir, 'env_flag.txt')
+    args = self.parse_args([
+        '--additional-command-env-vars=-u DROP_ME KEPT=ok',
+        'localhost',
+        'run',
+        '--',
+        'sh',
+        '-c',
+        'printf "%s|%s" "${DROP_ME-UNSET}" "$KEPT" > "$1"',
+        '_',
+        out_file,
+    ])
+    rc = wprs.start_remote_command(args, wprs.Capabilities(xwayland=False))
+
+    self.assertEqual(rc, 0)
+    with open(out_file, 'r', encoding='utf-8') as f:
+      self.assertEqual(f.read(), 'UNSET|ok')
+
+  def test_local_run_ctrl_c_signals_child_and_escalates_on_timeout(
+      self,
+  ) -> None:
+    popen_cls = subprocess.Popen
+    # 1. Clean exit after SIGINT.
+    fake_proc = mock.create_autospec(popen_cls, instance=True)
+    fake_proc.poll.return_value = None
+    fake_proc.wait.side_effect = [KeyboardInterrupt(), -2]
+    mock_popen = self.enter_context(
+        mock.patch.object(
+            subprocess, 'Popen', autospec=True, return_value=fake_proc
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+
+    args = self.parse_args(['localhost', 'run', 'sleep', '60'])
+    rc = wprs.start_remote_command(args, wprs.Capabilities(xwayland=False))
+
+    self.assertEqual(rc, 130)
+    self.assertEqual(mock_run.mock_calls, [])
+    self.assertEqual(mock_popen.call_args.args[0], ['sleep', '60'])
+    self.assertEqual(
+        fake_proc.send_signal.mock_calls, [mock.call(signal.SIGINT)]
+    )
+    self.assertEqual(
+        fake_proc.wait.mock_calls, [mock.call(), mock.call(timeout=3)]
+    )
+    self.assertEqual(fake_proc.terminate.mock_calls, [])
+    self.assertEqual(fake_proc.kill.mock_calls, [])
+
+    # 2. Timeout escalation: SIGINT -> wait(3) -> SIGTERM -> wait(1) -> SIGKILL.
+    stubborn = mock.create_autospec(popen_cls, instance=True)
+    stubborn.poll.return_value = None
+    stubborn.wait.side_effect = [
+        KeyboardInterrupt(),
+        subprocess.TimeoutExpired(cmd=['stubborn'], timeout=3),
+        subprocess.TimeoutExpired(cmd=['stubborn'], timeout=1),
+        -9,
+    ]
+    mock_popen.return_value = stubborn
+
+    rc2 = wprs.start_remote_command(
+        self.parse_args(['localhost', 'run', 'stubborn']),
+        wprs.Capabilities(xwayland=False),
+    )
+    self.assertEqual(rc2, 130)
+    self.assertEqual(
+        stubborn.send_signal.mock_calls, [mock.call(signal.SIGINT)]
+    )
+    self.assertEqual(stubborn.terminate.mock_calls, [mock.call()])
+    self.assertEqual(stubborn.kill.mock_calls, [mock.call()])
+    self.assertEqual(
+        stubborn.wait.mock_calls,
+        [mock.call(), mock.call(timeout=3), mock.call(timeout=1), mock.call()],
+    )
+
+    # 3. Child already exited before KeyboardInterrupt handler runs -> no signal.
+    exited = mock.create_autospec(popen_cls, instance=True)
+    exited.poll.return_value = -2
+    exited.wait.side_effect = [KeyboardInterrupt()]
+    mock_popen.return_value = exited
+
+    rc3 = wprs.start_remote_command(args, wprs.Capabilities(xwayland=False))
+    self.assertEqual(rc3, 130)
+    self.assertEqual(exited.send_signal.mock_calls, [])
+    self.assertEqual(exited.terminate.mock_calls, [])
+
+    # 4. ProcessLookupError on send_signal is tolerated cleanly.
+    raced = mock.create_autospec(popen_cls, instance=True)
+    raced.poll.return_value = None
+    raced.send_signal.side_effect = ProcessLookupError()
+    raced.wait.side_effect = [KeyboardInterrupt(), 0]
+    mock_popen.return_value = raced
+
+    rc4 = wprs.start_remote_command(args, wprs.Capabilities(xwayland=False))
+    self.assertEqual(rc4, 130)
+    self.assertEqual(
+        raced.wait.mock_calls, [mock.call(), mock.call(timeout=3)]
+    )
+
+  def test_local_run_real_child_sigint_terminates_cleanly(self) -> None:
+    real_procs: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    class _InterruptLocalOnFirstWait:
+      """Wraps a real local Popen and raises KeyboardInterrupt on first wait."""
+
+      def __init__(self, inner: subprocess.Popen[bytes]) -> None:
+        self._inner = inner
+        self._interrupted = False
+
+      def poll(self) -> int | None:
+        return self._inner.poll()
+
+      def send_signal(self, sig: int) -> None:
+        self._inner.send_signal(sig)
+
+      def terminate(self) -> None:
+        self._inner.terminate()
+
+      def kill(self) -> None:
+        self._inner.kill()
+
+      def wait(self, timeout: float | None = None) -> int:
+        if not self._interrupted:
+          self._interrupted = True
+          raise KeyboardInterrupt()
+        else:
+          return self._inner.wait(timeout=timeout)
+
+    def cleanup_proc(proc: subprocess.Popen[bytes]) -> None:
+      if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+
+    def fake_popen(
+        cmd: list[str], **kwargs: object
+    ) -> _InterruptLocalOnFirstWait:
+      env = kwargs.get('env')
+      proc = real_popen(cmd, env=env if isinstance(env, dict) else None)
+      real_procs.append(proc)
+      self.addCleanup(cleanup_proc, proc)
+      return _InterruptLocalOnFirstWait(proc)
+
+    self.enter_context(
+        mock.patch.object(
+            subprocess, 'Popen', autospec=True, side_effect=fake_popen
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+
+    args = self.parse_args(['localhost', 'run', 'sleep', '30'])
+    rc = wprs.start_remote_command(args, wprs.Capabilities(xwayland=False))
+
+    self.assertEqual(rc, 130)
+    self.assertEqual(mock_run.mock_calls, [])
+    self.assertEqual(len(real_procs), 1)
+    self.assertEqual(real_procs[0].poll(), -signal.SIGINT)
+
+  def test_local_detach_preserves_wprsd_socket_and_never_calls_ssh(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            socket, 'gethostname', autospec=True, return_value='workstation'
+        )
+    )
+    args_attach = self.parse_args(['localhost', 'attach'])
+    dest_hash = wprs.get_hashed_destination_params(args_attach)
+    local_sock = os.path.join(self.runtime_dir, 'wprs.sock')
+    ctrl_sock = os.path.join(self.runtime_dir, f'wprsc-ctrl_{dest_hash}.sock')
+    for path in (local_sock, ctrl_sock):
+      with open(path, 'w', encoding='utf-8') as f:
+        f.write('')
+
+    record = wprs.SessionRecord(
+        version=1,
+        destination='localhost',
+        destination_hash=dest_hash,
+        supervisor='detached',
+        unit_name=None,
+        pid=51515,
+        log_file=os.path.join(self.state_dir, 'wprs', 'local.log'),
+        socket_path=local_sock,
+        control_socket_path=ctrl_sock,
+        wprsc_cmd=['wprsc'],
+        wprsc_env={'WAYLAND_DEBUG': '0', 'RUST_BACKTRACE': '1'},
+        ssh_tunnel_args=[],
+        started_at='2026-12-06T23:00:00Z',
+        transport='local',
+    )
+    session_path = wprs.save_session_record(record)
+    mock_stop_pid = self.enter_context(
+        mock.patch.object(wprs, 'stop_detached_pid', autospec=True)
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+
+    # Detaching via alias 127.0.0.1 must stop wprsc and preserve wprs.sock.
+    wprs.detach(self.parse_args(['127.0.0.1', 'detach']))
+
+    self.assertEqual(mock_stop_pid.mock_calls, [mock.call(51515)])
+    self.assertEqual(mock_run.mock_calls, [])
+    self.assertTrue(os.path.exists(local_sock))
+    self.assertFalse(os.path.exists(ctrl_sock))
+    self.assertFalse(os.path.exists(session_path))
+
+  def test_detach_all_mixed_local_and_ssh_preserves_local_wprs_sock(
+      self,
+  ) -> None:
+    local_sock = os.path.join(self.runtime_dir, 'wprs.sock')
+    local_ctrl = os.path.join(
+        self.runtime_dir, 'wprsc-ctrl_11111111111111111111111111111111.sock'
+    )
+    ssh_sock = os.path.join(
+        self.runtime_dir, 'wprs_22222222222222222222222222222222.sock'
+    )
+    ssh_ctrl = os.path.join(
+        self.runtime_dir, 'wprsc-ctrl_22222222222222222222222222222222.sock'
+    )
+    for path in (local_sock, local_ctrl, ssh_sock, ssh_ctrl):
+      with open(path, 'w', encoding='utf-8') as f:
+        f.write('')
+
+    local_path = wprs.save_session_record(
+        wprs.SessionRecord(
+            version=1,
+            destination='localhost',
+            destination_hash='11111111111111111111111111111111',
+            supervisor='detached',
+            unit_name=None,
+            pid=4001,
+            log_file=None,
+            socket_path=local_sock,
+            control_socket_path=local_ctrl,
+            wprsc_cmd=['wprsc'],
+            wprsc_env={'WAYLAND_DEBUG': '0', 'RUST_BACKTRACE': '1'},
+            ssh_tunnel_args=[],
+            started_at='2026-12-06T23:00:00Z',
+            transport='local',
+        )
+    )
+    ssh_path = wprs.save_session_record(
+        wprs.SessionRecord(
+            version=1,
+            destination='remote-box',
+            destination_hash='22222222222222222222222222222222',
+            supervisor='detached',
+            unit_name=None,
+            pid=4002,
+            log_file=None,
+            socket_path=ssh_sock,
+            control_socket_path=ssh_ctrl,
+            wprsc_cmd=['wprsc'],
+            wprsc_env={'WAYLAND_DEBUG': '0', 'RUST_BACKTRACE': '1'},
+            ssh_tunnel_args=['-p', '2222'],
+            started_at='2026-12-06T23:01:00Z',
+            transport='ssh',
+        )
+    )
+    mock_stop_pid = self.enter_context(
+        mock.patch.object(wprs, 'stop_detached_pid', autospec=True)
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(args=['ssh'], returncode=0),
+        )
+    )
+
+    rc = wprs.detach_all()
+
+    self.assertEqual(rc, 0)
+    self.assertEqual(mock_stop_pid.mock_calls, [mock.call(4001), mock.call(4002)])
+    self.assertEqual(
+        mock_run.mock_calls,
+        [
+            mock.call(
+                wprs.ssh_common_args()
+                + ['-p', '2222', '-O', 'exit', 'remote-box'],
+                env=os.environ,
+            )
+        ],
+    )
+    self.assertTrue(os.path.exists(local_sock))
+    for removed in (local_ctrl, local_path, ssh_sock, ssh_ctrl, ssh_path):
+      self.assertFalse(os.path.exists(removed))
+
+  def test_local_restart_wprsd_and_title_prefix_run_without_ssh(self) -> None:
+    local_sock = os.path.join(self.runtime_dir, 'wprs.sock')
+    with open(local_sock, 'w', encoding='utf-8') as f:
+      f.write('')
+
+    mock_stop_wprsc = self.enter_context(
+        mock.patch.object(wprs, 'stop_wprsc', autospec=True)
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            side_effect=[
+                subprocess.CompletedProcess(args=['systemctl'], returncode=0),
+                subprocess.CompletedProcess(
+                    args=['hostname'], returncode=0, stdout='workstation\n'
+                ),
+                subprocess.CompletedProcess(
+                    args=['hostname'],
+                    returncode=0,
+                    stdout='workstation.example.com\n',
+                ),
+            ],
+        )
+    )
+
+    restart_args = self.parse_args(['localhost', 'restart-wprsd'])
+    wprs.restart_wprsd(restart_args)
+    self.assertEqual(mock_stop_wprsc.mock_calls, [mock.call(restart_args)])
+    self.assertTrue(os.path.exists(local_sock))
+
+    short_args = self.parse_args(
+        ['--title-prefix-hostname=true', 'localhost', 'attach']
+    )
+    fqdn_args = self.parse_args(
+        ['--title-prefix-fqdn=true', '127.0.0.1', 'attach']
+    )
+    self.assertEqual(
+        wprs.get_title_prefix(short_args), ['--title-prefix=workstation: ']
+    )
+    self.assertEqual(
+        wprs.get_title_prefix(fqdn_args),
+        ['--title-prefix=workstation.example.com: '],
+    )
+    self.assertEqual(
+        mock_run.mock_calls,
+        [
+            mock.call(
+                ['systemctl', '--user', 'restart', 'wprsd.service'],
+                env=dict(os.environ),
+            ),
+            mock.call(
+                ['hostname', '-s'],
+                env=os.environ,
+                check=True,
+                stdout=subprocess.PIPE,
+                text=True,
+            ),
+            mock.call(
+                ['hostname', '-f'],
+                env=os.environ,
+                check=True,
+                stdout=subprocess.PIPE,
+                text=True,
+            ),
+        ],
+    )
+
+  def test_session_record_v1_missing_transport_defaults_to_ssh_and_validates(
+      self,
+  ) -> None:
+    legacy_v1_payload = {
+        'version': 1,
+        'destination': 'legacy-host',
+        'destination_hash': 'abcdefabcdefabcdefabcdefabcdefab',
+        'supervisor': 'detached',
+        'unit_name': None,
+        'pid': 1234,
+        'log_file': None,
+        'socket_path': os.path.join(self.runtime_dir, 'wprs_legacy.sock'),
+        'control_socket_path': os.path.join(
+            self.runtime_dir, 'wprsc-ctrl_legacy.sock'
+        ),
+        'wprsc_cmd': ['wprsc'],
+        'wprsc_env': {'WAYLAND_DEBUG': '0', 'RUST_BACKTRACE': '1'},
+        'ssh_tunnel_args': [],
+        'started_at': '2026-12-06T22:00:00Z',
+    }
+    record = wprs.SessionRecord.from_dict(legacy_v1_payload)
+    self.assertEqual(record.transport, 'ssh')
+
+    # Verify legacy v1 file renders as `ssh` in `wprs list`.
+    os.makedirs(wprs.sessions_dir(), exist_ok=True)
+    legacy_path = os.path.join(
+        wprs.sessions_dir(), 'legacy-host-abcdefabcdef.json'
+    )
+    with open(legacy_path, 'w', encoding='utf-8') as f:
+      json.dump(legacy_v1_payload, f)
+
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'is_session_alive', autospec=True, return_value=False
+        )
+    )
+    stdout_buf = io.StringIO()
+    self.enter_context(mock.patch.object(sys, 'stdout', stdout_buf))
+    self.assertEqual(wprs.main(['list']), 0)
+    self.assertEqual(
+        stdout_buf.getvalue().splitlines(),
+        [
+            'DESTINATION  TRANSPORT  STATUS   SUPERVISOR  TARGET    STARTED',
+            'legacy-host  ssh        stopped  detached    pid=1234  2026-12-06T22:00:00Z',
+        ],
+    )
+
+    for bad_transport in ('tcp', None, 42):
+      bad_payload = dict(legacy_v1_payload, transport=bad_transport)
+      with self.assertRaises(ValueError):
+        wprs.SessionRecord.from_dict(bad_payload)
+
+  def test_local_logs_resolves_across_local_aliases_without_ssh(self) -> None:
+    self.enter_context(
+        mock.patch.object(
+            socket, 'gethostname', autospec=True, return_value='workstation'
+        )
+    )
+    dest_hash = wprs.get_hashed_destination_params(
+        self.parse_args(['localhost', 'attach'])
+    )
+    log_path = os.path.join(self.state_dir, 'wprs', 'local-wprsc.log')
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    with open(log_path, 'w', encoding='utf-8') as f:
+      f.write('hello local log\n')
+
+    wprs.save_session_record(
+        wprs.SessionRecord(
+            version=1,
+            destination='localhost',
+            destination_hash=dest_hash,
+            supervisor='detached',
+            unit_name=None,
+            pid=6060,
+            log_file=log_path,
+            socket_path=os.path.join(self.runtime_dir, 'wprs.sock'),
+            control_socket_path=os.path.join(
+                self.runtime_dir, f'wprsc-ctrl_{dest_hash}.sock'
+            ),
+            wprsc_cmd=['wprsc'],
+            wprsc_env={'WAYLAND_DEBUG': '0', 'RUST_BACKTRACE': '1'},
+            ssh_tunnel_args=[],
+            started_at='2026-12-06T23:00:00Z',
+            transport='local',
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+
+    for alias in ('127.0.0.1', '::1', 'workstation'):
+      stdout_buf = io.StringIO()
+      self.enter_context(mock.patch.object(sys, 'stdout', stdout_buf))
+      rc = wprs.main(['logs', '-n', '10', alias])
+      self.assertEqual(rc, 0)
+      self.assertEqual(stdout_buf.getvalue(), 'hello local log\n')
+
+    self.assertEqual(mock_run.mock_calls, [])
 
 
 if __name__ == '__main__':

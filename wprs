@@ -4,6 +4,7 @@ import collections
 from collections.abc import Iterable, Mapping, Sequence
 import dataclasses
 import datetime
+import getpass
 import hashlib
 import json
 import os
@@ -71,6 +72,30 @@ def socket_dir() -> str:
   return xdg_runtime_dir() or os.getenv('TMPDIR') or '/tmp'
 
 
+def local_wprsd_socket_dir() -> str:
+  if xrd := xdg_runtime_dir():
+    return xrd
+
+  uid = os.getuid()
+  run_user_dir = f'/run/user/{uid}'
+  if os.path.exists(os.path.join(run_user_dir, 'wprs.sock')):
+    return run_user_dir
+
+  try:
+    username = getpass.getuser() or str(uid)
+  except (KeyError, OSError):
+    username = str(uid)
+
+  tmp_user_dir = os.path.join(os.getenv('TMPDIR') or '/tmp', username)
+  if os.path.exists(os.path.join(tmp_user_dir, 'wprs.sock')):
+    return tmp_user_dir
+
+  if os.path.isdir(run_user_dir) and os.access(run_user_dir, os.W_OK):
+    return run_user_dir
+  else:
+    return socket_dir()
+
+
 def wprs_state_dir() -> str:
   xdg_state = os.getenv('XDG_STATE_HOME')
   if xdg_state and os.path.isabs(xdg_state):
@@ -125,14 +150,57 @@ def clear_caches() -> None:
   _remote_socket_dir_cache.clear()
 
 
-def get_hashed_destination_params(args: argparse.Namespace) -> str:
-  """Returns a stable hash identifying the SSH destination parameters.
+_LOOPBACK_ADDRESSES = frozenset(('127.0.0.1', '::1', '[::1]'))
+_LOOPBACK_HOSTNAMES = frozenset(('localhost', 'localhost.localdomain'))
 
-  This keeps local socket and session file paths unique per destination. It is
-  conceptually inspired by OpenSSH's %C token (see ControlPath and TOKENS in
-  `man ssh_config`), though it is not expected to be byte-compatible with
-  OpenSSH's implementation.
+
+def is_local_destination(args: argparse.Namespace) -> bool:
+  if args.additional_ssh_tunnel_args or args.additional_ssh_command_args:
+    return False
+
+  dest = args.destination
+  if not dest or '@' in dest or '://' in dest:
+    return False
+
+  dest_lower = dest.lower()
+  if dest_lower in _LOOPBACK_ADDRESSES:
+    return True
+
+  host = dest_lower.removesuffix('.')
+  if not host:
+    return False
+
+  if host in _LOOPBACK_HOSTNAMES:
+    return True
+
+  local_hostname = socket.gethostname().removesuffix('.').lower()
+  if not local_hostname:
+    return False
+
+  local_short = local_hostname.partition('.')[0]
+  if host == local_hostname or (local_short and host == local_short):
+    return True
+
+  if local_short and host.startswith(f'{local_short}.'):
+    local_fqdn = socket.getfqdn().removesuffix('.').lower()
+    return bool(local_fqdn) and host == local_fqdn
+  else:
+    return False
+
+
+def get_hashed_destination_params(args: argparse.Namespace) -> str:
+  """Returns a stable hash identifying the destination parameters.
+
+  Local destinations hash the local hostname and wprsd socket directory so
+  aliases (localhost, 127.0.0.1, ::1, hostname, FQDN) share one wprsc session
+  without calling SSH. Remote destinations hash the resolved `ssh -G`
+  parameters, inspired by OpenSSH's %C token (see ControlPath and TOKENS in
+  `man ssh_config`).
   """
+  if is_local_destination(args):
+    local_params = f'local:{socket.gethostname()}:{local_wprsd_socket_dir()}'
+    return hashlib.sha256(local_params.encode()).hexdigest()
+
   key = _DestinationCacheKey(
       args.destination,
       tuple(args.additional_ssh_tunnel_args),
@@ -182,9 +250,12 @@ def get_hashed_destination_params(args: argparse.Namespace) -> str:
 
 
 def get_wprs_socket_path(args: argparse.Namespace) -> str:
-  return os.path.join(
-      socket_dir(), f'wprs_{get_hashed_destination_params(args)}.sock'
-  )
+  if is_local_destination(args):
+    return os.path.join(local_wprsd_socket_dir(), 'wprs.sock')
+  else:
+    return os.path.join(
+        socket_dir(), f'wprs_{get_hashed_destination_params(args)}.sock'
+    )
 
 
 def get_wprs_control_socket_path(args: argparse.Namespace) -> str:
@@ -273,6 +344,9 @@ def _require_str_dict(
   return items
 
 
+_VALID_TRANSPORTS = frozenset(('ssh', 'local'))
+
+
 @dataclasses.dataclass
 class SessionRecord:
   version: int
@@ -288,6 +362,11 @@ class SessionRecord:
   wprsc_env: dict[str, str]
   ssh_tunnel_args: list[str]
   started_at: str
+  transport: str = 'ssh'
+
+  def __post_init__(self) -> None:
+    if self.transport not in _VALID_TRANSPORTS:
+      raise ValueError(f'Unsupported session transport: {self.transport!r}.')
 
   @classmethod
   def from_dict(cls, data: object) -> 'SessionRecord':
@@ -301,6 +380,10 @@ class SessionRecord:
     supervisor = _require_str(data, 'supervisor')
     if supervisor not in ('systemd', 'detached'):
       raise ValueError(f'Unsupported session supervisor: {supervisor!r}.')
+
+    transport = (
+        _require_str(data, 'transport') if 'transport' in data else 'ssh'
+    )
 
     return cls(
         version=_SESSION_RECORD_VERSION,
@@ -316,6 +399,7 @@ class SessionRecord:
         wprsc_env=_require_str_dict(data, 'wprsc_env'),
         ssh_tunnel_args=_require_str_list(data, 'ssh_tunnel_args'),
         started_at=_require_str(data, 'started_at'),
+        transport=transport,
     )
 
 
@@ -482,12 +566,17 @@ _REMOTE_SOCKET_DIR_PROBE = (
 def run_remote_command_with_stdout(
     args: argparse.Namespace, remote_cmd: Sequence[str]
 ) -> str:
-  cmd = (
-      ssh_common_args()
-      + list(args.additional_ssh_command_args)
-      + [args.destination, shlex.join(remote_cmd)]
-  )
-  print(f'Running remote command with stdout: {remote_cmd!r}')
+  if is_local_destination(args):
+    cmd = list(remote_cmd)
+    print(f'Running local command with stdout: {cmd!r}')
+  else:
+    cmd = (
+        ssh_common_args()
+        + list(args.additional_ssh_command_args)
+        + [args.destination, shlex.join(remote_cmd)]
+    )
+    print(f'Running remote command with stdout: {remote_cmd!r}')
+
   return subprocess.run(
       cmd,
       env=os.environ,
@@ -498,6 +587,9 @@ def run_remote_command_with_stdout(
 
 
 def remote_socket_dir(args: argparse.Namespace) -> str:
+  if is_local_destination(args):
+    return local_wprsd_socket_dir()
+
   key = _DestinationCacheKey(
       args.destination,
       tuple(args.additional_ssh_tunnel_args),
@@ -519,6 +611,34 @@ def remote_socket_dir(args: argparse.Namespace) -> str:
   return remote_dir
 
 
+def _is_plain_env_assignment(token: str) -> bool:
+  name, sep, _ = token.partition('=')
+  return bool(sep and name and not name.startswith('-'))
+
+
+def _prepare_local_command(
+    args: argparse.Namespace,
+    cmd: Sequence[str],
+    env: dict[str, str],
+) -> tuple[list[str], dict[str, str]]:
+  extra_tokens = (
+      shlex.split(args.additional_command_env_vars)
+      if args.additional_command_env_vars
+      else []
+  )
+  if not extra_tokens:
+    return list(cmd), env
+  elif all(_is_plain_env_assignment(token) for token in extra_tokens):
+    merged_env = dict(env)
+    for token in extra_tokens:
+      name, _, value = token.partition('=')
+      merged_env[name] = value
+
+    return list(cmd), merged_env
+  else:
+    return ['env', *extra_tokens, *cmd], env
+
+
 def _build_remote_env_argv(
     args: argparse.Namespace,
     cmd: Sequence[str],
@@ -536,6 +656,13 @@ def run_remote_command(
     cmd: Sequence[str],
     env: Mapping[str, str],
 ) -> int:
+  if is_local_destination(args):
+    local_cmd, local_env = _prepare_local_command(
+        args, cmd, os.environ | dict(env)
+    )
+    print(f'Executing local command: {local_cmd!r}')
+    return subprocess.run(local_cmd, env=local_env).returncode
+
   remote_argv = _build_remote_env_argv(args, cmd, env)
   ssh_cmd = (
       ssh_common_args()
@@ -919,6 +1046,7 @@ def start_wprsc(
     unit_name = None
     pid, log_file = _start_detached_wprsc(dest_hash, cmd, wayland_debug)
 
+  local = is_local_destination(args)
   record = SessionRecord(
       version=_SESSION_RECORD_VERSION,
       destination=args.destination,
@@ -931,8 +1059,9 @@ def start_wprsc(
       control_socket_path=get_wprs_control_socket_path(args),
       wprsc_cmd=list(cmd),
       wprsc_env=wprsc_env(wayland_debug),
-      ssh_tunnel_args=list(args.additional_ssh_tunnel_args),
+      ssh_tunnel_args=[] if local else list(args.additional_ssh_tunnel_args),
       started_at=started_at,
+      transport='local' if local else 'ssh',
   )
   save_session_record(record)
   return record
@@ -1125,9 +1254,70 @@ def _signal_remote_pid(
     pass
 
 
+def _start_local_command(
+    args: argparse.Namespace, caps: Capabilities | None
+) -> int:
+  env = dict(os.environ)
+  env.update({
+      'XDG_RUNTIME_DIR': local_wprsd_socket_dir(),
+      'WAYLAND_DEBUG': str(int(args.command_wayland_debug)),
+      'WAYLAND_DISPLAY': args.wprsd_wayland_display,
+      'XCURSOR_SIZE': get_x_cursor_size(),
+      # Ensure session type is set to wayland for Qt apps.
+      'XDG_SESSION_TYPE': 'wayland',
+  })
+  if args.xwayland and caps and caps.xwayland:
+    env['DISPLAY'] = args.wprsd_xwayland_display
+  else:
+    if args.xwayland:
+      print(
+          'Warning: xwayland requested, but wprsd has xwayland disabled.',
+          file=sys.stderr,
+      )
+
+    env.pop('DISPLAY', None)
+
+  local_cmd, local_env = _prepare_local_command(
+      args, [args.remote_command] + list(args.argument), env
+  )
+  print(f'Executing local command: {local_cmd!r}')
+  proc = subprocess.Popen(local_cmd, env=local_env)
+  try:
+    return proc.wait()
+  except KeyboardInterrupt:
+    if proc.poll() is None:
+      try:
+        proc.send_signal(signal.SIGINT)
+      except ProcessLookupError:
+        pass
+
+      try:
+        proc.wait(timeout=3)
+      except subprocess.TimeoutExpired:
+        try:
+          proc.terminate()
+        except ProcessLookupError:
+          pass
+
+        try:
+          proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+          try:
+            proc.kill()
+          except ProcessLookupError:
+            pass
+
+          proc.wait()
+
+    return 130
+
+
 def start_remote_command(
     args: argparse.Namespace, caps: Capabilities | None
 ) -> int:
+  if is_local_destination(args):
+    return _start_local_command(args, caps)
+
   remote_dir = remote_socket_dir(args)
   env = {
       'XDG_RUNTIME_DIR': remote_dir,
@@ -1186,7 +1376,9 @@ def start_remote_command(
 
 def detach(args: argparse.Namespace) -> None:
   stop_wprsc(args)
-  stop_ssh_tunnel(args)
+  if not is_local_destination(args):
+    stop_ssh_tunnel(args)
+
   clear_caches()
 
 
@@ -1205,20 +1397,22 @@ def detach_all() -> int:
     except (OSError, subprocess.SubprocessError) as ex:
       session_errors.append(f'stop wprsc: {ex}')
 
-    try:
-      _stop_ssh_tunnel_for(
-          record.destination,
-          record.socket_path,
-          record.ssh_tunnel_args,
-      )
-    except (OSError, subprocess.SubprocessError) as ex:
-      session_errors.append(f'stop SSH tunnel: {ex}')
+    if record.transport != 'local':
+      try:
+        _stop_ssh_tunnel_for(
+            record.destination,
+            record.socket_path,
+            record.ssh_tunnel_args,
+        )
+      except (OSError, subprocess.SubprocessError) as ex:
+        session_errors.append(f'stop SSH tunnel: {ex}')
 
-    for path in (
-        record.socket_path,
-        record.control_socket_path,
-        session_path,
-    ):
+    paths_to_unlink = (
+        (record.control_socket_path, session_path)
+        if record.transport == 'local'
+        else (record.socket_path, record.control_socket_path, session_path)
+    )
+    for path in paths_to_unlink:
       try:
         unlink_if_exists(path)
       except OSError as ex:
@@ -1237,6 +1431,16 @@ def detach_all() -> int:
 
 
 def attach(args: argparse.Namespace) -> Capabilities | None:
+  if is_local_destination(args):
+    sock_path = get_wprs_socket_path(args)
+    if not os.path.exists(sock_path):
+      raise FileNotFoundError(
+          f'Local wprsd socket not found at {sock_path}. Start wprsd first'
+          ' (e.g., `systemctl --user start wprsd.socket` or run `wprsd`).'
+      )
+    else:
+      return maybe_start_wprsc(args)
+
   if not check_ssh_tunnel(args):
     unlink_if_exists(get_wprs_socket_path(args))
     start_ssh_tunnel(args)
@@ -1284,8 +1488,15 @@ def list_sessions() -> int:
     print('No wprs sessions found.')
     return 0
 
-  rows: list[tuple[str, str, str, str, str]] = [
-      ('DESTINATION', 'STATUS', 'SUPERVISOR', 'TARGET', 'STARTED'),
+  rows: list[tuple[str, str, str, str, str, str]] = [
+      (
+          'DESTINATION',
+          'TRANSPORT',
+          'STATUS',
+          'SUPERVISOR',
+          'TARGET',
+          'STARTED',
+      ),
   ]
   for _, record in sessions:
     status = 'active' if is_session_alive(record) else 'stopped'
@@ -1298,6 +1509,7 @@ def list_sessions() -> int:
 
     rows.append((
         record.destination,
+        record.transport,
         status,
         record.supervisor,
         target,
@@ -1591,14 +1803,14 @@ def build_parser() -> argparse.ArgumentParser:
       '--title-prefix-hostname',
       type=boolean,
       choices=[True, False],
-      help='Prefix window titles with the remote hostname.',
+      help='Prefix window titles with the destination hostname.',
       default=False,
   )
   title_prefix_group.add_argument(
       '--title-prefix-fqdn',
       type=boolean,
       choices=[True, False],
-      help='Prefix window titles with the remote fqdn.',
+      help='Prefix window titles with the destination fqdn.',
       default=False,
   )
 
@@ -1610,15 +1822,18 @@ def build_parser() -> argparse.ArgumentParser:
 
   parser_attach = subparsers.add_parser(
       'attach',
-      help='Start wprsc and connect to a remote wprsd session.',
+      help=(
+          'Start wprsc and connect to a wprsd session (directly for local'
+          ' destinations, via SSH otherwise).'
+      ),
   )
   parser_attach.add_argument('destination')
 
   parser_detach = subparsers.add_parser(
       'detach',
       help=(
-          'Stop wprsc (or all recorded sessions with --all). The remote wprsd'
-          ' session will persist.'
+          'Stop wprsc (or all recorded sessions with --all). The wprsd session'
+          ' will persist.'
       ),
   )
   parser_detach.add_argument('destination', nargs='?')
@@ -1631,7 +1846,7 @@ def build_parser() -> argparse.ArgumentParser:
 
   parser_run = subparsers.add_parser(
       'run',
-      help='Run a remote application under wprs, attaching if necessary.',
+      help='Run an application under wprs, attaching if necessary.',
   )
   parser_run.add_argument('destination')
   parser_run.add_argument('remote_command')
@@ -1640,8 +1855,8 @@ def build_parser() -> argparse.ArgumentParser:
   parser_restart = subparsers.add_parser(
       'restart-wprsd',
       help=(
-          'Restart the remote wprsd, useful if it is stuck or in a bad state.'
-          ' This will terminate any remote applications running against wprsd.'
+          'Restart wprsd, useful if it is stuck or in a bad state. This will'
+          ' terminate any applications running against wprsd.'
       ),
   )
   parser_restart.add_argument('destination')
