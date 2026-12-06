@@ -1474,6 +1474,9 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
             }
         }
     }
+    if outcome.unmapped_xdg_surface {
+        state.on_xdg_foreign_child_unmapped(surface_id);
+    }
     on_commit_buffer_handler::<WprsServerState>(surface);
     state.commit_pointer_constraints(surface_id);
     if was_deferred_before

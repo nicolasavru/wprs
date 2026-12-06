@@ -30,6 +30,7 @@ pub(crate) mod toplevel_icon;
 mod toplevel_tag;
 pub(crate) mod xdg_activation;
 pub(crate) mod xdg_dialog;
+pub(crate) mod xdg_foreign;
 mod xdg_shell;
 
 pub use idle_inhibit::IdleInhibitManagerState;
@@ -69,6 +70,7 @@ pub use text_input::TextInputManagerState;
 pub use toplevel_icon::XdgToplevelIconManagerState;
 pub use xdg_activation::XdgActivationManagerState;
 pub use xdg_dialog::XdgDialogManagerState;
+pub use xdg_foreign::XdgForeignManagerState;
 pub use xdg_shell::set_xdg_surface_attributes;
 pub use xdg_shell::set_xdg_toplevel_attributes;
 

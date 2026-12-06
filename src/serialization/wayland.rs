@@ -76,7 +76,9 @@ use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
 use crate::serialization::xdg_shell;
 
-#[derive(Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq)]
+#[derive(
+    Archive, Deserialize, Serialize, Debug, Copy, Clone, Hash, Eq, PartialEq, Ord, PartialOrd,
+)]
 pub struct WlSurfaceId(pub u64);
 
 impl WlSurfaceId {

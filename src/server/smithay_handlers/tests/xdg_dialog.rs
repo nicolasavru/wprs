@@ -21,6 +21,7 @@ use super::WaylandTestHarness;
 use crate::serialization::Event;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
@@ -113,7 +114,13 @@ fn test_xdg_dialog_v1_lifecycle_pre_commit_live_dedup_destroy_recreate_inert_and
                 let Some(Role::XdgToplevel(tl)) = &st.role else {
                     panic!("Expected XdgToplevel role on surf_modal, got {:?}", st.role);
                 };
-                assert_eq!(tl.parent, Some(sid_parent));
+                assert_eq!(
+                    tl.parent,
+                    Some(ClientSurface {
+                        client: *client,
+                        surface: sid_parent,
+                    })
+                );
                 assert_eq!(tl.dialog_hint, DialogHint::Modal);
                 Some(*client)
             },

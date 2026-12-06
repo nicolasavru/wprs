@@ -32,6 +32,7 @@ mod text_input;
 mod toplevel_tag;
 mod touch;
 mod xdg_dialog;
+mod xdg_foreign;
 mod xdg_shell;
 
 use std::collections::HashMap;
@@ -119,6 +120,12 @@ use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
 use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
+use smithay_client_toolkit::reexports::protocols::xdg::foreign::zv2::client::zxdg_exported_v2;
+use smithay_client_toolkit::reexports::protocols::xdg::foreign::zv2::client::zxdg_exported_v2::ZxdgExportedV2;
+use smithay_client_toolkit::reexports::protocols::xdg::foreign::zv2::client::zxdg_exporter_v2::ZxdgExporterV2;
+use smithay_client_toolkit::reexports::protocols::xdg::foreign::zv2::client::zxdg_imported_v2;
+use smithay_client_toolkit::reexports::protocols::xdg::foreign::zv2::client::zxdg_imported_v2::ZxdgImportedV2;
+use smithay_client_toolkit::reexports::protocols::xdg::foreign::zv2::client::zxdg_importer_v2::ZxdgImporterV2;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_popup;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
@@ -369,6 +376,12 @@ pub(super) struct WireClientData {
     pub(super) toplevel_tag_manager: Option<XdgToplevelTagManagerV1>,
     pub(super) xdg_dialog_global: Option<(u32, u32)>,
     pub(super) xdg_wm_dialog: Option<XdgWmDialogV1>,
+    pub(super) xdg_exporter_global: Option<(u32, u32)>,
+    pub(super) xdg_exporter: Option<ZxdgExporterV2>,
+    pub(super) xdg_importer_global: Option<(u32, u32)>,
+    pub(super) xdg_importer: Option<ZxdgImporterV2>,
+    pub(super) exported_handles: Vec<(u32, String)>,
+    pub(super) imported_destroyed: Vec<u32>,
     pub(super) xdg_activation: Option<XdgActivationV1>,
     pub(super) pointer_constraints_global: Option<(u32, u32)>,
     pub(super) pointer_constraints: Option<ZwpPointerConstraintsV1>,
@@ -538,6 +551,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                     state.xdg_dialog_global = Some((name, version));
                     state.xdg_wm_dialog =
                         Some(registry.bind::<XdgWmDialogV1, _, _>(name, version.min(1), qh, ()));
+                },
+                "zxdg_exporter_v2" => {
+                    state.xdg_exporter_global = Some((name, version));
+                    state.xdg_exporter =
+                        Some(registry.bind::<ZxdgExporterV2, _, _>(name, version.min(1), qh, ()));
+                },
+                "zxdg_importer_v2" => {
+                    state.xdg_importer_global = Some((name, version));
+                    state.xdg_importer =
+                        Some(registry.bind::<ZxdgImporterV2, _, _>(name, version.min(1), qh, ()));
                 },
                 "xdg_activation_v1" => {
                     state.xdg_activation =
@@ -1552,6 +1575,62 @@ impl Dispatch<XdgDialogV1, ()> for WireClientData {
     }
 }
 
+impl Dispatch<ZxdgExporterV2, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZxdgExporterV2,
+        _event: <ZxdgExporterV2 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZxdgExportedV2, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        proxy: &ZxdgExportedV2,
+        event: <ZxdgExportedV2 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zxdg_exported_v2::Event::Handle { handle } = event {
+            state
+                .exported_handles
+                .push((proxy.id().protocol_id(), handle));
+        }
+    }
+}
+
+impl Dispatch<ZxdgImporterV2, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZxdgImporterV2,
+        _event: <ZxdgImporterV2 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZxdgImportedV2, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        proxy: &ZxdgImportedV2,
+        event: <ZxdgImportedV2 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zxdg_imported_v2::Event::Destroyed = event {
+            state.imported_destroyed.push(proxy.id().protocol_id());
+        }
+    }
+}
+
 impl Dispatch<WpAlphaModifierV1, ()> for WireClientData {
     fn event(
         _state: &mut Self,
@@ -2378,6 +2457,27 @@ impl WaylandTestHarness {
             }
         }
         self.conn.protocol_error()
+    }
+
+    pub(super) fn try_roundtrip_extra(
+        &mut self,
+        extra: &mut ExtraWireClient,
+    ) -> Option<ProtocolError> {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = extra.conn.display().sync(&extra.qh, Arc::clone(&done));
+        let _ = extra.conn.flush();
+        self.display.dispatch_clients(&mut self.state).unwrap();
+        self.display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            if extra
+                .event_queue
+                .blocking_dispatch(&mut extra.client_data)
+                .is_err()
+            {
+                return extra.conn.protocol_error();
+            }
+        }
+        extra.conn.protocol_error()
     }
 
     pub(super) fn drain_messages(&self) -> Vec<SendType<Request>> {

@@ -173,9 +173,25 @@ impl WprsClientState {
             remote_surface.frame_callback_completed
         };
 
+        let target = ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        };
         let primary_seat = matches!(surface_state.role, Some(wayland::Role::XdgPopup(_)))
             .then(|| self.primary_seat())
             .flatten();
+        let (desired_toplevel_parent, toplevel_parent_window) =
+            if let Some(wayland::Role::XdgToplevel(toplevel_state)) = &surface_state.role {
+                self.resolve_toplevel_parent(target, toplevel_state.parent)
+            } else {
+                (None, None)
+            };
+        let had_toplevel_role_before = self
+            .remote_display
+            .clients
+            .get(&client_id)
+            .and_then(|c| c.surfaces.get(&surface_id))
+            .is_some_and(|s| matches!(s.role, Some(Role::XdgToplevel(_))));
         let client = self.remote_display.client(&client_id);
         let surfaces = &mut client.surfaces;
 
@@ -212,6 +228,8 @@ impl WprsClientState {
                 toplevel_icon_updated = RemoteXdgToplevel::apply(
                     surface_state,
                     surface_id,
+                    desired_toplevel_parent,
+                    toplevel_parent_window.as_ref(),
                     surfaces,
                     &self.globals.xdg_shell_state,
                     &self.globals.output_state,
@@ -297,10 +315,9 @@ impl WprsClientState {
                     configure,
                 ))));
         }
-        let target = ClientSurface {
-            client: client_id,
-            surface: surface_id,
-        };
+        if !had_toplevel_role_before && self.remote_display.toplevel_window(target).is_some() {
+            self.materialize_pending_children_for_parent(target);
+        }
         self.materialize_pointer_constraint_for_surface(target);
         self.materialize_idle_inhibitor_for_surface(target);
         self.materialize_keyboard_shortcuts_inhibitor_for_surface(target);
@@ -344,6 +361,10 @@ impl WprsClientState {
         self.remove_idle_inhibitor_for_surface(client_id, surface_id);
         self.remove_keyboard_shortcuts_inhibit_for_surface(client_id, surface_id);
         self.input.clear_cursor_for_surface(client_id, surface_id);
+        self.clear_toplevel_children_of_surface(ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        });
         self.object_bimap.remove_by_left(&(client_id, surface_id));
         if let Some(client) = self.remote_display.clients.get_mut(&client_id) {
             subsurface::destroy_surface(surface_id, &mut client.surfaces);

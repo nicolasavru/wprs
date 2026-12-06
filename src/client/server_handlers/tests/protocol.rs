@@ -7178,7 +7178,10 @@ fn test_wprsc_xdg_dialog_v1_create_live_toggle_destroy_order_and_drop_wire() {
                 client_id,
                 sid_modal,
                 Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
-                    parent: Some(sid_parent),
+                    parent: Some(wayland::ClientSurface {
+                        client: client_id,
+                        surface: sid_parent,
+                    }),
                     dialog_hint: DialogHint::Modal,
                     ..Default::default()
                 })),
@@ -7286,7 +7289,10 @@ fn test_wprsc_xdg_dialog_v1_create_live_toggle_destroy_order_and_drop_wire() {
                 client_id,
                 sid_modal,
                 Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
-                    parent: Some(sid_parent),
+                    parent: Some(wayland::ClientSurface {
+                        client: client_id,
+                        surface: sid_parent,
+                    }),
                     dialog_hint: DialogHint::Modal,
                     ..Default::default()
                 })),
@@ -8066,6 +8072,244 @@ fn test_wprsc_background_effect_v1_missing_global_capabilities_and_dynamic_globa
             },
             HostBackgroundEffectLifecycleReq::RegionDestroy,
             HostBackgroundEffectLifecycleReq::WlSurfaceCommit(proto_b),
+        ]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_cross_client_toplevel_parent_initial_live_deferred_cycle_and_teardown() {
+    use super::HostXdgDialogLifecycleReq;
+
+    let mut h = ClientDndHarness::new();
+    let client_a = ClientId(101);
+    let client_b = ClientId(202);
+    let sid_p1 = WlSurfaceId(3100);
+    let sid_p2 = WlSurfaceId(3101);
+    let sid_c1 = WlSurfaceId(3200);
+    let sid_c2 = WlSurfaceId(3201);
+    let cs_p1 = ClientSurface {
+        client: client_a,
+        surface: sid_p1,
+    };
+    let cs_p2 = ClientSurface {
+        client: client_a,
+        surface: sid_p2,
+    };
+
+    // 1. Create parent P1 in client A.
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_a,
+            surface: sid_p1,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_a,
+                sid_p1,
+                Some(wayland::Role::XdgToplevel(
+                    xdg_shell::XdgToplevelState::default(),
+                )),
+            )),
+        })));
+    h.sync();
+    let proto_p1 = h
+        .client
+        .remote_display
+        .client(&client_a)
+        .surfaces
+        .get(&sid_p1)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+
+    // 2. Create child C1 in client B with cross-client initial parent P1
+    //    (in client A): host observes `set_parent(Some(proto_p1))` before
+    //    C1's initial `wl_surface.commit()`.
+    h.host.xdg_dialog_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_b,
+            surface: sid_c1,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_b,
+                sid_c1,
+                Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+                    parent: Some(cs_p1),
+                    ..Default::default()
+                })),
+            )),
+        })));
+    h.sync();
+    let proto_c1 = h
+        .client
+        .remote_display
+        .client(&client_b)
+        .surfaces
+        .get(&sid_c1)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.xdg_dialog_lifecycle,
+        vec![
+            HostXdgDialogLifecycleReq::ToplevelSetParent {
+                surface_id: proto_c1,
+                parent_surface_id: Some(proto_p1),
+            },
+            HostXdgDialogLifecycleReq::WlSurfaceCommit(proto_c1),
+        ]
+    );
+
+    // 3. Live `ToplevelRequestPayload::SetParent`: duplicate is deduplicated,
+    //    clearing emits `set_parent(None)`, re-setting emits `set_parent(Some)`.
+    h.host.xdg_dialog_lifecycle.clear();
+    for parent in [Some(cs_p1), None, None, Some(cs_p1)] {
+        h.client
+            .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+                client: client_b,
+                surface: sid_c1,
+                payload: ToplevelRequestPayload::SetParent(parent),
+            })));
+    }
+    h.sync();
+    assert_eq!(
+        h.host.xdg_dialog_lifecycle,
+        vec![
+            HostXdgDialogLifecycleReq::ToplevelSetParent {
+                surface_id: proto_c1,
+                parent_surface_id: None,
+            },
+            HostXdgDialogLifecycleReq::ToplevelSetParent {
+                surface_id: proto_c1,
+                parent_surface_id: Some(proto_p1),
+            },
+        ]
+    );
+
+    // 4. Out-of-order arrival: child C2 in client B arrives referencing P2
+    //    in client A BEFORE P2 exists; once P2 arrives, C2 automatically
+    //    materializes `set_parent(Some(proto_p2))` on the host.
+    h.host.xdg_dialog_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_b,
+            surface: sid_c2,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_b,
+                sid_c2,
+                Some(wayland::Role::XdgToplevel(xdg_shell::XdgToplevelState {
+                    parent: Some(cs_p2),
+                    ..Default::default()
+                })),
+            )),
+        })));
+    h.sync();
+    let proto_c2 = h
+        .client
+        .remote_display
+        .client(&client_b)
+        .surfaces
+        .get(&sid_c2)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.xdg_dialog_lifecycle,
+        vec![HostXdgDialogLifecycleReq::WlSurfaceCommit(proto_c2)]
+    );
+
+    h.host.xdg_dialog_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_a,
+            surface: sid_p2,
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_a,
+                sid_p2,
+                Some(wayland::Role::XdgToplevel(
+                    xdg_shell::XdgToplevelState::default(),
+                )),
+            )),
+        })));
+    h.sync();
+    let proto_p2 = h
+        .client
+        .remote_display
+        .client(&client_a)
+        .surfaces
+        .get(&sid_p2)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+    assert_eq!(
+        h.host.xdg_dialog_lifecycle,
+        vec![
+            HostXdgDialogLifecycleReq::WlSurfaceCommit(proto_p2),
+            HostXdgDialogLifecycleReq::ToplevelSetParent {
+                surface_id: proto_c2,
+                parent_surface_id: Some(proto_p2),
+            },
+        ]
+    );
+
+    // 5. Crafted cyclic `SetParent` (`P2 -> C2`) is rejected without sending
+    //    a cyclic `set_parent` to the host compositor.
+    h.host.xdg_dialog_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            client: client_a,
+            surface: sid_p2,
+            payload: ToplevelRequestPayload::SetParent(Some(ClientSurface {
+                client: client_b,
+                surface: sid_c2,
+            })),
+        })));
+    h.sync();
+    assert!(
+        h.host.xdg_dialog_lifecycle.is_empty(),
+        "Cyclic SetParent must not be forwarded to the host: {:?}",
+        h.host.xdg_dialog_lifecycle
+    );
+
+    // 6. Destroying parent surface P1 clears C1's parent strictly before P1's
+    //    `xdg_toplevel` is destroyed on the host; disconnecting client A clears
+    //    C2's parent before P2 is dropped.
+    h.host.xdg_dialog_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            client: client_a,
+            surface: sid_p1,
+            payload: SurfaceRequestPayload::Destroyed,
+        })));
+    h.sync();
+    assert_eq!(
+        h.host.xdg_dialog_lifecycle,
+        vec![
+            HostXdgDialogLifecycleReq::ToplevelSetParent {
+                surface_id: proto_c1,
+                parent_surface_id: None,
+            },
+            HostXdgDialogLifecycleReq::ToplevelDestroy(proto_p1),
+            HostXdgDialogLifecycleReq::WlSurfaceDestroy(proto_p1),
+        ]
+    );
+
+    h.host.xdg_dialog_lifecycle.clear();
+    h.client
+        .handle_request(RecvType::Object(Request::ClientDisconnected(client_a)));
+    h.sync();
+    assert_eq!(
+        h.host.xdg_dialog_lifecycle,
+        vec![
+            HostXdgDialogLifecycleReq::ToplevelSetParent {
+                surface_id: proto_c2,
+                parent_surface_id: None,
+            },
+            HostXdgDialogLifecycleReq::ToplevelDestroy(proto_p2),
+            HostXdgDialogLifecycleReq::WlSurfaceDestroy(proto_p2),
         ]
     );
 }

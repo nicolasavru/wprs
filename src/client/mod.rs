@@ -88,6 +88,7 @@ use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::XdgSurface;
+use smithay_client_toolkit::shell::xdg::window::Window;
 use smithay_client_toolkit::shm::Shm;
 
 use crate::client_utils::DecodedDamage;
@@ -4508,6 +4509,38 @@ impl RemoteDisplay {
 
     pub fn client(&mut self, id: &ClientId) -> &mut RemoteClient {
         self.clients.entry(*id).or_insert(RemoteClient::new(*id))
+    }
+
+    pub(crate) fn toplevel_window(&self, target: ClientSurface) -> Option<Window> {
+        self.clients
+            .get(&target.client)
+            .and_then(|client| client.surfaces.get(&target.surface))
+            .and_then(|surface| surface.xdg_toplevel().ok())
+            .map(|toplevel| toplevel.local_window.clone())
+    }
+
+    pub(crate) fn would_create_parent_cycle(
+        &self,
+        child: ClientSurface,
+        parent: ClientSurface,
+    ) -> bool {
+        let max_steps: usize = self.clients.values().map(|c| c.surfaces.len()).sum();
+        let mut current = Some(parent);
+        for _ in 0..=max_steps {
+            let Some(node) = current else {
+                return false;
+            };
+            if node == child {
+                return true;
+            }
+            current = self
+                .clients
+                .get(&node.client)
+                .and_then(|client| client.surfaces.get(&node.surface))
+                .and_then(|surface| surface.xdg_toplevel().ok())
+                .and_then(|toplevel| toplevel.applied_parent);
+        }
+        true
     }
 }
 

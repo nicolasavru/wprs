@@ -47,6 +47,7 @@ use crate::client::xdg_dialog::plan_xdg_dialog_update;
 use crate::prelude::*;
 use crate::serialization::geometry::Size;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::ToplevelIcon;
 use crate::serialization::wayland::ToplevelIconUpdate;
@@ -224,7 +225,8 @@ pub struct RemoteXdgToplevel {
     // first configure;
     pub configured: bool,
     pub(crate) resize_pacer: DragResizePacer,
-    pub parent: Option<WlSurfaceId>,
+    pub(crate) desired_parent: Option<ClientSurface>,
+    pub(crate) applied_parent: Option<ClientSurface>,
     pub title: Option<String>,
     pub title_prefix: String,
     pub app_id: Option<String>,
@@ -242,9 +244,24 @@ pub struct RemoteXdgToplevel {
 }
 
 impl RemoteXdgToplevel {
+    pub(crate) fn apply_parent_update(
+        &mut self,
+        desired_parent: Option<ClientSurface>,
+        parent_window: Option<&Window>,
+    ) {
+        self.desired_parent = desired_parent;
+        let next_applied = desired_parent.filter(|_| parent_window.is_some());
+        if self.applied_parent != next_applied {
+            self.local_window.set_parent(parent_window);
+            self.applied_parent = next_applied;
+        }
+    }
+
     pub fn set_role(
         surface_state: &SurfaceState,
         surface_id: WlSurfaceId,
+        desired_parent: Option<ClientSurface>,
+        parent_window: Option<&Window>,
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         xdg_shell_state: &XdgShell,
         output_state: &OutputState,
@@ -261,14 +278,7 @@ impl RemoteXdgToplevel {
             }
         }
         let toplevel_state = surface_state.xdg_toplevel().location(loc!())?;
-        let desired_parent = toplevel_state.parent.filter(|&id| id != surface_id);
-        let parent_window = desired_parent.and_then(|id| {
-            surfaces
-                .get(&id)
-                .and_then(|s| s.xdg_toplevel().ok())
-                .map(|t| t.local_window.clone())
-        });
-        let applied_parent = parent_window.as_ref().and(desired_parent);
+        let applied_parent = desired_parent.filter(|_| parent_window.is_some());
 
         let local_surface = surfaces
             .get_mut(&surface_id)
@@ -280,7 +290,7 @@ impl RemoteXdgToplevel {
         let local_window =
             xdg_shell_state.create_window(local_surface, WindowDecorations::ServerDefault, qh);
 
-        if let Some(parent_window) = &parent_window {
+        if let Some(parent_window) = parent_window {
             local_window.set_parent(Some(parent_window));
         }
 
@@ -308,7 +318,8 @@ impl RemoteXdgToplevel {
             local_window,
             configured: false,
             resize_pacer: DragResizePacer::default(),
-            parent: applied_parent,
+            desired_parent,
+            applied_parent,
             title: None,
             title_prefix: title_prefix.to_owned(),
             app_id: None,
@@ -525,6 +536,8 @@ impl RemoteXdgToplevel {
     pub(crate) fn update(
         surface_state: SurfaceState,
         surface_id: WlSurfaceId,
+        desired_parent: Option<ClientSurface>,
+        parent_window: Option<&Window>,
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         icon_manager: Option<&XdgToplevelIconManagerV1>,
         tag_manager: Option<&HostToplevelTagManager>,
@@ -540,26 +553,6 @@ impl RemoteXdgToplevel {
             .map_err(|_| anyhow!("role wasn't xdg toplevel"))
             .location(loc!())?;
 
-        let desired_parent = toplevel_state.parent.filter(|&id| id != surface_id);
-        let current_parent = surfaces
-            .get(&surface_id)
-            .location(loc!())?
-            .xdg_toplevel()
-            .location(loc!())?
-            .parent;
-        let parent_update = if current_parent != desired_parent {
-            let parent_window = desired_parent.and_then(|id| {
-                surfaces
-                    .get(&id)
-                    .and_then(|s| s.xdg_toplevel().ok())
-                    .map(|t| t.local_window.clone())
-            });
-            (desired_parent.is_none() || parent_window.is_some())
-                .then_some((parent_window.as_ref().and(desired_parent), parent_window))
-        } else {
-            None
-        };
-
         let remote_toplevel = surfaces
             .get_mut(&surface_id)
             .location(loc!())?
@@ -569,12 +562,7 @@ impl RemoteXdgToplevel {
             .as_xdg_toplevel_mut()
             .location(loc!())?;
 
-        if let Some((applied_parent, parent_window)) = parent_update {
-            remote_toplevel
-                .local_window
-                .set_parent(parent_window.as_ref());
-            remote_toplevel.parent = applied_parent;
-        }
+        remote_toplevel.apply_parent_update(desired_parent, parent_window);
 
         if let Some(xdg_surface_state) = &surface_state.xdg_surface_state {
             if let Some(window_geometry) = xdg_surface_state.window_geometry {
@@ -606,6 +594,8 @@ impl RemoteXdgToplevel {
     pub(crate) fn apply(
         surface_state: SurfaceState,
         surface_id: WlSurfaceId,
+        desired_parent: Option<ClientSurface>,
+        parent_window: Option<&Window>,
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         xdg_shell_state: &XdgShell,
         output_state: &OutputState,
@@ -619,6 +609,8 @@ impl RemoteXdgToplevel {
         Self::set_role(
             &surface_state,
             surface_id,
+            desired_parent,
+            parent_window,
             surfaces,
             xdg_shell_state,
             output_state,
@@ -629,6 +621,8 @@ impl RemoteXdgToplevel {
         Self::update(
             surface_state,
             surface_id,
+            desired_parent,
+            parent_window,
             surfaces,
             icon_manager,
             tag_manager,
