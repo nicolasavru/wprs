@@ -142,6 +142,8 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
 use smithay::utils::Size;
 use smithay::utils::Transform;
+use smithay::wayland::alpha_modifier::AlphaModifierState;
+use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::BufferAssignment;
@@ -266,6 +268,8 @@ pub struct HostSurfaceRecord {
     pub buffer_scale: i32,
     pub content_type: ContentType,
     pub has_content_type_state: bool,
+    pub alpha_multiplier: Option<u32>,
+    pub has_alpha_modifier_state: bool,
     pub has_fractional_scale: bool,
     pub toplevel_icon: Option<ToplevelIcon>,
 }
@@ -603,6 +607,7 @@ pub struct MockHostState {
     _wlr_dc_global: Option<GlobalId>,
     _viewporter_state: ViewporterState,
     _content_type_state: Option<ContentTypeState>,
+    alpha_modifier_state: Option<AlphaModifierState>,
     _cursor_shape_manager_state: Option<CursorShapeManagerState>,
     _fractional_scale_manager_state: Option<FractionalScaleManagerState>,
     _single_pixel_buffer_state: Option<SinglePixelBufferState>,
@@ -773,6 +778,18 @@ impl MockHostState {
                         .current()
                         .content_type())
                     .into();
+                }
+
+                if surface_data
+                    .cached_state
+                    .has::<AlphaModifierSurfaceCachedState>()
+                {
+                    record.has_alpha_modifier_state = true;
+                    record.alpha_multiplier = surface_data
+                        .cached_state
+                        .get::<AlphaModifierSurfaceCachedState>()
+                        .current()
+                        .multiplier();
                 }
 
                 let mut attrs_guard = surface_data.cached_state.get::<SurfaceAttributes>();
@@ -2727,6 +2744,18 @@ impl MockHost {
         host
     }
 
+    pub fn with_alpha_modifier(advertise_alpha_modifier: bool) -> Self {
+        let mut host = Self::new();
+        if !advertise_alpha_modifier
+            && let Some(alpha_state) = host.state.alpha_modifier_state.take()
+        {
+            host.display
+                .handle()
+                .remove_global::<MockHostState>(alpha_state.global());
+        }
+        host
+    }
+
     pub fn with_data_control(data_control: MockHostDataControl) -> Self {
         Self::with_config(
             true,
@@ -2834,6 +2863,7 @@ impl MockHost {
             _viewporter_state: ViewporterState::new::<MockHostState>(&dh),
             _content_type_state: advertise_content_type
                 .then(|| ContentTypeState::new::<MockHostState>(&dh)),
+            alpha_modifier_state: Some(AlphaModifierState::new::<MockHostState>(&dh)),
             _cursor_shape_manager_state: advertise_cursor_shape
                 .then(|| CursorShapeManagerState::new::<MockHostState>(&dh)),
             _fractional_scale_manager_state: advertise_fractional_scale
@@ -3771,6 +3801,22 @@ impl MockHost {
             .surfaces
             .get(&id)
             .is_some_and(|record| record.has_content_type_state)
+    }
+
+    pub fn toplevel_alpha_multiplier(&self, idx: usize) -> Option<u32> {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .and_then(|record| record.alpha_multiplier)
+    }
+
+    pub fn toplevel_has_alpha_modifier_state(&self, idx: usize) -> bool {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .is_some_and(|record| record.has_alpha_modifier_state)
     }
 
     pub fn toplevel_has_fractional_scale(&self, idx: usize) -> bool {

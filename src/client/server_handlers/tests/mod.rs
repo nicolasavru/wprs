@@ -41,6 +41,10 @@ use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_da
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1 as ServerExtDcOffer;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1 as server_ext_dc_source;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1 as ServerExtDcSource;
+use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_surface_v1 as server_am_surface;
+use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1 as ServerAlphaModifierSurface;
+use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_v1 as server_am_mgr;
+use smithay::reexports::wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_v1::WpAlphaModifierV1 as ServerAlphaModifierManager;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1 as server_cursor_shape_device;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1 as ServerCursorShapeDevice;
 use smithay::reexports::wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1 as server_cursor_shape_mgr;
@@ -121,6 +125,7 @@ use smithay::reexports::wayland_server::GlobalDispatch;
 use smithay::reexports::wayland_server::New;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::WEnum as ServerWEnum;
+use smithay::reexports::wayland_server::Weak as ServerWeak;
 use smithay::reexports::wayland_server::backend::ClientData;
 use smithay::reexports::wayland_server::backend::ClientId as ServerClientId;
 use smithay::reexports::wayland_server::backend::DisconnectReason;
@@ -377,6 +382,16 @@ enum HostSystemBellReq {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostAlphaModifierLifecycleReq {
+    GetSurface(u32),
+    SetMultiplier { surface_id: u32, factor: u32 },
+    SurfaceDestroy(u32),
+    ManagerDestroy,
+    WlSurfaceCommit(u32),
+    WlSurfaceDestroy(u32),
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostTouchLifecycleReq {
     Create,
     Release,
@@ -479,6 +494,9 @@ struct MockHostState {
     ksi_lifecycle: Vec<HostKeyboardShortcutsInhibitLifecycleReq>,
     sb_global: Option<ServerGlobalId>,
     sb_reqs: Vec<HostSystemBellReq>,
+    am_global: Option<ServerGlobalId>,
+    am_proxies: Vec<(u32, ServerAlphaModifierSurface)>,
+    am_lifecycle: Vec<HostAlphaModifierLifecycleReq>,
     regions_created: usize,
     regions_destroyed: usize,
     cursor_set_has_surface: Vec<bool>,
@@ -965,6 +983,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .xdg_reqs
                     .push(HostXdgReq::SurfaceCommit { surface_id });
+                state
+                    .am_lifecycle
+                    .push(HostAlphaModifierLifecycleReq::WlSurfaceCommit(surface_id));
                 if let Some(buf) = state.pending_buffers.remove(&surface_id) {
                     state.committed_buffers.push((
                         surface_id,
@@ -999,6 +1020,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                     .push(HostKeyboardShortcutsInhibitLifecycleReq::SurfaceDestroy(
                         surface_id,
                     ));
+                state
+                    .am_lifecycle
+                    .push(HostAlphaModifierLifecycleReq::WlSurfaceDestroy(surface_id));
             },
             _ => {},
         }
@@ -2082,6 +2106,104 @@ impl ServerDispatch<ServerSystemBell, ()> for MockHostState {
     }
 }
 
+impl GlobalDispatch<ServerAlphaModifierManager, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerAlphaModifierManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl ServerDispatch<ServerAlphaModifierManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerAlphaModifierManager,
+        request: server_am_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_am_mgr::Request::GetSurface { id, surface } => {
+                let surface_id = surface.id().protocol_id();
+                if state
+                    .am_proxies
+                    .iter()
+                    .any(|(s, p)| *s == surface_id && p.is_alive())
+                {
+                    resource.post_error(
+                        server_am_mgr::Error::AlreadyConstructed,
+                        "wl_surface already has a wp_alpha_modifier_surface_v1",
+                    );
+                    data_init.init(id, (surface_id, surface.downgrade()));
+                    return;
+                }
+                state
+                    .am_lifecycle
+                    .push(HostAlphaModifierLifecycleReq::GetSurface(surface_id));
+                let proxy = data_init.init(id, (surface_id, surface.downgrade()));
+                state.am_proxies.push((surface_id, proxy));
+            },
+            server_am_mgr::Request::Destroy => {
+                state
+                    .am_lifecycle
+                    .push(HostAlphaModifierLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerAlphaModifierSurface, (u32, ServerWeak<ServerWlSurface>)>
+    for MockHostState
+{
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerAlphaModifierSurface,
+        request: server_am_surface::Request,
+        (surface_id, weak_surface): &(u32, ServerWeak<ServerWlSurface>),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        let surface_id = *surface_id;
+        match request {
+            server_am_surface::Request::SetMultiplier { factor } => {
+                if weak_surface.upgrade().is_err() {
+                    resource.post_error(
+                        server_am_surface::Error::NoSurface,
+                        "wl_surface was destroyed before set_multiplier",
+                    );
+                    return;
+                }
+                state
+                    .am_lifecycle
+                    .push(HostAlphaModifierLifecycleReq::SetMultiplier { surface_id, factor });
+            },
+            server_am_surface::Request::Destroy => {
+                if weak_surface.upgrade().is_err() {
+                    resource.post_error(
+                        server_am_surface::Error::NoSurface,
+                        "wl_surface was destroyed before wp_alpha_modifier_surface_v1.destroy",
+                    );
+                    return;
+                }
+                state
+                    .am_lifecycle
+                    .push(HostAlphaModifierLifecycleReq::SurfaceDestroy(surface_id));
+                state.am_proxies.retain(|(_, p)| p != resource);
+            },
+            _ => {},
+        }
+    }
+}
+
 impl GlobalDispatch<ServerWlDataDeviceManager, ()> for MockHostState {
     fn bind(
         _state: &mut Self,
@@ -2611,6 +2733,7 @@ impl ClientDndHarness {
             advertise_idle_inhibit,
             false,
             advertise_system_bell,
+            false,
             7,
             false,
         );
@@ -2632,6 +2755,7 @@ impl ClientDndHarness {
         advertise_idle_inhibit: bool,
         advertise_keyboard_shortcuts_inhibit: bool,
         advertise_system_bell: bool,
+        advertise_alpha_modifier: bool,
         seat_version: u32,
         advertise_touch: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>, Vec<bool>) {
@@ -2669,6 +2793,8 @@ impl ClientDndHarness {
             .then(|| dh.create_global::<MockHostState, ServerKsiManager, _>(1, ()));
         let sb_global = advertise_system_bell
             .then(|| dh.create_global::<MockHostState, ServerSystemBell, _>(1, ()));
+        let am_global = advertise_alpha_modifier
+            .then(|| dh.create_global::<MockHostState, ServerAlphaModifierManager, _>(1, ()));
         match data_control_mode {
             HostDataControlMode::None => {},
             HostDataControlMode::ExtV1 => {
@@ -2705,6 +2831,7 @@ impl ClientDndHarness {
             ii_global,
             ksi_global,
             sb_global,
+            am_global,
             ..Default::default()
         };
 
@@ -2794,6 +2921,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            false,
             seat_version,
             advertise_touch,
         );
@@ -2815,6 +2943,29 @@ impl ClientDndHarness {
             false,
             advertise_keyboard_shortcuts_inhibit,
             false,
+            false,
+            7,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_alpha_modifier(advertise_alpha_modifier: bool) -> Self {
+        Self::new_with_config_and_seat(
+            5,
+            HostDataControlMode::None,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            advertise_alpha_modifier,
             7,
             false,
         )
@@ -3068,6 +3219,24 @@ impl ClientDndHarness {
         }
     }
 
+    fn publish_alpha_modifier_global(&mut self) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerAlphaModifierManager, _>(1, ());
+        self.host.am_global = Some(global);
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_alpha_modifier_global(&mut self) {
+        if let Some(global) = self.host.am_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
     fn publish_seat_global(&mut self, seat_version: u32) {
         let global = self
             .display
@@ -3291,6 +3460,7 @@ fn make_client_surface_state(
         output_ids: Vec::new(),
         viewport_state: None,
         content_type: wayland::ContentType::None,
+        alpha_multiplier: None,
         xdg_surface_state: None,
     }
 }

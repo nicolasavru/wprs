@@ -24,6 +24,7 @@ use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
 use smithay::wayland::compositor::CompositorClientState;
@@ -70,6 +71,7 @@ use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::Transform;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::fractional_scale_to_f64;
+use crate::serialization::wayland::normalize_alpha_multiplier;
 use crate::server::FrameBackpressure;
 use crate::server::InFlightEncode;
 use crate::server::LockedSurfaceState;
@@ -870,6 +872,23 @@ pub fn set_content_type(surface_data: &SurfaceData, surface_state: &mut SurfaceS
     };
 }
 
+pub fn set_alpha_multiplier(surface_data: &SurfaceData, surface_state: &mut SurfaceState) {
+    surface_state.alpha_multiplier = if surface_data
+        .cached_state
+        .has::<AlphaModifierSurfaceCachedState>()
+    {
+        normalize_alpha_multiplier(
+            surface_data
+                .cached_state
+                .get::<AlphaModifierSurfaceCachedState>()
+                .current()
+                .multiplier(),
+        )
+    } else {
+        None
+    };
+}
+
 enum SinglePixelCommitOutcome {
     Send(BufferAssignment),
     Deferred,
@@ -1010,6 +1029,7 @@ pub fn commit_impl(
     set_transformation(surface_attributes, &mut tracked.state);
     set_viewport_state(viewport_state, &mut tracked.state);
     set_content_type(surface_data, &mut tracked.state);
+    set_alpha_multiplier(surface_data, &mut tracked.state);
     set_xdg_surface_attributes(surface_data, &mut tracked.state);
 
     match &mut tracked.state.role {

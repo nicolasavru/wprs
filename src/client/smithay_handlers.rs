@@ -54,6 +54,8 @@ use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
 use smithay_client_toolkit::reexports::protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
+use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::content_type::v1::client::wp_content_type_v1::WpContentTypeV1;
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
@@ -103,6 +105,7 @@ use tracing::Span;
 
 use crate::args;
 use crate::client::ActivationTokenData;
+use crate::client::HostAlphaModifierManager;
 use crate::client::HostDataControlDevice;
 use crate::client::HostIdleInhibitManager;
 use crate::client::HostKeyboardShortcutsInhibitManager;
@@ -1323,6 +1326,8 @@ impl PrimarySelectionSourceHandler for WprsClientState {
 smithay_client_toolkit::delegate_dispatch2!(WprsClientState);
 smithay_client_toolkit::delegate_registry!(WprsClientState);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpViewporter);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpAlphaModifierV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpAlphaModifierSurfaceV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpContentTypeV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpFractionalScaleManagerV1);
@@ -1347,6 +1352,7 @@ impl ProvidesRegistryState for WprsClientState {
     registry_handlers![
         OutputState,
         SeatState,
+        HostAlphaModifierManager,
         HostPointerGesturesManager,
         HostRelativePointerManager,
         HostPointerConstraintsManager,

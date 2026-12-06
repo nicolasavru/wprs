@@ -70,6 +70,7 @@ fn make_surface_state(id: u64, role: Option<Role>) -> SurfaceState {
         output_ids: Vec::new(),
         viewport_state: None,
         content_type: ContentType::None,
+        alpha_multiplier: None,
         xdg_surface_state: None,
     }
 }

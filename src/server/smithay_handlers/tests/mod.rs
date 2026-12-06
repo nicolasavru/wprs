@@ -15,6 +15,7 @@
 //! Unit tests and shared Wayland wire harness for [`crate::server::smithay_handlers`].
 
 mod activation;
+mod alpha_modifier;
 mod async_encode;
 mod buffer_encode;
 mod idle_inhibit;
@@ -59,6 +60,8 @@ use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSub
 use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch;
+use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
+use smithay_client_toolkit::reexports::protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
@@ -239,6 +242,8 @@ pub(super) struct WireClientData {
     pub(super) xwayland_keyboard_grab_manager: Option<ZwpXwaylandKeyboardGrabManagerV1>,
     pub(super) system_bell_global: Option<(u32, u32)>,
     pub(super) system_bell: Option<XdgSystemBellV1>,
+    pub(super) alpha_modifier_global: Option<(u32, u32)>,
+    pub(super) alpha_modifier: Option<WpAlphaModifierV1>,
     pub(super) single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     pub(super) viewporter: Option<WpViewporter>,
     pub(super) wl_outputs: HashMap<u32, wl_output::WlOutput>,
@@ -405,6 +410,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                     state.system_bell_global = Some((name, version));
                     state.system_bell =
                         Some(registry.bind::<XdgSystemBellV1, _, _>(name, version.min(1), qh, ()));
+                },
+                "wp_alpha_modifier_v1" => {
+                    state.alpha_modifier_global = Some((name, version));
+                    state.alpha_modifier = Some(registry.bind::<WpAlphaModifierV1, _, _>(
+                        name,
+                        version.min(1),
+                        qh,
+                        (),
+                    ));
                 },
                 _ => {},
             }
@@ -1177,6 +1191,30 @@ impl Dispatch<XdgSystemBellV1, ()> for WireClientData {
         _state: &mut Self,
         _proxy: &XdgSystemBellV1,
         _event: <XdgSystemBellV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpAlphaModifierV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpAlphaModifierV1,
+        _event: <WpAlphaModifierV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpAlphaModifierSurfaceV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpAlphaModifierSurfaceV1,
+        _event: <WpAlphaModifierSurfaceV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,

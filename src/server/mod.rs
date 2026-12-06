@@ -37,6 +37,7 @@ use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::content_type::ContentTypeState;
@@ -1192,6 +1193,7 @@ pub struct WprsServerState {
     pub data_device_state: WprsDataDeviceState,
     pub viewporter_state: ViewporterState,
     pub content_type_state: ContentTypeState,
+    pub alpha_modifier_state: AlphaModifierState,
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub pointer_gestures_state: PointerGesturesState,
     pub relative_pointer_manager_state: RelativePointerManagerState,
@@ -1332,6 +1334,7 @@ impl WprsServerState {
             data_device_state: WprsDataDeviceState::new(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
             content_type_state: ContentTypeState::new::<Self>(&dh),
+            alpha_modifier_state: AlphaModifierState::new::<Self>(&dh),
             cursor_shape_manager_state: CursorShapeManagerState::new::<Self>(&dh),
             pointer_gestures_state: PointerGesturesState::new::<Self>(&dh),
             relative_pointer_manager_state: RelativePointerManagerState::new::<Self>(&dh),

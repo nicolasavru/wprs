@@ -2132,6 +2132,16 @@ impl From<ContentType> for SctkContentType {
     }
 }
 
+/// Normalizes a `wp_alpha_modifier_v1` multiplier to canonical wire form.
+///
+/// Per `alpha-modifier-v1.xml`, `u32::MAX` is the default (`1.0`, opaque) and
+/// destroying `wp_alpha_modifier_surface_v1` is equivalent to
+/// `set_multiplier(u32::MAX)`, so `Some(u32::MAX)` collapses to `None`.
+#[inline]
+pub fn normalize_alpha_multiplier(multiplier: Option<u32>) -> Option<u32> {
+    multiplier.filter(|&factor| factor != u32::MAX)
+}
+
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub struct SurfaceState {
     pub client: ClientId,
@@ -2153,6 +2163,9 @@ pub struct SurfaceState {
     pub output_ids: Vec<u32>,
     pub viewport_state: Option<ViewportState>,
     pub content_type: ContentType,
+    /// Double-buffered `wp_alpha_modifier_v1` surface alpha factor (`factor /
+    /// u32::MAX`), or `None` for the protocol default (`u32::MAX` / `1.0`).
+    pub alpha_multiplier: Option<u32>,
 
     // Interfaces
     pub xdg_surface_state: Option<xdg_shell::XdgSurfaceState>,
@@ -2177,6 +2190,7 @@ impl SurfaceState {
             output_ids: Vec::new(),
             viewport_state: None,
             content_type: ContentType::None,
+            alpha_multiplier: None,
             xdg_surface_state: None,
         })
     }
