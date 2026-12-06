@@ -4307,6 +4307,27 @@ impl MockHost {
         self.state.toplevels[idx].wl_surface().clone()
     }
 
+    pub fn toplevel_xdg_id(&self, idx: usize) -> ObjectId {
+        self.state.toplevels[idx].xdg_toplevel().id()
+    }
+
+    pub fn toplevel_child_surface_count(&self, idx: usize) -> usize {
+        let root = self.state.toplevels[idx].wl_surface();
+        let mut count = 0usize;
+        compositor::with_surface_tree_downward(
+            root,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, _, _| {
+                if surface != root {
+                    count += 1;
+                }
+            },
+            |_, _, _| true,
+        );
+        count
+    }
+
     pub fn toplevel_child_surface(&self, idx: usize, child_idx: usize) -> WlSurface {
         let root = self.state.toplevels[idx].wl_surface();
         let mut children = Vec::new();
@@ -5302,9 +5323,13 @@ impl MockHost {
 
     pub fn toplevel_alpha_multiplier(&self, idx: usize) -> Option<u32> {
         let id = self.state.toplevels[idx].wl_surface().id();
+        self.surface_alpha_multiplier(&id)
+    }
+
+    pub fn surface_alpha_multiplier(&self, id: &ObjectId) -> Option<u32> {
         self.state
             .surfaces
-            .get(&id)
+            .get(id)
             .and_then(|record| record.alpha_multiplier)
     }
 
@@ -5468,6 +5493,13 @@ impl MockHost {
             }
         });
         toplevel.send_configure();
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    pub fn send_toplevel_close(&mut self, idx: usize) {
+        self.state.toplevels[idx].send_close();
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");

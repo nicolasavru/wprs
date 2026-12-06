@@ -714,7 +714,11 @@ impl Dispatch<ZwpTextInputV3, HostTextInputProxyData> for WprsClientState {
                     .get_by_right(&surface_oid)
                     .copied()
                     .map(|(client, surface)| (ClientSurface { client, surface }, surface_oid));
-                let locked = state.is_session_locked();
+                let suppressed = state.transport_closed
+                    || state.is_session_locked()
+                    || remote_surface
+                        .as_ref()
+                        .is_some_and(|(cs, _)| state.is_surface_detached(cs.client, cs.surface));
                 let Some(host_ti) = state
                     .input
                     .host_text_input_for_mut(&data.seat_id)
@@ -722,9 +726,11 @@ impl Dispatch<ZwpTextInputV3, HostTextInputProxyData> for WprsClientState {
                 else {
                     return;
                 };
-                let events = host_ti.tracker.on_host_enter(remote_surface, locked);
-                for ev in events {
-                    state.send_text_input_event(ev);
+                let events = host_ti.tracker.on_host_enter(remote_surface, suppressed);
+                if !state.transport_closed {
+                    for ev in events {
+                        state.send_text_input_event(ev);
+                    }
                 }
             },
             zwp_text_input_v3::Event::Leave { surface } => {
@@ -736,7 +742,9 @@ impl Dispatch<ZwpTextInputV3, HostTextInputProxyData> for WprsClientState {
                 else {
                     return;
                 };
-                if let Some(ev) = host_ti.tracker.on_host_leave(&surface_oid) {
+                if let Some(ev) = host_ti.tracker.on_host_leave(&surface_oid)
+                    && !state.transport_closed
+                {
                     state.send_text_input_event(ev);
                 }
             },
@@ -782,8 +790,7 @@ impl Dispatch<ZwpTextInputV3, HostTextInputProxyData> for WprsClientState {
                     .on_host_delete_surrounding_text(before_length, after_length);
             },
             zwp_text_input_v3::Event::Done { serial } => {
-                let suppressed =
-                    state.is_session_locked() || state.is_input_stalled(BootTime::now());
+                let suppressed = state.is_input_suppressed(BootTime::now());
                 let Some(host_ti) = state
                     .input
                     .host_text_input_for_mut(&data.seat_id)
@@ -791,7 +798,9 @@ impl Dispatch<ZwpTextInputV3, HostTextInputProxyData> for WprsClientState {
                 else {
                     return;
                 };
-                if let Some(ev) = host_ti.tracker.on_host_done(serial, suppressed) {
+                if let Some(ev) = host_ti.tracker.on_host_done(serial, suppressed)
+                    && !state.transport_closed
+                {
                     state.send_text_input_event(ev);
                 }
             },

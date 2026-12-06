@@ -143,6 +143,9 @@ impl ClientId {
 )]
 pub struct Capabilities {
     pub xwayland: bool,
+    /// Process-lifetime 128-bit identity minted once by `wprsd` on startup and
+    /// never rotated across reconnects or tile-cache resets.
+    pub server_instance_id: [u8; 16],
     pub tile_cache_session_id: [u8; 16],
     pub tile_cache_resumed: bool,
 }
@@ -168,7 +171,12 @@ pub enum Request {
     Tablet(tablet::TabletRequest),
     ClientDisconnected(ClientId),
     Capabilities(Capabilities),
-    HeartbeatAck { seq: u64 },
+    /// Non-coalescing FIFO boundary emitted by `wprsd` once every surface tree
+    /// from the initial post-connect sync has committed on the wire.
+    InitialSyncComplete,
+    HeartbeatAck {
+        seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -295,7 +303,8 @@ impl Serializable for Request {
             | Self::SystemBell(_)
             | Self::Tablet(_)
             | Self::ClientDisconnected(_)
-            | Self::Capabilities(_) => OutboundPriority::Normal,
+            | Self::Capabilities(_)
+            | Self::InitialSyncComplete => OutboundPriority::Normal,
         }
     }
 }

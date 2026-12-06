@@ -1503,6 +1503,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     {
         state.flush_ready_deferred_sync_ancestors();
     }
+    state.maybe_emit_initial_sync_complete();
     // When no `wprsc` is connected to supply a host configure, answer the
     // initial (or post-unmap remap) xdg-shell commit directly so applications
     // receive their initial configure instead of blocking indefinitely. Skip

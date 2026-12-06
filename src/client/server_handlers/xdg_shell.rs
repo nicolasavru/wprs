@@ -168,17 +168,21 @@ impl WprsClientState {
                     unreachable!()
                 },
                 ToplevelRequestPayload::SetMaximized => {
+                    toplevel.maximized = Some(true);
                     toplevel.local_window.set_maximized();
                 },
                 ToplevelRequestPayload::UnsetMaximized => {
+                    toplevel.maximized = Some(false);
                     toplevel.local_window.unset_maximized();
                 },
                 ToplevelRequestPayload::SetFullscreen(output_id) => {
+                    toplevel.fullscreen = Some(xdg_shell::FullscreenState::Set(output_id));
                     let output = output_id
                         .and_then(|id| crate::client::find_output(&self.globals.output_state, id));
                     toplevel.local_window.set_fullscreen(output.as_ref());
                 },
                 ToplevelRequestPayload::UnsetFullscreen => {
+                    toplevel.fullscreen = Some(xdg_shell::FullscreenState::Unset);
                     toplevel.local_window.unset_fullscreen();
                 },
                 ToplevelRequestPayload::SetMinimized => {

@@ -440,6 +440,7 @@ impl XdgShellHandler for WprsServerState {
                         held.ready_at,
                     );
                 }
+                self.maybe_emit_initial_sync_complete();
             }
         }
     }
@@ -496,6 +497,7 @@ impl XdgShellHandler for WprsServerState {
                         held.ready_at,
                     );
                 }
+                self.maybe_emit_initial_sync_complete();
             }
         };
     }

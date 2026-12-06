@@ -2363,7 +2363,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for WprsClientState {
         let Some((seat_id, tool_id)) = state.tablet.tool_by_proxy.get(&proxy.id()).cloned() else {
             return;
         };
-        let suppress = state.is_session_locked() || state.is_input_stalled(BootTime::now());
+        let suppress = state.is_input_suppressed(BootTime::now());
         match event {
             zwp_tablet_tool_v2::Event::Type { tool_type } => {
                 if let WEnum::Value(tt) = tool_type
@@ -2421,7 +2421,11 @@ impl Dispatch<ZwpTabletToolV2, ()> for WprsClientState {
                 let Some(&(_, tablet_id)) = state.tablet.tablet_by_proxy.get(&tablet.id()) else {
                     return;
                 };
-                let target = state.object_bimap.get_by_right(&surface.id()).copied();
+                let target = state
+                    .object_bimap
+                    .get_by_right(&surface.id())
+                    .copied()
+                    .filter(|&(c, s)| !state.is_surface_detached(c, s));
                 let events = state
                     .tablet
                     .tracker
@@ -2549,7 +2553,7 @@ impl Dispatch<ZwpTabletPadV2, ()> for WprsClientState {
             }
             return;
         };
-        let suppress = state.is_session_locked() || state.is_input_stalled(BootTime::now());
+        let suppress = state.is_input_suppressed(BootTime::now());
         match event {
             zwp_tablet_pad_v2::Event::Group { pad_group } => {
                 let Some(group_idx) = state.tablet.tracker.on_pad_group_added(pad_id) else {
@@ -2613,7 +2617,11 @@ impl Dispatch<ZwpTabletPadV2, ()> for WprsClientState {
                 let Some(&(_, tablet_id)) = state.tablet.tablet_by_proxy.get(&tablet.id()) else {
                     return;
                 };
-                let target = state.object_bimap.get_by_right(&surface.id()).copied();
+                let target = state
+                    .object_bimap
+                    .get_by_right(&surface.id())
+                    .copied()
+                    .filter(|&(c, s)| !state.is_surface_detached(c, s));
                 let events = state
                     .tablet
                     .tracker
@@ -2676,7 +2684,7 @@ impl Dispatch<ZwpTabletPadGroupV2, ()> for WprsClientState {
             }
             return;
         };
-        let suppress = state.is_session_locked() || state.is_input_stalled(BootTime::now());
+        let suppress = state.is_input_suppressed(BootTime::now());
         match event {
             zwp_tablet_pad_group_v2::Event::Buttons { buttons } => {
                 let decoded = decode_u32_array(&buttons);
@@ -2800,7 +2808,7 @@ impl Dispatch<ZwpTabletPadRingV2, ()> for WprsClientState {
         else {
             return;
         };
-        let suppress = state.is_session_locked() || state.is_input_stalled(BootTime::now());
+        let suppress = state.is_input_suppressed(BootTime::now());
         match event {
             zwp_tablet_pad_ring_v2::Event::Source { source } => {
                 if let WEnum::Value(src) = source
@@ -2853,7 +2861,7 @@ impl Dispatch<ZwpTabletPadStripV2, ()> for WprsClientState {
         else {
             return;
         };
-        let suppress = state.is_session_locked() || state.is_input_stalled(BootTime::now());
+        let suppress = state.is_input_suppressed(BootTime::now());
         match event {
             zwp_tablet_pad_strip_v2::Event::Source { source } => {
                 if let WEnum::Value(src) = source
@@ -2906,7 +2914,7 @@ impl Dispatch<ZwpTabletPadDialV2, ()> for WprsClientState {
         else {
             return;
         };
-        let suppress = state.is_session_locked() || state.is_input_stalled(BootTime::now());
+        let suppress = state.is_input_suppressed(BootTime::now());
         match event {
             zwp_tablet_pad_dial_v2::Event::Delta { value120 } => {
                 let events = state

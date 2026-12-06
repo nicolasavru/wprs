@@ -390,7 +390,7 @@ impl Dispatch<WlTouch, HostTouchData> for WprsClientState {
         if !state.is_live_host_touch(proxy) {
             return;
         }
-        let suppress = state.is_session_locked() || state.is_input_stalled(BootTime::now());
+        let suppress = state.is_input_suppressed(BootTime::now());
         let proxy_id = proxy.id();
 
         match event {
@@ -402,7 +402,11 @@ impl Dispatch<WlTouch, HostTouchData> for WprsClientState {
                 x,
                 y,
             } => {
-                let target = state.object_bimap.get_by_right(&surface.id()).copied();
+                let target = state
+                    .object_bimap
+                    .get_by_right(&surface.id())
+                    .copied()
+                    .filter(|&(c, s)| !state.is_surface_detached(c, s));
                 if !suppress && target.is_some() && x.is_finite() && y.is_finite() {
                     state.input.last_implicit_grab_serial = Some(serial);
                 }
@@ -431,7 +435,8 @@ impl Dispatch<WlTouch, HostTouchData> for WprsClientState {
                 // sends `wl_touch.cancel` rather than `wl_touch.up`. Seeing all
                 // touch slots lift while `dnd_source` is undropped means the
                 // host denied `start_drag`.
-                if !state.input.touch.has_active_slots()
+                if !state.transport_closed
+                    && !state.input.touch.has_active_slots()
                     && state.input.pressed_buttons.is_empty()
                     && let Some(source_id) = state.selection.take_undropped_dnd_source()
                 {

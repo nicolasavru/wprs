@@ -680,6 +680,7 @@ pub struct AppClientState {
     pending_toplevel_configures: HashMap<ObjectId, PendingToplevelConfigure>,
     pending_popup_configures: HashMap<ObjectId, PendingPopupConfigure>,
     pub toplevel_configures: Vec<AppToplevelConfigure>,
+    pub toplevel_closes: Vec<ObjectId>,
     pub popup_configures: Vec<AppPopupConfigure>,
     pub popup_done_surfaces: Vec<ObjectId>,
     pub fractional_scales: HashMap<ObjectId, Vec<u32>>,
@@ -2562,25 +2563,32 @@ impl Dispatch<XdgToplevel, ObjectId> for AppClientState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let xdg_toplevel::Event::Configure {
-            width,
-            height,
-            states,
-        } = event
-        {
-            let parsed_states = states
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter_map(|&chunk| xdg_toplevel::State::try_from(u32::from_ne_bytes(chunk)).ok())
-                .collect();
-            let entry = state
-                .pending_toplevel_configures
-                .entry(xdg_surface_id.clone())
-                .or_default();
-            entry.width = width;
-            entry.height = height;
-            entry.states = parsed_states;
+        match event {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                let parsed_states = states
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter_map(|&chunk| {
+                        xdg_toplevel::State::try_from(u32::from_ne_bytes(chunk)).ok()
+                    })
+                    .collect();
+                let entry = state
+                    .pending_toplevel_configures
+                    .entry(xdg_surface_id.clone())
+                    .or_default();
+                entry.width = width;
+                entry.height = height;
+                entry.states = parsed_states;
+            },
+            xdg_toplevel::Event::Close => {
+                state.toplevel_closes.push(xdg_surface_id.clone());
+            },
+            _ => {},
         }
     }
 }

@@ -14780,10 +14780,15 @@ fn e2e_wprsc_auto_reconnect_across_stall_and_wprsd_restart() {
         })
     });
 
-    // Part A: Deterministic heartbeat stall timeout -> wprsc tears down host
-    // windows, stays alive on the SAME MockHost Wayland connection, and
-    // automatically reconnects to the SAME wprsd #1 so RemoteApp #1's window
-    // reappears with bit-exact pixels and working keyboard input.
+    // Part A: Deterministic heartbeat stall timeout -> wprsc keeps the mapped
+    // host toplevel in place with a `[reconnecting] ` title prefix, stays alive
+    // on the SAME MockHost Wayland connection, and automatically reconnects to
+    // the SAME wprsd #1 so RemoteApp #1's window re-binds in place with the
+    // exact same host WlSurface/XdgToplevel identity, bit-exact pixels, and
+    // working keyboard input.
+    let initial_surface_id = h.host.toplevel_surface_id(0);
+    let initial_xdg_id = h.host.toplevel_xdg_id(0);
+    let commits_before_stall = h.host.toplevel_buffer(0).unwrap().commit_count;
     let t0 = BootTime::now();
     assert_eq!(
         h.client.as_mut().unwrap().state.drive_heartbeat_tick(t0),
@@ -14806,24 +14811,36 @@ fn e2e_wprsc_auto_reconnect_across_stall_and_wprsd_restart() {
     h.host.dispatch();
     assert_eq!(
         h.host.toplevel_count(),
-        0,
-        "Host windows must be torn down immediately on disconnect reset.",
+        1,
+        "Configured host toplevel must stay mapped in place on retryable disconnect.",
+    );
+    assert_eq!(h.host.toplevel_surface_id(0), initial_surface_id);
+    assert_eq!(h.host.toplevel_xdg_id(0), initial_xdg_id);
+    assert_eq!(
+        h.host.toplevel_title(0).as_deref(),
+        Some("[reconnecting] Before Stall"),
     );
 
     h.pump_until(
         DEFAULT_TIMEOUT,
-        "auto-reconnect after stall timeout and window resync",
+        "auto-reconnect after stall timeout and in-place window rebind",
         |h| {
             let client = h.client.as_ref().unwrap();
             client.state.connected_sessions() == 2
                 && !client.state.is_transport_closed()
                 && client.state.capabilities.get(Duration::ZERO).is_some()
+                && client.state.initial_sync_completed_sessions() >= 2
+                && client.state.preserved_surface_count() == 0
                 && h.host.toplevel_count() == 1
-                && h.host.toplevel_buffer(0).is_some()
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|b| b.commit_count > commits_before_stall)
         },
     );
     assert!(h.client.as_ref().unwrap().state.reconnect_attempts() >= 1);
-    assert_eq!(h.host.toplevel_title(0).as_deref(), Some("Before Stall"),);
+    assert_eq!(h.host.toplevel_surface_id(0), initial_surface_id);
+    assert_eq!(h.host.toplevel_xdg_id(0), initial_xdg_id);
+    assert_eq!(h.host.toplevel_title(0).as_deref(), Some("Before Stall"));
     assert_eq!(
         h.host
             .toplevel_buffer(0)
@@ -14832,10 +14849,9 @@ fn e2e_wprsc_auto_reconnect_across_stall_and_wprsd_restart() {
         pixels1,
     );
 
-    // Keyboard input works again on the reconnected session.
-    let host_surface_after_stall = h.host.toplevel_surface(0);
-    h.host.keyboard_focus(Some(&host_surface_after_stall));
-    h.pump_until(DEFAULT_TIMEOUT, "post-stall keyboard enter", |h| {
+    // Keyboard input works immediately on the re-bound focused window (replayed
+    // keyboard enter restores remote focus without moving host focus).
+    h.pump_until(DEFAULT_TIMEOUT, "post-stall replayed keyboard enter", |h| {
         h.app
             .state
             .keyboard_events
@@ -14859,28 +14875,41 @@ fn e2e_wprsc_auto_reconnect_across_stall_and_wprsd_restart() {
         })
     });
 
-    // Part B: Kill wprsd #1 completely, verify wprsc tears down host windows
-    // and keeps retrying in backoff while wprsd is down, then bring up wprsd #2
-    // on the SAME socket path and verify seamless auto-reconnect on the SAME
-    // MockHost connection!
+    // Part B: Kill wprsd #1 completely, verify wprsc preserves the host window
+    // while retrying in backoff, then bring up wprsd #2 (distinct
+    // `server_instance_id`) on the SAME socket path and verify wprsc tears down
+    // the old preserved window immediately on Capabilities and maps wprsd #2's
+    // fresh window with a distinct host object ID!
     drop(toplevel1);
     let attempts_before_restart = h.client.as_ref().unwrap().state.reconnect_attempts();
     h.stop_server();
 
     h.pump_until(
         DEFAULT_TIMEOUT,
-        "wprsc detects wprsd #1 shutdown, tears down windows, and retries in backoff",
+        "wprsc detects wprsd #1 shutdown, preserves window, and retries in backoff",
         |h| {
             let client = h.client.as_ref().unwrap();
             client.state.is_transport_closed()
                 && !client.state.is_transport_stopped()
-                && h.host.toplevel_count() == 0
+                && h.host.toplevel_count() == 1
                 && client.state.reconnect_attempts() > attempts_before_restart
         },
+    );
+    assert_eq!(
+        h.host.toplevel_title(0).as_deref(),
+        Some("[reconnecting] Before Stall"),
     );
 
     h.start_restarted_server(ServerOptions::default());
     h.wait_for_reconnected_session(CompressionMode::default(), TileCacheConfig::DEFAULT);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc tears down old preserved window on restarted server Capabilities",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            client.state.preserved_surface_count() == 0 && h.host.toplevel_count() == 0
+        },
+    );
     assert_eq!(h.client.as_ref().unwrap().state.connected_sessions(), 3);
     assert!(!h.client.as_ref().unwrap().state.is_transport_closed());
 
@@ -14895,6 +14924,8 @@ fn e2e_wprsc_auto_reconnect_across_stall_and_wprsd_restart() {
         &pixels2,
     );
     let app_surface2_id = toplevel2.surface.id();
+    assert_ne!(h.host.toplevel_surface_id(0), initial_surface_id);
+    assert_ne!(h.host.toplevel_xdg_id(0), initial_xdg_id);
     assert_eq!(h.host.toplevel_title(0).as_deref(), Some("After Restart"));
     assert_eq!(
         h.host
@@ -15290,8 +15321,11 @@ fn e2e_reconnect_preserves_ram_tile_cache_on_same_wprsd() {
     // Simulate a 1-hour laptop lid-close suspend jump RIGHT AFTER healthy
     // server activity (`oldest_unacked_sent_at == None`): a single
     // `CLOCK_BOOTTIME` tick detects timeout immediately without waiting
-    // another `STALL_TIMEOUT`, tears down host windows, and preserves the
-    // 24-byte resume token.
+    // another `STALL_TIMEOUT`, keeps the host window mapped in place with a
+    // `[reconnecting] ` title prefix, and preserves the 24-byte resume token.
+    let initial_surface_id = h.host.toplevel_surface_id(0);
+    let initial_xdg_id = h.host.toplevel_xdg_id(0);
+    let commits_before_first_reconnect = h.host.toplevel_buffer(0).unwrap().commit_count;
     let wake_boot_time = BootTime::now() + Duration::from_secs(3600);
     assert_eq!(
         h.client
@@ -15308,22 +15342,38 @@ fn e2e_reconnect_preserves_ram_tile_cache_on_same_wprsd() {
         "Retryable disconnect while idle must preserve the 24-byte resume token.",
     );
     h.host.dispatch();
-    assert_eq!(h.host.toplevel_count(), 0);
+    assert_eq!(h.host.toplevel_count(), 1);
+    assert_eq!(h.host.toplevel_surface_id(0), initial_surface_id);
+    assert_eq!(h.host.toplevel_xdg_id(0), initial_xdg_id);
+    assert_eq!(
+        h.host.toplevel_title(0).as_deref(),
+        Some("[reconnecting] Warm Cache Window"),
+    );
 
-    // Wait for auto-reconnect to the SAME wprsd and full window resync.
+    // Wait for auto-reconnect to the SAME wprsd and full in-place window resync.
     h.pump_until(
         DEFAULT_TIMEOUT,
-        "auto-reconnect resumes warm RAM tile cache and resyncs 512x512 window",
+        "auto-reconnect resumes warm RAM tile cache and re-binds 512x512 window in place",
         |h| {
             let client = h.client.as_ref().unwrap();
             let s = h.server.state().tile_cache_stats();
             client.state.connected_sessions() == 2
                 && !client.state.is_transport_closed()
                 && client.state.capabilities.get(Duration::ZERO).is_some()
+                && client.state.initial_sync_completed_sessions() >= 2
+                && client.state.preserved_surface_count() == 0
                 && h.host.toplevel_count() == 1
-                && h.host.toplevel_buffer(0).is_some()
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|b| b.commit_count > commits_before_first_reconnect)
                 && s.committed_seq > initial_token.last_applied_seq
         },
+    );
+    assert_eq!(h.host.toplevel_surface_id(0), initial_surface_id);
+    assert_eq!(h.host.toplevel_xdg_id(0), initial_xdg_id);
+    assert_eq!(
+        h.host.toplevel_title(0).as_deref(),
+        Some("Warm Cache Window"),
     );
 
     let resumed_stats = h.server.state().tile_cache_stats();
@@ -15408,8 +15458,10 @@ fn e2e_reconnect_preserves_ram_tile_cache_on_same_wprsd() {
         },
     );
     let seq_before_second_reconnect = h.server.state().tile_cache_stats().committed_seq;
+    let commits_before_second_reconnect = h.host.toplevel_buffer(0).unwrap().commit_count;
 
-    // Second suspend-wake reconnect resumes AGAIN with 100% cache hits and bit-exact pixels2.
+    // Second suspend-wake reconnect resumes AGAIN in place with 100% cache hits
+    // and bit-exact pixels2.
     assert_eq!(
         h.client
             .as_mut()
@@ -15418,16 +15470,24 @@ fn e2e_reconnect_preserves_ram_tile_cache_on_same_wprsd() {
             .drive_heartbeat_tick(BootTime::now() + Duration::from_secs(7200)),
         HeartbeatTickAction::TimedOut,
     );
+    h.host.dispatch();
+    assert_eq!(h.host.toplevel_count(), 1);
+    assert_eq!(h.host.toplevel_surface_id(0), initial_surface_id);
+    assert_eq!(h.host.toplevel_xdg_id(0), initial_xdg_id);
     h.pump_until(
         DEFAULT_TIMEOUT,
-        "second warm reconnect resumes cache and renders updated pixels2",
+        "second warm reconnect resumes cache and renders updated pixels2 in place",
         |h| {
             let client = h.client.as_ref().unwrap();
             let s = h.server.state().tile_cache_stats();
             client.state.connected_sessions() == 3
                 && !client.state.is_transport_closed()
+                && client.state.initial_sync_completed_sessions() >= 3
+                && client.state.preserved_surface_count() == 0
                 && h.host.toplevel_count() == 1
-                && h.host.toplevel_buffer(0).is_some()
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|b| b.commit_count > commits_before_second_reconnect)
                 && s.committed_seq > seq_before_second_reconnect
         },
     );
@@ -15436,6 +15496,8 @@ fn e2e_reconnect_preserves_ram_tile_cache_on_same_wprsd() {
     assert_eq!(second_stats.session_id, initial_session_id);
     assert!(second_stats.last_frame_hits >= 4);
     assert_eq!(second_stats.last_frame_puts, 0);
+    assert_eq!(h.host.toplevel_surface_id(0), initial_surface_id);
+    assert_eq!(h.host.toplevel_xdg_id(0), initial_xdg_id);
     assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels2);
 }
 
@@ -15611,4 +15673,566 @@ fn e2e_reconnect_resets_tile_cache_on_wprsd_restart_or_seq_mismatch() {
 
     cfg_mismatch_client.close();
     seq_mismatch_client.close();
+}
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_in_place_window_preservation_across_reconnect() {
+    const KEY_A: u32 = 30;
+    const KEY_B: u32 = 48;
+
+    let mut h = E2eHarness::with_auto_reconnect_mock_host_and_backoff(
+        "in-place-preserve-reconnect",
+        ClientOptions {
+            title_prefix: "[remote] ".to_string(),
+            ..Default::default()
+        },
+        true,
+        MockHost::with_alpha_modifier(true),
+        Duration::from_millis(150),
+    );
+
+    // 1. Map Window #1 (with two synchronized `wl_subsurface` children S1 and
+    //    S2, where S2 will close while detached), Window #2 (transient child
+    //    via `xdg_toplevel.set_parent`), and an `xdg_popup`.
+    let pixels1 = make_pattern_frame(192, 128, 17);
+    let (toplevel1, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Primary",
+        "org.wprs.e2e.preserve1",
+        None,
+        192,
+        128,
+        &pixels1,
+    );
+    let sub1 = h.app.create_subsurface(&toplevel1.surface, 16, 20, true);
+    let sub1_pixels = make_pattern_frame(64, 48, 29);
+    let sub1_buf = h
+        .app
+        .create_shm_buffer(64, 48, wl_shm::Format::Argb8888, &sub1_pixels);
+    sub1.surface.attach(Some(&sub1_buf.wl_buffer), 0, 0);
+    sub1.surface.damage_buffer(0, 0, 64, 48);
+    sub1.surface.commit();
+    let sub2 = h.app.create_subsurface(&toplevel1.surface, 88, 20, true);
+    let sub2_pixels = make_pattern_frame(48, 48, 37);
+    let sub2_buf = h
+        .app
+        .create_shm_buffer(48, 48, wl_shm::Format::Argb8888, &sub2_pixels);
+    sub2.surface.attach(Some(&sub2_buf.wl_buffer), 0, 0);
+    sub2.surface.damage_buffer(0, 0, 48, 48);
+    sub2.surface.commit();
+    toplevel1.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives both subsurface children on window #1",
+        |h| {
+            h.host.toplevel_child_surface_count(0) == 2
+                && h.host
+                    .surface_record(&h.host.toplevel_child_surface(0, 0).id())
+                    .and_then(|r| r.buffer.as_ref())
+                    .is_some()
+                && h.host
+                    .surface_record(&h.host.toplevel_child_surface(0, 1).id())
+                    .and_then(|r| r.buffer.as_ref())
+                    .is_some()
+        },
+    );
+
+    let pixels2 = make_pattern_frame(144, 96, 43);
+    let toplevel2 = h
+        .app
+        .create_toplevel("Transient", "org.wprs.e2e.preserve2", None);
+    toplevel2
+        .xdg_toplevel
+        .set_parent(Some(&toplevel1.xdg_toplevel));
+    let tl2_xdg_id = toplevel2.xdg_surface.id();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "window #2 initial configure", |h| {
+        h.app
+            .state
+            .toplevel_configures
+            .iter()
+            .any(|c| c.xdg_surface_id == tl2_xdg_id)
+    });
+    let tl2_serial = h
+        .app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|c| c.xdg_surface_id == tl2_xdg_id)
+        .unwrap()
+        .serial;
+    toplevel2.xdg_surface.ack_configure(tl2_serial);
+    let buf2 = h
+        .app
+        .create_shm_buffer(144, 96, wl_shm::Format::Argb8888, &pixels2);
+    toplevel2.surface.attach(Some(&buf2.wl_buffer), 0, 0);
+    toplevel2.surface.damage_buffer(0, 0, 144, 96);
+    toplevel2.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host receives window #2 buffer", |h| {
+        h.host.toplevel_count() == 2 && h.host.toplevel_buffer(1).is_some()
+    });
+
+    let popup = h.app.create_popup(
+        &toplevel1.xdg_surface,
+        PopupPlacement {
+            width: 80,
+            height: 40,
+            anchor_x: 10,
+            anchor_y: 10,
+            anchor_w: 20,
+            anchor_h: 20,
+            offset_x: 0,
+            offset_y: 0,
+        },
+    );
+    let popup_xdg_id = popup.xdg_surface.id();
+    h.pump_until(DEFAULT_TIMEOUT, "initial popup configure", |h| {
+        h.app
+            .state
+            .popup_configures
+            .iter()
+            .any(|c| c.xdg_surface_id == popup_xdg_id)
+    });
+    let popup_serial = h
+        .app
+        .state
+        .popup_configures
+        .iter()
+        .find(|c| c.xdg_surface_id == popup_xdg_id)
+        .unwrap()
+        .serial;
+    popup.xdg_surface.ack_configure(popup_serial);
+    let popup_pixels = make_pattern_frame(80, 40, 61);
+    let popup_buf = h
+        .app
+        .create_shm_buffer(80, 40, wl_shm::Format::Argb8888, &popup_pixels);
+    popup.surface.attach(Some(&popup_buf.wl_buffer), 0, 0);
+    popup.surface.damage_buffer(0, 0, 80, 40);
+    popup.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host receives popup buffer", |h| {
+        h.host.popup_count() == 1 && h.host.popup_buffer(0).is_some()
+    });
+
+    let host_tl1_surface = h.host.toplevel_surface(0);
+    let host_tl1_surface_id = h.host.toplevel_surface_id(0);
+    let host_tl1_xdg_id = h.host.toplevel_xdg_id(0);
+    let child_a_id = h.host.toplevel_child_surface(0, 0).id();
+    let child_b_id = h.host.toplevel_child_surface(0, 1).id();
+    let (host_sub1_id, host_sub2_id) = if h
+        .host
+        .surface_record(&child_a_id)
+        .unwrap()
+        .buffer
+        .as_ref()
+        .unwrap()
+        .width
+        == 64
+    {
+        (child_a_id, child_b_id)
+    } else {
+        (child_b_id, child_a_id)
+    };
+    assert_eq!(
+        h.host
+            .surface_record(&host_sub1_id)
+            .unwrap()
+            .buffer
+            .as_ref()
+            .unwrap()
+            .width,
+        64,
+    );
+    assert_eq!(
+        h.host
+            .surface_record(&host_sub2_id)
+            .unwrap()
+            .buffer
+            .as_ref()
+            .unwrap()
+            .width,
+        48,
+    );
+    let host_tl2_surface_id = h.host.toplevel_surface_id(1);
+    let host_tl2_xdg_id = h.host.toplevel_xdg_id(1);
+    let app_tl1_surface_id = toplevel1.surface.id();
+    let app_tl1_xdg_id = toplevel1.xdg_surface.id();
+    let tl1_commits_before = h.host.toplevel_buffer(0).unwrap().commit_count;
+
+    // Focus Window #1 so keyboard/pointer focus lives on it across disconnect.
+    h.host.keyboard_focus(Some(&host_tl1_surface));
+    h.host.pointer_motion(&host_tl1_surface, 20.0, 20.0);
+    h.pump_until(DEFAULT_TIMEOUT, "initial focus on window #1", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(ev, AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_tl1_surface_id)
+        }) && h.app.state.pointer_events.iter().any(|ev| {
+            matches!(ev, AppPointerEvent::Enter { surface_id, .. } if *surface_id == app_tl1_surface_id)
+        })
+    });
+    h.app.state.keyboard_events.clear();
+    h.app.state.pointer_events.clear();
+    h.app.state.toplevel_configures.clear();
+    h.app.state.toplevel_closes.clear();
+
+    // 2. Trigger retryable disconnect (suspend-wake `StallTimeout`).
+    assert_eq!(
+        h.client
+            .as_mut()
+            .unwrap()
+            .state
+            .drive_heartbeat_tick(BootTime::now() + Duration::from_secs(3600)),
+        HeartbeatTickAction::TimedOut,
+    );
+    assert!(h.client.as_ref().unwrap().state.is_transport_closed());
+    h.host.dispatch();
+
+    // Immediately after disconnect: popup destroyed, BOTH toplevels + subsurface
+    // stay mapped in place with exact same IDs, pixels intact, `[reconnecting] `
+    // title prefix, and `wp_alpha_modifier_v1` dimming!
+    assert_eq!(
+        h.host.popup_count(),
+        0,
+        "Popups must tear down on disconnect."
+    );
+    assert_eq!(h.host.toplevel_count(), 2);
+    assert_eq!(h.host.toplevel_surface_id(0), host_tl1_surface_id);
+    assert_eq!(h.host.toplevel_xdg_id(0), host_tl1_xdg_id);
+    assert_eq!(h.host.toplevel_child_surface_count(0), 2);
+    let detached_children = [
+        h.host.toplevel_child_surface(0, 0).id(),
+        h.host.toplevel_child_surface(0, 1).id(),
+    ];
+    assert!(detached_children.contains(&host_sub1_id));
+    assert!(detached_children.contains(&host_sub2_id));
+    assert_eq!(h.host.toplevel_surface_id(1), host_tl2_surface_id);
+    assert_eq!(h.host.toplevel_xdg_id(1), host_tl2_xdg_id);
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels1);
+    assert_eq!(h.host.toplevel_buffer(1).unwrap().pixels, pixels2);
+    assert_eq!(
+        h.host.toplevel_title(0).as_deref(),
+        Some("[reconnecting] [remote] Primary"),
+    );
+    assert_eq!(
+        h.host.toplevel_title(1).as_deref(),
+        Some("[reconnecting] [remote] Transient"),
+    );
+    let dim_tl1 = h
+        .host
+        .toplevel_alpha_multiplier(0)
+        .expect("Preserved window #1 must be dimmed via wp_alpha_modifier_v1.");
+    let dim_tl2 = h
+        .host
+        .toplevel_alpha_multiplier(1)
+        .expect("Preserved window #2 must be dimmed via wp_alpha_modifier_v1.");
+    let dim_sub1 = h
+        .host
+        .surface_alpha_multiplier(&host_sub1_id)
+        .expect("Preserved subsurface S1 must be dimmed via wp_alpha_modifier_v1.");
+    let dim_sub2 = h
+        .host
+        .surface_alpha_multiplier(&host_sub2_id)
+        .expect("Preserved subsurface S2 must be dimmed via wp_alpha_modifier_v1.");
+    assert!(dim_tl1 < u32::MAX && dim_tl1 > u32::MAX / 2);
+    assert_eq!(dim_tl1, dim_tl2);
+    assert_eq!(dim_tl1, dim_sub1);
+    assert_eq!(dim_tl1, dim_sub2);
+
+    // 3. While detached: send keyboard/pointer input (must be suppressed!),
+    //    send host resize `WindowConfigure` (320x240) and `request_close` to
+    //    Window #1 (must be cached and replayed on rebind!), and destroy Window
+    //    #2 on `wprsd` (must be pruned on `InitialSyncComplete`!).
+    h.host.keyboard_key(KEY_A, true);
+    h.host.keyboard_key(KEY_A, false);
+    h.host.pointer_motion(&host_tl1_surface, 44.0, 55.0);
+    h.host
+        .send_toplevel_configure(0, Some((320, 240)), &[host_xdg_toplevel::State::Activated]);
+    h.host.send_toplevel_close(0);
+    h.client.as_mut().unwrap().pump();
+    assert!(
+        h.client.as_ref().unwrap().state.is_transport_closed(),
+        "wprsc must still be detached while processing cached host events.",
+    );
+
+    sub2.subsurface.destroy();
+    sub2.surface.destroy();
+    toplevel1.surface.commit();
+    toplevel2.destroy();
+    h.app.flush();
+    h.pump_app_and_server_until(
+        DEFAULT_TIMEOUT,
+        "wprsd destroys window #2 and subsurface S2 while wprsc is detached",
+        |h| h.server.state().xdg_shell_state.toplevel_surfaces().len() == 1,
+    );
+    assert!(
+        !h.app
+            .state
+            .keyboard_events
+            .iter()
+            .any(|ev| matches!(ev, AppKeyboardEvent::Key { .. })),
+        "Keyboard input must be suppressed while detached: {:?}",
+        h.app.state.keyboard_events,
+    );
+    assert!(
+        !h.app
+            .state
+            .pointer_events
+            .iter()
+            .any(|ev| matches!(ev, AppPointerEvent::Motion { .. })),
+        "Pointer input must be suppressed while detached: {:?}",
+        h.app.state.pointer_events,
+    );
+    assert!(h.app.state.toplevel_configures.is_empty());
+    assert!(h.app.state.toplevel_closes.is_empty());
+
+    // 4. Auto-reconnect to the SAME `wprsd` and wait for `InitialSyncComplete`.
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "auto-reconnect re-binds window #1 + S1 in place and prunes window #2",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            client.state.connected_sessions() == 2
+                && !client.state.is_transport_closed()
+                && client.state.initial_sync_completed_sessions() >= 2
+                && client.state.preserved_surface_count() == 0
+                && h.host.toplevel_count() == 1
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|b| b.commit_count > tl1_commits_before)
+        },
+    );
+
+    // Window #1 and its subsurface S1 kept EXACT SAME host object IDs, restored
+    // exact title and default alpha (`None`), and pruned Window #2 and closed
+    // subsurface S2 cleanly!
+    assert_eq!(h.host.toplevel_count(), 1);
+    assert_eq!(h.host.toplevel_surface_id(0), host_tl1_surface_id);
+    assert_eq!(h.host.toplevel_xdg_id(0), host_tl1_xdg_id);
+    assert_eq!(h.host.toplevel_child_surface_count(0), 1);
+    assert_eq!(h.host.toplevel_child_surface(0, 0).id(), host_sub1_id);
+    assert_eq!(
+        h.host.toplevel_title(0).as_deref(),
+        Some("[remote] Primary"),
+    );
+    assert_eq!(h.host.toplevel_alpha_multiplier(0), None);
+    assert_eq!(h.host.surface_alpha_multiplier(&host_sub1_id), None);
+
+    // Cached host resize configure (320x240) and `request_close` sent while
+    // detached were BOTH replayed to RemoteApp on rebind!
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "replayed host resize configure and close arrive at RemoteApp",
+        |h| {
+            h.app
+                .state
+                .toplevel_configures
+                .iter()
+                .any(|c| c.xdg_surface_id == app_tl1_xdg_id && c.width == 320 && c.height == 240)
+                && h.app.state.toplevel_closes.contains(&app_tl1_xdg_id)
+        },
+    );
+
+    // Live pixel updates render bit-exact on the re-bound window, and live
+    // keyboard + pointer input works again!
+    let pixels1_updated = make_pattern_frame(192, 128, 91);
+    let prev_commits = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let _buf1_updated = commit_toplevel_frame(
+        &mut h,
+        &toplevel1,
+        192,
+        128,
+        (0, 0, 192, 128),
+        &pixels1_updated,
+        prev_commits + 1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels1_updated);
+    assert_eq!(h.host.toplevel_surface_id(0), host_tl1_surface_id);
+
+    h.app.state.keyboard_events.clear();
+    h.app.state.pointer_events.clear();
+    h.host.keyboard_key(KEY_B, true);
+    h.host.keyboard_key(KEY_B, false);
+    h.host.pointer_motion(&host_tl1_surface, 88.0, 66.0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "live keyboard and pointer input work after in-place rebind",
+        |h| {
+            h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Key {
+                        key: KEY_B,
+                        pressed: false,
+                        ..
+                    }
+                )
+            }) && h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Motion { x, y }
+                        if (*x - 88.0).abs() < 0.01 && (*y - 66.0).abs() < 0.01
+                )
+            })
+        },
+    );
+    drop(popup);
+    drop(sub1);
+    drop(toplevel1);
+}
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_in_place_preservation_tears_down_on_wprsd_restart_and_displacement() {
+    // Part 1: `wprsd` restart (distinct `server_instance_id`) reuses
+    // `ClientId(1), WlSurfaceId(1)` -> old preserved window is torn down
+    // immediately on `Capabilities` and the restarted app gets a distinct host
+    // `WlSurface` / `XdgToplevel` object ID (zero collision!).
+    let mut h = E2eHarness::with_auto_reconnect(
+        "in-place-restart-teardown",
+        ClientOptions::default(),
+        true,
+    );
+    let server_id_1 = h.server.state().instance_id();
+    assert_ne!(server_id_1, [0u8; 16]);
+
+    let pixels1 = make_pattern_frame(160, 112, 23);
+    let (toplevel1, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Server One App",
+        "org.wprs.e2e.s1",
+        None,
+        160,
+        112,
+        &pixels1,
+    );
+    let host_surface_1 = h.host.toplevel_surface_id(0);
+    let host_xdg_1 = h.host.toplevel_xdg_id(0);
+
+    drop(toplevel1);
+    h.stop_server();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsc preserves window while backing off after wprsd #1 stops",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            client.state.is_transport_closed()
+                && !client.state.is_transport_stopped()
+                && client.state.preserved_surface_count() == 1
+                && h.host.toplevel_count() == 1
+        },
+    );
+    assert_eq!(h.host.toplevel_surface_id(0), host_surface_1);
+    assert_eq!(h.host.toplevel_xdg_id(0), host_xdg_1);
+    assert_eq!(
+        h.host.toplevel_title(0).as_deref(),
+        Some("[reconnecting] Server One App"),
+    );
+
+    h.start_restarted_server(ServerOptions::default());
+    let server_id_2 = h.server.state().instance_id();
+    assert_ne!(server_id_2, [0u8; 16]);
+    assert_ne!(server_id_2, server_id_1);
+
+    h.wait_for_reconnected_session(CompressionMode::default(), TileCacheConfig::DEFAULT);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "restarted wprsd Capabilities immediately tears down old preserved window",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            client.state.preserved_surface_count() == 0 && h.host.toplevel_count() == 0
+        },
+    );
+
+    let pixels2 = make_pattern_frame(160, 112, 79);
+    let (_toplevel2, _buf2) = map_initial_toplevel(
+        &mut h,
+        "Server Two App",
+        "org.wprs.e2e.s2",
+        None,
+        160,
+        112,
+        &pixels2,
+    );
+    assert_eq!(h.host.toplevel_count(), 1);
+    assert_ne!(h.host.toplevel_surface_id(0), host_surface_1);
+    assert_ne!(h.host.toplevel_xdg_id(0), host_xdg_1);
+    assert_eq!(h.host.toplevel_title(0).as_deref(), Some("Server Two App"));
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels2);
+
+    // Part 2: `DisconnectReason::Displaced` (new `wprsc --force` attaching)
+    // tears down preserved windows IMMEDIATELY even with `auto_reconnect = true`.
+    let (mut old_client, mut old_host, _old_hc) =
+        h.displace_client_on_fresh_host(ClientOptions::default());
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !old_client.state.is_transport_stopped() || old_host.toplevel_count() > 0 {
+        old_client.pump();
+        old_host.dispatch();
+        assert!(
+            Instant::now() < deadline,
+            "Displaced client must stop and tear down windows immediately.",
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        old_client.state.disconnect_reason(),
+        Some(DisconnectReason::Displaced),
+    );
+    assert_eq!(old_client.state.preserved_surface_count(), 0);
+    assert_eq!(old_host.toplevel_count(), 0);
+    old_client.close();
+    drop(h);
+
+    // Part 3: `--no-auto-reconnect` tears down all windows IMMEDIATELY on
+    // retryable disconnect without preserving them.
+    let mut h_no_auto = E2eHarness::with_auto_reconnect(
+        "in-place-no-auto-reconnect",
+        ClientOptions::default(),
+        false,
+    );
+    let pixels3 = make_pattern_frame(128, 96, 37);
+    let (_toplevel3, _buf3) = map_initial_toplevel(
+        &mut h_no_auto,
+        "No Auto Reconnect",
+        "org.wprs.e2e.noauto",
+        None,
+        128,
+        96,
+        &pixels3,
+    );
+    assert_eq!(h_no_auto.host.toplevel_count(), 1);
+
+    assert_eq!(
+        h_no_auto
+            .client
+            .as_mut()
+            .unwrap()
+            .state
+            .drive_heartbeat_tick(BootTime::now() + Duration::from_secs(3600)),
+        HeartbeatTickAction::TimedOut,
+    );
+    h_no_auto.host.dispatch();
+    assert!(
+        h_no_auto
+            .client
+            .as_ref()
+            .unwrap()
+            .state
+            .is_transport_stopped()
+    );
+    assert_eq!(
+        h_no_auto
+            .client
+            .as_ref()
+            .unwrap()
+            .state
+            .preserved_surface_count(),
+        0,
+    );
+    assert_eq!(
+        h_no_auto.host.toplevel_count(),
+        0,
+        "--no-auto-reconnect must tear down windows immediately on disconnect.",
+    );
 }

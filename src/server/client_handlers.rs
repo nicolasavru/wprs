@@ -399,6 +399,7 @@ impl WprsServerState {
                             self.session_mut().frame_backpressure.defer(surface);
                             self.notify_backpressure_defer(Instant::now());
                         }
+                        self.session_mut().record_initial_sync_deferred(surface);
                         return;
                     }
                     match self.encode_and_send_buffer(
@@ -429,6 +430,7 @@ impl WprsServerState {
             Some(BufferAssignment::SinglePixel(_)) => {
                 if self.session_ref().is_surface_paused(surface) {
                     tracked.dirty = true;
+                    self.session_mut().record_initial_sync_deferred(surface);
                     return;
                 }
             },
@@ -496,11 +498,15 @@ impl WprsServerState {
 
     fn flush_deferred_surface(&mut self, surface_id: WlSurfaceId) {
         let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
-            let _ = self.session_mut().take_held_frame_callbacks(surface_id);
+            let session = self.session_mut();
+            session.complete_initial_sync_surface(surface_id);
+            let _ = session.take_held_frame_callbacks(surface_id);
             return;
         };
         if !surface.is_alive() {
-            let _ = self.session_mut().take_held_frame_callbacks(surface_id);
+            let session = self.session_mut();
+            session.complete_initial_sync_surface(surface_id);
+            let _ = session.take_held_frame_callbacks(surface_id);
             return;
         }
 
@@ -635,6 +641,9 @@ impl WprsServerState {
         match res {
             Ok(sent) => {
                 let session = self.session_mut();
+                if !sent {
+                    session.complete_initial_sync_surface(surface_id);
+                }
                 if sync {
                     if sent {
                         session.mark_dirty_sync(surface_id);
@@ -650,6 +659,7 @@ impl WprsServerState {
             },
             Err(err) => {
                 let session = self.session_mut();
+                session.complete_initial_sync_surface(surface_id);
                 for id in taken_dirty {
                     session.mark_dirty_sync(id);
                 }
@@ -1200,6 +1210,7 @@ impl WprsServerState {
             self.flush_deferred_surface(surface_id);
         }
         self.flush_ready_deferred_sync_ancestors();
+        self.maybe_emit_initial_sync_complete();
     }
 
     fn handle_frame_ack(&mut self, seq: u64) -> Result<()> {
@@ -2454,6 +2465,7 @@ impl WprsServerState {
             .writer()
             .send(SendType::Object(Request::Capabilities(Capabilities {
                 xwayland: self.xwayland_enabled,
+                server_instance_id: self.instance_id,
                 tile_cache_session_id: self.tile_cache_session_id,
                 tile_cache_resumed,
             })));
@@ -2498,6 +2510,8 @@ impl WprsServerState {
         self.resync_idle_inhibitors();
         self.resync_idle_notifications();
         self.resync_keyboard_shortcuts_inhibitors();
+        self.session_mut().finish_initial_sync_building();
+        self.maybe_emit_initial_sync_complete();
 
         Ok(())
     }

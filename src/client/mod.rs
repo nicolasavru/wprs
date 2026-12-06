@@ -206,6 +206,7 @@ mod xdg_toplevel_drag;
 use alpha_modifier::AlphaModifierAction;
 use alpha_modifier::HostAlphaModifierManager;
 use alpha_modifier::HostAlphaModifierSurface;
+use alpha_modifier::dimmed_reconnecting_alpha_multiplier;
 use alpha_modifier::plan_alpha_modifier_update;
 use background_effect::BackgroundEffectAction;
 use background_effect::BlurCapabilityTransition;
@@ -237,6 +238,7 @@ use pointer_warp::HostPointerWarpManager;
 use reconnect::ClientTransportDriver;
 pub use reconnect::ReconnectBackoff;
 pub use reconnect::ReconnectConfig;
+pub use reconnect::should_preserve_windows_on_disconnect;
 pub use reconnect::should_retry_disconnect;
 use relative_pointer::HostRelativePointer;
 use relative_pointer::HostRelativePointerManager;
@@ -947,6 +949,15 @@ impl HostPointer {
         self.relative_motion_state.clear_focus_for_disconnect();
     }
 
+    pub(crate) fn restore_relative_pointer_focus_for_rebind(
+        &mut self,
+        client_id: ClientId,
+        surface_id: WlSurfaceId,
+    ) {
+        self.relative_motion_state
+            .set_entered_surface((client_id, surface_id));
+    }
+
     pub(crate) fn clear_relative_pointer_focus_for_surface(
         &mut self,
         client_id: ClientId,
@@ -1013,6 +1024,8 @@ pub(crate) struct InputState {
     pub(crate) last_enter_serial: Option<u32>,
     pub(crate) last_implicit_grab_serial: Option<u32>,
     pub(crate) last_mouse_down_serial: Option<u32>,
+    pub(crate) host_keyboard_focus: Option<(ClientSurface, u32)>,
+    pub(crate) host_pointer_focus: Option<(ClientSurface, Point<f64>, u32)>,
     pub(crate) pressed_buttons: HashSet<u32>,
     pub(crate) sent_pressed_keys: HashSet<u32>,
     pub(crate) sent_pressed_buttons: HashSet<u32>,
@@ -1033,6 +1046,56 @@ impl InputState {
         self.last_keymap = None;
         self.last_repeat_info = None;
         self.last_modifiers = None;
+    }
+
+    pub(crate) fn clear_host_focus_for_surface(&mut self, target: ClientSurface) {
+        if self
+            .host_keyboard_focus
+            .is_some_and(|(focused, _)| focused == target)
+        {
+            self.host_keyboard_focus = None;
+        }
+        if self
+            .host_pointer_focus
+            .is_some_and(|(focused, _, _)| focused == target)
+        {
+            self.host_pointer_focus = None;
+        }
+    }
+
+    pub(crate) fn clear_host_focus_for_client(&mut self, client: ClientId) {
+        if self
+            .host_keyboard_focus
+            .is_some_and(|(focused, _)| focused.client == client)
+        {
+            self.host_keyboard_focus = None;
+        }
+        if self
+            .host_pointer_focus
+            .is_some_and(|(focused, _, _)| focused.client == client)
+        {
+            self.host_pointer_focus = None;
+        }
+    }
+
+    pub(crate) fn retain_host_focus_in(&mut self, preserved: &HashSet<ClientSurface>) {
+        if self
+            .host_keyboard_focus
+            .is_some_and(|(focused, _)| !preserved.contains(&focused))
+        {
+            self.host_keyboard_focus = None;
+        }
+        if self
+            .host_pointer_focus
+            .is_some_and(|(focused, _, _)| !preserved.contains(&focused))
+        {
+            self.host_pointer_focus = None;
+        }
+    }
+
+    pub(crate) fn clear_all_host_focus(&mut self) {
+        self.host_keyboard_focus = None;
+        self.host_pointer_focus = None;
     }
 
     pub(crate) fn reset_session_state(&mut self) {
@@ -1405,6 +1468,10 @@ impl FractionalScaleTracker {
         self.last_sent_scale120 = Some(valid);
         Some(scale120)
     }
+
+    pub(crate) fn last_sent_scale120(&self) -> Option<u32> {
+        self.last_sent_scale120.map(NonZeroU32::get)
+    }
 }
 
 fn popup_depth(surfaces: &HashMap<WlSurfaceId, RemoteSurface>, id: WlSurfaceId) -> usize {
@@ -1419,6 +1486,165 @@ fn popup_depth(surfaces: &HashMap<WlSurfaceId, RemoteSurface>, id: WlSurfaceId) 
         cur = popup.parent;
     }
     depth
+}
+
+fn collect_preserved_surfaces(clients: &HashMap<ClientId, RemoteClient>) -> HashSet<ClientSurface> {
+    let mut preserved = HashSet::new();
+    for (&client_id, client) in clients {
+        let preserved_roots: HashSet<WlSurfaceId> = client
+            .surfaces
+            .iter()
+            .filter_map(|(&surface_id, surface)| match &surface.role {
+                Some(Role::XdgToplevel(toplevel)) if toplevel.configured => Some(surface_id),
+                _ => None,
+            })
+            .collect();
+        if preserved_roots.is_empty() {
+            continue;
+        }
+        for &root_id in &preserved_roots {
+            preserved.insert(ClientSurface {
+                client: client_id,
+                surface: root_id,
+            });
+        }
+
+        let max_depth = client.surfaces.len();
+        for (&surface_id, surface) in &client.surfaces {
+            let Some(Role::SubSurface(sub)) = &surface.role else {
+                continue;
+            };
+            let mut cur = sub.parent;
+            for _ in 0..max_depth {
+                if preserved_roots.contains(&cur) {
+                    preserved.insert(ClientSurface {
+                        client: client_id,
+                        surface: surface_id,
+                    });
+                    break;
+                }
+                match client.surfaces.get(&cur).and_then(|s| s.role.as_ref()) {
+                    Some(Role::SubSurface(next)) => cur = next.parent,
+                    _ => break,
+                }
+            }
+        }
+    }
+    preserved
+}
+
+fn teardown_non_preserved_surfaces_ordered(
+    remote_display: &mut RemoteDisplay,
+    object_bimap: &mut ObjectBimap,
+    preserved: &HashSet<ClientSurface>,
+) {
+    // Clear `xdg_toplevel.set_parent` on any toplevel being destroyed and on
+    // any preserved toplevel whose parent is being destroyed.
+    for (&client_id, client) in &mut remote_display.clients {
+        for (&surface_id, surface) in &mut client.surfaces {
+            let Some(Role::XdgToplevel(toplevel)) = &mut surface.role else {
+                continue;
+            };
+            let key = ClientSurface {
+                client: client_id,
+                surface: surface_id,
+            };
+            let is_preserved = preserved.contains(&key);
+            let parent_removed = toplevel
+                .desired_parent
+                .is_some_and(|parent| !preserved.contains(&parent))
+                || toplevel
+                    .applied_parent
+                    .is_some_and(|parent| !preserved.contains(&parent));
+            if !is_preserved || parent_removed {
+                toplevel.apply_parent_update(None, None);
+            }
+        }
+    }
+
+    let mut client_ids: Vec<ClientId> = remote_display.clients.keys().copied().collect();
+    client_ids.sort_unstable_by_key(|id| id.0);
+    for client_id in client_ids {
+        let Some(client) = remote_display.clients.get_mut(&client_id) else {
+            continue;
+        };
+
+        // Destroy per-surface host extension proxies strictly BEFORE destroying
+        // any non-preserved `xdg_toplevel` or `wl_surface`, keeping preserved
+        // surfaces' proxies intact.
+        for (&surface_id, surface) in &mut client.surfaces {
+            if preserved.contains(&ClientSurface {
+                client: client_id,
+                surface: surface_id,
+            }) {
+                continue;
+            }
+            surface.clear_host_alpha_modifier();
+            surface.clear_host_background_effect();
+            if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                toplevel.clear_host_dialog();
+            }
+        }
+
+        // Detach non-preserved subsurfaces first so `wl_subsurface.destroy()`
+        // always precedes parent destruction.
+        let mut non_preserved_subs: Vec<WlSurfaceId> = client
+            .surfaces
+            .iter()
+            .filter(|&(&surface_id, surface)| {
+                !preserved.contains(&ClientSurface {
+                    client: client_id,
+                    surface: surface_id,
+                }) && matches!(surface.role, Some(Role::SubSurface(_)))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        non_preserved_subs.sort_unstable_by_key(|id| id.0);
+        for sub_id in non_preserved_subs {
+            subsurface::detach_subsurface(sub_id, &mut client.surfaces);
+        }
+
+        // Destroy popups deepest-child-first.
+        let mut popups: Vec<(usize, WlSurfaceId)> = client
+            .surfaces
+            .iter()
+            .filter(|&(&surface_id, surface)| {
+                !preserved.contains(&ClientSurface {
+                    client: client_id,
+                    surface: surface_id,
+                }) && matches!(surface.role, Some(Role::XdgPopup(_)))
+            })
+            .map(|(&id, _)| (popup_depth(&client.surfaces, id), id))
+            .collect();
+        popups.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+        for (_, popup_id) in popups {
+            subsurface::destroy_surface(popup_id, &mut client.surfaces);
+            object_bimap.remove_by_left(&(client_id, popup_id));
+        }
+
+        // Destroy remaining non-preserved surfaces (cursors, unconfigured
+        // toplevels, detached subsurfaces, role-less surfaces).
+        let mut remaining: Vec<WlSurfaceId> = client
+            .surfaces
+            .keys()
+            .copied()
+            .filter(|&surface_id| {
+                !preserved.contains(&ClientSurface {
+                    client: client_id,
+                    surface: surface_id,
+                })
+            })
+            .collect();
+        remaining.sort_unstable_by_key(|id| id.0);
+        for surface_id in remaining {
+            subsurface::destroy_surface(surface_id, &mut client.surfaces);
+            object_bimap.remove_by_left(&(client_id, surface_id));
+        }
+    }
+
+    remote_display
+        .clients
+        .retain(|_, client| !client.surfaces.is_empty());
 }
 
 fn clear_remote_display_clients_ordered(clients: &mut HashMap<ClientId, RemoteClient>) {
@@ -1500,6 +1726,11 @@ pub struct WprsClientState {
     pub(crate) transport_closed: bool,
     pub(crate) last_disconnect_reason: Option<DisconnectReason>,
     pub(crate) transport_driver: Option<ClientTransportDriver>,
+    pub(crate) current_server_instance_id: Option<[u8; 16]>,
+    pub(crate) preserved_server_instance_id: Option<[u8; 16]>,
+    pub(crate) preserved_surfaces: HashSet<ClientSurface>,
+    pub(crate) preserved_live_children: HashSet<ClientSurface>,
+    initial_sync_completed_sessions: u64,
     title_prefix: String,
     pub(crate) compression_mode: CompressionMode,
     pub(crate) tile_cache_l2: TileCacheConfig,
@@ -1578,6 +1809,11 @@ impl WprsClientState {
             transport_closed: !initially_connected,
             last_disconnect_reason: None,
             transport_driver: None,
+            current_server_instance_id: None,
+            preserved_server_instance_id: None,
+            preserved_surfaces: HashSet::new(),
+            preserved_live_children: HashSet::new(),
+            initial_sync_completed_sessions: 0,
             title_prefix: options.title_prefix,
             compression_mode: options.compression_mode,
             tile_cache_l2: options.tile_cache_l2,
@@ -1723,6 +1959,53 @@ impl WprsClientState {
 
     pub(crate) fn is_input_stalled(&mut self, now: BootTime) -> bool {
         self.heartbeat.is_input_stalled(now)
+    }
+
+    pub(crate) fn is_input_suppressed(&mut self, now: BootTime) -> bool {
+        self.transport_closed || self.is_session_locked() || self.is_input_stalled(now)
+    }
+
+    pub(crate) fn is_surface_detached(&self, client: ClientId, surface: WlSurfaceId) -> bool {
+        self.transport_closed
+            || self
+                .preserved_surfaces
+                .contains(&ClientSurface { client, surface })
+    }
+
+    pub(crate) fn is_keyboard_focus_detached(&self) -> bool {
+        self.input
+            .host_keyboard_focus
+            .is_some_and(|(focused, _)| self.is_surface_detached(focused.client, focused.surface))
+    }
+
+    /// Returns the number of preserved host surfaces currently awaiting
+    /// reconnect rebind or `Request::InitialSyncComplete` pruning.
+    #[inline]
+    pub fn preserved_surface_count(&self) -> usize {
+        self.preserved_surfaces.len()
+    }
+
+    /// Returns how many sessions have completed `Request::InitialSyncComplete`.
+    #[inline]
+    pub fn initial_sync_completed_sessions(&self) -> u64 {
+        self.initial_sync_completed_sessions
+    }
+
+    pub(crate) fn record_initial_sync_complete(&mut self) {
+        self.initial_sync_completed_sessions =
+            self.initial_sync_completed_sessions.saturating_add(1);
+    }
+
+    pub(crate) fn teardown_all_remote_surfaces_ordered(&mut self) {
+        self.preserved_surfaces.clear();
+        self.preserved_live_children.clear();
+        self.preserved_server_instance_id = None;
+        self.input.clear_all_host_focus();
+        self.clear_all_host_alpha_modifiers();
+        self.clear_all_host_background_effects();
+        self.clear_all_host_xdg_dialogs();
+        clear_remote_display_ordered(&mut self.remote_display, &mut self.object_bimap);
+        let _ = self.conn.flush();
     }
 
     /// Returns the 24-byte tile-cache resume token advertising `wprsc`'s
@@ -3130,12 +3413,8 @@ impl WprsClientState {
         for client in self.remote_display.clients.values_mut() {
             let mut updated = Vec::new();
             for (&surface_id, surface) in &mut client.surfaces {
-                if surface.desired_alpha_multiplier.is_some()
-                    && surface.set_alpha_multiplier(
-                        surface.desired_alpha_multiplier,
-                        Some(manager),
-                        &self.qh,
-                    )
+                if (surface.desired_alpha_multiplier.is_some() || surface.reconnecting_dimmed)
+                    && surface.apply_effective_alpha_multiplier(Some(manager), &self.qh)
                 {
                     updated.push(surface_id);
                 }
@@ -3503,11 +3782,30 @@ impl WprsClientState {
         }
     }
 
-    /// Resets all per-connection remote session state in strict Wayland RAII
+    /// Resets per-connection remote session state in strict Wayland RAII
     /// destroy order while preserving host Wayland globals, seats, outputs,
     /// cached keyboard/tablet/selection state, and the decode worker thread.
+    ///
+    /// When auto-reconnect is active for a retryable disconnect from a server
+    /// with a known `server_instance_id`, configured host `xdg_toplevel`
+    /// surfaces (and their live `wl_subsurface` subtrees) stay mapped in place
+    /// with a `[reconnecting] ` title prefix and optional `wp_alpha_modifier_v1`
+    /// dimming until re-bound or pruned on reconnect.
     #[instrument(skip(self), level = "debug")]
     pub fn reset_for_disconnect(&mut self, fallback_reason: DisconnectReason) -> DisconnectReason {
+        let auto_reconnect = self
+            .transport_driver
+            .as_ref()
+            .is_some_and(ClientTransportDriver::auto_reconnect);
+        self.reset_for_disconnect_with_auto_reconnect(fallback_reason, auto_reconnect)
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn reset_for_disconnect_with_auto_reconnect(
+        &mut self,
+        fallback_reason: DisconnectReason,
+        auto_reconnect: bool,
+    ) -> DisconnectReason {
         let reason = self
             .serializer
             .disconnect_reason()
@@ -3517,6 +3815,13 @@ impl WprsClientState {
         self.serializer = Serializer::new_disconnected_client();
         self.transport_closed = true;
         self.heartbeat.reset(BootTime::now());
+
+        let preserve_instance_id = self
+            .current_server_instance_id
+            .or(self.preserved_server_instance_id);
+        self.current_server_instance_id = None;
+        let preserve_windows =
+            should_preserve_windows_on_disconnect(auto_reconnect, &reason, preserve_instance_id);
 
         let preserve_tile_cache = reason.should_reconnect()
             && !self.decode_pipeline.is_in_flight()
@@ -3535,18 +3840,15 @@ impl WprsClientState {
         self.pipe_pump.cancel_all(false);
         self.capabilities.clear();
 
-        // Destroy per-surface and per-session host extension proxies strictly
-        // BEFORE destroying host `xdg_toplevel` and `wl_surface` objects while
-        // keeping host manager globals, seats, outputs, and `wl_registry` alive.
+        // Destroy per-session host extension proxies strictly BEFORE destroying
+        // any host `xdg_toplevel` or `wl_surface` objects while keeping host
+        // manager globals, seats, outputs, and `wl_registry` alive.
         self.clear_all_host_constraint_proxies();
         self.reset_all_host_text_inputs_for_disconnect();
         self.idle_inhibit.clear();
         self.idle_notify.clear();
         self.keyboard_shortcuts_inhibit.clear();
         self.tablet.reset_focus_for_disconnect();
-        self.clear_all_host_alpha_modifiers();
-        self.clear_all_host_background_effects();
-        self.clear_all_host_xdg_dialogs();
         if let Some(activation) = self.globals.xdg_activation.as_mut() {
             let _ = activation.cancel_all_pending();
         }
@@ -3569,8 +3871,44 @@ impl WprsClientState {
         }
         self.input.reset_session_state();
 
-        clear_remote_display_ordered(&mut self.remote_display, &mut self.object_bimap);
-        let _ = self.conn.flush();
+        let preserved = if preserve_windows {
+            collect_preserved_surfaces(&self.remote_display.clients)
+        } else {
+            HashSet::new()
+        };
+
+        if preserved.is_empty() {
+            self.teardown_all_remote_surfaces_ordered();
+        } else {
+            teardown_non_preserved_surfaces_ordered(
+                &mut self.remote_display,
+                &mut self.object_bimap,
+                &preserved,
+            );
+            self.input.retain_host_focus_in(&preserved);
+
+            let alpha_manager = self.globals.alpha_modifier_manager.as_ref();
+            for (&client_id, client) in &mut self.remote_display.clients {
+                let mut updated = Vec::new();
+                for (&surface_id, surface) in &mut client.surfaces {
+                    if !preserved.contains(&ClientSurface {
+                        client: client_id,
+                        surface: surface_id,
+                    }) {
+                        continue;
+                    }
+                    surface.prepare_for_reconnect_preserve();
+                    let _ = surface.set_reconnecting_dimmed(true, alpha_manager, &self.qh);
+                    updated.push(surface_id);
+                }
+                Self::commit_updated_surfaces_bottom_up(client, updated);
+            }
+
+            self.preserved_server_instance_id = preserve_instance_id;
+            self.preserved_surfaces = preserved;
+            self.preserved_live_children.clear();
+            let _ = self.conn.flush();
+        }
         reason
     }
 
@@ -4328,6 +4666,7 @@ pub struct RemoteSurface {
     pub(crate) alpha_modifier_surface: Option<HostAlphaModifierSurface>,
     pub(crate) desired_alpha_multiplier: Option<u32>,
     pub(crate) applied_alpha_multiplier: Option<u32>,
+    pub(crate) reconnecting_dimmed: bool,
     pub(crate) background_effect_surface: Option<HostBackgroundEffectSurface>,
     pub(crate) desired_blur_region: Option<Region>,
     pub(crate) applied_blur_region: Option<Region>,
@@ -4382,6 +4721,7 @@ impl RemoteSurface {
             alpha_modifier_surface: None,
             desired_alpha_multiplier: None,
             applied_alpha_multiplier: None,
+            reconnecting_dimmed: false,
             background_effect_surface: None,
             desired_blur_region: None,
             applied_blur_region: None,
@@ -4754,18 +5094,40 @@ impl RemoteSurface {
         self.current_content_type = content_type;
     }
 
-    pub(crate) fn set_alpha_multiplier(
+    pub(crate) fn prepare_for_reconnect_preserve(&mut self) {
+        self.decoding = false;
+        if let Some(buffer) = &mut self.buffer {
+            buffer.state = RemoteBufferState::Clean;
+        }
+        if let Some(spb) = &mut self.single_pixel_buffer {
+            spb.dirty = false;
+        }
+        self.frame_damage = FrameDamage::Empty;
+        self.pending_decoded_damage = None;
+        self.pending_buffer_delta = None;
+        self.frame_callback_completed = true;
+        self.pause_tracker = SurfacePauseTracker::default();
+        if let Some(Role::XdgToplevel(toplevel)) = &mut self.role {
+            toplevel.enter_reconnecting_state();
+        }
+    }
+
+    pub(crate) fn apply_effective_alpha_multiplier(
         &mut self,
-        alpha_multiplier: Option<u32>,
         manager: Option<&HostAlphaModifierManager>,
         qh: &QueueHandle<WprsClientState>,
     ) -> bool {
-        let desired = normalize_alpha_multiplier(alpha_multiplier);
-        self.desired_alpha_multiplier = desired;
+        let target = if self.reconnecting_dimmed {
+            Some(dimmed_reconnecting_alpha_multiplier(
+                self.desired_alpha_multiplier,
+            ))
+        } else {
+            self.desired_alpha_multiplier
+        };
         let Some(manager) = manager else {
             return false;
         };
-        match plan_alpha_modifier_update(self.applied_alpha_multiplier, desired) {
+        match plan_alpha_modifier_update(self.applied_alpha_multiplier, target) {
             AlphaModifierAction::Noop => false,
             AlphaModifierAction::SetMultiplier(factor) => {
                 let wl_surface = self.wl_surface().clone();
@@ -4782,6 +5144,26 @@ impl RemoteSurface {
                 true
             },
         }
+    }
+
+    pub(crate) fn set_alpha_multiplier(
+        &mut self,
+        alpha_multiplier: Option<u32>,
+        manager: Option<&HostAlphaModifierManager>,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> bool {
+        self.desired_alpha_multiplier = normalize_alpha_multiplier(alpha_multiplier);
+        self.apply_effective_alpha_multiplier(manager, qh)
+    }
+
+    pub(crate) fn set_reconnecting_dimmed(
+        &mut self,
+        dimmed: bool,
+        manager: Option<&HostAlphaModifierManager>,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> bool {
+        self.reconnecting_dimmed = dimmed;
+        self.apply_effective_alpha_multiplier(manager, qh)
     }
 
     pub(crate) fn clear_host_alpha_modifier(&mut self) {

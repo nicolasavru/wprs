@@ -453,7 +453,7 @@ impl Dispatch<ZwpPointerGestureSwipeV1, PointerGestureProxyData> for WprsClientS
         if !state.matches_live_swipe_gesture(&data.pointer_id, proxy) {
             return;
         }
-        let suppressed = state.is_session_locked() || state.is_input_stalled(BootTime::now());
+        let suppressed = state.is_input_suppressed(BootTime::now());
         let events = match event {
             zwp_pointer_gesture_swipe_v1::Event::Begin {
                 serial,
@@ -461,7 +461,11 @@ impl Dispatch<ZwpPointerGestureSwipeV1, PointerGestureProxyData> for WprsClientS
                 surface,
                 fingers,
             } => {
-                let target = state.object_bimap.get_by_right(&surface.id()).copied();
+                let target = state
+                    .object_bimap
+                    .get_by_right(&surface.id())
+                    .copied()
+                    .filter(|&(c, s)| !state.is_surface_detached(c, s));
                 state.input.pointer_gestures.on_begin(
                     PointerGestureKind::Swipe,
                     data.pointer_id.clone(),
@@ -507,7 +511,7 @@ impl Dispatch<ZwpPointerGesturePinchV1, PointerGestureProxyData> for WprsClientS
         if !state.matches_live_pinch_gesture(&data.pointer_id, proxy) {
             return;
         }
-        let suppressed = state.is_session_locked() || state.is_input_stalled(BootTime::now());
+        let suppressed = state.is_input_suppressed(BootTime::now());
         let events = match event {
             zwp_pointer_gesture_pinch_v1::Event::Begin {
                 serial,
@@ -515,7 +519,11 @@ impl Dispatch<ZwpPointerGesturePinchV1, PointerGestureProxyData> for WprsClientS
                 surface,
                 fingers,
             } => {
-                let target = state.object_bimap.get_by_right(&surface.id()).copied();
+                let target = state
+                    .object_bimap
+                    .get_by_right(&surface.id())
+                    .copied()
+                    .filter(|&(c, s)| !state.is_surface_detached(c, s));
                 state.input.pointer_gestures.on_begin(
                     PointerGestureKind::Pinch,
                     data.pointer_id.clone(),
@@ -572,7 +580,7 @@ impl Dispatch<ZwpPointerGestureHoldV1, PointerGestureProxyData> for WprsClientSt
         if !state.matches_live_hold_gesture(&data.pointer_id, proxy) {
             return;
         }
-        let suppressed = state.is_session_locked() || state.is_input_stalled(BootTime::now());
+        let suppressed = state.is_input_suppressed(BootTime::now());
         let events = match event {
             zwp_pointer_gesture_hold_v1::Event::Begin {
                 serial,
@@ -580,7 +588,11 @@ impl Dispatch<ZwpPointerGestureHoldV1, PointerGestureProxyData> for WprsClientSt
                 surface,
                 fingers,
             } => {
-                let target = state.object_bimap.get_by_right(&surface.id()).copied();
+                let target = state
+                    .object_bimap
+                    .get_by_right(&surface.id())
+                    .copied()
+                    .filter(|&(c, s)| !state.is_surface_detached(c, s));
                 state.input.pointer_gestures.on_begin(
                     PointerGestureKind::Hold,
                     data.pointer_id.clone(),
