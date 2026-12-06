@@ -2220,6 +2220,26 @@ pub fn normalize_alpha_multiplier(multiplier: Option<u32>) -> Option<u32> {
     multiplier.filter(|&factor| factor != u32::MAX)
 }
 
+/// Returns `true` when `region` contains at least one positive-area `Add`
+/// rectangle.
+#[inline]
+pub(crate) fn is_non_empty_blur_region(region: &Region) -> bool {
+    region
+        .rects()
+        .iter()
+        .any(|rect| rect.0 == RectangleKind::Add && rect.1.size.w > 0 && rect.1.size.h > 0)
+}
+
+/// Normalizes an `ext_background_effect_v1` blur region to canonical wire form.
+///
+/// Per `ext-background-effect-v1.xml`, the initial blur region is empty and a
+/// `NULL` `wl_region` removes the effect, so `None` and any `Region` without a
+/// positive-area `Add` rectangle collapse to `None`.
+#[inline]
+pub fn normalize_blur_region(region: Option<Region>) -> Option<Region> {
+    region.filter(is_non_empty_blur_region)
+}
+
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub struct SurfaceState {
     pub client: ClientId,
@@ -2244,6 +2264,9 @@ pub struct SurfaceState {
     /// Double-buffered `wp_alpha_modifier_v1` surface alpha factor (`factor /
     /// u32::MAX`), or `None` for the protocol default (`u32::MAX` / `1.0`).
     pub alpha_multiplier: Option<u32>,
+    /// Double-buffered `ext_background_effect_v1` surface-local blur region, or
+    /// `None` when no blur is applied.
+    pub blur_region: Option<Region>,
 
     // Interfaces
     pub xdg_surface_state: Option<xdg_shell::XdgSurfaceState>,
@@ -2269,6 +2292,7 @@ impl SurfaceState {
             viewport_state: None,
             content_type: ContentType::None,
             alpha_multiplier: None,
+            blur_region: None,
             xdg_surface_state: None,
         })
     }

@@ -538,6 +538,7 @@ fn test_alpha_multiplier_normalization_and_surface_state_wire_roundtrip() {
             viewport_state: None,
             content_type: ContentType::None,
             alpha_multiplier,
+            blur_region: None,
             xdg_surface_state: None,
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&state).unwrap();
@@ -548,6 +549,110 @@ fn test_alpha_multiplier_normalization_and_surface_state_wire_roundtrip() {
             decoded.clone_without_buffer().alpha_multiplier,
             alpha_multiplier
         );
+    }
+}
+
+#[test]
+fn test_blur_region_normalization_and_clone_without_buffer() {
+    assert_eq!(normalize_blur_region(None), None);
+    assert_eq!(normalize_blur_region(Some(Region::new())), None);
+    assert_eq!(
+        normalize_blur_region(Some(Region::from_rects(vec![(
+            RectangleKind::Subtract,
+            Rectangle::new(0, 0, 100, 100),
+        )]))),
+        None
+    );
+    assert_eq!(
+        normalize_blur_region(Some(Region::from_rects(vec![
+            (RectangleKind::Add, Rectangle::new(0, 0, 0, 10)),
+            (RectangleKind::Add, Rectangle::new(0, 0, 10, -5)),
+        ]))),
+        None
+    );
+
+    let single = Region::from_rects(vec![(RectangleKind::Add, Rectangle::new(4, 8, 120, 64))]);
+    let multi = Region::from_rects(vec![
+        (RectangleKind::Add, Rectangle::new(0, 0, 200, 150)),
+        (RectangleKind::Subtract, Rectangle::new(20, 20, 40, 30)),
+        (RectangleKind::Add, Rectangle::new(30, 30, 10, 10)),
+    ]);
+    assert_eq!(
+        normalize_blur_region(Some(single.clone())),
+        Some(single.clone())
+    );
+    assert_eq!(
+        normalize_blur_region(Some(multi.clone())),
+        Some(multi.clone())
+    );
+
+    for blur_region in [None, Some(single), Some(multi)] {
+        let state = SurfaceState {
+            client: ClientId(7),
+            id: WlSurfaceId(42),
+            buffer: None,
+            role: None,
+            buffer_delta: None,
+            buffer_scale: 1,
+            buffer_transform: None,
+            opaque_region: None,
+            input_region: None,
+            z_ordered_children: Vec::new(),
+            damage: None,
+            output_ids: Vec::new(),
+            viewport_state: None,
+            content_type: ContentType::None,
+            alpha_multiplier: None,
+            blur_region: blur_region.clone(),
+            xdg_surface_state: None,
+        };
+        assert_eq!(state.clone_without_buffer().blur_region, blur_region);
+        if blur_region.is_none() {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&state).unwrap();
+            let decoded = rkyv::from_bytes::<SurfaceState, rkyv::rancor::Error>(&bytes).unwrap();
+            assert_eq!(decoded, state);
+        }
+    }
+}
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedVec` (inside
+// `Region`) dereferences `RelPtr` outside `&self`'s Stacked Borrows tag; run
+// under Tree Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_blur_region_surface_state_rkyv_roundtrip() {
+    let single = Region::from_rects(vec![(RectangleKind::Add, Rectangle::new(4, 8, 120, 64))]);
+    let multi = Region::from_rects(vec![
+        (RectangleKind::Add, Rectangle::new(0, 0, 200, 150)),
+        (RectangleKind::Subtract, Rectangle::new(20, 20, 40, 30)),
+        (RectangleKind::Add, Rectangle::new(30, 30, 10, 10)),
+    ]);
+
+    for blur_region in [None, Some(single), Some(multi)] {
+        let state = SurfaceState {
+            client: ClientId(7),
+            id: WlSurfaceId(42),
+            buffer: None,
+            role: None,
+            buffer_delta: None,
+            buffer_scale: 1,
+            buffer_transform: None,
+            opaque_region: None,
+            input_region: None,
+            z_ordered_children: Vec::new(),
+            damage: None,
+            output_ids: Vec::new(),
+            viewport_state: None,
+            content_type: ContentType::None,
+            alpha_multiplier: None,
+            blur_region: blur_region.clone(),
+            xdg_surface_state: None,
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&state).unwrap();
+        let decoded = rkyv::from_bytes::<SurfaceState, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded, state);
+        assert_eq!(decoded.blur_region, blur_region);
+        assert_eq!(decoded.clone_without_buffer().blur_region, blur_region);
     }
 }
 

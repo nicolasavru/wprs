@@ -17,6 +17,7 @@
 mod activation;
 mod alpha_modifier;
 mod async_encode;
+mod background_effect;
 mod buffer_encode;
 mod fixes;
 mod idle_inhibit;
@@ -69,6 +70,9 @@ use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSub
 use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_touch;
+use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1;
+use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
+use smithay_client_toolkit::reexports::protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notification_v1;
 use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::ExtIdleNotificationV1;
 use smithay_client_toolkit::reexports::protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
@@ -388,6 +392,9 @@ pub(super) struct WireClientData {
     pub(super) system_bell: Option<XdgSystemBellV1>,
     pub(super) alpha_modifier_global: Option<(u32, u32)>,
     pub(super) alpha_modifier: Option<WpAlphaModifierV1>,
+    pub(super) background_effect_global: Option<(u32, u32)>,
+    pub(super) background_effect_manager: Option<ExtBackgroundEffectManagerV1>,
+    pub(super) background_effect_capabilities: Vec<u32>,
     pub(super) tablet_manager_global: Option<(u32, u32)>,
     pub(super) tablet_manager: Option<ZwpTabletManagerV2>,
     pub(super) tablet_proxies: Vec<ZwpTabletV2>,
@@ -617,6 +624,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                         qh,
                         (),
                     ));
+                },
+                "ext_background_effect_manager_v1" => {
+                    state.background_effect_global = Some((name, version));
+                    state.background_effect_manager =
+                        Some(registry.bind::<ExtBackgroundEffectManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
                 },
                 "zwp_tablet_manager_v2" => {
                     state.tablet_manager_global = Some((name, version));
@@ -1552,6 +1569,37 @@ impl Dispatch<WpAlphaModifierSurfaceV1, ()> for WireClientData {
         _state: &mut Self,
         _proxy: &WpAlphaModifierSurfaceV1,
         _event: <WpAlphaModifierSurfaceV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtBackgroundEffectManagerV1, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtBackgroundEffectManagerV1,
+        event: ext_background_effect_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let ext_background_effect_manager_v1::Event::Capabilities { flags } = event {
+            let bits = match flags {
+                WEnum::Value(value) => value.bits(),
+                WEnum::Unknown(raw) => raw,
+            };
+            state.background_effect_capabilities.push(bits);
+        }
+    }
+}
+
+impl Dispatch<ExtBackgroundEffectSurfaceV1, ()> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtBackgroundEffectSurfaceV1,
+        _event: <ExtBackgroundEffectSurfaceV1 as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,

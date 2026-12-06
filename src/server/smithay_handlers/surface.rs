@@ -25,6 +25,8 @@ use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
+use smithay::wayland::background_effect::BackgroundEffectSurfaceCachedState;
+use smithay::wayland::background_effect::ExtBackgroundEffectHandler;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
 use smithay::wayland::compositor::CompositorClientState;
@@ -72,6 +74,7 @@ use crate::serialization::wayland::Transform;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::fractional_scale_to_f64;
 use crate::serialization::wayland::normalize_alpha_multiplier;
+use crate::serialization::wayland::normalize_blur_region;
 use crate::server::FrameBackpressure;
 use crate::server::InFlightEncode;
 use crate::server::LockedSurfaceState;
@@ -889,6 +892,25 @@ pub fn set_alpha_multiplier(surface_data: &SurfaceData, surface_state: &mut Surf
     };
 }
 
+pub fn set_blur_region(surface_data: &SurfaceData, surface_state: &mut SurfaceState) {
+    surface_state.blur_region = if surface_data
+        .cached_state
+        .has::<BackgroundEffectSurfaceCachedState>()
+    {
+        normalize_blur_region(
+            surface_data
+                .cached_state
+                .get::<BackgroundEffectSurfaceCachedState>()
+                .current()
+                .blur_region
+                .as_ref()
+                .map(Into::into),
+        )
+    } else {
+        None
+    };
+}
+
 enum SinglePixelCommitOutcome {
     Send(BufferAssignment),
     Deferred,
@@ -1030,6 +1052,7 @@ pub fn commit_impl(
     set_viewport_state(viewport_state, &mut tracked.state);
     set_content_type(surface_data, &mut tracked.state);
     set_alpha_multiplier(surface_data, &mut tracked.state);
+    set_blur_region(surface_data, &mut tracked.state);
     set_xdg_surface_attributes(surface_data, &mut tracked.state);
 
     match &mut tracked.state.role {
@@ -1505,6 +1528,8 @@ impl CompositorHandler for WprsServerState {
         commit(surface, self).log_and_ignore(loc!());
     }
 }
+
+impl ExtBackgroundEffectHandler for WprsServerState {}
 
 impl FractionalScaleHandler for WprsServerState {
     #[instrument(skip_all, level = "debug")]

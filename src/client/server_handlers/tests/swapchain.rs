@@ -408,6 +408,7 @@ fn test_wprsc_scroll_blit_end_to_end_swapchain_damage_and_resync() {
             viewport_state: None,
             content_type: wayland::ContentType::None,
             alpha_multiplier: None,
+            blur_region: None,
             xdg_surface_state: None,
         };
         h.client
@@ -691,6 +692,7 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
                 viewport_state: None,
                 content_type: wayland::ContentType::None,
                 alpha_multiplier: None,
+                blur_region: None,
                 xdg_surface_state: None,
             };
             h.client
@@ -1137,6 +1139,7 @@ fn test_wprsc_cropped_subtile_scroll_scrollbar_and_odd_edits_swapchain() {
             viewport_state: None,
             content_type: wayland::ContentType::None,
             alpha_multiplier: None,
+            blur_region: None,
             xdg_surface_state: None,
         };
         h.client
@@ -1424,6 +1427,7 @@ fn test_wprsc_tight_decoded_damage_full_app_damage_scroll_dedup_and_coalescing()
             viewport_state: None,
             content_type: wayland::ContentType::None,
             alpha_multiplier: None,
+            blur_region: None,
             xdg_surface_state: None,
         };
         h.client

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -367,6 +368,55 @@ fn commit_sync_children_impl(
         commit_sync_children_impl(child.id, surfaces, is_sync).location(loc!())?;
     }
     Ok(())
+}
+
+/// Computes a deterministic bottom-up `wl_surface.commit()` order for surfaces
+/// whose double-buffered extension state was freshly materialized (e.g., on
+/// dynamic global advertisement or capability activation).
+///
+/// `sync_parent_of(id)` returns `Some(parent)` only when `id` is a synchronized
+/// subsurface whose pending state requires `parent` to commit before taking
+/// effect. Every synchronized child precedes its ancestors so one pass flushes
+/// arbitrary synchronized subsurface chains without duplicate commits.
+pub(crate) fn collect_sync_subsurface_commit_order<F>(
+    updated: &[WlSurfaceId],
+    max_depth: usize,
+    sync_parent_of: F,
+) -> Vec<WlSurfaceId>
+where
+    F: Fn(WlSurfaceId) -> Option<WlSurfaceId>,
+{
+    let mut to_commit = HashSet::new();
+    for &id in updated {
+        let mut cur = id;
+        for _ in 0..=max_depth {
+            if !to_commit.insert(cur) {
+                break;
+            }
+            let Some(parent) = sync_parent_of(cur) else {
+                break;
+            };
+            cur = parent;
+        }
+    }
+
+    let mut ordered: Vec<(usize, WlSurfaceId)> = to_commit
+        .into_iter()
+        .map(|id| {
+            let mut depth = 0usize;
+            let mut cur = id;
+            while depth < max_depth {
+                let Some(parent) = sync_parent_of(cur) else {
+                    break;
+                };
+                depth += 1;
+                cur = parent;
+            }
+            (depth, id)
+        })
+        .collect();
+    ordered.sort_by_key(|&(depth, id)| (Reverse(depth), id.0));
+    ordered.into_iter().map(|(_, id)| id).collect()
 }
 
 pub(crate) fn commit_sync_children(

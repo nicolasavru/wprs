@@ -33,6 +33,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::wayland_protocols::ext::background_effect::v1::server::ext_background_effect_manager_v1 as server_be_mgr;
+use smithay::reexports::wayland_protocols::ext::background_effect::v1::server::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1 as ServerBackgroundEffectManager;
+use smithay::reexports::wayland_protocols::ext::background_effect::v1::server::ext_background_effect_surface_v1 as server_be_surface;
+use smithay::reexports::wayland_protocols::ext::background_effect::v1::server::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1 as ServerBackgroundEffectSurface;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1 as server_ext_dc_device;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1::ExtDataControlDeviceV1 as ServerExtDcDevice;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1 as server_ext_dc_mgr;
@@ -496,6 +500,22 @@ enum HostXdgDialogLifecycleReq {
     FixesDestroyRegistry,
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum HostBackgroundEffectLifecycleReq {
+    ManagerBind,
+    GetBackgroundEffect(u32),
+    SetBlurRegion {
+        surface_id: u32,
+        region: Option<wayland::Region>,
+    },
+    RegionDestroy,
+    SurfaceDestroy(u32),
+    ManagerDestroy,
+    WlSurfaceCommit(u32),
+    WlSurfaceDestroy(u32),
+    FixesDestroyRegistry,
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostTouchLifecycleReq {
     Create,
@@ -647,6 +667,10 @@ struct MockHostState {
     am_global: Option<ServerGlobalId>,
     am_proxies: Vec<(u32, ServerAlphaModifierSurface)>,
     am_lifecycle: Vec<HostAlphaModifierLifecycleReq>,
+    be_global: Option<ServerGlobalId>,
+    be_managers: Vec<ServerBackgroundEffectManager>,
+    be_proxies: Vec<(u32, ServerBackgroundEffectSurface)>,
+    be_lifecycle: Vec<HostBackgroundEffectLifecycleReq>,
     toplevel_tag_global: Option<ServerGlobalId>,
     toplevel_tag_reqs: Vec<HostToplevelTagReq>,
     xdg_dialog_global: Option<ServerGlobalId>,
@@ -1147,6 +1171,11 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                     .am_lifecycle
                     .push(HostAlphaModifierLifecycleReq::WlSurfaceCommit(surface_id));
                 state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::WlSurfaceCommit(
+                        surface_id,
+                    ));
+                state
                     .toplevel_tag_reqs
                     .push(HostToplevelTagReq::WlSurfaceCommit(surface_id));
                 state
@@ -1189,6 +1218,11 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .am_lifecycle
                     .push(HostAlphaModifierLifecycleReq::WlSurfaceDestroy(surface_id));
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::WlSurfaceDestroy(
+                        surface_id,
+                    ));
                 state
                     .fixes_lifecycle
                     .push(HostFixesLifecycleReq::WlSurfaceDestroy(surface_id));
@@ -1300,6 +1334,9 @@ impl ServerDispatch<ServerWlRegion, MockRegionRects> for MockHostState {
             },
             server_region::Request::Destroy => {
                 state.regions_destroyed += 1;
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::RegionDestroy);
             },
             _ => {},
         }
@@ -2475,6 +2512,9 @@ impl ServerDispatch<ServerWlFixes, ()> for MockHostState {
                 state
                     .xdg_dialog_lifecycle
                     .push(HostXdgDialogLifecycleReq::FixesDestroyRegistry);
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::FixesDestroyRegistry);
                 dh.backend_handle()
                     .destroy_object::<Self>(&registry.id())
                     .expect("MockHostState destroy_object(registry) must succeed.");
@@ -2636,6 +2676,108 @@ impl ServerDispatch<ServerXdgDialog, u32> for MockHostState {
                 state
                     .xdg_dialog_lifecycle
                     .push(HostXdgDialogLifecycleReq::DialogDestroy(surface_id));
+            },
+            _ => {},
+        }
+    }
+}
+
+impl GlobalDispatch<ServerBackgroundEffectManager, u32> for MockHostState {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &ServerClient,
+        resource: New<ServerBackgroundEffectManager>,
+        &initial_caps: &u32,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        mgr.capabilities(server_be_mgr::Capability::from_bits_retain(initial_caps));
+        state.be_managers.push(mgr);
+        state
+            .be_lifecycle
+            .push(HostBackgroundEffectLifecycleReq::ManagerBind);
+    }
+}
+
+impl ServerDispatch<ServerBackgroundEffectManager, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerBackgroundEffectManager,
+        request: server_be_mgr::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            server_be_mgr::Request::GetBackgroundEffect { id, surface } => {
+                let surface_id = surface.id().protocol_id();
+                if state
+                    .be_proxies
+                    .iter()
+                    .any(|(s, p)| *s == surface_id && p.is_alive())
+                {
+                    resource.post_error(
+                        server_be_mgr::Error::BackgroundEffectExists,
+                        "wl_surface already has an ext_background_effect_surface_v1",
+                    );
+                    data_init.init(id, (surface_id, surface.downgrade()));
+                    return;
+                }
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::GetBackgroundEffect(
+                        surface_id,
+                    ));
+                let proxy = data_init.init(id, (surface_id, surface.downgrade()));
+                state.be_proxies.push((surface_id, proxy));
+            },
+            server_be_mgr::Request::Destroy => {
+                state.be_managers.retain(|mgr| mgr != resource);
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::ManagerDestroy);
+            },
+            _ => {},
+        }
+    }
+}
+
+impl ServerDispatch<ServerBackgroundEffectSurface, (u32, ServerWeak<ServerWlSurface>)>
+    for MockHostState
+{
+    fn request(
+        state: &mut Self,
+        _client: &ServerClient,
+        resource: &ServerBackgroundEffectSurface,
+        request: server_be_surface::Request,
+        (surface_id, weak_surface): &(u32, ServerWeak<ServerWlSurface>),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        let surface_id = *surface_id;
+        match request {
+            server_be_surface::Request::SetBlurRegion { region } => {
+                if weak_surface.upgrade().is_err() {
+                    resource.post_error(
+                        server_be_surface::Error::SurfaceDestroyed,
+                        "wl_surface was destroyed before set_blur_region",
+                    );
+                    return;
+                }
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::SetBlurRegion {
+                        surface_id,
+                        region: snapshot_mock_region(region),
+                    });
+            },
+            server_be_surface::Request::Destroy => {
+                state
+                    .be_lifecycle
+                    .push(HostBackgroundEffectLifecycleReq::SurfaceDestroy(surface_id));
+                state.be_proxies.retain(|(_, p)| p != resource);
             },
             _ => {},
         }
@@ -3523,6 +3665,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             None,
@@ -3551,6 +3694,7 @@ impl ClientDndHarness {
         advertise_pointer_warp: bool,
         advertise_fixes: bool,
         advertise_alpha_modifier: bool,
+        background_effect_caps: Option<u32>,
         advertise_toplevel_tag: bool,
         advertise_xdg_dialog: bool,
         tablet_version: Option<u32>,
@@ -3599,6 +3743,9 @@ impl ClientDndHarness {
             advertise_fixes.then(|| dh.create_global::<MockHostState, ServerWlFixes, _>(1, ()));
         let am_global = advertise_alpha_modifier
             .then(|| dh.create_global::<MockHostState, ServerAlphaModifierManager, _>(1, ()));
+        let be_global = background_effect_caps.map(|caps| {
+            dh.create_global::<MockHostState, ServerBackgroundEffectManager, _>(1, caps)
+        });
         let toplevel_tag_global = advertise_toplevel_tag
             .then(|| dh.create_global::<MockHostState, ServerToplevelTagManager, _>(1, ()));
         let xdg_dialog_global = advertise_xdg_dialog
@@ -3645,6 +3792,7 @@ impl ClientDndHarness {
             pw_global,
             fixes_global,
             am_global,
+            be_global,
             toplevel_tag_global,
             xdg_dialog_global,
             tablet_global,
@@ -3743,6 +3891,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             None,
@@ -3771,6 +3920,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             None,
@@ -3799,6 +3949,39 @@ impl ClientDndHarness {
             false,
             false,
             advertise_alpha_modifier,
+            None,
+            false,
+            false,
+            None,
+            7,
+            false,
+        )
+        .0
+    }
+
+    fn new_with_background_effect(
+        background_effect_caps: Option<u32>,
+        advertise_fixes: bool,
+    ) -> Self {
+        Self::new_with_config_and_seat(
+            5,
+            HostDataControlMode::None,
+            Some(2),
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            advertise_fixes,
+            false,
+            background_effect_caps,
             false,
             false,
             None,
@@ -3827,6 +4010,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             advertise_toplevel_tag,
             false,
             None,
@@ -3855,6 +4039,7 @@ impl ClientDndHarness {
             false,
             advertise_fixes,
             false,
+            None,
             false,
             advertise_xdg_dialog,
             None,
@@ -3883,6 +4068,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             None,
@@ -3911,6 +4097,7 @@ impl ClientDndHarness {
             false,
             false,
             false,
+            None,
             false,
             false,
             tablet_version,
@@ -3939,6 +4126,7 @@ impl ClientDndHarness {
             advertise_pointer_warp,
             false,
             false,
+            None,
             false,
             false,
             None,
@@ -3967,6 +4155,7 @@ impl ClientDndHarness {
             advertise_pointer_warp,
             advertise_fixes,
             false,
+            None,
             false,
             false,
             None,
@@ -4322,6 +4511,36 @@ impl ClientDndHarness {
 
     fn remove_xdg_dialog_global(&mut self) {
         if let Some(global) = self.host.xdg_dialog_global.take() {
+            self.display.handle().remove_global::<MockHostState>(global);
+            self.sync();
+            self.sync();
+        }
+    }
+
+    fn publish_background_effect_global(&mut self, initial_caps: u32) {
+        let global = self
+            .display
+            .handle()
+            .create_global::<MockHostState, ServerBackgroundEffectManager, _>(1, initial_caps);
+        self.host.be_global = Some(global);
+        self.sync();
+        self.sync();
+        self.sync();
+    }
+
+    fn send_background_effect_capabilities(&mut self, raw_bits: u32) {
+        let caps = server_be_mgr::Capability::from_bits_retain(raw_bits);
+        for mgr in &self.host.be_managers {
+            if mgr.is_alive() {
+                mgr.capabilities(caps);
+            }
+        }
+        self.sync();
+        self.sync();
+    }
+
+    fn remove_background_effect_global(&mut self) {
+        if let Some(global) = self.host.be_global.take() {
             self.display.handle().remove_global::<MockHostState>(global);
             self.sync();
             self.sync();
@@ -4685,6 +4904,7 @@ fn make_client_surface_state(
         viewport_state: None,
         content_type: wayland::ContentType::None,
         alpha_multiplier: None,
+        blur_region: None,
         xdg_surface_state: None,
     }
 }

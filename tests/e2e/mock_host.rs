@@ -174,6 +174,10 @@ use smithay::utils::Size;
 use smithay::utils::Transform;
 use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
+use smithay::wayland::background_effect::BackgroundEffectState;
+use smithay::wayland::background_effect::BackgroundEffectSurfaceCachedState;
+use smithay::wayland::background_effect::Capability as BackgroundEffectCapability;
+use smithay::wayland::background_effect::ExtBackgroundEffectHandler;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::BufferAssignment;
@@ -302,6 +306,8 @@ pub struct HostSurfaceRecord {
     pub has_content_type_state: bool,
     pub alpha_multiplier: Option<u32>,
     pub has_alpha_modifier_state: bool,
+    pub blur_region: Option<Region>,
+    pub has_background_effect_state: bool,
     pub has_fractional_scale: bool,
     pub toplevel_icon: Option<ToplevelIcon>,
     pub toplevel_tag: Option<String>,
@@ -679,6 +685,8 @@ pub struct MockHostState {
     _viewporter_state: ViewporterState,
     _content_type_state: Option<ContentTypeState>,
     alpha_modifier_state: Option<AlphaModifierState>,
+    background_effect_state: Option<BackgroundEffectState>,
+    background_effect_capabilities: BackgroundEffectCapability,
     _cursor_shape_manager_state: Option<CursorShapeManagerState>,
     _fractional_scale_manager_state: Option<FractionalScaleManagerState>,
     _single_pixel_buffer_state: Option<SinglePixelBufferState>,
@@ -904,6 +912,20 @@ impl MockHostState {
                         .get::<AlphaModifierSurfaceCachedState>()
                         .current()
                         .multiplier();
+                }
+
+                if surface_data
+                    .cached_state
+                    .has::<BackgroundEffectSurfaceCachedState>()
+                {
+                    record.has_background_effect_state = true;
+                    record.blur_region = surface_data
+                        .cached_state
+                        .get::<BackgroundEffectSurfaceCachedState>()
+                        .current()
+                        .blur_region
+                        .as_ref()
+                        .map(Region::from);
                 }
 
                 let mut attrs_guard = surface_data.cached_state.get::<SurfaceAttributes>();
@@ -3165,6 +3187,12 @@ impl Dispatch<ZwpTabletPadDialV2, ()> for MockHostState {
     }
 }
 
+impl ExtBackgroundEffectHandler for MockHostState {
+    fn capabilities(&self) -> BackgroundEffectCapability {
+        self.background_effect_capabilities
+    }
+}
+
 smithay::delegate_dispatch2!(MockHostState);
 
 /// Minimal Smithay mock host compositor driving the host end of `wprsc`.
@@ -3454,6 +3482,24 @@ impl MockHost {
         host
     }
 
+    pub fn with_background_effect(advertise_background_effect: bool) -> Self {
+        let mut host = Self::new();
+        if !advertise_background_effect
+            && let Some(be_state) = host.state.background_effect_state.take()
+        {
+            host.display
+                .handle()
+                .remove_global::<MockHostState>(be_state.global());
+        }
+        host
+    }
+
+    pub fn with_background_effect_capabilities(capabilities: BackgroundEffectCapability) -> Self {
+        let mut host = Self::new();
+        host.state.background_effect_capabilities = capabilities;
+        host
+    }
+
     pub fn with_toplevel_tag(advertise_toplevel_tag: bool) -> Self {
         let mut host = Self::new();
         if !advertise_toplevel_tag && let Some(global) = host.state.toplevel_tag_global.take() {
@@ -3626,6 +3672,8 @@ impl MockHost {
             _content_type_state: advertise_content_type
                 .then(|| ContentTypeState::new::<MockHostState>(&dh)),
             alpha_modifier_state: Some(AlphaModifierState::new::<MockHostState>(&dh)),
+            background_effect_state: Some(BackgroundEffectState::new::<MockHostState>(&dh)),
+            background_effect_capabilities: BackgroundEffectCapability::Blur,
             _cursor_shape_manager_state: advertise_cursor_shape
                 .then(|| CursorShapeManagerState::new::<MockHostState>(&dh)),
             _fractional_scale_manager_state: advertise_fractional_scale
@@ -4994,6 +5042,22 @@ impl MockHost {
             .surfaces
             .get(&id)
             .is_some_and(|record| record.has_alpha_modifier_state)
+    }
+
+    pub fn toplevel_blur_region(&self, idx: usize) -> Option<Region> {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .and_then(|record| record.blur_region.clone())
+    }
+
+    pub fn toplevel_has_background_effect_state(&self, idx: usize) -> bool {
+        let id = self.state.toplevels[idx].wl_surface().id();
+        self.state
+            .surfaces
+            .get(&id)
+            .is_some_and(|record| record.has_background_effect_state)
     }
 
     pub fn toplevel_tag(&self, idx: usize) -> Option<String> {
