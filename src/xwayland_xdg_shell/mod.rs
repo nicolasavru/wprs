@@ -492,12 +492,13 @@ impl WprsState {
         dh: DisplayHandle,
         event_loop_handle: LoopHandle<'static, Self>,
         decoration_behavior: DecorationBehavior,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             dh: dh.clone(),
             event_loop_handle: event_loop_handle.clone(),
             registration_tokens: Vec::new(),
-            compositor_state: WprsCompositorState::new_for_test(dh, decoration_behavior),
+            compositor_state: WprsCompositorState::new_for_test(dh, decoration_behavior)
+                .location(loc!())?,
             pipe_pump: PipePump::new(event_loop_handle),
             surface_bimap: BiMap::new(),
             keyboard_shortcuts_inhibit_bridge: XWaylandKeyboardGrabBridge::new(),
@@ -507,7 +508,7 @@ impl WprsState {
             stale_cached_output_ids: HashSet::new(),
             systemd_notifier: SystemdNotifier::default(),
             notified_ready: false,
-        }
+        })
     }
 
     #[cfg(all(test, not(miri)))]
@@ -519,7 +520,8 @@ impl WprsState {
         event_loop_handle: LoopHandle<'static, Self>,
         decoration_behavior: DecorationBehavior,
     ) -> Result<Self> {
-        let mut state = Self::new_detached_for_test(dh, event_loop_handle, decoration_behavior);
+        let mut state = Self::new_detached_for_test(dh, event_loop_handle, decoration_behavior)
+            .location(loc!())?;
         state
             .attach_outer_session_without_source(globals, qh, conn, 1)
             .location(loc!())?;
@@ -533,7 +535,7 @@ impl WprsState {
         event_loop_handle: LoopHandle<'static, Self>,
         decoration_behavior: DecorationBehavior,
         xwayland_options: XwaylandOptions<K, V, I>,
-    ) -> Self
+    ) -> Result<Self>
     where
         I: IntoIterator<Item = (K, V)>,
         K: AsRef<OsStr>,
@@ -546,8 +548,9 @@ impl WprsState {
             decoration_behavior,
             xwayland_options,
             &mut registration_tokens,
-        );
-        Self {
+        )
+        .location(loc!())?;
+        Ok(Self {
             dh,
             event_loop_handle: event_loop_handle.clone(),
             registration_tokens,
@@ -561,7 +564,7 @@ impl WprsState {
             stale_cached_output_ids: HashSet::new(),
             systemd_notifier: SystemdNotifier::default(),
             notified_ready: false,
-        }
+        })
     }
 
     pub fn new<K, V, I>(
@@ -579,7 +582,8 @@ impl WprsState {
         V: AsRef<OsStr>,
     {
         let mut state =
-            Self::new_detached(dh, event_loop_handle, decoration_behavior, xwayland_options);
+            Self::new_detached(dh, event_loop_handle, decoration_behavior, xwayland_options)
+                .location(loc!())?;
         state
             .attach_outer_session_without_source(globals, qh, conn, 1)
             .location(loc!())?;

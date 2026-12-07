@@ -139,7 +139,7 @@ impl WprsdNode {
         let display: Display<WprsServerState> =
             Display::new().expect("Failed to create wprsd Wayland Display.");
 
-        let mut state = WprsServerState::new(
+        let state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
             serializer,
@@ -147,12 +147,8 @@ impl WprsdNode {
             Duration::from_millis(16),
             false,
             state_dir,
-        );
-        state
-            .seat
-            .add_keyboard(Default::default(), 200, 200)
-            .expect("Failed to add keyboard to wprsd seat.");
-        state.seat.add_pointer();
+        )
+        .expect("Failed to create WprsServerState.");
 
         event_loop
             .handle()

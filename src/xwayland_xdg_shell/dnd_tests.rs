@@ -1274,7 +1274,7 @@ mod wire {
 
             let inner_display: Display<WprsState> = Display::new().unwrap();
             let event_loop: EventLoop<WprsState> = EventLoop::try_new().unwrap();
-            let mut state = WprsState::new_for_test(
+            let state = WprsState::new_for_test(
                 inner_display.handle(),
                 globals,
                 outer_queue.handle(),
@@ -1283,7 +1283,6 @@ mod wire {
                 DecorationBehavior::Auto,
             )
             .unwrap();
-            state.compositor_state.seat.add_pointer();
 
             let mut h = Self {
                 outer_display,

@@ -384,6 +384,9 @@ impl XdgShellHandler for WprsServerState {
     #[instrument(skip(self), level = "debug")]
     fn new_toplevel(&mut self, toplevel: ToplevelSurface) {
         log_and_return!(self.insert_surface(toplevel.wl_surface()));
+        self.toplevel_surfaces
+            .entry(toplevel.wl_surface().id())
+            .or_insert_with(|| toplevel.clone());
         let surface_id = WlSurfaceId::new(toplevel.wl_surface());
         if let Some(session) = self.session.as_mut() {
             session.clear_surface_committed(surface_id);
@@ -411,6 +414,23 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
+        let surface_obj_id = toplevel.wl_surface().id();
+        if self
+            .toplevel_surfaces
+            .get(&surface_obj_id)
+            .is_some_and(|existing| existing.xdg_toplevel() == toplevel.xdg_toplevel())
+        {
+            self.toplevel_surfaces.remove(&surface_obj_id);
+            if let Some(remaining) = self
+                .xdg_shell_state
+                .toplevel_surfaces()
+                .iter()
+                .find(|t| t.wl_surface().id() == surface_obj_id)
+                .cloned()
+            {
+                self.toplevel_surfaces.insert(surface_obj_id, remaining);
+            }
+        }
         let surface_id = WlSurfaceId::new(toplevel.wl_surface());
         let client_still_alive = toplevel.wl_surface().client().is_some();
         self.on_xdg_foreign_surface_destroyed(surface_id);
@@ -450,6 +470,9 @@ impl XdgShellHandler for WprsServerState {
     #[instrument(skip(self))]
     fn new_popup(&mut self, popup: PopupSurface, positioner: PositionerState) {
         log_and_return!(self.insert_surface(popup.wl_surface()));
+        self.popup_surfaces
+            .entry(popup.wl_surface().id())
+            .or_insert_with(|| popup.clone());
         let surface_id = WlSurfaceId::new(popup.wl_surface());
         if let Some(session) = self.session.as_mut() {
             session.clear_surface_committed(surface_id);
@@ -473,6 +496,23 @@ impl XdgShellHandler for WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn popup_destroyed(&mut self, popup: PopupSurface) {
+        let surface_obj_id = popup.wl_surface().id();
+        if self
+            .popup_surfaces
+            .get(&surface_obj_id)
+            .is_some_and(|existing| existing.xdg_popup() == popup.xdg_popup())
+        {
+            self.popup_surfaces.remove(&surface_obj_id);
+            if let Some(remaining) = self
+                .xdg_shell_state
+                .popup_surfaces()
+                .iter()
+                .find(|p| p.wl_surface().id() == surface_obj_id)
+                .cloned()
+            {
+                self.popup_surfaces.insert(surface_obj_id, remaining);
+            }
+        }
         // If client() returns None, the surface was already destroyed and an
         // appropriate message would have been sent to the client, so we don't
         // need to worry about destroying the popup.

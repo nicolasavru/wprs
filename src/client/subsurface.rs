@@ -424,7 +424,6 @@ pub(crate) fn commit_sync_children(
     surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
 ) -> Result<()> {
     let Some(surface) = surfaces.get(&surface_id) else {
-        // TODO: should this be an error?
         return Ok(());
     };
 

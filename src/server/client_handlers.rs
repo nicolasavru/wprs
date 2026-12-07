@@ -2133,21 +2133,8 @@ impl WprsServerState {
 
     #[instrument(skip_all, level = "debug")]
     fn handle_toplevel_configure(&mut self, configure: &ToplevelConfigure) -> Result<()> {
-        let surface = self
-            .xdg_shell_state
-            .toplevel_surfaces()
-            .iter()
-            .find(|surface| {
-                let surface_id = WlSurfaceId::new(surface.wl_surface());
-                debug!(
-                    "inspecting surface {surface_id:?}, looking for surface {:?}",
-                    configure.surface_id
-                );
-                surface_id == configure.surface_id
-            })
-            .cloned();
-        if let Some(surface) = surface {
-            let surface_id = WlSurfaceId::new(surface.wl_surface());
+        if let Some(surface) = self.find_toplevel_surface(configure.surface_id) {
+            let surface_id = configure.surface_id;
             debug!("matched surface {surface_id:?}");
             let size = Some(
                 (
@@ -2197,12 +2184,7 @@ impl WprsServerState {
                 self.handle_toplevel_configure(configure).location(loc!())?;
             },
             ToplevelEvent::Close(close) => {
-                let surfaces = self.xdg_shell_state.toplevel_surfaces();
-                if let Some(surface) = surfaces.iter().find(|surface| {
-                    let surface_id = WlSurfaceId::new(surface.wl_surface());
-
-                    surface_id == close.surface_id
-                }) {
+                if let Some(surface) = self.find_toplevel_surface(close.surface_id) {
                     surface.send_close();
                 }
             },
@@ -2212,36 +2194,24 @@ impl WprsServerState {
 
     #[instrument(skip_all, level = "debug")]
     fn handle_popup_configure(&self, configure: &PopupConfigure) -> Result<()> {
-        let surfaces = self.xdg_shell_state.popup_surfaces();
-        surfaces
-            .iter()
-            .find(|surface| {
-                let surface_id = WlSurfaceId::new(surface.wl_surface());
-                debug!(
-                    "inspecting surface {surface_id:?}, looking for surface {:?}",
-                    configure.surface_id
-                );
-                surface_id == configure.surface_id
-            })
-            .map(|surface| {
-                let surface_id = WlSurfaceId::new(surface.wl_surface());
-                debug!("matched surface {surface_id:?}");
-                surface.with_pending_state(|state| {
-                    state.geometry = Rectangle::new(
-                        configure.position.into(),
-                        (configure.width, configure.height).into(),
-                    );
-                });
-                match configure.kind {
-                    PopupConfigureKind::Reposition { token } => {
-                        surface.send_repositioned(token);
-                    },
-                    PopupConfigureKind::Initial | PopupConfigureKind::Reactive => {
-                        surface.send_configure().log_and_ignore(loc!());
-                    },
-                }
-            })
+        let surface = self
+            .find_popup_surface(configure.surface_id)
             .location(loc!())?;
+        debug!("matched popup surface {:?}", configure.surface_id);
+        surface.with_pending_state(|state| {
+            state.geometry = Rectangle::new(
+                configure.position.into(),
+                (configure.width, configure.height).into(),
+            );
+        });
+        match configure.kind {
+            PopupConfigureKind::Reposition { token } => {
+                surface.send_repositioned(token);
+            },
+            PopupConfigureKind::Initial | PopupConfigureKind::Reactive => {
+                surface.send_configure().log_and_ignore(loc!());
+            },
+        }
 
         Ok(())
     }
@@ -2253,12 +2223,7 @@ impl WprsServerState {
                 self.handle_popup_configure(configure).location(loc!())?;
             },
             PopupEvent::Done(surface_id) => {
-                if let Some(surface) = self
-                    .xdg_shell_state
-                    .popup_surfaces()
-                    .iter()
-                    .find(|surface| WlSurfaceId::new(surface.wl_surface()) == *surface_id)
-                {
+                if let Some(surface) = self.find_popup_surface(*surface_id) {
                     surface.send_popup_done();
                 }
             },
@@ -2502,25 +2467,18 @@ impl WprsServerState {
                 local_shm: local_shm_active,
             })));
 
-        let toplevel_surfaces: Vec<WlSurface> = self
-            .xdg_shell_state
-            .toplevel_surfaces()
-            .iter()
-            .map(|s| s.wl_surface().clone())
-            .collect();
-        let toplevel_nodes: Vec<(WlSurfaceId, Option<WlSurfaceId>)> = self
-            .xdg_shell_state
-            .toplevel_surfaces()
-            .iter()
-            .map(|toplevel| {
-                let id = WlSurfaceId::new(toplevel.wl_surface());
-                let parent_id = toplevel
-                    .parent()
-                    .filter(Resource::is_alive)
-                    .map(|parent| WlSurfaceId::new(&parent));
-                (id, parent_id)
-            })
-            .collect();
+        let mut toplevel_surfaces = Vec::new();
+        let mut toplevel_nodes = Vec::new();
+        for toplevel in self.xdg_shell_state.toplevel_surfaces() {
+            let wl_surface = toplevel.wl_surface();
+            toplevel_surfaces.push(wl_surface.clone());
+            let id = WlSurfaceId::new(wl_surface);
+            let parent_id = toplevel
+                .parent()
+                .filter(Resource::is_alive)
+                .map(|parent| WlSurfaceId::new(&parent));
+            toplevel_nodes.push((id, parent_id));
+        }
         let toplevel_order = order_toplevels_parents_first(&toplevel_nodes);
         let popup_surfaces: Vec<WlSurface> = self
             .xdg_shell_state

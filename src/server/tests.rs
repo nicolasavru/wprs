@@ -488,7 +488,8 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
         Duration::from_millis(16),
         false,
         None,
-    );
+    )
+    .unwrap();
 
     let t0 = Instant::now();
     // With no active `ClientSession`, dormant sweep is a no-op.
@@ -738,7 +739,8 @@ fn test_server_emits_systemd_status_on_connect_disconnect_and_stall() {
         Duration::from_millis(16),
         false,
         None,
-    );
+    )
+    .unwrap();
     let notifier = SystemdNotifier::try_new(notify_path.as_os_str(), None).unwrap();
     state.set_systemd_notifier(notifier);
 

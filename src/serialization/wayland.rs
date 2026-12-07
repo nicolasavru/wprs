@@ -218,9 +218,10 @@ impl From<BufferFormat> for SctkBufferFormat {
     }
 }
 
-impl BufferMetadata {
-    // TODO: replace with impl From
-    pub fn from_buffer_data(spec: &SmithayBufferData) -> Result<Self> {
+impl TryFrom<&SmithayBufferData> for BufferMetadata {
+    type Error = Error;
+
+    fn try_from(spec: &SmithayBufferData) -> Result<Self> {
         let metadata = Self {
             width: spec.width,
             height: spec.height,
@@ -230,7 +231,9 @@ impl BufferMetadata {
         metadata.validate().location(loc!())?;
         Ok(metadata)
     }
+}
 
+impl BufferMetadata {
     /// Validates positive dimensions, 4-byte-aligned stride `>= width * 4`, and
     /// a single buffer's signed 32-bit `wl_shm` byte size (leaving 63 bytes of
     /// headroom so rounding that single buffer up to 64-byte slot alignment fits
@@ -2307,8 +2310,6 @@ impl SurfaceState {
             buffer_transform: None,
             opaque_region: None,
             input_region: None,
-            // TODO: insert own id into z_ordered_children after figuring out
-            // client isolation.
             z_ordered_children: Vec::new(),
             damage: None,
             output_ids: Vec::new(),
@@ -2321,7 +2322,7 @@ impl SurfaceState {
     }
 
     pub fn set_buffer(&mut self, metadata: &SmithayBufferData) -> Result<BufferMetadata> {
-        let metadata = BufferMetadata::from_buffer_data(metadata).location(loc!())?;
+        let metadata = BufferMetadata::try_from(metadata).location(loc!())?;
         self.buffer = Some(BufferAssignment::New(metadata));
         Ok(metadata)
     }

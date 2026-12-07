@@ -17907,13 +17907,8 @@ fn e2e_xwayland_xdg_shell_survives_wprsd_restart() {
             display: None,
             env: [] as [(&OsStr, &OsStr); 0],
         },
-    );
-    xw_state
-        .compositor_state
-        .seat
-        .add_keyboard(Default::default(), 200, 200)
-        .expect("Failed to add keyboard to xwayland-xdg-shell inner seat.");
-    xw_state.compositor_state.seat.add_pointer();
+    )
+    .expect("Failed to create xwayland-xdg-shell WprsState.");
 
     let mut reconnect_cfg = OuterReconnectConfig::for_socket_path(wayland_sock.clone(), true);
     reconnect_cfg.initial_backoff = Duration::from_millis(25);

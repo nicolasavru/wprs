@@ -492,11 +492,8 @@ impl WprsServerState {
         if !surface.is_alive() || surface.client().is_none() {
             return None;
         }
-        self.xdg_shell_state
-            .toplevel_surfaces()
-            .iter()
-            .find(|toplevel| toplevel.wl_surface() == surface && toplevel.xdg_toplevel().is_alive())
-            .cloned()
+        self.find_toplevel_surface_for_wl(surface)
+            .filter(|toplevel| toplevel.xdg_toplevel().is_alive())
     }
 
     fn clear_foreign_parent_for_child(
@@ -504,19 +501,11 @@ impl WprsServerState {
         child_surface_id: WlSurfaceId,
         expected_parent: &WlSurface,
     ) {
-        let Some(object_id) = self.object_map.get(&child_surface_id).cloned() else {
-            return;
-        };
-        let Some(child_toplevel) = self
-            .xdg_shell_state
-            .toplevel_surfaces()
-            .iter()
-            .find(|toplevel| {
-                toplevel.wl_surface().id() == object_id
-                    && toplevel.wl_surface().is_alive()
-                    && toplevel.xdg_toplevel().is_alive()
-            })
-            .cloned()
+        let Some(child_toplevel) =
+            self.find_toplevel_surface(child_surface_id)
+                .filter(|toplevel| {
+                    toplevel.wl_surface().is_alive() && toplevel.xdg_toplevel().is_alive()
+                })
         else {
             return;
         };

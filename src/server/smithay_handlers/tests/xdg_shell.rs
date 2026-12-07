@@ -1704,3 +1704,180 @@ fn test_xdg_toplevel_icon_protocol_errors_wire() {
         buf.destroy();
     });
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_indexed_toplevel_and_popup_lookups_across_lifecycle() {
+    use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
+
+    use crate::serialization::geometry::Size;
+    use crate::serialization::xdg_shell::DecorationMode;
+    use crate::serialization::xdg_shell::PopupConfigure;
+    use crate::serialization::xdg_shell::PopupConfigureKind;
+    use crate::serialization::xdg_shell::PopupEvent;
+    use crate::serialization::xdg_shell::ToplevelConfigure;
+    use crate::serialization::xdg_shell::ToplevelEvent;
+    use crate::serialization::xdg_shell::WindowState;
+
+    let mut h = WaylandTestHarness::new(true);
+    let conn_id = h.conn_id.unwrap();
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+
+    // Seat keyboard and pointer are initialized directly in `WprsServerState::new`.
+    assert!(h.state.seat.get_keyboard().is_some());
+    assert!(h.state.seat.get_pointer().is_some());
+
+    // Unknown IDs short-circuit cleanly.
+    let missing_id = WlSurfaceId(u64::MAX);
+    assert!(h.state.find_toplevel_surface(missing_id).is_none());
+    assert!(h.state.find_popup_surface(missing_id).is_none());
+
+    // Plain committed surface has neither toplevel nor popup role.
+    let plain_surface = compositor.create_surface(&h.qh, ());
+    plain_surface.commit();
+    h.roundtrip();
+    let plain_sid = h.server_surface_id(&plain_surface);
+    assert!(h.state.find_toplevel_surface(plain_sid).is_none());
+    assert!(h.state.find_popup_surface(plain_sid).is_none());
+
+    // Uncommitted toplevel is indexed immediately on `new_toplevel` so configure
+    // events never miss before initial commit.
+    let tl_surface = compositor.create_surface(&h.qh, ());
+    let tl_xdg = wm_base.get_xdg_surface(&tl_surface, &h.qh, ());
+    let tl = tl_xdg.get_toplevel(&h.qh, ());
+    h.roundtrip();
+    let tl_sid = h.server_surface_id(&tl_surface);
+    let found_tl = h
+        .state
+        .find_toplevel_surface(tl_sid)
+        .expect("uncommitted toplevel must be indexed immediately");
+    assert!(
+        h.state
+            .find_toplevel_surface_for_wl(found_tl.wl_surface())
+            .is_some()
+    );
+    assert!(h.state.find_popup_surface(tl_sid).is_none());
+
+    h.client_data.configures.clear();
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+            ToplevelConfigure {
+                surface_id: tl_sid,
+                new_size: Size { w: None, h: None },
+                suggested_bounds: None,
+                decoration_mode: DecorationMode::Client,
+                state: WindowState::from(CsdWindowState::empty()),
+                session_restored: false,
+            },
+        ))),
+    );
+    h.roundtrip();
+    assert_eq!(
+        h.client_data.configures,
+        vec![
+            ClientConfigureEvent::Toplevel {
+                width: 0,
+                height: 0,
+                maximized: false,
+                activated: false,
+            },
+            ClientConfigureEvent::SurfaceConfigure,
+        ]
+    );
+
+    // Commit the toplevel so it can serve as a popup parent.
+    tl_surface.commit();
+    h.roundtrip();
+
+    // Uncommitted popup is indexed immediately on `new_popup`.
+    let popup_surface = compositor.create_surface(&h.qh, ());
+    let popup_xdg = wm_base.get_xdg_surface(&popup_surface, &h.qh, ());
+    let pos = wm_base.create_positioner(&h.qh, ());
+    pos.set_size(120, 80);
+    pos.set_anchor_rect(10, 10, 1, 1);
+    let popup = popup_xdg.get_popup(Some(&tl_xdg), &pos, &h.qh, ());
+    h.roundtrip();
+    let popup_sid = h.server_surface_id(&popup_surface);
+    let found_popup = h
+        .state
+        .find_popup_surface(popup_sid)
+        .expect("uncommitted popup must be indexed immediately");
+    assert!(
+        h.state
+            .find_popup_surface_for_wl(found_popup.wl_surface())
+            .is_some()
+    );
+    assert!(h.state.find_toplevel_surface(popup_sid).is_none());
+
+    h.client_data.configures.clear();
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
+            surface_id: popup_sid,
+            position: (10, 10).into(),
+            width: 120,
+            height: 80,
+            kind: PopupConfigureKind::Initial,
+        }))),
+    );
+    h.roundtrip();
+    assert_eq!(
+        h.client_data.configures,
+        vec![
+            ClientConfigureEvent::Popup {
+                x: 10,
+                y: 10,
+                width: 120,
+                height: 80,
+            },
+            ClientConfigureEvent::SurfaceConfigure,
+        ]
+    );
+
+    // Destroying the popup clears `popup_surfaces` while keeping `wl_surface` alive.
+    popup.destroy();
+    popup_xdg.destroy();
+    h.roundtrip();
+    assert!(h.state.find_popup_surface(popup_sid).is_none());
+    assert!(
+        h.state
+            .find_popup_surface_for_wl(found_popup.wl_surface())
+            .is_none()
+    );
+    assert!(h.state.popup_surfaces.is_empty());
+
+    // Destroying the toplevel clears `toplevel_surfaces`; re-assigning a fresh
+    // `xdg_toplevel` on the same `wl_surface` re-indexes it cleanly.
+    tl.destroy();
+    tl_xdg.destroy();
+    h.roundtrip();
+    assert!(h.state.find_toplevel_surface(tl_sid).is_none());
+    assert!(
+        h.state
+            .find_toplevel_surface_for_wl(found_tl.wl_surface())
+            .is_none()
+    );
+    assert!(h.state.toplevel_surfaces.is_empty());
+
+    let tl_xdg2 = wm_base.get_xdg_surface(&tl_surface, &h.qh, ());
+    let tl2 = tl_xdg2.get_toplevel(&h.qh, ());
+    h.roundtrip();
+    let found_tl2 = h
+        .state
+        .find_toplevel_surface(tl_sid)
+        .expect("re-created toplevel on reused wl_surface must be indexed");
+    assert_ne!(found_tl2.xdg_toplevel(), found_tl.xdg_toplevel());
+
+    // Destroying the `wl_surface` itself clears `object_map` and role indices.
+    tl2.destroy();
+    tl_xdg2.destroy();
+    tl_surface.destroy();
+    popup_surface.destroy();
+    plain_surface.destroy();
+    h.roundtrip();
+    assert!(h.state.find_toplevel_surface(tl_sid).is_none());
+    assert!(h.state.toplevel_surfaces.is_empty());
+    assert!(h.state.popup_surfaces.is_empty());
+}

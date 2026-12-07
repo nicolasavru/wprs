@@ -314,9 +314,7 @@ impl From<ConfigureKind> for PopupConfigureKind {
             ConfigureKind::Initial => Self::Initial,
             ConfigureKind::Reactive => Self::Reactive,
             ConfigureKind::Reposition { token } => Self::Reposition { token },
-            _ => {
-                unreachable!()
-            }, // TODO
+            other => unreachable!("unexpected smithay-client-toolkit ConfigureKind: {other:?}"),
         }
     }
 }

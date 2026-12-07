@@ -1645,13 +1645,8 @@ mod wire_tests {
             inner_display.handle(),
             event_loop.handle(),
             DecorationBehavior::Auto,
-        );
-        state
-            .compositor_state
-            .seat
-            .add_keyboard(Default::default(), 200, 200)
-            .unwrap();
-        state.compositor_state.seat.add_pointer();
+        )
+        .unwrap();
 
         let (inner_srv, inner_cli) = UnixStream::pair().unwrap();
         let _inner_client_handle = inner_display
@@ -1783,7 +1778,8 @@ mod wire_tests {
                 inner_display.handle(),
                 event_loop.handle(),
                 DecorationBehavior::Auto,
-            );
+            )
+            .unwrap();
             state.start_outer_wayland_reconnect(
                 fast_reconnect_config(&missing_sock, false),
                 Some(event_loop.get_signal()),
@@ -1814,7 +1810,8 @@ mod wire_tests {
                 inner_display.handle(),
                 event_loop.handle(),
                 DecorationBehavior::Auto,
-            );
+            )
+            .unwrap();
             let (conn, globals, queue) = connect_outer_wayland_path(&live_sock).unwrap();
             state
                 .start_outer_wayland_connected(
@@ -1860,13 +1857,8 @@ mod wire_tests {
             inner_display.handle(),
             event_loop.handle(),
             DecorationBehavior::Auto,
-        );
-        state
-            .compositor_state
-            .seat
-            .add_keyboard(Default::default(), 200, 200)
-            .unwrap();
-        state.compositor_state.seat.add_pointer();
+        )
+        .unwrap();
 
         let (inner_srv, inner_cli) = UnixStream::pair().unwrap();
         let inner_server_client = inner_display
@@ -2199,13 +2191,8 @@ mod wire_tests {
             inner_display.handle(),
             event_loop.handle(),
             DecorationBehavior::Auto,
-        );
-        state
-            .compositor_state
-            .seat
-            .add_keyboard(Default::default(), 200, 200)
-            .unwrap();
-        state.compositor_state.seat.add_pointer();
+        )
+        .unwrap();
 
         let ready_display: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
         let ready_cb = Arc::clone(&ready_display);

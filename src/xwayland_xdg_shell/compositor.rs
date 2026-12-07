@@ -295,10 +295,17 @@ impl smithay::reexports::wayland_server::backend::ClientData for TestXWaylandCli
 }
 
 impl WprsCompositorState {
-    fn new_without_xwayland(dh: DisplayHandle, decoration_behavior: DecorationBehavior) -> Self {
+    fn new_without_xwayland(
+        dh: DisplayHandle,
+        decoration_behavior: DecorationBehavior,
+    ) -> Result<Self> {
         let mut seat_state = SeatState::new();
-        let seat = seat_state.new_wl_seat(&dh, "wprs");
-        Self {
+        let mut seat = seat_state.new_wl_seat(&dh, "wprs");
+        let _keyboard = seat
+            .add_keyboard(Default::default(), 200, 200)
+            .location(loc!())?;
+        let _pointer = seat.add_pointer();
+        Ok(Self {
             dh: dh.clone(),
             compositor_state: CompositorState::new::<WprsState>(&dh),
             start_time: Instant::now(),
@@ -318,11 +325,14 @@ impl WprsCompositorState {
             pressed_buttons: HashSet::new(),
             xwm: None,
             x11_display_number: None,
-        }
+        })
     }
 
     #[cfg(all(test, not(miri)))]
-    pub(crate) fn new_for_test(dh: DisplayHandle, decoration_behavior: DecorationBehavior) -> Self {
+    pub(crate) fn new_for_test(
+        dh: DisplayHandle,
+        decoration_behavior: DecorationBehavior,
+    ) -> Result<Self> {
         Self::new_without_xwayland(dh, decoration_behavior)
     }
 
@@ -334,13 +344,13 @@ impl WprsCompositorState {
         decoration_behavior: DecorationBehavior,
         xwayland_options: XwaylandOptions<K, V, I>,
         registration_tokens: &mut Vec<RegistrationToken>,
-    ) -> Self
+    ) -> Result<Self>
     where
         I: IntoIterator<Item = (K, V)>,
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        let state = Self::new_without_xwayland(dh.clone(), decoration_behavior);
+        let state = Self::new_without_xwayland(dh.clone(), decoration_behavior).location(loc!())?;
 
         let (xwayland, client) = XWayland::spawn(
             &dh,
@@ -391,7 +401,7 @@ impl WprsCompositorState {
             },
         }
 
-        state
+        Ok(state)
     }
 
     pub(crate) fn output_logical_rects(&self) -> Vec<(u32, Rectangle<i32, Logical>)> {
@@ -1223,7 +1233,6 @@ impl SeatHandler for WprsState {
         };
         let pointer = themed_pointer.pointer();
 
-        // TODO: move to a fn on serialization::CursorImaveStatus
         match image {
             CursorImageStatus::Hidden => {
                 themed_pointer.hide_cursor().log_and_ignore(loc!());

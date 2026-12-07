@@ -339,7 +339,7 @@ impl WprsServerState {
                 .as_mut()
                 .expect("checked local_shm.is_some() above");
             compositor_utils::with_buffer_contents(wl_buffer, |data, spec| -> Result<bool> {
-                let app_metadata = BufferMetadata::from_buffer_data(&spec).location(loc!())?;
+                let app_metadata = BufferMetadata::try_from(&spec).location(loc!())?;
                 let damage_rects: Option<Vec<Rectangle<i32>>> = match scan_damage {
                     ScanDamage::Full | ScanDamage::Raw([]) | ScanDamage::BufferRects([]) => None,
                     ScanDamage::Raw(raw) => Some(compositor_utils::damage_to_buffer_rects(
@@ -515,7 +515,7 @@ impl WprsServerState {
         // wire.
         let snapshot_res =
             compositor_utils::with_buffer_contents(wl_buffer, |data, spec| -> Result<_> {
-                let metadata = BufferMetadata::from_buffer_data(&spec).location(loc!())?;
+                let metadata = BufferMetadata::try_from(&spec).location(loc!())?;
                 let width_u32 = metadata.width as u32;
                 let height_u32 = metadata.height as u32;
                 let video_dims_ok = width_u32 >= MIN_VIDEO_MODE_DIM
@@ -972,8 +972,6 @@ pub(crate) fn sync_subsurface_role(
         },
     }
 }
-
-// TODO: maybe make these methods on the relevant states
 
 #[instrument(skip_all, level = "debug")]
 pub fn set_regions(surface_attributes: &SurfaceAttributes, surface_state: &mut SurfaceState) {
@@ -1644,22 +1642,12 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     // `initial_configure_sent` in its pre-commit hook on unmap, and the fresh
     // configure belongs on the subsequent bufferless remap commit.
     if !state.is_connected() && !outcome.unmapped_xdg_surface {
-        if let Some(toplevel) = state
-            .xdg_shell_state
-            .toplevel_surfaces()
-            .iter()
-            .find(|t| t.wl_surface() == surface)
-            .cloned()
+        if let Some(toplevel) = state.find_toplevel_surface_for_wl(surface)
             && !toplevel.is_initial_configure_sent()
         {
             state.clear_toplevel_pending_restore_ack(surface_id);
             state.send_detached_toplevel_configure(&toplevel);
-        } else if let Some(popup) = state
-            .xdg_shell_state
-            .popup_surfaces()
-            .iter()
-            .find(|p| p.wl_surface() == surface)
-            .cloned()
+        } else if let Some(popup) = state.find_popup_surface_for_wl(surface)
             && !popup.is_initial_configure_sent()
         {
             popup.send_configure().log_and_ignore(loc!());

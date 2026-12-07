@@ -1504,7 +1504,7 @@ impl XWaylandSurface {
         pool: &mut SlotPool,
     ) -> Result<()> {
         let metadata =
-            serialization::wayland::BufferMetadata::from_buffer_data(metadata).location(loc!())?;
+            serialization::wayland::BufferMetadata::try_from(metadata).location(loc!())?;
         if let Some(buffer) = &mut self.buffer
             && buffer.metadata == metadata
         {
@@ -1531,7 +1531,7 @@ impl XWaylandSurface {
         damage: &[SerRectangle<i32>],
     ) -> Result<()> {
         let metadata =
-            serialization::wayland::BufferMetadata::from_buffer_data(metadata).location(loc!())?;
+            serialization::wayland::BufferMetadata::try_from(metadata).location(loc!())?;
         if let Some(retained) = &mut self.retained_buffer {
             retained
                 .update_from_buffer_pointer(metadata, data, damage)

@@ -732,7 +732,7 @@ impl DndHarness {
         let serializer: Serializer<Request, Event> = Serializer::new_test_server();
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let mut state = WprsServerState::new(
+        let state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
             serializer,
@@ -740,12 +740,8 @@ impl DndHarness {
             Duration::from_millis(16),
             false,
             None,
-        );
-        state
-            .seat
-            .add_keyboard(Default::default(), 200, 200)
-            .unwrap();
-        state.seat.add_pointer();
+        )
+        .unwrap();
         let mut harness = Self {
             display,
             event_loop,

@@ -765,12 +765,8 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
         Duration::from_millis(16),
         false,
         None,
-    );
-    state
-        .seat
-        .add_keyboard(Default::default(), 200, 200)
-        .unwrap();
-    state.seat.add_pointer();
+    )
+    .unwrap();
 
     // Connect a real Wayland app client to `wprsd`.
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -1212,7 +1208,8 @@ fn test_set_compression_mode_and_connect_reset() {
         Duration::from_millis(16),
         false,
         None,
-    );
+    )
+    .unwrap();
     assert_eq!(state.compression_mode, CompressionMode::Lossless);
 
     // Client 1 connects -> activates session -> sets Hybrid mode and custom tile cache config.
@@ -1321,12 +1318,8 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
         Duration::from_millis(16),
         false,
         None,
-    );
-    state
-        .seat
-        .add_keyboard(Default::default(), 200, 25)
-        .unwrap();
-    state.seat.add_pointer();
+    )
+    .unwrap();
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
     display
@@ -1367,7 +1360,8 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
         Duration::from_millis(16),
         false,
         None,
-    );
+    )
+    .unwrap();
     test_state.handle_event(
         test_conn_id,
         RecvType::Connected(ClientAttachInfo::default()),
@@ -1516,7 +1510,8 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
         Duration::from_millis(16),
         false,
         None,
-    );
+    )
+    .unwrap();
     state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -1715,7 +1710,8 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
         Duration::from_millis(16),
         false,
         None,
-    );
+    )
+    .unwrap();
     state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -1739,10 +1735,6 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
         .expect("wprsd must advertise wp_cursor_shape_manager_v1");
     assert_eq!(mgr.version(), 2);
 
-    // Enable pointer capability on wprsd's seat and create the app's shape device.
-    state.seat.add_pointer();
-    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
-    roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
     let ptr = app.pointer.clone().expect("app must receive wl_pointer");
     let shape_device = mgr.get_pointer(&ptr, &qh, ());
 
@@ -1843,8 +1835,8 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
         Duration::from_millis(16),
         false,
         None,
-    );
-    state.seat.add_pointer();
+    )
+    .unwrap();
     state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
 
     let (server_sock, client_sock) = UnixStream::pair().unwrap();
@@ -2254,8 +2246,8 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
         Duration::from_millis(16),
         false,
         None,
-    );
-    state.seat.add_pointer();
+    )
+    .unwrap();
     state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
 
     // Connect two independent remote Wayland apps to verify client focus isolation.
@@ -2523,7 +2515,8 @@ fn test_server_instance_id_stable_and_initial_sync_complete_after_deferred_surfa
         Duration::from_millis(16),
         false,
         None,
-    );
+    )
+    .unwrap();
     let instance_id = state.instance_id();
     assert_ne!(instance_id, [0u8; 16]);
 
@@ -2539,7 +2532,8 @@ fn test_server_instance_id_stable_and_initial_sync_complete_after_deferred_surfa
         Duration::from_millis(16),
         false,
         None,
-    );
+    )
+    .unwrap();
     assert_ne!(state_other.instance_id(), [0u8; 16]);
     assert_ne!(state_other.instance_id(), instance_id);
 
@@ -2709,7 +2703,8 @@ fn test_server_remote_host_id_persists_across_restarts_and_capabilities() {
             Duration::from_millis(16),
             false,
             Some(dir.to_path_buf()),
-        );
+        )
+        .unwrap();
         state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
         let mut caps = None;
         while let Ok(msg) = rx.try_recv() {

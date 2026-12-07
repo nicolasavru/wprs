@@ -289,7 +289,8 @@ pub fn main() -> Result<()> {
         event_loop.handle(),
         config.decoration_behavior,
         xwayland_options,
-    );
+    )
+    .location(loc!())?;
     state.set_systemd_notifier(notifier.clone());
 
     init_wayland_listener(
@@ -299,13 +300,6 @@ pub fn main() -> Result<()> {
         state.registration_tokens.as_mut(),
     )
     .location(loc!())?;
-
-    let seat = &mut state.compositor_state.seat;
-    // TODO: do this in WprsState::new;
-    let _keyboard = seat
-        .add_keyboard(Default::default(), 200, 200)
-        .location(loc!())?;
-    let _pointer = seat.add_pointer();
 
     let stop_signal = event_loop.get_signal();
     let stop_notifier = notifier.clone();

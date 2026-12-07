@@ -52,6 +52,8 @@ use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::pointer_warp::PointerWarpManager;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
+use smithay::wayland::shell::xdg::PopupSurface;
+use smithay::wayland::shell::xdg::ToplevelSurface;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
@@ -1222,6 +1224,9 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
         })));
 
         state.object_map.remove(&surface_state.id);
+        let surface_obj_id = surface.id();
+        state.toplevel_surfaces.remove(&surface_obj_id);
+        state.popup_surfaces.remove(&surface_obj_id);
         state.discard_in_flight_shadow_for(surface_state.id);
         let was_deferred = state
             .session
@@ -1393,6 +1398,12 @@ pub struct WprsServerState {
     /// `ObjectId`, used to look up the local surface for incoming remote
     /// pointer, keyboard, and drag-and-drop events.
     pub object_map: HashMap<WlSurfaceId, ObjectId>,
+    /// O(1) index of live `ToplevelSurface` handles keyed by `wl_surface.id()`,
+    /// kept in sync with `xdg_shell_state` via `XdgShellHandler`.
+    pub(crate) toplevel_surfaces: HashMap<ObjectId, ToplevelSurface>,
+    /// O(1) index of live `PopupSurface` handles keyed by `wl_surface.id()`,
+    /// kept in sync with `xdg_shell_state` via `XdgShellHandler`.
+    pub(crate) popup_surfaces: HashMap<ObjectId, PopupSurface>,
     pub cursor_status: Option<SmithayCursorImageStatus>,
     next_cursor_seq: u64,
     pub outputs: HashMap<u32, (Output, GlobalId)>,
@@ -1425,9 +1436,13 @@ impl WprsServerState {
         frame_interval: Duration,
         kde_server_side_decorations: bool,
         state_dir: Option<PathBuf>,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut seat_state = SeatState::new();
-        let seat = seat_state.new_wl_seat(&dh, "wprs");
+        let mut seat = seat_state.new_wl_seat(&dh, "wprs");
+        let _keyboard = seat
+            .add_keyboard(Default::default(), 200, 200)
+            .location(loc!())?;
+        let _pointer = seat.add_pointer();
         let kde_default_decoration_mode = if kde_server_side_decorations {
             KdeDecorationMode::Server
         } else {
@@ -1474,7 +1489,7 @@ impl WprsServerState {
         let pipe_pump = PipePump::new(lh.clone());
         let remote_host_id = state_dir::load_or_create_host_id(state_dir.as_deref());
 
-        Self {
+        Ok(Self {
             dh: dh.clone(),
             lh,
             compositor_state: CompositorState::new::<Self>(&dh),
@@ -1543,12 +1558,14 @@ impl WprsServerState {
             next_encode_hook: None,
             encode_pipeline,
             object_map: HashMap::new(),
+            toplevel_surfaces: HashMap::new(),
+            popup_surfaces: HashMap::new(),
             cursor_status: None,
             next_cursor_seq: 1,
             outputs: HashMap::new(),
             session: None,
             systemd_notifier: None,
-        }
+        })
     }
 
     /// Returns the process-lifetime 128-bit server identity minted once in
@@ -2356,6 +2373,33 @@ impl WprsServerState {
             release_freed_heap_memory();
         }
         compressed
+    }
+
+    /// Resolves `surface_id` to its live `ToplevelSurface` in O(1) via
+    /// `object_map`, short-circuiting immediately when `surface_id` is unknown.
+    pub(crate) fn find_toplevel_surface(&self, surface_id: WlSurfaceId) -> Option<ToplevelSurface> {
+        let object_id = self.object_map.get(&surface_id)?;
+        self.toplevel_surfaces.get(object_id).cloned()
+    }
+
+    /// Resolves a local `WlSurface` to its live `ToplevelSurface` in O(1).
+    pub(crate) fn find_toplevel_surface_for_wl(
+        &self,
+        surface: &WlSurface,
+    ) -> Option<ToplevelSurface> {
+        self.toplevel_surfaces.get(&surface.id()).cloned()
+    }
+
+    /// Resolves `surface_id` to its live `PopupSurface` in O(1) via
+    /// `object_map`, short-circuiting immediately when `surface_id` is unknown.
+    pub(crate) fn find_popup_surface(&self, surface_id: WlSurfaceId) -> Option<PopupSurface> {
+        let object_id = self.object_map.get(&surface_id)?;
+        self.popup_surfaces.get(object_id).cloned()
+    }
+
+    /// Resolves a local `WlSurface` to its live `PopupSurface` in O(1).
+    pub(crate) fn find_popup_surface_for_wl(&self, surface: &WlSurface) -> Option<PopupSurface> {
+        self.popup_surfaces.get(&surface.id()).cloned()
     }
 
     /// Inserts `surface` into `object_map` and initializes its

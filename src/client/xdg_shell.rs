@@ -255,8 +255,6 @@ pub struct RemoteXdgToplevel {
     pub local_window: Window,
     pub(crate) session_restored: bool,
     pub(crate) pending_session_restored: bool,
-    // TODO: add configured field to Window, have it be set before dispatching
-    // first configure;
     pub configured: bool,
     pub(crate) reconnecting: bool,
     pub(crate) last_host_configure: Option<ToplevelConfigure>,
@@ -824,8 +822,6 @@ impl RemoteXdgToplevel {
 pub struct RemoteXdgPopup {
     pub local_popup: popup::Popup,
     pub(crate) parent: WlSurfaceId,
-    // TODO: add configured field to Popup, have it be set before dispatching
-    // first configure;
     pub configured: bool,
     pub positioner: XdgPositioner,
     pub last_reposition_token: Option<u32>,
@@ -939,8 +935,6 @@ impl RemoteXdgPopup {
         xdg_shell_state: &XdgShell,
     ) -> Result<()> {
         let remote_popup = surface.xdg_popup_mut().location(loc!())?;
-        // TODO: why isn't this always set?
-        // let xdg_surface_state = surface_state.xdg_surface_state.as_ref().location(loc!())?;
         if let Some(xdg_surface_state) = surface_state.xdg_surface_state
             && let Some(window_geometry) = xdg_surface_state.window_geometry
         {

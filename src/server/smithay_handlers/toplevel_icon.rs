@@ -151,7 +151,7 @@ fn snapshot_icon_shm_buffer(
                 "Icon wl_buffer format must be Argb8888 or Xrgb8888.",
             ));
         };
-        let Ok(metadata) = BufferMetadata::from_buffer_data(&spec) else {
+        let Ok(metadata) = BufferMetadata::try_from(&spec) else {
             return Err(IconBufferReadError::InvalidBuffer(
                 "Icon wl_buffer has invalid wl_shm metadata.",
             ));

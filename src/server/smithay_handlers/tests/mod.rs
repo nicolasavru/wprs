@@ -2349,7 +2349,7 @@ impl WaylandTestHarness {
         let serializer: Serializer<Request, Event> = Serializer::new_test_server();
         let display: Display<WprsServerState> = Display::new().unwrap();
         let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
-        let mut state = WprsServerState::new(
+        let state = WprsServerState::new(
             display.handle(),
             event_loop.handle(),
             serializer,
@@ -2357,12 +2357,8 @@ impl WaylandTestHarness {
             Duration::from_millis(16),
             false,
             None,
-        );
-        state.seat.add_pointer();
-        state
-            .seat
-            .add_keyboard(Default::default(), 200, 25)
-            .unwrap();
+        )
+        .unwrap();
 
         let (server_sock, client_sock) = UnixStream::pair().unwrap();
         display

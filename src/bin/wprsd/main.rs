@@ -410,7 +410,8 @@ pub fn main() -> Result<()> {
         frame_interval,
         config.kde_server_side_decorations,
         state_dir::default_wprs_state_dir(),
-    );
+    )
+    .location(loc!())?;
     state.set_systemd_notifier(activation.notifier.clone());
     state.set_framerate_setting(config.framerate);
     state
@@ -454,13 +455,6 @@ pub fn main() -> Result<()> {
     .location(loc!())?;
 
     start_xwayland(&config);
-
-    // TODO: do this in WprsServerState::new;
-    let _keyboard = state
-        .seat
-        .add_keyboard(Default::default(), 200, 200)
-        .location(loc!())?;
-    let _pointer = state.seat.add_pointer();
 
     event_loop
         .handle()

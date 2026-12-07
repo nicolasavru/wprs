@@ -2266,10 +2266,6 @@ fn client_loop<ST, RT>(
     drop(keepalive_tx);
 }
 
-// TODO: can we create a separate thread to handle serialization/deserialization
-// for each client? In principle, each client's stream is independent, but what
-// about things like setting the cursor? Rather, which client do we associate
-// that with? Any client?
 pub struct Serializer<ST, RT>
 where
     ST: Serializable,
@@ -2533,7 +2529,6 @@ where
     // return an &mut, but we can't afford to tie up the entire serializer for,
     // well, ever. Change this to return an &mut once rust supports partial
     // borrowing of struct fields.
-    // TODO: rename to receiver.
     pub fn reader(&mut self) -> Option<Channel<(u64, RecvType<RT>)>> {
         self.read_handle.take()
     }
