@@ -129,10 +129,23 @@ impl SubSurfaceId {
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, EnumAsInner, Archive, Deserialize, Serialize)]
+#[derive(
+    Debug,
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    EnumAsInner,
+    Archive,
+    Deserialize,
+    Serialize,
+    IntoPrimitive,
+    TryFromPrimitive,
+)]
+#[repr(u8)]
 pub enum BufferFormat {
-    Argb8888,
-    Xrgb8888,
+    Argb8888 = 0,
+    Xrgb8888 = 1,
 }
 
 /// Wire video codec identifier for [`crate::serialization::framing::VideoFrame`].

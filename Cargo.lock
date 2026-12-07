@@ -2759,6 +2759,7 @@ dependencies = [
  "bimap",
  "bpaf",
  "bytemuck",
+ "bytes",
  "calloop",
  "cc",
  "cmake",

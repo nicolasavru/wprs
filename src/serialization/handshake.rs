@@ -23,6 +23,8 @@ use std::os::fd::OwnedFd;
 use std::str;
 use std::time::Duration;
 
+use bytes::Buf;
+use bytes::BufMut;
 use num_enum::IntoPrimitive;
 use num_enum::TryFromPrimitive;
 
@@ -42,7 +44,7 @@ const SERVER_HANDSHAKE_TRAILER_LEN: usize = 1;
 /// Wire size of [`TileCacheResumeToken`]: 16-byte session ID + 8-byte
 /// big-endian `last_applied_seq`.
 pub const TILE_CACHE_RESUME_TOKEN_LEN: usize = 24;
-const TILE_CACHE_CONFIG_WIRE_LEN: usize = 8;
+const TILE_CACHE_CONFIG_WIRE_LEN: usize = TileCacheConfig::WIRE_LEN;
 const CLIENT_HANDSHAKE_TRAILER_LEN: usize =
     TILE_CACHE_RESUME_TOKEN_LEN + TILE_CACHE_CONFIG_WIRE_LEN;
 
@@ -113,17 +115,29 @@ impl TileCacheResumeToken {
     #[inline]
     pub fn to_bytes(self) -> [u8; TILE_CACHE_RESUME_TOKEN_LEN] {
         let mut bytes = [0u8; TILE_CACHE_RESUME_TOKEN_LEN];
-        bytes[0..16].copy_from_slice(&self.session_id);
-        bytes[16..24].copy_from_slice(&self.last_applied_seq.to_be_bytes());
+        let mut cur = bytes.as_mut_slice();
+        cur.put_slice(&self.session_id);
+        cur.put_u64(self.last_applied_seq);
+        assert_eq!(
+            cur.remaining_mut(),
+            0,
+            "TileCacheResumeToken wire size mismatch"
+        );
         bytes
     }
 
     /// Decodes a token from its exact 24-byte wire representation.
     #[inline]
     pub fn from_bytes(bytes: [u8; TILE_CACHE_RESUME_TOKEN_LEN]) -> Self {
+        let mut cur = bytes.as_slice();
         let mut session_id = [0u8; 16];
-        session_id.copy_from_slice(&bytes[0..16]);
-        let last_applied_seq = u64::from_be_bytes(bytes[16..24].try_into().unwrap());
+        cur.copy_to_slice(&mut session_id);
+        let last_applied_seq = cur.get_u64();
+        assert_eq!(
+            cur.remaining(),
+            0,
+            "TileCacheResumeToken wire size mismatch"
+        );
         Self {
             session_id,
             last_applied_seq,
@@ -296,30 +310,36 @@ fn write_handshake_frame_with_trailer<W: Write>(
     );
     let mut buf =
         [0u8; HANDSHAKE_HEADER_LEN + MAX_HANDSHAKE_VERSION_BYTES + CLIENT_HANDSHAKE_TRAILER_LEN];
-    buf[0..4].copy_from_slice(&HANDSHAKE_MAGIC);
-    buf[4] = HANDSHAKE_PROTOCOL_VERSION;
-    buf[5] = byte5;
-    buf[6..8].copy_from_slice(&(ver_bytes.len() as u16).to_be_bytes());
-    let ver_end = HANDSHAKE_HEADER_LEN + ver_bytes.len();
-    buf[HANDSHAKE_HEADER_LEN..ver_end].copy_from_slice(ver_bytes);
-    let total_len = ver_end + trailer.len();
-    buf[ver_end..total_len].copy_from_slice(trailer);
+    let mut cur = buf.as_mut_slice();
+    cur.put_slice(&HANDSHAKE_MAGIC);
+    cur.put_u8(HANDSHAKE_PROTOCOL_VERSION);
+    cur.put_u8(byte5);
+    cur.put_u16(ver_bytes.len() as u16);
+    cur.put_slice(ver_bytes);
+    cur.put_slice(trailer);
+    let remaining = cur.remaining_mut();
+    let total_len = buf.len() - remaining;
     stream.write_all(&buf[..total_len]).location(loc!())
 }
 
 fn read_handshake_frame<R: Read>(stream: &mut R) -> Result<(u8, String)> {
     let mut hdr = [0u8; HANDSHAKE_HEADER_LEN];
     stream.read_exact(&mut hdr).location(loc!())?;
-    if hdr[0..4] != HANDSHAKE_MAGIC {
-        bail!("Invalid handshake magic: {:?}.", &hdr[0..4]);
+    let mut cur = hdr.as_slice();
+    let mut magic = [0u8; 4];
+    cur.copy_to_slice(&mut magic);
+    if magic != HANDSHAKE_MAGIC {
+        bail!("Invalid handshake magic: {magic:?}.");
     }
-    if hdr[4] != HANDSHAKE_PROTOCOL_VERSION {
+    let proto_ver = cur.get_u8();
+    if proto_ver != HANDSHAKE_PROTOCOL_VERSION {
         bail!(
-            "Unsupported handshake protocol version {}: expected {HANDSHAKE_PROTOCOL_VERSION}.",
-            hdr[4]
+            "Unsupported handshake protocol version {proto_ver}: expected {HANDSHAKE_PROTOCOL_VERSION}."
         );
     }
-    let version_len = usize::from(u16::from_be_bytes([hdr[6], hdr[7]]));
+    let byte5 = cur.get_u8();
+    let version_len = usize::from(cur.get_u16());
+    assert_eq!(cur.remaining(), 0, "Handshake header size mismatch");
     if version_len == 0 || version_len > MAX_HANDSHAKE_VERSION_BYTES {
         bail!(
             "Invalid handshake version length {version_len}: expected 1..={MAX_HANDSHAKE_VERSION_BYTES}."
@@ -332,7 +352,7 @@ fn read_handshake_frame<R: Read>(stream: &mut R) -> Result<(u8, String)> {
     let version = str::from_utf8(&ver_buf[..version_len])
         .location(loc!())?
         .to_string();
-    Ok((hdr[5], version))
+    Ok((byte5, version))
 }
 
 impl ClientHandshake {
@@ -362,11 +382,14 @@ impl ClientHandshake {
             flags |= HANDSHAKE_FLAG_LOCAL_SHM;
         }
         let mut trailer = [0u8; CLIENT_HANDSHAKE_TRAILER_LEN];
-        trailer[0..TILE_CACHE_RESUME_TOKEN_LEN].copy_from_slice(&self.cache_resume.to_bytes());
-        trailer[TILE_CACHE_RESUME_TOKEN_LEN..TILE_CACHE_RESUME_TOKEN_LEN + 4]
-            .copy_from_slice(&self.tile_cache_l2.l2_budget_bytes.to_be_bytes());
-        trailer[TILE_CACHE_RESUME_TOKEN_LEN + 4..CLIENT_HANDSHAKE_TRAILER_LEN]
-            .copy_from_slice(&self.tile_cache_l2.max_slots.to_be_bytes());
+        let mut cur = trailer.as_mut_slice();
+        cur.put_slice(&self.cache_resume.to_bytes());
+        self.tile_cache_l2.put_to(&mut cur);
+        assert_eq!(
+            cur.remaining_mut(),
+            0,
+            "ClientHandshake trailer size mismatch"
+        );
         write_handshake_frame_with_trailer(flags, &self.version, &trailer, stream)
     }
 
@@ -377,22 +400,12 @@ impl ClientHandshake {
         }
         let mut trailer = [0u8; CLIENT_HANDSHAKE_TRAILER_LEN];
         stream.read_exact(&mut trailer).location(loc!())?;
-        let token_bytes: [u8; TILE_CACHE_RESUME_TOKEN_LEN] =
-            trailer[0..TILE_CACHE_RESUME_TOKEN_LEN].try_into().unwrap();
+        let mut cur = trailer.as_slice();
+        let mut token_bytes = [0u8; TILE_CACHE_RESUME_TOKEN_LEN];
+        cur.copy_to_slice(&mut token_bytes);
         let cache_resume = TileCacheResumeToken::from_bytes(token_bytes);
-        let tile_cache_l2 = TileCacheConfig {
-            l2_budget_bytes: u32::from_be_bytes(
-                trailer[TILE_CACHE_RESUME_TOKEN_LEN..TILE_CACHE_RESUME_TOKEN_LEN + 4]
-                    .try_into()
-                    .unwrap(),
-            ),
-            max_slots: u32::from_be_bytes(
-                trailer[TILE_CACHE_RESUME_TOKEN_LEN + 4..CLIENT_HANDSHAKE_TRAILER_LEN]
-                    .try_into()
-                    .unwrap(),
-            ),
-        };
-        tile_cache_l2.validate().location(loc!())?;
+        let tile_cache_l2 = TileCacheConfig::get_from(&mut cur).location(loc!())?;
+        assert_eq!(cur.remaining(), 0, "ClientHandshake trailer size mismatch");
         Ok(Self {
             force: (flags & HANDSHAKE_FLAG_FORCE) != 0,
             local_shm: (flags & HANDSHAKE_FLAG_LOCAL_SHM) != 0,

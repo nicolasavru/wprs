@@ -30,6 +30,7 @@ anyhow = "1.0.104"
 bimap = "0.6.3"
 bpaf = "0.9.29"
 bytemuck = "1.25.2"
+bytes = "1.12.1"
 calloop = { version = "0.14.5", features = ["signals"] }
 crossbeam-channel = "0.5.17"
 enum-as-inner = "0.7.0"

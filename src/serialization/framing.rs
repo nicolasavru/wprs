@@ -12,14 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::convert::TryInto;
 use std::fmt;
 use std::io::Read;
 use std::io::Write;
 use std::mem;
 use std::str::FromStr;
 
+use bytes::Buf;
+use bytes::BufMut;
 use crossbeam_channel::Receiver;
+use num_enum::IntoPrimitive;
+use num_enum::TryFromPrimitive;
 use rkyv::Archive;
 use rkyv::Deserialize;
 use rkyv::Serialize;
@@ -48,6 +51,14 @@ pub const MAX_JPEG_QUALITY: u8 = 100;
 
 /// Default JPEG quality for [`CompressionMode::Hybrid`].
 pub const DEFAULT_JPEG_QUALITY: u8 = 90;
+
+#[inline]
+fn validate_jpeg_quality(quality: u8) -> Result<()> {
+    if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
+        bail!("invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}");
+    }
+    Ok(())
+}
 
 /// Chroma subsampling mode for lossy TurboJPEG tiles in hybrid compression.
 #[derive(
@@ -138,14 +149,7 @@ impl CompressionMode {
     pub fn validate(self) -> Result<()> {
         match self {
             Self::Lossless => Ok(()),
-            Self::Hybrid { quality, .. } => {
-                if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
-                    bail!(
-                        "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
-                    );
-                }
-                Ok(())
-            },
+            Self::Hybrid { quality, .. } => validate_jpeg_quality(quality),
         }
     }
 }
@@ -362,6 +366,22 @@ impl TileCacheConfig {
             if ten_pct == 0 { 1 } else { ten_pct }
         }
     }
+
+    pub(crate) const WIRE_LEN: usize = 8;
+
+    pub(crate) fn put_to(self, buf: &mut &mut [u8]) {
+        buf.put_u32(self.l2_budget_bytes);
+        buf.put_u32(self.max_slots);
+    }
+
+    pub(crate) fn get_from(buf: &mut &[u8]) -> Result<Self> {
+        let cfg = Self {
+            l2_budget_bytes: buf.get_u32(),
+            max_slots: buf.get_u32(),
+        };
+        cfg.validate().location(loc!())?;
+        Ok(cfg)
+    }
 }
 
 impl Default for TileCacheConfig {
@@ -371,7 +391,7 @@ impl Default for TileCacheConfig {
 }
 
 /// Which region of a cached tile slot a [`TilePayload::CacheHit`] copies.
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, IntoPrimitive, TryFromPrimitive)]
 #[repr(u8)]
 pub enum CacheHitRegion {
     /// Entire cached tile (`rect.w == slot.w && rect.h == slot.h`).
@@ -388,6 +408,19 @@ pub enum CacheHitRegion {
 
 const CACHE_REGION_SHIFT: u32 = 21;
 const CACHE_SLOT_MASK: u32 = (1u32 << CACHE_REGION_SHIFT) - 1;
+
+#[inline]
+fn decode_tag<T: TryFrom<u8>>(raw: u8, label: &str) -> Result<T> {
+    T::try_from(raw).map_err(|_| anyhow!("invalid {label} tag: {raw}"))
+}
+
+#[inline]
+fn validate_cache_slot_id(slot_id: u32) -> Result<()> {
+    if slot_id as usize >= MAX_WIRE_TILE_CACHE_SLOTS {
+        bail!("tile cache slot_id {slot_id} out of range (max {MAX_WIRE_TILE_CACHE_SLOTS})");
+    }
+    Ok(())
+}
 
 /// Admission metadata carried by a `CachePut` [`CompressedTile`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
@@ -427,13 +460,8 @@ pub struct CacheHitRef {
 impl CacheHitRef {
     #[inline]
     pub fn to_u24(self) -> Result<u32> {
-        if self.slot_id as usize >= MAX_WIRE_TILE_CACHE_SLOTS {
-            bail!(
-                "tile cache slot_id {} out of range (max {MAX_WIRE_TILE_CACHE_SLOTS})",
-                self.slot_id
-            );
-        }
-        Ok(self.slot_id | (u32::from(self.region as u8) << CACHE_REGION_SHIFT))
+        validate_cache_slot_id(self.slot_id).location(loc!())?;
+        Ok(self.slot_id | (u32::from(u8::from(self.region)) << CACHE_REGION_SHIFT))
     }
 
     #[inline]
@@ -441,31 +469,17 @@ impl CacheHitRef {
         if raw > 0x00FF_FFFF {
             bail!("CacheHitRef raw value {raw:#010x} exceeds 24 bits");
         }
-        let region_bits = raw >> CACHE_REGION_SHIFT;
-        let region = match region_bits {
-            0 => CacheHitRegion::Full,
-            1 => CacheHitRegion::TopLeft,
-            2 => CacheHitRegion::TopRight,
-            3 => CacheHitRegion::BottomLeft,
-            4 => CacheHitRegion::BottomRight,
-            _ => bail!("invalid CacheHitRef region bits: {region_bits} (raw={raw:#08x})"),
-        };
+        let region_bits = (raw >> CACHE_REGION_SHIFT) as u8;
+        let region = decode_tag(region_bits, "CacheHitRegion")?;
         let slot_id = raw & CACHE_SLOT_MASK;
-        if slot_id as usize >= MAX_WIRE_TILE_CACHE_SLOTS {
-            bail!("tile cache slot_id {slot_id} out of range (max {MAX_WIRE_TILE_CACHE_SLOTS})");
-        }
+        validate_cache_slot_id(slot_id).location(loc!())?;
         Ok(Self { slot_id, region })
     }
 
     /// Validates that `self` is compatible with destination tile `rect`.
     #[inline]
     pub fn validate_for_rect(self, rect: TileRect) -> Result<()> {
-        if self.slot_id as usize >= MAX_WIRE_TILE_CACHE_SLOTS {
-            bail!(
-                "tile cache slot_id {} out of range (max {MAX_WIRE_TILE_CACHE_SLOTS})",
-                self.slot_id
-            );
-        }
+        validate_cache_slot_id(self.slot_id).location(loc!())?;
         if self.region != CacheHitRegion::Full
             && (rect.w > SUBTILE_W as u32 || rect.h > SUBTILE_H as u32)
         {
@@ -479,17 +493,37 @@ impl CacheHitRef {
 }
 
 #[inline]
-fn write_u24<W: Write>(val: u32, stream: &mut W) -> Result<()> {
-    debug_assert!(val <= 0x00FF_FFFF);
-    let b = val.to_be_bytes();
-    stream.write_all(&b[1..4]).location(loc!())
+fn write_fixed<const N: usize, W: Write>(
+    stream: &mut W,
+    encode: impl FnOnce(&mut &mut [u8]),
+) -> Result<()> {
+    let mut buf = [0u8; N];
+    let mut cur = buf.as_mut_slice();
+    encode(&mut cur);
+    assert_eq!(cur.remaining_mut(), 0, "fixed {N}-byte write underflowed");
+    stream.write_all(&buf).location(loc!())
+}
+
+#[inline]
+fn read_fixed<const N: usize, R: Read, T>(
+    stream: &mut R,
+    decode: impl FnOnce(&mut &[u8]) -> Result<T>,
+) -> Result<T> {
+    let mut buf = [0u8; N];
+    stream.read_exact(&mut buf).location(loc!())?;
+    let mut cur = buf.as_slice();
+    let val = decode(&mut cur)?;
+    assert_eq!(
+        cur.remaining(),
+        0,
+        "fixed {N}-byte read left trailing bytes"
+    );
+    Ok(val)
 }
 
 #[inline]
 fn read_u24<R: Read>(stream: &mut R) -> Result<u32> {
-    let mut b = [0u8; 4];
-    stream.read_exact(&mut b[1..4]).location(loc!())?;
-    Ok(u32::from_be_bytes(b))
+    read_fixed::<3, _, _>(stream, |cur| Ok(cur.get_uint(3) as u32))
 }
 
 /// Returns the exact bitpacked index byte length for `n_pixels` pixels indexed
@@ -517,26 +551,17 @@ pub trait Framed: Sized {
 
 impl Framed for u8 {
     fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
-        stream.write_all(&self.to_be_bytes()).location(loc!())
+        stream.write_all(&[*self]).location(loc!())
     }
 
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        let mut buf = [0u8; mem::size_of::<Self>()];
-        stream.read_exact(&mut buf).location(loc!())?;
-        Ok(Self::from_be_bytes(buf))
+        read_fixed::<1, _, _>(stream, |cur| Ok(cur.get_u8()))
     }
 }
 
-impl Framed for u16 {
-    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
-        stream.write_all(&self.to_be_bytes()).location(loc!())
-    }
-
-    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        let mut buf = [0u8; mem::size_of::<Self>()];
-        stream.read_exact(&mut buf).location(loc!())?;
-        Ok(Self::from_be_bytes(buf))
-    }
+#[inline]
+fn read_tag<T: TryFrom<u8>, R: Read>(stream: &mut R, label: &str) -> Result<T> {
+    decode_tag(u8::framed_read(stream).location(loc!())?, label)
 }
 
 impl Framed for u32 {
@@ -545,9 +570,17 @@ impl Framed for u32 {
     }
 
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        let mut buf = [0u8; mem::size_of::<Self>()];
-        stream.read_exact(&mut buf).location(loc!())?;
-        Ok(Self::from_be_bytes(buf))
+        read_fixed::<4, _, _>(stream, |cur| Ok(cur.get_u32()))
+    }
+}
+
+impl Framed for u64 {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        stream.write_all(&self.to_be_bytes()).location(loc!())
+    }
+
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
+        read_fixed::<8, _, _>(stream, |cur| Ok(cur.get_u64()))
     }
 }
 
@@ -559,7 +592,7 @@ impl Framed for usize {
     }
 
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        u32::framed_read(stream).map(|u| u.try_into().unwrap())
+        u32::framed_read(stream).map(|u| u as Self)
     }
 }
 
@@ -605,6 +638,20 @@ fn read_bounded_vec<R: Read>(stream: &mut R, max_len: usize) -> Result<Vec<u8>> 
     read_exact_vec(stream, len)
 }
 
+/// Reads a `u32`-length-prefixed byte vector whose length must equal
+/// `expected_len` before allocating.
+fn read_exact_len_vec<R: Read>(
+    stream: &mut R,
+    expected_len: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let len = u32::framed_read(stream).location(loc!())? as usize;
+    if len != expected_len {
+        bail!("{label} len {len} != expected {expected_len}");
+    }
+    read_exact_vec(stream, len)
+}
+
 impl Framed for Vec<u8> {
     fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
         self.len().framed_write(stream).location(loc!())?;
@@ -618,23 +665,18 @@ impl Framed for Vec<u8> {
     }
 }
 
-impl Framed for String {
-    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
-        let bytes = self.as_bytes();
-        bytes.len().framed_write(stream).location(loc!())?;
-        stream.write_all(bytes).location(loc!())?;
-        Ok(())
-    }
-
-    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        let bytes = Vec::<u8>::framed_read(stream).location(loc!())?;
-        Self::from_utf8(bytes).location(loc!())
-    }
+/// Wire compression tag shared by [`ObjectCompressor`]/[`ObjectDecompressor`]
+/// and [`EncodedBytes`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+enum CompressionTag {
+    Uncompressed = 0,
+    Zstd = 1,
 }
 
 /// Maximum payload size sent uncompressed by [`ObjectCompressor`] and accepted
-/// on raw frames (`tag == 0`) by [`ObjectDecompressor`] (wire-format contract;
-/// ~1 Gbps breakeven for serial level-1 object framing).
+/// on raw frames (`CompressionTag::Uncompressed`) by [`ObjectDecompressor`]
+/// (wire-format contract; ~1 Gbps breakeven for serial level-1 object framing).
 const MAX_RAW_OBJECT_BYTES: usize = 4096;
 
 pub struct ObjectCompressor {
@@ -651,7 +693,8 @@ impl ObjectCompressor {
     }
 
     pub fn write_framed<W: Write>(&mut self, data: &[u8], stream: &mut W) -> Result<usize> {
-        data.len().framed_write(stream).location(loc!())?;
+        let uncompressed_len =
+            u32::try_from(data.len()).context(loc!(), "framed object exceeds u32::MAX")?;
         if data.len() > MAX_RAW_OBJECT_BYTES {
             let bound = zstd_safe::compress_bound(data.len());
             self.zstd_scratch.clear();
@@ -660,14 +703,24 @@ impl ObjectCompressor {
                 .compressor
                 .compress_to_buffer(data, &mut self.zstd_scratch)
                 .location(loc!())?;
-            1u8.framed_write(stream).location(loc!())?;
-            compressed_len.framed_write(stream).location(loc!())?;
+            let compressed_u32 = u32::try_from(compressed_len)
+                .context(loc!(), "compressed object exceeds u32::MAX")?;
+            write_fixed::<9, _>(stream, |cur| {
+                cur.put_u32(uncompressed_len);
+                cur.put_u8(CompressionTag::Zstd.into());
+                cur.put_u32(compressed_u32);
+            })
+            .location(loc!())?;
             stream
                 .write_all(&self.zstd_scratch[..compressed_len])
                 .location(loc!())?;
             Ok(compressed_len)
         } else {
-            0u8.framed_write(stream).location(loc!())?;
+            write_fixed::<5, _>(stream, |cur| {
+                cur.put_u32(uncompressed_len);
+                cur.put_u8(CompressionTag::Uncompressed.into());
+            })
+            .location(loc!())?;
             stream.write_all(data).location(loc!())?;
             Ok(data.len())
         }
@@ -706,48 +759,51 @@ impl ObjectDecompressor {
         stream: &mut R,
         f: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
-        let uncompressed_size = usize::framed_read(stream).location(loc!())?;
-        let is_compressed = match u8::framed_read(stream).location(loc!())? {
-            0 => false,
-            1 => true,
-            tag => bail!("invalid object compression tag: {tag}"),
-        };
+        let (uncompressed_size, tag) = read_fixed::<5, _, _>(stream, |cur| {
+            let size = cur.get_u32() as usize;
+            let tag = decode_tag(cur.get_u8(), "object compression")?;
+            Ok((size, tag))
+        })
+        .location(loc!())?;
 
-        let output_slice: &[u8] = if is_compressed {
-            let compressed_len = usize::framed_read(stream).location(loc!())?;
-            self.compressed_scratch.clear();
-            let read = stream
-                .take(compressed_len as u64)
-                .read_to_end(&mut self.compressed_scratch)
-                .location(loc!())?;
-            if read != compressed_len {
-                bail!(
-                    "unexpected EOF reading compressed object: expected {compressed_len} bytes, got {read}"
-                );
-            }
-            let frame_size = zstd_safe::get_frame_content_size(&self.compressed_scratch)
-                .ok()
-                .flatten();
-            if frame_size != Some(uncompressed_size as u64) {
-                bail!(
-                    "zstd frame content size {frame_size:?} does not match header uncompressed_size {uncompressed_size}"
-                );
-            }
-            let out = grow_output(&mut self.output_buf, uncompressed_size);
-            // zstd enforces decoded length == `frameContentSize` (validated above).
-            self.decompressor
-                .decompress_to_buffer(&self.compressed_scratch, out)
-                .location(loc!())?;
-            out
-        } else {
-            if uncompressed_size > MAX_RAW_OBJECT_BYTES {
-                bail!(
-                    "uncompressed object length {uncompressed_size} exceeds MAX_RAW_OBJECT_BYTES ({MAX_RAW_OBJECT_BYTES})"
-                );
-            }
-            let out = grow_output(&mut self.output_buf, uncompressed_size);
-            stream.read_exact(out).location(loc!())?;
-            out
+        let output_slice: &[u8] = match tag {
+            CompressionTag::Zstd => {
+                let compressed_len = usize::framed_read(stream).location(loc!())?;
+                self.compressed_scratch.clear();
+                let read = stream
+                    .take(compressed_len as u64)
+                    .read_to_end(&mut self.compressed_scratch)
+                    .location(loc!())?;
+                if read != compressed_len {
+                    bail!(
+                        "unexpected EOF reading compressed object: expected {compressed_len} bytes, got {read}"
+                    );
+                }
+                let frame_size = zstd_safe::get_frame_content_size(&self.compressed_scratch)
+                    .ok()
+                    .flatten();
+                if frame_size != Some(uncompressed_size as u64) {
+                    bail!(
+                        "zstd frame content size {frame_size:?} does not match header uncompressed_size {uncompressed_size}"
+                    );
+                }
+                let out = grow_output(&mut self.output_buf, uncompressed_size);
+                // zstd enforces decoded length == `frameContentSize` (validated above).
+                self.decompressor
+                    .decompress_to_buffer(&self.compressed_scratch, out)
+                    .location(loc!())?;
+                out
+            },
+            CompressionTag::Uncompressed => {
+                if uncompressed_size > MAX_RAW_OBJECT_BYTES {
+                    bail!(
+                        "uncompressed object length {uncompressed_size} exceeds MAX_RAW_OBJECT_BYTES ({MAX_RAW_OBJECT_BYTES})"
+                    );
+                }
+                let out = grow_output(&mut self.output_buf, uncompressed_size);
+                stream.read_exact(out).location(loc!())?;
+                out
+            },
         };
 
         f(output_slice)
@@ -786,11 +842,8 @@ impl TileRect {
         Ok(pixels as usize)
     }
 
-    /// Validates that `self` is non-empty, within [`TILE_PIXELS`], and strictly
-    /// inside `[0, width) x [0, height)` without integer overflow.
     #[inline]
-    pub fn validate_in_bounds(self, width: u32, height: u32) -> Result<usize> {
-        let pixels = self.checked_pixels().location(loc!())?;
+    fn checked_end(self) -> Result<(u32, u32)> {
         let x1 = self
             .x
             .checked_add(self.w)
@@ -799,6 +852,15 @@ impl TileRect {
             .y
             .checked_add(self.h)
             .context(loc!(), "TileRect y + h overflow")?;
+        Ok((x1, y1))
+    }
+
+    /// Validates that `self` is non-empty, within [`TILE_PIXELS`], and strictly
+    /// inside `[0, width) x [0, height)` without integer overflow.
+    #[inline]
+    pub fn validate_in_bounds(self, width: u32, height: u32) -> Result<usize> {
+        let pixels = self.checked_pixels().location(loc!())?;
+        let (x1, y1) = self.checked_end().location(loc!())?;
         if x1 > width || y1 > height {
             bail!("TileRect {self:?} out of bounds for {width}x{height}");
         }
@@ -822,23 +884,23 @@ impl TileRect {
     }
 
     fn write_framed<W: Write>(self, stream: &mut W) -> Result<()> {
-        let mut buf = [0u8; TILE_RECT_LEN];
-        buf[0..4].copy_from_slice(&self.x.to_be_bytes());
-        buf[4..8].copy_from_slice(&self.y.to_be_bytes());
-        buf[8..12].copy_from_slice(&self.w.to_be_bytes());
-        buf[12..16].copy_from_slice(&self.h.to_be_bytes());
-        stream.write_all(&buf).location(loc!())
+        write_fixed::<TILE_RECT_LEN, _>(stream, |cur| {
+            cur.put_u32(self.x);
+            cur.put_u32(self.y);
+            cur.put_u32(self.w);
+            cur.put_u32(self.h);
+        })
     }
 
     fn read_framed<R: Read>(stream: &mut R) -> Result<(Self, usize)> {
-        let mut buf = [0u8; TILE_RECT_LEN];
-        stream.read_exact(&mut buf).location(loc!())?;
-        let rect = Self {
-            x: u32::from_be_bytes(buf[0..4].try_into().unwrap()),
-            y: u32::from_be_bytes(buf[4..8].try_into().unwrap()),
-            w: u32::from_be_bytes(buf[8..12].try_into().unwrap()),
-            h: u32::from_be_bytes(buf[12..16].try_into().unwrap()),
-        };
+        let rect = read_fixed::<TILE_RECT_LEN, _, _>(stream, |cur| {
+            Ok(Self {
+                x: cur.get_u32(),
+                y: cur.get_u32(),
+                w: cur.get_u32(),
+                h: cur.get_u32(),
+            })
+        })?;
         let pixels = rect.checked_pixels().location(loc!())?;
         Ok((rect, pixels))
     }
@@ -877,22 +939,8 @@ impl CopyRect {
         if self.src_x == self.dst_x && self.src_y == self.dst_y {
             bail!("zero displacement in CopyRect: {self:?}");
         }
-        let src_x1 = self
-            .src_x
-            .checked_add(self.w)
-            .context(loc!(), "CopyRect src_x + w overflow")?;
-        let src_y1 = self
-            .src_y
-            .checked_add(self.h)
-            .context(loc!(), "CopyRect src_y + h overflow")?;
-        let dst_x1 = self
-            .dst_x
-            .checked_add(self.w)
-            .context(loc!(), "CopyRect dst_x + w overflow")?;
-        let dst_y1 = self
-            .dst_y
-            .checked_add(self.h)
-            .context(loc!(), "CopyRect dst_y + h overflow")?;
+        let (src_x1, src_y1) = self.src_rect().checked_end().location(loc!())?;
+        let (dst_x1, dst_y1) = self.dst_rect().checked_end().location(loc!())?;
         if src_x1 > buf_width || src_y1 > buf_height || dst_x1 > buf_width || dst_y1 > buf_height {
             bail!("CopyRect {self:?} out of bounds for {buf_width}x{buf_height}");
         }
@@ -984,26 +1032,26 @@ impl CopyRect {
     }
 
     fn write_framed<W: Write>(self, stream: &mut W) -> Result<()> {
-        let mut buf = [0u8; COPY_RECT_LEN];
-        buf[0..4].copy_from_slice(&self.src_x.to_be_bytes());
-        buf[4..8].copy_from_slice(&self.src_y.to_be_bytes());
-        buf[8..12].copy_from_slice(&self.dst_x.to_be_bytes());
-        buf[12..16].copy_from_slice(&self.dst_y.to_be_bytes());
-        buf[16..20].copy_from_slice(&self.w.to_be_bytes());
-        buf[20..24].copy_from_slice(&self.h.to_be_bytes());
-        stream.write_all(&buf).location(loc!())
+        write_fixed::<COPY_RECT_LEN, _>(stream, |cur| {
+            cur.put_u32(self.src_x);
+            cur.put_u32(self.src_y);
+            cur.put_u32(self.dst_x);
+            cur.put_u32(self.dst_y);
+            cur.put_u32(self.w);
+            cur.put_u32(self.h);
+        })
     }
 
     fn read_framed<R: Read>(stream: &mut R) -> Result<Self> {
-        let mut buf = [0u8; COPY_RECT_LEN];
-        stream.read_exact(&mut buf).location(loc!())?;
-        Ok(Self {
-            src_x: u32::from_be_bytes(buf[0..4].try_into().unwrap()),
-            src_y: u32::from_be_bytes(buf[4..8].try_into().unwrap()),
-            dst_x: u32::from_be_bytes(buf[8..12].try_into().unwrap()),
-            dst_y: u32::from_be_bytes(buf[12..16].try_into().unwrap()),
-            w: u32::from_be_bytes(buf[16..20].try_into().unwrap()),
-            h: u32::from_be_bytes(buf[20..24].try_into().unwrap()),
+        read_fixed::<COPY_RECT_LEN, _, _>(stream, |cur| {
+            Ok(Self {
+                src_x: cur.get_u32(),
+                src_y: cur.get_u32(),
+                dst_x: cur.get_u32(),
+                dst_y: cur.get_u32(),
+                w: cur.get_u32(),
+                h: cur.get_u32(),
+            })
         })
     }
 }
@@ -1043,6 +1091,65 @@ pub fn validate_copy_rects(copy_rects: &[CopyRect], buf_width: u32, buf_height: 
     Ok(())
 }
 
+/// Shared 37-byte big-endian prefix for [`RawBufferHeader`] and [`VideoFrame`]:
+/// `frame_seq (8) | client (8) | surface (8) | width (4) | height (4) | stride (4) | format (1)`.
+struct FrameHeaderPrefix {
+    frame_seq: u64,
+    client: ClientId,
+    surface: WlSurfaceId,
+    metadata: BufferMetadata,
+}
+
+impl FrameHeaderPrefix {
+    fn put(
+        frame_seq: u64,
+        client: ClientId,
+        surface: WlSurfaceId,
+        metadata: BufferMetadata,
+        buf: &mut impl BufMut,
+    ) {
+        buf.put_u64(frame_seq);
+        buf.put_u64(client.0);
+        buf.put_u64(surface.0);
+        buf.put_i32(metadata.width);
+        buf.put_i32(metadata.height);
+        buf.put_i32(metadata.stride);
+        buf.put_u8(metadata.format.into());
+    }
+
+    fn get_from(buf: &mut impl Buf) -> Result<Self> {
+        let frame_seq = buf.get_u64();
+        let client = ClientId(buf.get_u64());
+        let surface = WlSurfaceId(buf.get_u64());
+        let width = buf.get_i32();
+        let height = buf.get_i32();
+        let stride = buf.get_i32();
+        let format = decode_tag(buf.get_u8(), "BufferFormat")?;
+        let metadata = BufferMetadata {
+            width,
+            height,
+            stride,
+            format,
+        };
+        metadata.validate().location(loc!())?;
+        Ok(Self {
+            frame_seq,
+            client,
+            surface,
+            metadata,
+        })
+    }
+}
+
+#[inline]
+fn validate_tile_count(n_tiles: usize, width: u32, height: u32) -> Result<()> {
+    let max_tiles = (u64::from(width) * u64::from(height)).min(MAX_FRAME_TILES as u64);
+    if n_tiles as u64 > max_tiles {
+        bail!("tile count {n_tiles} exceeds maximum {max_tiles} for {width}x{height}");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct RawBufferHeader {
     pub frame_seq: u64,
@@ -1072,23 +1179,33 @@ const HEADER_FLAGS_VALID: u8 = HEADER_FLAG_INCREMENTAL
     | HEADER_FLAG_RESET_TILE_CACHE
     | HEADER_FLAG_CACHE_SEQ;
 
-impl Framed for RawBufferHeader {
-    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+impl RawBufferHeader {
+    /// Validates buffer metadata, `CopyRect` invariants, `TileCacheConfig`
+    /// reset bounds, tile count, and per-tile rectangle bounds.
+    pub fn validate(&self) -> Result<()> {
+        self.metadata.validate().location(loc!())?;
+        let width = self.metadata.width as u32;
+        let height = self.metadata.height as u32;
         if !self.copy_rects.is_empty() {
             if !self.incremental {
                 bail!("non-incremental RawBufferHeader cannot carry CopyRects");
             }
-            let width = u32::try_from(self.metadata.width)
-                .context(loc!(), "negative BufferMetadata width")?;
-            let height = u32::try_from(self.metadata.height)
-                .context(loc!(), "negative BufferMetadata height")?;
             validate_copy_rects(&self.copy_rects, width, height).location(loc!())?;
         }
         if let Some(cfg) = self.reset_tile_cache {
             cfg.validate().location(loc!())?;
         }
-        let n_tiles = u32::try_from(self.tile_rects.len())
-            .context(loc!(), "tile_rects length exceeds u32::MAX")?;
+        validate_tile_count(self.tile_rects.len(), width, height).location(loc!())?;
+        for &rect in &self.tile_rects {
+            rect.validate_in_bounds(width, height).location(loc!())?;
+        }
+        Ok(())
+    }
+}
+
+impl Framed for RawBufferHeader {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        self.validate().location(loc!())?;
         let mut flags = 0u8;
         if self.incremental {
             flags |= HEADER_FLAG_INCREMENTAL;
@@ -1102,37 +1219,32 @@ impl Framed for RawBufferHeader {
         if self.cache_seq != 0 {
             flags |= HEADER_FLAG_CACHE_SEQ;
         }
-        let mut buf = [0u8; RAW_BUFFER_HEADER_LEN];
-        buf[0..8].copy_from_slice(&self.frame_seq.to_be_bytes());
-        buf[8..16].copy_from_slice(&self.client.0.to_be_bytes());
-        buf[16..24].copy_from_slice(&self.surface.0.to_be_bytes());
-        buf[24..28].copy_from_slice(&self.metadata.width.to_be_bytes());
-        buf[28..32].copy_from_slice(&self.metadata.height.to_be_bytes());
-        buf[32..36].copy_from_slice(&self.metadata.stride.to_be_bytes());
-        buf[36] = match self.metadata.format {
-            BufferFormat::Argb8888 => 0,
-            BufferFormat::Xrgb8888 => 1,
-        };
-        buf[37] = flags;
-        buf[38..42].copy_from_slice(&n_tiles.to_be_bytes());
-        stream.write_all(&buf).location(loc!())?;
+        write_fixed::<RAW_BUFFER_HEADER_LEN, _>(stream, |cur| {
+            FrameHeaderPrefix::put(
+                self.frame_seq,
+                self.client,
+                self.surface,
+                self.metadata,
+                cur,
+            );
+            cur.put_u8(flags);
+            cur.put_u32(self.tile_rects.len() as u32);
+        })
+        .location(loc!())?;
         if !self.copy_rects.is_empty() {
-            let count = self.copy_rects.len() as u8;
-            stream.write_all(&[count]).location(loc!())?;
+            (self.copy_rects.len() as u8)
+                .framed_write(stream)
+                .location(loc!())?;
             for &cr in &self.copy_rects {
                 cr.write_framed(stream).location(loc!())?;
             }
         }
         if let Some(cfg) = self.reset_tile_cache {
-            let mut cfg_buf = [0u8; 8];
-            cfg_buf[0..4].copy_from_slice(&cfg.l2_budget_bytes.to_be_bytes());
-            cfg_buf[4..8].copy_from_slice(&cfg.max_slots.to_be_bytes());
-            stream.write_all(&cfg_buf).location(loc!())?;
+            write_fixed::<{ TileCacheConfig::WIRE_LEN }, _>(stream, |cur| cfg.put_to(cur))
+                .location(loc!())?;
         }
         if self.cache_seq != 0 {
-            stream
-                .write_all(&self.cache_seq.to_be_bytes())
-                .location(loc!())?;
+            self.cache_seq.framed_write(stream).location(loc!())?;
         }
         for &rect in &self.tile_rects {
             rect.write_framed(stream).location(loc!())?;
@@ -1141,48 +1253,29 @@ impl Framed for RawBufferHeader {
     }
 
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        let mut buf = [0u8; RAW_BUFFER_HEADER_LEN];
-        stream.read_exact(&mut buf).location(loc!())?;
-        let frame_seq = u64::from_be_bytes(buf[0..8].try_into().unwrap());
-        let client = ClientId(u64::from_be_bytes(buf[8..16].try_into().unwrap()));
-        let surface = WlSurfaceId(u64::from_be_bytes(buf[16..24].try_into().unwrap()));
-        let width = i32::from_be_bytes(buf[24..28].try_into().unwrap());
-        let height = i32::from_be_bytes(buf[28..32].try_into().unwrap());
-        let stride = i32::from_be_bytes(buf[32..36].try_into().unwrap());
-        let format = match buf[36] {
-            0 => BufferFormat::Argb8888,
-            1 => BufferFormat::Xrgb8888,
-            tag => bail!("invalid BufferFormat tag: {tag}"),
-        };
-        let flags = buf[37];
-        if (flags & !HEADER_FLAGS_VALID) != 0 {
-            bail!("invalid RawBufferHeader flags: {flags}");
-        }
-        let incremental = (flags & HEADER_FLAG_INCREMENTAL) != 0;
-        let has_copy_rects = (flags & HEADER_FLAG_COPY_RECTS) != 0;
-        let has_reset_tile_cache = (flags & HEADER_FLAG_RESET_TILE_CACHE) != 0;
-        let has_cache_seq = (flags & HEADER_FLAG_CACHE_SEQ) != 0;
-        if has_copy_rects && !incremental {
-            bail!("invalid RawBufferHeader flags: {flags} (CopyRects require incremental)");
-        }
-        let n_tiles = u32::from_be_bytes(buf[38..42].try_into().unwrap()) as usize;
-        let metadata = BufferMetadata {
-            width,
-            height,
-            stride,
-            format,
-        };
-        metadata.validate().location(loc!())?;
-        let width_u32 = width as u32;
-        let height_u32 = height as u32;
-        let max_tiles = (u64::from(width_u32) * u64::from(height_u32)).min(MAX_FRAME_TILES as u64);
-        if n_tiles as u64 > max_tiles {
-            bail!("tile count {n_tiles} exceeds maximum {max_tiles} for {width}x{height}");
-        }
-        let copy_rects = if has_copy_rects {
-            let mut count_buf = [0u8; 1];
-            stream.read_exact(&mut count_buf).location(loc!())?;
-            let count = count_buf[0] as usize;
+        let (prefix, flags, n_tiles) = read_fixed::<RAW_BUFFER_HEADER_LEN, _, _>(stream, |cur| {
+            let prefix = FrameHeaderPrefix::get_from(cur).location(loc!())?;
+            let flags = cur.get_u8();
+            if (flags & !HEADER_FLAGS_VALID) != 0 {
+                bail!("invalid RawBufferHeader flags: {flags}");
+            }
+            if (flags & HEADER_FLAG_COPY_RECTS) != 0 && (flags & HEADER_FLAG_INCREMENTAL) == 0 {
+                bail!("invalid RawBufferHeader flags: {flags} (CopyRects require incremental)");
+            }
+            let n_tiles = cur.get_u32() as usize;
+            validate_tile_count(
+                n_tiles,
+                prefix.metadata.width as u32,
+                prefix.metadata.height as u32,
+            )
+            .location(loc!())?;
+            Ok((prefix, flags, n_tiles))
+        })
+        .location(loc!())?;
+        let width_u32 = prefix.metadata.width as u32;
+        let height_u32 = prefix.metadata.height as u32;
+        let copy_rects = if (flags & HEADER_FLAG_COPY_RECTS) != 0 {
+            let count = usize::from(u8::framed_read(stream).location(loc!())?);
             if count == 0 || count > MAX_COPY_RECTS {
                 bail!("invalid copy_rects count {count}: expected 1..={MAX_COPY_RECTS}");
             }
@@ -1195,22 +1288,19 @@ impl Framed for RawBufferHeader {
         } else {
             Vec::new()
         };
-        let reset_tile_cache = if has_reset_tile_cache {
-            let mut cfg_buf = [0u8; 8];
-            stream.read_exact(&mut cfg_buf).location(loc!())?;
-            let cfg = TileCacheConfig {
-                l2_budget_bytes: u32::from_be_bytes(cfg_buf[0..4].try_into().unwrap()),
-                max_slots: u32::from_be_bytes(cfg_buf[4..8].try_into().unwrap()),
-            };
-            cfg.validate().location(loc!())?;
-            Some(cfg)
+        let reset_tile_cache = if (flags & HEADER_FLAG_RESET_TILE_CACHE) != 0 {
+            Some(
+                read_fixed::<{ TileCacheConfig::WIRE_LEN }, _, _>(
+                    stream,
+                    TileCacheConfig::get_from,
+                )
+                .location(loc!())?,
+            )
         } else {
             None
         };
-        let cache_seq = if has_cache_seq {
-            let mut seq_buf = [0u8; 8];
-            stream.read_exact(&mut seq_buf).location(loc!())?;
-            let seq = u64::from_be_bytes(seq_buf);
+        let cache_seq = if (flags & HEADER_FLAG_CACHE_SEQ) != 0 {
+            let seq = u64::framed_read(stream).location(loc!())?;
             if seq == 0 {
                 bail!("invalid RawBufferHeader cache_seq: 0 with HEADER_FLAG_CACHE_SEQ set");
             }
@@ -1226,11 +1316,11 @@ impl Framed for RawBufferHeader {
             tile_rects.push(rect);
         }
         Ok(Self {
-            frame_seq,
-            client,
-            surface,
-            metadata,
-            incremental,
+            frame_seq: prefix.frame_seq,
+            client: prefix.client,
+            surface: prefix.surface,
+            metadata: prefix.metadata,
+            incremental: (flags & HEADER_FLAG_INCREMENTAL) != 0,
             copy_rects,
             reset_tile_cache,
             cache_seq,
@@ -1273,6 +1363,23 @@ fn zstd_compress_bound(src_size: usize) -> usize {
     }
 }
 
+#[inline]
+fn validate_exact_len(actual: usize, expected: usize, label: &str) -> Result<()> {
+    if actual != expected {
+        bail!("{label} len {actual} != expected {expected}");
+    }
+    Ok(())
+}
+
+#[inline]
+fn validate_zstd_len(actual: usize, expected_uncompressed: usize, label: &str) -> Result<()> {
+    let max_len = zstd_compress_bound(expected_uncompressed);
+    if actual > max_len {
+        bail!("{label} len {actual} exceeds compress_bound {max_len}");
+    }
+    Ok(())
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub enum EncodedBytes {
     Uncompressed(Vec<u8>),
@@ -1300,25 +1407,15 @@ impl EncodedBytes {
 
     fn validate(&self, expected_uncompressed_len: usize) -> Result<()> {
         match self {
-            Self::Uncompressed(data) => {
-                if data.len() != expected_uncompressed_len {
-                    bail!(
-                        "uncompressed payload len {} != expected {expected_uncompressed_len}",
-                        data.len()
-                    );
-                }
-            },
+            Self::Uncompressed(data) => validate_exact_len(
+                data.len(),
+                expected_uncompressed_len,
+                "uncompressed payload",
+            ),
             Self::Zstd(data) => {
-                let max_len = zstd_compress_bound(expected_uncompressed_len);
-                if data.len() > max_len {
-                    bail!(
-                        "zstd payload len {} exceeds compress_bound {max_len}",
-                        data.len()
-                    );
-                }
+                validate_zstd_len(data.len(), expected_uncompressed_len, "zstd payload")
             },
         }
-        Ok(())
     }
 
     fn write_framed<W: Write>(
@@ -1326,43 +1423,25 @@ impl EncodedBytes {
         expected_uncompressed_len: usize,
         stream: &mut W,
     ) -> Result<()> {
-        match self {
-            Self::Uncompressed(data) => {
-                if data.len() != expected_uncompressed_len {
-                    bail!(
-                        "uncompressed payload len {} != expected {expected_uncompressed_len}",
-                        data.len()
-                    );
-                }
-                0u8.framed_write(stream).location(loc!())?;
-                data.framed_write(stream).location(loc!())?;
-            },
-            Self::Zstd(data) => {
-                1u8.framed_write(stream).location(loc!())?;
-                data.framed_write(stream).location(loc!())?;
-            },
-        }
-        Ok(())
+        self.validate(expected_uncompressed_len).location(loc!())?;
+        let (tag, data) = match self {
+            Self::Uncompressed(data) => (CompressionTag::Uncompressed, data),
+            Self::Zstd(data) => (CompressionTag::Zstd, data),
+        };
+        u8::from(tag).framed_write(stream).location(loc!())?;
+        data.framed_write(stream).location(loc!())
     }
 
     fn read_framed<R: Read>(expected_uncompressed_len: usize, stream: &mut R) -> Result<Self> {
-        match u8::framed_read(stream).location(loc!())? {
-            0 => {
-                let len = u32::framed_read(stream).location(loc!())? as usize;
-                if len != expected_uncompressed_len {
-                    bail!("uncompressed payload len {len} != expected {expected_uncompressed_len}");
-                }
-                Ok(Self::Uncompressed(
-                    read_exact_vec(stream, len).location(loc!())?,
-                ))
-            },
-            1 => {
-                let max_len = zstd_compress_bound(expected_uncompressed_len);
-                Ok(Self::Zstd(
-                    read_bounded_vec(stream, max_len).location(loc!())?,
-                ))
-            },
-            tag => bail!("invalid EncodedBytes tag: {tag}"),
+        match read_tag(stream, "EncodedBytes").location(loc!())? {
+            CompressionTag::Uncompressed => Ok(Self::Uncompressed(
+                read_exact_len_vec(stream, expected_uncompressed_len, "uncompressed payload")
+                    .location(loc!())?,
+            )),
+            CompressionTag::Zstd => Ok(Self::Zstd(
+                read_bounded_vec(stream, zstd_compress_bound(expected_uncompressed_len))
+                    .location(loc!())?,
+            )),
         }
     }
 }
@@ -1374,6 +1453,14 @@ impl fmt::Debug for EncodedBytes {
             Self::Zstd(v) => write!(f, "Zstd([{}])", v.len()),
         }
     }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+enum AlphaChannelTag {
+    Constant = 0,
+    Uncompressed = 1,
+    Zstd = 2,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -1401,86 +1488,49 @@ impl AlphaChannel {
     }
 
     fn validate(&self, expected_pixels: usize, has_alpha: bool) -> Result<()> {
+        if matches!(self, Self::Omitted) {
+            return Ok(());
+        }
+        if !has_alpha {
+            bail!("non-omitted AlphaChannel on Xrgb8888 buffer");
+        }
         match self {
-            Self::Omitted => Ok(()),
-            Self::Constant(_) => {
-                if !has_alpha {
-                    bail!("non-omitted AlphaChannel on Xrgb8888 buffer");
-                }
-                Ok(())
-            },
+            Self::Omitted | Self::Constant(_) => Ok(()),
             Self::Uncompressed(data) => {
-                if !has_alpha {
-                    bail!("non-omitted AlphaChannel on Xrgb8888 buffer");
-                }
-                if data.len() != expected_pixels {
-                    bail!(
-                        "uncompressed alpha len {} != expected {expected_pixels}",
-                        data.len()
-                    );
-                }
-                Ok(())
+                validate_exact_len(data.len(), expected_pixels, "uncompressed alpha")
             },
-            Self::Zstd(data) => {
-                if !has_alpha {
-                    bail!("non-omitted AlphaChannel on Xrgb8888 buffer");
-                }
-                let max_len = zstd_compress_bound(expected_pixels);
-                if data.len() > max_len {
-                    bail!(
-                        "zstd alpha len {} exceeds compress_bound {max_len}",
-                        data.len()
-                    );
-                }
-                Ok(())
-            },
+            Self::Zstd(data) => validate_zstd_len(data.len(), expected_pixels, "zstd alpha"),
         }
     }
 
     fn write_framed<W: Write>(&self, expected_pixels: usize, stream: &mut W) -> Result<()> {
-        match self {
+        self.validate(expected_pixels, true).location(loc!())?;
+        let (tag, data) = match self {
             Self::Omitted => bail!("attempted to write omitted AlphaChannel"),
             Self::Constant(a) => {
-                0u8.framed_write(stream).location(loc!())?;
-                a.framed_write(stream).location(loc!())?;
+                return stream
+                    .write_all(&[AlphaChannelTag::Constant.into(), *a])
+                    .location(loc!());
             },
-            Self::Uncompressed(data) => {
-                if data.len() != expected_pixels {
-                    bail!(
-                        "uncompressed alpha len {} != expected {expected_pixels}",
-                        data.len()
-                    );
-                }
-                1u8.framed_write(stream).location(loc!())?;
-                data.framed_write(stream).location(loc!())?;
-            },
-            Self::Zstd(data) => {
-                2u8.framed_write(stream).location(loc!())?;
-                data.framed_write(stream).location(loc!())?;
-            },
-        }
-        Ok(())
+            Self::Uncompressed(data) => (AlphaChannelTag::Uncompressed, data),
+            Self::Zstd(data) => (AlphaChannelTag::Zstd, data),
+        };
+        u8::from(tag).framed_write(stream).location(loc!())?;
+        data.framed_write(stream).location(loc!())
     }
 
     fn read_framed<R: Read>(expected_pixels: usize, stream: &mut R) -> Result<Self> {
-        match u8::framed_read(stream).location(loc!())? {
-            0 => Ok(Self::Constant(u8::framed_read(stream).location(loc!())?)),
-            1 => {
-                let len = u32::framed_read(stream).location(loc!())? as usize;
-                if len != expected_pixels {
-                    bail!("uncompressed alpha len {len} != expected {expected_pixels}");
-                }
-                Ok(Self::Uncompressed(
-                    read_exact_vec(stream, len).location(loc!())?,
-                ))
+        match read_tag(stream, "AlphaChannel").location(loc!())? {
+            AlphaChannelTag::Constant => {
+                Ok(Self::Constant(u8::framed_read(stream).location(loc!())?))
             },
-            2 => {
-                let max_len = zstd_compress_bound(expected_pixels);
-                Ok(Self::Zstd(
-                    read_bounded_vec(stream, max_len).location(loc!())?,
-                ))
-            },
-            tag => bail!("invalid AlphaChannel tag: {tag}"),
+            AlphaChannelTag::Uncompressed => Ok(Self::Uncompressed(
+                read_exact_len_vec(stream, expected_pixels, "uncompressed alpha")
+                    .location(loc!())?,
+            )),
+            AlphaChannelTag::Zstd => Ok(Self::Zstd(
+                read_bounded_vec(stream, zstd_compress_bound(expected_pixels)).location(loc!())?,
+            )),
         }
     }
 }
@@ -1519,22 +1569,8 @@ fn validate_sub_rect_step(
     sub_rect: TileRect,
 ) -> Result<usize> {
     let sub_px = sub_rect.checked_pixels().location(loc!())?;
-    let parent_x1 = parent
-        .x
-        .checked_add(parent.w)
-        .context(loc!(), "parent TileRect x + w overflow")?;
-    let parent_y1 = parent
-        .y
-        .checked_add(parent.h)
-        .context(loc!(), "parent TileRect y + h overflow")?;
-    let sx1 = sub_rect
-        .x
-        .checked_add(sub_rect.w)
-        .context(loc!(), "SubTile x + w overflow")?;
-    let sy1 = sub_rect
-        .y
-        .checked_add(sub_rect.h)
-        .context(loc!(), "SubTile y + h overflow")?;
+    let (parent_x1, parent_y1) = parent.checked_end().location(loc!())?;
+    let (sx1, sy1) = sub_rect.checked_end().location(loc!())?;
     if sub_rect.x < parent.x || sub_rect.y < parent.y || sx1 > parent_x1 || sy1 > parent_y1 {
         bail!("SubTile {sub_rect:?} lies outside parent TileRect {parent:?}");
     }
@@ -1601,21 +1637,79 @@ pub enum TilePayload {
     CacheHit(CacheHitRef),
 }
 
-const PAYLOAD_TAG_SOLID_OPAQUE: u8 = 0;
-const PAYLOAD_TAG_SOLID_ALPHA: u8 = 1;
-const PAYLOAD_TAG_PALETTE_OPAQUE: u8 = 2;
-const PAYLOAD_TAG_PALETTE_ALPHA: u8 = 3;
-const PAYLOAD_TAG_AOS_OPAQUE: u8 = 4;
-const PAYLOAD_TAG_AOS_ALPHA: u8 = 5;
-const PAYLOAD_TAG_JPEG_OPAQUE: u8 = 6;
-const PAYLOAD_TAG_JPEG_ALPHA: u8 = 7;
-const PAYLOAD_TAG_SPLIT: u8 = 8;
-const PAYLOAD_TAG_CACHE_HIT: u8 = 9;
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+enum PayloadTag {
+    SolidOpaque = 0,
+    SolidAlpha = 1,
+    PaletteOpaque = 2,
+    PaletteAlpha = 3,
+    AosOpaque = 4,
+    AosAlpha = 5,
+    JpegOpaque = 6,
+    JpegAlpha = 7,
+    Split = 8,
+    CacheHit = 9,
+}
+
+impl PayloadTag {
+    #[inline]
+    const fn has_alpha(self) -> bool {
+        matches!(
+            self,
+            Self::SolidAlpha | Self::PaletteAlpha | Self::AosAlpha | Self::JpegAlpha
+        )
+    }
+}
+
 const PAYLOAD_FLAG_CACHE_PUT: u8 = 0x80;
 const PAYLOAD_FLAG_CACHE_PUT_MAIN: u8 = 0x40;
 const PAYLOAD_FLAGS_CACHE_PUT: u8 = PAYLOAD_FLAG_CACHE_PUT | PAYLOAD_FLAG_CACHE_PUT_MAIN;
 
+fn write_payload_tag<W: Write>(
+    tag: PayloadTag,
+    cache_put: Option<CachePut>,
+    stream: &mut W,
+) -> Result<()> {
+    let raw_tag = u8::from(tag);
+    match cache_put {
+        Some(put) => {
+            let flags = if put.admit_main {
+                PAYLOAD_FLAGS_CACHE_PUT
+            } else {
+                PAYLOAD_FLAG_CACHE_PUT
+            };
+            write_fixed::<4, _>(stream, |cur| {
+                cur.put_u8(raw_tag | flags);
+                cur.put_uint(u64::from(put.slot_id), 3);
+            })
+        },
+        None => raw_tag.framed_write(stream).location(loc!()),
+    }
+}
+
 impl LeafPayload {
+    const fn wire_tag(&self) -> PayloadTag {
+        match self {
+            Self::Solid(px) if px[3] == 0xFF => PayloadTag::SolidOpaque,
+            Self::Solid(_) => PayloadTag::SolidAlpha,
+            Self::Palette {
+                has_alpha: true, ..
+            } => PayloadTag::PaletteAlpha,
+            Self::Palette { .. } => PayloadTag::PaletteOpaque,
+            Self::AosZstd {
+                alpha: AlphaChannel::Omitted,
+                ..
+            } => PayloadTag::AosOpaque,
+            Self::AosZstd { .. } => PayloadTag::AosAlpha,
+            Self::Jpeg {
+                alpha: AlphaChannel::Omitted,
+                ..
+            } => PayloadTag::JpegOpaque,
+            Self::Jpeg { .. } => PayloadTag::JpegAlpha,
+        }
+    }
+
     fn payload_len(&self) -> usize {
         match self {
             Self::Solid(px) => {
@@ -1694,12 +1788,7 @@ impl LeafPayload {
                 alpha,
             } => {
                 let expected_pred_len = (rect.h as usize).div_ceil(4);
-                if predictors.len() != expected_pred_len {
-                    bail!(
-                        "predictors len {} != expected {expected_pred_len}",
-                        predictors.len()
-                    );
-                }
+                validate_exact_len(predictors.len(), expected_pred_len, "predictors")?;
                 color.validate(pixels * 3).location(loc!())?;
                 alpha.validate(pixels, has_alpha).location(loc!())
             },
@@ -1708,11 +1797,7 @@ impl LeafPayload {
                 data,
                 alpha,
             } => {
-                if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(quality) {
-                    bail!(
-                        "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
-                    );
-                }
+                validate_jpeg_quality(*quality)?;
                 let max_bytes = max_jpeg_bytes(pixels);
                 if data.is_empty() || data.len() > max_bytes {
                     bail!(
@@ -1725,36 +1810,14 @@ impl LeafPayload {
         }
     }
 
-    fn write_framed_with_put<W: Write>(
-        &self,
-        rect: TileRect,
-        pixels: usize,
-        has_alpha: bool,
-        cache_put: Option<CachePut>,
-        stream: &mut W,
-    ) -> Result<()> {
-        let put_flags = match cache_put {
-            Some(put) if put.admit_main => PAYLOAD_FLAGS_CACHE_PUT,
-            Some(_) => PAYLOAD_FLAG_CACHE_PUT,
-            None => 0,
-        };
-        let write_tag = |tag: u8, stream: &mut W| -> Result<()> {
-            (tag | put_flags).framed_write(stream).location(loc!())?;
-            if let Some(put) = cache_put {
-                write_u24(put.slot_id, stream).location(loc!())?;
-            }
-            Ok(())
-        };
+    /// Writes the wire body of a pre-validated [`LeafPayload`] after its tag
+    /// (and optional `CachePut` slot ID) have already been emitted.
+    fn write_body_framed<W: Write>(&self, pixels: usize, stream: &mut W) -> Result<()> {
         match self {
             Self::Solid(px) => {
                 if px[3] == 0xFF {
-                    write_tag(PAYLOAD_TAG_SOLID_OPAQUE, stream)?;
                     stream.write_all(&px[0..3]).location(loc!())?;
                 } else {
-                    if !has_alpha {
-                        bail!("translucent Solid tile on Xrgb8888 buffer");
-                    }
-                    write_tag(PAYLOAD_TAG_SOLID_ALPHA, stream)?;
                     stream.write_all(px).location(loc!())?;
                 }
             },
@@ -1763,26 +1826,8 @@ impl LeafPayload {
                 palette,
                 data,
             } => {
-                if *pal_alpha && !has_alpha {
-                    bail!("translucent Palette tile on Xrgb8888 buffer");
-                }
                 let entry_bytes = if *pal_alpha { 4 } else { 3 };
-                if !palette.len().is_multiple_of(entry_bytes) {
-                    bail!(
-                        "palette byte len {} is not a multiple of {entry_bytes}",
-                        palette.len()
-                    );
-                }
                 let n_colors = palette.len() / entry_bytes;
-                if !(2..=256).contains(&n_colors) {
-                    bail!("invalid palette color count {n_colors}");
-                }
-                let tag = if *pal_alpha {
-                    PAYLOAD_TAG_PALETTE_ALPHA
-                } else {
-                    PAYLOAD_TAG_PALETTE_OPAQUE
-                };
-                write_tag(tag, stream)?;
                 ((n_colors - 2) as u8)
                     .framed_write(stream)
                     .location(loc!())?;
@@ -1795,25 +1840,9 @@ impl LeafPayload {
                 color,
                 alpha,
             } => {
-                let expected_pred_len = (rect.h as usize).div_ceil(4);
-                if predictors.len() != expected_pred_len {
-                    bail!(
-                        "predictors len {} != expected {expected_pred_len}",
-                        predictors.len()
-                    );
-                }
-                let color_bytes = pixels * 3;
-                if matches!(alpha, AlphaChannel::Omitted) {
-                    write_tag(PAYLOAD_TAG_AOS_OPAQUE, stream)?;
-                    stream.write_all(predictors).location(loc!())?;
-                    color.write_framed(color_bytes, stream).location(loc!())?;
-                } else {
-                    if !has_alpha {
-                        bail!("non-omitted AlphaChannel on Xrgb8888 buffer");
-                    }
-                    write_tag(PAYLOAD_TAG_AOS_ALPHA, stream)?;
-                    stream.write_all(predictors).location(loc!())?;
-                    color.write_framed(color_bytes, stream).location(loc!())?;
+                stream.write_all(predictors).location(loc!())?;
+                color.write_framed(pixels * 3, stream).location(loc!())?;
+                if !matches!(alpha, AlphaChannel::Omitted) {
                     alpha.write_framed(pixels, stream).location(loc!())?;
                 }
             },
@@ -1822,29 +1851,9 @@ impl LeafPayload {
                 data,
                 alpha,
             } => {
-                if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(quality) {
-                    bail!(
-                        "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
-                    );
-                }
-                let max_bytes = max_jpeg_bytes(pixels);
-                if data.is_empty() || data.len() > max_bytes {
-                    bail!(
-                        "invalid JPEG payload len {} (expected 1..={max_bytes})",
-                        data.len()
-                    );
-                }
-                if matches!(alpha, AlphaChannel::Omitted) {
-                    write_tag(PAYLOAD_TAG_JPEG_OPAQUE, stream)?;
-                    quality.framed_write(stream).location(loc!())?;
-                    data.framed_write(stream).location(loc!())?;
-                } else {
-                    if !has_alpha {
-                        bail!("non-omitted AlphaChannel on Xrgb8888 buffer");
-                    }
-                    write_tag(PAYLOAD_TAG_JPEG_ALPHA, stream)?;
-                    quality.framed_write(stream).location(loc!())?;
-                    data.framed_write(stream).location(loc!())?;
+                quality.framed_write(stream).location(loc!())?;
+                data.framed_write(stream).location(loc!())?;
+                if !matches!(alpha, AlphaChannel::Omitted) {
                     alpha.write_framed(pixels, stream).location(loc!())?;
                 }
             },
@@ -1859,35 +1868,36 @@ impl LeafPayload {
         has_alpha: bool,
         stream: &mut W,
     ) -> Result<()> {
-        self.write_framed_with_put(rect, pixels, has_alpha, None, stream)
+        self.validate(rect, pixels, has_alpha).location(loc!())?;
+        u8::from(self.wire_tag())
+            .framed_write(stream)
+            .location(loc!())?;
+        self.write_body_framed(pixels, stream)
     }
 
     fn read_framed_with_tag<R: Read>(
-        tag: u8,
+        tag: PayloadTag,
         rect: TileRect,
         pixels: usize,
         has_alpha: bool,
         stream: &mut R,
     ) -> Result<Self> {
+        if tag.has_alpha() && !has_alpha {
+            bail!("unexpected translucent {tag:?} payload on Xrgb8888 buffer");
+        }
         match tag {
-            PAYLOAD_TAG_SOLID_OPAQUE => {
+            PayloadTag::SolidOpaque => {
                 let mut bgr = [0u8; 3];
                 stream.read_exact(&mut bgr).location(loc!())?;
                 Ok(Self::Solid([bgr[0], bgr[1], bgr[2], 0xFF]))
             },
-            PAYLOAD_TAG_SOLID_ALPHA => {
-                if !has_alpha {
-                    bail!("unexpected translucent Solid tile on Xrgb8888 buffer");
-                }
+            PayloadTag::SolidAlpha => {
                 let mut bgra = [0u8; 4];
                 stream.read_exact(&mut bgra).location(loc!())?;
                 Ok(Self::Solid(bgra))
             },
-            PAYLOAD_TAG_PALETTE_OPAQUE | PAYLOAD_TAG_PALETTE_ALPHA => {
-                let pal_alpha = tag == PAYLOAD_TAG_PALETTE_ALPHA;
-                if pal_alpha && !has_alpha {
-                    bail!("unexpected translucent Palette tile on Xrgb8888 buffer");
-                }
+            PayloadTag::PaletteOpaque | PayloadTag::PaletteAlpha => {
+                let pal_alpha = tag.has_alpha();
                 let n_colors_minus_2 = u8::framed_read(stream).location(loc!())?;
                 if n_colors_minus_2 > 254 {
                     bail!("invalid palette count tag: {n_colors_minus_2}");
@@ -1903,15 +1913,11 @@ impl LeafPayload {
                     data,
                 })
             },
-            PAYLOAD_TAG_AOS_OPAQUE | PAYLOAD_TAG_AOS_ALPHA => {
-                let with_alpha = tag == PAYLOAD_TAG_AOS_ALPHA;
-                if with_alpha && !has_alpha {
-                    bail!("unexpected alpha payload on Xrgb8888 buffer");
-                }
+            PayloadTag::AosOpaque | PayloadTag::AosAlpha => {
                 let pred_len = (rect.h as usize).div_ceil(4);
                 let predictors = read_exact_vec(stream, pred_len).location(loc!())?;
                 let color = EncodedBytes::read_framed(pixels * 3, stream).location(loc!())?;
-                let alpha = if with_alpha {
+                let alpha = if tag.has_alpha() {
                     AlphaChannel::read_framed(pixels, stream).location(loc!())?
                 } else {
                     AlphaChannel::Omitted
@@ -1922,22 +1928,14 @@ impl LeafPayload {
                     alpha,
                 })
             },
-            PAYLOAD_TAG_JPEG_OPAQUE | PAYLOAD_TAG_JPEG_ALPHA => {
-                let with_alpha = tag == PAYLOAD_TAG_JPEG_ALPHA;
-                if with_alpha && !has_alpha {
-                    bail!("unexpected alpha payload on Xrgb8888 buffer");
-                }
+            PayloadTag::JpegOpaque | PayloadTag::JpegAlpha => {
                 let quality = u8::framed_read(stream).location(loc!())?;
-                if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
-                    bail!(
-                        "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
-                    );
-                }
+                validate_jpeg_quality(quality)?;
                 let data = read_bounded_vec(stream, max_jpeg_bytes(pixels)).location(loc!())?;
                 if data.is_empty() {
                     bail!("empty JPEG payload");
                 }
-                let alpha = if with_alpha {
+                let alpha = if tag.has_alpha() {
                     AlphaChannel::read_framed(pixels, stream).location(loc!())?
                 } else {
                     AlphaChannel::Omitted
@@ -1948,7 +1946,7 @@ impl LeafPayload {
                     alpha,
                 })
             },
-            _ => bail!("invalid LeafPayload tag: {tag}"),
+            PayloadTag::Split | PayloadTag::CacheHit => bail!("invalid LeafPayload tag: {tag:?}"),
         }
     }
 
@@ -1958,7 +1956,7 @@ impl LeafPayload {
         has_alpha: bool,
         stream: &mut R,
     ) -> Result<Self> {
-        let tag = u8::framed_read(stream).location(loc!())?;
+        let tag = read_tag(stream, "LeafPayload").location(loc!())?;
         Self::read_framed_with_tag(tag, rect, pixels, has_alpha, stream)
     }
 }
@@ -2039,7 +2037,11 @@ impl TilePayload {
     pub(crate) fn normalize_origin(&mut self, origin_x: u32, origin_y: u32) {
         if let Self::Split(subs) = self {
             for sub in subs {
-                debug_assert!(sub.rect.x >= origin_x && sub.rect.y >= origin_y);
+                assert!(
+                    sub.rect.x >= origin_x && sub.rect.y >= origin_y,
+                    "SubTile {:?} origin precedes parent ({origin_x}, {origin_y})",
+                    sub.rect,
+                );
                 sub.rect.x -= origin_x;
                 sub.rect.y -= origin_y;
             }
@@ -2076,31 +2078,18 @@ impl TilePayload {
         cache_put: Option<CachePut>,
         stream: &mut W,
     ) -> Result<()> {
-        if let Some(put) = cache_put
-            && put.slot_id as usize >= MAX_WIRE_TILE_CACHE_SLOTS
-        {
-            bail!(
-                "tile cache_put slot_id {} out of range (max {MAX_WIRE_TILE_CACHE_SLOTS})",
-                put.slot_id
-            );
+        if let Some(put) = cache_put {
+            validate_cache_slot_id(put.slot_id).location(loc!())?;
         }
         match self {
             Self::Leaf(leaf) => {
-                leaf.write_framed_with_put(rect, pixels, has_alpha, cache_put, stream)
+                leaf.validate(rect, pixels, has_alpha).location(loc!())?;
+                write_payload_tag(leaf.wire_tag(), cache_put, stream)?;
+                leaf.write_body_framed(pixels, stream)
             },
             Self::Split(sub_tiles) => {
                 validate_split_rects(rect, sub_tiles).location(loc!())?;
-                let put_flags = match cache_put {
-                    Some(put) if put.admit_main => PAYLOAD_FLAGS_CACHE_PUT,
-                    Some(_) => PAYLOAD_FLAG_CACHE_PUT,
-                    None => 0,
-                };
-                (PAYLOAD_TAG_SPLIT | put_flags)
-                    .framed_write(stream)
-                    .location(loc!())?;
-                if let Some(put) = cache_put {
-                    write_u24(put.slot_id, stream).location(loc!())?;
-                }
+                write_payload_tag(PayloadTag::Split, cache_put, stream)?;
                 (sub_tiles.len() as u8)
                     .framed_write(stream)
                     .location(loc!())?;
@@ -2119,11 +2108,10 @@ impl TilePayload {
                 }
                 hit_ref.validate_for_rect(rect).location(loc!())?;
                 let packed = hit_ref.to_u24().location(loc!())?;
-                PAYLOAD_TAG_CACHE_HIT
-                    .framed_write(stream)
-                    .location(loc!())?;
-                write_u24(packed, stream).location(loc!())?;
-                Ok(())
+                write_fixed::<4, _>(stream, |cur| {
+                    cur.put_u8(PayloadTag::CacheHit.into());
+                    cur.put_uint(u64::from(packed), 3);
+                })
             },
         }
     }
@@ -2140,8 +2128,8 @@ impl TilePayload {
         if admit_main && !is_put {
             bail!("invalid TilePayload tag {raw_tag:#04x}: CACHE_PUT_MAIN without CACHE_PUT");
         }
-        let tag = raw_tag & !PAYLOAD_FLAGS_CACHE_PUT;
-        if tag == PAYLOAD_TAG_CACHE_HIT {
+        let tag: PayloadTag = decode_tag(raw_tag & !PAYLOAD_FLAGS_CACHE_PUT, "TilePayload")?;
+        if tag == PayloadTag::CacheHit {
             if is_put {
                 bail!("CacheHit payload cannot also carry CachePut flag");
             }
@@ -2150,16 +2138,9 @@ impl TilePayload {
             hit_ref.validate_for_rect(rect).location(loc!())?;
             return Ok((None, Self::CacheHit(hit_ref)));
         }
-        if tag > PAYLOAD_TAG_SPLIT {
-            bail!("invalid TilePayload tag: {raw_tag}");
-        }
         let cache_put = if is_put {
             let slot_id = read_u24(stream).location(loc!())?;
-            if slot_id as usize >= MAX_WIRE_TILE_CACHE_SLOTS {
-                bail!(
-                    "tile cache_put slot_id {slot_id} out of range (max {MAX_WIRE_TILE_CACHE_SLOTS})"
-                );
-            }
+            validate_cache_slot_id(slot_id).location(loc!())?;
             Some(CachePut {
                 slot_id,
                 admit_main,
@@ -2167,41 +2148,43 @@ impl TilePayload {
         } else {
             None
         };
-        if tag == PAYLOAD_TAG_SPLIT {
-            if !is_splittable_rect(rect) {
-                bail!("unexpected Split payload on non-splittable tile {rect:?}");
-            }
-            let n_sub = usize::from(u8::framed_read(stream).location(loc!())?);
-            if !(2..=4).contains(&n_sub) {
-                bail!("invalid Split sub-tile count {n_sub}: expected 2..=4");
-            }
-            let mut sub_tiles = Vec::with_capacity(n_sub);
-            let mut covered_area = 0u64;
-            for _ in 0..n_sub {
-                let (sub_rect, sub_px) = TileRect::read_framed(stream).location(loc!())?;
-                validate_sub_rect_step(rect, &sub_tiles, sub_rect).location(loc!())?;
-                let payload = LeafPayload::read_framed(sub_rect, sub_px, has_alpha, stream)
-                    .location(loc!())?;
-                covered_area += sub_px as u64;
-                sub_tiles.push(SubTile {
-                    rect: sub_rect,
-                    payload,
-                });
-            }
-            if covered_area != pixels as u64 {
-                bail!(
-                    "Split sub-tiles cover {covered_area} pixels, expected {pixels} for {rect:?}"
-                );
-            }
-            Ok((cache_put, Self::Split(sub_tiles)))
-        } else {
-            Ok((
+        match tag {
+            PayloadTag::Split => {
+                if !is_splittable_rect(rect) {
+                    bail!("unexpected Split payload on non-splittable tile {rect:?}");
+                }
+                let n_sub = usize::from(u8::framed_read(stream).location(loc!())?);
+                if !(2..=4).contains(&n_sub) {
+                    bail!("invalid Split sub-tile count {n_sub}: expected 2..=4");
+                }
+                let mut sub_tiles = Vec::with_capacity(n_sub);
+                let mut covered_area = 0u64;
+                for _ in 0..n_sub {
+                    let (sub_rect, sub_px) = TileRect::read_framed(stream).location(loc!())?;
+                    validate_sub_rect_step(rect, &sub_tiles, sub_rect).location(loc!())?;
+                    let payload = LeafPayload::read_framed(sub_rect, sub_px, has_alpha, stream)
+                        .location(loc!())?;
+                    covered_area += sub_px as u64;
+                    sub_tiles.push(SubTile {
+                        rect: sub_rect,
+                        payload,
+                    });
+                }
+                if covered_area != pixels as u64 {
+                    bail!(
+                        "Split sub-tiles cover {covered_area} pixels, expected {pixels} for {rect:?}"
+                    );
+                }
+                Ok((cache_put, Self::Split(sub_tiles)))
+            },
+            PayloadTag::CacheHit => unreachable!("CacheHit handled above"),
+            leaf_tag => Ok((
                 cache_put,
                 Self::Leaf(
-                    LeafPayload::read_framed_with_tag(tag, rect, pixels, has_alpha, stream)
+                    LeafPayload::read_framed_with_tag(leaf_tag, rect, pixels, has_alpha, stream)
                         .location(loc!())?,
                 ),
-            ))
+            )),
         }
     }
 }
@@ -2214,6 +2197,17 @@ impl fmt::Debug for TilePayload {
             Self::CacheHit(hit_ref) => f.debug_tuple("CacheHit").field(hit_ref).finish(),
         }
     }
+}
+
+#[inline]
+fn tile_rect_at(tile_rects: &[TileRect], tile_idx: u32) -> Result<TileRect> {
+    let Some(&rect) = tile_rects.get(tile_idx as usize) else {
+        bail!(
+            "tile_idx {tile_idx} out of bounds for {} tiles",
+            tile_rects.len()
+        );
+    };
+    Ok(rect)
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -2247,12 +2241,7 @@ impl CompressedTile {
         stream: &mut R,
     ) -> Result<Self> {
         let tile_idx = u32::framed_read(stream).location(loc!())?;
-        let rect = *tile_rects.get(tile_idx as usize).with_context(loc!(), || {
-            format!(
-                "tile_idx {tile_idx} out of bounds for {} tiles",
-                tile_rects.len()
-            )
-        })?;
+        let rect = tile_rect_at(tile_rects, tile_idx).location(loc!())?;
         let pixels = rect.checked_pixels().location(loc!())?;
         let (cache_put, payload) =
             TilePayload::read_framed(rect, pixels, has_alpha, stream).location(loc!())?;
@@ -2279,16 +2268,29 @@ impl CompressedTiles {
 
 const MAX_COALESCED_TILE_BYTES: usize = 256 * 1024;
 
-/// Per-tile stream marker indicating the next item is a framed `CompressedTile`.
-pub const TILE_STREAM_TILE: u8 = 0;
+/// Per-tile stream marker framing items inside a `RawBuffer` tile stream.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+pub enum TileStreamMarker {
+    /// The next item is a framed [`CompressedTile`].
+    Tile = 0,
+    /// An interleaved high-priority compressed `Object` payload precedes the
+    /// next tile in the `RawBuffer` stream.
+    InterleavedObject = 1,
+    /// The server displaced this client mid-`RawBuffer` and is terminating the
+    /// stream immediately.
+    Displaced = 2,
+}
 
-/// Per-tile stream marker indicating an interleaved high-priority compressed
-/// `Object` payload precedes the next tile in the `RawBuffer` stream.
-pub const TILE_STREAM_INTERLEAVED_OBJECT: u8 = 1;
+impl Framed for TileStreamMarker {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        u8::from(*self).framed_write(stream)
+    }
 
-/// Per-tile stream marker indicating the server displaced this client
-/// mid-`RawBuffer` and is terminating the stream immediately.
-pub const TILE_STREAM_DISPLACED: u8 = 2;
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
+        read_tag(stream, "tile stream marker")
+    }
+}
 
 /// Action returned by the high-priority interleave callback inside
 /// [`StreamingCompressedTiles::framed_write_with_interleave`].
@@ -2304,8 +2306,8 @@ pub enum TileInterleaveAction {
 pub enum TileStreamWriteOutcome {
     /// All planned tiles were written with the reported compressed byte count.
     Completed(usize),
-    /// The connection was displaced mid-frame and [`TILE_STREAM_DISPLACED`] was
-    /// written and flushed.
+    /// The connection was displaced mid-frame and [`TileStreamMarker::Displaced`]
+    /// was written and flushed.
     Displaced,
 }
 
@@ -2314,7 +2316,7 @@ pub enum TileStreamWriteOutcome {
 pub enum TileStreamReadOutcome {
     /// All planned tiles were read and forwarded to `tiles_rx`.
     Completed,
-    /// The peer terminated the stream early with [`TILE_STREAM_DISPLACED`].
+    /// The peer terminated the stream early with [`TileStreamMarker::Displaced`].
     Displaced,
 }
 
@@ -2324,19 +2326,33 @@ fn write_stream_tile<W: Write>(
     has_alpha: bool,
     stream: &mut W,
 ) -> Result<usize> {
-    let rect = *tile_rects
-        .get(tile.tile_idx as usize)
-        .with_context(loc!(), || {
-            format!(
-                "tile_idx {} out of bounds for {} tiles",
-                tile.tile_idx,
-                tile_rects.len()
-            )
-        })?;
-    TILE_STREAM_TILE.framed_write(stream).location(loc!())?;
+    let rect = tile_rect_at(tile_rects, tile.tile_idx).location(loc!())?;
+    TileStreamMarker::Tile
+        .framed_write(stream)
+        .location(loc!())?;
     tile.write_framed(rect, has_alpha, stream)
         .location(loc!())?;
     Ok(tile.compressed_len())
+}
+
+fn drain_high_and_flush<W, F>(stream: &mut W, drain_high: &mut F) -> Result<TileInterleaveAction>
+where
+    W: Write,
+    F: FnMut(&mut W) -> Result<TileInterleaveAction>,
+{
+    let action = drain_high(stream).location(loc!())?;
+    if action == TileInterleaveAction::FlushedObjects {
+        stream.flush().location(loc!())?;
+    }
+    Ok(action)
+}
+
+fn finish_displaced<W: Write>(stream: &mut W) -> Result<TileStreamWriteOutcome> {
+    TileStreamMarker::Displaced
+        .framed_write(stream)
+        .location(loc!())?;
+    stream.flush().location(loc!())?;
+    Ok(TileStreamWriteOutcome::Displaced)
 }
 
 fn recv_tile_or_interleave<W, F>(
@@ -2363,18 +2379,14 @@ where
             Ok(()) | Err(crossbeam_channel::TryRecvError::Empty) => {},
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
                 *high_notify = None;
-                match drain_high(stream).location(loc!())? {
-                    TileInterleaveAction::None => {},
-                    TileInterleaveAction::FlushedObjects => stream.flush().location(loc!())?,
-                    TileInterleaveAction::Displaced => return Ok(None),
+                if drain_high_and_flush(stream, drain_high)? == TileInterleaveAction::Displaced {
+                    return Ok(None);
                 }
                 continue;
             },
         }
-        match drain_high(stream).location(loc!())? {
-            TileInterleaveAction::None => {},
-            TileInterleaveAction::FlushedObjects => stream.flush().location(loc!())?,
-            TileInterleaveAction::Displaced => return Ok(None),
+        if drain_high_and_flush(stream, drain_high)? == TileInterleaveAction::Displaced {
+            return Ok(None);
         }
         crossbeam_channel::select! {
             recv(tiles) -> tile_res => {
@@ -2386,10 +2398,8 @@ where
                 if notify_res.is_err() {
                     *high_notify = None;
                 }
-                match drain_high(stream).location(loc!())? {
-                    TileInterleaveAction::None => {},
-                    TileInterleaveAction::FlushedObjects => stream.flush().location(loc!())?,
-                    TileInterleaveAction::Displaced => return Ok(None),
+                if drain_high_and_flush(stream, drain_high)? == TileInterleaveAction::Displaced {
+                    return Ok(None);
                 }
             },
         }
@@ -2431,8 +2441,8 @@ impl StreamingCompressedTiles {
     /// Streams `RawBufferHeader` followed by marker-framed tiles, invoking
     /// `drain_high` at every tile boundary (and while waiting for tiles when
     /// `high_notify` is provided) so high-priority objects can interleave
-    /// immediately with a `TILE_STREAM_INTERLEAVED_OBJECT` marker or abort
-    /// cleanly with [`TILE_STREAM_DISPLACED`] if the peer is displaced.
+    /// immediately with [`TileStreamMarker::InterleavedObject`] or abort
+    /// cleanly with [`TileStreamMarker::Displaced`] if the peer is displaced.
     pub fn framed_write_with_interleave<W, F>(
         self,
         stream: &mut W,
@@ -2455,16 +2465,8 @@ impl StreamingCompressedTiles {
         let mut total_compressed_size = 0;
 
         while remaining > 0 {
-            match drain_high(stream).location(loc!())? {
-                TileInterleaveAction::None => {},
-                TileInterleaveAction::FlushedObjects => stream.flush().location(loc!())?,
-                TileInterleaveAction::Displaced => {
-                    TILE_STREAM_DISPLACED
-                        .framed_write(stream)
-                        .location(loc!())?;
-                    stream.flush().location(loc!())?;
-                    return Ok(TileStreamWriteOutcome::Displaced);
-                },
+            if drain_high_and_flush(stream, &mut drain_high)? == TileInterleaveAction::Displaced {
+                return finish_displaced(stream);
             }
 
             let tile = match self.tiles.try_recv() {
@@ -2481,22 +2483,12 @@ impl StreamingCompressedTiles {
                     )
                     .location(loc!())?
                     else {
-                        TILE_STREAM_DISPLACED
-                            .framed_write(stream)
-                            .location(loc!())?;
-                        stream.flush().location(loc!())?;
-                        return Ok(TileStreamWriteOutcome::Displaced);
+                        return finish_displaced(stream);
                     };
-                    match drain_high(stream).location(loc!())? {
-                        TileInterleaveAction::None => {},
-                        TileInterleaveAction::FlushedObjects => stream.flush().location(loc!())?,
-                        TileInterleaveAction::Displaced => {
-                            TILE_STREAM_DISPLACED
-                                .framed_write(stream)
-                                .location(loc!())?;
-                            stream.flush().location(loc!())?;
-                            return Ok(TileStreamWriteOutcome::Displaced);
-                        },
+                    if drain_high_and_flush(stream, &mut drain_high)?
+                        == TileInterleaveAction::Displaced
+                    {
+                        return finish_displaced(stream);
                     }
                     tile
                 },
@@ -2508,19 +2500,10 @@ impl StreamingCompressedTiles {
             remaining -= 1;
 
             while remaining > 0 && batch_bytes < MAX_COALESCED_TILE_BYTES {
-                match drain_high(stream).location(loc!())? {
+                match drain_high_and_flush(stream, &mut drain_high)? {
                     TileInterleaveAction::None => {},
-                    TileInterleaveAction::FlushedObjects => {
-                        stream.flush().location(loc!())?;
-                        batch_bytes = 0;
-                    },
-                    TileInterleaveAction::Displaced => {
-                        TILE_STREAM_DISPLACED
-                            .framed_write(stream)
-                            .location(loc!())?;
-                        stream.flush().location(loc!())?;
-                        return Ok(TileStreamWriteOutcome::Displaced);
-                    },
+                    TileInterleaveAction::FlushedObjects => batch_bytes = 0,
+                    TileInterleaveAction::Displaced => return finish_displaced(stream),
                 }
                 let Ok(tile) = self.tiles.try_recv() else {
                     break;
@@ -2581,39 +2564,29 @@ impl CompressedTileStream {
         })
         .location(loc!())?;
 
+        let forward_err = |err: anyhow::Error| -> anyhow::Error {
+            _ = tiles_tx.send(Err(anyhow!("{err:#}")));
+            err
+        };
+
         for _ in 0..n_tiles {
             let tile = loop {
-                let marker = match u8::framed_read(stream) {
-                    Ok(marker) => marker,
-                    Err(err) => {
-                        _ = tiles_tx.send(Err(anyhow!("{err:#}")));
-                        return Err(err).location(loc!());
+                match TileStreamMarker::framed_read(stream)
+                    .map_err(forward_err)
+                    .location(loc!())?
+                {
+                    TileStreamMarker::Tile => {
+                        break CompressedTile::read_framed(&tile_rects, has_alpha, stream)
+                            .map_err(forward_err)
+                            .location(loc!())?;
                     },
-                };
-                match marker {
-                    TILE_STREAM_TILE => {
-                        match CompressedTile::read_framed(&tile_rects, has_alpha, stream) {
-                            Ok(tile) => break tile,
-                            Err(err) => {
-                                _ = tiles_tx.send(Err(anyhow!("{err:#}")));
-                                return Err(err).location(loc!());
-                            },
-                        }
+                    TileStreamMarker::InterleavedObject => {
+                        on_interleaved_object(stream)
+                            .map_err(forward_err)
+                            .location(loc!())?;
                     },
-                    TILE_STREAM_INTERLEAVED_OBJECT => {
-                        if let Err(err) = on_interleaved_object(stream) {
-                            _ = tiles_tx.send(Err(anyhow!("{err:#}")));
-                            return Err(err).location(loc!());
-                        }
-                    },
-                    TILE_STREAM_DISPLACED => {
-                        drop(tiles_tx);
+                    TileStreamMarker::Displaced => {
                         return Ok(TileStreamReadOutcome::Displaced);
-                    },
-                    other => {
-                        let err = anyhow!("invalid tile stream marker: {other}");
-                        _ = tiles_tx.send(Err(anyhow!("{err:#}")));
-                        return Err(err).location(loc!());
                     },
                 }
             };
@@ -2680,15 +2653,13 @@ impl fmt::Debug for VideoFrame {
 }
 
 impl VideoFrame {
-    fn validate_dimensions(
-        metadata: &BufferMetadata,
+    fn validate_encoded_and_payload(
+        display_w: u32,
+        display_h: u32,
         encoded_width: u32,
         encoded_height: u32,
         payload_len: usize,
     ) -> Result<()> {
-        metadata.validate().location(loc!())?;
-        let display_w = metadata.width as u32;
-        let display_h = metadata.height as u32;
         if encoded_width == 0
             || encoded_height == 0
             || encoded_width > MAX_VIDEO_ENCODED_WIDTH
@@ -2717,8 +2688,10 @@ impl VideoFrame {
 
     /// Validates all header dimensions, metadata bounds, and payload size.
     pub fn validate(&self) -> Result<()> {
-        Self::validate_dimensions(
-            &self.metadata,
+        self.metadata.validate().location(loc!())?;
+        Self::validate_encoded_and_payload(
+            self.metadata.width as u32,
+            self.metadata.height as u32,
             self.encoded_width,
             self.encoded_height,
             self.payload.len(),
@@ -2737,92 +2710,71 @@ impl Framed for VideoFrame {
         self.validate().location(loc!())?;
         let payload_len = u32::try_from(self.payload.len())
             .context(loc!(), "VideoFrame payload length exceeds u32")?;
-        let format_tag: u8 = match self.metadata.format {
-            BufferFormat::Argb8888 => 0,
-            BufferFormat::Xrgb8888 => 1,
-        };
-        let codec_tag: u8 = self.codec.into();
-        let color_space_tag: u8 = self.color_space.into();
-        let flags: u8 = if self.is_keyframe {
+        let flags = if self.is_keyframe {
             VIDEO_FRAME_FLAG_KEYFRAME
         } else {
             0
         };
 
-        let mut hdr = [0u8; VIDEO_FRAME_HEADER_LEN];
-        hdr[0..8].copy_from_slice(&self.frame_seq.to_be_bytes());
-        hdr[8..16].copy_from_slice(&self.client.0.to_be_bytes());
-        hdr[16..24].copy_from_slice(&self.surface.0.to_be_bytes());
-        hdr[24..28].copy_from_slice(&self.metadata.width.to_be_bytes());
-        hdr[28..32].copy_from_slice(&self.metadata.height.to_be_bytes());
-        hdr[32..36].copy_from_slice(&self.metadata.stride.to_be_bytes());
-        hdr[36] = format_tag;
-        hdr[37] = codec_tag;
-        hdr[38] = color_space_tag;
-        hdr[39] = flags;
-        hdr[40..44].copy_from_slice(&self.encoded_width.to_be_bytes());
-        hdr[44..48].copy_from_slice(&self.encoded_height.to_be_bytes());
-        hdr[48..52].copy_from_slice(&payload_len.to_be_bytes());
-
-        stream.write_all(&hdr).location(loc!())?;
+        write_fixed::<VIDEO_FRAME_HEADER_LEN, _>(stream, |cur| {
+            FrameHeaderPrefix::put(
+                self.frame_seq,
+                self.client,
+                self.surface,
+                self.metadata,
+                cur,
+            );
+            cur.put_u8(self.codec.into());
+            cur.put_u8(self.color_space.into());
+            cur.put_u8(flags);
+            cur.put_u32(self.encoded_width);
+            cur.put_u32(self.encoded_height);
+            cur.put_u32(payload_len);
+        })
+        .location(loc!())?;
         stream.write_all(&self.payload).location(loc!())?;
         Ok(())
     }
 
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
-        let mut hdr = [0u8; VIDEO_FRAME_HEADER_LEN];
-        stream.read_exact(&mut hdr).location(loc!())?;
-
-        let frame_seq = u64::from_be_bytes(hdr[0..8].try_into().unwrap());
-        let client = ClientId(u64::from_be_bytes(hdr[8..16].try_into().unwrap()));
-        let surface = WlSurfaceId(u64::from_be_bytes(hdr[16..24].try_into().unwrap()));
-        let width = i32::from_be_bytes(hdr[24..28].try_into().unwrap());
-        let height = i32::from_be_bytes(hdr[28..32].try_into().unwrap());
-        let stride = i32::from_be_bytes(hdr[32..36].try_into().unwrap());
-        let format = match hdr[36] {
-            0 => BufferFormat::Argb8888,
-            1 => BufferFormat::Xrgb8888,
-            other => bail!("Invalid VideoFrame BufferFormat tag: {other}."),
-        };
-        let codec = VideoCodec::try_from(hdr[37]).with_context(loc!(), || {
-            format!("Unsupported VideoCodec tag: {}.", hdr[37])
-        })?;
-        let color_space = VideoColorSpace::try_from(hdr[38]).with_context(loc!(), || {
-            format!("Unsupported VideoColorSpace tag: {}.", hdr[38])
-        })?;
-        let flags = hdr[39];
-        if (flags & !VIDEO_FRAME_FLAG_KEYFRAME) != 0 {
-            bail!("Invalid VideoFrame flags byte: 0x{flags:02x}.");
-        }
-        let is_keyframe = (flags & VIDEO_FRAME_FLAG_KEYFRAME) != 0;
-        let encoded_width = u32::from_be_bytes(hdr[40..44].try_into().unwrap());
-        let encoded_height = u32::from_be_bytes(hdr[44..48].try_into().unwrap());
-        let payload_len = u32::from_be_bytes(hdr[48..52].try_into().unwrap()) as usize;
-
-        let metadata = BufferMetadata {
-            width,
-            height,
-            stride,
-            format,
-        };
-        Self::validate_dimensions(&metadata, encoded_width, encoded_height, payload_len)
+        let (mut frame, payload_len) = read_fixed::<VIDEO_FRAME_HEADER_LEN, _, _>(stream, |cur| {
+            let prefix = FrameHeaderPrefix::get_from(cur).location(loc!())?;
+            let codec = decode_tag(cur.get_u8(), "VideoCodec")?;
+            let color_space = decode_tag(cur.get_u8(), "VideoColorSpace")?;
+            let flags = cur.get_u8();
+            if (flags & !VIDEO_FRAME_FLAG_KEYFRAME) != 0 {
+                bail!("Invalid VideoFrame flags byte: 0x{flags:02x}.");
+            }
+            let encoded_width = cur.get_u32();
+            let encoded_height = cur.get_u32();
+            let payload_len = cur.get_u32() as usize;
+            Self::validate_encoded_and_payload(
+                prefix.metadata.width as u32,
+                prefix.metadata.height as u32,
+                encoded_width,
+                encoded_height,
+                payload_len,
+            )
             .location(loc!())?;
-
-        let mut payload = vec![0u8; payload_len];
-        stream.read_exact(&mut payload).location(loc!())?;
-
-        Ok(Self {
-            frame_seq,
-            client,
-            surface,
-            metadata,
-            codec,
-            color_space,
-            encoded_width,
-            encoded_height,
-            is_keyframe,
-            payload,
+            Ok((
+                Self {
+                    frame_seq: prefix.frame_seq,
+                    client: prefix.client,
+                    surface: prefix.surface,
+                    metadata: prefix.metadata,
+                    codec,
+                    color_space,
+                    encoded_width,
+                    encoded_height,
+                    is_keyframe: (flags & VIDEO_FRAME_FLAG_KEYFRAME) != 0,
+                    payload: Vec::new(),
+                },
+                payload_len,
+            ))
         })
+        .location(loc!())?;
+        frame.payload = read_exact_vec(stream, payload_len).location(loc!())?;
+        Ok(frame)
     }
 }
 

@@ -96,9 +96,9 @@ use framing::ObjectCompressor;
 use framing::ObjectDecompressor;
 pub use framing::PendingVideoFrame;
 use framing::StreamingCompressedTiles;
-use framing::TILE_STREAM_INTERLEAVED_OBJECT;
 pub use framing::TileCacheConfig;
 use framing::TileInterleaveAction;
+use framing::TileStreamMarker;
 use framing::TileStreamReadOutcome;
 use framing::TileStreamWriteOutcome;
 pub use framing::VideoCodec;
@@ -1572,7 +1572,7 @@ where
                                 match high_msg {
                                     SendType::Object(high_obj) => {
                                         write_serialized_object(
-                                            TILE_STREAM_INTERLEAVED_OBJECT,
+                                            TileStreamMarker::InterleavedObject,
                                             &high_obj,
                                             &mut serialize_buf,
                                             &mut compressor,

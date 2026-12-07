@@ -14,6 +14,11 @@
 
 use super::*;
 
+fn write_u24<W: Write>(val: u32, stream: &mut W) -> Result<()> {
+    assert!(val <= 0x00FF_FFFF, "u24 value {val:#010x} exceeds 24 bits");
+    write_fixed::<3, _>(stream, |cur| cur.put_uint(u64::from(val), 3))
+}
+
 #[test]
 fn test_usize_framed_write_u32_overflow() {
     assert!(
@@ -410,7 +415,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
     let max_zstd = zstd_compress_bound(4 * 3 * 3);
     let mut oversized_zstd = Vec::new();
     0u32.framed_write(&mut oversized_zstd).unwrap();
-    PAYLOAD_TAG_AOS_OPAQUE
+    u8::from(PayloadTag::AosOpaque)
         .framed_write(&mut oversized_zstd)
         .unwrap();
     oversized_zstd.push(0); // predictors (1 byte)
@@ -425,7 +430,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
     // Wrong uncompressed length on AosZstd color must fail before allocating.
     let mut wrong_raw_len = Vec::new();
     0u32.framed_write(&mut wrong_raw_len).unwrap();
-    PAYLOAD_TAG_AOS_OPAQUE
+    u8::from(PayloadTag::AosOpaque)
         .framed_write(&mut wrong_raw_len)
         .unwrap();
     wrong_raw_len.push(0);
@@ -438,7 +443,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
     // Invalid palette count tag `255` (`257` colors) must fail.
     let mut bad_pal_count = Vec::new();
     0u32.framed_write(&mut bad_pal_count).unwrap();
-    PAYLOAD_TAG_PALETTE_OPAQUE
+    u8::from(PayloadTag::PaletteOpaque)
         .framed_write(&mut bad_pal_count)
         .unwrap();
     bad_pal_count.push(255);
@@ -682,21 +687,29 @@ fn test_streaming_compressed_tiles_and_errors() {
     let mut expected_hdr_wire = Vec::new();
     batch_header.framed_write(&mut expected_hdr_wire).unwrap();
     let mut expected_b1 = expected_hdr_wire.clone();
-    TILE_STREAM_TILE.framed_write(&mut expected_b1).unwrap();
+    TileStreamMarker::Tile
+        .framed_write(&mut expected_b1)
+        .unwrap();
     large0
         .write_framed(large_rects[0], false, &mut expected_b1)
         .unwrap();
-    TILE_STREAM_TILE.framed_write(&mut expected_b1).unwrap();
+    TileStreamMarker::Tile
+        .framed_write(&mut expected_b1)
+        .unwrap();
     large1
         .write_framed(large_rects[1], false, &mut expected_b1)
         .unwrap();
     let mut expected_b2 = expected_b1.clone();
-    TILE_STREAM_TILE.framed_write(&mut expected_b2).unwrap();
+    TileStreamMarker::Tile
+        .framed_write(&mut expected_b2)
+        .unwrap();
     small2
         .write_framed(large_rects[2], false, &mut expected_b2)
         .unwrap();
     let mut expected_b3 = expected_b2.clone();
-    TILE_STREAM_TILE.framed_write(&mut expected_b3).unwrap();
+    TileStreamMarker::Tile
+        .framed_write(&mut expected_b3)
+        .unwrap();
     small3
         .write_framed(large_rects[3], false, &mut expected_b3)
         .unwrap();
@@ -746,7 +759,9 @@ fn test_streaming_compressed_tiles_and_errors() {
     // Mid-stream truncation after 1 of 2 tiles must return `Err` AND forward an `Err` item.
     let mut truncated_wire = Vec::new();
     header.framed_write(&mut truncated_wire).unwrap();
-    TILE_STREAM_TILE.framed_write(&mut truncated_wire).unwrap();
+    TileStreamMarker::Tile
+        .framed_write(&mut truncated_wire)
+        .unwrap();
     tile0
         .write_framed(rect0, false, &mut truncated_wire)
         .unwrap();
@@ -1027,7 +1042,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
     let over_jpeg = max_jpeg_bytes(small_px) + 1;
     let mut bad_jpeg_wire = Vec::new();
     0u32.framed_write(&mut bad_jpeg_wire).unwrap();
-    PAYLOAD_TAG_JPEG_OPAQUE
+    u8::from(PayloadTag::JpegOpaque)
         .framed_write(&mut bad_jpeg_wire)
         .unwrap();
     90u8.framed_write(&mut bad_jpeg_wire).unwrap();
@@ -1055,7 +1070,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
     );
     let mut empty_jpeg_wire = Vec::new();
     0u32.framed_write(&mut empty_jpeg_wire).unwrap();
-    PAYLOAD_TAG_JPEG_OPAQUE
+    u8::from(PayloadTag::JpegOpaque)
         .framed_write(&mut empty_jpeg_wire)
         .unwrap();
     90u8.framed_write(&mut empty_jpeg_wire).unwrap();
@@ -1067,7 +1082,9 @@ fn test_jpeg_and_split_framing_and_bounds() {
     // Split on non-splittable `<= 128x128` tile rejected before reading count.
     let mut nonsplit_wire = Vec::new();
     0u32.framed_write(&mut nonsplit_wire).unwrap();
-    PAYLOAD_TAG_SPLIT.framed_write(&mut nonsplit_wire).unwrap();
+    u8::from(PayloadTag::Split)
+        .framed_write(&mut nonsplit_wire)
+        .unwrap();
     2u8.framed_write(&mut nonsplit_wire).unwrap();
     let mut rdr = nonsplit_wire.as_slice();
     assert!(CompressedTile::read_framed(&[small_128], false, &mut rdr).is_err());
@@ -1077,7 +1094,9 @@ fn test_jpeg_and_split_framing_and_bounds() {
     for bad_count in [0u8, 1, 5, 255] {
         let mut bad_cnt_wire = Vec::new();
         0u32.framed_write(&mut bad_cnt_wire).unwrap();
-        PAYLOAD_TAG_SPLIT.framed_write(&mut bad_cnt_wire).unwrap();
+        u8::from(PayloadTag::Split)
+            .framed_write(&mut bad_cnt_wire)
+            .unwrap();
         bad_count.framed_write(&mut bad_cnt_wire).unwrap();
         bad_cnt_wire.extend_from_slice(&[0xEE; 16]);
         let mut rdr = bad_cnt_wire.as_slice();
@@ -1085,13 +1104,17 @@ fn test_jpeg_and_split_framing_and_bounds() {
         assert_eq!(rdr.len(), 16);
     }
 
-    // Nested Split (tag `PAYLOAD_TAG_SPLIT` inside a SubTile) must fail!
+    // Nested Split (tag `PayloadTag::Split` inside a SubTile) must fail!
     let mut nested_wire = Vec::new();
     0u32.framed_write(&mut nested_wire).unwrap();
-    PAYLOAD_TAG_SPLIT.framed_write(&mut nested_wire).unwrap();
+    u8::from(PayloadTag::Split)
+        .framed_write(&mut nested_wire)
+        .unwrap();
     2u8.framed_write(&mut nested_wire).unwrap();
     tr(0, 256, 128, 128).write_framed(&mut nested_wire).unwrap();
-    PAYLOAD_TAG_SPLIT.framed_write(&mut nested_wire).unwrap();
+    u8::from(PayloadTag::Split)
+        .framed_write(&mut nested_wire)
+        .unwrap();
     assert!(
         CompressedTile::read_framed(&[parent_256x128], false, &mut nested_wire.as_slice()).is_err()
     );
@@ -1135,7 +1158,9 @@ fn test_jpeg_and_split_framing_and_bounds() {
         assert!(validate_split_rects(parent_256x128, &bad_subs).is_err());
         let mut bad_wire = Vec::new();
         0u32.framed_write(&mut bad_wire).unwrap();
-        PAYLOAD_TAG_SPLIT.framed_write(&mut bad_wire).unwrap();
+        u8::from(PayloadTag::Split)
+            .framed_write(&mut bad_wire)
+            .unwrap();
         (bad_subs.len() as u8).framed_write(&mut bad_wire).unwrap();
         for sub in &bad_subs {
             sub.rect.write_framed(&mut bad_wire).unwrap();
@@ -1915,10 +1940,10 @@ fn test_tile_cache_framing_and_malformed_bounds() {
     );
 
     // Wire-level malformed checks:
-    // - `PAYLOAD_FLAG_CACHE_PUT | PAYLOAD_TAG_CACHE_HIT`
+    // - `PAYLOAD_FLAG_CACHE_PUT | PayloadTag::CacheHit`
     let mut hit_with_put = Vec::new();
     0u32.framed_write(&mut hit_with_put).unwrap();
-    (PAYLOAD_FLAG_CACHE_PUT | PAYLOAD_TAG_CACHE_HIT)
+    (PAYLOAD_FLAG_CACHE_PUT | u8::from(PayloadTag::CacheHit))
         .framed_write(&mut hit_with_put)
         .unwrap();
     write_u24(0, &mut hit_with_put).unwrap();
@@ -1927,7 +1952,7 @@ fn test_tile_cache_framing_and_malformed_bounds() {
     // - `PAYLOAD_FLAG_CACHE_PUT_MAIN` without `PAYLOAD_FLAG_CACHE_PUT`
     let mut main_without_put = Vec::new();
     0u32.framed_write(&mut main_without_put).unwrap();
-    (PAYLOAD_FLAG_CACHE_PUT_MAIN | PAYLOAD_TAG_SOLID_OPAQUE)
+    (PAYLOAD_FLAG_CACHE_PUT_MAIN | u8::from(PayloadTag::SolidOpaque))
         .framed_write(&mut main_without_put)
         .unwrap();
     main_without_put.extend_from_slice(&[1, 2, 3]);
@@ -1945,7 +1970,9 @@ fn test_tile_cache_framing_and_malformed_bounds() {
         assert!(CacheHitRef::from_u24(bad_packed).is_err());
         let mut bw = Vec::new();
         0u32.framed_write(&mut bw).unwrap();
-        PAYLOAD_TAG_CACHE_HIT.framed_write(&mut bw).unwrap();
+        u8::from(PayloadTag::CacheHit)
+            .framed_write(&mut bw)
+            .unwrap();
         write_u24(bad_packed, &mut bw).unwrap();
         assert!(CompressedTile::read_framed(&[rect_128], false, &mut bw.as_slice()).is_err());
     }
@@ -1953,7 +1980,7 @@ fn test_tile_cache_framing_and_malformed_bounds() {
     // - Wire `CachePut` with `slot_id == MAX_WIRE_TILE_CACHE_SLOTS`
     let mut bad_put = Vec::new();
     0u32.framed_write(&mut bad_put).unwrap();
-    (PAYLOAD_FLAG_CACHE_PUT | PAYLOAD_TAG_SOLID_OPAQUE)
+    (PAYLOAD_FLAG_CACHE_PUT | u8::from(PayloadTag::SolidOpaque))
         .framed_write(&mut bad_put)
         .unwrap();
     write_u24(MAX_WIRE_TILE_CACHE_SLOTS as u32, &mut bad_put).unwrap();
@@ -1963,7 +1990,7 @@ fn test_tile_cache_framing_and_malformed_bounds() {
     // - Wire quadrant `CacheHit` for a `256x256` rect
     let mut quad_on_256 = Vec::new();
     0u32.framed_write(&mut quad_on_256).unwrap();
-    PAYLOAD_TAG_CACHE_HIT
+    u8::from(PayloadTag::CacheHit)
         .framed_write(&mut quad_on_256)
         .unwrap();
     let packed_quad = CacheHitRef {
@@ -2073,13 +2100,13 @@ fn test_streaming_compressed_tiles_interleave_and_invalid_marker() {
     .framed_write_with_interleave(&mut wire, None, |stream| {
         call_idx += 1;
         if call_idx == 1 {
-            TILE_STREAM_INTERLEAVED_OBJECT.framed_write(stream)?;
+            TileStreamMarker::InterleavedObject.framed_write(stream)?;
             101u32.framed_write(stream)?;
-            TILE_STREAM_INTERLEAVED_OBJECT.framed_write(stream)?;
+            TileStreamMarker::InterleavedObject.framed_write(stream)?;
             102u32.framed_write(stream)?;
             Ok(TileInterleaveAction::FlushedObjects)
         } else if call_idx == 2 {
-            TILE_STREAM_INTERLEAVED_OBJECT.framed_write(stream)?;
+            TileStreamMarker::InterleavedObject.framed_write(stream)?;
             201u32.framed_write(stream)?;
             Ok(TileInterleaveAction::FlushedObjects)
         } else {
@@ -2139,7 +2166,7 @@ fn test_streaming_compressed_tiles_interleave_and_invalid_marker() {
     assert_eq!(err_items.len(), 1);
     assert!(err_items[0].is_err());
 
-    // 4. Mid-stream displacement emits `TILE_STREAM_DISPLACED`, stops without
+    // 4. Mid-stream displacement emits `TileStreamMarker::Displaced`, stops without
     // reading further tiles, and closes `tiles_rx` cleanly.
     let (disp_tx, disp_rx) = crossbeam_channel::unbounded();
     disp_tx.send(tile0.clone()).unwrap();
@@ -2181,7 +2208,9 @@ fn test_streaming_compressed_tiles_interleave_and_invalid_marker() {
     // 5. Invalid tile stream marker is rejected and forwarded to `tiles_rx`.
     let mut bad_marker_wire = Vec::new();
     header.framed_write(&mut bad_marker_wire).unwrap();
-    TILE_STREAM_TILE.framed_write(&mut bad_marker_wire).unwrap();
+    TileStreamMarker::Tile
+        .framed_write(&mut bad_marker_wire)
+        .unwrap();
     tile0
         .write_framed(rect0, false, &mut bad_marker_wire)
         .unwrap();
@@ -2558,12 +2587,12 @@ fn test_jpeg_leaf_quality_roundtrip_and_bounds() {
         assert!(bad_tile.write_framed(rect, false, &mut Vec::new()).is_err());
 
         for (tag, has_alpha) in [
-            (PAYLOAD_TAG_JPEG_OPAQUE, false),
-            (PAYLOAD_TAG_JPEG_ALPHA, true),
+            (PayloadTag::JpegOpaque, false),
+            (PayloadTag::JpegAlpha, true),
         ] {
             let mut wire = Vec::new();
             0u32.framed_write(&mut wire).unwrap();
-            tag.framed_write(&mut wire).unwrap();
+            u8::from(tag).framed_write(&mut wire).unwrap();
             bad_q.framed_write(&mut wire).unwrap();
             // Trailing unread sentinel bytes (including a huge length) must not be consumed.
             u32::MAX.framed_write(&mut wire).unwrap();
@@ -2654,5 +2683,254 @@ fn test_video_frame_framing_roundtrip_and_bounds() {
         let mut rdr = wire.as_slice();
         assert!(VideoFrame::framed_read(&mut rdr).is_err());
         assert_eq!(rdr.len(), 8);
+    }
+}
+
+#[test]
+fn test_wire_enum_discriminants_and_invalid_tags() {
+    for (variant, expected) in [(BufferFormat::Argb8888, 0u8), (BufferFormat::Xrgb8888, 1)] {
+        assert_eq!(u8::from(variant), expected);
+        assert_eq!(BufferFormat::try_from(expected).unwrap(), variant);
+    }
+    for bad in [2u8, 3, 127, 255] {
+        assert!(BufferFormat::try_from(bad).is_err());
+    }
+
+    for (variant, expected) in [
+        (CacheHitRegion::Full, 0u8),
+        (CacheHitRegion::TopLeft, 1),
+        (CacheHitRegion::TopRight, 2),
+        (CacheHitRegion::BottomLeft, 3),
+        (CacheHitRegion::BottomRight, 4),
+    ] {
+        assert_eq!(u8::from(variant), expected);
+        assert_eq!(CacheHitRegion::try_from(expected).unwrap(), variant);
+    }
+    for bad in [5u8, 6, 7, 255] {
+        assert!(CacheHitRegion::try_from(bad).is_err());
+    }
+
+    for (variant, expected) in [
+        (CompressionTag::Uncompressed, 0u8),
+        (CompressionTag::Zstd, 1),
+    ] {
+        assert_eq!(u8::from(variant), expected);
+        assert_eq!(CompressionTag::try_from(expected).unwrap(), variant);
+    }
+    for bad in [2u8, 128, 255] {
+        assert!(CompressionTag::try_from(bad).is_err());
+    }
+
+    for (variant, expected) in [
+        (AlphaChannelTag::Constant, 0u8),
+        (AlphaChannelTag::Uncompressed, 1),
+        (AlphaChannelTag::Zstd, 2),
+    ] {
+        assert_eq!(u8::from(variant), expected);
+        assert_eq!(AlphaChannelTag::try_from(expected).unwrap(), variant);
+    }
+    for bad in [3u8, 128, 255] {
+        assert!(AlphaChannelTag::try_from(bad).is_err());
+    }
+
+    for (variant, expected, has_alpha) in [
+        (PayloadTag::SolidOpaque, 0u8, false),
+        (PayloadTag::SolidAlpha, 1, true),
+        (PayloadTag::PaletteOpaque, 2, false),
+        (PayloadTag::PaletteAlpha, 3, true),
+        (PayloadTag::AosOpaque, 4, false),
+        (PayloadTag::AosAlpha, 5, true),
+        (PayloadTag::JpegOpaque, 6, false),
+        (PayloadTag::JpegAlpha, 7, true),
+        (PayloadTag::Split, 8, false),
+        (PayloadTag::CacheHit, 9, false),
+    ] {
+        assert_eq!(u8::from(variant), expected);
+        assert_eq!(PayloadTag::try_from(expected).unwrap(), variant);
+        assert_eq!(variant.has_alpha(), has_alpha);
+    }
+    for bad in [10u8, 0x40, 0x80, 255] {
+        assert!(PayloadTag::try_from(bad).is_err());
+    }
+
+    for (variant, expected) in [
+        (TileStreamMarker::Tile, 0u8),
+        (TileStreamMarker::InterleavedObject, 1),
+        (TileStreamMarker::Displaced, 2),
+    ] {
+        assert_eq!(u8::from(variant), expected);
+        assert_eq!(TileStreamMarker::try_from(expected).unwrap(), variant);
+        let mut wire = Vec::new();
+        variant.framed_write(&mut wire).unwrap();
+        assert_eq!(wire, [expected]);
+        assert_eq!(
+            TileStreamMarker::framed_read(&mut wire.as_slice()).unwrap(),
+            variant
+        );
+    }
+    for bad in [3u8, 128, 255] {
+        assert!(TileStreamMarker::try_from(bad).is_err());
+        assert!(TileStreamMarker::framed_read(&mut [bad].as_slice()).is_err());
+    }
+}
+
+#[test]
+fn test_shared_frame_header_prefix_and_raw_header_validate() {
+    let metadata = BufferMetadata {
+        width: 640,
+        height: 480,
+        stride: 640 * 4 + 16,
+        format: BufferFormat::Argb8888,
+    };
+    let raw_hdr = RawBufferHeader {
+        frame_seq: 0x0102_0304_0506_0708,
+        client: ClientId(0x1112_1314_1516_1718),
+        surface: WlSurfaceId(0x2122_2324_2526_2728),
+        metadata,
+        incremental: true,
+        copy_rects: Vec::new(),
+        reset_tile_cache: None,
+        cache_seq: 0,
+        tile_rects: Vec::new(),
+    };
+    let video_frame = VideoFrame {
+        frame_seq: raw_hdr.frame_seq,
+        client: raw_hdr.client,
+        surface: raw_hdr.surface,
+        metadata,
+        codec: VideoCodec::Av1,
+        color_space: VideoColorSpace::Bt709Full,
+        encoded_width: 640,
+        encoded_height: 480,
+        is_keyframe: true,
+        payload: vec![0xAA, 0xBB],
+    };
+
+    let mut raw_wire = Vec::new();
+    raw_hdr.framed_write(&mut raw_wire).unwrap();
+    let mut video_wire = Vec::new();
+    video_frame.framed_write(&mut video_wire).unwrap();
+
+    // Shared 37-byte big-endian prefix must be bit-for-bit identical.
+    assert_eq!(&raw_wire[..37], &video_wire[..37]);
+    let mut expected_prefix = Vec::new();
+    expected_prefix.extend_from_slice(&raw_hdr.frame_seq.to_be_bytes());
+    expected_prefix.extend_from_slice(&raw_hdr.client.0.to_be_bytes());
+    expected_prefix.extend_from_slice(&raw_hdr.surface.0.to_be_bytes());
+    expected_prefix.extend_from_slice(&metadata.width.to_be_bytes());
+    expected_prefix.extend_from_slice(&metadata.height.to_be_bytes());
+    expected_prefix.extend_from_slice(&metadata.stride.to_be_bytes());
+    expected_prefix.push(u8::from(metadata.format));
+    assert_eq!(&raw_wire[..37], expected_prefix.as_slice());
+
+    // `RawBufferHeader::framed_write` rejects invalid metadata, OOB tile rects,
+    // oversized tile rects, and excessive tile counts without writing bytes.
+    let bad_headers = [
+        RawBufferHeader {
+            metadata: BufferMetadata {
+                width: 0,
+                ..metadata
+            },
+            ..raw_hdr.clone()
+        },
+        RawBufferHeader {
+            tile_rects: vec![TileRect {
+                x: 600,
+                y: 0,
+                w: 41,
+                h: 16,
+            }],
+            ..raw_hdr.clone()
+        },
+        RawBufferHeader {
+            tile_rects: vec![TileRect {
+                x: 0,
+                y: 0,
+                w: 257,
+                h: 256,
+            }],
+            ..raw_hdr.clone()
+        },
+        RawBufferHeader {
+            metadata: BufferMetadata {
+                width: 2,
+                height: 2,
+                stride: 8,
+                format: BufferFormat::Xrgb8888,
+            },
+            tile_rects: vec![
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    w: 1,
+                    h: 1,
+                };
+                5
+            ],
+            ..raw_hdr
+        },
+    ];
+    for bad in bad_headers {
+        assert!(bad.validate().is_err());
+        let mut out = Vec::new();
+        assert!(bad.framed_write(&mut out).is_err());
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn test_write_side_zstd_bound_validation() {
+    let rect = TileRect {
+        x: 0,
+        y: 0,
+        w: 4,
+        h: 3,
+    };
+    let pixels = rect.checked_pixels().unwrap();
+    let over_color = vec![0xAA; zstd_compress_bound(pixels * 3) + 1];
+    let over_alpha = vec![0xBB; zstd_compress_bound(pixels) + 1];
+    let over_pal = vec![0xCC; zstd_compress_bound(packed_palette_indices_len(pixels, 2)) + 1];
+
+    for (payload, has_alpha) in [
+        (
+            LeafPayload::AosZstd {
+                predictors: vec![0],
+                color: EncodedBytes::Zstd(over_color),
+                alpha: AlphaChannel::Omitted,
+            },
+            false,
+        ),
+        (
+            LeafPayload::AosZstd {
+                predictors: vec![0],
+                color: EncodedBytes::Zstd(vec![1, 2, 3]),
+                alpha: AlphaChannel::Zstd(over_alpha.clone()),
+            },
+            true,
+        ),
+        (
+            LeafPayload::Jpeg {
+                quality: 90,
+                data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                alpha: AlphaChannel::Zstd(over_alpha),
+            },
+            true,
+        ),
+        (
+            LeafPayload::Palette {
+                has_alpha: false,
+                palette: vec![1, 2, 3, 4, 5, 6],
+                data: EncodedBytes::Zstd(over_pal),
+            },
+            false,
+        ),
+    ] {
+        let tile = CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(payload),
+        };
+        assert!(tile.payload.validate_put(rect, has_alpha).is_err());
+        assert!(tile.write_framed(rect, has_alpha, &mut Vec::new()).is_err());
     }
 }
