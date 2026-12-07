@@ -7,18 +7,22 @@ edition = "2024"
 build = "build.rs"
 
 # Production binaries already terminate on panic via `exit_on_thread_panic()`.
-# Linux targets keep `.eh_frame` unwind tables by default so `Backtrace::capture()`
-# still symbolizes stack traces, and Cargo keeps `panic = "unwind"` for `test`
-# and `bench` targets.
+# Linux targets keep `.eh_frame` unwind tables by default so
+# `Backtrace::force_capture()` still symbolizes stack traces, and Cargo keeps
+# `panic = "unwind"` for `test` and `bench` targets.
 [profile.release]
 panic = "abort"
+# Keeps full demangled Rust paths, inlined frames, and `file:line:col` for
+# panic backtraces without full variable/type DWARF (use `release-with-symbols`
+# when full debugger symbols are needed).
+debug = "limited"
 
 [profile.release-with-symbols]
 inherits = "release"
 debug = true
 
 [profile.release-lto]
-inherits = "release-with-symbols"
+inherits = "release"
 lto = true
 codegen-units = 1
 
