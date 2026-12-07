@@ -18,15 +18,26 @@
 
 use std::fmt;
 use std::io;
+use std::os::unix::io::AsFd;
 use std::os::unix::io::AsRawFd;
+use std::os::unix::io::BorrowedFd;
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::PoisonError;
 use std::sync::Weak;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
+#[cfg(target_os = "linux")]
+use nix::errno::Errno;
+#[cfg(target_os = "linux")]
+use nix::fcntl::FallocateFlags;
+#[cfg(target_os = "linux")]
+use nix::fcntl::fallocate;
 use smithay_client_toolkit::globals::ProvidesBoundGlobal;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::backend::Backend;
@@ -37,6 +48,7 @@ use smithay_client_toolkit::reexports::client::backend::protocol::same_interface
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface;
+use smithay_client_toolkit::registry::SimpleGlobal;
 use smithay_client_toolkit::shm::CreatePoolError;
 use smithay_client_toolkit::shm::raw::RawPool;
 use tracing::debug;
@@ -48,6 +60,21 @@ const SLOT_ALIGN: usize = 64;
 /// Maximum `wl_shm_pool` byte length representable in the Wayland protocol's
 /// signed `i32` `offset` / `size` arguments.
 const MAX_POOL_LEN: usize = i32::MAX as usize;
+
+/// Idle duration a large free hole (or completely empty oversized pool on
+/// non-Linux targets) must remain untouched before backing pages are reclaimed.
+pub const DEFAULT_RECLAIM_GRACE_PERIOD: Duration = Duration::from_secs(60);
+
+/// Minimum coalesced free-hole size eligible for idle `fallocate` hole punching.
+pub const MIN_RECLAIM_HOLE_BYTES: usize = 1024 * 1024;
+
+/// Maximum byte span punched per `reclaim_step` call so idle reclamation never
+/// stalls an incoming frame decode for more than a single bounded syscall.
+pub const RECLAIM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Minimum pool size required before non-Linux (or `fallocate`-fallback) idle
+/// rollover replaces a completely empty pool with a fresh small pool.
+pub const ROLLOVER_POOL_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum CreateBufferError {
@@ -109,29 +136,180 @@ impl fmt::Display for ActivateBufferError {
 
 impl std::error::Error for ActivateBufferError {}
 
+fn os_page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY:
+        // Operation: FFI call `libc::sysconf(_SC_PAGESIZE)`.
+        // Contract: `_SC_PAGESIZE` is a valid POSIX `sysconf` key requiring no
+        // pointer arguments or mutable process-state preconditions.
+        let raw = unsafe { nix::libc::sysconf(nix::libc::_SC_PAGESIZE) };
+        usize::try_from(raw)
+            .ok()
+            .filter(|&ps| ps >= SLOT_ALIGN && ps.is_power_of_two())
+            .expect("sysconf(_SC_PAGESIZE) must return a power-of-two page size >= SLOT_ALIGN")
+    })
+}
+
+/// Returns the strictly interior page-aligned byte range `[start..end)`
+/// contained within `[offset..offset + len)`, or `None` if no full page fits.
+///
+/// Because slots are 64-byte aligned while OS pages are 4 KiB-64 KiB, partial
+/// leading and trailing pages may overlap live neighboring `ShmBuffer` slots
+/// currently read by the Wayland compositor and must never be hole-punched.
+pub(crate) fn page_aligned_interior(
+    offset: usize,
+    len: usize,
+    page_size: usize,
+) -> Option<(usize, usize)> {
+    assert!(
+        page_size.is_power_of_two(),
+        "page_size must be a power of two, got {page_size}",
+    );
+    let start = offset.checked_next_multiple_of(page_size)?;
+    let end = offset.checked_add(len)? & !(page_size - 1);
+    (start < end).then_some((start, end))
+}
+
+fn clip_reclaimed(
+    reclaimed: Option<(usize, usize)>,
+    offset: usize,
+    len: usize,
+    page_size: usize,
+) -> Option<(usize, usize)> {
+    let (r_start, r_end) = reclaimed?;
+    let (p_start, p_end) = page_aligned_interior(offset, len, page_size)?;
+    let start = r_start.max(p_start);
+    let end = r_end.min(p_end);
+    (start < end).then_some((start, end))
+}
+
+fn pick_larger_span(
+    a: Option<(usize, usize)>,
+    b: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    match (a, b) {
+        (Some(sa), Some(sb)) => Some(if sb.1 - sb.0 > sa.1 - sa.0 { sb } else { sa }),
+        (Some(sa), None) => Some(sa),
+        (None, Some(sb)) => Some(sb),
+        (None, None) => None,
+    }
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 struct FreelistEntry {
     offset: usize,
     len: usize,
+    last_freed_at: Option<Instant>,
+    reclaimed: Option<(usize, usize)>,
 }
 
+impl FreelistEntry {
+    fn has_unreclaimed_interior(&self, page_size: usize) -> bool {
+        let Some((p_start, p_end)) = page_aligned_interior(self.offset, self.len, page_size) else {
+            return false;
+        };
+        match self.reclaimed {
+            None => true,
+            Some((r_start, r_end)) => r_start > p_start || r_end < p_end,
+        }
+    }
+
+    fn is_reclaim_eligible(&self, page_size: usize) -> bool {
+        self.len >= MIN_RECLAIM_HOLE_BYTES && self.has_unreclaimed_interior(page_size)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn next_unreclaimed_chunk(
+        &self,
+        page_size: usize,
+        chunk_bytes: usize,
+    ) -> Option<(usize, usize)> {
+        let (p_start, p_end) = page_aligned_interior(self.offset, self.len, page_size)?;
+        let chunk = (chunk_bytes / page_size).max(1) * page_size;
+        match self.reclaimed {
+            None => Some((p_start, p_start.saturating_add(chunk).min(p_end))),
+            Some((r_start, r_end)) => {
+                if p_start < r_start {
+                    // Punch backwards from `r_start` so every completed chunk stays
+                    // contiguous with `[r_start..r_end)`.
+                    let c_start = r_start.saturating_sub(chunk).max(p_start);
+                    Some((c_start, r_start))
+                } else if r_end < p_end {
+                    let c_end = r_end.saturating_add(chunk).min(p_end);
+                    Some((r_end, c_end))
+                } else {
+                    None
+                }
+            },
+        }
+    }
+}
+
+type ReclaimNotifier = Arc<dyn Fn() + Send + Sync>;
+
 /// Sorted, non-empty, maximally coalesced free-space list over a `wl_shm_pool`.
-#[derive(Debug)]
 struct FreeList {
     entries: Vec<FreelistEntry>,
+    pool_len: usize,
+    page_size: usize,
+    punch_hole_supported: bool,
+    live_slots: usize,
+    last_all_freed_at: Option<Instant>,
+    reclaim_wake_armed: bool,
+    reclaim_notifier: Option<ReclaimNotifier>,
+}
+
+impl fmt::Debug for FreeList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FreeList")
+            .field("entries", &self.entries)
+            .field("pool_len", &self.pool_len)
+            .field("page_size", &self.page_size)
+            .field("punch_hole_supported", &self.punch_hole_supported)
+            .field("live_slots", &self.live_slots)
+            .field("last_all_freed_at", &self.last_all_freed_at)
+            .field("reclaim_wake_armed", &self.reclaim_wake_armed)
+            .field("has_reclaim_notifier", &self.reclaim_notifier.is_some())
+            .finish()
+    }
 }
 
 impl FreeList {
-    fn new(initial_len: usize) -> Self {
+    fn new_with_page_size(
+        initial_len: usize,
+        page_size: usize,
+        punch_hole_supported: bool,
+    ) -> Self {
+        assert!(
+            page_size.is_power_of_two(),
+            "page_size must be a power of two, got {page_size}",
+        );
         let entries = if initial_len > 0 {
             vec![FreelistEntry {
                 offset: 0,
                 len: initial_len,
+                last_freed_at: None,
+                reclaimed: page_aligned_interior(0, initial_len, page_size),
             }]
         } else {
             Vec::new()
         };
-        Self { entries }
+        Self {
+            entries,
+            pool_len: initial_len,
+            page_size,
+            punch_hole_supported,
+            live_slots: 0,
+            last_all_freed_at: None,
+            reclaim_wake_armed: false,
+            reclaim_notifier: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn new(initial_len: usize) -> Self {
+        Self::new_with_page_size(initial_len, 4096, cfg!(target_os = "linux"))
     }
 
     fn align_slot_len(len: usize) -> Option<usize> {
@@ -148,9 +326,17 @@ impl FreeList {
         if self.entries[idx].len == size {
             self.entries.remove(idx);
         } else {
-            self.entries[idx].offset += size;
-            self.entries[idx].len -= size;
+            let entry = &mut self.entries[idx];
+            entry.offset += size;
+            entry.len -= size;
+            entry.reclaimed =
+                clip_reclaimed(entry.reclaimed, entry.offset, entry.len, self.page_size);
+            if !entry.is_reclaim_eligible(self.page_size) {
+                entry.last_freed_at = None;
+            }
         }
+        self.live_slots += 1;
+        self.last_all_freed_at = None;
         Some(rv)
     }
 
@@ -182,37 +368,186 @@ impl FreeList {
         }
         let end = alloc_offset + size;
         if new_pool_len > end {
+            let tail_len = new_pool_len - end;
+            // Bytes strictly past the previous `pool_len` are freshly extended
+            // zero-filled file space with no resident backing pages.
+            let fresh_start = end.max(self.pool_len);
+            let reclaimed = (new_pool_len > fresh_start)
+                .then(|| {
+                    page_aligned_interior(fresh_start, new_pool_len - fresh_start, self.page_size)
+                })
+                .flatten();
             self.entries.push(FreelistEntry {
                 offset: end,
-                len: new_pool_len - end,
+                len: tail_len,
+                last_freed_at: None,
+                reclaimed: clip_reclaimed(reclaimed, end, tail_len, self.page_size),
             });
         }
+        self.pool_len = new_pool_len;
+        self.live_slots += 1;
+        self.last_all_freed_at = None;
     }
 
-    fn free(&mut self, offset: usize, len: usize) {
+    /// Returns a reclaim notifier to invoke outside the `FreeList` lock when
+    /// freeing this slot makes the pool newly eligible for idle reclamation.
+    fn free(&mut self, offset: usize, len: usize, now: Instant) -> Option<ReclaimNotifier> {
         if len == 0 {
-            return;
+            return None;
         }
+        assert!(
+            self.live_slots > 0,
+            "FreeList::free called with live_slots == 0 (offset={offset}, len={len})",
+        );
+        self.live_slots -= 1;
+        if self.live_slots == 0 {
+            self.last_all_freed_at = Some(now);
+        }
+
         let idx = self.entries.partition_point(|e| e.offset < offset);
         let merge_left =
             idx > 0 && self.entries[idx - 1].offset + self.entries[idx - 1].len == offset;
         let merge_right = idx < self.entries.len() && offset + len == self.entries[idx].offset;
-        match (merge_left, merge_right) {
+        let merged_idx = match (merge_left, merge_right) {
             (true, true) => {
-                let right_len = self.entries[idx].len;
-                self.entries[idx - 1].len += len + right_len;
-                self.entries.remove(idx);
+                let right = self.entries.remove(idx);
+                let entry = &mut self.entries[idx - 1];
+                entry.len += len + right.len;
+                entry.reclaimed = clip_reclaimed(
+                    pick_larger_span(entry.reclaimed, right.reclaimed),
+                    entry.offset,
+                    entry.len,
+                    self.page_size,
+                );
+                idx - 1
             },
             (true, false) => {
-                self.entries[idx - 1].len += len;
+                let entry = &mut self.entries[idx - 1];
+                entry.len += len;
+                entry.reclaimed =
+                    clip_reclaimed(entry.reclaimed, entry.offset, entry.len, self.page_size);
+                idx - 1
             },
             (false, true) => {
-                self.entries[idx].offset = offset;
-                self.entries[idx].len += len;
+                let entry = &mut self.entries[idx];
+                entry.offset = offset;
+                entry.len += len;
+                entry.reclaimed =
+                    clip_reclaimed(entry.reclaimed, entry.offset, entry.len, self.page_size);
+                idx
             },
             (false, false) => {
-                self.entries.insert(idx, FreelistEntry { offset, len });
+                self.entries.insert(
+                    idx,
+                    FreelistEntry {
+                        offset,
+                        len,
+                        last_freed_at: None,
+                        reclaimed: None,
+                    },
+                );
+                idx
             },
+        };
+
+        let entry = &mut self.entries[merged_idx];
+        let hole_eligible = entry.is_reclaim_eligible(self.page_size);
+        entry.last_freed_at = hole_eligible.then_some(now);
+
+        let should_wake = if self.punch_hole_supported {
+            hole_eligible
+        } else {
+            self.live_slots == 0 && self.pool_len > ROLLOVER_POOL_THRESHOLD_BYTES
+        };
+
+        if should_wake && !self.reclaim_wake_armed {
+            self.reclaim_wake_armed = true;
+            self.reclaim_notifier.clone()
+        } else {
+            None
+        }
+    }
+
+    fn next_reclaim_deadline(&mut self, grace_period: Duration) -> Option<Instant> {
+        let earliest = if self.punch_hole_supported {
+            self.entries.iter().filter_map(|e| e.last_freed_at).min()
+        } else if self.live_slots == 0 && self.pool_len > ROLLOVER_POOL_THRESHOLD_BYTES {
+            self.last_all_freed_at
+        } else {
+            None
+        };
+        let deadline = earliest.and_then(|t| t.checked_add(grace_period));
+        // Disarm when returning `None` so the next eligible `free()` wakes the
+        // indefinitely parked worker; stay armed while `Some(deadline)` already
+        // bounds the worker's sleep.
+        self.reclaim_wake_armed = deadline.is_some();
+        deadline
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn plan_reclaim_chunk(
+        &self,
+        now: Instant,
+        grace_period: Duration,
+        chunk_bytes: usize,
+    ) -> Option<(usize, usize)> {
+        if !self.punch_hole_supported {
+            return None;
+        }
+        for entry in &self.entries {
+            let Some(freed_at) = entry.last_freed_at else {
+                continue;
+            };
+            if now.saturating_duration_since(freed_at) < grace_period {
+                continue;
+            }
+            if entry.len < MIN_RECLAIM_HOLE_BYTES {
+                continue;
+            }
+            if let Some(range) = entry.next_unreclaimed_chunk(self.page_size, chunk_bytes) {
+                return Some(range);
+            }
+        }
+        None
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn record_reclaimed(&mut self, chunk_start: usize, chunk_end: usize) {
+        let idx = self
+            .entries
+            .partition_point(|e| e.offset + e.len <= chunk_start);
+        let entry = self.entries.get_mut(idx).expect(
+            "reclaimed chunk must still reside in a free-list entry because alloc requires &mut ShmSlotPool",
+        );
+        assert!(
+            entry.offset <= chunk_start && chunk_end <= entry.offset + entry.len,
+            "reclaimed chunk [{chunk_start}..{chunk_end}) fell outside entry {entry:?}",
+        );
+        entry.reclaimed = match entry.reclaimed {
+            None => Some((chunk_start, chunk_end)),
+            Some((r_start, r_end)) if chunk_start <= r_end && r_start <= chunk_end => {
+                Some((r_start.min(chunk_start), r_end.max(chunk_end)))
+            },
+            Some((r_start, r_end)) => {
+                pick_larger_span(Some((r_start, r_end)), Some((chunk_start, chunk_end)))
+            },
+        };
+        entry.reclaimed = clip_reclaimed(entry.reclaimed, entry.offset, entry.len, self.page_size);
+        if !entry.is_reclaim_eligible(self.page_size) {
+            entry.last_freed_at = None;
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn clear_entry_reclaim_timer(&mut self, chunk_start: usize) {
+        let idx = self
+            .entries
+            .partition_point(|e| e.offset + e.len <= chunk_start);
+        if let Some(entry) = self.entries.get_mut(idx)
+            && entry.offset <= chunk_start
+            && chunk_start < entry.offset + entry.len
+        {
+            entry.last_freed_at = None;
         }
     }
 }
@@ -297,11 +632,12 @@ impl BufferData {
     }
 
     fn free_slot(&self) {
-        if let Some(free_list) = self.free_list.upgrade() {
-            free_list
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .free(self.offset, self.slot_len);
+        let notifier = self.free_list.upgrade().and_then(|free_list| {
+            let mut free = free_list.lock().unwrap_or_else(PoisonError::into_inner);
+            free.free(self.offset, self.slot_len, Instant::now())
+        });
+        if let Some(notify) = notifier {
+            notify();
         }
     }
 
@@ -341,11 +677,11 @@ impl ObjectData for BufferData {
         handle: &Backend,
         msg: Message<ObjectId, OwnedFd>,
     ) -> Option<Arc<dyn ObjectData>> {
-        debug_assert!(same_interface(
+        assert!(same_interface(
             msg.sender_id.interface(),
             wl_buffer::WlBuffer::interface(),
         ));
-        debug_assert_eq!(msg.opcode, 0);
+        assert_eq!(msg.opcode, 0);
 
         self.handle_release(|| {
             // `wl_buffer.destroy` shares opcode 0 and empty args with `wl_buffer.release`.
@@ -419,28 +755,18 @@ impl Drop for ShmBuffer {
 }
 
 /// Shared-memory pool wrapping SCTK's [`RawPool`] with a coalescing 64-byte
-/// aligned slot allocator and safe disjoint `(&[u8], &mut [u8])` slice access.
+/// aligned slot allocator, safe disjoint `(&[u8], &mut [u8])` slice access, and
+/// idle backing-page reclamation.
 #[derive(Debug)]
 pub struct ShmSlotPool {
     inner: RawPool,
+    shm: SimpleGlobal<wl_shm::WlShm, 1>,
+    rollover_len: usize,
+    reclaim_grace_period: Duration,
     free_list: Arc<Mutex<FreeList>>,
 }
 
 impl ShmSlotPool {
-    pub fn new(
-        len: usize,
-        shm: &impl ProvidesBoundGlobal<wl_shm::WlShm, 1>,
-    ) -> Result<Self, CreatePoolError> {
-        let inner = RawPool::new(len, shm)?;
-        let free_list = Arc::new(Mutex::new(FreeList::new(inner.len())));
-        Ok(Self { inner, free_list })
-    }
-
-    #[allow(clippy::len_without_is_empty)]
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
     fn owns_buffer(&self, buf: &ShmBuffer) -> bool {
         std::ptr::eq(
             Weak::as_ptr(&buf.data.free_list),
@@ -462,6 +788,184 @@ impl ShmSlotPool {
         self.inner.resize(target)?;
         free.commit_growth(rv, aligned_size, self.inner.len(), pop_tail);
         Ok(rv)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn punch_hole_range(&self, chunk_start: usize, chunk_end: usize) -> nix::Result<()> {
+        let offset = nix::libc::off_t::try_from(chunk_start)
+            .expect("chunk_start within MAX_POOL_LEN fits in off_t");
+        let len = nix::libc::off_t::try_from(chunk_end - chunk_start)
+            .expect("chunk_len within MAX_POOL_LEN fits in off_t");
+        let flags = FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_KEEP_SIZE;
+        loop {
+            match fallocate(self.inner.as_fd(), flags, offset, len) {
+                Err(Errno::EINTR) => continue,
+                other => return other,
+            }
+        }
+    }
+
+    pub fn new(
+        len: usize,
+        shm: &impl ProvidesBoundGlobal<wl_shm::WlShm, 1>,
+    ) -> Result<Self, CreatePoolError> {
+        let bound_shm = SimpleGlobal::from_bound(shm.bound_global()?);
+        let inner = RawPool::new(len, &bound_shm)?;
+        let rollover_len = inner.len().min(ROLLOVER_POOL_THRESHOLD_BYTES);
+        let free_list = Arc::new(Mutex::new(FreeList::new_with_page_size(
+            inner.len(),
+            os_page_size(),
+            cfg!(target_os = "linux"),
+        )));
+        Ok(Self {
+            inner,
+            shm: bound_shm,
+            rollover_len,
+            reclaim_grace_period: DEFAULT_RECLAIM_GRACE_PERIOD,
+            free_list,
+        })
+    }
+
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Overrides the idle grace period before eligible free holes (or empty
+    /// oversized pools) are reclaimed.
+    pub fn set_reclaim_grace_period(&mut self, grace_period: Duration) {
+        self.reclaim_grace_period = grace_period;
+    }
+
+    /// Installs a wake callback invoked outside the `FreeList` mutex whenever a
+    /// freed slot makes this pool newly eligible for idle reclamation.
+    pub(crate) fn set_reclaim_notifier(&mut self, notifier: ReclaimNotifier) {
+        self.free_list
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reclaim_notifier = Some(notifier);
+    }
+
+    /// Returns the earliest timestamp at which an idle reclamation step can run,
+    /// or `None` when no hole or empty oversized pool is currently pending.
+    pub fn next_reclaim_deadline(&self) -> Option<Instant> {
+        self.free_list
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_reclaim_deadline(self.reclaim_grace_period)
+    }
+
+    /// Replaces an idle, completely empty pool larger than
+    /// [`ROLLOVER_POOL_THRESHOLD_BYTES`] with a fresh small pool of `rollover_len`
+    /// bytes once `reclaim_grace_period` has elapsed since the last live slot
+    /// was freed.
+    pub fn try_rollover_if_idle(&mut self, now: Instant) -> Result<bool, CreatePoolError> {
+        if self.inner.len() <= ROLLOVER_POOL_THRESHOLD_BYTES {
+            return Ok(false);
+        }
+        let (reclaim_notifier, page_size, punch_hole_supported) = {
+            let free = self
+                .free_list
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let due = free.live_slots == 0
+                && free
+                    .last_all_freed_at
+                    .is_some_and(|t| now.saturating_duration_since(t) >= self.reclaim_grace_period);
+            if !due {
+                return Ok(false);
+            }
+            (
+                free.reclaim_notifier.clone(),
+                free.page_size,
+                free.punch_hole_supported,
+            )
+        };
+
+        let new_inner = RawPool::new(self.rollover_len, &self.shm)?;
+        let mut new_free =
+            FreeList::new_with_page_size(new_inner.len(), page_size, punch_hole_supported);
+        new_free.reclaim_notifier = reclaim_notifier;
+        self.inner = new_inner;
+        self.free_list = Arc::new(Mutex::new(new_free));
+        Ok(true)
+    }
+
+    /// Performs at most one bounded idle-reclamation step:
+    /// - On Linux (when `fallocate(FALLOC_FL_PUNCH_HOLE)` is supported): punches
+    ///   at most one [`RECLAIM_CHUNK_BYTES`] strictly page-aligned chunk inside
+    ///   an eligible hole that has been idle for `reclaim_grace_period`.
+    /// - On non-Linux targets (or if `fallocate` is unsupported): rolls over a
+    ///   completely empty pool larger than [`ROLLOVER_POOL_THRESHOLD_BYTES`] to
+    ///   a fresh small pool.
+    ///
+    /// Returns `true` if backing pages were punched or the pool rolled over.
+    pub fn reclaim_step(&mut self, now: Instant) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let (punch_supported, planned) = {
+                let free = self
+                    .free_list
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let planned = free
+                    .punch_hole_supported
+                    .then(|| {
+                        free.plan_reclaim_chunk(now, self.reclaim_grace_period, RECLAIM_CHUNK_BYTES)
+                    })
+                    .flatten();
+                (free.punch_hole_supported, planned)
+            };
+            if let Some((chunk_start, chunk_end)) = planned {
+                match self.punch_hole_range(chunk_start, chunk_end) {
+                    Ok(()) => {
+                        let mut free = self
+                            .free_list
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        free.record_reclaimed(chunk_start, chunk_end);
+                        return true;
+                    },
+                    Err(err @ (Errno::EOPNOTSUPP | Errno::ENOSYS | Errno::EPERM)) => {
+                        debug!(
+                            "wl_shm_pool fallocate(PUNCH_HOLE) unsupported ({err}); falling back to empty-pool rollover",
+                        );
+                        let mut free = self
+                            .free_list
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        free.punch_hole_supported = false;
+                    },
+                    Err(err) => {
+                        debug!(
+                            chunk_start,
+                            chunk_end,
+                            "wl_shm_pool fallocate(PUNCH_HOLE) failed ({err}); skipping hole",
+                        );
+                        let mut free = self
+                            .free_list
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        free.clear_entry_reclaim_timer(chunk_start);
+                        return false;
+                    },
+                }
+            } else if punch_supported {
+                return false;
+            }
+        }
+
+        match self.try_rollover_if_idle(now) {
+            Ok(rolled) => rolled,
+            Err(err) => {
+                debug!("wl_shm_pool idle rollover failed ({err}); deferring");
+                self.free_list
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .last_all_freed_at = None;
+                false
+            },
+        }
     }
 
     /// Allocates a new 64-byte-aligned slot and creates a `wl_buffer` backed by it.
@@ -560,6 +1064,12 @@ impl ShmSlotPool {
     }
 }
 
+impl AsFd for ShmSlotPool {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inner.as_fd()
+    }
+}
+
 #[cfg(test)]
 #[path = "shm_pool_tests.rs"]
-mod tests;
+pub(super) mod tests;

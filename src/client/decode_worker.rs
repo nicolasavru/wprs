@@ -22,9 +22,12 @@
 #[cfg(feature = "av1")]
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 use crossbeam_channel::Receiver;
+use crossbeam_channel::RecvTimeoutError;
 use crossbeam_channel::Sender;
 use smithay::reexports::calloop::channel;
 use smithay::reexports::calloop::channel::Channel;
@@ -117,6 +120,8 @@ enum DecodeCommand {
     },
     ClearTileCache,
     ClearVideoDecoders,
+    /// Wakes an indefinitely parked worker to recompute SHM pool reclamation deadlines.
+    CheckReclaim,
     #[cfg(test)]
     Inspect(Box<dyn FnOnce(&mut ShmSlotPool, &mut filtering::ClientTileCache) + Send>),
 }
@@ -407,7 +412,21 @@ fn decode_worker_loop(
     mut tile_cache: filtering::ClientTileCache,
 ) {
     let mut video_decoders = VideoDecoderMap::new();
-    while let Ok(cmd) = cmd_rx.recv() {
+    loop {
+        let cmd = match pool.next_reclaim_deadline() {
+            None => match cmd_rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            },
+            Some(deadline) => match cmd_rx.recv_deadline(deadline) {
+                Ok(cmd) => cmd,
+                Err(RecvTimeoutError::Timeout) => {
+                    pool.reclaim_step(Instant::now());
+                    continue;
+                },
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
         match cmd {
             DecodeCommand::DecodeFrame {
                 session_gen,
@@ -518,6 +537,7 @@ fn decode_worker_loop(
             DecodeCommand::ClearVideoDecoders => {
                 video_decoders.clear();
             },
+            DecodeCommand::CheckReclaim => {},
             #[cfg(test)]
             DecodeCommand::Inspect(f) => {
                 f(&mut pool, &mut tile_cache);
@@ -533,18 +553,26 @@ pub(crate) struct DecodePipeline {
     // `Drop` so queued `RawBuffer` tile receivers drop before closing the
     // command channel and joining `"wprsc-decode"`.
     pending_ordered_requests: VecDeque<RecvType<Request>>,
-    cmd_tx: Option<Sender<DecodeCommand>>,
+    cmd_tx: Option<Arc<Sender<DecodeCommand>>>,
     result_rx: Option<Channel<DecodeResult>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl DecodePipeline {
     pub(crate) fn new(
-        pool: ShmSlotPool,
+        mut pool: ShmSlotPool,
         decompressor: ShardingDecompressor,
         tile_cache: filtering::ClientTileCache,
     ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let cmd_tx = Arc::new(cmd_tx);
+        let weak_cmd_tx = Arc::downgrade(&cmd_tx);
+        pool.set_reclaim_notifier(Arc::new(move || {
+            if let Some(tx) = weak_cmd_tx.upgrade() {
+                // Worker exit closes `cmd_rx` during teardown; ignore disconnect.
+                let _ = tx.send(DecodeCommand::CheckReclaim);
+            }
+        }));
         let (result_tx, result_rx) = channel::channel();
         let worker = thread::Builder::new()
             .name("wprsc-decode".to_string())
