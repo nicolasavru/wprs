@@ -89,6 +89,7 @@ use crate::compositor_utils;
 use crate::prelude::*;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::OutputInfo;
+use crate::serialization::wayland::Region as SerRegion;
 use crate::serialization::wayland::Transform as SerTransform;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
@@ -96,6 +97,10 @@ use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::client::XWaylandBuffer;
 use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
 use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabServerState;
+use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
+use crate::xwayland_xdg_shell::shape::X11ShapeMirror;
+use crate::xwayland_xdg_shell::shape::masked_retained_buffer;
+use crate::xwayland_xdg_shell::shape::x11_shape_input_region;
 use crate::xwayland_xdg_shell::wmname;
 
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
@@ -273,6 +278,7 @@ pub struct WprsCompositorState {
 
     pub xwm: Option<X11Wm>,
     pub x11_display_number: Option<u32>,
+    pub(crate) x11_shape_mirror: Option<X11ShapeMirror>,
 }
 
 #[cfg(all(test, not(miri)))]
@@ -326,6 +332,7 @@ impl WprsCompositorState {
             pressed_buttons: HashSet::new(),
             xwm: None,
             x11_display_number: None,
+            x11_shape_mirror: None,
         })
     }
 
@@ -386,7 +393,7 @@ impl WprsCompositorState {
                 data.on_xwayland_ready(display_number);
             },
             XWaylandEvent::Error => {
-                let _ = data.compositor_state.xwm.take();
+                data.on_xwayland_error();
             },
         });
 
@@ -933,9 +940,13 @@ pub fn associate_x11_surface(
         return Ok(());
     }
 
+    state.ensure_x11_window_shape_tracked(&x11_surface);
+
     if state.outer.is_none() {
+        let client_win = x11_surface.window_id();
         let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
         xwayland_surface.x11_surface = Some(x11_surface.clone());
+        state.apply_x11_shape_to_surface(client_win);
         // Send a synthetic configure so newly-mapped X11 windows do not block
         // waiting for initial ConfigureNotify while detached.
         x11_surface.configure(None).log_and_ignore(loc!());
@@ -959,6 +970,13 @@ pub fn associate_x11_surface(
     };
 
     let assigned_parent_id = {
+        let client_win = x11_surface.window_id();
+        let (bounding_rects, input_rects) = state
+            .compositor_state
+            .x11_shape_mirror
+            .as_ref()
+            .and_then(|mirror| mirror.window_shape(client_win))
+            .unwrap_or((None, None));
         let outer = state
             .outer
             .as_mut()
@@ -988,11 +1006,15 @@ pub fn associate_x11_surface(
                 .location(loc!())?;
         }
 
+        let shape_input_region =
+            x11_shape_input_region(bounding_rects, input_rects, xwayland_surface.buffer_scale);
         xwayland_surface
             .update_x11_surface(
                 x11_surface,
                 wayland_window_type,
                 parent,
+                shape_input_region,
+                bounding_rects.is_some(),
                 &client_state.compositor_state,
                 &client_state.xdg_shell_state,
                 &client_state.shm_state,
@@ -1002,16 +1024,37 @@ pub fn associate_x11_surface(
             )
             .location(loc!())?;
 
-        if xwayland_surface.buffer.is_none()
-            && let Some(retained) = xwayland_surface.retained_buffer.as_ref()
-            && let Some(pool) = client_state.pool.as_mut()
-        {
-            let buffer = XWaylandBuffer::from_slice(retained.metadata, &retained.pixels, pool)
-                .location(loc!())?;
-            xwayland_surface.buffer = Some(buffer);
-            xwayland_surface.retained_buffer = None;
-            xwayland_surface.damage = FrameDamage::Full;
-            xwayland_surface.buffer_attached = false;
+        if let Some(pool) = client_state.pool.as_mut() {
+            if let Some(bounding_rects) = bounding_rects {
+                if xwayland_surface.unmasked_buffer.is_none() {
+                    if let Some(buffer) = &xwayland_surface.buffer {
+                        let slot = buffer.active_buffer.slot();
+                        let raw = pool.raw_data_mut(&slot);
+                        xwayland_surface.unmasked_buffer =
+                            RetainedBuffer::from_slice(buffer.metadata, raw);
+                    } else if let Some(retained) = xwayland_surface.retained_buffer.take() {
+                        xwayland_surface.unmasked_buffer = Some(retained);
+                    }
+                }
+                if let Some(unmasked) = xwayland_surface.unmasked_buffer.take() {
+                    let res =
+                        xwayland_surface.update_shaped_buffer(&unmasked, bounding_rects, pool);
+                    xwayland_surface.unmasked_buffer = Some(unmasked);
+                    res.location(loc!())?;
+                    xwayland_surface.retained_buffer = None;
+                    xwayland_surface.damage = FrameDamage::Full;
+                    xwayland_surface.buffer_attached = false;
+                }
+            } else if xwayland_surface.buffer.is_none()
+                && let Some(retained) = xwayland_surface.retained_buffer.as_ref()
+            {
+                let buffer = XWaylandBuffer::from_slice(retained.metadata, &retained.pixels, pool)
+                    .location(loc!())?;
+                xwayland_surface.buffer = Some(buffer);
+                xwayland_surface.retained_buffer = None;
+                xwayland_surface.damage = FrameDamage::Full;
+                xwayland_surface.buffer_attached = false;
+            }
         }
 
         xwayland_surface.parent_id.clone()
@@ -1066,11 +1109,44 @@ pub fn commit_inner(
     compositor_utils::cap_surface_damage(&mut surface_attributes.damage);
 
     let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
+    let (bounding_rects, input_rects) = xwayland_surface
+        .x11_surface
+        .as_ref()
+        .and_then(|x11| {
+            state
+                .compositor_state
+                .x11_shape_mirror
+                .as_ref()?
+                .window_shape(x11.window_id())
+        })
+        .unwrap_or((None, None));
 
     let client_transform: SctkTransform =
         SerTransform::from(surface_attributes.buffer_transform).into();
     xwayland_surface
         .sync_buffer_scale_and_transform(surface_attributes.buffer_scale, client_transform);
+
+    xwayland_surface.inner_input_region = surface_attributes
+        .input_region
+        .as_ref()
+        .map(SerRegion::from);
+    xwayland_surface.inner_opaque_region = surface_attributes
+        .opaque_region
+        .as_ref()
+        .map(SerRegion::from);
+    let shape_input_region =
+        x11_shape_input_region(bounding_rects, input_rects, xwayland_surface.buffer_scale);
+    let outer_compositor_state = state
+        .outer
+        .as_ref()
+        .map(|outer| &outer.client_state.compositor_state);
+    xwayland_surface
+        .sync_effective_regions(
+            shape_input_region,
+            bounding_rects.is_some(),
+            outer_compositor_state,
+        )
+        .location(loc!())?;
 
     debug!("buffer assignment: {:?}", &surface_attributes.buffer);
 
@@ -1085,9 +1161,20 @@ pub fn commit_inner(
                         None,
                         (spec.width, spec.height),
                     );
-                    xwayland_surface
-                        .update_retained_buffer(&spec, data, &damage)
-                        .location(loc!())?;
+                    if let Some(bounding_rects) = bounding_rects {
+                        xwayland_surface
+                            .update_unmasked_buffer(&spec, data, &damage)
+                            .location(loc!())?;
+                        if let Some(unmasked) = &xwayland_surface.unmasked_buffer {
+                            xwayland_surface.retained_buffer =
+                                masked_retained_buffer(unmasked, bounding_rects);
+                        }
+                    } else {
+                        xwayland_surface.unmasked_buffer = None;
+                        xwayland_surface
+                            .update_retained_buffer(&spec, data, &damage)
+                            .location(loc!())?;
+                    }
                     Ok(())
                 })
                 .location(loc!())?
@@ -1097,6 +1184,7 @@ pub fn commit_inner(
             Some(BufferAssignment::Removed) => {
                 surface_attributes.damage.clear();
                 xwayland_surface.retained_buffer = None;
+                xwayland_surface.unmasked_buffer = None;
             },
             None => {},
         }
@@ -1128,12 +1216,24 @@ pub fn commit_inner(
                         None,
                         (spec.width, spec.height),
                     );
-                    xwayland_surface.update_buffer(
-                        &spec,
-                        data,
-                        &damage,
-                        outer.client_state.pool.as_mut().location(loc!())?,
-                    )?;
+                    let pool = outer.client_state.pool.as_mut().location(loc!())?;
+                    if let Some(bounding_rects) = bounding_rects {
+                        xwayland_surface
+                            .update_unmasked_buffer(&spec, data, &damage)
+                            .location(loc!())?;
+                        if let Some(unmasked) = xwayland_surface.unmasked_buffer.take() {
+                            let res = xwayland_surface.update_shaped_buffer(
+                                &unmasked,
+                                bounding_rects,
+                                pool,
+                            );
+                            xwayland_surface.unmasked_buffer = Some(unmasked);
+                            res?;
+                        }
+                    } else {
+                        xwayland_surface.unmasked_buffer = None;
+                        xwayland_surface.update_buffer(&spec, data, &damage, pool)?;
+                    }
                     Ok(damage)
                 })
                 .location(loc!())?
@@ -1149,6 +1249,7 @@ pub fn commit_inner(
             surface_attributes.damage.clear();
             xwayland_surface.buffer = None;
             xwayland_surface.retained_buffer = None;
+            xwayland_surface.unmasked_buffer = None;
             xwayland_surface.buffer_attached = false;
             xwayland_surface.damage = FrameDamage::Empty;
             if xwayland_surface.has_client_surface() {

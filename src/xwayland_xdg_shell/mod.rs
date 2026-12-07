@@ -18,6 +18,7 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 
 use bimap::BiMap;
+use calloop::PostAction;
 use calloop::RegistrationToken;
 use smithay::backend::input::InputTime;
 use smithay::backend::input::KeyState as SmithayKeyState;
@@ -36,7 +37,6 @@ use smithay::utils::Serial;
 use smithay::xwayland::X11Surface;
 use smithay::xwayland::xwm::WmWindowType;
 use smithay_client_toolkit::compositor::CompositorState;
-use smithay_client_toolkit::compositor::Region;
 use smithay_client_toolkit::compositor::Surface;
 use smithay_client_toolkit::compositor::SurfaceData;
 use smithay_client_toolkit::output::OutputData;
@@ -61,6 +61,7 @@ use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
 use crate::serialization::wayland::KeyState;
+use crate::serialization::wayland::Region;
 use crate::systemd::SystemdNotifier;
 use crate::xwayland_xdg_shell::client::XWaylandSubSurface;
 
@@ -73,6 +74,7 @@ pub mod dnd;
 mod fixes_tests;
 pub(crate) mod keyboard_grab;
 pub mod reconnect;
+pub(crate) mod shape;
 #[cfg(test)]
 mod tests;
 pub mod wmname;
@@ -91,6 +93,9 @@ use keyboard_grab::OuterKeyboardShortcutsInhibitor;
 use keyboard_grab::XWaylandKeyboardGrabBridge;
 use reconnect::OuterReconnectDriver;
 use reconnect::RetainedBuffer;
+use shape::X11ShapeMirror;
+use shape::masked_retained_buffer;
+use shape::x11_shape_input_region;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum WaylandWindowType {
@@ -145,14 +150,64 @@ pub(crate) fn classify_wayland_window_type(
     }
 }
 
+/// Resolves the outer `wl_surface` input region for an XWayland surface.
+///
+/// Priority order:
+/// 1. X11 drag-icon windows (`_NET_WM_WINDOW_TYPE_DND`) always use an empty
+///    click-through region so pointer and DnD hit-testing pass through to the
+///    target window underneath.
+/// 2. Active X11 `SHAPE` (`SK::BOUNDING` / custom `SK::INPUT`) rectangles when
+///    present.
+/// 3. `Xwayland`'s inner `wl_surface` input region, keeping `None` (infinite)
+///    and `Some(empty)` (click-through) distinct per `wayland.xml`.
+pub(crate) fn resolve_surface_input_region(
+    inner_input_region: Option<Region>,
+    shape_input_region: Option<Region>,
+    is_dnd_icon: bool,
+) -> Option<Region> {
+    if is_dnd_icon {
+        Some(Region::new())
+    } else if shape_input_region.is_some() {
+        shape_input_region
+    } else {
+        inner_input_region
+    }
+}
+
+/// Normalizes an outer `wl_surface` opaque region.
+///
+/// Per `wayland.xml`, a surface's initial opaque region is empty and a NULL
+/// `wl_region` resets it to empty, so regions without a positive-area `Add`
+/// rectangle collapse to `None`. When an X11 bounding shape masks outer pixels
+/// to `alpha = 0`, the opaque region is cleared to `None` so the host
+/// compositor blends the masked `ARGB8888` alpha channel accurately.
+pub(crate) fn normalize_surface_opaque_region(
+    inner_opaque_region: Option<Region>,
+    has_bounding_shape: bool,
+) -> Option<Region> {
+    if has_bounding_shape {
+        None
+    } else {
+        inner_opaque_region.filter(Region::has_positive_add_rect)
+    }
+}
+
 #[derive(Debug)]
 pub struct XWaylandSurface {
     pub(crate) x11_surface: Option<X11Surface>,
     pub(crate) buffer: Option<XWaylandBuffer>,
     pub(crate) retained_buffer: Option<RetainedBuffer>,
+    /// Latest unmasked inner pixels retained ONLY while an X11 `SK::BOUNDING`
+    /// shape is active so dynamic reshapes or unshapes update outer pixels even
+    /// if the X11 client does not repaint.
+    pub(crate) unmasked_buffer: Option<RetainedBuffer>,
     pub(crate) buffer_attached: bool,
     pub(crate) buffer_scale: i32,
     pub(crate) buffer_transform: SctkTransform,
+    pub(crate) inner_input_region: Option<Region>,
+    pub(crate) inner_opaque_region: Option<Region>,
+    pub(crate) input_region: Option<Region>,
+    pub(crate) opaque_region: Option<Region>,
     // None when the surface is owned by a role object (e.g., a Window).
     pub(crate) local_surface: Option<Surface>,
     pub(crate) role: Option<Role>,
@@ -168,9 +223,14 @@ impl Default for XWaylandSurface {
             x11_surface: None,
             buffer: None,
             retained_buffer: None,
+            unmasked_buffer: None,
             buffer_attached: false,
             buffer_scale: 1,
             buffer_transform: SctkTransform::Normal,
+            inner_input_region: None,
+            inner_opaque_region: None,
+            input_region: None,
+            opaque_region: None,
             local_surface: None,
             role: None,
             parent_id: None,
@@ -234,6 +294,86 @@ impl XWaylandSurface {
         }
     }
 
+    pub(crate) fn is_dnd_icon(&self) -> bool {
+        self.x11_surface
+            .as_ref()
+            .is_some_and(|surface| surface.window_type() == Some(WmWindowType::Dnd))
+    }
+
+    pub(crate) fn sync_input_region(
+        &mut self,
+        shape_input_region: Option<Region>,
+        compositor_state: Option<&CompositorState>,
+    ) -> Result<bool> {
+        let region = resolve_surface_input_region(
+            self.inner_input_region.clone(),
+            shape_input_region,
+            self.is_dnd_icon(),
+        );
+        if self.input_region == region {
+            return Ok(false);
+        }
+
+        if self.has_client_surface()
+            && let Some(compositor_state) = compositor_state
+        {
+            if let Some(region) = &region {
+                let compositor_region = region
+                    .create_compositor_region(compositor_state)
+                    .location(loc!())?;
+                self.wl_surface()
+                    .set_input_region(Some(compositor_region.wl_region()));
+            } else {
+                self.wl_surface().set_input_region(None);
+            }
+        }
+        self.input_region = region;
+        Ok(true)
+    }
+
+    pub(crate) fn sync_opaque_region(
+        &mut self,
+        has_bounding_shape: bool,
+        compositor_state: Option<&CompositorState>,
+    ) -> Result<bool> {
+        let region =
+            normalize_surface_opaque_region(self.inner_opaque_region.clone(), has_bounding_shape);
+        if self.opaque_region == region {
+            return Ok(false);
+        }
+
+        if self.has_client_surface()
+            && let Some(compositor_state) = compositor_state
+        {
+            if let Some(region) = &region {
+                let compositor_region = region
+                    .create_compositor_region(compositor_state)
+                    .location(loc!())?;
+                self.wl_surface()
+                    .set_opaque_region(Some(compositor_region.wl_region()));
+            } else {
+                self.wl_surface().set_opaque_region(None);
+            }
+        }
+        self.opaque_region = region;
+        Ok(true)
+    }
+
+    pub(crate) fn sync_effective_regions(
+        &mut self,
+        shape_input_region: Option<Region>,
+        has_bounding_shape: bool,
+        compositor_state: Option<&CompositorState>,
+    ) -> Result<bool> {
+        let input_changed = self
+            .sync_input_region(shape_input_region, compositor_state)
+            .location(loc!())?;
+        let opaque_changed = self
+            .sync_opaque_region(has_bounding_shape, compositor_state)
+            .location(loc!())?;
+        Ok(input_changed || opaque_changed)
+    }
+
     fn update_local_surface(
         &mut self,
         compositor_wl_surface: &CompositorWlSurface,
@@ -253,6 +393,22 @@ impl XWaylandSurface {
             local_surface
                 .wl_surface()
                 .set_buffer_transform(self.buffer_transform);
+        }
+        if let Some(input_region) = &self.input_region {
+            let compositor_region = input_region
+                .create_compositor_region(compositor_state)
+                .location(loc!())?;
+            local_surface
+                .wl_surface()
+                .set_input_region(Some(compositor_region.wl_region()));
+        }
+        if let Some(opaque_region) = &self.opaque_region {
+            let compositor_region = opaque_region
+                .create_compositor_region(compositor_state)
+                .location(loc!())?;
+            local_surface
+                .wl_surface()
+                .set_opaque_region(Some(compositor_region.wl_region()));
         }
 
         surface_bimap.insert(compositor_wl_surface.id(), local_surface.wl_surface().id());
@@ -304,6 +460,8 @@ impl XWaylandSurface {
         x11_surface: X11Surface,
         wayland_window_type: WaylandWindowType,
         parent: Option<X11Parent>,
+        shape_input_region: Option<Region>,
+        has_bounding_shape: bool,
         compositor_state: &CompositorState,
         xdg_shell_state: &XdgShell,
         shm_state: &Shm,
@@ -311,24 +469,20 @@ impl XWaylandSurface {
         qh: &QueueHandle<WprsState>,
         decoration_behavior: DecorationBehavior,
     ) -> Result<()> {
-        let is_dnd_icon = x11_surface.window_type() == Some(WmWindowType::Dnd);
         self.x11_surface = Some(x11_surface);
         if self.role.is_some() {
             return Ok(());
         }
 
-        // X11 drag-icon windows (`_NET_WM_WINDOW_TYPE_DND`) follow the cursor
-        // during XDND; giving their outer surface an empty input region lets
-        // the host compositor route pointer and DnD hit-testing through to the
-        // target window underneath.
-        if is_dnd_icon
-            && let Some(local_surface) = &self.local_surface
-            && let Ok(empty_region) = Region::new(compositor_state)
-        {
-            local_surface
-                .wl_surface()
-                .set_input_region(Some(empty_region.wl_region()));
-        }
+        // Apply X11 drag-icon click-through (`_NET_WM_WINDOW_TYPE_DND`) and
+        // any active X11 SHAPE input/opaque regions before `set_role` issues
+        // the initial `wl_surface.commit`.
+        self.sync_effective_regions(
+            shape_input_region,
+            has_bounding_shape,
+            Some(compositor_state),
+        )
+        .log_and_ignore(loc!());
 
         match wayland_window_type {
             WaylandWindowType::Toplevel => {
@@ -640,14 +794,215 @@ impl WprsState {
         }
     }
 
+    pub(crate) fn stop_x11_shape_mirror(&mut self) {
+        if let Some(mut mirror) = self.compositor_state.x11_shape_mirror.take()
+            && let Some(token) = mirror.take_source_token()
+        {
+            self.event_loop_handle.remove(token);
+        }
+    }
+
     pub(crate) fn on_xwayland_ready(&mut self, display_number: u32) {
         self.compositor_state.x11_display_number = Some(display_number);
+        self.stop_x11_shape_mirror();
+        self.compositor_state.x11_shape_mirror =
+            X11ShapeMirror::connect_and_register(display_number, &self.event_loop_handle);
         let status = self.format_systemd_status();
         if !self.notified_ready {
             self.notified_ready = true;
             self.systemd_notifier.notify_ready(&status);
         } else {
             self.systemd_notifier.notify_status(&status);
+        }
+    }
+
+    pub(crate) fn on_xwayland_error(&mut self) {
+        let _ = self.compositor_state.xwm.take();
+        self.stop_x11_shape_mirror();
+    }
+
+    fn apply_x11_shape_to_surface(&mut self, client_win: u32) {
+        let Some(surface_id) = self.surfaces.iter().find_map(|(id, xws)| {
+            xws.x11_surface
+                .as_ref()
+                .is_some_and(|s| s.window_id() == client_win)
+                .then(|| id.clone())
+        }) else {
+            return;
+        };
+
+        let (bounding_rects, input_rects) = self
+            .compositor_state
+            .x11_shape_mirror
+            .as_ref()
+            .and_then(|mirror| mirror.window_shape(client_win))
+            .unwrap_or((None, None));
+        let Some(xwayland_surface) = self.surfaces.get_mut(&surface_id) else {
+            return;
+        };
+
+        let shape_input_region =
+            x11_shape_input_region(bounding_rects, input_rects, xwayland_surface.buffer_scale);
+        let regions_changed = xwayland_surface
+            .sync_effective_regions(
+                shape_input_region,
+                bounding_rects.is_some(),
+                self.outer
+                    .as_ref()
+                    .map(|outer| &outer.client_state.compositor_state),
+            )
+            .unwrap_or_else(|err| {
+                warn!("Failed to sync outer regions after X11 SHAPE update: {err:#}");
+                false
+            });
+
+        let mut buffer_changed = false;
+        if let Some(bounding_rects) = bounding_rects {
+            if let Some(outer) = self.outer.as_mut()
+                && let Some(pool) = outer.client_state.pool.as_mut()
+            {
+                if xwayland_surface.unmasked_buffer.is_none()
+                    && let Some(buffer) = &xwayland_surface.buffer
+                {
+                    let slot = buffer.active_buffer.slot();
+                    let raw = pool.raw_data_mut(&slot);
+                    xwayland_surface.unmasked_buffer =
+                        RetainedBuffer::from_slice(buffer.metadata, raw);
+                }
+                if let Some(unmasked) = xwayland_surface.unmasked_buffer.take() {
+                    if let Err(err) =
+                        xwayland_surface.update_shaped_buffer(&unmasked, bounding_rects, pool)
+                    {
+                        warn!("Failed to update shaped buffer on X11 SHAPE change: {err:#}");
+                    } else {
+                        xwayland_surface.damage = FrameDamage::Full;
+                        xwayland_surface.buffer_attached = false;
+                        buffer_changed = true;
+                    }
+                    xwayland_surface.unmasked_buffer = Some(unmasked);
+                }
+            } else {
+                if xwayland_surface.unmasked_buffer.is_none()
+                    && let Some(retained) = xwayland_surface.retained_buffer.clone()
+                {
+                    xwayland_surface.unmasked_buffer = Some(retained);
+                }
+                if let Some(unmasked) = &xwayland_surface.unmasked_buffer {
+                    xwayland_surface.retained_buffer =
+                        masked_retained_buffer(unmasked, bounding_rects);
+                }
+            }
+        } else if let Some(unmasked) = xwayland_surface.unmasked_buffer.take() {
+            if let Some(outer) = self.outer.as_mut()
+                && let Some(pool) = outer.client_state.pool.as_mut()
+            {
+                match XWaylandBuffer::from_slice(unmasked.metadata, &unmasked.pixels, pool) {
+                    Ok(buffer) => {
+                        xwayland_surface.buffer = Some(buffer);
+                        xwayland_surface.damage = FrameDamage::Full;
+                        xwayland_surface.buffer_attached = false;
+                        buffer_changed = true;
+                    },
+                    Err(err) => {
+                        warn!("Failed to restore unmasked buffer on X11 SHAPE clear: {err:#}");
+                    },
+                }
+            } else {
+                xwayland_surface.retained_buffer = Some(unmasked);
+            }
+        }
+
+        if (regions_changed || buffer_changed)
+            && xwayland_surface.ready()
+            && let Some(outer) = self.outer.as_ref()
+        {
+            if buffer_changed {
+                xwayland_surface.try_draw_buffer();
+            }
+            xwayland_surface.commit();
+            let _ = outer.client_state.conn.flush();
+        }
+    }
+
+    pub(crate) fn dispatch_x11_shape_events(&mut self, readiness_error: bool) -> PostAction {
+        let outcome = if let Some(mirror) = self.compositor_state.x11_shape_mirror.as_mut() {
+            match mirror.drain_events() {
+                Ok(changed) => Some(changed),
+                Err(err) => {
+                    debug!("X11 SHAPE mirror connection closed: {err}");
+                    None
+                },
+            }
+        } else {
+            None
+        };
+
+        let Some(changed_windows) = outcome else {
+            if let Some(mut mirror) = self.compositor_state.x11_shape_mirror.take() {
+                // Returning `PostAction::Remove` removes the source from calloop.
+                let _ = mirror.take_source_token();
+            }
+            return PostAction::Remove;
+        };
+
+        for client_win in changed_windows {
+            self.apply_x11_shape_to_surface(client_win);
+        }
+
+        if readiness_error {
+            if let Some(mut mirror) = self.compositor_state.x11_shape_mirror.take() {
+                let _ = mirror.take_source_token();
+            }
+            PostAction::Remove
+        } else {
+            PostAction::Continue
+        }
+    }
+
+    pub(crate) fn track_x11_window_shape(&mut self, window: &X11Surface) {
+        let client_win = window.window_id();
+        let frame_win = window
+            .mapped_window_id()
+            .filter(|&frame| frame != client_win);
+        let changed = match self.compositor_state.x11_shape_mirror.as_mut() {
+            Some(mirror) => match mirror.track_window(client_win, frame_win) {
+                Some(changed) => changed,
+                None => {
+                    self.stop_x11_shape_mirror();
+                    return;
+                },
+            },
+            None => return,
+        };
+        for win_id in changed {
+            self.apply_x11_shape_to_surface(win_id);
+        }
+    }
+
+    pub(crate) fn ensure_x11_window_shape_tracked(&mut self, window: &X11Surface) {
+        let already_tracked = self
+            .compositor_state
+            .x11_shape_mirror
+            .as_ref()
+            .is_some_and(|mirror| mirror.is_tracking(window.window_id()));
+        if !already_tracked {
+            self.track_x11_window_shape(window);
+        }
+    }
+
+    pub(crate) fn untrack_x11_window_shape(&mut self, client_win: u32) {
+        let changed = match self.compositor_state.x11_shape_mirror.as_mut() {
+            Some(mirror) => match mirror.untrack_window(client_win) {
+                Some(changed) => changed,
+                None => {
+                    self.stop_x11_shape_mirror();
+                    return;
+                },
+            },
+            None => return,
+        };
+        for win_id in changed {
+            self.apply_x11_shape_to_surface(win_id);
         }
     }
 
@@ -929,6 +1284,7 @@ impl WprsState {
 impl Drop for WprsState {
     fn drop(&mut self) {
         self.stop_outer_reconnect_driver();
+        self.stop_x11_shape_mirror();
         self.teardown_outer_session_for_drop();
         for token in self.registration_tokens.drain(..) {
             self.event_loop_handle.remove(token);

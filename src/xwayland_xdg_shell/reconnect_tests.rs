@@ -366,6 +366,7 @@ mod wire_tests {
     use smithay::reexports::wayland_server::GlobalDispatch;
     use smithay::reexports::wayland_server::New;
     use smithay::reexports::wayland_server::Resource;
+    use smithay::reexports::wayland_server::WEnum;
     use smithay::reexports::wayland_server::backend::ClientData;
     use smithay::reexports::wayland_server::backend::ClientId as ServerClientId;
     use smithay::reexports::wayland_server::backend::DisconnectReason;
@@ -380,6 +381,7 @@ mod wire_tests {
     use smithay::reexports::wayland_server::protocol::wl_fixes::WlFixes as OuterWlFixes;
     use smithay::reexports::wayland_server::protocol::wl_output as outer_output;
     use smithay::reexports::wayland_server::protocol::wl_output::WlOutput as OuterWlOutput;
+    use smithay::reexports::wayland_server::protocol::wl_region as outer_region;
     use smithay::reexports::wayland_server::protocol::wl_region::WlRegion as OuterWlRegion;
     use smithay::reexports::wayland_server::protocol::wl_seat as outer_seat;
     use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat as OuterWlSeat;
@@ -414,7 +416,11 @@ mod wire_tests {
     use smithay_client_toolkit::reexports::protocols::xwayland::keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1 as InnerGrab;
     use smithay_client_toolkit::shell::WaylandSurface;
     use x11rb::connection::Connection as X11Connection;
+    use x11rb::protocol::shape;
+    use x11rb::protocol::shape::SK;
+    use x11rb::protocol::shape::SO;
     use x11rb::protocol::xproto::AtomEnum;
+    use x11rb::protocol::xproto::ChangeWindowAttributesAux;
     use x11rb::protocol::xproto::ClientMessageData;
     use x11rb::protocol::xproto::ClientMessageEvent;
     use x11rb::protocol::xproto::ConnectionExt as XprotoExt;
@@ -476,11 +482,18 @@ mod wire_tests {
         SurfaceDestroy(u32),
     }
 
+    #[derive(Debug, Clone, Eq, PartialEq)]
+    enum OuterRegionOp {
+        Add(i32, i32, i32, i32),
+        Subtract(i32, i32, i32, i32),
+    }
+
     #[derive(Debug, Clone)]
     struct CapturedBuffer {
         width: i32,
         height: i32,
         stride: i32,
+        format: outer_shm::Format,
         pixels: Vec<u8>,
     }
 
@@ -514,6 +527,7 @@ mod wire_tests {
         width: i32,
         height: i32,
         stride: i32,
+        format: outer_shm::Format,
     }
 
     #[derive(Clone, Copy)]
@@ -527,8 +541,14 @@ mod wire_tests {
     struct OuterSnapshot {
         events: Vec<OuterEvent>,
         toplevels: HashMap<u32, ToplevelRecord>,
+        popups: HashSet<u32>,
         subsurfaces: HashMap<u32, SubsurfaceRecord>,
         committed_buffers: HashMap<u32, CapturedBuffer>,
+        committed_input_regions: HashMap<u32, Option<Vec<OuterRegionOp>>>,
+        committed_opaque_regions: HashMap<u32, Option<Vec<OuterRegionOp>>>,
+        create_region_calls: usize,
+        set_input_region_calls: usize,
+        set_opaque_region_calls: usize,
         active_inhibitors: Vec<(u32, u32)>,
     }
 
@@ -537,6 +557,9 @@ mod wire_tests {
         output_cfg: OutputConfig,
         snapshot: Arc<Mutex<OuterSnapshot>>,
         pending_surface_buffers: HashMap<u32, Option<ShmBufferData>>,
+        regions: HashMap<u32, Vec<OuterRegionOp>>,
+        pending_input_regions: HashMap<u32, Option<Vec<OuterRegionOp>>>,
+        pending_opaque_regions: HashMap<u32, Option<Vec<OuterRegionOp>>>,
         xdg_surface_to_wl_surface: HashMap<u32, u32>,
         xdg_surfaces: HashMap<u32, OuterXdgSurface>,
         xdg_toplevels: HashMap<u32, (u32, OuterXdgToplevel)>,
@@ -554,6 +577,9 @@ mod wire_tests {
                 output_cfg,
                 snapshot,
                 pending_surface_buffers: HashMap::new(),
+                regions: HashMap::new(),
+                pending_input_regions: HashMap::new(),
+                pending_opaque_regions: HashMap::new(),
                 xdg_surface_to_wl_surface: HashMap::new(),
                 xdg_surfaces: HashMap::new(),
                 xdg_toplevels: HashMap::new(),
@@ -623,9 +649,13 @@ mod wire_tests {
                 width,
                 height,
                 stride,
-                ..
+                format,
             } = request
             {
+                let format = match format {
+                    WEnum::Value(fmt) => fmt,
+                    WEnum::Unknown(_) => outer_shm::Format::Argb8888,
+                };
                 data_init.init(
                     id,
                     ShmBufferData {
@@ -634,6 +664,7 @@ mod wire_tests {
                         width,
                         height,
                         stride,
+                        format,
                     },
                 );
             }
@@ -668,7 +699,7 @@ mod wire_tests {
 
     impl ServerDispatch<OuterWlCompositor, ()> for OuterServerState {
         fn request(
-            _state: &mut Self,
+            state: &mut Self,
             _client: &ServerClient,
             _resource: &OuterWlCompositor,
             request: outer_compositor::Request,
@@ -681,7 +712,9 @@ mod wire_tests {
                     data_init.init(id, ());
                 },
                 outer_compositor::Request::CreateRegion { id } => {
-                    data_init.init(id, ());
+                    let reg = data_init.init(id, ());
+                    state.regions.insert(reg.id().protocol_id(), Vec::new());
+                    state.snapshot.lock().unwrap().create_region_calls += 1;
                 },
                 _ => {},
             }
@@ -690,14 +723,45 @@ mod wire_tests {
 
     impl ServerDispatch<OuterWlRegion, ()> for OuterServerState {
         fn request(
-            _state: &mut Self,
+            state: &mut Self,
             _client: &ServerClient,
-            _resource: &OuterWlRegion,
-            _request: <OuterWlRegion as Resource>::Request,
+            resource: &OuterWlRegion,
+            request: outer_region::Request,
             _data: &(),
             _dh: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
+            let rid = resource.id().protocol_id();
+            match request {
+                outer_region::Request::Add {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    state
+                        .regions
+                        .entry(rid)
+                        .or_default()
+                        .push(OuterRegionOp::Add(x, y, width, height));
+                },
+                outer_region::Request::Subtract {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    state
+                        .regions
+                        .entry(rid)
+                        .or_default()
+                        .push(OuterRegionOp::Subtract(x, y, width, height));
+                },
+                outer_region::Request::Destroy => {
+                    state.regions.remove(&rid);
+                },
+                _ => {},
+            }
         }
     }
 
@@ -721,6 +785,28 @@ mod wire_tests {
                         buf.release();
                     }
                     state.pending_surface_buffers.insert(sid, buf_data);
+                },
+                outer_surface::Request::SetInputRegion { region } => {
+                    let ops = region.map(|r| {
+                        state
+                            .regions
+                            .get(&r.id().protocol_id())
+                            .cloned()
+                            .unwrap_or_default()
+                    });
+                    state.pending_input_regions.insert(sid, ops);
+                    state.snapshot.lock().unwrap().set_input_region_calls += 1;
+                },
+                outer_surface::Request::SetOpaqueRegion { region } => {
+                    let ops = region.map(|r| {
+                        state
+                            .regions
+                            .get(&r.id().protocol_id())
+                            .cloned()
+                            .unwrap_or_default()
+                    });
+                    state.pending_opaque_regions.insert(sid, ops);
+                    state.snapshot.lock().unwrap().set_opaque_region_calls += 1;
                 },
                 outer_surface::Request::Frame { callback } => {
                     let cb = data_init.init(callback, ());
@@ -766,6 +852,23 @@ mod wire_tests {
                         }
                     }
 
+                    if let Some(input_region) = state.pending_input_regions.remove(&sid) {
+                        state
+                            .snapshot
+                            .lock()
+                            .unwrap()
+                            .committed_input_regions
+                            .insert(sid, input_region);
+                    }
+                    if let Some(opaque_region) = state.pending_opaque_regions.remove(&sid) {
+                        state
+                            .snapshot
+                            .lock()
+                            .unwrap()
+                            .committed_opaque_regions
+                            .insert(sid, opaque_region);
+                    }
+
                     if let Some(Some(buf_data)) = state.pending_surface_buffers.get(&sid).cloned() {
                         let byte_len =
                             (buf_data.stride.max(0) as usize) * (buf_data.height.max(0) as usize);
@@ -782,6 +885,7 @@ mod wire_tests {
                                     width: buf_data.width,
                                     height: buf_data.height,
                                     stride: buf_data.stride,
+                                    format: buf_data.format,
                                     pixels,
                                 },
                             );
@@ -960,6 +1064,7 @@ mod wire_tests {
                     let popup = data_init.init(id, wl_sid);
                     let pop_id = popup.id().protocol_id();
                     state.xdg_popups.insert(pop_id, (xid, popup));
+                    state.snapshot.lock().unwrap().popups.insert(wl_sid);
                 },
                 outer_xdg_surface::Request::Destroy => {
                     state.xdg_surfaces.remove(&xid);
@@ -1037,12 +1142,13 @@ mod wire_tests {
             _client: &ServerClient,
             resource: &OuterXdgPopup,
             request: outer_xdg_popup::Request,
-            _wl_sid: &u32,
+            wl_sid: &u32,
             _dh: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
             if let outer_xdg_popup::Request::Destroy = request {
                 state.xdg_popups.remove(&resource.id().protocol_id());
+                state.snapshot.lock().unwrap().popups.remove(wl_sid);
             }
         }
     }
@@ -2125,6 +2231,11 @@ mod wire_tests {
     }
 
     fn paint_x11_window(conn: &RustConnection, win: u32, w: u16, h: u16, rgb: u32) {
+        // Keep `background_pixel` aligned with the painted color because this
+        // test client has no `Expose` event loop; otherwise an Xwayland RandR
+        // output-resize expose would reset the window to its initial color.
+        conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().background_pixel(rgb))
+            .unwrap();
         let gc = conn.generate_id().unwrap();
         conn.create_gc(gc, win, &CreateGCAux::new().foreground(rgb))
             .unwrap();
@@ -2142,6 +2253,15 @@ mod wire_tests {
         conn.free_gc(gc).unwrap();
         conn.flush().unwrap();
         let _ = conn.get_input_focus().unwrap().reply();
+    }
+
+    fn buffer_pixel_at(buf: &CapturedBuffer, x: i32, y: i32) -> Option<[u8; 4]> {
+        if x < 0 || y < 0 || x >= buf.width || y >= buf.height || buf.stride < buf.width * 4 {
+            return None;
+        }
+        let off = (y as usize) * (buf.stride as usize) + (x as usize) * 4;
+        let px = buf.pixels.get(off..off + 4)?;
+        Some([px[0], px[1], px[2], px[3]])
     }
 
     fn buffer_center_rgb(buf: &CapturedBuffer) -> Option<u32> {
@@ -2570,6 +2690,7 @@ mod wire_tests {
                                 width: r.metadata.width,
                                 height: r.metadata.height,
                                 stride: r.metadata.stride,
+                                format: outer_shm::Format::Xrgb8888,
                                 pixels: r.pixels.clone(),
                             }) == Some(0x00AA_BBCC)
                         });
@@ -2592,48 +2713,69 @@ mod wire_tests {
             4,
         );
 
-        assert!(
-            pump_until(
-                &mut event_loop,
-                &mut state,
-                Duration::from_secs(8),
-                |state| {
-                    if state.outer.is_none()
-                        || state.connected_outer_sessions() != 2
-                        || state.compositor_state.outputs.contains_key(&output1_id)
-                        || state.compositor_state.outputs.len() != 1
-                    {
-                        return false;
-                    }
-                    let snap = server2.snapshot.lock().unwrap();
-                    let tl_ok = snap.toplevels.len() == 1
-                        && snap.toplevels.values().all(|t| {
-                            t.title == "Editor Detached Edit"
-                                && t.app_id == "Editor"
-                                && t.min_size == Some((100, 80))
-                                && t.max_size == Some((800, 600))
-                                && t.fullscreen
-                                && snap
-                                    .committed_buffers
-                                    .get(&t.surface_id)
-                                    .and_then(buffer_center_rgb)
-                                    == Some(0x00AA_BBCC)
-                        });
-                    let sub_ok = snap.subsurfaces.values().any(|sub| {
-                        snap.toplevels.contains_key(&sub.parent_surface_id)
+        let rematerialized = pump_until(
+            &mut event_loop,
+            &mut state,
+            Duration::from_secs(8),
+            |state| {
+                if state.outer.is_none()
+                    || state.connected_outer_sessions() != 2
+                    || state.compositor_state.outputs.contains_key(&output1_id)
+                    || state.compositor_state.outputs.len() != 1
+                {
+                    return false;
+                }
+                let snap = server2.snapshot.lock().unwrap();
+                let tl_ok = snap.toplevels.len() == 1
+                    && snap.toplevels.values().all(|t| {
+                        t.title == "Editor Detached Edit"
+                            && t.app_id == "Editor"
+                            && t.min_size == Some((100, 80))
+                            && t.max_size == Some((800, 600))
+                            && t.fullscreen
                             && snap
                                 .committed_buffers
-                                .get(&sub.surface_id)
+                                .get(&t.surface_id)
                                 .and_then(buffer_center_rgb)
-                                == Some(0x0044_5566)
+                                == Some(0x00AA_BBCC)
                     });
-                    let inh_ok = !snap.active_inhibitors.is_empty();
-                    tl_ok && sub_ok && inh_ok
-                }
-            ),
-            "Surviving X11 windows, idle retained pixels, metadata, outputs, or inhibitors failed to re-materialize on server #2: {:?}",
-            server2.snapshot.lock().unwrap().toplevels
+                let sub_ok = snap.subsurfaces.values().any(|sub| {
+                    snap.toplevels.contains_key(&sub.parent_surface_id)
+                        && snap
+                            .committed_buffers
+                            .get(&sub.surface_id)
+                            .and_then(buffer_center_rgb)
+                            == Some(0x0044_5566)
+                });
+                let inh_ok = !snap.active_inhibitors.is_empty();
+                tl_ok && sub_ok && inh_ok
+            },
         );
+        if !rematerialized {
+            let snap = server2.snapshot.lock().unwrap();
+            let buffers: Vec<_> = snap
+                .committed_buffers
+                .iter()
+                .map(|(k, b)| {
+                    (
+                        *k,
+                        b.width,
+                        b.height,
+                        buffer_pixel_at(b, 10, 10),
+                        buffer_center_rgb(b).map(|c| format!("{c:#08x}")),
+                    )
+                })
+                .collect();
+            panic!(
+                "Surviving X11 windows, idle retained pixels, metadata, outputs, or inhibitors failed to re-materialize on server #2: outer={} sessions={} outputs={:?} toplevels={:?} subsurfaces={:?} buffers={buffers:?} inhibitors={:?}",
+                state.outer.is_some(),
+                state.connected_outer_sessions(),
+                state.compositor_state.outputs.keys().collect::<Vec<_>>(),
+                snap.toplevels,
+                snap.subsurfaces,
+                snap.active_inhibitors,
+            );
+        }
 
         // Verify Window 1's inhibitor targets Window 1's NEW outer wl_surface on server #2.
         {
@@ -2693,5 +2835,409 @@ mod wire_tests {
             ksi_d < reg_d && reg_d < fixes_d,
             "Unexpected server #2 teardown order: {events:?}"
         );
+    }
+
+    #[test]
+    fn test_outer_reconnect_replays_regions_and_shaped_window_wire() {
+        let tmp = TempSocketDir::new("shape-regions");
+        let sock_path = tmp.socket_path("outer-wayland-0");
+        let mut server1 = MockOuterServer::start(
+            sock_path.clone(),
+            OutputConfig {
+                width: 1280,
+                height: 720,
+                make: "Server1",
+            },
+            0,
+        );
+
+        let mut event_loop: EventLoop<'static, WprsState> = EventLoop::try_new().unwrap();
+        let inner_display: Display<WprsState> = Display::new().unwrap();
+        let (xwayland, xw_client) = match XWayland::spawn(
+            &inner_display.handle(),
+            None,
+            [] as [(&OsStr, &OsStr); 0],
+            [] as [&OsStr; 0],
+            false,
+            Stdio::null(),
+            Stdio::null(),
+            |_| {},
+        ) {
+            Ok(pair) => pair,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => panic!("Failed to spawn Xwayland: {err}"),
+        };
+
+        let mut state = WprsState::new_detached_for_test(
+            inner_display.handle(),
+            event_loop.handle(),
+            DecorationBehavior::Auto,
+        )
+        .unwrap();
+
+        let ready_display: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        let ready_cb = Arc::clone(&ready_display);
+        let xw_token = event_loop
+            .handle()
+            .insert_source(xwayland, move |event, _, data| match event {
+                XWaylandEvent::Ready {
+                    x11_socket,
+                    display_number,
+                } => {
+                    let wm = X11Wm::start_wm(
+                        data.event_loop_handle.clone(),
+                        &data.compositor_state.dh,
+                        x11_socket,
+                        xw_client.clone(),
+                    )
+                    .expect("Failed to attach X11Wm.");
+                    data.compositor_state.xwm = Some(wm);
+                    data.on_xwayland_ready(display_number);
+                    *ready_cb.lock().unwrap() = Some(display_number);
+                },
+                XWaylandEvent::Error => {
+                    data.on_xwayland_error();
+                },
+            })
+            .unwrap();
+        state.registration_tokens.push(xw_token);
+        register_inner_display(&event_loop, inner_display, &mut state);
+
+        state.start_outer_wayland_reconnect(
+            fast_reconnect_config(&sock_path, true),
+            Some(event_loop.get_signal()),
+        );
+
+        assert!(
+            pump_until(
+                &mut event_loop,
+                &mut state,
+                Duration::from_secs(8),
+                |state| {
+                    ready_display.lock().unwrap().is_some()
+                        && state.outer.is_some()
+                        && !state.compositor_state.outputs.is_empty()
+                        && state
+                            .client_state()
+                            .is_some_and(|cs| cs.seat_state.seats().next().is_some())
+                }
+            ),
+            "Xwayland and initial outer Wayland connection did not become ready."
+        );
+        let display_num = ready_display.lock().unwrap().unwrap();
+        let (xconn, screen_num) =
+            RustConnection::connect(Some(&format!(":{display_num}"))).unwrap();
+        let screen = &xconn.setup().roots[screen_num];
+        let root = screen.root;
+        let depth = screen.root_depth;
+        let visual = screen.root_visual;
+
+        let atom_opaque_region = intern_atom(&xconn, b"_NET_WM_OPAQUE_REGION");
+        let atom_window_type = intern_atom(&xconn, b"_NET_WM_WINDOW_TYPE");
+        let atom_window_type_dnd = intern_atom(&xconn, b"_NET_WM_WINDOW_TYPE_DND");
+
+        // 1. 24-bit shaped toplevel (`SK::BOUNDING` = (40, 20, 100, 60)).
+        let shaped_win = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                depth,
+                shaped_win,
+                root,
+                20,
+                20,
+                200,
+                120,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                visual,
+                &CreateWindowAux::new()
+                    .background_pixel(0x00FF_FFFF)
+                    .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY),
+            )
+            .unwrap();
+        xconn
+            .change_property8(
+                PropMode::REPLACE,
+                shaped_win,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                b"ShapedReconnect",
+            )
+            .unwrap();
+        shape::rectangles(
+            &xconn,
+            SO::SET,
+            SK::BOUNDING,
+            x11rb::protocol::xproto::ClipOrdering::UNSORTED,
+            shaped_win,
+            0,
+            0,
+            &[X11Rect {
+                x: 40,
+                y: 20,
+                width: 100,
+                height: 60,
+            }],
+        )
+        .unwrap();
+        xconn.map_window(shaped_win).unwrap();
+
+        // 2. Unshaped 24-bit toplevel with `_NET_WM_OPAQUE_REGION`.
+        let opaque_win = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                depth,
+                opaque_win,
+                root,
+                260,
+                20,
+                160,
+                100,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                visual,
+                &CreateWindowAux::new()
+                    .background_pixel(0x0022_4466)
+                    .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY),
+            )
+            .unwrap();
+        xconn
+            .change_property8(
+                PropMode::REPLACE,
+                opaque_win,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                b"OpaqueReconnect",
+            )
+            .unwrap();
+        xconn
+            .change_property32(
+                PropMode::REPLACE,
+                opaque_win,
+                atom_opaque_region,
+                AtomEnum::CARDINAL,
+                &[10, 10, 140, 80],
+            )
+            .unwrap();
+        xconn.map_window(opaque_win).unwrap();
+        xconn.flush().unwrap();
+
+        assert!(
+            pump_until(&mut event_loop, &mut state, Duration::from_secs(5), |_| {
+                let snap = server1.snapshot.lock().unwrap();
+                let shaped_ok = snap
+                    .toplevels
+                    .values()
+                    .any(|t| t.title == "ShapedReconnect" && t.configured);
+                let opaque_ok = snap
+                    .toplevels
+                    .values()
+                    .any(|t| t.title == "OpaqueReconnect" && t.configured);
+                shaped_ok && opaque_ok
+            }),
+            "Shaped and opaque toplevels did not configure on server #1."
+        );
+
+        paint_x11_window(&xconn, shaped_win, 200, 120, 0x00FF_FFFF);
+        paint_x11_window(&xconn, opaque_win, 160, 100, 0x0022_4466);
+
+        // 3. Override-redirect DnD drag icon (`_NET_WM_WINDOW_TYPE_DND`) must
+        //    keep an explicit empty click-through `input_region`.
+        let dnd_win = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                depth,
+                dnd_win,
+                root,
+                80,
+                60,
+                40,
+                40,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                visual,
+                &CreateWindowAux::new()
+                    .background_pixel(0x00AA_5500)
+                    .override_redirect(1),
+            )
+            .unwrap();
+        xconn
+            .change_property32(
+                PropMode::REPLACE,
+                dnd_win,
+                atom_window_type,
+                AtomEnum::ATOM,
+                &[atom_window_type_dnd],
+            )
+            .unwrap();
+        xconn.map_window(dnd_win).unwrap();
+        xconn.flush().unwrap();
+        paint_x11_window(&xconn, dnd_win, 40, 40, 0x00AA_5500);
+
+        let expected_shaped_input = Some(vec![OuterRegionOp::Add(40, 20, 100, 60)]);
+        let expected_opaque = Some(vec![OuterRegionOp::Add(10, 10, 140, 80)]);
+
+        assert!(
+            pump_until(&mut event_loop, &mut state, Duration::from_secs(5), |_| {
+                let snap = server1.snapshot.lock().unwrap();
+                let shaped_ok = snap.toplevels.values().any(|t| {
+                    t.title == "ShapedReconnect"
+                        && snap.committed_buffers.get(&t.surface_id).is_some_and(|b| {
+                            b.format == outer_shm::Format::Argb8888
+                                && buffer_pixel_at(b, 5, 5) == Some([0, 0, 0, 0])
+                                && buffer_pixel_at(b, 80, 50) == Some([255, 255, 255, 255])
+                        })
+                        && snap.committed_input_regions.get(&t.surface_id)
+                            == Some(&expected_shaped_input)
+                        && snap
+                            .committed_opaque_regions
+                            .get(&t.surface_id)
+                            .and_then(|r| r.as_ref())
+                            .is_none()
+                });
+                let opaque_ok = snap.toplevels.values().any(|t| {
+                    t.title == "OpaqueReconnect"
+                        && snap.committed_buffers.get(&t.surface_id).is_some_and(|b| {
+                            b.format == outer_shm::Format::Xrgb8888
+                                && buffer_center_rgb(b) == Some(0x0022_4466)
+                        })
+                        && snap.committed_opaque_regions.get(&t.surface_id)
+                            == Some(&expected_opaque)
+                });
+                let dnd_ok = snap.popups.iter().any(|sid| {
+                    snap.committed_buffers.get(sid).and_then(buffer_center_rgb) == Some(0x00AA_5500)
+                        && snap.committed_input_regions.get(sid) == Some(&Some(Vec::new()))
+                });
+                shaped_ok && opaque_ok && dnd_ok
+            }),
+            "Initial shaped, opaque, or DnD-icon regions/buffers did not arrive on server #1."
+        );
+
+        // Steady-state repaint check: repainting with unchanged regions must
+        // emit zero additional `wl_region` / `set_*_region` requests.
+        let (create_before, set_in_before, set_op_before) = {
+            let snap = server1.snapshot.lock().unwrap();
+            (
+                snap.create_region_calls,
+                snap.set_input_region_calls,
+                snap.set_opaque_region_calls,
+            )
+        };
+        paint_x11_window(&xconn, shaped_win, 200, 120, 0x00EE_DDCC);
+        paint_x11_window(&xconn, opaque_win, 160, 100, 0x0033_5577);
+        paint_x11_window(&xconn, dnd_win, 40, 40, 0x00BB_6611);
+        assert!(
+            pump_until(&mut event_loop, &mut state, Duration::from_secs(5), |_| {
+                let snap = server1.snapshot.lock().unwrap();
+                let shaped_ok = snap.toplevels.values().any(|t| {
+                    t.title == "ShapedReconnect"
+                        && snap.committed_buffers.get(&t.surface_id).is_some_and(|b| {
+                            buffer_pixel_at(b, 5, 5) == Some([0, 0, 0, 0])
+                                && buffer_pixel_at(b, 80, 50) == Some([0xCC, 0xDD, 0xEE, 255])
+                        })
+                });
+                let opaque_ok = snap.toplevels.values().any(|t| {
+                    t.title == "OpaqueReconnect"
+                        && snap
+                            .committed_buffers
+                            .get(&t.surface_id)
+                            .and_then(buffer_center_rgb)
+                            == Some(0x0033_5577)
+                });
+                let dnd_ok = snap.popups.iter().any(|sid| {
+                    snap.committed_buffers.get(sid).and_then(buffer_center_rgb) == Some(0x00BB_6611)
+                        && snap.committed_input_regions.get(sid) == Some(&Some(Vec::new()))
+                });
+                shaped_ok && opaque_ok && dnd_ok
+            }),
+            "Steady-state repaints did not arrive on server #1."
+        );
+        {
+            let snap = server1.snapshot.lock().unwrap();
+            assert_eq!(
+                (
+                    snap.create_region_calls,
+                    snap.set_input_region_calls,
+                    snap.set_opaque_region_calls,
+                ),
+                (create_before, set_in_before, set_op_before),
+                "Unchanged steady-state commits must not emit extra wl_region/set_*_region requests."
+            );
+        }
+
+        // Disconnect server #1, leave all windows idle, and start server #2.
+        server1.shutdown();
+        assert!(
+            pump_until(&mut event_loop, &mut state, Duration::from_secs(5), |s| {
+                s.outer.is_none()
+            }),
+            "WprsState did not detach after server #1 closed."
+        );
+
+        let mut server2 = MockOuterServer::start(
+            sock_path,
+            OutputConfig {
+                width: 1920,
+                height: 1080,
+                make: "Server2",
+            },
+            4,
+        );
+
+        assert!(
+            pump_until(
+                &mut event_loop,
+                &mut state,
+                Duration::from_secs(8),
+                |state| {
+                    if state.outer.is_none() || state.connected_outer_sessions() != 2 {
+                        return false;
+                    }
+                    let snap = server2.snapshot.lock().unwrap();
+                    let shaped_ok = snap.toplevels.values().any(|t| {
+                        t.title == "ShapedReconnect"
+                            && snap.committed_buffers.get(&t.surface_id).is_some_and(|b| {
+                                b.format == outer_shm::Format::Argb8888
+                                    && buffer_pixel_at(b, 5, 5) == Some([0, 0, 0, 0])
+                                    && buffer_pixel_at(b, 80, 50) == Some([0xCC, 0xDD, 0xEE, 255])
+                            })
+                            && snap.committed_input_regions.get(&t.surface_id)
+                                == Some(&expected_shaped_input)
+                            && snap
+                                .committed_opaque_regions
+                                .get(&t.surface_id)
+                                .and_then(|r| r.as_ref())
+                                .is_none()
+                    });
+                    let opaque_ok = snap.toplevels.values().any(|t| {
+                        t.title == "OpaqueReconnect"
+                            && snap.committed_buffers.get(&t.surface_id).is_some_and(|b| {
+                                b.format == outer_shm::Format::Xrgb8888
+                                    && buffer_center_rgb(b) == Some(0x0033_5577)
+                            })
+                            && snap.committed_opaque_regions.get(&t.surface_id)
+                                == Some(&expected_opaque)
+                    });
+                    let dnd_ok = snap.popups.iter().any(|sid| {
+                        snap.committed_buffers.get(sid).and_then(buffer_center_rgb)
+                            == Some(0x00BB_6611)
+                            && snap.committed_input_regions.get(sid) == Some(&Some(Vec::new()))
+                    });
+                    shaped_ok && opaque_ok && dnd_ok
+                }
+            ),
+            "Shaped pixels, input/opaque regions, or DnD click-through did not replay onto server #2."
+        );
+
+        assert!(
+            state.surfaces.values().all(|s| s.retained_buffer.is_none()),
+            "Retained buffers must be freed after re-materialization."
+        );
+
+        drop(xconn);
+        drop(state);
+        drop(event_loop);
+        thread::sleep(Duration::from_millis(30));
+        server2.shutdown();
     }
 }
