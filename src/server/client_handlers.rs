@@ -2123,6 +2123,16 @@ impl WprsServerState {
                 )
                     .into(),
             );
+            let bounds = configure
+                .suggested_bounds
+                .filter(|bounds| bounds.w != 0 || bounds.h != 0)
+                .map(|bounds| {
+                    (
+                        bounds.w.min(i32::MAX as u32) as i32,
+                        bounds.h.min(i32::MAX as u32) as i32,
+                    )
+                        .into()
+                });
             let states: ToplevelStateSet = configure.state.into();
             let fullscreen_output = if states.contains(xdg_toplevel::State::Fullscreen) {
                 let requested_output_id =
@@ -2145,6 +2155,7 @@ impl WprsServerState {
             };
             surface.with_pending_state(|ref mut state| {
                 state.size = size;
+                state.bounds = bounds;
                 state.states = states;
                 state.fullscreen_output = fullscreen_output;
                 state.decoration_mode = Some(configure.decoration_mode.into());

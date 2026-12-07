@@ -514,14 +514,8 @@ impl WprsClientState {
         }
         if buffer_removed && let Some(remote_surface) = surfaces.get_mut(&surface_id) {
             match &mut remote_surface.role {
-                Some(Role::XdgToplevel(toplevel)) => {
-                    toplevel.configured = false;
-                    toplevel.window_geometry = None;
-                },
-                Some(Role::XdgPopup(popup)) => {
-                    popup.configured = false;
-                    popup.window_geometry = None;
-                },
+                Some(Role::XdgToplevel(toplevel)) => toplevel.reset_on_unmap(),
+                Some(Role::XdgPopup(popup)) => popup.reset_on_unmap(),
                 _ => {},
             }
         }
@@ -546,6 +540,7 @@ impl WprsClientState {
             && !remote_surface.has_in_flight_buffer()
             && !remote_surface.has_dirty_buffer()
         {
+            remote_surface.flush_pending_window_geometry();
             remote_surface.commit();
         }
 

@@ -523,6 +523,28 @@ enum HostXdgToplevelDragLifecycleReq {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostXdgGeometryLifecycleReq {
+    AckConfigure {
+        surface_id: u32,
+        serial: u32,
+    },
+    SetWindowGeometry {
+        surface_id: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    SurfaceAttach {
+        surface_id: u32,
+        has_buffer: bool,
+    },
+    SurfaceCommit {
+        surface_id: u32,
+    },
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum HostXdgDialogLifecycleReq {
     ManagerBind,
     GetXdgDialog(u32),
@@ -848,6 +870,7 @@ struct MockHostState {
     wlr_dc_receive_fds: Vec<(String, OwnedFd)>,
     reqs: Vec<HostRecordedReq>,
     xdg_reqs: Vec<HostXdgReq>,
+    xdg_geometry_lifecycle: Vec<HostXdgGeometryLifecycleReq>,
     commit_state_reqs: Vec<HostCommitStateReq>,
 }
 
@@ -1262,6 +1285,12 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                     x,
                     y,
                 });
+                state
+                    .xdg_geometry_lifecycle
+                    .push(HostXdgGeometryLifecycleReq::SurfaceAttach {
+                        surface_id,
+                        has_buffer: buffer.is_some(),
+                    });
                 if let Some(buffer) = buffer {
                     state.pending_buffers.insert(surface_id, buffer);
                 } else {
@@ -1320,6 +1349,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state
                     .xdg_reqs
                     .push(HostXdgReq::SurfaceCommit { surface_id });
+                state
+                    .xdg_geometry_lifecycle
+                    .push(HostXdgGeometryLifecycleReq::SurfaceCommit { surface_id });
                 state
                     .am_lifecycle
                     .push(HostAlphaModifierLifecycleReq::WlSurfaceCommit(surface_id));
@@ -1767,6 +1799,20 @@ impl ServerDispatch<ServerXdgSurface, u32> for MockHostState {
                         width,
                         height,
                     });
+                state
+                    .xdg_geometry_lifecycle
+                    .push(HostXdgGeometryLifecycleReq::SetWindowGeometry {
+                        surface_id,
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+            },
+            server_xdg_surface::Request::AckConfigure { serial } => {
+                state
+                    .xdg_geometry_lifecycle
+                    .push(HostXdgGeometryLifecycleReq::AckConfigure { surface_id, serial });
             },
             _ => {},
         }

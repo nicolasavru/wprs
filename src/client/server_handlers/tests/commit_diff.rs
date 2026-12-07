@@ -20,6 +20,7 @@ use smithay_client_toolkit::shell::WaylandSurface;
 
 use super::ClientDndHarness;
 use super::HostCommitStateReq;
+use super::HostXdgGeometryLifecycleReq;
 use super::make_client_surface_state;
 use crate::serialization::ClientId;
 use crate::serialization::RecvType;
@@ -572,10 +573,42 @@ fn test_wprsc_commit_diff_skips_unchanged_subsurface_position_and_z_order_and_re
     );
 }
 
+fn solid_buffer() -> BufferAssignment {
+    BufferAssignment::SinglePixel(SinglePixelBuffer {
+        r: u32::MAX,
+        g: 0,
+        b: 0,
+        a: u32::MAX,
+    })
+}
+
+fn make_popup_role(parent_surface_id: WlSurfaceId, width: i32, height: i32) -> wayland::Role {
+    wayland::Role::XdgPopup(xdg_shell::XdgPopupState {
+        parent_surface_id,
+        positioner: xdg_shell::XdgPositioner {
+            width,
+            height,
+            anchor_rect: Rectangle {
+                loc: (10, 10).into(),
+                size: (20, 20).into(),
+            },
+            anchor_edges: 0,
+            gravity: 0,
+            constraint_adjustment: 0,
+            offset: (0, 0).into(),
+            reactive: false,
+            parent_size: None,
+            parent_configure: None,
+        },
+        grab_serial: None,
+        reposition_token: None,
+    })
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_wprsc_commit_diff_skips_unchanged_xdg_toplevel_and_popup_state() {
-    let mut h = ClientDndHarness::new();
+    let mut h = ClientDndHarness::new_with_single_pixel(true);
     let client_id = ClientId(1);
     let tl_id = WlSurfaceId(700);
     let popup_id = WlSurfaceId(701);
@@ -589,8 +622,9 @@ fn test_wprsc_commit_diff_skips_unchanged_xdg_toplevel_and_popup_state() {
         size: (640, 480).into(),
     };
 
-    // 1. Initial pre-configure toplevel commit emits initial geometry, sizes,
-    //    title, and app_id.
+    // 1. Initial pre-configure toplevel commit emits sizes, title, and app_id,
+    //    while deferring `set_window_geometry` until the surface maps with a
+    //    buffer after configure.
     let mut tl_state = make_client_surface_state(
         client_id,
         tl_id,
@@ -610,13 +644,6 @@ fn test_wprsc_commit_diff_skips_unchanged_xdg_toplevel_and_popup_state() {
     assert_eq!(
         h.host.commit_state_reqs,
         vec![
-            HostCommitStateReq::XdgSetWindowGeometry {
-                surface_id: tl_proto,
-                x: 4,
-                y: 8,
-                width: 320,
-                height: 240,
-            },
             HostCommitStateReq::ToplevelSetMaxSize {
                 surface_id: tl_proto,
                 width: 800,
@@ -638,16 +665,19 @@ fn test_wprsc_commit_diff_skips_unchanged_xdg_toplevel_and_popup_state() {
         ]
     );
 
-    // Host configures the toplevel -> `configured = true`.
+    // Host configures the toplevel -> `configured = true`, still unmapped
+    // because no buffer has been committed yet.
+    h.host.commit_state_reqs.clear();
     h.host.xdg_toplevels[&tl_proto].configure(320, 240, Vec::new());
     h.host.xdg_surfaces[&tl_proto].configure(1);
     h.sync();
-    h.host.commit_state_reqs.clear();
+    assert_eq!(h.host.commit_state_reqs, vec![]);
 
-    // First configured commit applies `window_geometry` once (so compositors
-    // that ignored pre-configure geometry still receive it), while unchanged
-    // title/app_id/min/max are skipped.
-    commit_and_sync(&mut h, tl_state.clone());
+    // First mapped buffer commit applies `window_geometry` once, while
+    // unchanged title/app_id/min/max are skipped.
+    let mut tl_mapped = tl_state.clone();
+    tl_mapped.buffer = Some(solid_buffer());
+    commit_and_sync(&mut h, tl_mapped);
     assert_eq!(
         h.host.commit_state_reqs,
         vec![HostCommitStateReq::XdgSetWindowGeometry {
@@ -658,13 +688,15 @@ fn test_wprsc_commit_diff_skips_unchanged_xdg_toplevel_and_popup_state() {
             height: 240,
         }]
     );
+    h.fire_frame_callbacks();
 
     // Subsequent identical configured commits emit zero xdg state requests.
     h.host.commit_state_reqs.clear();
     commit_and_sync(&mut h, tl_state.clone());
     assert_eq!(h.host.commit_state_reqs, vec![]);
 
-    // Genuine geometry resize emits `set_window_geometry` once.
+    // Genuine geometry resize emits `set_window_geometry` once even on a
+    // bufferless commit while the surface remains mapped.
     tl_state.xdg_surface_state = Some(xdg_shell::XdgSurfaceState {
         window_geometry: Some(g2),
         min_size: (100, 80).into(),
@@ -687,29 +719,23 @@ fn test_wprsc_commit_diff_skips_unchanged_xdg_toplevel_and_popup_state() {
     assert_eq!(h.host.commit_state_reqs, vec![]);
 
     // Unmap (`BufferAssignment::Removed`) clears cached `window_geometry` so
-    // remap re-emits it cleanly after reconfigure.
+    // remap re-emits it cleanly on the first remapped buffer commit after
+    // reconfigure.
     let mut unmap_tl = tl_state.clone();
     unmap_tl.buffer = Some(BufferAssignment::Removed);
     commit_and_sync(&mut h, unmap_tl);
     assert_eq!(h.host.commit_state_reqs, vec![]);
 
     commit_and_sync(&mut h, tl_state.clone());
-    assert_eq!(
-        h.host.commit_state_reqs,
-        vec![HostCommitStateReq::XdgSetWindowGeometry {
-            surface_id: tl_proto,
-            x: 0,
-            y: 0,
-            width: 640,
-            height: 480,
-        }]
-    );
+    assert_eq!(h.host.commit_state_reqs, vec![]);
     h.host.xdg_toplevels[&tl_proto].configure(640, 480, Vec::new());
     h.host.xdg_surfaces[&tl_proto].configure(2);
     h.sync();
-    h.host.commit_state_reqs.clear();
+    assert_eq!(h.host.commit_state_reqs, vec![]);
 
-    commit_and_sync(&mut h, tl_state.clone());
+    let mut tl_remapped = tl_state.clone();
+    tl_remapped.buffer = Some(solid_buffer());
+    commit_and_sync(&mut h, tl_remapped);
     assert_eq!(
         h.host.commit_state_reqs,
         vec![HostCommitStateReq::XdgSetWindowGeometry {
@@ -720,12 +746,13 @@ fn test_wprsc_commit_diff_skips_unchanged_xdg_toplevel_and_popup_state() {
             height: 480,
         }]
     );
+    h.fire_frame_callbacks();
     h.host.commit_state_reqs.clear();
     commit_and_sync(&mut h, tl_state);
     assert_eq!(h.host.commit_state_reqs, vec![]);
 
-    // 2. Popup `window_geometry`: pre-configure -> configured dedup -> resize
-    //    -> unmap/remap reset.
+    // 2. Popup `window_geometry`: deferred pre-configure -> mapped apply ->
+    //    steady-state dedup -> resize -> unmap/remap reset.
     let pg1 = Rectangle {
         loc: (0, 0).into(),
         size: (120, 80).into(),
@@ -734,30 +761,8 @@ fn test_wprsc_commit_diff_skips_unchanged_xdg_toplevel_and_popup_state() {
         loc: (2, 2).into(),
         size: (140, 90).into(),
     };
-    let mut popup_state = make_client_surface_state(
-        client_id,
-        popup_id,
-        Some(wayland::Role::XdgPopup(xdg_shell::XdgPopupState {
-            parent_surface_id: tl_id,
-            positioner: xdg_shell::XdgPositioner {
-                width: 120,
-                height: 80,
-                anchor_rect: Rectangle {
-                    loc: (10, 10).into(),
-                    size: (20, 20).into(),
-                },
-                anchor_edges: 0,
-                gravity: 0,
-                constraint_adjustment: 0,
-                offset: (0, 0).into(),
-                reactive: false,
-                parent_size: None,
-                parent_configure: None,
-            },
-            grab_serial: None,
-            reposition_token: None,
-        })),
-    );
+    let mut popup_state =
+        make_client_surface_state(client_id, popup_id, Some(make_popup_role(tl_id, 120, 80)));
     popup_state.xdg_surface_state = Some(xdg_shell::XdgSurfaceState {
         window_geometry: Some(pg1),
         min_size: (0, 0).into(),
@@ -765,23 +770,16 @@ fn test_wprsc_commit_diff_skips_unchanged_xdg_toplevel_and_popup_state() {
     });
     commit_and_sync(&mut h, popup_state.clone());
     let popup_proto = proto_id_of(&mut h, client_id, popup_id);
-    assert_eq!(
-        h.host.commit_state_reqs,
-        vec![HostCommitStateReq::XdgSetWindowGeometry {
-            surface_id: popup_proto,
-            x: 0,
-            y: 0,
-            width: 120,
-            height: 80,
-        }]
-    );
+    assert_eq!(h.host.commit_state_reqs, vec![]);
 
     h.host.xdg_popups[&popup_proto].configure(10, 10, 120, 80);
     h.host.xdg_surfaces[&popup_proto].configure(3);
     h.sync();
-    h.host.commit_state_reqs.clear();
+    assert_eq!(h.host.commit_state_reqs, vec![]);
 
-    commit_and_sync(&mut h, popup_state.clone());
+    let mut popup_mapped = popup_state.clone();
+    popup_mapped.buffer = Some(solid_buffer());
+    commit_and_sync(&mut h, popup_mapped);
     assert_eq!(
         h.host.commit_state_reqs,
         vec![HostCommitStateReq::XdgSetWindowGeometry {
@@ -792,6 +790,7 @@ fn test_wprsc_commit_diff_skips_unchanged_xdg_toplevel_and_popup_state() {
             height: 80,
         }]
     );
+    h.fire_frame_callbacks();
 
     h.host.commit_state_reqs.clear();
     commit_and_sync(&mut h, popup_state.clone());
@@ -823,7 +822,16 @@ fn test_wprsc_commit_diff_skips_unchanged_xdg_toplevel_and_popup_state() {
     commit_and_sync(&mut h, unmap_popup);
     assert_eq!(h.host.commit_state_reqs, vec![]);
 
-    commit_and_sync(&mut h, popup_state);
+    commit_and_sync(&mut h, popup_state.clone());
+    assert_eq!(h.host.commit_state_reqs, vec![]);
+    h.host.xdg_popups[&popup_proto].configure(10, 10, 140, 90);
+    h.host.xdg_surfaces[&popup_proto].configure(4);
+    h.sync();
+    assert_eq!(h.host.commit_state_reqs, vec![]);
+
+    let mut popup_remapped = popup_state;
+    popup_remapped.buffer = Some(solid_buffer());
+    commit_and_sync(&mut h, popup_remapped);
     assert_eq!(
         h.host.commit_state_reqs,
         vec![HostCommitStateReq::XdgSetWindowGeometry {
@@ -1002,4 +1010,463 @@ fn test_wprsc_skips_zombie_roleless_commit_after_xdg_destroy_wire() {
             .surfaces
             .contains_key(&spb_id)
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_applies_window_geometry_atomically_on_preconfigured_buffered_toplevel_and_popup() {
+    let mut h = ClientDndHarness::new_with_single_pixel(true);
+    let client_id = ClientId(1);
+    let tl_id = WlSurfaceId(710);
+    let popup_id = WlSurfaceId(711);
+
+    let tl_geom = Rectangle {
+        loc: (26, 23).into(),
+        size: (800, 600).into(),
+    };
+    let popup_geom = Rectangle {
+        loc: (12, 10).into(),
+        size: (200, 140).into(),
+    };
+
+    // 1. Pre-configure buffered toplevel (reconnect / initial sync with CSD
+    //    shadow margins): initial commit must be bufferless with no
+    //    `set_window_geometry`.
+    let mut tl_state = make_client_surface_state(
+        client_id,
+        tl_id,
+        Some(wayland::Role::XdgToplevel(Default::default())),
+    );
+    tl_state.buffer = Some(solid_buffer());
+    tl_state.viewport_state = Some(ViewportState {
+        src: None,
+        dst: Some((852, 652).into()),
+    });
+    tl_state.xdg_surface_state = Some(xdg_shell::XdgSurfaceState {
+        window_geometry: Some(tl_geom),
+        min_size: (0, 0).into(),
+        max_size: (0, 0).into(),
+    });
+    commit_and_sync(&mut h, tl_state.clone());
+    let tl_proto = proto_id_of(&mut h, client_id, tl_id);
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![HostXdgGeometryLifecycleReq::SurfaceCommit {
+            surface_id: tl_proto,
+        }]
+    );
+
+    // Host sends initial configure: `wprsc` must ack, attach the queued buffer,
+    // emit `set_window_geometry(26, 23, 800, 600)`, and commit atomically.
+    h.host.xdg_geometry_lifecycle.clear();
+    h.host.commit_state_reqs.clear();
+    h.host.xdg_toplevels[&tl_proto].configure(0, 0, Vec::new());
+    h.host.xdg_surfaces[&tl_proto].configure(1);
+    h.sync();
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![
+            HostXdgGeometryLifecycleReq::AckConfigure {
+                surface_id: tl_proto,
+                serial: 1,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceAttach {
+                surface_id: tl_proto,
+                has_buffer: true,
+            },
+            HostXdgGeometryLifecycleReq::SetWindowGeometry {
+                surface_id: tl_proto,
+                x: 26,
+                y: 23,
+                width: 800,
+                height: 600,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceCommit {
+                surface_id: tl_proto,
+            },
+        ]
+    );
+    h.fire_frame_callbacks();
+
+    // Subsequent identical steady-state commit must not duplicate
+    // `set_window_geometry`.
+    h.host.commit_state_reqs.clear();
+    commit_and_sync(&mut h, tl_state);
+    assert_eq!(h.host.commit_state_reqs, vec![]);
+    h.fire_frame_callbacks();
+
+    // 2. Pre-configure buffered popup behaves identically.
+    h.host.xdg_geometry_lifecycle.clear();
+    let mut popup_state =
+        make_client_surface_state(client_id, popup_id, Some(make_popup_role(tl_id, 200, 140)));
+    popup_state.buffer = Some(solid_buffer());
+    popup_state.viewport_state = Some(ViewportState {
+        src: None,
+        dst: Some((224, 160).into()),
+    });
+    popup_state.xdg_surface_state = Some(xdg_shell::XdgSurfaceState {
+        window_geometry: Some(popup_geom),
+        min_size: (0, 0).into(),
+        max_size: (0, 0).into(),
+    });
+    commit_and_sync(&mut h, popup_state.clone());
+    let popup_proto = proto_id_of(&mut h, client_id, popup_id);
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![HostXdgGeometryLifecycleReq::SurfaceCommit {
+            surface_id: popup_proto,
+        }]
+    );
+
+    h.host.xdg_geometry_lifecycle.clear();
+    h.host.commit_state_reqs.clear();
+    h.host.xdg_popups[&popup_proto].configure(10, 10, 200, 140);
+    h.host.xdg_surfaces[&popup_proto].configure(2);
+    h.sync();
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![
+            HostXdgGeometryLifecycleReq::AckConfigure {
+                surface_id: popup_proto,
+                serial: 2,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceAttach {
+                surface_id: popup_proto,
+                has_buffer: true,
+            },
+            HostXdgGeometryLifecycleReq::SetWindowGeometry {
+                surface_id: popup_proto,
+                x: 12,
+                y: 10,
+                width: 200,
+                height: 140,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceCommit {
+                surface_id: popup_proto,
+            },
+        ]
+    );
+    h.fire_frame_callbacks();
+
+    h.host.commit_state_reqs.clear();
+    commit_and_sync(&mut h, popup_state);
+    assert_eq!(h.host.commit_state_reqs, vec![]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_defers_window_geometry_across_bufferless_configure_until_first_mapped_buffer() {
+    let mut h = ClientDndHarness::new_with_single_pixel(true);
+    let client_id = ClientId(1);
+    let tl_id = WlSurfaceId(720);
+    let popup_id = WlSurfaceId(721);
+
+    let tl_geom = Rectangle {
+        loc: (26, 23).into(),
+        size: (800, 600).into(),
+    };
+    let popup_geom = Rectangle {
+        loc: (8, 6).into(),
+        size: (180, 120).into(),
+    };
+
+    // 1. Toplevel initial bufferless commit with `window_geometry`, then
+    //    bufferless configure, then first mapped buffer commit (even without
+    //    repeating `xdg_surface_state`): geometry must wait for the first
+    //    mapped buffer and flush atomically with it.
+    let mut tl_init = make_client_surface_state(
+        client_id,
+        tl_id,
+        Some(wayland::Role::XdgToplevel(Default::default())),
+    );
+    tl_init.xdg_surface_state = Some(xdg_shell::XdgSurfaceState {
+        window_geometry: Some(tl_geom),
+        min_size: (0, 0).into(),
+        max_size: (0, 0).into(),
+    });
+    commit_and_sync(&mut h, tl_init);
+    let tl_proto = proto_id_of(&mut h, client_id, tl_id);
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![HostXdgGeometryLifecycleReq::SurfaceCommit {
+            surface_id: tl_proto,
+        }]
+    );
+
+    h.host.xdg_geometry_lifecycle.clear();
+    h.host.xdg_toplevels[&tl_proto].configure(0, 0, Vec::new());
+    h.host.xdg_surfaces[&tl_proto].configure(10);
+    h.sync();
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![
+            HostXdgGeometryLifecycleReq::AckConfigure {
+                surface_id: tl_proto,
+                serial: 10,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceCommit {
+                surface_id: tl_proto,
+            },
+        ]
+    );
+
+    h.host.xdg_geometry_lifecycle.clear();
+    let mut tl_first_buf = make_client_surface_state(
+        client_id,
+        tl_id,
+        Some(wayland::Role::XdgToplevel(Default::default())),
+    );
+    tl_first_buf.buffer = Some(solid_buffer());
+    commit_and_sync(&mut h, tl_first_buf);
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![
+            HostXdgGeometryLifecycleReq::SurfaceAttach {
+                surface_id: tl_proto,
+                has_buffer: true,
+            },
+            HostXdgGeometryLifecycleReq::SetWindowGeometry {
+                surface_id: tl_proto,
+                x: 26,
+                y: 23,
+                width: 800,
+                height: 600,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceCommit {
+                surface_id: tl_proto,
+            },
+        ]
+    );
+    h.fire_frame_callbacks();
+
+    // 2. Popup follows the same bufferless-configure deferral rule.
+    h.host.xdg_geometry_lifecycle.clear();
+    let mut popup_init =
+        make_client_surface_state(client_id, popup_id, Some(make_popup_role(tl_id, 180, 120)));
+    popup_init.xdg_surface_state = Some(xdg_shell::XdgSurfaceState {
+        window_geometry: Some(popup_geom),
+        min_size: (0, 0).into(),
+        max_size: (0, 0).into(),
+    });
+    commit_and_sync(&mut h, popup_init);
+    let popup_proto = proto_id_of(&mut h, client_id, popup_id);
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![HostXdgGeometryLifecycleReq::SurfaceCommit {
+            surface_id: popup_proto,
+        }]
+    );
+
+    h.host.xdg_geometry_lifecycle.clear();
+    h.host.xdg_popups[&popup_proto].configure(10, 10, 180, 120);
+    h.host.xdg_surfaces[&popup_proto].configure(11);
+    h.sync();
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![
+            HostXdgGeometryLifecycleReq::AckConfigure {
+                surface_id: popup_proto,
+                serial: 11,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceCommit {
+                surface_id: popup_proto,
+            },
+        ]
+    );
+
+    h.host.xdg_geometry_lifecycle.clear();
+    let mut popup_first_buf =
+        make_client_surface_state(client_id, popup_id, Some(make_popup_role(tl_id, 180, 120)));
+    popup_first_buf.buffer = Some(solid_buffer());
+    commit_and_sync(&mut h, popup_first_buf);
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![
+            HostXdgGeometryLifecycleReq::SurfaceAttach {
+                surface_id: popup_proto,
+                has_buffer: true,
+            },
+            HostXdgGeometryLifecycleReq::SetWindowGeometry {
+                surface_id: popup_proto,
+                x: 8,
+                y: 6,
+                width: 180,
+                height: 120,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceCommit {
+                surface_id: popup_proto,
+            },
+        ]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_reemits_window_geometry_atomically_on_unmap_then_buffered_remap_configure() {
+    let mut h = ClientDndHarness::new_with_single_pixel(true);
+    let client_id = ClientId(1);
+    let tl_id = WlSurfaceId(730);
+    let popup_id = WlSurfaceId(731);
+
+    let tl_geom = Rectangle {
+        loc: (26, 23).into(),
+        size: (800, 600).into(),
+    };
+    let popup_geom = Rectangle {
+        loc: (12, 10).into(),
+        size: (160, 100).into(),
+    };
+
+    // Map initial toplevel and popup.
+    let mut tl_state = make_client_surface_state(
+        client_id,
+        tl_id,
+        Some(wayland::Role::XdgToplevel(Default::default())),
+    );
+    tl_state.buffer = Some(solid_buffer());
+    tl_state.xdg_surface_state = Some(xdg_shell::XdgSurfaceState {
+        window_geometry: Some(tl_geom),
+        min_size: (0, 0).into(),
+        max_size: (0, 0).into(),
+    });
+    commit_and_sync(&mut h, tl_state.clone());
+    let tl_proto = proto_id_of(&mut h, client_id, tl_id);
+    h.host.xdg_toplevels[&tl_proto].configure(0, 0, Vec::new());
+    h.host.xdg_surfaces[&tl_proto].configure(20);
+    h.sync();
+    h.fire_frame_callbacks();
+
+    let mut popup_state =
+        make_client_surface_state(client_id, popup_id, Some(make_popup_role(tl_id, 160, 100)));
+    popup_state.buffer = Some(solid_buffer());
+    popup_state.xdg_surface_state = Some(xdg_shell::XdgSurfaceState {
+        window_geometry: Some(popup_geom),
+        min_size: (0, 0).into(),
+        max_size: (0, 0).into(),
+    });
+    commit_and_sync(&mut h, popup_state.clone());
+    let popup_proto = proto_id_of(&mut h, client_id, popup_id);
+    h.host.xdg_popups[&popup_proto].configure(10, 10, 160, 100);
+    h.host.xdg_surfaces[&popup_proto].configure(21);
+    h.sync();
+    h.fire_frame_callbacks();
+
+    // 1. Unmap popup, send buffered remap before configure, then configure ->
+    //    `set_window_geometry` must re-emit atomically with the remapped buffer.
+    h.host.xdg_geometry_lifecycle.clear();
+    let mut unmap_popup = popup_state.clone();
+    unmap_popup.buffer = Some(BufferAssignment::Removed);
+    commit_and_sync(&mut h, unmap_popup);
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![
+            HostXdgGeometryLifecycleReq::SurfaceAttach {
+                surface_id: popup_proto,
+                has_buffer: false,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceCommit {
+                surface_id: popup_proto,
+            },
+        ]
+    );
+
+    h.host.xdg_geometry_lifecycle.clear();
+    commit_and_sync(&mut h, popup_state);
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![HostXdgGeometryLifecycleReq::SurfaceCommit {
+            surface_id: popup_proto,
+        }]
+    );
+
+    h.host.xdg_geometry_lifecycle.clear();
+    h.host.xdg_popups[&popup_proto].configure(10, 10, 160, 100);
+    h.host.xdg_surfaces[&popup_proto].configure(22);
+    h.sync();
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![
+            HostXdgGeometryLifecycleReq::AckConfigure {
+                surface_id: popup_proto,
+                serial: 22,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceAttach {
+                surface_id: popup_proto,
+                has_buffer: true,
+            },
+            HostXdgGeometryLifecycleReq::SetWindowGeometry {
+                surface_id: popup_proto,
+                x: 12,
+                y: 10,
+                width: 160,
+                height: 100,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceCommit {
+                surface_id: popup_proto,
+            },
+        ]
+    );
+    h.fire_frame_callbacks();
+
+    // 2. Unmap toplevel, send buffered remap before configure, then configure ->
+    //    `set_window_geometry` must re-emit atomically with the remapped buffer.
+    h.host.xdg_geometry_lifecycle.clear();
+    let mut unmap_tl = tl_state.clone();
+    unmap_tl.buffer = Some(BufferAssignment::Removed);
+    commit_and_sync(&mut h, unmap_tl);
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![
+            HostXdgGeometryLifecycleReq::SurfaceAttach {
+                surface_id: tl_proto,
+                has_buffer: false,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceCommit {
+                surface_id: tl_proto,
+            },
+        ]
+    );
+
+    h.host.xdg_geometry_lifecycle.clear();
+    commit_and_sync(&mut h, tl_state.clone());
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![HostXdgGeometryLifecycleReq::SurfaceCommit {
+            surface_id: tl_proto,
+        }]
+    );
+
+    h.host.xdg_geometry_lifecycle.clear();
+    h.host.commit_state_reqs.clear();
+    h.host.xdg_toplevels[&tl_proto].configure(0, 0, Vec::new());
+    h.host.xdg_surfaces[&tl_proto].configure(23);
+    h.sync();
+    assert_eq!(
+        h.host.xdg_geometry_lifecycle,
+        vec![
+            HostXdgGeometryLifecycleReq::AckConfigure {
+                surface_id: tl_proto,
+                serial: 23,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceAttach {
+                surface_id: tl_proto,
+                has_buffer: true,
+            },
+            HostXdgGeometryLifecycleReq::SetWindowGeometry {
+                surface_id: tl_proto,
+                x: 26,
+                y: 23,
+                width: 800,
+                height: 600,
+            },
+            HostXdgGeometryLifecycleReq::SurfaceCommit {
+                surface_id: tl_proto,
+            },
+        ]
+    );
+    h.fire_frame_callbacks();
+
+    h.host.commit_state_reqs.clear();
+    commit_and_sync(&mut h, tl_state);
+    assert_eq!(h.host.commit_state_reqs, vec![]);
 }

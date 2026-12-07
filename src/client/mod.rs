@@ -5280,6 +5280,11 @@ pub struct RemoteSurface {
     /// True while this surface's `RemoteBuffer` is checked out to the
     /// `"wprsc-decode"` worker thread for an in-flight `RawBuffer`.
     pub(crate) decoding: bool,
+    /// True once a non-null buffer has been attached and committed to this
+    /// host `wl_surface` since creation or the last `BufferAssignment::Removed`
+    /// unmap. Preserved across disconnect/reconnect when the host surface stays
+    /// mapped.
+    pub(crate) has_committed_buffer: bool,
     // Declared ahead of `local_surface` and `role` (and also dropped explicitly
     // first in `Drop`) so `wp_alpha_modifier_surface_v1.destroy` and
     // `ext_background_effect_surface_v1.destroy` always precede
@@ -5348,6 +5353,7 @@ impl RemoteSurface {
             local_shm_buffer: None,
             single_pixel_buffer: None,
             decoding: false,
+            has_committed_buffer: false,
             alpha_modifier_surface: None,
             desired_alpha_multiplier: None,
             applied_alpha_multiplier: None,
@@ -5449,6 +5455,7 @@ impl RemoteSurface {
     fn clear_buffer(&mut self) -> Option<bool> {
         let wl_surface = self.wl_surface().clone();
         self.drop_buffer();
+        self.has_committed_buffer = false;
         wl_surface.attach(None, 0, 0);
         // Unmapping a surface (`attach(NULL)`) can prevent a pending frame
         // callback on the prior frame from ever firing; unblock future commits
@@ -5586,6 +5593,17 @@ impl RemoteSurface {
         }
     }
 
+    pub(crate) fn flush_pending_window_geometry(&mut self) {
+        if !self.has_committed_buffer {
+            return;
+        }
+        match &mut self.role {
+            Some(Role::XdgToplevel(toplevel)) => toplevel.flush_pending_window_geometry(),
+            Some(Role::XdgPopup(popup)) => popup.flush_pending_window_geometry(),
+            _ => {},
+        }
+    }
+
     fn draw_buffer_impl(&mut self, frame_qh: Option<&QueueHandle<WprsClientState>>) -> Result<()> {
         // Don't commit while a decoded `Prepared` buffer awaits its
         // `Request::Surface(Commit)`: a bare commit would apply surface state
@@ -5665,6 +5683,10 @@ impl RemoteSurface {
                 }
             }
         }
+        if attached {
+            self.has_committed_buffer = true;
+        }
+        self.flush_pending_window_geometry();
         if attached && let Some(qh) = frame_qh {
             self.frame(qh);
             self.frame_callback_completed = false;

@@ -440,6 +440,7 @@ pub(super) struct WireClientData {
     pub(super) xdg_outputs: HashMap<u32, zxdg_output_v1::ZxdgOutputV1>,
     pub(super) output_snapshots: HashMap<u32, WireOutputSnapshot>,
     pub(super) configures: Vec<ClientConfigureEvent>,
+    pub(super) toplevel_configure_bounds: Vec<(i32, i32)>,
     pub(super) frame_callbacks_done: Vec<u32>,
 }
 
@@ -864,28 +865,33 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WireClientData {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let xdg_toplevel::Event::Configure {
-            width,
-            height,
-            states,
-        } = event
-        {
-            let mut maximized = false;
-            let mut activated = false;
-            for &chunk in states.as_chunks::<4>().0 {
-                let raw = u32::from_ne_bytes(chunk);
-                if raw == xdg_toplevel::State::Maximized as u32 {
-                    maximized = true;
-                } else if raw == xdg_toplevel::State::Activated as u32 {
-                    activated = true;
-                }
-            }
-            state.configures.push(ClientConfigureEvent::Toplevel {
+        match event {
+            xdg_toplevel::Event::Configure {
                 width,
                 height,
-                maximized,
-                activated,
-            });
+                states,
+            } => {
+                let mut maximized = false;
+                let mut activated = false;
+                for &chunk in states.as_chunks::<4>().0 {
+                    let raw = u32::from_ne_bytes(chunk);
+                    if raw == xdg_toplevel::State::Maximized as u32 {
+                        maximized = true;
+                    } else if raw == xdg_toplevel::State::Activated as u32 {
+                        activated = true;
+                    }
+                }
+                state.configures.push(ClientConfigureEvent::Toplevel {
+                    width,
+                    height,
+                    maximized,
+                    activated,
+                });
+            },
+            xdg_toplevel::Event::ConfigureBounds { width, height } => {
+                state.toplevel_configure_bounds.push((width, height));
+            },
+            _ => {},
         }
     }
 }

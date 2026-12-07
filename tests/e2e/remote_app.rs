@@ -242,6 +242,7 @@ pub struct AppToplevelConfigure {
     pub serial: u32,
     pub width: i32,
     pub height: i32,
+    pub configure_bounds: Option<(i32, i32)>,
     pub states: Vec<xdg_toplevel::State>,
     pub decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
 }
@@ -590,6 +591,7 @@ pub enum AppDndEvent {
 struct PendingToplevelConfigure {
     width: i32,
     height: i32,
+    configure_bounds: Option<(i32, i32)>,
     states: Vec<xdg_toplevel::State>,
     decoration_mode: Option<zxdg_toplevel_decoration_v1::Mode>,
 }
@@ -2605,6 +2607,7 @@ impl Dispatch<XdgSurface, ()> for AppClientState {
                     serial,
                     width: pending.width,
                     height: pending.height,
+                    configure_bounds: pending.configure_bounds,
                     states: pending.states,
                     decoration_mode: pending.decoration_mode,
                 });
@@ -2660,6 +2663,13 @@ impl Dispatch<XdgToplevel, ObjectId> for AppClientState {
                 entry.width = width;
                 entry.height = height;
                 entry.states = parsed_states;
+            },
+            xdg_toplevel::Event::ConfigureBounds { width, height } => {
+                state
+                    .pending_toplevel_configures
+                    .entry(xdg_surface_id.clone())
+                    .or_default()
+                    .configure_bounds = Some((width, height));
             },
             xdg_toplevel::Event::Close => {
                 state.toplevel_closes.push(xdg_surface_id.clone());

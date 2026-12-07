@@ -2515,3 +2515,87 @@ fn test_popup_configure_ignores_nonreactive_and_v2_while_forwarding_v3_reactive_
     );
     assert!(pending.is_none());
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_toplevel_configure_forwards_suggested_bounds_wire() {
+    use smithay_client_toolkit::reexports::csd_frame::WindowState as CsdWindowState;
+
+    use crate::serialization::geometry::Size;
+    use crate::serialization::xdg_shell::WindowState;
+
+    let mut h = WaylandTestHarness::new(true);
+    let conn_id = h.conn_id.unwrap();
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+
+    let surface = compositor.create_surface(&h.qh, ());
+    let xdg_surf = wm_base.get_xdg_surface(&surface, &h.qh, ());
+    let _toplevel = xdg_surf.get_toplevel(&h.qh, ());
+    surface.commit();
+    h.roundtrip();
+    let sid = h.server_surface_id(&surface);
+    h.client_data.configures.clear();
+    h.client_data.toplevel_configure_bounds.clear();
+
+    let send_bounds = |h: &mut WaylandTestHarness, suggested_bounds: Option<Size<u32>>| {
+        h.state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Toplevel(ToplevelEvent::Configure(
+                ToplevelConfigure {
+                    surface_id: sid,
+                    new_size: Size { w: None, h: None },
+                    suggested_bounds,
+                    decoration_mode: DecorationMode::Client,
+                    state: WindowState::from(CsdWindowState::ACTIVATED),
+                    session_restored: false,
+                },
+            ))),
+        );
+        h.roundtrip();
+    };
+
+    // 1. Initial configure with `suggested_bounds: Some((1920, 1040))`.
+    send_bounds(&mut h, Some(Size { w: 1920, h: 1040 }));
+    assert_eq!(h.client_data.toplevel_configure_bounds, vec![(1920, 1040)]);
+    assert_eq!(
+        h.client_data.configures.last(),
+        Some(&ClientConfigureEvent::SurfaceConfigure)
+    );
+    h.client_data.configures.clear();
+    h.client_data.toplevel_configure_bounds.clear();
+
+    // 2. Identical bounds do not re-emit `configure_bounds`.
+    send_bounds(&mut h, Some(Size { w: 1920, h: 1040 }));
+    assert!(h.client_data.toplevel_configure_bounds.is_empty());
+    assert_eq!(
+        h.client_data.configures.last(),
+        Some(&ClientConfigureEvent::SurfaceConfigure)
+    );
+    h.client_data.configures.clear();
+
+    // 3. Updated bounds emit `configure_bounds(1280, 720)`.
+    send_bounds(&mut h, Some(Size { w: 1280, h: 720 }));
+    assert_eq!(h.client_data.toplevel_configure_bounds, vec![(1280, 720)]);
+    h.client_data.configures.clear();
+    h.client_data.toplevel_configure_bounds.clear();
+
+    // 4. Clearing bounds (`None`) emits `configure_bounds(0, 0)` per xdg-shell v4.
+    send_bounds(&mut h, None);
+    assert_eq!(h.client_data.toplevel_configure_bounds, vec![(0, 0)]);
+    h.client_data.configures.clear();
+    h.client_data.toplevel_configure_bounds.clear();
+
+    // 5. Out-of-range `u32` bounds clamp to `i32::MAX` instead of wrapping negative.
+    send_bounds(
+        &mut h,
+        Some(Size {
+            w: u32::MAX,
+            h: 900,
+        }),
+    );
+    assert_eq!(
+        h.client_data.toplevel_configure_bounds,
+        vec![(i32::MAX, 900)]
+    );
+}
