@@ -37,9 +37,7 @@ use smithay::utils::Rectangle;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::SurfaceAttributes;
-use smithay::wayland::selection::data_device;
 use smithay::wayland::selection::SelectionTarget;
-use smithay::wayland::selection::primary_selection;
 use smithay::wayland::shm::BufferData;
 use smithay::xwayland::X11Surface;
 use smithay_client_toolkit::compositor::CompositorHandler;
@@ -150,6 +148,8 @@ use crate::serialization::xdg_shell::DialogHint;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
 use crate::xwayland_xdg_shell::compositor::DecorationBehavior;
+use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
+use crate::xwayland_xdg_shell::compositor::focus_seat_with_selection;
 use crate::xwayland_xdg_shell::compositor::X11ParentForPopup;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
 use crate::xwayland_xdg_shell::decoration::MotifDecorationPolicy;
@@ -462,10 +462,14 @@ impl XwaylandClientState {
         let frame_theme = ColorTheme::light();
         let data_device_manager_state = DataDeviceManagerState::bind(globals, &qh)
             .context(loc!(), "data device manager is not available")?;
-        let primary_selection_manager_state = PrimarySelectionManagerState::bind(globals, &qh)
-            .context(loc!(), "primary selection manager is not available")
-            .warn(loc!())
-            .ok();
+        let primary_selection_manager_state = match PrimarySelectionManagerState::bind(globals, &qh)
+        {
+            Ok(state) => Some(state),
+            Err(err) => {
+                info!("Primary selection manager is not available: {err}.");
+                None
+            },
+        };
         let keyboard_shortcuts_inhibit_manager =
             OuterKeyboardShortcutsInhibitManager::bind(globals, &qh);
         let registry_state = RegistryState::new(globals);
@@ -1040,47 +1044,46 @@ impl KeyboardHandler for WprsState {
         };
         self.expect_client_state_mut().last_keyboard_surface = Some(compositor_surface_id);
 
-        // Clear any stale focus and pressed keys before simulating held keys for
-        // the newly entered surface while unfocused.
-        if keyboard.is_focused() {
-            keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
-        }
-        log_and_return!(self.release_all_pressed_keys());
+        // Clear any stale focus and pressed keys, simulate held keys while
+        // unfocused (modifiers first), and deliver selection offers immediately
+        // before `wl_keyboard.enter` per wayland.xml.
+        let dh = self.compositor_state.dh.clone();
+        let seat = self.compositor_state.seat.clone();
+        let x11_for_activate = x11_surface.clone();
+        log_and_return!(focus_seat_with_selection(
+            &dh,
+            &seat,
+            self,
+            &keyboard,
+            x11_surface,
+            client,
+            |state| {
+                state.release_all_pressed_keys()?;
 
-        // We simulate keycodes before focusing since that is what a normal wayland application would see.
-        // Process modifier keys first so that they apply to other held keys.
-        let mut delayed_keycodes = Vec::new();
-        for &keycode in raw {
-            if compositor_utils::is_modifier_keycode(keycode) {
-                log_and_return!(self.set_key_state(
-                    keycode,
-                    KeyState::Pressed,
-                    SERIAL_COUNTER.next_serial(),
-                ));
-            } else {
-                delayed_keycodes.push(keycode);
-            }
-        }
-        for keycode in delayed_keycodes {
-            log_and_return!(self.set_key_state(
-                keycode,
-                KeyState::Pressed,
-                SERIAL_COUNTER.next_serial()
-            ));
-        }
+                let mut delayed_keycodes = Vec::new();
+                for &keycode in raw {
+                    if compositor_utils::is_modifier_keycode(keycode) {
+                        state.set_key_state(
+                            keycode,
+                            KeyState::Pressed,
+                            SERIAL_COUNTER.next_serial(),
+                        )?;
+                    } else {
+                        delayed_keycodes.push(keycode);
+                    }
+                }
+                for keycode in delayed_keycodes {
+                    state.set_key_state(
+                        keycode,
+                        KeyState::Pressed,
+                        SERIAL_COUNTER.next_serial(),
+                    )?;
+                }
 
-        x11_surface.set_activated(true).unwrap();
-        keyboard.set_focus(self, Some(x11_surface), SERIAL_COUNTER.next_serial());
-        data_device::set_data_device_focus(
-            &self.compositor_state.dh,
-            &self.compositor_state.seat,
-            Some(client.clone()),
-        );
-        primary_selection::set_primary_focus(
-            &self.compositor_state.dh,
-            &self.compositor_state.seat,
-            Some(client),
-        );
+                x11_for_activate.set_activated(true).unwrap();
+                Ok(())
+            },
+        ));
     }
 
     fn leave(
@@ -1097,24 +1100,16 @@ impl KeyboardHandler for WprsState {
         {
             x11_surface.set_activated(false).log_and_ignore(loc!());
         }
-        let keyboard = log_and_return!(
+        let _ = log_and_return!(
             self.compositor_state
                 .seat
                 .get_keyboard()
                 .ok_or("seat has no keyboard")
         );
 
-        keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
-        data_device::set_data_device_focus(
-            &self.compositor_state.dh,
-            &self.compositor_state.seat,
-            None,
-        );
-        primary_selection::set_primary_focus(
-            &self.compositor_state.dh,
-            &self.compositor_state.seat,
-            None,
-        );
+        let dh = self.compositor_state.dh.clone();
+        let seat = self.compositor_state.seat.clone();
+        clear_seat_focus_and_selection(&dh, &seat, self);
         log_and_return!(self.release_all_pressed_keys());
     }
 

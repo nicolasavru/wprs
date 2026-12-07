@@ -712,10 +712,13 @@ impl WaylandGlobals {
             tablet_manager: HostTabletManager::bind(globals, qh),
             data_device_manager_state: DataDeviceManagerState::bind(globals, qh)
                 .context(loc!(), "data device manager is not available")?,
-            primary_selection_manager_state: PrimarySelectionManagerState::bind(globals, qh)
-                .context(loc!(), "primary selection manager is not available")
-                .warn(loc!())
-                .ok(),
+            primary_selection_manager_state: match PrimarySelectionManagerState::bind(globals, qh) {
+                Ok(state) => Some(state),
+                Err(err) => {
+                    info!("Primary selection manager is not available: {err}.");
+                    None
+                },
+            },
             data_control_manager: HostDataControlManager::bind(globals, qh),
         })
     }

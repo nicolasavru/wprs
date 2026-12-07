@@ -4365,6 +4365,13 @@ impl MockHost {
         )
     }
 
+    pub fn without_primary_selection_or_data_control() -> Self {
+        let host = Self::with_data_control(MockHostDataControl::None);
+        let global = host.state.primary_selection_state.global();
+        host.display.handle().remove_global::<MockHostState>(global);
+        host
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn with_config(
         advertise_content_type: bool,
@@ -6390,11 +6397,41 @@ impl MockHost {
             .seat
             .get_keyboard()
             .expect("Mock host seat missing keyboard.");
-        let serial = SERIAL_COUNTER.next_serial();
-        keyboard.set_focus(&mut self.state, surface.cloned(), serial);
         let client = surface.and_then(Resource::client);
-        data_device::set_data_device_focus(&self.state.dh, &self.state.seat, client.clone());
-        primary_selection::set_primary_focus(&self.state.dh, &self.state.seat, client);
+        let serial = SERIAL_COUNTER.next_serial();
+        if client.is_some() {
+            // Deliver selection offers immediately before `wl_keyboard.enter`
+            // per wayland.xml.
+            data_device::set_data_device_focus(&self.state.dh, &self.state.seat, client.clone());
+            primary_selection::set_primary_focus(&self.state.dh, &self.state.seat, client);
+            keyboard.set_focus(&mut self.state, surface.cloned(), serial);
+        } else {
+            keyboard.set_focus(&mut self.state, None, serial);
+            data_device::set_data_device_focus(&self.state.dh, &self.state.seat, None);
+            primary_selection::set_primary_focus(&self.state.dh, &self.state.seat, None);
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
+    /// Sends a raw `wl_keyboard.enter` on `surface` without a preceding
+    /// `wl_keyboard.leave` to emulate missed-leave surface switches.
+    pub fn keyboard_enter_without_leave(&mut self, surface: &WlSurface) {
+        let keyboard = self
+            .state
+            .seat
+            .get_keyboard()
+            .expect("Mock host seat missing keyboard.");
+        let client = surface
+            .client()
+            .expect("Mock host keyboard focus surface missing client.");
+        let serial = u32::from(SERIAL_COUNTER.next_serial());
+        for kbd in keyboard.client_keyboards(&client) {
+            if kbd.is_alive() {
+                kbd.enter(serial, surface, Vec::new());
+            }
+        }
         self.display
             .flush_clients()
             .expect("Mock host flush_clients failed.");

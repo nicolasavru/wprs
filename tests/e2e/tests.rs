@@ -110,6 +110,7 @@ use crate::remote_app::AppPointerEvent;
 use crate::remote_app::AppPointerGestureEvent;
 use crate::remote_app::AppRegistryEvent;
 use crate::remote_app::AppRelativePointerEvent;
+use crate::remote_app::AppSelectionFocusEvent;
 use crate::remote_app::AppSessionConfigureTrace;
 use crate::remote_app::AppSessionEvent;
 use crate::remote_app::AppShmBuffer;
@@ -19691,4 +19692,250 @@ fn e2e_configure_bounds_and_reconnect_csd_initial_window_geometry() {
             .configure_bounds,
         Some((1600, 900)),
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_focus_gated_clipboard_without_data_control_or_primary_selection() {
+    const MIME_UTF8: &str = "text/plain;charset=utf-8";
+    const BTN_LEFT: u32 = 0x110;
+
+    let mut h = E2eHarness::with_mock_host(
+        "focus-gated-clipboard-no-primary",
+        ClientOptions::default(),
+        MockHost::without_primary_selection_or_data_control(),
+    );
+    assert!(
+        h.client
+            .as_ref()
+            .unwrap()
+            .state
+            .active_data_control_protocol()
+            .is_none(),
+        "Host must not advertise ext_data_control or zwlr_data_control.",
+    );
+
+    // Map two toplevel surfaces on the same remote app.
+    let pixels1 = make_pattern_frame(320, 240, 41);
+    let (toplevel1, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Focus Gated Window 1",
+        "org.wprs.e2e.focus_gated.1",
+        None,
+        320,
+        240,
+        &pixels1,
+    );
+    let app_surface1_id = toplevel1.surface.id();
+    let host_surface1 = h.host.toplevel_surface(0);
+
+    let pixels2 = make_pattern_frame(320, 240, 42);
+    let (toplevel2, _buf2) = map_initial_toplevel(
+        &mut h,
+        "Focus Gated Window 2",
+        "org.wprs.e2e.focus_gated.2",
+        None,
+        320,
+        240,
+        &pixels2,
+    );
+    let app_surface2_id = toplevel2.surface.id();
+    let host_surface2 = h.host.toplevel_surface(1);
+
+    // Focus window 1 and click so `wprsd`/`wprsc` have a valid host input serial.
+    h.host.keyboard_focus(Some(&host_surface1));
+    h.host.pointer_motion(&host_surface1, 20.0, 20.0);
+    h.host.pointer_button(BTN_LEFT, true);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives enter and pointer press serial",
+        |h| {
+            h.app.state.keyboard_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface1_id
+                )
+            }) && h.app.state.pointer_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppPointerEvent::Button {
+                        button: BTN_LEFT,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        },
+    );
+    let press_serial = h
+        .app
+        .state
+        .pointer_events
+        .iter()
+        .find_map(|ev| match *ev {
+            AppPointerEvent::Button {
+                serial,
+                button: BTN_LEFT,
+                pressed: true,
+            } => Some(serial),
+            _ => None,
+        })
+        .expect("Pointer press serial missing.");
+    h.host.pointer_button(BTN_LEFT, false);
+
+    // 1. Remote app copies BOTH clipboard and primary selection: host receives
+    //    clipboard payload cleanly while primary is ignored without disturbing
+    //    clipboard.
+    let remote_clip_payload = b"remote-clipboard-payload-v1".to_vec();
+    let _remote_clip_src =
+        h.app
+            .set_clipboard_selection(MIME_UTF8, remote_clip_payload.clone(), press_serial);
+    let _remote_prim_src =
+        h.app
+            .set_primary_selection(MIME_UTF8, b"remote-primary-ignored".to_vec(), press_serial);
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives remote clipboard without primary selection global",
+        |h| {
+            h.host
+                .client_clipboard_mime_types()
+                .is_some_and(|mimes| mimes.iter().any(|m| m == MIME_UTF8))
+        },
+    );
+    let mut host_reader = h.host.request_client_clipboard(MIME_UTF8);
+    let host_got = h.read_pipe_to_end(&mut host_reader, "host reads remote clipboard");
+    assert_eq!(host_got, remote_clip_payload);
+    assert_eq!(
+        h.host.client_primary_set_count(),
+        0,
+        "wprsc must cleanly ignore primary selection when host lacks the protocol.",
+    );
+
+    // 2. Host unfocuses remote app, updates host clipboard while unfocused,
+    //    then returns focus to window 1: remote app must receive
+    //    `wl_data_device.selection` strictly BEFORE `wl_keyboard.enter` and
+    //    read the fresh host clipboard text (never stale).
+    h.host.keyboard_focus(None);
+    h.pump_until(DEFAULT_TIMEOUT, "remote app receives keyboard leave", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Leave { surface_id, .. } if *surface_id == app_surface1_id
+            )
+        })
+    });
+
+    let fresh_host_payload = b"fresh-host-clipboard-while-unfocused".to_vec();
+    h.host
+        .set_host_clipboard(vec![MIME_UTF8.to_string()], fresh_host_payload.clone());
+    for _ in 0..4 {
+        h.pump_once();
+    }
+
+    h.app.state.selection_focus_events.clear();
+    h.app.state.selection_offer = None;
+    h.host.keyboard_focus(Some(&host_surface1));
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives fresh host selection and keyboard enter on focus return",
+        |h| {
+            h.app
+                .state
+                .selection_focus_events
+                .contains(&AppSelectionFocusEvent::KeyboardEnter {
+                    surface_id: app_surface1_id.clone(),
+                })
+        },
+    );
+    let sel_idx = h
+        .app
+        .state
+        .selection_focus_events
+        .iter()
+        .position(|ev| *ev == AppSelectionFocusEvent::Selection { has_offer: true })
+        .expect("wl_data_device.selection(Some) missing on focus return.");
+    let enter_idx = h
+        .app
+        .state
+        .selection_focus_events
+        .iter()
+        .position(|ev| {
+            *ev == AppSelectionFocusEvent::KeyboardEnter {
+                surface_id: app_surface1_id.clone(),
+            }
+        })
+        .expect("wl_keyboard.enter missing on focus return.");
+    assert!(
+        sel_idx < enter_idx,
+        "wl_data_device.selection must arrive strictly before wl_keyboard.enter on focus return: {:?}",
+        h.app.state.selection_focus_events,
+    );
+
+    let mut app_reader = h.app.receive_selection_offer(MIME_UTF8);
+    let app_got = h.read_pipe_to_end(&mut app_reader, "remote app reads fresh host clipboard");
+    assert_eq!(
+        app_got, fresh_host_payload,
+        "Remote app must read the fresh host clipboard text, never stale data.",
+    );
+
+    // 3. Host updates clipboard again and switches directly to window 2
+    //    WITHOUT sending `wl_keyboard.leave` (missed-leave surface switch):
+    //    remote app must still see `wl_data_device.selection` strictly BEFORE
+    //    `wl_keyboard.enter` on window 2 and read the latest host text.
+    let switched_host_payload = b"fresh-host-clipboard-on-surface-switch".to_vec();
+    h.app.state.selection_offer = None;
+    h.host
+        .set_host_clipboard(vec![MIME_UTF8.to_string()], switched_host_payload.clone());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd receives updated host clipboard before surface switch",
+        |h| h.app.state.selection_offer.is_some(),
+    );
+
+    h.app.state.selection_focus_events.clear();
+    h.app.state.selection_offer = None;
+    h.host.keyboard_enter_without_leave(&host_surface2);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives missed-leave enter on window 2",
+        |h| {
+            h.app
+                .state
+                .selection_focus_events
+                .contains(&AppSelectionFocusEvent::KeyboardEnter {
+                    surface_id: app_surface2_id.clone(),
+                })
+        },
+    );
+    let sel_idx2 = h
+        .app
+        .state
+        .selection_focus_events
+        .iter()
+        .position(|ev| *ev == AppSelectionFocusEvent::Selection { has_offer: true })
+        .expect("wl_data_device.selection(Some) missing on missed-leave surface switch.");
+    let enter_idx2 = h
+        .app
+        .state
+        .selection_focus_events
+        .iter()
+        .position(|ev| {
+            *ev == AppSelectionFocusEvent::KeyboardEnter {
+                surface_id: app_surface2_id.clone(),
+            }
+        })
+        .expect("wl_keyboard.enter missing on missed-leave surface switch.");
+    assert!(
+        sel_idx2 < enter_idx2,
+        "wl_data_device.selection must arrive strictly before wl_keyboard.enter on missed-leave switch: {:?}",
+        h.app.state.selection_focus_events,
+    );
+
+    let mut app_reader2 = h.app.receive_selection_offer(MIME_UTF8);
+    let app_got2 = h.read_pipe_to_end(
+        &mut app_reader2,
+        "remote app reads host clipboard after missed-leave surface switch",
+    );
+    assert_eq!(app_got2, switched_host_payload);
 }

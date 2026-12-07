@@ -50,8 +50,6 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::selection::SelectionTarget;
-use smithay::wayland::selection::data_device;
-use smithay::wayland::selection::primary_selection;
 use smithay::xwayland::xwm::WmWindowType;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::Connection;
@@ -84,6 +82,7 @@ use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::client::XwaylandClientState;
 use crate::xwayland_xdg_shell::client::copy_row_bands_or_full;
 use crate::xwayland_xdg_shell::compositor::associate_x11_surface;
+use crate::xwayland_xdg_shell::compositor::clear_seat_focus_and_selection;
 
 /// Result of establishing a fresh outer Wayland connection and completing
 /// initial `wl_registry` global enumeration.
@@ -784,21 +783,9 @@ impl WprsState {
             );
             pointer.frame(self);
         }
-        if let Some(keyboard) = self.compositor_state.seat.get_keyboard()
-            && keyboard.is_focused()
-        {
-            keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
-        }
-        data_device::set_data_device_focus(
-            &self.compositor_state.dh,
-            &self.compositor_state.seat,
-            None,
-        );
-        primary_selection::set_primary_focus(
-            &self.compositor_state.dh,
-            &self.compositor_state.seat,
-            None,
-        );
+        let dh = self.compositor_state.dh.clone();
+        let seat = self.compositor_state.seat.clone();
+        clear_seat_focus_and_selection(&dh, &seat, self);
 
         // 4. Clear forwarded outer selection offers on XWM ONLY when an outer
         //    offer was active so X11-owned selections remain intact.

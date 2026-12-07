@@ -2040,6 +2040,7 @@ impl WprsServerState {
                 if keyboard.is_focused() {
                     keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
                 }
+                self.data_device_state.set_selection_focus(&self.dh, None);
                 self.release_all_pressed_keys().location(loc!())?;
 
                 // We simulate keycodes before focusing since that is what a normal wayland application would see.
@@ -2064,9 +2065,12 @@ impl WprsServerState {
 
                 let serial = self.session_mut().serial_map.insert(serial);
                 debug!("setting keyboard focus to surface {surface:?}");
-                keyboard.set_focus(self, Some(surface), serial);
+                // Send selection offers immediately before `wl_keyboard.enter`
+                // per wayland.xml so clients inspecting selection state on
+                // focus-in always observe the current offer.
                 self.data_device_state
                     .set_selection_focus(&self.dh, Some(client));
+                keyboard.set_focus(self, Some(surface), serial);
             },
             KeyboardEvent::Leave { serial } => {
                 let serial = self.session_mut().serial_map.insert(serial);
