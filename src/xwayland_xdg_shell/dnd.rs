@@ -1528,7 +1528,6 @@ impl WprsState {
 
         let surface_loc = x11_surface.geometry().loc;
         let global_loc = pointer_global_location(surface_loc, (x, y));
-        let enter_serial = self.compositor_state.serial_map.insert(drag_offer.serial);
         {
             let client_state = self.expect_client_state_mut();
             client_state.dnd.last_global_pointer_loc = global_loc;
@@ -1547,7 +1546,7 @@ impl WprsState {
                 Some((XWaylandPointerFocus::X11(x11_surface), surface_loc.to_f64())),
                 &MotionEvent {
                     location: global_loc,
-                    serial: enter_serial,
+                    serial: SERIAL_COUNTER.next_serial(),
                     time: self.now_input_time(),
                 },
             );
@@ -1665,7 +1664,7 @@ impl WprsState {
         let source = Arc::new(OuterWaylandDndSource::new(offer_id, metadata, events_tx));
         let dh = self.compositor_state.dh.clone();
         let inner_seat = self.compositor_state.seat.clone();
-        let serial = self.compositor_state.serial_map.insert(drag_offer.serial);
+        let serial = SERIAL_COUNTER.next_serial();
 
         let Some(offer_data) = DndFocus::enter(
             &x11_surface,

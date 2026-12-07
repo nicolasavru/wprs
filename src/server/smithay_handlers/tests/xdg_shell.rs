@@ -996,6 +996,138 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn test_toplevel_move_and_resize_preserve_serial_map_wire() {
+    use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel;
+
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+    use crate::serialization::xdg_shell::Move;
+    use crate::serialization::xdg_shell::Resize;
+
+    let mut h = WaylandTestHarness::new(true);
+    let conn_id = h.conn_id.unwrap();
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+    let seat = h.client_data.seat.clone().unwrap();
+
+    let surface = compositor.create_surface(&h.qh, ());
+    let xdg_surf = wm_base.get_xdg_surface(&surface, &h.qh, ());
+    let toplevel = xdg_surf.get_toplevel(&h.qh, ());
+    surface.commit();
+    h.roundtrip();
+    let sid = h.server_surface_id(&surface);
+    h.drain_requests();
+
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![
+            PointerEvent {
+                surface_id: sid,
+                position: (40.0, 20.0).into(),
+                kind: PointerEventKind::Enter { serial: 5149 },
+            },
+            PointerEvent {
+                surface_id: sid,
+                position: (40.0, 20.0).into(),
+                kind: PointerEventKind::Press {
+                    button: 0x110,
+                    serial: 5150,
+                },
+            },
+        ])),
+    );
+    h.roundtrip();
+    let server_button_serial = h
+        .client_data
+        .last_button_serial
+        .expect("client must receive wl_pointer.button serial");
+
+    // 1. `move` resolves to host serial 5150 and preserves the mapping.
+    toplevel._move(&seat, server_button_serial);
+    h.roundtrip();
+    let reqs = h.drain_requests();
+    assert!(
+        reqs.iter().any(|r| matches!(
+            r,
+            Request::Toplevel(ToplevelRequest {
+                surface,
+                payload: ToplevelRequestPayload::Move(Move { serial: 5150 }),
+                ..
+            }) if *surface == sid
+        )),
+        "expected Move with serial 5150, got {reqs:?}"
+    );
+    assert_eq!(
+        h.state
+            .active_session()
+            .expect("active session")
+            .serial_map
+            .get(server_button_serial.into()),
+        Some(5150)
+    );
+
+    // 2. `resize` reusing the SAME serial still resolves to 5150 and preserves
+    //    the mapping.
+    let edge = xdg_toplevel::ResizeEdge::BottomRight;
+    toplevel.resize(&seat, server_button_serial, edge);
+    h.roundtrip();
+    let reqs = h.drain_requests();
+    assert!(
+        reqs.iter().any(|r| matches!(
+            r,
+            Request::Toplevel(ToplevelRequest {
+                surface,
+                payload: ToplevelRequestPayload::Resize(Resize {
+                    serial: 5150,
+                    edge: got_edge,
+                }),
+                ..
+            }) if *surface == sid && *got_edge == edge as u32
+        )),
+        "expected Resize with serial 5150 and edge BottomRight, got {reqs:?}"
+    );
+    assert_eq!(
+        h.state
+            .active_session()
+            .expect("active session")
+            .serial_map
+            .get(server_button_serial.into()),
+        Some(5150)
+    );
+
+    // 3. A follow-up `move` after `resize` still resolves with the same serial.
+    toplevel._move(&seat, server_button_serial);
+    h.roundtrip();
+    let reqs = h.drain_requests();
+    assert!(
+        reqs.iter().any(|r| matches!(
+            r,
+            Request::Toplevel(ToplevelRequest {
+                surface,
+                payload: ToplevelRequestPayload::Move(Move { serial: 5150 }),
+                ..
+            }) if *surface == sid
+        )),
+        "expected second Move with serial 5150, got {reqs:?}"
+    );
+
+    // 4. Unmapped serials are ignored for both `move` and `resize`.
+    toplevel._move(&seat, 999_999);
+    toplevel.resize(&seat, 999_999, edge);
+    h.roundtrip();
+    assert!(h.drain_requests().is_empty());
+
+    // 5. Stale serial from prior session is ignored after reconnect.
+    h.connect_wprsc();
+    h.drain_requests();
+    toplevel._move(&seat, server_button_serial);
+    toplevel.resize(&seat, server_button_serial, edge);
+    h.roundtrip();
+    assert!(h.drain_requests().is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn test_fullscreen_output_forwarding_and_configure_state_wire() {
     use crate::serialization::wayland::Mode as SerMode;
     use crate::serialization::wayland::OutputEvent;

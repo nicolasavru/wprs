@@ -881,7 +881,7 @@ impl KeyboardHandler for WprsState {
         _qh: &QueueHandle<Self>,
         _keyboard: &WlKeyboard,
         surface: &WlSurface,
-        serial: u32,
+        _serial: u32,
         raw: &[u32],
         _keysyms: &[Keysym],
     ) {
@@ -936,8 +936,7 @@ impl KeyboardHandler for WprsState {
         }
 
         x11_surface.set_activated(true).unwrap();
-        let serial = self.compositor_state.serial_map.insert(serial);
-        keyboard.set_focus(self, Some(x11_surface), serial);
+        keyboard.set_focus(self, Some(x11_surface), SERIAL_COUNTER.next_serial());
         data_device::set_data_device_focus(
             &self.compositor_state.dh,
             &self.compositor_state.seat,
@@ -956,7 +955,7 @@ impl KeyboardHandler for WprsState {
         _qh: &QueueHandle<Self>,
         _keyboard: &WlKeyboard,
         surface: &WlSurface,
-        serial: u32,
+        _serial: u32,
     ) {
         if let Some(xwayland_surface) =
             xsurface_from_client_surface(&self.surface_bimap, &mut self.surfaces, surface)
@@ -971,8 +970,7 @@ impl KeyboardHandler for WprsState {
                 .ok_or("seat has no keyboard")
         );
 
-        let serial = self.compositor_state.serial_map.insert(serial);
-        keyboard.set_focus(self, None, serial);
+        keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
         data_device::set_data_device_focus(
             &self.compositor_state.dh,
             &self.compositor_state.seat,
@@ -1012,8 +1010,11 @@ impl KeyboardHandler for WprsState {
         {
             client_state.last_implicit_grab_seat = Some(seat_obj.seat.clone());
         }
-        let serial = self.compositor_state.serial_map.insert(serial);
-        log_and_return!(self.set_key_state(event.raw_code, KeyState::Pressed, serial));
+        log_and_return!(self.set_key_state(
+            event.raw_code,
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+        ));
     }
 
     // INTENTIONALLY NOT LOGGING KEY EVENTS
@@ -1042,8 +1043,11 @@ impl KeyboardHandler for WprsState {
         {
             client_state.last_implicit_grab_seat = Some(seat_obj.seat.clone());
         }
-        let serial = self.compositor_state.serial_map.insert(serial);
-        log_and_return!(self.set_key_state(event.raw_code, KeyState::Repeated, serial));
+        log_and_return!(self.set_key_state(
+            event.raw_code,
+            KeyState::Repeated,
+            SERIAL_COUNTER.next_serial(),
+        ));
     }
 
     // INTENTIONALLY NOT LOGGING KEY EVENTS
@@ -1063,9 +1067,11 @@ impl KeyboardHandler for WprsState {
         if args::get_log_priv_data() {
             Span::current().record("event", field::debug(&event));
         }
-        let serial = self.compositor_state.serial_map.insert(serial);
-
-        log_and_return!(self.set_key_state(event.raw_code, KeyState::Released, serial));
+        log_and_return!(self.set_key_state(
+            event.raw_code,
+            KeyState::Released,
+            SERIAL_COUNTER.next_serial(),
+        ));
     }
 
     fn update_repeat_info(
@@ -1178,19 +1184,17 @@ impl PointerHandler for WprsState {
                     {
                         xwm.raise_window(&x11_surface).log_and_ignore(loc!());
                     }
-                    let serial = self.compositor_state.serial_map.insert(serial);
                     compositor_pointer.motion(
                         self,
                         Some((XWaylandPointerFocus::X11(x11_surface), surface_loc.to_f64())),
                         &MotionEvent {
                             location: global_loc,
-                            serial,
+                            serial: SERIAL_COUNTER.next_serial(),
                             time: InputTime::from_millis(0), // unused
                         },
                     );
                 },
-                PointerEventKind::Leave { serial } => {
-                    let serial = self.compositor_state.serial_map.insert(serial);
+                PointerEventKind::Leave { serial: _ } => {
                     if self.is_inner_x11_dnd_grab_active() && !self.has_active_outer_drag() {
                         let _ = self.try_flush_pending_outgoing_drag(true);
                     }
@@ -1200,6 +1204,7 @@ impl PointerHandler for WprsState {
                         // pressed buttons and the inner XWM `DnDGrab` intact.
                         continue;
                     }
+                    let serial = SERIAL_COUNTER.next_serial();
                     if !has_xwayland_enter && !self.compositor_state.pressed_buttons.is_empty() {
                         let time = InputTime::from_millis(
                             self.compositor_state.start_time.elapsed().as_millis() as u32,
@@ -1267,13 +1272,12 @@ impl PointerHandler for WprsState {
                         }
                     }
                     self.compositor_state.pressed_buttons.insert(button);
-                    let serial = self.compositor_state.serial_map.insert(serial);
                     compositor_pointer.button(
                         self,
                         &ButtonEvent {
                             time: InputTime::from_millis(time),
                             button,
-                            serial,
+                            serial: SERIAL_COUNTER.next_serial(),
                             state: ButtonState::Pressed,
                         },
                     );
@@ -1281,11 +1285,11 @@ impl PointerHandler for WprsState {
                 PointerEventKind::Release {
                     time,
                     button,
-                    serial,
+                    serial: _,
                 } => {
                     let time = InputTime::from_millis(time);
                     self.compositor_state.pressed_buttons.remove(&button);
-                    let serial = self.compositor_state.serial_map.insert(serial);
+                    let serial = SERIAL_COUNTER.next_serial();
                     compositor_pointer.button(
                         self,
                         &ButtonEvent {

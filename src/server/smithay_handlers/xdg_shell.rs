@@ -625,8 +625,8 @@ impl XdgShellHandler for WprsServerState {
     fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, serial: Serial) {
         let Some(client_serial) = self
             .session
-            .as_mut()
-            .and_then(|session| session.serial_map.remove(serial))
+            .as_ref()
+            .and_then(|session| session.serial_map.get(serial))
         else {
             warn!("Received move request with unknown serial {serial:?}.");
             return;
@@ -649,8 +649,8 @@ impl XdgShellHandler for WprsServerState {
     ) {
         let Some(client_serial) = self
             .session
-            .as_mut()
-            .and_then(|session| session.serial_map.remove(serial))
+            .as_ref()
+            .and_then(|session| session.serial_map.get(serial))
         else {
             warn!("Received resize request with unknown serial {serial:?}.");
             return;

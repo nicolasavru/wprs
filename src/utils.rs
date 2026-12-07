@@ -94,41 +94,37 @@ pub struct SerialMap {
 }
 
 impl SerialMap {
+    const PRUNE_THRESHOLD: usize = 2000;
+    const PRUNE_AGE: u32 = 1000;
+
     pub fn new() -> Self {
         Self {
-            map: HashMap::with_capacity(2000),
+            map: HashMap::with_capacity(Self::PRUNE_THRESHOLD),
             last_serial: 0,
         }
     }
-
-    const PRUNE_THRESHOLD: usize = 2000;
-    const PRUNE_AGE: u32 = 1000;
 
     #[instrument(skip(self), level = "debug")]
     fn prune(&mut self) {
         if self.map.len() > Self::PRUNE_THRESHOLD {
             self.map
-                .retain(|&k, _| k > self.last_serial.saturating_sub(Self::PRUNE_AGE));
+                .retain(|&k, _| self.last_serial.wrapping_sub(k) < Self::PRUNE_AGE);
         }
     }
 
-    pub fn insert(&mut self, client_serial: u32) -> Serial {
-        self.last_serial = SERIAL_COUNTER.next_serial().into();
-        _ = self.map.insert(self.last_serial, client_serial).is_none();
+    fn insert_with_server_serial(&mut self, server_serial: u32, client_serial: u32) -> Serial {
+        self.last_serial = server_serial;
+        self.map.insert(self.last_serial, client_serial);
         self.prune();
         self.last_serial.into()
     }
 
+    pub fn insert(&mut self, client_serial: u32) -> Serial {
+        self.insert_with_server_serial(SERIAL_COUNTER.next_serial().into(), client_serial)
+    }
+
     pub fn get(&self, server_serial: Serial) -> Option<u32> {
         self.map.get(&server_serial.into()).copied()
-    }
-
-    pub fn remove(&mut self, server_serial: Serial) -> Option<u32> {
-        self.map.remove(&server_serial.into())
-    }
-
-    pub fn clear(&mut self) {
-        self.map.clear();
     }
 }
 

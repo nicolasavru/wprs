@@ -22,9 +22,125 @@ fn test_serial_map_get_is_nondestructive() {
     assert_eq!(map.get(s1), Some(42));
     assert_eq!(map.get(s1), Some(42));
     assert_eq!(map.get(s2), Some(99));
-    assert_eq!(map.remove(s1), Some(42));
-    assert_eq!(map.get(s1), None);
-    assert_eq!(map.get(s2), Some(99));
-    map.clear();
-    assert_eq!(map.get(s2), None);
+    assert_eq!(
+        map.get(Serial::from(u32::from(s2).wrapping_add(1000))),
+        None
+    );
+}
+
+#[test]
+fn test_serial_map_prune_monotonic() {
+    let mut map = SerialMap::new();
+    let threshold = SerialMap::PRUNE_THRESHOLD as u32;
+    let prune_age = SerialMap::PRUNE_AGE;
+
+    for s in 1..=threshold {
+        map.insert_with_server_serial(s, s + 10_000);
+    }
+    assert_eq!(map.map.len(), SerialMap::PRUNE_THRESHOLD);
+    assert_eq!(map.get(Serial::from(1)), Some(10_001));
+
+    let last = threshold + 1;
+    let ret = map.insert_with_server_serial(last, last + 10_000);
+    assert_eq!(ret, Serial::from(last));
+    assert_eq!(map.map.len(), prune_age as usize);
+
+    let oldest_kept = last - (prune_age - 1);
+    let newest_pruned = last - prune_age;
+    assert_eq!(
+        map.get(Serial::from(oldest_kept)),
+        Some(oldest_kept + 10_000)
+    );
+    assert_eq!(map.get(Serial::from(newest_pruned)), None);
+    assert_eq!(map.get(Serial::from(1)), None);
+    assert_eq!(map.get(Serial::from(last)), Some(last + 10_000));
+
+    for s in 1..=last {
+        let expected = (last - s < prune_age).then_some(s + 10_000);
+        assert_eq!(map.get(Serial::from(s)), expected);
+    }
+}
+
+#[test]
+fn test_serial_map_prune_wraparound_at_zero() {
+    let mut map = SerialMap::new();
+    let threshold = SerialMap::PRUNE_THRESHOLD as u32;
+    let prune_age = SerialMap::PRUNE_AGE;
+    let start = u32::MAX - (threshold - 1);
+
+    for offset in 0..threshold {
+        let s = start.wrapping_add(offset);
+        map.insert_with_server_serial(s, offset);
+    }
+    assert_eq!(map.map.len(), SerialMap::PRUNE_THRESHOLD);
+    assert_eq!(map.get(Serial::from(start)), Some(0));
+    assert_eq!(map.get(Serial::from(u32::MAX)), Some(threshold - 1));
+
+    // Wrapping past `u32::MAX` to `last_serial == 0` triggers prune.
+    let ret = map.insert_with_server_serial(0, threshold);
+    assert_eq!(ret, Serial::from(0));
+    assert_eq!(map.map.len(), prune_age as usize);
+
+    let oldest_kept = 0u32.wrapping_sub(prune_age - 1);
+    let newest_pruned = 0u32.wrapping_sub(prune_age);
+    assert_eq!(map.get(Serial::from(0)), Some(threshold));
+    assert_eq!(map.get(Serial::from(u32::MAX)), Some(threshold - 1));
+    assert_eq!(
+        map.get(Serial::from(oldest_kept)),
+        Some(threshold - (prune_age - 1))
+    );
+    assert_eq!(map.get(Serial::from(newest_pruned)), None);
+    assert_eq!(map.get(Serial::from(start)), None);
+
+    for offset in 0..=threshold {
+        let s = start.wrapping_add(offset);
+        let expected = (0u32.wrapping_sub(s) < prune_age).then_some(offset);
+        assert_eq!(map.get(Serial::from(s)), expected);
+    }
+}
+
+#[test]
+fn test_serial_map_prune_wraparound_post_zero_evicts_stale_pre_wrap() {
+    let mut map = SerialMap::new();
+    let threshold = SerialMap::PRUNE_THRESHOLD as u32;
+    let prune_age = SerialMap::PRUNE_AGE;
+    let post_zero = 500u32;
+    let start = post_zero.wrapping_sub(threshold);
+
+    // Insert 2001 consecutive wrapping serials ending at `last_serial == 500`.
+    for offset in 0..=threshold {
+        let s = start.wrapping_add(offset);
+        map.insert_with_server_serial(s, offset);
+    }
+    assert_eq!(map.map.len(), prune_age as usize);
+
+    let oldest_kept = post_zero.wrapping_sub(prune_age - 1);
+    let newest_pruned = post_zero.wrapping_sub(prune_age);
+    assert_eq!(map.get(Serial::from(post_zero)), Some(threshold));
+    assert_eq!(map.get(Serial::from(0)), Some(threshold - post_zero));
+    assert_eq!(
+        map.get(Serial::from(u32::MAX)),
+        Some(threshold - post_zero - 1)
+    );
+    assert_eq!(
+        map.get(Serial::from(oldest_kept)),
+        Some(threshold - (prune_age - 1))
+    );
+    assert_eq!(map.get(Serial::from(newest_pruned)), None);
+    assert_eq!(map.get(Serial::from(start)), None);
+
+    // Advance past `PRUNE_AGE` to trigger a second prune and confirm every
+    // pre-wrap entry near `u32::MAX` is evicted.
+    let second_last = post_zero + (threshold - prune_age) + 1;
+    for s in (post_zero + 1)..=second_last {
+        map.insert_with_server_serial(s, s + 50_000);
+    }
+    assert_eq!(map.map.len(), prune_age as usize);
+    assert_eq!(map.get(Serial::from(u32::MAX)), None);
+    assert_eq!(map.get(Serial::from(oldest_kept)), None);
+    assert_eq!(map.get(Serial::from(0)), None);
+    assert_eq!(map.get(Serial::from(second_last - prune_age)), None);
+    for s in (second_last - (prune_age - 1))..=second_last {
+        assert_eq!(map.get(Serial::from(s)), Some(s + 50_000));
+    }
 }

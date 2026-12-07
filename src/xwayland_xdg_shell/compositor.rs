@@ -90,7 +90,6 @@ use crate::prelude::*;
 use crate::serialization::geometry::Point;
 use crate::serialization::wayland::OutputInfo;
 use crate::serialization::wayland::Transform as SerTransform;
-use crate::utils::SerialMap;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
 use crate::xwayland_xdg_shell::client::Role;
@@ -269,7 +268,6 @@ pub struct WprsCompositorState {
     pub seat: Seat<WprsState>,
 
     pub outputs: HashMap<u32, (Output, GlobalId)>,
-    pub(crate) serial_map: SerialMap,
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
 
@@ -320,7 +318,6 @@ impl WprsCompositorState {
             decoration_behavior,
             seat,
             outputs: HashMap::new(),
-            serial_map: SerialMap::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             xwm: None,
