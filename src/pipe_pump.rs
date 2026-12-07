@@ -17,7 +17,7 @@
 //!
 //! Replaces thread-per-transfer blocking pipe I/O with single-threaded
 //! `O_NONBLOCK` `calloop::generic::Generic` sources guarded by an explicit
-//! per-transfer byte cap and idle timeout.
+//! per-transfer byte cap, concurrent transfer limit, and idle timeout.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -63,6 +63,10 @@ pub const DEFAULT_MAX_QUEUED_WRITE_BYTES: usize = 8 * 1024 * 1024;
 /// Default idle timeout before a stalled selection or DnD pipe is aborted.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default maximum number of concurrent active transfers (readers, writers,
+/// and relays combined) managed by a [`PipePump`].
+pub const DEFAULT_MAX_CONCURRENT_TRANSFERS: usize = 32;
+
 /// Maximum `DATA_TRANSFER_CHUNK_BYTES` chunks pumped per `calloop` dispatch
 /// turn so large transfers cannot starve input or Wayland frame delivery.
 const MAX_CHUNKS_PER_DISPATCH: usize = 4;
@@ -77,6 +81,7 @@ pub struct PipePumpConfig {
     pub max_transfer_bytes: usize,
     pub max_queued_write_bytes: usize,
     pub idle_timeout: Duration,
+    pub max_concurrent_transfers: usize,
 }
 
 impl Default for PipePumpConfig {
@@ -85,6 +90,7 @@ impl Default for PipePumpConfig {
             max_transfer_bytes: DEFAULT_MAX_TRANSFER_BYTES,
             max_queued_write_bytes: DEFAULT_MAX_QUEUED_WRITE_BYTES,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            max_concurrent_transfers: DEFAULT_MAX_CONCURRENT_TRANSFERS,
         }
     }
 }
@@ -364,7 +370,8 @@ struct RelayEntry {
 }
 
 /// Manages non-blocking `calloop` pipe readers, writers, and direct pipe relays
-/// with bounded memory, explicit byte caps, and per-transfer idle timeouts.
+/// with bounded memory, explicit byte and concurrency caps, and per-transfer
+/// idle timeouts.
 pub struct PipePump<D: PipePumpHost> {
     lh: LoopHandle<'static, D>,
     config: PipePumpConfig,
@@ -401,8 +408,12 @@ impl<D: PipePumpHost> PipePump<D> {
         }
     }
 
+    pub fn active_transfer_count(&self) -> usize {
+        self.readers.len() + self.writers.len() + self.relays.len()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.readers.is_empty() && self.writers.is_empty() && self.relays.is_empty()
+        self.active_transfer_count() == 0
     }
 
     #[cfg(test)]
@@ -454,8 +465,9 @@ impl<D: PipePumpHost> PipePump<D> {
     /// Registers a non-blocking outbound pipe reader for `transfer_id`.
     ///
     /// Streams `<= DATA_TRANSFER_CHUNK_BYTES` chunks to `on_chunk` until EOF,
-    /// error, byte cap, idle timeout, or `on_chunk` returning `false`. If setup
-    /// fails, emits a single `DataToTransfer::empty_eof()` immediately.
+    /// error, byte cap, idle timeout, or `on_chunk` returning `false`. If the
+    /// concurrent transfer cap is reached or setup fails, drops `fd` and emits
+    /// a single `DataToTransfer::empty_eof()` immediately.
     pub fn start_read(
         &mut self,
         transfer_id: TransferId,
@@ -465,6 +477,18 @@ impl<D: PipePumpHost> PipePump<D> {
         if let Some(old) = self.readers.remove(&transfer_id) {
             self.lh.remove(old.fd_token);
             self.lh.remove(old.timer_token);
+        }
+
+        if self.active_transfer_count() >= self.config.max_concurrent_transfers {
+            warn!(
+                transfer_id = transfer_id.0,
+                active = self.active_transfer_count(),
+                max = self.config.max_concurrent_transfers,
+                "Rejecting outbound data transfer: concurrent transfer limit reached."
+            );
+            drop(fd);
+            _ = on_chunk(DataToTransfer::empty_eof());
+            return;
         }
 
         if let Err(err) = set_nonblocking(fd.as_fd()) {
@@ -578,16 +602,28 @@ impl<D: PipePumpHost> PipePump<D> {
     /// Registers a non-blocking inbound pipe writer for `transfer_id`.
     ///
     /// The fd is armed for `Interest::WRITE` only while queued bytes are
-    /// pending so idle pipes never wake `epoll`.
-    pub fn start_write(&mut self, transfer_id: TransferId, fd: OwnedFd) {
+    /// pending so idle pipes never wake `epoll`. Returns `false` (closing `fd`
+    /// immediately) if the concurrent transfer cap is reached or setup fails.
+    pub fn start_write(&mut self, transfer_id: TransferId, fd: OwnedFd) -> bool {
         self.cancel_write(transfer_id);
+
+        if self.active_transfer_count() >= self.config.max_concurrent_transfers {
+            warn!(
+                transfer_id = transfer_id.0,
+                active = self.active_transfer_count(),
+                max = self.config.max_concurrent_transfers,
+                "Rejecting inbound data transfer: concurrent transfer limit reached."
+            );
+            drop(fd);
+            return false;
+        }
 
         if let Err(err) = set_nonblocking(fd.as_fd()) {
             warn!(
                 transfer_id = transfer_id.0,
                 "Failed to mark inbound data transfer pipe non-blocking: {err}"
             );
-            return;
+            return false;
         }
 
         let Ok(timer_token) = self.lh.insert_source(
@@ -598,7 +634,7 @@ impl<D: PipePumpHost> PipePump<D> {
                 transfer_id = transfer_id.0,
                 "Failed to register inbound data transfer timeout timer."
             );
-            return;
+            return false;
         };
 
         self.writers.insert(
@@ -611,6 +647,7 @@ impl<D: PipePumpHost> PipePump<D> {
                 last_activity: Instant::now(),
             },
         );
+        true
     }
 
     /// Appends a received wire chunk to `transfer_id`'s inbound pipe writer.
@@ -746,8 +783,19 @@ impl<D: PipePumpHost> PipePump<D> {
 
     /// Starts a backpressured non-blocking pipe-to-pipe relay on `calloop`
     /// bounded to one `DATA_TRANSFER_CHUNK_BYTES` buffer, the configured byte
-    /// cap, and the configured idle timeout.
+    /// cap, the concurrent transfer cap, and the configured idle timeout.
     pub fn start_relay(&mut self, read_fd: OwnedFd, write_fd: OwnedFd) {
+        if self.active_transfer_count() >= self.config.max_concurrent_transfers {
+            warn!(
+                active = self.active_transfer_count(),
+                max = self.config.max_concurrent_transfers,
+                "Rejecting pipe relay: concurrent transfer limit reached."
+            );
+            drop(read_fd);
+            drop(write_fd);
+            return;
+        }
+
         if let Err(err) = set_nonblocking(read_fd.as_fd()) {
             warn!("Failed to mark relay read pipe non-blocking: {err}");
             return;

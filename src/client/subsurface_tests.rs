@@ -29,6 +29,7 @@ enum Op {
         parent: WlSurfaceId,
     },
     DestroySurface(WlSurfaceId),
+    DrawBuffer(WlSurfaceId),
 }
 
 struct FakeWlSurface {
@@ -59,6 +60,7 @@ impl Drop for FakeWlSubsurface {
 
 struct FakeSubSurface {
     parent: WlSurfaceId,
+    sync: bool,
     // Mirrors `RemoteSubSurface` field order: subsurface drops before surface.
     local_subsurface: FakeWlSubsurface,
     local_surface: FakeWlSurface,
@@ -77,6 +79,8 @@ enum FakeRole {
 }
 
 struct FakeSurface {
+    id: WlSurfaceId,
+    log: Rc<RefCell<Vec<Op>>>,
     local_surface: Option<FakeWlSurface>,
     role: Option<FakeRole>,
     z_ordered_children: Vec<SubsurfacePosition>,
@@ -86,6 +90,8 @@ impl FakeSurface {
     fn new(id: WlSurfaceId, log: &Rc<RefCell<Vec<Op>>>) -> Self {
         log.borrow_mut().push(Op::CreateSurface(id));
         Self {
+            id,
+            log: Rc::clone(log),
             local_surface: Some(FakeWlSurface {
                 id,
                 log: Rc::clone(log),
@@ -99,12 +105,26 @@ impl FakeSurface {
         let surf = self.local_surface.take().unwrap();
         self.role = Some(FakeRole::Toplevel(surf));
     }
+
+    fn set_sync(&mut self, sync: bool) {
+        let Some(FakeRole::SubSurface(sub)) = &mut self.role else {
+            panic!("expected subsurface role for {:?}", self.id);
+        };
+        sub.sync = sync;
+    }
 }
 
 impl SubSurfaceNode for FakeSurface {
     fn subsurface_parent(&self) -> Option<WlSurfaceId> {
         match &self.role {
             Some(FakeRole::SubSurface(sub)) => Some(sub.parent),
+            _ => None,
+        }
+    }
+
+    fn subsurface_sync(&self) -> Option<bool> {
+        match &self.role {
+            Some(FakeRole::SubSurface(sub)) => Some(sub.sync),
             _ => None,
         }
     }
@@ -132,6 +152,11 @@ impl SubSurfaceNode for FakeSurface {
         self.local_surface = Some(sub.into_surface());
         Some(parent)
     }
+
+    fn draw_buffer(&mut self) -> Result<()> {
+        self.log.borrow_mut().push(Op::DrawBuffer(self.id));
+        Ok(())
+    }
 }
 
 fn pos(id: WlSurfaceId) -> SubsurfacePosition {
@@ -156,6 +181,7 @@ fn attach_fake(
     });
     surface.role = Some(FakeRole::SubSurface(FakeSubSurface {
         parent: parent_id,
+        sync: true,
         local_subsurface: FakeWlSubsurface {
             child: child_id,
             parent: parent_id,
@@ -441,4 +467,86 @@ fn test_collect_sync_subsurface_commit_order_sync_chains_and_cycle_guard() {
     let cyclic_order =
         collect_sync_subsurface_commit_order(&[s1], 2, |id| cyclic.get(&id).copied());
     assert_eq!(cyclic_order, vec![s1, s2]);
+}
+
+#[test]
+fn test_commit_sync_children_cycle_guard() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut surfaces = HashMap::new();
+    let r = WlSurfaceId(1);
+    let a = WlSurfaceId(2);
+    let b = WlSurfaceId(3);
+    let c = WlSurfaceId(4);
+
+    let mut root = FakeSurface::new(r, &log);
+    root.set_toplevel();
+    surfaces.insert(r, root);
+    surfaces.insert(a, FakeSurface::new(a, &log));
+    surfaces.insert(b, FakeSurface::new(b, &log));
+    surfaces.insert(c, FakeSurface::new(c, &log));
+
+    set_subsurface_role_in(
+        r,
+        a,
+        &mut surfaces,
+        &mut |id| Ok(FakeSurface::new(id, &log)),
+        &mut |s, p, ch| attach_fake(&log, s, p, ch),
+    )
+    .unwrap();
+    set_subsurface_role_in(
+        a,
+        b,
+        &mut surfaces,
+        &mut |id| Ok(FakeSurface::new(id, &log)),
+        &mut |s, p, ch| attach_fake(&log, s, p, ch),
+    )
+    .unwrap();
+    set_subsurface_role_in(
+        b,
+        c,
+        &mut surfaces,
+        &mut |id| Ok(FakeSurface::new(id, &log)),
+        &mut |s, p, ch| attach_fake(&log, s, p, ch),
+    )
+    .unwrap();
+    // `a` is sync, `b` is desync (inherits sync from `a`), `c` is sync.
+    surfaces.get_mut(&b).unwrap().set_sync(false);
+
+    // 1. 2-node cycle involving root: `r -> a -> r` terminates cleanly without
+    // revisiting `r` or overflowing the stack.
+    surfaces.get_mut(&a).unwrap().z_ordered_children = vec![pos(a), pos(r)];
+    log.borrow_mut().clear();
+    commit_sync_children_in(r, &mut surfaces).unwrap();
+    assert_eq!(*log.borrow(), vec![Op::DrawBuffer(a)]);
+
+    // 2. 2-node cycle below root: `r -> a -> b -> a` visits each node once.
+    surfaces.get_mut(&a).unwrap().z_ordered_children = vec![pos(a), pos(b)];
+    surfaces.get_mut(&b).unwrap().z_ordered_children = vec![pos(b), pos(a)];
+    log.borrow_mut().clear();
+    commit_sync_children_in(r, &mut surfaces).unwrap();
+    assert_eq!(*log.borrow(), vec![Op::DrawBuffer(a), Op::DrawBuffer(b)]);
+
+    // 3. 3-node cycle involving root: `r -> a -> b -> r`.
+    surfaces.get_mut(&a).unwrap().z_ordered_children = vec![pos(a), pos(b)];
+    surfaces.get_mut(&b).unwrap().z_ordered_children = vec![pos(b), pos(r)];
+    log.borrow_mut().clear();
+    commit_sync_children_in(r, &mut surfaces).unwrap();
+    assert_eq!(*log.borrow(), vec![Op::DrawBuffer(a), Op::DrawBuffer(b)]);
+
+    // 4. 3-node cycle below root: `r -> a -> b -> c -> a` visits each node once.
+    surfaces.get_mut(&a).unwrap().z_ordered_children = vec![pos(a), pos(b)];
+    surfaces.get_mut(&b).unwrap().z_ordered_children = vec![pos(b), pos(c)];
+    surfaces.get_mut(&c).unwrap().z_ordered_children = vec![pos(c), pos(a)];
+    log.borrow_mut().clear();
+    commit_sync_children_in(r, &mut surfaces).unwrap();
+    assert_eq!(
+        *log.borrow(),
+        vec![Op::DrawBuffer(a), Op::DrawBuffer(b), Op::DrawBuffer(c)]
+    );
+
+    // 5. Calling `commit_sync_children_in` directly on a sync subsurface
+    // returns early without drawing.
+    log.borrow_mut().clear();
+    commit_sync_children_in(a, &mut surfaces).unwrap();
+    assert!(log.borrow().is_empty());
 }
