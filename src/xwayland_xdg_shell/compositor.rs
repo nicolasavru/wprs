@@ -1015,11 +1015,7 @@ pub fn associate_x11_surface(
                 parent,
                 shape_input_region,
                 bounding_rects.is_some(),
-                &client_state.compositor_state,
-                &client_state.xdg_shell_state,
-                &client_state.shm_state,
-                client_state.subcompositor_state.clone(),
-                &client_state.qh,
+                client_state,
                 state.compositor_state.decoration_behavior,
             )
             .location(loc!())?;
@@ -1139,7 +1135,7 @@ pub fn commit_inner(
     let outer_compositor_state = state
         .outer
         .as_ref()
-        .map(|outer| &outer.client_state.compositor_state);
+        .map(|outer| outer.client_state.compositor_state.as_ref());
     xwayland_surface
         .sync_effective_regions(
             shape_input_region,
@@ -1263,10 +1259,11 @@ pub fn commit_inner(
 
     if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role
         && toplevel.configured
-        && !toplevel.window_frame.is_hidden()
-        && toplevel.window_frame.is_dirty()
+        && let Some(frame) = toplevel.window_frame.as_mut()
+        && !frame.is_hidden()
+        && frame.is_dirty()
     {
-        toplevel.window_frame.draw();
+        frame.draw();
     }
 
     if let Some(Role::SubSurface(subsurface)) = &mut xwayland_surface.role

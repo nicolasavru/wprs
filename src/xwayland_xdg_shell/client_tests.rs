@@ -353,7 +353,7 @@ fn test_desired_decoration_mode_and_size_hints() {
 
     // Auto: borderless/titleless X11 windows request Client (avoid adding a
     // titlebar on SSD compositors); decorated X11 windows request Server
-    // (falling back to FallbackFrame if host configures Client).
+    // (falling back to AdwaitaFrame if host configures Client).
     assert_eq!(
         desired_decoration_mode(DecorationBehavior::Auto, borderless),
         DecorationMode::Client
@@ -371,7 +371,7 @@ fn test_desired_decoration_mode_and_size_hints() {
         DecorationMode::Server
     );
     // Explicit AlwaysEnabled / AlwaysDisabled both request Client so host
-    // SSD never stacks on top of FallbackFrame or overrides AlwaysDisabled.
+    // SSD never stacks on top of AdwaitaFrame or overrides AlwaysDisabled.
     assert_eq!(
         desired_decoration_mode(DecorationBehavior::AlwaysEnabled, decorated),
         DecorationMode::Client

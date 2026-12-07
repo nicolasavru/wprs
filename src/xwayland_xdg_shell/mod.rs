@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::sync::Arc;
 
 use bimap::BiMap;
 use calloop::PostAction;
@@ -48,9 +47,6 @@ use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as SctkTransform;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
 use smithay_client_toolkit::shell::WaylandSurface;
-use smithay_client_toolkit::shell::xdg::XdgShell;
-use smithay_client_toolkit::shm::Shm;
-use smithay_client_toolkit::subcompositor::SubcompositorState;
 use tracing::Span;
 
 use crate::args;
@@ -454,7 +450,7 @@ impl XWaylandSurface {
         }
     }
 
-    #[instrument(skip(compositor_state, xdg_shell_state, qh), level = "debug")]
+    #[instrument(skip(client_state), level = "debug")]
     fn update_x11_surface(
         &mut self,
         x11_surface: X11Surface,
@@ -462,11 +458,7 @@ impl XWaylandSurface {
         parent: Option<X11Parent>,
         shape_input_region: Option<Region>,
         has_bounding_shape: bool,
-        compositor_state: &CompositorState,
-        xdg_shell_state: &XdgShell,
-        shm_state: &Shm,
-        subcompositor_state: Arc<SubcompositorState>,
-        qh: &QueueHandle<WprsState>,
+        client_state: &XwaylandClientState,
         decoration_behavior: DecorationBehavior,
     ) -> Result<()> {
         self.x11_surface = Some(x11_surface);
@@ -480,7 +472,7 @@ impl XWaylandSurface {
         self.sync_effective_regions(
             shape_input_region,
             has_bounding_shape,
-            Some(compositor_state),
+            Some(client_state.compositor_state.as_ref()),
         )
         .log_and_ignore(loc!());
 
@@ -488,15 +480,8 @@ impl XWaylandSurface {
             WaylandWindowType::Toplevel => {
                 debug!("creating xdg_toplevel for {self:?}");
                 self.parent_id = None;
-                XWaylandXdgToplevel::set_role(
-                    self,
-                    xdg_shell_state,
-                    shm_state,
-                    subcompositor_state,
-                    qh,
-                    decoration_behavior,
-                )
-                .location(loc!())?;
+                XWaylandXdgToplevel::set_role(self, client_state, decoration_behavior)
+                    .location(loc!())?;
             },
             WaylandWindowType::Popup => match parent {
                 None => {
@@ -504,15 +489,8 @@ impl XWaylandSurface {
                         "creating xdg_toplevel for {self:?} instead of popup because parent was None"
                     );
                     self.parent_id = None;
-                    XWaylandXdgToplevel::set_role(
-                        self,
-                        xdg_shell_state,
-                        shm_state,
-                        subcompositor_state,
-                        qh,
-                        decoration_behavior,
-                    )
-                    .location(loc!())?;
+                    XWaylandXdgToplevel::set_role(self, client_state, decoration_behavior)
+                        .location(loc!())?;
                 },
                 Some(X11Parent {
                     for_popup: Some(popup_parent),
@@ -520,8 +498,13 @@ impl XWaylandSurface {
                 }) => {
                     debug!("creating xdg_popup for {self:?}");
                     self.parent_id = Some(popup_parent.surface_id.clone());
-                    XWaylandXdgPopup::set_role(self, &popup_parent, xdg_shell_state, qh)
-                        .location(loc!())?;
+                    XWaylandXdgPopup::set_role(
+                        self,
+                        &popup_parent,
+                        &client_state.xdg_shell_state,
+                        &client_state.qh,
+                    )
+                    .location(loc!())?;
                 },
                 Some(X11Parent {
                     surface_id,
@@ -535,9 +518,7 @@ impl XWaylandSurface {
                     XWaylandSubSurface::set_role(
                         self,
                         for_subsurface,
-                        shm_state,
-                        subcompositor_state,
-                        qh,
+                        client_state,
                         decoration_behavior,
                     )
                     .location(loc!())?;
@@ -550,9 +531,7 @@ impl XWaylandSurface {
                     XWaylandSubSurface::set_role(
                         self,
                         parent.for_subsurface,
-                        shm_state,
-                        subcompositor_state,
-                        qh,
+                        client_state,
                         decoration_behavior,
                     )
                     .location(loc!())?;
@@ -562,15 +541,8 @@ impl XWaylandSurface {
                         "creating xdg_toplevel for {self:?} instead of subsurface because parent was None"
                     );
                     self.parent_id = None;
-                    XWaylandXdgToplevel::set_role(
-                        self,
-                        xdg_shell_state,
-                        shm_state,
-                        subcompositor_state,
-                        qh,
-                        decoration_behavior,
-                    )
-                    .location(loc!())?;
+                    XWaylandXdgToplevel::set_role(self, client_state, decoration_behavior)
+                        .location(loc!())?;
                 },
             },
             // TODO: do we need a None for hidden helper windows?
@@ -849,7 +821,7 @@ impl WprsState {
                 bounding_rects.is_some(),
                 self.outer
                     .as_ref()
-                    .map(|outer| &outer.client_state.compositor_state),
+                    .map(|outer| outer.client_state.compositor_state.as_ref()),
             )
             .unwrap_or_else(|err| {
                 warn!("Failed to sync outer regions after X11 SHAPE update: {err:#}");

@@ -19,6 +19,9 @@ use std::sync::Arc;
 use calloop::LoopHandle;
 use calloop::RegistrationToken;
 use enum_as_inner::EnumAsInner;
+use sctk_adwaita::AdwaitaFrame;
+use sctk_adwaita::FrameConfig;
+use sctk_adwaita::theme::ColorTheme;
 use smithay::backend::input::ButtonState;
 use smithay::backend::input::InputTime;
 use smithay::input::pointer::ButtonEvent;
@@ -43,6 +46,7 @@ use smithay_client_toolkit::compositor::CompositorHandler;
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::compositor::FrameCallbackData;
 use smithay_client_toolkit::compositor::Surface;
+use smithay_client_toolkit::compositor::SurfaceData;
 use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
 use smithay_client_toolkit::data_device_manager::data_offer::DataOfferHandler;
 use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
@@ -79,6 +83,7 @@ use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::csd_frame::CursorIcon;
 use smithay_client_toolkit::reexports::csd_frame::DecorationsFrame;
 use smithay_client_toolkit::reexports::csd_frame::WindowManagerCapabilities;
+use smithay_client_toolkit::reexports::csd_frame::WindowState;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::Anchor;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::ConstraintAdjustment;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::Gravity;
@@ -102,7 +107,6 @@ use smithay_client_toolkit::seat::pointer::ThemedPointer;
 use smithay_client_toolkit::seat::Capability;
 use smithay_client_toolkit::seat::SeatHandler;
 use smithay_client_toolkit::seat::SeatState;
-use smithay_client_toolkit::shell::xdg::fallback_frame::FallbackFrame;
 use smithay_client_toolkit::shell::xdg::popup::Popup;
 use smithay_client_toolkit::shell::xdg::popup::PopupConfigure;
 use smithay_client_toolkit::shell::xdg::popup::PopupHandler;
@@ -247,7 +251,7 @@ fn configure_popup_positioner(
 /// `_MOTIF_WM_HINTS` (`!policy.wants_wm_decorations`) request
 /// `DecorationMode::Client` so SSD compositors don't add chrome, while
 /// decorated X11 windows request `DecorationMode::Server` and fall back to
-/// `FallbackFrame` if the host configures `Client`.
+/// `AdwaitaFrame` if the host configures `Client`.
 pub(crate) fn desired_decoration_mode(
     behavior: DecorationBehavior,
     policy: MotifDecorationPolicy,
@@ -337,10 +341,11 @@ pub struct XwaylandClientState {
     pub registry_state: RegistryState,
     pub seat_state: SeatState,
     pub output_state: OutputState,
-    pub compositor_state: CompositorState,
+    pub compositor_state: Arc<CompositorState>,
     pub subcompositor_state: Arc<SubcompositorState>,
     pub shm_state: Shm,
     pub xdg_shell_state: XdgShell,
+    pub frame_theme: ColorTheme,
 
     pub(crate) data_device_manager_state: DataDeviceManagerState,
     pub(crate) primary_selection_manager_state: Option<PrimarySelectionManagerState>,
@@ -371,14 +376,23 @@ impl XwaylandClientState {
         let shm_state = Shm::bind(globals, &qh).context(loc!(), "wl_shm is not available")?;
         let pool =
             Some(SlotPool::new(3840 * 2160, &shm_state).context(loc!(), "failed to create pool")?);
-        let compositor_state = CompositorState::bind(globals, &qh)
-            .context(loc!(), "wl_compositor is not available")?;
+        let compositor_state = Arc::new(
+            CompositorState::bind(globals, &qh)
+                .context(loc!(), "wl_compositor is not available")?,
+        );
         let subcompositor_state = Arc::new(
             SubcompositorState::bind(compositor_state.wl_compositor().clone(), globals, &qh)
                 .context(loc!(), "wl_subcompositor is not available")?,
         );
         let xdg_shell_state =
             XdgShell::bind(globals, &qh).context(loc!(), "xdg shell is not available")?;
+        // Resolve the Adwaita color scheme once per outer Wayland session so
+        // creating windows never re-queries the desktop portal over D-Bus.
+        // Unit tests use a deterministic theme without spawning `dbus-send`.
+        #[cfg(not(test))]
+        let frame_theme = ColorTheme::auto();
+        #[cfg(test)]
+        let frame_theme = ColorTheme::light();
         let data_device_manager_state = DataDeviceManagerState::bind(globals, &qh)
             .context(loc!(), "data device manager is not available")?;
         let primary_selection_manager_state = PrimarySelectionManagerState::bind(globals, &qh)
@@ -410,6 +424,7 @@ impl XwaylandClientState {
             subcompositor_state,
             shm_state,
             xdg_shell_state,
+            frame_theme,
             data_device_manager_state,
             primary_selection_manager_state,
 
@@ -442,15 +457,55 @@ impl XwaylandClientState {
 }
 
 impl CompositorHandler for WprsState {
-    #[instrument(skip(self, _conn, _qh, _new_factor), level = "debug")]
+    #[instrument(skip(self, _conn, _qh), level = "debug")]
     fn scale_factor_changed(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         surface: &WlSurface,
-        _new_factor: i32,
+        new_factor: i32,
     ) {
         self.sync_surface_outputs(surface);
+        let Some(xwayland_surface) =
+            xsurface_from_client_surface(&self.surface_bimap, &mut self.surfaces, surface)
+        else {
+            return;
+        };
+        let scale = new_factor.max(1) as f64;
+        let buffer_attached = xwayland_surface.buffer_attached;
+        let committed_size = buffer_attached
+            .then(|| {
+                xwayland_surface
+                    .buffer
+                    .as_ref()
+                    .map(|b| (b.metadata.width, b.metadata.height))
+            })
+            .flatten();
+        match &mut xwayland_surface.role {
+            Some(Role::XdgToplevel(toplevel)) => {
+                let matches_committed = toplevel.frame_matches_size(committed_size);
+                if let Some(frame) = toplevel.window_frame.as_mut() {
+                    frame.set_scaling_factor(scale);
+                    if toplevel.configured
+                        && !frame.is_hidden()
+                        && frame.is_dirty()
+                        && matches_committed
+                        && frame.draw()
+                    {
+                        toplevel.local_window.wl_surface().commit();
+                    }
+                }
+            },
+            Some(Role::SubSurface(subsurface)) => {
+                if let Some(frame) = subsurface.frame.as_mut() {
+                    frame.set_scaling_factor(scale);
+                    if !frame.is_hidden() && frame.is_dirty() && frame.draw() {
+                        subsurface.wl_surface().commit();
+                    }
+                }
+            },
+            _ => {},
+        }
     }
 
     #[instrument(skip(self, _conn, _qh, _new_transform), level = "debug")]
@@ -586,8 +641,22 @@ impl WindowHandler for WprsState {
 
         let output_rects = self.compositor_state.output_logical_rects();
         let maximized_or_fullscreen = configure.is_maximized() || configure.is_fullscreen();
+        let client_state = &self
+            .outer
+            .as_ref()
+            .expect("Outer Wayland callback invoked while detached.")
+            .client_state;
         let xwayland_surface = self.surfaces.get_mut(compositor_surface_id).unwrap();
         let surface_output_ids = &xwayland_surface.output_ids;
+        let committed_size = xwayland_surface
+            .buffer_attached
+            .then(|| {
+                xwayland_surface
+                    .buffer
+                    .as_ref()
+                    .map(|buffer| (buffer.metadata.width, buffer.metadata.height))
+            })
+            .flatten();
 
         let xdg_toplevel = match &mut xwayland_surface.role {
             Some(Role::XdgToplevel(xdg_toplevel)) => xdg_toplevel,
@@ -609,47 +678,55 @@ impl WindowHandler for WprsState {
         let motif_policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
         xdg_toplevel.sync_decoration_mode(motif_policy);
 
-        xdg_toplevel
-            .apply_decoration(
-                x11_surface,
-                Some(&configure),
-                xwayland_surface
-                    .buffer
-                    .as_ref()
-                    .map(|buffer| &buffer.metadata),
-                |w, h| {
-                    crate::xwayland_xdg_shell::compositor::compute_toplevel_x11_location(
-                        &output_rects,
-                        surface_output_ids,
-                        (w, h),
-                        maximized_or_fullscreen,
-                    )
-                },
-            )
-            .log_and_ignore(loc!());
+        let target_size = xdg_toplevel.apply_decoration(
+            x11_surface,
+            Some(&configure),
+            xwayland_surface
+                .buffer
+                .as_ref()
+                .map(|buffer| &buffer.metadata),
+            committed_size,
+            client_state,
+            |w, h| {
+                crate::xwayland_xdg_shell::compositor::compute_toplevel_x11_location(
+                    &output_rects,
+                    surface_output_ids,
+                    (w, h),
+                    maximized_or_fullscreen,
+                )
+            },
+        );
+        let size_unchanged = match &target_size {
+            Ok(size) => committed_size == Some(*size),
+            Err(_) => false,
+        };
+        target_size.log_and_ignore(loc!());
 
-        if !xdg_toplevel.window_frame.is_hidden() && xdg_toplevel.window_frame.is_dirty() {
-            xdg_toplevel.window_frame.draw();
+        if let Some(frame) = xdg_toplevel.window_frame.as_mut()
+            && !frame.is_hidden()
+            && frame.is_dirty()
+        {
+            frame.draw();
         }
 
         // The code below commits the buffer we received but couldn't attach
         // because we hadn't received our initial configure. In the normal
-        // configure case, the above code will have sent some X11 configure
-        // events and xwayland can commit in response if it desires.
+        // configure case, if the inner size changed we wait for Xwayland to
+        // repaint and commit the resized buffer atomically with synced frame
+        // subsurfaces; when the inner size is unchanged on a mapped toplevel
+        // (e.g., focus, state, capability, or decoration-only configure), commit
+        // the parent surface immediately so synced frame updates, window
+        // geometry, and `ack_configure` apply without waiting on an X11 repaint
+        // or pinning old frame buffers.
         if xdg_toplevel.configured {
+            if size_unchanged {
+                xdg_toplevel.local_window.wl_surface().commit();
+            }
             return;
         }
 
         xdg_toplevel.configured = true;
-
-        let qh = self
-            .outer
-            .as_ref()
-            .expect("Outer Wayland callback invoked while detached.")
-            .client_state
-            .qh
-            .clone();
-        xwayland_surface.commit_buffer(&qh);
+        xwayland_surface.commit_buffer(&client_state.qh);
     }
 }
 
@@ -1725,10 +1802,43 @@ pub enum Role {
     SubSurface(XWaylandSubSurface),
 }
 
+fn surface_scale_factor(surface: &WlSurface) -> f64 {
+    surface
+        .data::<SurfaceData<()>>()
+        .map_or(1, SurfaceData::scale_factor)
+        .max(1) as f64
+}
+
+fn create_adwaita_frame(
+    base_surface: &impl WaylandSurface,
+    client_state: &XwaylandClientState,
+    title: String,
+) -> Result<AdwaitaFrame<WprsState>> {
+    let mut frame = AdwaitaFrame::new(
+        base_surface,
+        &client_state.shm_state,
+        client_state.compositor_state.clone(),
+        client_state.subcompositor_state.clone(),
+        client_state.qh.clone(),
+        FrameConfig::new(client_state.frame_theme.clone()),
+    )
+    .map_err(|e| anyhow!("Failed to create client-side decorations frame: {e:?}."))
+    .location(loc!())?;
+    frame.set_title(title);
+    let scale = surface_scale_factor(base_surface.wl_surface());
+    if scale > 1.0 {
+        frame.set_scaling_factor(scale);
+    }
+    Ok(frame)
+}
+
 #[derive(Debug)]
 pub struct XWaylandXdgToplevel {
     pub local_window: Window,
-    pub window_frame: FallbackFrame<WprsState>,
+    pub window_frame: Option<AdwaitaFrame<WprsState>>,
+    pub(crate) frame_size: Option<(NonZeroU32, NonZeroU32)>,
+    pub(crate) frame_wm_capabilities: Option<WindowManagerCapabilities>,
+    pub(crate) frame_margin_flat: Option<bool>,
     pub frame_offset: Point<i32>,
     pub configured: bool,
     pub decoration_behavior: DecorationBehavior,
@@ -1737,12 +1847,22 @@ pub struct XWaylandXdgToplevel {
 }
 
 impl XWaylandXdgToplevel {
-    #[instrument(skip(x11_location), ret, level = "debug")]
+    pub(crate) fn frame_matches_size(&self, committed_size: Option<(i32, i32)>) -> bool {
+        let Some((committed_w, committed_h)) = committed_size else {
+            return false;
+        };
+        self.frame_size
+            .is_some_and(|(w, h)| w.get() as i32 == committed_w && h.get() as i32 == committed_h)
+    }
+
+    #[instrument(skip(client_state, x11_location), ret, level = "debug")]
     pub fn enable_decorations(
         &mut self,
         x11_surface: &X11Surface,
         configure: Option<&WindowConfigure>,
         buffer_metadata: Option<&BufferMetadata>,
+        committed_size: Option<(i32, i32)>,
+        client_state: &XwaylandClientState,
         x11_location: impl FnOnce(i32, i32) -> Point<i32>,
     ) -> Result<(i32, i32)> {
         let default_window_size = (
@@ -1750,18 +1870,42 @@ impl XWaylandXdgToplevel {
             NonZeroU32::new(DEFAULT_WINDOW_SIZE.1 as u32),
         );
         let motif_policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
-        let window_frame = &mut self.window_frame;
+        let was_hidden = self
+            .window_frame
+            .as_ref()
+            .is_none_or(DecorationsFrame::is_hidden);
+        if self.window_frame.is_none() {
+            self.window_frame = Some(
+                create_adwaita_frame(&self.local_window, client_state, x11_surface.title())
+                    .location(loc!())?,
+            );
+        }
+        let window_frame = self
+            .window_frame
+            .as_mut()
+            .expect("window_frame initialized above");
         window_frame.set_hidden(false);
+        if was_hidden {
+            window_frame.set_title(x11_surface.title());
+        }
         window_frame.set_resizable(motif_policy.resizable);
+
+        let base_caps = configure.map_or_else(WindowManagerCapabilities::all, |c| c.capabilities);
+        let desired_caps = motif_policy.filter_wm_capabilities(base_caps);
+        let caps_changed = self.frame_wm_capabilities != Some(desired_caps);
+        if caps_changed {
+            window_frame.update_wm_capabilities(desired_caps);
+            self.frame_wm_capabilities = Some(desired_caps);
+        }
+
+        let mut margin_changed = false;
         if let Some(configure) = configure {
+            let margin_flat = configure
+                .state
+                .intersects(WindowState::MAXIMIZED | WindowState::TILED);
+            margin_changed = self.frame_margin_flat != Some(margin_flat);
+            self.frame_margin_flat = Some(margin_flat);
             window_frame.update_state(configure.state);
-            window_frame.update_wm_capabilities(
-                motif_policy.filter_wm_capabilities(configure.capabilities),
-            );
-        } else {
-            window_frame.update_wm_capabilities(
-                motif_policy.filter_wm_capabilities(WindowManagerCapabilities::all()),
-            );
         }
 
         // configure.new_size has outer_dimensions, we want width and height to
@@ -1791,7 +1935,15 @@ impl XWaylandXdgToplevel {
         let width = width.unwrap_or(NonZeroU32::new(1).unwrap());
         let height = height.unwrap_or(NonZeroU32::new(1).unwrap());
 
-        window_frame.resize(width, height);
+        let size_changed = self.frame_size != Some((width, height));
+        let resize_in_flight = committed_size != Some((width.get() as i32, height.get() as i32));
+        // TODO: Remove `caps_changed || margin_changed` once upstream
+        // `sctk-adwaita` re-arranges button offsets in `update_wm_capabilities`
+        // and `update_state` instead of only inside `resize`.
+        if was_hidden || size_changed || caps_changed || margin_changed || resize_in_flight {
+            window_frame.resize(width, height);
+            self.frame_size = Some((width, height));
+        }
 
         // Everything after this wants u32s or i32s.
         let width = width.get();
@@ -1837,8 +1989,10 @@ impl XWaylandXdgToplevel {
         x11_location: impl FnOnce(i32, i32) -> Point<i32>,
     ) -> Result<(i32, i32)> {
         let default_window_size = DEFAULT_WINDOW_SIZE;
-        let window_frame = &mut self.window_frame;
-        window_frame.set_hidden(true);
+        if let Some(window_frame) = self.window_frame.as_mut() {
+            window_frame.set_hidden(true);
+        }
+        self.frame_size = None;
         self.frame_offset = (0, 0).into();
 
         let (width, height) = match (configure, buffer_metadata) {
@@ -1876,6 +2030,8 @@ impl XWaylandXdgToplevel {
         x11_surface: &X11Surface,
         configure: Option<&WindowConfigure>,
         buffer_metadata: Option<&BufferMetadata>,
+        committed_size: Option<(i32, i32)>,
+        client_state: &XwaylandClientState,
         x11_location: impl FnOnce(i32, i32) -> Point<i32>,
     ) -> Result<(i32, i32)> {
         let policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
@@ -1890,6 +2046,8 @@ impl XWaylandXdgToplevel {
                         x11_surface,
                         Some(configure),
                         buffer_metadata,
+                        committed_size,
+                        client_state,
                         x11_location,
                     )
                 } else {
@@ -1901,9 +2059,14 @@ impl XWaylandXdgToplevel {
                     )
                 }
             },
-            DecorationBehavior::AlwaysEnabled => {
-                self.enable_decorations(x11_surface, configure, buffer_metadata, x11_location)
-            },
+            DecorationBehavior::AlwaysEnabled => self.enable_decorations(
+                x11_surface,
+                configure,
+                buffer_metadata,
+                committed_size,
+                client_state,
+                x11_location,
+            ),
             DecorationBehavior::Auto | DecorationBehavior::AlwaysDisabled => {
                 self.disable_decoration(x11_surface, configure, buffer_metadata, x11_location)
             },
@@ -1911,13 +2074,25 @@ impl XWaylandXdgToplevel {
     }
 
     pub(crate) fn sync_frame_motif_policy(&mut self, policy: MotifDecorationPolicy) {
-        self.window_frame.set_resizable(policy.resizable);
+        let Some(frame) = self.window_frame.as_mut() else {
+            return;
+        };
+        frame.set_resizable(policy.resizable);
         let base_caps = self
             .last_configure
             .as_ref()
             .map_or_else(WindowManagerCapabilities::all, |c| c.capabilities);
-        self.window_frame
-            .update_wm_capabilities(policy.filter_wm_capabilities(base_caps));
+        let desired_caps = policy.filter_wm_capabilities(base_caps);
+        if self.frame_wm_capabilities != Some(desired_caps) {
+            frame.update_wm_capabilities(desired_caps);
+            self.frame_wm_capabilities = Some(desired_caps);
+            // TODO: Remove once upstream `sctk-adwaita` re-arranges button
+            // offsets inside `update_wm_capabilities` instead of only in
+            // `resize`.
+            if let Some((width, height)) = self.frame_size {
+                frame.resize(width, height);
+            }
+        }
     }
 
     /// Requests the appropriate host `xdg-decoration` mode when the desired
@@ -1944,20 +2119,17 @@ impl XWaylandXdgToplevel {
 
     pub fn set_role(
         surface: &mut XWaylandSurface,
-        xdg_shell_state: &XdgShell,
-        shm_state: &Shm,
-        subcompositor_state: Arc<SubcompositorState>,
-        qh: &QueueHandle<WprsState>,
+        client_state: &XwaylandClientState,
         decoration_behavior: DecorationBehavior,
     ) -> Result<()> {
         let local_surface = surface.local_surface.take().location(loc!())?;
         let x11_surface = surface.get_x11_surface().location(loc!())?;
         let motif_policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
         let requested_decoration_mode = desired_decoration_mode(decoration_behavior, motif_policy);
-        let local_window = xdg_shell_state.create_window(
+        let local_window = client_state.xdg_shell_state.create_window(
             local_surface,
             window_decorations_for_mode(requested_decoration_mode),
-            qh,
+            &client_state.qh,
         );
 
         local_window.set_title(x11_surface.title());
@@ -1986,14 +2158,12 @@ impl XWaylandXdgToplevel {
 
         local_window.commit();
 
-        let window_frame =
-            FallbackFrame::new(&local_window, shm_state, subcompositor_state, qh.clone())
-                .map_err(|e| anyhow!("failed to create client side decorations frame: {e:?}."))
-                .location(loc!())?;
-
         let new_toplevel = Self {
             local_window,
-            window_frame,
+            window_frame: None,
+            frame_size: None,
+            frame_wm_capabilities: None,
+            frame_margin_flat: None,
             frame_offset: (0, 0).into(),
             configured: false,
             decoration_behavior,
@@ -2040,7 +2210,8 @@ pub struct XWaylandSubSurface {
     pub local_subsurface: SubSurface,
     pub parent_surface: WlSurface,
     pub offset: Point<i32>,
-    pub frame: Option<FallbackFrame<WprsState>>,
+    pub frame: Option<AdwaitaFrame<WprsState>>,
+    pub(crate) frame_size: Option<(NonZeroU32, NonZeroU32)>,
     pub move_active: bool,
     pub move_pointer_location: (f64, f64),
     pub resize_state: Option<SubSurfaceResizeState>,
@@ -2052,14 +2223,13 @@ impl XWaylandSubSurface {
     pub(crate) fn set_role(
         surface: &mut XWaylandSurface,
         parent: X11ParentForSubsurface,
-        shm_state: &Shm,
-        subcompositor_state: Arc<SubcompositorState>,
-        qh: &QueueHandle<WprsState>,
+        client_state: &XwaylandClientState,
         decoration_behavior: DecorationBehavior,
     ) -> Result<()> {
         let local_surface = surface.local_surface.take().unwrap();
-        let subsurface = subcompositor_state
-            .subsurface_from_surface(local_surface.wl_surface(), qh)
+        let subsurface = client_state
+            .subcompositor_state
+            .subsurface_from_surface(local_surface.wl_surface(), &client_state.qh)
             .unwrap();
 
         let local_subsurface = SubSurface {
@@ -2072,32 +2242,27 @@ impl XWaylandSubSurface {
         let geometry = x11_surface.geometry();
         let motif_policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
 
-        let frame = if should_decorate_subsurface(
+        let (frame, frame_size) = if should_decorate_subsurface(
             decoration_behavior,
             x11_surface.is_override_redirect(),
             motif_policy,
         ) {
-            let mut frame = FallbackFrame::new(
-                &local_subsurface,
-                shm_state,
-                subcompositor_state,
-                qh.clone(),
-            )
-            .map_err(|e| anyhow!("failed to create client side decorations frame: {e:?}."))
-            .location(loc!())?;
+            let mut frame =
+                create_adwaita_frame(&local_subsurface, client_state, x11_surface.title())
+                    .location(loc!())?;
 
-            // not an xdg-shell window, so we can't fullscreen/maximize/etc.
+            // Not an xdg-shell window, so we can't fullscreen/maximize/etc.
             frame.update_wm_capabilities(WindowManagerCapabilities::empty());
             frame.set_resizable(motif_policy.resizable);
 
-            //we want width and height to be inner dimensions.
+            // We want width and height to be inner dimensions.
             let width = NonZeroU32::new(geometry.size.w.max(1) as u32).unwrap();
             let height = NonZeroU32::new(geometry.size.h.max(1) as u32).unwrap();
             frame.resize(width, height);
 
-            Some(frame)
+            (Some(frame), Some((width, height)))
         } else {
-            None
+            (None, None)
         };
 
         x11_surface.configure(None).location(loc!())?;
@@ -2107,6 +2272,7 @@ impl XWaylandSubSurface {
             parent_surface: parent.surface,
             offset: (-parent.x11_loc.x, -parent.x11_loc.y).into(),
             frame,
+            frame_size,
             move_active: false,
             move_pointer_location: (0 as f64, 0 as f64),
             resize_state: None,
@@ -2115,10 +2281,10 @@ impl XWaylandSubSurface {
         };
         surface.role = Some(Role::SubSurface(new_subsurface));
 
-        // the initial commit must include both the subsurface position and the buffer
-        // to prevent desyncs
+        // The initial commit must include both the subsurface position and the
+        // buffer to prevent desyncs.
         if let Some(Role::SubSurface(subsurface)) = &mut surface.role {
-            subsurface.move_without_commit(geometry.loc.x, geometry.loc.y, qh);
+            subsurface.move_without_commit(geometry.loc.x, geometry.loc.y, &client_state.qh);
         }
 
         Ok(())
@@ -2128,9 +2294,7 @@ impl XWaylandSubSurface {
         &mut self,
         x11_surface: &X11Surface,
         decoration_behavior: DecorationBehavior,
-        shm_state: &Shm,
-        subcompositor_state: Arc<SubcompositorState>,
-        qh: &QueueHandle<WprsState>,
+        client_state: &XwaylandClientState,
     ) -> Result<()> {
         let motif_policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
         if !should_decorate_subsurface(
@@ -2140,6 +2304,7 @@ impl XWaylandSubSurface {
         ) {
             self.move_active = false;
             self.resize_state = None;
+            self.frame_size = None;
             if let Some(frame) = self.frame.as_mut() {
                 frame.set_hidden(true);
             }
@@ -2158,23 +2323,28 @@ impl XWaylandSubSurface {
         let width = NonZeroU32::new(geometry.size.w.max(1) as u32).unwrap();
         let height = NonZeroU32::new(geometry.size.h.max(1) as u32).unwrap();
         if let Some(frame) = self.frame.as_mut() {
+            let was_hidden = frame.is_hidden();
             frame.set_hidden(false);
+            if was_hidden {
+                frame.set_title(x11_surface.title());
+            }
             frame.set_resizable(motif_policy.resizable);
-            frame.resize(width, height);
-            frame.draw();
+            if was_hidden || self.frame_size != Some((width, height)) {
+                frame.resize(width, height);
+                self.frame_size = Some((width, height));
+            }
+            if frame.is_dirty() {
+                frame.draw();
+            }
         } else {
-            let mut frame = FallbackFrame::new(
-                &self.local_subsurface,
-                shm_state,
-                subcompositor_state,
-                qh.clone(),
-            )
-            .map_err(|e| anyhow!("failed to create client side decorations frame: {e:?}."))
-            .location(loc!())?;
+            let mut frame =
+                create_adwaita_frame(&self.local_subsurface, client_state, x11_surface.title())
+                    .location(loc!())?;
             frame.update_wm_capabilities(WindowManagerCapabilities::empty());
             frame.set_resizable(motif_policy.resizable);
             frame.resize(width, height);
             frame.draw();
+            self.frame_size = Some((width, height));
             self.frame = Some(frame);
         }
         self.wl_surface().commit();

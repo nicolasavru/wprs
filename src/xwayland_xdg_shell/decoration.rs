@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use sctk_adwaita::AdwaitaFrame;
 use smithay::utils::Logical;
 use smithay::utils::Rectangle;
 use smithay::utils::Serial;
@@ -12,6 +13,7 @@ use smithay_client_toolkit::compositor::SurfaceData;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
+use smithay_client_toolkit::reexports::client::backend::ObjectId;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::csd_frame::CursorIcon;
@@ -26,7 +28,6 @@ use smithay_client_toolkit::seat::pointer::BTN_RIGHT;
 use smithay_client_toolkit::seat::pointer::PointerData;
 use smithay_client_toolkit::seat::pointer::PointerEvent;
 use smithay_client_toolkit::seat::pointer::PointerEventKind;
-use smithay_client_toolkit::shell::xdg::fallback_frame::FallbackFrame;
 use smithay_client_toolkit::shell::xdg::window::DecorationMode;
 use tracing::warn;
 
@@ -90,7 +91,7 @@ impl MotifDecorationPolicy {
         let decor = effective_mwm_decorations(hints.decorations);
         let funcs = effective_mwm_functions(hints.functions);
         Self {
-            // Wayland SSD and `FallbackFrame` always draw a titlebar, so
+            // Wayland SSD and `AdwaitaFrame` always draw a titlebar, so
             // windows that omit `MWM_DECOR_TITLE` (including `decorations == 0`
             // and border-only windows) stay undecorated under `Auto`.
             wants_wm_decorations: decor.contains(MwmDecorationsHint::TITLE),
@@ -139,7 +140,7 @@ impl MotifDecorationPolicy {
     }
 }
 
-/// Determines whether `xwayland-xdg-shell` should draw its `FallbackFrame` for
+/// Determines whether `xwayland-xdg-shell` should draw its `AdwaitaFrame` for
 /// a configured `xdg_toplevel` given the host's configured decoration mode.
 pub(crate) fn should_decorate_toplevel(
     behavior: DecorationBehavior,
@@ -155,7 +156,7 @@ pub(crate) fn should_decorate_toplevel(
     }
 }
 
-/// Determines whether `xwayland-xdg-shell` should draw a `FallbackFrame` on a
+/// Determines whether `xwayland-xdg-shell` should draw an `AdwaitaFrame` on a
 /// transient X11 subsurface.
 pub(crate) fn should_decorate_subsurface(
     behavior: DecorationBehavior,
@@ -172,12 +173,54 @@ pub(crate) fn should_decorate_subsurface(
     }
 }
 
+/// Which window edges a grabbed `AdwaitaFrame` border subsurface's surface
+/// origin tracks as the subsurface geometry changes.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum SubSurfaceResizeAnchor {
+    /// Origin tracks `(geo.loc.x, geo.loc.y)` (`Top` and `Left` parts).
+    TopLeft,
+    /// Origin tracks `(geo.loc.x + geo.size.w, geo.loc.y)` (`Right` part).
+    TopRight,
+    /// Origin tracks `(geo.loc.x, geo.loc.y + geo.size.h)` (`Bottom` part).
+    BottomLeft,
+}
+
 /// Active interactive resize state for a decorated [`XWaylandSubSurface`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SubSurfaceResizeState {
     pub edge: ResizeEdge,
+    pub anchor: SubSurfaceResizeAnchor,
     pub start_geometry: Rectangle<i32, Logical>,
     pub start_pointer: (f64, f64),
+}
+
+pub(crate) fn detect_resize_anchor<S>(
+    frame: &mut AdwaitaFrame<S>,
+    surface_id: &ObjectId,
+    pos: (f64, f64),
+) -> SubSurfaceResizeAnchor
+where
+    AdwaitaFrame<S>: DecorationsFrame,
+{
+    // `sctk-adwaita` places `Top` at `(-E, -(H+E))`, `Left` at `(-E, -H)`,
+    // `Right` at `(width, -H)`, and `Bottom` at `(-E, height)`, and lets both
+    // `Left`/`Right` and `Top`/`Bottom` emit corner resize edges. Probe extreme
+    // surface-local coordinates to identify which part owns `surface_id`, then
+    // restore the real pointer position (border probes never hit header buttons
+    // so `dirty` is unchanged).
+    let anchor = if frame.click_point_moved(Duration::ZERO, surface_id, -1.0, f64::MAX)
+        == Some(CursorIcon::SeResize)
+    {
+        SubSurfaceResizeAnchor::TopRight
+    } else if frame.click_point_moved(Duration::ZERO, surface_id, f64::MAX, -1.0)
+        == Some(CursorIcon::SeResize)
+    {
+        SubSurfaceResizeAnchor::BottomLeft
+    } else {
+        SubSurfaceResizeAnchor::TopLeft
+    };
+    let _ = frame.click_point_moved(Duration::ZERO, surface_id, pos.0, pos.1);
+    anchor
 }
 
 pub(crate) fn resize_edge_cursor(edge: ResizeEdge) -> CursorIcon {
@@ -195,35 +238,35 @@ pub(crate) fn resize_edge_cursor(edge: ResizeEdge) -> CursorIcon {
 }
 
 /// Computes the target X11 geometry for an interactive [`XWaylandSubSurface`]
-/// border drag, compensating for how each [`FallbackFrame`] border subsurface's
-/// root origin moves as `cur_geo` changes from `start_geo`.
+/// border drag, compensating for how the grabbed [`AdwaitaFrame`] border
+/// subsurface's root origin moves as `cur_geo` changes from `start_geo`.
 pub(crate) fn compute_subsurface_resize_geometry(
     start_geo: Rectangle<i32, Logical>,
     cur_geo: Rectangle<i32, Logical>,
     edge: ResizeEdge,
+    anchor: SubSurfaceResizeAnchor,
     start_pointer: (f64, f64),
     cur_pointer: (f64, f64),
     min_size: Option<(i32, i32)>,
     max_size: Option<(i32, i32)>,
 ) -> Rectangle<i32, Logical> {
-    // `FallbackFrame` places its border subsurfaces relative to the main surface:
-    // - `TOP_BORDER` (`Top`, `TopLeft`, `TopRight`): `(-B, -(H + B))`
-    // - `BOTTOM_BORDER` (`Bottom`, `BottomLeft`, `BottomRight`): `(-B, height)`
-    // - `LEFT_BORDER` (`Left`): `(-B, -H)`
-    // - `RIGHT_BORDER` (`Right`): `(width, -H)`
     // Compute how far the grabbed border subsurface's root origin shifted from
     // `start_geo` to `cur_geo` so `cur_pointer` maps back to total displacement.
-    let origin_shift_x = match edge {
-        ResizeEdge::Right => {
+    let origin_shift_x = match anchor {
+        SubSurfaceResizeAnchor::TopRight => {
             (cur_geo.loc.x + cur_geo.size.w) - (start_geo.loc.x + start_geo.size.w)
         },
-        _ => cur_geo.loc.x - start_geo.loc.x,
+        SubSurfaceResizeAnchor::TopLeft | SubSurfaceResizeAnchor::BottomLeft => {
+            cur_geo.loc.x - start_geo.loc.x
+        },
     };
-    let origin_shift_y = match edge {
-        ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight => {
+    let origin_shift_y = match anchor {
+        SubSurfaceResizeAnchor::BottomLeft => {
             (cur_geo.loc.y + cur_geo.size.h) - (start_geo.loc.y + start_geo.size.h)
         },
-        _ => cur_geo.loc.y - start_geo.loc.y,
+        SubSurfaceResizeAnchor::TopLeft | SubSurfaceResizeAnchor::TopRight => {
+            cur_geo.loc.y - start_geo.loc.y
+        },
     };
 
     let total_dx = (cur_pointer.0 - start_pointer.0).round() as i32 + origin_shift_x;
@@ -353,12 +396,13 @@ pub trait FramedSurface {
         &mut self,
         x11_surface: &X11Surface,
         client_pointer: &WlPointer,
+        surface: &WlSurface,
         serial: Serial,
         action: FrameAction,
         position: (f64, f64),
     ) -> Result<()>;
 
-    fn frame(&mut self) -> Option<&mut FallbackFrame<WprsState>>;
+    fn frame(&mut self) -> Option<&mut AdwaitaFrame<WprsState>>;
 
     fn handle_pointer_event_inner(
         &mut self,
@@ -414,6 +458,7 @@ impl FramedSurface for XWaylandXdgToplevel {
         &mut self,
         x11_surface: &X11Surface,
         client_pointer: &WlPointer,
+        _surface: &WlSurface,
         serial: Serial,
         action: FrameAction,
         _position: (f64, f64),
@@ -465,8 +510,8 @@ impl FramedSurface for XWaylandXdgToplevel {
         Ok(())
     }
 
-    fn frame(&mut self) -> Option<&mut FallbackFrame<WprsState>> {
-        Some(&mut self.window_frame)
+    fn frame(&mut self) -> Option<&mut AdwaitaFrame<WprsState>> {
+        self.window_frame.as_mut()
     }
 
     fn handle_pointer_event_inner(
@@ -477,8 +522,10 @@ impl FramedSurface for XWaylandXdgToplevel {
         pointer: &WlPointer,
         event: &PointerEvent,
     ) -> Result<Option<CursorIcon>> {
+        let Some(frame) = self.window_frame.as_mut() else {
+            return Ok(None);
+        };
         let (x, y) = event.position;
-        let frame = &mut self.window_frame;
         let mut new_cursor = None;
         match event.kind {
             PointerEventKind::Enter { serial } => {
@@ -490,13 +537,29 @@ impl FramedSurface for XWaylandXdgToplevel {
                 client_state.last_enter_serial = serial;
             },
             PointerEventKind::Leave { serial: _ } => {
+                // TODO: Remove once upstream `sctk-adwaita` marks the frame
+                // dirty in `click_point_left` when leaving a hovered button.
+                let _ = frame.click_point_moved(Duration::ZERO, &event.surface.id(), -1.0, -1.0);
                 frame.click_point_left();
             },
-            PointerEventKind::Motion { time: _ } => {
-                new_cursor = frame.click_point_moved(Duration::ZERO, &event.surface.id(), x, y);
+            PointerEventKind::Motion { time } => {
+                new_cursor = frame.click_point_moved(
+                    Duration::from_millis(u64::from(time)),
+                    &event.surface.id(),
+                    x,
+                    y,
+                );
             },
-            PointerEventKind::Press { button, serial, .. }
-            | PointerEventKind::Release { button, serial, .. } => {
+            PointerEventKind::Press {
+                time,
+                button,
+                serial,
+            }
+            | PointerEventKind::Release {
+                time,
+                button,
+                serial,
+            } => {
                 let kind = &event.kind;
                 let pressed = matches!(event.kind, PointerEventKind::Press { .. });
                 let click = match button {
@@ -505,11 +568,20 @@ impl FramedSurface for XWaylandXdgToplevel {
                     _ => return Ok(None),
                 };
 
-                if let Some(action) = frame.on_click(Duration::ZERO, click, pressed) {
+                if let Some(action) =
+                    frame.on_click(Duration::from_millis(u64::from(time)), click, pressed)
+                {
                     debug!("button: {click:?}, kind: {kind:?}, action {action:?}");
 
-                    self.frame_action(x11_surface, pointer, serial.into(), action, (x, y))
-                        .location(loc!())?;
+                    self.frame_action(
+                        x11_surface,
+                        pointer,
+                        &event.surface,
+                        serial.into(),
+                        action,
+                        (x, y),
+                    )
+                    .location(loc!())?;
                 }
             },
             PointerEventKind::Axis { .. } => {},
@@ -524,6 +596,7 @@ impl FramedSurface for XWaylandSubSurface {
         &mut self,
         x11_surface: &X11Surface,
         _client_pointer: &WlPointer,
+        surface: &WlSurface,
         _serial: Serial,
         action: FrameAction,
         position: (f64, f64),
@@ -537,9 +610,16 @@ impl FramedSurface for XWaylandSubSurface {
             },
             FrameAction::Resize(edge) => {
                 if !matches!(edge, ResizeEdge::None) {
+                    let anchor = self
+                        .frame
+                        .as_mut()
+                        .map_or(SubSurfaceResizeAnchor::TopLeft, |frame| {
+                            detect_resize_anchor(frame, &surface.id(), position)
+                        });
                     self.move_active = false;
                     self.resize_state = Some(SubSurfaceResizeState {
                         edge,
+                        anchor,
                         start_geometry: x11_surface.geometry(),
                         start_pointer: position,
                     });
@@ -556,7 +636,7 @@ impl FramedSurface for XWaylandSubSurface {
         Ok(())
     }
 
-    fn frame(&mut self) -> Option<&mut FallbackFrame<WprsState>> {
+    fn frame(&mut self) -> Option<&mut AdwaitaFrame<WprsState>> {
         self.frame.as_mut()
     }
 
@@ -586,10 +666,18 @@ impl FramedSurface for XWaylandSubSurface {
             PointerEventKind::Leave { serial: _ } => {
                 self.move_active = false;
                 self.resize_state = None;
+                // TODO: Remove once upstream `sctk-adwaita` marks the frame
+                // dirty in `click_point_left` when leaving a hovered button.
+                let _ = frame.click_point_moved(Duration::ZERO, &event.surface.id(), -1.0, -1.0);
                 frame.click_point_left();
             },
-            PointerEventKind::Motion { time: _ } => {
-                new_cursor = frame.click_point_moved(Duration::ZERO, &event.surface.id(), x, y);
+            PointerEventKind::Motion { time } => {
+                new_cursor = frame.click_point_moved(
+                    Duration::from_millis(u64::from(time)),
+                    &event.surface.id(),
+                    x,
+                    y,
+                );
 
                 if let Some(resize_state) = self.resize_state {
                     new_cursor = Some(resize_edge_cursor(resize_state.edge));
@@ -600,6 +688,7 @@ impl FramedSurface for XWaylandSubSurface {
                             resize_state.start_geometry,
                             cur_geo,
                             resize_state.edge,
+                            resize_state.anchor,
                             resize_state.start_pointer,
                             (x, y),
                             x11_surface.min_size().map(|s| (s.w, s.h)),
@@ -612,8 +701,11 @@ impl FramedSurface for XWaylandSubSurface {
                             {
                                 let width = NonZeroU32::new(new_geo.size.w.max(1) as u32).unwrap();
                                 let height = NonZeroU32::new(new_geo.size.h.max(1) as u32).unwrap();
-                                frame.resize(width, height);
-                                frame.draw();
+                                if self.frame_size != Some((width, height)) {
+                                    frame.resize(width, height);
+                                    self.frame_size = Some((width, height));
+                                    frame.draw();
+                                }
                             }
 
                             self.move_(new_geo.loc.x, new_geo.loc.y, qh);
@@ -645,8 +737,16 @@ impl FramedSurface for XWaylandSubSurface {
                     }
                 }
             },
-            PointerEventKind::Press { button, serial, .. }
-            | PointerEventKind::Release { button, serial, .. } => {
+            PointerEventKind::Press {
+                time,
+                button,
+                serial,
+            }
+            | PointerEventKind::Release {
+                time,
+                button,
+                serial,
+            } => {
                 let kind = &event.kind;
                 let pressed = matches!(event.kind, PointerEventKind::Press { .. });
                 let click = match button {
@@ -661,11 +761,20 @@ impl FramedSurface for XWaylandSubSurface {
                     return Ok(None);
                 }
 
-                if let Some(action) = frame.on_click(Duration::ZERO, click, pressed) {
+                if let Some(action) =
+                    frame.on_click(Duration::from_millis(u64::from(time)), click, pressed)
+                {
                     debug!("button: {click:?}, kind: {kind:?}, action {action:?}");
 
-                    self.frame_action(x11_surface, pointer, serial.into(), action, event.position)
-                        .location(loc!())?;
+                    self.frame_action(
+                        x11_surface,
+                        pointer,
+                        &event.surface,
+                        serial.into(),
+                        action,
+                        event.position,
+                    )
+                    .location(loc!())?;
                 } else {
                     self.move_active = false;
                     self.resize_state = None;
