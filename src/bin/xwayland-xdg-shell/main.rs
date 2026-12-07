@@ -133,7 +133,7 @@ pub fn main() -> Result<()> {
     let systemd_env = systemd::capture_systemd_env();
     let notifier = SystemdNotifier::from_env(&systemd_env, process::id());
 
-    config.init_logging().location(loc!())?;
+    let _log_guard = config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
 
     let termination_signals = TerminationSignalSource::install().location(loc!())?;
