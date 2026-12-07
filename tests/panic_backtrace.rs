@@ -24,6 +24,7 @@ use std::process::Output;
 const CHILD_MODE_ENV: &str = "WPRS_TEST_PANIC_BACKTRACE_CHILD";
 const LOG_FILE_ENV: &str = "WPRS_TEST_PANIC_BACKTRACE_LOG_FILE";
 const PANIC_SENTINEL: &str = "wprs intentional panic backtrace test sentinel";
+const BUFFERED_INFO_SENTINEL: &str = "wprs buffered info line before panic";
 
 struct TempLogFile {
     path: PathBuf,
@@ -124,10 +125,13 @@ mod tests {
     use std::env;
     use std::fs;
     use std::hint;
+    use std::path::PathBuf;
 
     use tracing::Level;
+    use tracing::level_filters::LevelFilter;
     use wprs::utils;
 
+    use super::BUFFERED_INFO_SENTINEL;
     use super::CHILD_MODE_ENV;
     use super::LOG_FILE_ENV;
     use super::PANIC_SENTINEL;
@@ -212,7 +216,7 @@ mod tests {
         if env::var_os(CHILD_MODE_ENV).is_some() {
             let log_path = env::var_os(LOG_FILE_ENV)
                 .expect("Missing log file path in child test environment.");
-            utils::configure_tracing(Level::INFO, Some(log_path), Level::TRACE)
+            let _log_guard = utils::configure_tracing(Level::INFO, Some(log_path), Level::TRACE)
                 .expect("Failed to configure tracing in child test.");
             utils::exit_on_thread_panic();
             outer_panic_frame(hint::black_box(true));
@@ -238,5 +242,86 @@ mod tests {
         let log_contents =
             fs::read_to_string(&temp_log.path).expect("Failed to read child tracing log file.");
         assert_symbolized_backtrace(&log_contents, "log file");
+        assert!(
+            !log_contents.contains("\x1b["),
+            "Expected no ANSI escape sequences in log file:\n{log_contents}",
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn exit_on_thread_panic_flushes_buffered_info_before_exit() {
+        if env::var_os(CHILD_MODE_ENV).is_some() {
+            let log_path = env::var_os(LOG_FILE_ENV)
+                .expect("Missing log file path in child test environment.");
+            let _log_guard = utils::configure_tracing(Level::WARN, Some(log_path), Level::INFO)
+                .expect("Failed to configure tracing in child test.");
+            #[cfg(not(feature = "tracy"))]
+            assert_eq!(LevelFilter::current(), LevelFilter::INFO);
+            #[cfg(feature = "tracy")]
+            assert_eq!(LevelFilter::current(), LevelFilter::TRACE);
+            utils::exit_on_thread_panic();
+            tracing::info!("{BUFFERED_INFO_SENTINEL}");
+            outer_panic_frame(hint::black_box(true));
+            return;
+        }
+
+        let temp_log = TempLogFile::new("buffered-info");
+        let output = spawn_child(
+            "tests::exit_on_thread_panic_flushes_buffered_info_before_exit",
+            Some("1"),
+            Some(&temp_log.path),
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "Expected exit code 1, got {:?}.\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains(BUFFERED_INFO_SENTINEL),
+            "Expected stderr at WARN to filter out INFO sentinel:\n{stderr}",
+        );
+        assert_symbolized_backtrace(&stderr, "stderr");
+
+        let log_contents =
+            fs::read_to_string(&temp_log.path).expect("Failed to read child tracing log file.");
+        assert!(
+            log_contents.contains(BUFFERED_INFO_SENTINEL),
+            "Expected buffered INFO line to be flushed to log file before process::exit(1):\n{log_contents}",
+        );
+        assert_symbolized_backtrace(&log_contents, "log file");
+        assert!(
+            !log_contents.contains("\x1b["),
+            "Expected no ANSI escape sequences in log file:\n{log_contents}",
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn configure_tracing_without_log_file_caps_global_max_level_to_stderr() {
+        if env::var_os(CHILD_MODE_ENV).is_some() {
+            let _log_guard = utils::configure_tracing(Level::INFO, None::<PathBuf>, Level::TRACE)
+                .expect("Failed to configure tracing in child test.");
+            #[cfg(not(feature = "tracy"))]
+            assert_eq!(LevelFilter::current(), LevelFilter::INFO);
+            #[cfg(feature = "tracy")]
+            assert_eq!(LevelFilter::current(), LevelFilter::TRACE);
+            return;
+        }
+
+        let output = spawn_child(
+            "tests::configure_tracing_without_log_file_caps_global_max_level_to_stderr",
+            None,
+            None,
+        );
+        assert!(
+            output.status.success(),
+            "Expected child process to succeed, got {:?}.\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 }
