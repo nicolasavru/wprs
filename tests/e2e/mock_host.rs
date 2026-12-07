@@ -1334,7 +1334,12 @@ impl CompositorHandler for MockHostState {
         if self.ksi_inhibitors.remove(&surface.id()).is_some() {
             self.ksi_destroyed_after_surface += 1;
         }
-        self.surfaces.remove(&surface.id());
+        if let Some(record) = self.surfaces.remove(&surface.id())
+            && let Some(prev) = record.active_buffer
+            && prev.is_alive()
+        {
+            prev.release();
+        }
         self.requested_decoration_modes.remove(&surface.id());
         self.pending_toplevel_icons.remove(&surface.id());
     }

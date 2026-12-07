@@ -338,6 +338,7 @@ fn test_client_session_remove_surface_and_pruning() {
         CompressionMode::Lossless,
         4,
         60,
+        None,
     );
     let s1 = WlSurfaceId(10);
     let s2 = WlSurfaceId(20);
@@ -431,6 +432,7 @@ fn test_client_session_is_surface_paused_combines_session_locked_and_surface_pau
         CompressionMode::Lossless,
         4,
         60,
+        None,
     );
     let s_visible = WlSurfaceId(1);
     let s_suspended = WlSurfaceId(2);
@@ -541,6 +543,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
         CompressionMode::Lossless,
         4,
         60,
+        None,
     );
     session.set_synced_buffer(
         s_noise,

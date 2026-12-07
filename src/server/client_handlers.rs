@@ -410,6 +410,10 @@ impl WprsServerState {
                         EncodeBufferOutcome::Sent { metadata, .. } => {
                             surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
                         },
+                        EncodeBufferOutcome::SentLocalShm { local_ref, .. } => {
+                            surface_state_to_send.buffer =
+                                Some(BufferAssignment::LocalShm(local_ref));
+                        },
                         EncodeBufferOutcome::Unchanged => {
                             surface_state_to_send.buffer = None;
                         },
@@ -426,6 +430,9 @@ impl WprsServerState {
                     );
                     surface_state_to_send.buffer = None;
                 },
+            },
+            Some(BufferAssignment::LocalShm(_)) => {
+                unreachable!("tracked.state.buffer on wprsd never stores LocalShm")
             },
             Some(BufferAssignment::SinglePixel(_)) => {
                 if self.session_ref().is_surface_paused(surface) {
@@ -495,6 +502,7 @@ impl WprsServerState {
             .is_some_and(|e| e.surface_id == surface_id && !e.discard_shadow);
         if let Some(session) = self.active_session()
             && !session.has_synced_buffer(surface_id)
+            && !session.has_synced_local_shm(surface_id)
             && !encoding_live
             && !session.frame_backpressure.is_deferred(surface_id)
         {
@@ -582,6 +590,10 @@ impl WprsServerState {
                                 buffer_to_send = Some(BufferAssignment::New(metadata));
                                 damage_to_send = damage;
                             },
+                            EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
+                                buffer_to_send = Some(BufferAssignment::LocalShm(local_ref));
+                                damage_to_send = damage;
+                            },
                             EncodeBufferOutcome::Unchanged => {},
                             EncodeBufferOutcome::Failed(err) => {
                                 warn!(
@@ -593,6 +605,9 @@ impl WprsServerState {
                     } else {
                         tracked.state.buffer = None;
                     }
+                },
+                Some(BufferAssignment::LocalShm(_)) => {
+                    unreachable!("tracked.state.buffer on wprsd never stores LocalShm")
                 },
                 Some(BufferAssignment::SinglePixel(spb)) => {
                     buffer_to_send = Some(BufferAssignment::SinglePixel(spb));
@@ -2425,6 +2440,7 @@ impl WprsServerState {
         }
         self.refresh_target_framerate();
         self.compression_mode = CompressionMode::Lossless;
+        let local_shm_active = attach_info.local_fd_channel.is_some();
         self.session = Some(ClientSession::new(
             conn_id,
             BootTime::now(),
@@ -2432,6 +2448,7 @@ impl WprsServerState {
             self.compression_mode,
             self.worker_count,
             self.resolve_base_framerate_hz(),
+            attach_info.local_fd_channel,
         ));
         self.notify_systemd_status(systemd::STATUS_ATTACHED);
         if let Some(in_flight) = &mut self.encode_in_flight {
@@ -2482,6 +2499,7 @@ impl WprsServerState {
                 remote_host_id: self.remote_host_id,
                 tile_cache_session_id: self.tile_cache_session_id,
                 tile_cache_resumed,
+                local_shm: local_shm_active,
             })));
 
         let toplevel_surfaces: Vec<WlSurface> = self
@@ -3045,6 +3063,14 @@ impl WprsServerState {
         Ok(())
     }
 
+    #[instrument(skip(self), level = "debug")]
+    fn handle_local_shm_slot_released(&mut self, pool_id: u32, slot_id: u32) -> Result<()> {
+        if let Some(pool) = self.session_mut().local_shm.as_mut() {
+            pool.on_slot_released(pool_id, slot_id);
+        }
+        Ok(())
+    }
+
     #[instrument(skip_all, level = "debug")]
     fn handle_pointer_constraint(&mut self, event: PointerConstraintEvent) -> Result<()> {
         self.handle_pointer_constraint_event(event);
@@ -3146,6 +3172,9 @@ impl WprsServerState {
             },
             RecvType::Object(Event::ActivationTokenDone { request_id, token }) => {
                 self.handle_activation_token_done(request_id, token)
+            },
+            RecvType::Object(Event::LocalShmSlotReleased { pool_id, slot_id }) => {
+                self.handle_local_shm_slot_released(pool_id, slot_id)
             },
             RecvType::RawBuffer(_) | RecvType::VideoFrame(_) => unreachable!(),
         }

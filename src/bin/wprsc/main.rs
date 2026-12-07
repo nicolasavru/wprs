@@ -225,6 +225,7 @@ fn main() -> Result<()> {
         force: config.force,
         tile_cache_l2: tile_cache_l2.clamped(),
         cache_resume: TileCacheResumeToken::NONE,
+        ..ClientConnectOptions::default()
     };
     let (serializer, initial_retry_reason) =
         match Serializer::new_client_with_options(&config.socket, connect_options) {

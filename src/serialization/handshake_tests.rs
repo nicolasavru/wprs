@@ -49,39 +49,48 @@ fn test_client_and_server_handshake_roundtrip_and_trailing_bytes() {
         last_applied_seq: 42,
     };
     for force in [false, true] {
-        for (token, cfg) in [
-            (TileCacheResumeToken::NONE, TileCacheConfig::DISABLED),
-            (resume, TileCacheConfig::DEFAULT),
-            (resume, TileCacheConfig::from_l2_bytes(64 * 1024 * 1024)),
-        ] {
-            let client_hs = ClientHandshake::new(force, "deadbeef01234567", token, cfg);
-            let mut wire = Vec::new();
-            client_hs.write_to(&mut wire).unwrap();
-            assert_eq!(
-                wire.len(),
-                HANDSHAKE_HEADER_LEN + "deadbeef01234567".len() + CLIENT_HANDSHAKE_TRAILER_LEN,
-            );
-            // Append trailing post-handshake payload to ensure exact unbuffered read.
-            wire.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        for local_shm in [false, true] {
+            for (token, cfg) in [
+                (TileCacheResumeToken::NONE, TileCacheConfig::DISABLED),
+                (resume, TileCacheConfig::DEFAULT),
+                (resume, TileCacheConfig::from_l2_bytes(64 * 1024 * 1024)),
+            ] {
+                let client_hs =
+                    ClientHandshake::new(force, local_shm, "deadbeef01234567", token, cfg);
+                let mut wire = Vec::new();
+                client_hs.write_to(&mut wire).unwrap();
+                assert_eq!(
+                    wire.len(),
+                    HANDSHAKE_HEADER_LEN + "deadbeef01234567".len() + CLIENT_HANDSHAKE_TRAILER_LEN,
+                );
+                // Append trailing post-handshake payload to ensure exact unbuffered read.
+                wire.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
 
-            let mut cursor = Cursor::new(&wire);
-            let decoded = ClientHandshake::read_from(&mut cursor).unwrap();
-            assert_eq!(decoded, client_hs);
-            assert_eq!(&wire[cursor.position() as usize..], &[0xAA, 0xBB, 0xCC]);
+                let mut cursor = Cursor::new(&wire);
+                let decoded = ClientHandshake::read_from(&mut cursor).unwrap();
+                assert_eq!(decoded, client_hs);
+                assert_eq!(&wire[cursor.position() as usize..], &[0xAA, 0xBB, 0xCC]);
+            }
         }
     }
 
-    for status in [
-        HandshakeStatus::Accepted,
-        HandshakeStatus::AlreadyConnected,
-        HandshakeStatus::VersionMismatch,
+    for (status, local_shm_probe) in [
+        (HandshakeStatus::Accepted, false),
+        (HandshakeStatus::Accepted, true),
+        (HandshakeStatus::AlreadyConnected, false),
+        (HandshakeStatus::VersionMismatch, false),
     ] {
         let server_hs = ServerHandshake {
             status,
             server_version: "cafebabe89abcdef".to_string(),
+            local_shm_probe,
         };
         let mut wire = Vec::new();
         server_hs.write_to(&mut wire).unwrap();
+        assert_eq!(
+            wire.len(),
+            HANDSHAKE_HEADER_LEN + "cafebabe89abcdef".len() + SERVER_HANDSHAKE_TRAILER_LEN,
+        );
         wire.push(0x42);
 
         let mut cursor = Cursor::new(&wire);
@@ -99,13 +108,14 @@ fn test_handshake_validation_rejects_malformed_inputs() {
     // Write bounds: empty/oversized version or malformed TileCacheConfig fails loudly.
     let mut wire = Vec::new();
     assert!(
-        ClientHandshake::new(true, "", no_resume, disabled)
+        ClientHandshake::new(true, false, "", no_resume, disabled)
             .write_to(&mut wire)
             .is_err()
     );
     assert!(
         ClientHandshake::new(
             true,
+            false,
             "a".repeat(MAX_HANDSHAKE_VERSION_BYTES + 1),
             no_resume,
             disabled,
@@ -116,6 +126,7 @@ fn test_handshake_validation_rejects_malformed_inputs() {
     assert!(
         ClientHandshake::new(
             true,
+            false,
             "v2",
             no_resume,
             TileCacheConfig {
@@ -131,7 +142,7 @@ fn test_handshake_validation_rejects_malformed_inputs() {
     // Valid max-length version succeeds.
     let max_ver = "f".repeat(MAX_HANDSHAKE_VERSION_BYTES);
     let mut max_wire = Vec::new();
-    let max_hs = ClientHandshake::new(true, max_ver, no_resume, TileCacheConfig::DEFAULT);
+    let max_hs = ClientHandshake::new(true, true, max_ver, no_resume, TileCacheConfig::DEFAULT);
     max_hs.write_to(&mut max_wire).unwrap();
     assert_eq!(
         ClientHandshake::read_from(&mut max_wire.as_slice()).unwrap(),
@@ -152,7 +163,7 @@ fn test_handshake_validation_rejects_malformed_inputs() {
     // Unsupported protocol version (both older v1 and future v3).
     for bad_ver in [1u8, HANDSHAKE_PROTOCOL_VERSION + 1] {
         let mut bad_proto = Vec::new();
-        ClientHandshake::new(true, "v2", no_resume, disabled)
+        ClientHandshake::new(true, false, "v2", no_resume, disabled)
             .write_to(&mut bad_proto)
             .unwrap();
         bad_proto[4] = bad_ver;
@@ -161,10 +172,10 @@ fn test_handshake_validation_rejects_malformed_inputs() {
 
     // Unknown client flags bits.
     let mut bad_flags = Vec::new();
-    ClientHandshake::new(true, "v2", no_resume, disabled)
+    ClientHandshake::new(true, false, "v2", no_resume, disabled)
         .write_to(&mut bad_flags)
         .unwrap();
-    bad_flags[5] = 0x02;
+    bad_flags[5] = 0x04;
     assert!(ClientHandshake::read_from(&mut bad_flags.as_slice()).is_err());
 
     // Zero or oversized version length on wire.
@@ -184,7 +195,7 @@ fn test_handshake_validation_rejects_malformed_inputs() {
 
     // Truncated trailer or version bytes.
     let mut trunc = Vec::new();
-    ClientHandshake::new(false, "abcdef", no_resume, disabled)
+    ClientHandshake::new(false, false, "abcdef", no_resume, disabled)
         .write_to(&mut trunc)
         .unwrap();
     trunc.pop();
@@ -196,7 +207,7 @@ fn test_handshake_validation_rejects_malformed_inputs() {
 
     // Malformed TileCacheConfig inside trailer on wire (budget=0 with max_slots=1).
     let mut bad_cfg_wire = Vec::new();
-    ClientHandshake::new(true, "v2", no_resume, disabled)
+    ClientHandshake::new(true, false, "v2", no_resume, disabled)
         .write_to(&mut bad_cfg_wire)
         .unwrap();
     let tail_start = bad_cfg_wire.len() - TILE_CACHE_CONFIG_WIRE_LEN;
@@ -232,8 +243,28 @@ fn test_handshake_validation_rejects_malformed_inputs() {
         2,
         b'v',
         b'2',
+        0,
     ];
     assert!(ServerHandshake::read_from(&mut bad_status.as_slice()).is_err());
+
+    // Missing server_flags trailer, unknown server_flags bit, and probe flag on rejection.
+    let mut srv_wire = Vec::new();
+    ServerHandshake::accepted("v2")
+        .write_to(&mut srv_wire)
+        .unwrap();
+    let mut srv_trunc = srv_wire.clone();
+    srv_trunc.pop();
+    assert!(ServerHandshake::read_from(&mut srv_trunc.as_slice()).is_err());
+    let mut srv_bad_flag = srv_wire;
+    *srv_bad_flag.last_mut().unwrap() = 0x02;
+    assert!(ServerHandshake::read_from(&mut srv_bad_flag.as_slice()).is_err());
+
+    let mut srv_probe_on_reject = Vec::new();
+    ServerHandshake::already_connected("v2")
+        .write_to(&mut srv_probe_on_reject)
+        .unwrap();
+    *srv_probe_on_reject.last_mut().unwrap() = HANDSHAKE_SERVER_FLAG_LOCAL_SHM_PROBE;
+    assert!(ServerHandshake::read_from(&mut srv_probe_on_reject.as_slice()).is_err());
 }
 
 #[test]
@@ -418,16 +449,16 @@ fn test_disconnect_reason_should_reconnect_and_display() {
         assert!(!reason.to_string().is_empty());
     }
 
-    assert!(ServerOptions::default().allow_force_disconnect);
+    let default_server = ServerOptions::default();
+    assert!(default_server.allow_force_disconnect);
+    assert_eq!(default_server.allow_local_shm, cfg!(target_os = "linux"));
     let default_client = ClientConnectOptions::default();
     assert!(default_client.force);
     assert_eq!(default_client.tile_cache_l2, TileCacheConfig::DISABLED);
     assert_eq!(default_client.cache_resume, TileCacheResumeToken::NONE);
-    assert_eq!(
-        ClientAttachInfo::default(),
-        ClientAttachInfo {
-            cache_resume: TileCacheResumeToken::NONE,
-            tile_cache_l2: TileCacheConfig::DISABLED,
-        },
-    );
+    assert_eq!(default_client.allow_local_shm, cfg!(target_os = "linux"));
+    let default_attach = ClientAttachInfo::default();
+    assert_eq!(default_attach.cache_resume, TileCacheResumeToken::NONE);
+    assert_eq!(default_attach.tile_cache_l2, TileCacheConfig::DISABLED);
+    assert!(default_attach.local_fd_channel.is_none());
 }

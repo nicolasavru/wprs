@@ -216,10 +216,41 @@ impl WprsClientState {
         }
 
         let buffer_assignment = surface_state.buffer.take();
+        let local_shm_ref = match buffer_assignment {
+            Some(BufferAssignment::LocalShm(buf_ref)) => Some(buf_ref),
+            _ => None,
+        };
         let had_new_buffer = buffer_assignment
             .as_ref()
-            .is_some_and(BufferAssignment::is_new);
+            .is_some_and(BufferAssignment::is_pixel_buffer);
         let buffer_removed = matches!(buffer_assignment, Some(BufferAssignment::Removed));
+
+        let local_shm_buffer = if let Some(buf_ref) = local_shm_ref {
+            match self.local_shm.create_buffer(
+                buf_ref,
+                &self.globals.shm_state,
+                self.serializer.writer(),
+            ) {
+                Ok(buf) => Some(buf),
+                Err(err) => {
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Event::LocalShmSlotReleased {
+                            pool_id: buf_ref.pool_id,
+                            slot_id: buf_ref.slot_id,
+                        }));
+                    self.request_buffer_resync(client_id, surface_id);
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Event::FrameAck {
+                            seq: buf_ref.frame_seq,
+                        }));
+                    return Err(err).location(loc!());
+                },
+            }
+        } else {
+            None
+        };
 
         let frame_callback_completed = {
             let client = self.remote_display.client(&client_id);
@@ -241,6 +272,7 @@ impl WprsClientState {
                     pause_transition = remote_surface
                         .apply_buffer(
                             buffer_assignment,
+                            local_shm_buffer,
                             self.globals.single_pixel_buffer_manager(),
                             &self.qh,
                             &self.decode_pipeline,
@@ -251,9 +283,23 @@ impl WprsClientState {
                 Ok(remote_surface) => remote_surface,
                 Err(err) => {
                     self.request_buffer_resync(client_id, surface_id);
+                    if let Some(buf_ref) = local_shm_ref {
+                        self.serializer
+                            .writer()
+                            .send(SendType::Object(Event::FrameAck {
+                                seq: buf_ref.frame_seq,
+                            }));
+                    }
                     return Err(err).location(loc!());
                 },
             };
+            if let Some(buf_ref) = local_shm_ref {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::FrameAck {
+                        seq: buf_ref.frame_seq,
+                    }));
+            }
             if let Some(paused) = pause_transition {
                 self.serializer
                     .writer()

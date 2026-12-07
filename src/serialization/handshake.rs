@@ -19,6 +19,7 @@ use std::error::Error;
 use std::fmt;
 use std::io::Read;
 use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::str;
 use std::time::Duration;
 
@@ -31,8 +32,12 @@ use crate::serialization::framing::TileCacheConfig;
 pub(crate) const HANDSHAKE_MAGIC: [u8; 4] = *b"WPRS";
 pub(crate) const HANDSHAKE_PROTOCOL_VERSION: u8 = 2;
 pub(crate) const HANDSHAKE_FLAG_FORCE: u8 = 0x01;
-pub(crate) const HANDSHAKE_FLAGS_VALID: u8 = HANDSHAKE_FLAG_FORCE;
+pub(crate) const HANDSHAKE_FLAG_LOCAL_SHM: u8 = 0x02;
+pub(crate) const HANDSHAKE_FLAGS_VALID: u8 = HANDSHAKE_FLAG_FORCE | HANDSHAKE_FLAG_LOCAL_SHM;
+pub(crate) const HANDSHAKE_SERVER_FLAG_LOCAL_SHM_PROBE: u8 = 0x01;
+pub(crate) const HANDSHAKE_SERVER_FLAGS_VALID: u8 = HANDSHAKE_SERVER_FLAG_LOCAL_SHM_PROBE;
 const HANDSHAKE_HEADER_LEN: usize = 8;
+const SERVER_HANDSHAKE_TRAILER_LEN: usize = 1;
 
 /// Wire size of [`TileCacheResumeToken`]: 16-byte session ID + 8-byte
 /// big-endian `last_applied_seq`.
@@ -66,12 +71,16 @@ pub struct ServerOptions {
     /// Whether an incoming valid `wprsc` requesting displacement may disconnect
     /// an already-attached client (default: `true`).
     pub allow_force_disconnect: bool,
+    /// Whether to probe for same-kernel `SCM_RIGHTS` `wl_shm` passthrough
+    /// during handshake (default: `true` on Linux, `false` elsewhere).
+    pub allow_local_shm: bool,
 }
 
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
             allow_force_disconnect: true,
+            allow_local_shm: cfg!(target_os = "linux"),
         }
     }
 }
@@ -124,12 +133,16 @@ impl TileCacheResumeToken {
 
 /// Validated client attachment parameters extracted from the wire handshake
 /// and delivered to `wprsd` via [`crate::serialization::RecvType::Connected`].
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct ClientAttachInfo {
     /// 24-byte reconnect tile-cache resume token from the previous session.
     pub cache_resume: TileCacheResumeToken,
     /// Client's negotiated L2 RAM tile-cache budget.
     pub tile_cache_l2: TileCacheConfig,
+    /// Dedicated non-blocking `SOCK_SEQPACKET` descriptor side-channel for
+    /// same-kernel `SCM_RIGHTS` transfers, present only when the handshake
+    /// probe succeeded.
+    pub local_fd_channel: Option<OwnedFd>,
 }
 
 impl Default for ClientAttachInfo {
@@ -137,6 +150,7 @@ impl Default for ClientAttachInfo {
         Self {
             cache_resume: TileCacheResumeToken::NONE,
             tile_cache_l2: TileCacheConfig::DISABLED,
+            local_fd_channel: None,
         }
     }
 }
@@ -153,6 +167,9 @@ pub struct ClientConnectOptions {
     pub tile_cache_l2: TileCacheConfig,
     /// Optional 24-byte reconnect resume token from the previous session.
     pub cache_resume: TileCacheResumeToken,
+    /// Whether to request same-kernel `SCM_RIGHTS` `wl_shm` passthrough during
+    /// handshake (default: `true` on Linux, `false` elsewhere).
+    pub allow_local_shm: bool,
 }
 
 impl Default for ClientConnectOptions {
@@ -161,6 +178,7 @@ impl Default for ClientConnectOptions {
             force: true,
             tile_cache_l2: TileCacheConfig::DISABLED,
             cache_resume: TileCacheResumeToken::NONE,
+            allow_local_shm: cfg!(target_os = "linux"),
         }
     }
 }
@@ -245,6 +263,7 @@ pub(crate) enum HandshakeStatus {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct ClientHandshake {
     pub(crate) force: bool,
+    pub(crate) local_shm: bool,
     pub(crate) version: String,
     pub(crate) cache_resume: TileCacheResumeToken,
     pub(crate) tile_cache_l2: TileCacheConfig,
@@ -254,6 +273,7 @@ pub(crate) struct ClientHandshake {
 pub(crate) struct ServerHandshake {
     pub(crate) status: HandshakeStatus,
     pub(crate) server_version: String,
+    pub(crate) local_shm_probe: bool,
 }
 
 fn write_handshake_frame_with_trailer<W: Write>(
@@ -287,10 +307,6 @@ fn write_handshake_frame_with_trailer<W: Write>(
     stream.write_all(&buf[..total_len]).location(loc!())
 }
 
-fn write_handshake_frame<W: Write>(byte5: u8, version: &str, stream: &mut W) -> Result<()> {
-    write_handshake_frame_with_trailer(byte5, version, &[], stream)
-}
-
 fn read_handshake_frame<R: Read>(stream: &mut R) -> Result<(u8, String)> {
     let mut hdr = [0u8; HANDSHAKE_HEADER_LEN];
     stream.read_exact(&mut hdr).location(loc!())?;
@@ -322,12 +338,14 @@ fn read_handshake_frame<R: Read>(stream: &mut R) -> Result<(u8, String)> {
 impl ClientHandshake {
     pub(crate) fn new(
         force: bool,
+        local_shm: bool,
         version: impl Into<String>,
         cache_resume: TileCacheResumeToken,
         tile_cache_l2: TileCacheConfig,
     ) -> Self {
         Self {
             force,
+            local_shm,
             version: version.into(),
             cache_resume,
             tile_cache_l2,
@@ -336,7 +354,13 @@ impl ClientHandshake {
 
     pub(crate) fn write_to<W: Write>(&self, stream: &mut W) -> Result<()> {
         self.tile_cache_l2.validate().location(loc!())?;
-        let flags = if self.force { HANDSHAKE_FLAG_FORCE } else { 0 };
+        let mut flags = 0u8;
+        if self.force {
+            flags |= HANDSHAKE_FLAG_FORCE;
+        }
+        if self.local_shm {
+            flags |= HANDSHAKE_FLAG_LOCAL_SHM;
+        }
         let mut trailer = [0u8; CLIENT_HANDSHAKE_TRAILER_LEN];
         trailer[0..TILE_CACHE_RESUME_TOKEN_LEN].copy_from_slice(&self.cache_resume.to_bytes());
         trailer[TILE_CACHE_RESUME_TOKEN_LEN..TILE_CACHE_RESUME_TOKEN_LEN + 4]
@@ -371,6 +395,7 @@ impl ClientHandshake {
         tile_cache_l2.validate().location(loc!())?;
         Ok(Self {
             force: (flags & HANDSHAKE_FLAG_FORCE) != 0,
+            local_shm: (flags & HANDSHAKE_FLAG_LOCAL_SHM) != 0,
             version,
             cache_resume,
             tile_cache_l2,
@@ -379,10 +404,19 @@ impl ClientHandshake {
 }
 
 impl ServerHandshake {
+    #[cfg(test)]
     pub(crate) fn accepted(server_version: impl Into<String>) -> Self {
+        Self::accepted_with_local_shm_probe(server_version, false)
+    }
+
+    pub(crate) fn accepted_with_local_shm_probe(
+        server_version: impl Into<String>,
+        local_shm_probe: bool,
+    ) -> Self {
         Self {
             status: HandshakeStatus::Accepted,
             server_version: server_version.into(),
+            local_shm_probe,
         }
     }
 
@@ -390,6 +424,7 @@ impl ServerHandshake {
         Self {
             status: HandshakeStatus::AlreadyConnected,
             server_version: server_version.into(),
+            local_shm_probe: false,
         }
     }
 
@@ -397,11 +432,22 @@ impl ServerHandshake {
         Self {
             status: HandshakeStatus::VersionMismatch,
             server_version: server_version.into(),
+            local_shm_probe: false,
         }
     }
 
     pub(crate) fn write_to<W: Write>(&self, stream: &mut W) -> Result<()> {
-        write_handshake_frame(self.status.into(), &self.server_version, stream)
+        let server_flags = if self.local_shm_probe {
+            HANDSHAKE_SERVER_FLAG_LOCAL_SHM_PROBE
+        } else {
+            0
+        };
+        write_handshake_frame_with_trailer(
+            self.status.into(),
+            &self.server_version,
+            &[server_flags],
+            stream,
+        )
     }
 
     pub(crate) fn read_from<R: Read>(stream: &mut R) -> Result<Self> {
@@ -409,9 +455,20 @@ impl ServerHandshake {
         let status = HandshakeStatus::try_from(status_byte).with_context(loc!(), || {
             format!("Invalid server handshake status tag: {status_byte}.")
         })?;
+        let mut trailer = [0u8; SERVER_HANDSHAKE_TRAILER_LEN];
+        stream.read_exact(&mut trailer).location(loc!())?;
+        let server_flags = trailer[0];
+        if (server_flags & !HANDSHAKE_SERVER_FLAGS_VALID) != 0 {
+            bail!("Invalid server handshake flags: 0x{server_flags:02x}.");
+        }
+        let local_shm_probe = (server_flags & HANDSHAKE_SERVER_FLAG_LOCAL_SHM_PROBE) != 0;
+        if local_shm_probe && status != HandshakeStatus::Accepted {
+            bail!("Server handshake set local SHM probe flag on non-Accepted status {status:?}.");
+        }
         Ok(Self {
             status,
             server_version,
+            local_shm_probe,
         })
     }
 }

@@ -402,6 +402,12 @@ impl WprsClientState {
         Ok(())
     }
 
+    #[instrument(skip(self), level = "debug")]
+    fn handle_local_shm_pool_resize(&mut self, pool_id: u32, new_size: u32) -> Result<()> {
+        self.local_shm
+            .handle_pool_resize(pool_id, new_size, &self.globals.shm_state)
+    }
+
     fn is_immediate_request(request: &RecvType<Request>) -> bool {
         matches!(
             request,
@@ -477,6 +483,9 @@ impl WprsClientState {
                 Ok(())
             },
             RecvType::Object(Request::InitialSyncComplete) => self.handle_initial_sync_complete(),
+            RecvType::Object(Request::LocalShmPoolResize { pool_id, new_size }) => {
+                self.handle_local_shm_pool_resize(pool_id, new_size)
+            },
             RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
             RecvType::RawBuffer(buffer) => self.dispatch_raw_buffer(buffer),
             RecvType::VideoFrame(frame) => self.dispatch_video_frame(frame),

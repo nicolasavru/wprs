@@ -360,6 +360,7 @@ pub fn main() -> Result<()> {
 
     let server_options = ServerOptions {
         allow_force_disconnect: config.allow_force_disconnect,
+        ..ServerOptions::default()
     };
     let mut serializer = match activation.transport_listener {
         Some(transport) => {

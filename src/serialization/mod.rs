@@ -23,6 +23,7 @@ use std::io::Write;
 use std::mem;
 use std::net::Shutdown;
 use std::os::fd::AsFd;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -72,6 +73,7 @@ use smithay::reexports::wayland_server::Client;
 use sysctl::Ctl;
 use sysctl::Sysctl;
 
+use crate::local_shm;
 use crate::prelude::*;
 use crate::server::smithay_handlers::ClientState;
 use crate::utils;
@@ -151,6 +153,9 @@ pub struct Capabilities {
     pub remote_host_id: [u8; 16],
     pub tile_cache_session_id: [u8; 16],
     pub tile_cache_resumed: bool,
+    /// Whether same-kernel `SCM_RIGHTS` `wl_shm` passthrough is active for this
+    /// session.
+    pub local_shm: bool,
 }
 
 // TODO: https://github.com/rust-lang/rfcs/pull/2593 - simplify all the enums.
@@ -186,6 +191,13 @@ pub enum Request {
     /// Non-coalescing FIFO boundary emitted by `wprsd` once every surface tree
     /// from the initial post-connect sync has committed on the wire.
     InitialSyncComplete,
+    /// Notification that a same-kernel shared `memfd` pool grew via
+    /// `ftruncate(2)` and `wprsc` must call `wl_shm_pool.resize(new_size)`
+    /// before creating buffers referencing offsets in the grown region.
+    LocalShmPoolResize {
+        pool_id: u32,
+        new_size: u32,
+    },
     HeartbeatAck {
         seq: u64,
     },
@@ -222,6 +234,13 @@ pub enum Event {
     ActivationTokenDone {
         request_id: u64,
         token: Option<String>,
+    },
+    /// Notification that the host compositor released and `wprsc` destroyed
+    /// the `wl_buffer` backing `(pool_id, slot_id)`, allowing `wprsd` to reuse
+    /// or recycle the slot safely.
+    LocalShmSlotReleased {
+        pool_id: u32,
+        slot_id: u32,
     },
 }
 
@@ -318,7 +337,8 @@ impl Serializable for Request {
             | Self::Capabilities(_)
             | Self::RemoveAppSessionKeys(_)
             | Self::ActiveAppSessionKeys(_)
-            | Self::InitialSyncComplete => OutboundPriority::Normal,
+            | Self::InitialSyncComplete
+            | Self::LocalShmPoolResize { .. } => OutboundPriority::Normal,
         }
     }
 }
@@ -372,7 +392,8 @@ impl Serializable for Event {
             | Self::Heartbeat { .. }
             | Self::SessionLocked(_)
             | Self::ToplevelIconSizes(_)
-            | Self::ActivationTokenDone { .. } => OutboundPriority::Normal,
+            | Self::ActivationTokenDone { .. }
+            | Self::LocalShmSlotReleased { .. } => OutboundPriority::Normal,
         }
     }
 
@@ -441,6 +462,7 @@ pub(crate) fn serialization_version() -> &'static str {
 pub(crate) fn test_client_handshake(stream: &mut UnixStream, force: bool) -> Result<()> {
     ClientHandshake::new(
         force,
+        false,
         serialization_version(),
         TileCacheResumeToken::NONE,
         TileCacheConfig::DISABLED,
@@ -1082,6 +1104,17 @@ where
     ST: Serializable,
     ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>;
+
+impl<ST> fmt::Debug for SerializerWriter<ST>
+where
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SerializerWriter").finish_non_exhaustive()
+    }
+}
 
 impl<ST> SerializerWriter<ST>
 where
@@ -2045,9 +2078,17 @@ fn server_coordinator_loop<ST, RT>(
                             }
                         }
                         _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
-                        if let Err(err) = ServerHandshake::accepted(server_version.as_ref())
-                            .write_to(&mut stream)
-                            .and_then(|()| stream.flush().location(loc!()))
+                        let prepared_probe = if options.allow_local_shm && handshake.local_shm {
+                            local_shm::prepare_server_local_shm_probe()
+                        } else {
+                            None
+                        };
+                        if let Err(err) = ServerHandshake::accepted_with_local_shm_probe(
+                            server_version.as_ref(),
+                            prepared_probe.is_some(),
+                        )
+                        .write_to(&mut stream)
+                        .and_then(|()| stream.flush().location(loc!()))
                         {
                             warn!(
                                 "Failed to send handshake acceptance to incoming client: {err:#}"
@@ -2055,6 +2096,22 @@ fn server_coordinator_loop<ST, RT>(
                             _ = stream.shutdown(Shutdown::Both);
                             continue;
                         }
+                        let local_fd_channel = if let Some(probe) = prepared_probe {
+                            match local_shm::run_server_local_shm_probe(
+                                &mut stream,
+                                probe,
+                                SERVER_HANDSHAKE_READ_TIMEOUT,
+                            ) {
+                                Ok(chan) => chan,
+                                Err(err) => {
+                                    warn!("Local SHM probe failed during client attach: {err:#}");
+                                    _ = stream.shutdown(Shutdown::Both);
+                                    continue;
+                                },
+                            }
+                        } else {
+                            None
+                        };
                         if let Err(err) = stream
                             .set_read_timeout(None)
                             .and_then(|()| stream.set_write_timeout(None))
@@ -2078,6 +2135,7 @@ fn server_coordinator_loop<ST, RT>(
                         let attach_info = ClientAttachInfo {
                             cache_resume: handshake.cache_resume,
                             tile_cache_l2: handshake.tile_cache_l2,
+                            local_fd_channel,
                         };
                         info!(conn_id, "wprs client connected");
                         if read_channel_tx
@@ -2224,6 +2282,7 @@ where
     read_handle: Option<Channel<(u64, RecvType<RT>)>>,
     slot: Arc<ConnectionSlot<SendType<ST>>>,
     server_shutdown: Option<ServerShutdown>,
+    local_fd_channel: Option<OwnedFd>,
 }
 
 impl<ST, RT> Drop for Serializer<ST, RT>
@@ -2340,6 +2399,7 @@ where
                 accept_thread: Some(accept_thread),
                 coordinator_thread: Some(coordinator_thread),
             }),
+            local_fd_channel: None,
         })
     }
 
@@ -2350,6 +2410,7 @@ where
             read_handle: None,
             slot: ConnectionSlot::new_disconnected(),
             server_shutdown: None,
+            local_fd_channel: None,
         }
     }
 
@@ -2358,7 +2419,7 @@ where
             .map_err(anyhow::Error::new)
     }
 
-    #[instrument(skip(sock_path), fields(force = options.force), level = "debug")]
+    #[instrument(skip(sock_path), fields(force = options.force, allow_local_shm = options.allow_local_shm), level = "debug")]
     pub fn new_client_with_options<P: AsRef<Path>>(
         sock_path: P,
         options: ClientConnectOptions,
@@ -2380,8 +2441,10 @@ where
             })?;
 
         let client_version = serialization_version();
+        let request_local_shm = cfg!(target_os = "linux") && options.allow_local_shm;
         ClientHandshake::new(
             options.force,
+            request_local_shm,
             client_version,
             options.cache_resume,
             options.tile_cache_l2.clamped(),
@@ -2412,6 +2475,21 @@ where
             },
         }
 
+        let local_fd_channel = if reply.local_shm_probe {
+            if !request_local_shm {
+                return Err(DisconnectReason::TransportError(
+                    "Server initiated local SHM probe without client request.".to_string(),
+                ));
+            }
+            local_shm::run_client_local_shm_probe(&mut stream).map_err(|err| {
+                DisconnectReason::TransportError(format!(
+                    "Local SHM probe failed during client handshake: {err:#}"
+                ))
+            })?
+        } else {
+            None
+        };
+
         stream
             .set_read_timeout(None)
             .and_then(|()| stream.set_write_timeout(None))
@@ -2441,7 +2519,14 @@ where
             read_handle: Some(reader_rx),
             slot,
             server_shutdown: None,
+            local_fd_channel,
         })
+    }
+
+    /// Takes the dedicated non-blocking `SOCK_SEQPACKET` descriptor side-channel
+    /// established by the same-kernel `SCM_RIGHTS` handshake probe, if any.
+    pub fn take_local_fd_channel(&mut self) -> Option<OwnedFd> {
+        self.local_fd_channel.take()
     }
 
     // TODO: https://github.com/rust-lang/rfcs/issues/1215 - Ideally this would
@@ -2497,6 +2582,7 @@ where
             read_handle: None,
             slot: ConnectionSlot::new_server(),
             server_shutdown: None,
+            local_fd_channel: None,
         }
     }
 
@@ -2507,6 +2593,7 @@ where
                 read_handle: None,
                 slot: ConnectionSlot::new_client(tx, None),
                 server_shutdown: None,
+                local_fd_channel: None,
             },
             rx,
         )

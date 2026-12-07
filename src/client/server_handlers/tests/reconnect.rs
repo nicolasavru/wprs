@@ -1030,6 +1030,7 @@ fn test_wprsc_tile_cache_resume_token_preservation_and_dirty_invalidation() {
             remote_host_id: [0u8; 16],
             tile_cache_session_id: session_id,
             tile_cache_resumed: false,
+            local_shm: false,
         })));
     assert_eq!(
         h.client.tile_cache_resume_token(),
@@ -1102,6 +1103,7 @@ fn test_wprsc_tile_cache_resume_token_preservation_and_dirty_invalidation() {
             remote_host_id: [0u8; 16],
             tile_cache_session_id: session_id,
             tile_cache_resumed: true,
+            local_shm: false,
         })));
     assert!(h.client.last_connect_tile_cache_resumed());
     assert_eq!(
@@ -1195,6 +1197,7 @@ fn test_wprsc_tile_cache_resume_token_preservation_and_dirty_invalidation() {
             remote_host_id: [0u8; 16],
             tile_cache_session_id: sid2,
             tile_cache_resumed: false,
+            local_shm: false,
         })));
     let (tx3, rx3) = crossbeam_channel::unbounded();
     tx3.send(Ok(CompressedTile {
