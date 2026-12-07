@@ -873,11 +873,11 @@ fn test_wprsd_async_encode_sync_subsurface_atomic_commit_order() {
     let c1_id = h.server_surface_id(&c1);
     let c2_id = h.server_surface_id(&c2);
     assert!(h.state.session_ref().frame_backpressure.is_deferred(c2_id));
-    assert!(h.state.session_ref().is_deferred_sync_ancestor(pid));
+    assert!(h.state.session_ref().sync_tree.is_deferred_ancestor(pid));
 
     let _ = release_tx.send(());
     h.drain_pending_encode();
-    assert!(!h.state.session_ref().is_deferred_sync_ancestor(pid));
+    assert!(!h.state.session_ref().sync_tree.is_deferred_ancestor(pid));
 
     let mut tags = Vec::new();
     let mut seqs = Vec::new();

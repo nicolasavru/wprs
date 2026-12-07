@@ -14,8 +14,6 @@
 
 //! Compositor, surface commit, subsurface, and buffer-encoding handlers.
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::mem;
 use std::time::Instant;
 
@@ -78,11 +76,10 @@ use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::wayland::fractional_scale_to_f64;
 use crate::serialization::wayland::normalize_alpha_multiplier;
 use crate::serialization::wayland::normalize_blur_region;
-use crate::server::FrameBackpressure;
+use crate::server::DrainedDirtySync;
 use crate::server::InFlightEncode;
 use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
-use crate::server::SessionSurfaceState;
 use crate::server::SyncedSurfaceBuffer;
 use crate::server::TrackedSurfaceState;
 use crate::server::WprsServerState;
@@ -850,61 +847,6 @@ impl WprsServerState {
     }
 }
 
-fn take_dirty_sync_flag(
-    surfaces: &mut HashMap<WlSurfaceId, SessionSurfaceState>,
-    surface_id: WlSurfaceId,
-) -> bool {
-    let Entry::Occupied(mut entry) = surfaces.entry(surface_id) else {
-        return false;
-    };
-    let was_dirty = mem::replace(&mut entry.get_mut().dirty_sync, false);
-    if entry.get().is_empty() {
-        entry.remove();
-    }
-    was_dirty
-}
-
-pub(crate) fn take_dirty_sync_descendants<N>(
-    surfaces: &mut HashMap<WlSurfaceId, SessionSurfaceState>,
-    surface: &N,
-    children: &impl Fn(&N) -> Vec<N>,
-    is_sync: &impl Fn(&N) -> bool,
-    id: &impl Fn(&N) -> WlSurfaceId,
-) -> Vec<WlSurfaceId> {
-    let mut taken = Vec::new();
-    for child in children(surface) {
-        let child_sync = is_sync(&child);
-        let child_id = id(&child);
-        let child_was_dirty = take_dirty_sync_flag(surfaces, child_id);
-        if child_was_dirty {
-            taken.push(child_id);
-        }
-        if child_sync || child_was_dirty {
-            taken.extend(take_dirty_sync_descendants(
-                surfaces, &child, children, is_sync, id,
-            ));
-        }
-    }
-    taken
-}
-
-pub(crate) fn has_deferred_sync_descendant(
-    surface: &WlSurface,
-    frame_backpressure: &FrameBackpressure,
-) -> bool {
-    for child in compositor::get_children(surface) {
-        if !compositor::is_sync_subsurface(&child) {
-            continue;
-        }
-        if frame_backpressure.is_deferred(WlSurfaceId::new(&child))
-            || has_deferred_sync_descendant(&child, frame_backpressure)
-        {
-            return true;
-        }
-    }
-    false
-}
-
 #[instrument(ret, level = "debug")]
 pub(crate) fn get_surface_z_order(surface: &WlSurface) -> Vec<SubsurfacePosition> {
     let mut surface_order = Vec::new();
@@ -1555,20 +1497,14 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     // in place): each sync descendant sends its buffer/`Commit` and sets
     // `dirty_sync`, and the desync root drains those marks here to force
     // `Commit(root)` so `wprsc`'s `commit_sync_children` flushes them.
-    let taken_dirty = if sync {
-        Vec::new()
+    let drained_dirty = if sync {
+        DrainedDirtySync::empty()
     } else if let Some(session) = state.session.as_mut() {
-        take_dirty_sync_descendants(
-            &mut session.surfaces,
-            surface,
-            &compositor::get_children,
-            &compositor::is_sync_subsurface,
-            &WlSurfaceId::new,
-        )
+        session.sync_tree.drain_dirty_descendants(surface)
     } else {
-        Vec::new()
+        DrainedDirtySync::empty()
     };
-    let children_dirty = !taken_dirty.is_empty();
+    let children_dirty = !drained_dirty.is_empty();
 
     let was_deferred_before = state
         .session
@@ -1597,28 +1533,20 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
             // Restore drained descendant marks so an errored parent commit does
             // not leave already-applied sync children unflushed.
             if let Some(session) = state.session.as_mut() {
-                for id in taken_dirty {
-                    session.mark_dirty_sync(id);
-                }
+                session.sync_tree.restore_dirty(drained_dirty);
             }
             return Err(err);
         },
     };
     if let Some(session) = state.session.as_mut() {
-        if sync {
-            if outcome.sent {
-                session.mark_dirty_sync(surface_id);
-            }
-        } else {
-            session.clear_dirty_sync(surface_id);
-            let has_deferred_descendant = state.serializer.other_end_connected()
-                && has_deferred_sync_descendant(surface, &session.frame_backpressure);
-            if has_deferred_descendant {
-                session.mark_deferred_sync_ancestor(surface_id);
-            } else {
-                session.clear_deferred_sync_ancestor(surface_id);
-            }
-        }
+        session.sync_tree.record_commit(
+            surface,
+            surface_id,
+            sync,
+            outcome.sent,
+            state.serializer.other_end_connected(),
+            &session.frame_backpressure,
+        );
     }
     if outcome.unmapped_xdg_surface {
         state.on_xdg_foreign_child_unmapped(surface_id);

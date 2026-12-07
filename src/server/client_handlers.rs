@@ -129,6 +129,7 @@ use crate::server::AckOutcome;
 use crate::server::ActivePointerGesture;
 use crate::server::ClientSession;
 use crate::server::DeferredPriority;
+use crate::server::DrainedDirtySync;
 use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
 use crate::server::TrackedSurfaceState;
@@ -137,9 +138,7 @@ use crate::server::fallback_fractional_scale;
 use crate::server::smithay_handlers::EncodeBufferOutcome;
 use crate::server::smithay_handlers::ScanDamage;
 use crate::server::smithay_handlers::get_surface_z_order;
-use crate::server::smithay_handlers::has_deferred_sync_descendant;
 use crate::server::smithay_handlers::sync_subsurface_role;
-use crate::server::smithay_handlers::take_dirty_sync_descendants;
 use crate::server::touch::ServerTouchState;
 use crate::systemd;
 use crate::time::BootTime;
@@ -486,12 +485,10 @@ impl WprsServerState {
                 self.sync_surface_data(surface_data, parent_id, sync, z_ordered_children);
             });
         }
-        if !compositor::is_sync_subsurface(root) {
-            let session = self.session_mut();
-            if has_deferred_sync_descendant(root, &session.frame_backpressure) {
-                session.mark_deferred_sync_ancestor(WlSurfaceId::new(root));
-            }
-        }
+        let session = self.session_mut();
+        session
+            .sync_tree
+            .mark_tree_root_if_deferred_sync_descendant(root, &session.frame_backpressure);
     }
 
     pub(crate) fn sync_surface_if_unsynced(&mut self, surface: &WlSurface) {
@@ -528,18 +525,14 @@ impl WprsServerState {
         let parent = compositor::get_parent(&surface);
         let sync = parent.is_some() && compositor::is_sync_subsurface(&surface);
         let parent_id = parent.as_ref().map(WlSurfaceId::new);
-        let taken_dirty = if sync {
-            Vec::new()
+        let drained_dirty = if sync {
+            DrainedDirtySync::empty()
         } else {
-            take_dirty_sync_descendants(
-                &mut self.session_mut().surfaces,
-                &surface,
-                &compositor::get_children,
-                &compositor::is_sync_subsurface,
-                &WlSurfaceId::new,
-            )
+            self.session_mut()
+                .sync_tree
+                .drain_dirty_descendants(&surface)
         };
-        let children_dirty = !taken_dirty.is_empty();
+        let children_dirty = !drained_dirty.is_empty();
 
         let res = compositor::with_states(&surface, |surface_data| -> Result<bool> {
             let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
@@ -670,25 +663,19 @@ impl WprsServerState {
                 if !sent {
                     session.complete_initial_sync_surface(surface_id);
                 }
-                if sync {
-                    if sent {
-                        session.mark_dirty_sync(surface_id);
-                    }
-                } else {
-                    session.clear_dirty_sync(surface_id);
-                    if has_deferred_sync_descendant(&surface, &session.frame_backpressure) {
-                        session.mark_deferred_sync_ancestor(surface_id);
-                    } else {
-                        session.clear_deferred_sync_ancestor(surface_id);
-                    }
-                }
+                session.sync_tree.record_commit(
+                    &surface,
+                    surface_id,
+                    sync,
+                    sent,
+                    true,
+                    &session.frame_backpressure,
+                );
             },
             Err(err) => {
                 let session = self.session_mut();
                 session.complete_initial_sync_surface(surface_id);
-                for id in taken_dirty {
-                    session.mark_dirty_sync(id);
-                }
+                session.sync_tree.restore_dirty(drained_dirty);
                 Err::<(), _>(err).log_and_ignore(loc!());
             },
         }
@@ -699,11 +686,7 @@ impl WprsServerState {
         let Some(session) = self.active_session() else {
             return;
         };
-        let candidates: Vec<WlSurfaceId> = session
-            .surfaces
-            .iter()
-            .filter_map(|(&id, s)| s.deferred_sync_ancestor.then_some(id))
-            .collect();
+        let candidates = session.sync_tree.deferred_ancestor_candidates();
         if candidates.is_empty() {
             return;
         }
@@ -717,26 +700,23 @@ impl WprsServerState {
                 continue;
             }
             let Ok((_, _, ancestor)) = self.object_client_surface_from_id(&ancestor_id) else {
-                self.session_mut().clear_deferred_sync_ancestor(ancestor_id);
+                self.session_mut()
+                    .sync_tree
+                    .clear_deferred_ancestor(ancestor_id);
                 continue;
             };
             if !ancestor.is_alive() {
-                self.session_mut().clear_deferred_sync_ancestor(ancestor_id);
-                continue;
-            }
-            if has_deferred_sync_descendant(&ancestor, &self.session_ref().frame_backpressure) {
+                self.session_mut()
+                    .sync_tree
+                    .clear_deferred_ancestor(ancestor_id);
                 continue;
             }
             let session = self.session_mut();
-            session.clear_deferred_sync_ancestor(ancestor_id);
-            let taken = take_dirty_sync_descendants(
-                &mut session.surfaces,
-                &ancestor,
-                &compositor::get_children,
-                &compositor::is_sync_subsurface,
-                &WlSurfaceId::new,
-            );
-            if taken.is_empty() {
+            if session
+                .sync_tree
+                .try_drain_ready_ancestor(&ancestor, ancestor_id, &session.frame_backpressure)
+                .is_none()
+            {
                 continue;
             }
             let surface_order = get_surface_z_order(&ancestor);
@@ -934,18 +914,13 @@ impl WprsServerState {
             session.idle_refresh_frames += 1;
             session.idle_refresh_tiles += n_tiles as u64;
         }
-        if sync {
-            self.session_mut().mark_dirty_sync(surface_id);
-            let mut ancestor = parent;
-            while let Some(cur) = ancestor {
-                if !compositor::is_sync_subsurface(&cur) {
-                    self.session_mut()
-                        .mark_deferred_sync_ancestor(WlSurfaceId::new(&cur));
-                    self.flush_ready_deferred_sync_ancestors();
-                    break;
-                }
-                ancestor = compositor::get_parent(&cur);
-            }
+        if sync
+            && self
+                .session_mut()
+                .sync_tree
+                .mark_sync_refresh(surface_id, parent)
+        {
+            self.flush_ready_deferred_sync_ancestors();
         }
     }
 
@@ -1094,18 +1069,13 @@ impl WprsServerState {
             session.mark_surface_committed(surface_id);
             session.video_idle_lossless_refreshes += 1;
         }
-        if sync {
-            self.session_mut().mark_dirty_sync(surface_id);
-            let mut ancestor = parent;
-            while let Some(cur) = ancestor {
-                if !compositor::is_sync_subsurface(&cur) {
-                    self.session_mut()
-                        .mark_deferred_sync_ancestor(WlSurfaceId::new(&cur));
-                    self.flush_ready_deferred_sync_ancestors();
-                    break;
-                }
-                ancestor = compositor::get_parent(&cur);
-            }
+        if sync
+            && self
+                .session_mut()
+                .sync_tree
+                .mark_sync_refresh(surface_id, parent)
+        {
+            self.flush_ready_deferred_sync_ancestors();
         }
     }
 

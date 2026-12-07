@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
@@ -49,10 +48,8 @@ use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::SurfaceState;
 use crate::serialization::wayland::WlSurfaceId;
-use crate::server::SessionSurfaceState;
 use crate::server::smithay_handlers::ClientState;
 use crate::server::smithay_handlers::sync_subsurface_role;
-use crate::server::smithay_handlers::take_dirty_sync_descendants;
 
 fn make_surface_state(id: u64, role: Option<Role>) -> SurfaceState {
     SurfaceState {
@@ -174,7 +171,7 @@ fn test_subsurface_reparent_and_detach_wire() {
             ..
         }) if *surface == child_id && st.role.is_none()
     )));
-    assert!(!h.state.session_ref().is_dirty_sync(child_id));
+    assert!(!h.state.session_ref().sync_tree.is_dirty_sync(child_id));
 
     // Destroy old inert `sub1` and reparent the reused `child` onto `p2`
     // (default sync=true, offset (30, 40)), like Firefox reusing a tooltip
@@ -266,73 +263,6 @@ fn test_subsurface_reparent_and_detach_wire() {
                 Some(Role::SubSurface(SubSurfaceState { parent, .. })) if parent == p3_id
             )
     )));
-}
-
-#[test]
-fn test_take_dirty_sync_descendants() {
-    // Tree:
-    //   0 (desync root)
-    //   ├─ 1 (sync)
-    //   │  └─ 2 (sync)
-    //   └─ 3 (desync)
-    //      └─ 4 (sync)
-    let tree: HashMap<u64, Vec<u64>> = HashMap::from([(0, vec![1, 3]), (1, vec![2]), (3, vec![4])]);
-    let sync_nodes: HashSet<u64> = HashSet::from([1, 2, 4]);
-
-    let cases: &[(&str, &[u64], &[u64], &[u64])] = &[
-        // (label, initial dirty, expected taken, expected remaining)
-        ("dirty sync child", &[1], &[1], &[]),
-        (
-            "clean sync child with dirty sync grandchild",
-            &[2],
-            &[2],
-            &[],
-        ),
-        ("dirty child flipped desync", &[3, 4], &[3, 4], &[]),
-        ("clean desync child with dirty grandchild", &[4], &[], &[4]),
-    ];
-
-    for &(label, initial, expected_taken, expected_remaining) in cases {
-        let mut surfaces: HashMap<WlSurfaceId, SessionSurfaceState> = initial
-            .iter()
-            .copied()
-            .map(|id| {
-                (
-                    WlSurfaceId(id),
-                    SessionSurfaceState {
-                        dirty_sync: true,
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect();
-        let mut taken = take_dirty_sync_descendants(
-            &mut surfaces,
-            &0,
-            &|n| tree.get(n).cloned().unwrap_or_default(),
-            &|n| sync_nodes.contains(n),
-            &|n| WlSurfaceId(*n),
-        );
-        taken.sort_unstable_by_key(|id| id.0);
-        let expected_taken: Vec<WlSurfaceId> =
-            expected_taken.iter().copied().map(WlSurfaceId).collect();
-        let expected_remaining: HashSet<WlSurfaceId> = expected_remaining
-            .iter()
-            .copied()
-            .map(WlSurfaceId)
-            .collect();
-        let remaining_dirty: HashSet<WlSurfaceId> = surfaces
-            .iter()
-            .filter_map(|(&id, s)| s.dirty_sync.then_some(id))
-            .collect();
-        assert_eq!(taken, expected_taken, "{label}: taken");
-        assert_eq!(remaining_dirty, expected_remaining, "{label}: remaining");
-        assert_eq!(
-            surfaces.len(),
-            expected_remaining.len(),
-            "{label}: cleared entries must be pruned"
-        );
-    }
 }
 
 #[test]
@@ -856,7 +786,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
     let pid = h.server_surface_id(&parent);
     let cid = h.server_surface_id(&child);
     assert!(h.state.session_ref().frame_backpressure.is_deferred(cid));
-    assert!(h.state.session_ref().is_deferred_sync_ancestor(pid));
+    assert!(h.state.session_ref().sync_tree.is_deferred_ancestor(pid));
     h.drain_messages();
 
     h.ack_frame(in_flight_seqs.remove(0));
@@ -888,7 +818,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
         }
     }
     assert!(saw_child_buf && saw_child_commit && saw_parent_flush_commit);
-    assert!(!h.state.session_ref().is_deferred_sync_ancestor(pid));
+    assert!(!h.state.session_ref().sync_tree.is_deferred_ancestor(pid));
 
     // 9. Reconnect resets credits and caps initial `sync_surface_tree` across
     //    `MAX_IN_FLIGHT_FRAMES + 2` buffered toplevels.
@@ -1387,13 +1317,13 @@ fn test_client_session_remove_surface_returns_held_callbacks_and_disconnect_rese
     );
     {
         let session = h.state.session_mut();
-        session.mark_dirty_sync(sid);
-        session.mark_deferred_sync_ancestor(sid);
+        session.sync_tree.mark_dirty_sync(sid);
+        session.sync_tree.mark_deferred_ancestor(sid);
     }
 
     // 1. `ClientSession::remove_surface` atomically clears all per-surface
-    //    fields + deferred queue + matching `last_pointer_pos` and returns
-    //    the held frame callbacks for release.
+    //    fields + sync-tree marks + deferred queue + matching `last_pointer_pos`
+    //    and returns the held frame callbacks for release.
     let removed = h.state.session_mut().remove_surface(sid);
     assert!(removed.was_committed);
     assert!(removed.was_deferred);
@@ -1402,6 +1332,8 @@ fn test_client_session_remove_surface_returns_held_callbacks_and_disconnect_rese
         .expect("remove_surface must return held frame callbacks");
     assert_eq!(held.callbacks.len(), 1);
     assert!(!h.state.session_ref().surfaces.contains_key(&sid));
+    assert!(!h.state.session_ref().sync_tree.is_dirty_sync(sid));
+    assert!(!h.state.session_ref().sync_tree.is_deferred_ancestor(sid));
     assert!(!h.state.session_ref().frame_backpressure.is_deferred(sid));
     assert_eq!(h.state.session_ref().last_pointer_pos, None);
 

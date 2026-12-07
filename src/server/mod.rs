@@ -106,6 +106,7 @@ mod encode_worker;
 pub mod link_estimator;
 pub mod session_management;
 pub mod smithay_handlers;
+mod sync_tree;
 #[cfg(test)]
 mod tests;
 mod touch;
@@ -130,6 +131,8 @@ use smithay_handlers::XdgDialogManagerState;
 use smithay_handlers::XdgForeignManagerState;
 use smithay_handlers::XdgToplevelDragManagerState;
 use smithay_handlers::XdgToplevelIconManagerState;
+pub(crate) use sync_tree::DrainedDirtySync;
+pub(crate) use sync_tree::SyncTreeTracker;
 use touch::ServerTouchState;
 
 /// Buffer-space damage accumulated across deferred buffer commits while a
@@ -649,10 +652,6 @@ pub(crate) struct SessionSurfaceState {
     /// Advisory logical pointer scroll/drag hint queued between pointer events
     /// and the next `wl_surface.commit` buffer encode.
     pub(crate) pending_pointer_hint: Option<PendingPointerHint>,
-    /// Whether this synchronized subsurface sent a `Commit` to `wprsc` since
-    /// its desynchronized ancestor last committed, so a bufferless parent sync
-    /// commit still forwards `Commit(parent)` to flush it on `wprsc`.
-    pub(crate) dirty_sync: bool,
     /// Whether the active `wprsc` has received at least one `Commit` under
     /// this surface's active shell role, so pre-commit toplevel, decoration,
     /// and reposition requests are buffered into `SurfaceState` instead of
@@ -660,10 +659,6 @@ pub(crate) struct SessionSurfaceState {
     pub(crate) committed: bool,
     /// Frame callbacks held while this surface is deferred under backpressure.
     pub(crate) held_frame_callbacks: Option<HeldFrameCallbacks>,
-    /// Whether this desynchronized ancestor already committed while one or
-    /// more of its effectively-synchronized descendants were deferred, so a
-    /// bufferless parent `Commit` is emitted once those descendants flush.
-    pub(crate) deferred_sync_ancestor: bool,
     /// Whether the active `wprsc` has reported this surface as occluded or
     /// minimized (`SurfaceEventPayload::Paused(true)`), so `wprsd` skips
     /// encoding buffers and withholds frame callbacks until resumed.
@@ -686,10 +681,8 @@ impl SessionSurfaceState {
     pub(crate) fn is_empty(&self) -> bool {
         self.synced_buffer.is_none()
             && self.pending_pointer_hint.is_none()
-            && !self.dirty_sync
             && !self.committed
             && self.held_frame_callbacks.is_none()
-            && !self.deferred_sync_ancestor
             && !self.paused
             && self.preferred_fractional_scale.is_none()
             && !self.toplevel_icon_dirty
@@ -734,6 +727,7 @@ enum InitialSyncState {
 pub(crate) struct ClientSession {
     pub(crate) conn_id: u64,
     pub(crate) surfaces: HashMap<WlSurfaceId, SessionSurfaceState>,
+    pub(crate) sync_tree: SyncTreeTracker,
     initial_sync: InitialSyncState,
     pub(crate) frame_backpressure: FrameBackpressure,
     pub(crate) link_estimator: LinkEstimator,
@@ -770,6 +764,7 @@ impl ClientSession {
         Self {
             conn_id,
             surfaces: HashMap::new(),
+            sync_tree: SyncTreeTracker::default(),
             initial_sync: InitialSyncState::Building(HashSet::new()),
             frame_backpressure: FrameBackpressure::new(constants::MAX_IN_FLIGHT_FRAMES),
             link_estimator: LinkEstimator::new(
@@ -920,6 +915,7 @@ impl ClientSession {
     /// whether it was committed/deferred along with any held frame callbacks.
     pub(crate) fn remove_surface(&mut self, surface_id: WlSurfaceId) -> RemovedSessionSurface {
         self.complete_initial_sync_surface(surface_id);
+        self.sync_tree.remove_surface(surface_id);
         let was_deferred = self.frame_backpressure.remove_deferred(surface_id);
         if let Some(pool) = self.local_shm.as_mut() {
             pool.invalidate_surface(surface_id);
@@ -1024,21 +1020,6 @@ impl ClientSession {
         });
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_dirty_sync(&self, surface_id: WlSurfaceId) -> bool {
-        self.surfaces.get(&surface_id).is_some_and(|s| s.dirty_sync)
-    }
-
-    pub(crate) fn mark_dirty_sync(&mut self, surface_id: WlSurfaceId) {
-        self.surfaces.entry(surface_id).or_default().dirty_sync = true;
-    }
-
-    pub(crate) fn clear_dirty_sync(&mut self, surface_id: WlSurfaceId) {
-        self.clear_surface_field(surface_id, |s| {
-            s.dirty_sync = false;
-        });
-    }
-
     #[inline]
     pub(crate) fn is_surface_committed(&self, surface_id: WlSurfaceId) -> bool {
         self.surfaces.get(&surface_id).is_some_and(|s| s.committed)
@@ -1093,26 +1074,6 @@ impl ClientSession {
     ) -> Option<HeldFrameCallbacks> {
         self.clear_surface_field(surface_id, |s| s.held_frame_callbacks.take())
             .flatten()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_deferred_sync_ancestor(&self, surface_id: WlSurfaceId) -> bool {
-        self.surfaces
-            .get(&surface_id)
-            .is_some_and(|s| s.deferred_sync_ancestor)
-    }
-
-    pub(crate) fn mark_deferred_sync_ancestor(&mut self, surface_id: WlSurfaceId) {
-        self.surfaces
-            .entry(surface_id)
-            .or_default()
-            .deferred_sync_ancestor = true;
-    }
-
-    pub(crate) fn clear_deferred_sync_ancestor(&mut self, surface_id: WlSurfaceId) {
-        self.clear_surface_field(surface_id, |s| {
-            s.deferred_sync_ancestor = false;
-        });
     }
 
     #[inline]

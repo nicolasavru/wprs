@@ -358,9 +358,9 @@ fn test_client_session_remove_surface_and_pruning() {
     for sid in [s1, s2] {
         session.set_synced_buffer(sid, make_synced());
         session.record_pointer_hint(sid, (12.0, 34.0), 3.0, -4.0);
-        session.mark_dirty_sync(sid);
+        session.sync_tree.mark_dirty_sync(sid);
         session.mark_surface_committed(sid);
-        session.mark_deferred_sync_ancestor(sid);
+        session.sync_tree.mark_deferred_ancestor(sid);
         assert!(!session.set_surface_paused(sid, true));
         assert!(session.set_surface_paused(sid, true));
         session.frame_backpressure.defer(sid);
@@ -368,8 +368,9 @@ fn test_client_session_remove_surface_and_pruning() {
     session.last_pointer_pos = Some((s1, (12.0, 34.0)));
     assert_eq!(session.synced_buffer_count(), 2);
 
-    // Removing `s1` atomically clears all per-surface state, deferred queue
-    // membership, and matching `last_pointer_pos` without disturbing `s2`.
+    // Removing `s1` atomically clears all per-surface state, sync-tree
+    // membership, deferred queue membership, and matching `last_pointer_pos`
+    // without disturbing `s2`.
     let removed = session.remove_surface(s1);
     assert!(removed.was_committed);
     assert!(removed.was_deferred);
@@ -378,9 +379,9 @@ fn test_client_session_remove_surface_and_pruning() {
     assert!(!session.has_synced_buffer(s1));
     assert_eq!(session.synced_buffer_count(), 1);
     assert!(!session.has_pending_pointer_hint(s1));
-    assert!(!session.is_dirty_sync(s1));
+    assert!(!session.sync_tree.is_dirty_sync(s1));
     assert!(!session.is_surface_committed(s1));
-    assert!(!session.is_deferred_sync_ancestor(s1));
+    assert!(!session.sync_tree.is_deferred_ancestor(s1));
     assert!(!session.is_surface_paused(s1));
     assert!(!session.frame_backpressure.is_deferred(s1));
     assert_eq!(session.last_pointer_pos, None);
@@ -388,9 +389,9 @@ fn test_client_session_remove_surface_and_pruning() {
     // `s2` remains completely intact.
     assert!(session.has_synced_buffer(s2));
     assert!(session.has_pending_pointer_hint(s2));
-    assert!(session.is_dirty_sync(s2));
+    assert!(session.sync_tree.is_dirty_sync(s2));
     assert!(session.is_surface_committed(s2));
-    assert!(session.is_deferred_sync_ancestor(s2));
+    assert!(session.sync_tree.is_deferred_ancestor(s2));
     assert!(session.is_surface_paused(s2));
     assert!(session.frame_backpressure.is_deferred(s2));
 
@@ -407,9 +408,9 @@ fn test_client_session_remove_surface_and_pruning() {
     assert!(synced.is_some());
     assert!(hint.is_some());
     assert_eq!(session.synced_buffer_count(), 0);
-    session.clear_dirty_sync(s2);
+    session.sync_tree.clear_dirty_sync(s2);
     session.clear_surface_committed(s2);
-    session.clear_deferred_sync_ancestor(s2);
+    session.sync_tree.clear_deferred_ancestor(s2);
     assert!(
         session.surfaces.contains_key(&s2),
         "paused = true must prevent SessionSurfaceState from being pruned"

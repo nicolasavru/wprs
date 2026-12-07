@@ -51,6 +51,7 @@ use crate::client::xdg_dialog::plan_xdg_dialog_update;
 use crate::client::xdg_session::format_surface_session_key;
 use crate::prelude::*;
 use crate::serialization::ClientId;
+use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
@@ -275,6 +276,7 @@ pub struct RemoteXdgToplevel {
     desired_dialog_hint: DialogHint,
     applied_dialog_hint: DialogHint,
     pub decoration_mode: Option<DecorationMode>,
+    pub window_geometry: Option<Rectangle<i32>>,
     pub max_size: Size<i32>,
     pub min_size: Size<i32>,
     applied_icon: Option<ToplevelIcon>,
@@ -425,6 +427,7 @@ impl RemoteXdgToplevel {
             desired_dialog_hint: DialogHint::None,
             applied_dialog_hint: DialogHint::None,
             decoration_mode: None,
+            window_geometry: None,
             max_size: (0, 0).into(),
             min_size: (0, 0).into(),
             applied_icon: None,
@@ -644,6 +647,21 @@ impl RemoteXdgToplevel {
         }
     }
 
+    fn apply_window_geometry(&mut self, window_geometry: Rectangle<i32>) {
+        if self.window_geometry != Some(window_geometry) {
+            self.set_window_geometry(
+                window_geometry.loc.x as u32,
+                window_geometry.loc.y as u32,
+                window_geometry.size.w as u32,
+                window_geometry.size.h as u32,
+            );
+            // Only cache once configured: before initial configure (or after an
+            // unmap), compositors may clamp or ignore geometry until a buffer
+            // is mapped, so the first configured commit still applies it.
+            self.window_geometry = self.configured.then_some(window_geometry);
+        }
+    }
+
     fn set_max_size(&mut self, max_size: Size<i32>) {
         if self.max_size != max_size {
             self.max_size = max_size;
@@ -738,12 +756,7 @@ impl RemoteXdgToplevel {
 
         if let Some(xdg_surface_state) = &surface_state.xdg_surface_state {
             if let Some(window_geometry) = xdg_surface_state.window_geometry {
-                remote_toplevel.set_window_geometry(
-                    window_geometry.loc.x as u32,
-                    window_geometry.loc.y as u32,
-                    window_geometry.size.w as u32,
-                    window_geometry.size.h as u32,
-                );
+                remote_toplevel.apply_window_geometry(window_geometry);
             }
             remote_toplevel.set_max_size(xdg_surface_state.max_size);
             remote_toplevel.set_min_size(xdg_surface_state.min_size);
@@ -823,6 +836,7 @@ pub struct RemoteXdgPopup {
     pub local_popup: popup::Popup,
     pub(crate) parent: WlSurfaceId,
     pub configured: bool,
+    pub window_geometry: Option<Rectangle<i32>>,
     pub positioner: XdgPositioner,
     pub last_reposition_token: Option<u32>,
 }
@@ -921,12 +935,25 @@ impl RemoteXdgPopup {
             local_popup,
             parent: popup_state.parent_surface_id,
             configured: false,
+            window_geometry: None,
             positioner: popup_state.positioner,
             last_reposition_token: popup_state.reposition_token,
         };
         let surface = surfaces.get_mut(&surface_id).location(loc!())?;
         surface.role = Some(Role::XdgPopup(new_popup));
         Ok(())
+    }
+
+    fn apply_window_geometry(&mut self, window_geometry: Rectangle<i32>) {
+        if self.window_geometry != Some(window_geometry) {
+            self.set_window_geometry(
+                window_geometry.loc.x as u32,
+                window_geometry.loc.y as u32,
+                window_geometry.size.w as u32,
+                window_geometry.size.h as u32,
+            );
+            self.window_geometry = self.configured.then_some(window_geometry);
+        }
     }
 
     pub fn update(
@@ -938,12 +965,7 @@ impl RemoteXdgPopup {
         if let Some(xdg_surface_state) = surface_state.xdg_surface_state
             && let Some(window_geometry) = xdg_surface_state.window_geometry
         {
-            remote_popup.set_window_geometry(
-                window_geometry.loc.x as u32,
-                window_geometry.loc.y as u32,
-                window_geometry.size.w as u32,
-                window_geometry.size.h as u32,
-            );
+            remote_popup.apply_window_geometry(window_geometry);
         }
 
         let popup_state = surface_state.xdg_popup().location(loc!())?;

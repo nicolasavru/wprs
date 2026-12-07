@@ -5277,6 +5277,8 @@ pub struct RemoteSurface {
     // None when the surface is owned by a role object (e.g., a Window).
     pub local_surface: Option<Surface>,
     pub role: Option<Role>,
+    pub buffer_scale: i32,
+    pub buffer_transform: Transform,
     pub opaque_region: Option<Region>,
     pub input_region: Option<Region>,
     pub z_ordered_children: Vec<SubsurfacePosition>,
@@ -5286,7 +5288,7 @@ pub struct RemoteSurface {
     pub(crate) pending_decoded_damage: Option<DecodedDamage>,
     pub pending_buffer_delta: Option<Point<i32>>,
     pub viewport: Option<WpViewport>,
-    pub current_viewport_state: Option<ViewportState>,
+    pub current_viewport_state: ViewportState,
     pub content_type_obj: Option<WpContentTypeV1>,
     pub current_content_type: ContentType,
     pub fractional_scale_obj: Option<WpFractionalScaleV1>,
@@ -5332,6 +5334,8 @@ impl RemoteSurface {
             applied_blur_region: None,
             local_surface: Some(local_surface),
             role: None,
+            buffer_scale: 1,
+            buffer_transform: Transform::Normal,
             opaque_region: None,
             input_region: None,
             z_ordered_children: vec![SubsurfacePosition {
@@ -5344,7 +5348,7 @@ impl RemoteSurface {
             pending_decoded_damage: None,
             pending_buffer_delta: None,
             viewport: None,
-            current_viewport_state: None,
+            current_viewport_state: ViewportState::default(),
             content_type_obj: None,
             current_content_type: ContentType::None,
             fractional_scale_obj,
@@ -5656,9 +5660,14 @@ impl RemoteSurface {
     }
 
     pub fn set_transformation(&mut self, scale: i32, transform: Option<Transform>) {
-        self.wl_surface().set_buffer_scale(scale);
-        if let Some(transform) = transform {
+        if self.buffer_scale != scale {
+            self.wl_surface().set_buffer_scale(scale);
+            self.buffer_scale = scale;
+        }
+        let transform = transform.unwrap_or(Transform::Normal);
+        if self.buffer_transform != transform {
             self.wl_surface().set_buffer_transform(transform);
+            self.buffer_transform = transform;
         }
     }
 
@@ -5676,19 +5685,11 @@ impl RemoteSurface {
         };
 
         // None still has to clear a viewport we set earlier.
-        let viewport_state = viewport_state.unwrap_or(ViewportState {
-            src: None,
-            dst: None,
-        });
+        let desired = viewport_state.unwrap_or_default();
 
-        // skip if the viewport state hasn't changed
-        if self.current_viewport_state == Some(viewport_state) {
-            return;
-        }
-
-        // Don't create a viewport object just to unset a viewport we never set.
-        if self.viewport.is_none() && viewport_state.src.is_none() && viewport_state.dst.is_none() {
-            self.current_viewport_state = Some(viewport_state);
+        let src_changed = self.current_viewport_state.src != desired.src;
+        let dst_changed = self.current_viewport_state.dst != desired.dst;
+        if !src_changed && !dst_changed {
             return;
         }
 
@@ -5698,16 +5699,21 @@ impl RemoteSurface {
             .get_or_insert_with(|| wp_viewporter.get_viewport(&wl_surface, qh, ()));
 
         // wp_viewport keeps the previous source/destination until explicitly
-        // unset with the -1 sentinels.
-        match viewport_state.src {
-            Some(src) => viewport.set_source(src.loc.x, src.loc.y, src.size.w, src.size.h),
-            None => viewport.set_source(-1.0, -1.0, -1.0, -1.0),
+        // unset with the -1 sentinels, and a newly created wp_viewport starts
+        // with both unset.
+        if src_changed {
+            match desired.src {
+                Some(src) => viewport.set_source(src.loc.x, src.loc.y, src.size.w, src.size.h),
+                None => viewport.set_source(-1.0, -1.0, -1.0, -1.0),
+            }
         }
-        match viewport_state.dst {
-            Some(dst) => viewport.set_destination(dst.w, dst.h),
-            None => viewport.set_destination(-1, -1),
+        if dst_changed {
+            match desired.dst {
+                Some(dst) => viewport.set_destination(dst.w, dst.h),
+                None => viewport.set_destination(-1, -1),
+            }
         }
-        self.current_viewport_state = Some(viewport_state);
+        self.current_viewport_state = desired;
     }
 
     pub fn set_content_type(
@@ -5866,21 +5872,22 @@ impl RemoteSurface {
         region: Option<Region>,
         compositor_state: &CompositorState,
     ) -> Result<()> {
+        // Per `wayland.xml`, `None` is an infinite input region while
+        // `Some(empty)` makes the surface click-through, so keep them distinct.
         if self.input_region == region {
             return Ok(());
         }
 
-        self.input_region = region;
-
-        if let Some(region) = &self.input_region {
-            self.wl_surface().set_input_region(Some(
-                region
-                    .create_compositor_region(compositor_state)
-                    .location(loc!())?
-                    .wl_region(),
-            ));
+        if let Some(region) = region {
+            let compositor_region = region
+                .create_compositor_region(compositor_state)
+                .location(loc!())?;
+            self.wl_surface()
+                .set_input_region(Some(compositor_region.wl_region()));
+            self.input_region = Some(region);
         } else {
             self.wl_surface().set_input_region(None);
+            self.input_region = None;
         }
         Ok(())
     }
@@ -5890,21 +5897,23 @@ impl RemoteSurface {
         region: Option<Region>,
         compositor_state: &CompositorState,
     ) -> Result<()> {
+        // Per `wayland.xml`, the initial opaque region is empty and a NULL
+        // `wl_region` resets it to empty, so collapse empty regions to `None`.
+        let region = region.filter(Region::has_positive_add_rect);
         if self.opaque_region == region {
             return Ok(());
         }
 
-        self.opaque_region = region;
-
-        if let Some(region) = &self.opaque_region {
-            self.wl_surface().set_opaque_region(Some(
-                region
-                    .create_compositor_region(compositor_state)
-                    .location(loc!())?
-                    .wl_region(),
-            ));
+        if let Some(region) = region {
+            let compositor_region = region
+                .create_compositor_region(compositor_state)
+                .location(loc!())?;
+            self.wl_surface()
+                .set_opaque_region(Some(compositor_region.wl_region()));
+            self.opaque_region = Some(region);
         } else {
             self.wl_surface().set_opaque_region(None);
+            self.opaque_region = None;
         }
         Ok(())
     }
