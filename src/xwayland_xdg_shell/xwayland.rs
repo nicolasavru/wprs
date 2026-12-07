@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 
 use smithay::reexports::wayland_server::Resource;
@@ -41,7 +40,9 @@ use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::client::Role;
 use crate::xwayland_xdg_shell::client::XwaylandClientState;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
+use crate::xwayland_xdg_shell::compositor::resolve_toplevel_parent;
 use crate::xwayland_xdg_shell::decoration::MotifDecorationPolicy;
+use crate::xwayland_xdg_shell::x11_surface_dialog_hint;
 use crate::xwayland_xdg_shell::xsurface_from_x11_surface;
 
 pub(crate) fn x11_resize_edge_to_xdg(edge: X11ResizeEdge) -> SctkResizeEdge {
@@ -79,9 +80,102 @@ fn handle_toplevel_state_request(
             );
             record(window);
         },
-        Some(Role::Cursor | Role::XdgPopup(_) | Role::SubSurface(_)) => {
+        Some(Role::Cursor | Role::XdgPopup(_)) => {
             warn!("Received {request_name} request for non-XdgToplevel surface.");
         },
+    }
+}
+
+fn sync_x11_dialog_hint(state: &mut WprsState, window: &X11Surface) {
+    let Some(outer) = state.outer.as_ref() else {
+        return;
+    };
+    let Some(xwayland_surface) = xsurface_from_x11_surface(&mut state.surfaces, window) else {
+        return;
+    };
+    if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
+        let desired = x11_surface_dialog_hint(window);
+        if toplevel.sync_dialog_hint(
+            desired,
+            outer.client_state.xdg_dialog_manager.as_ref(),
+            &outer.client_state.qh,
+        ) {
+            let _ = outer.client_state.conn.flush();
+        }
+    }
+}
+
+fn handle_modal_request(state: &mut WprsState, window: &X11Surface, modal: bool) {
+    window.set_modal(modal).log_and_ignore(loc!());
+    sync_x11_dialog_hint(state, window);
+}
+
+fn sync_x11_transient_parent_and_dialog(state: &mut WprsState, window: &X11Surface) {
+    if state.outer.is_none() {
+        return;
+    }
+    let Some(surface_id) = state.surfaces.iter().find_map(|(id, xws)| {
+        xws.x11_surface
+            .as_ref()
+            .is_some_and(|s| s == window)
+            .then(|| id.clone())
+    }) else {
+        return;
+    };
+    let is_toplevel = state
+        .surfaces
+        .get(&surface_id)
+        .is_some_and(|xws| matches!(xws.role, Some(Role::XdgToplevel(_))));
+    if !is_toplevel {
+        return;
+    }
+
+    let new_parent = resolve_toplevel_parent(state, &surface_id, window);
+    let new_parent_id = new_parent.as_ref().map(|p| p.surface_id.clone());
+    let old_parent_id = state
+        .surfaces
+        .get(&surface_id)
+        .and_then(|xws| xws.parent_id.clone());
+
+    let parent_changed = old_parent_id != new_parent_id;
+    if parent_changed {
+        if let Some(old_pid) = &old_parent_id
+            && let Some(old_parent) = state.surfaces.get_mut(old_pid)
+        {
+            old_parent.children.remove(&surface_id);
+        }
+        if let Some(new_pid) = &new_parent_id
+            && let Some(parent_surface) = state.surfaces.get_mut(new_pid)
+        {
+            parent_surface.children.insert(surface_id.clone());
+        }
+    }
+
+    let Some(outer) = state.outer.as_ref() else {
+        return;
+    };
+    let mut dialog_changed = false;
+    if let Some(xwayland_surface) = state.surfaces.get_mut(&surface_id) {
+        if parent_changed {
+            xwayland_surface.parent_id = new_parent_id;
+        }
+        if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
+            if parent_changed {
+                toplevel
+                    .local_window
+                    .xdg_toplevel()
+                    .set_parent(new_parent.as_ref().map(|p| &p.xdg_toplevel));
+            }
+            let desired = x11_surface_dialog_hint(window);
+            dialog_changed = toplevel.sync_dialog_hint(
+                desired,
+                outer.client_state.xdg_dialog_manager.as_ref(),
+                &outer.client_state.qh,
+            );
+        }
+    }
+    if parent_changed || dialog_changed {
+        let _ = outer.client_state.conn.flush();
     }
 }
 
@@ -249,14 +343,11 @@ impl XwmHandler for WprsState {
             .get(&surface_id)
             .and_then(|xws| match &xws.role {
                 Some(Role::XdgPopup(popup)) => popup_parent_origin(&self.surfaces, &popup.parent),
-                Some(Role::SubSurface(_)) => xws
-                    .parent_id
-                    .as_ref()
-                    .and_then(|pid| self.surfaces.get(pid))
-                    .and_then(|p| p.get_x11_surface().ok())
-                    .map(|s| (s.geometry().loc.into(), (0, 0).into())),
                 _ => None,
             });
+        let Some((parent_x11_loc, parent_frame_offset)) = parent_origin else {
+            return;
+        };
 
         let Some(outer) = self.outer.as_ref() else {
             return;
@@ -265,44 +356,15 @@ impl XwmHandler for WprsState {
         let Some(xwayland_surface) = self.surfaces.get_mut(&surface_id) else {
             return;
         };
-        match &mut xwayland_surface.role {
-            Some(Role::SubSurface(subsurface))
-                if !subsurface.move_active && subsurface.resize_state.is_none() =>
-            {
-                if let Some((parent_x11_loc, _)) = parent_origin {
-                    subsurface.offset = (-parent_x11_loc.x, -parent_x11_loc.y).into();
-                }
-                let mut synced_draw = false;
-                if let Some(frame) = subsurface.frame.as_mut()
-                    && !frame.is_hidden()
-                {
-                    let width = NonZeroU32::new(geometry.size.w.max(1) as u32).unwrap();
-                    let height = NonZeroU32::new(geometry.size.h.max(1) as u32).unwrap();
-                    if subsurface.frame_size != Some((width, height)) {
-                        frame.resize(width, height);
-                        subsurface.frame_size = Some((width, height));
-                        synced_draw = frame.draw();
-                    }
-                }
-                let had_pending_frame = subsurface.pending_frame_callback;
-                subsurface.move_(geometry.loc.x, geometry.loc.y, &client_state.qh);
-                if synced_draw && had_pending_frame {
-                    subsurface.wl_surface().commit();
-                }
-            },
-            Some(Role::XdgPopup(popup)) => {
-                if let Some((parent_x11_loc, parent_frame_offset)) = parent_origin {
-                    popup
-                        .reposition(
-                            &client_state.xdg_shell_state,
-                            geometry,
-                            parent_x11_loc,
-                            parent_frame_offset,
-                        )
-                        .log_and_ignore(loc!());
-                }
-            },
-            _ => {},
+        if let Some(Role::XdgPopup(popup)) = &mut xwayland_surface.role {
+            popup
+                .reposition(
+                    &client_state.xdg_shell_state,
+                    geometry,
+                    parent_x11_loc,
+                    parent_frame_offset,
+                )
+                .log_and_ignore(loc!());
         }
     }
 
@@ -346,6 +408,14 @@ impl XwmHandler for WprsState {
             Window::unset_fullscreen,
             |w| w.set_fullscreen(false).log_and_ignore(loc!()),
         );
+    }
+
+    fn modal_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        handle_modal_request(self, &window, true);
+    }
+
+    fn unmodal_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        handle_modal_request(self, &window, false);
     }
 
     fn minimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -539,6 +609,18 @@ impl XwmHandler for WprsState {
     }
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        match property {
+            WmWindowProperty::TransientFor => {
+                sync_x11_transient_parent_and_dialog(self, &window);
+                return;
+            },
+            WmWindowProperty::WindowType => {
+                sync_x11_dialog_hint(self, &window);
+                return;
+            },
+            _ => {},
+        }
+
         let Some(outer) = self.outer.as_ref() else {
             return;
         };
@@ -564,31 +646,20 @@ impl XwmHandler for WprsState {
                             .map(|b| (b.metadata.width, b.metadata.height))
                     })
                     .flatten();
-                match &mut xwayland_surface.role {
-                    Some(Role::XdgToplevel(toplevel)) => {
-                        toplevel.local_window.set_title(&title);
-                        let matches_committed = toplevel.frame_matches_size(committed_size);
-                        if let Some(frame) = toplevel.window_frame.as_mut() {
-                            frame.set_title(title);
-                            if toplevel.configured
-                                && !frame.is_hidden()
-                                && frame.is_dirty()
-                                && matches_committed
-                                && frame.draw()
-                            {
-                                toplevel.local_window.wl_surface().commit();
-                            }
+                if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
+                    toplevel.local_window.set_title(&title);
+                    let matches_committed = toplevel.frame_matches_size(committed_size);
+                    if let Some(frame) = toplevel.window_frame.as_mut() {
+                        frame.set_title(title);
+                        if toplevel.configured
+                            && !frame.is_hidden()
+                            && frame.is_dirty()
+                            && matches_committed
+                            && frame.draw()
+                        {
+                            toplevel.local_window.wl_surface().commit();
                         }
-                    },
-                    Some(Role::SubSurface(subsurface)) => {
-                        if let Some(frame) = subsurface.frame.as_mut() {
-                            frame.set_title(title);
-                            if !frame.is_hidden() && frame.is_dirty() && frame.draw() {
-                                subsurface.wl_surface().commit();
-                            }
-                        }
-                    },
-                    _ => {},
+                    }
                 }
             },
             WmWindowProperty::Class => {
@@ -612,65 +683,53 @@ impl XwmHandler for WprsState {
                             .map(|b| (b.metadata.width, b.metadata.height))
                     })
                     .flatten();
-                match &mut xwayland_surface.role {
-                    Some(Role::XdgToplevel(toplevel)) => {
-                        let mode_changed = toplevel.sync_decoration_mode(policy);
-                        if !toplevel.configured {
-                            return;
-                        }
-                        if mode_changed {
-                            let host_in_client_mode = toplevel
-                                .last_configure
-                                .as_ref()
-                                .is_some_and(|c| c.decoration_mode == DecorationMode::Client);
-                            if host_in_client_mode
-                                && (!has_xdg_decoration
-                                    || toplevel.requested_decoration_mode == DecorationMode::Client)
-                            {
-                                let last_configure = toplevel.last_configure.clone();
-                                let cur_loc = window.geometry().loc;
-                                toplevel
-                                    .apply_decoration(
-                                        &window,
-                                        last_configure.as_ref(),
-                                        xwayland_surface.buffer.as_ref().map(|b| &b.metadata),
-                                        committed_size,
-                                        client_state,
-                                        |_, _| cur_loc.into(),
-                                    )
-                                    .log_and_ignore(loc!());
-                                if let Some(frame) = toplevel.window_frame.as_mut()
-                                    && !frame.is_hidden()
-                                    && frame.is_dirty()
-                                {
-                                    frame.draw();
-                                }
-                            }
-                            toplevel.local_window.wl_surface().commit();
-                        } else if toplevel
-                            .window_frame
+                if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
+                    let mode_changed = toplevel.sync_decoration_mode(policy);
+                    if !toplevel.configured {
+                        return;
+                    }
+                    if mode_changed {
+                        let host_in_client_mode = toplevel
+                            .last_configure
                             .as_ref()
-                            .is_some_and(|frame| !frame.is_hidden())
+                            .is_some_and(|c| c.decoration_mode == DecorationMode::Client);
+                        if host_in_client_mode
+                            && (!has_xdg_decoration
+                                || toplevel.requested_decoration_mode == DecorationMode::Client)
                         {
-                            toplevel.sync_frame_motif_policy(policy);
+                            let last_configure = toplevel.last_configure.clone();
+                            let cur_loc = window.geometry().loc;
+                            toplevel
+                                .apply_decoration(
+                                    &window,
+                                    last_configure.as_ref(),
+                                    xwayland_surface.buffer.as_ref().map(|b| &b.metadata),
+                                    committed_size,
+                                    client_state,
+                                    |_, _| cur_loc.into(),
+                                )
+                                .log_and_ignore(loc!());
                             if let Some(frame) = toplevel.window_frame.as_mut()
+                                && !frame.is_hidden()
                                 && frame.is_dirty()
                             {
                                 frame.draw();
                             }
-                            toplevel.local_window.wl_surface().commit();
                         }
-                    },
-                    Some(Role::SubSurface(subsurface)) => {
-                        subsurface
-                            .update_decorations(
-                                &window,
-                                self.compositor_state.decoration_behavior,
-                                client_state,
-                            )
-                            .log_and_ignore(loc!());
-                    },
-                    _ => {},
+                        toplevel.local_window.wl_surface().commit();
+                    } else if toplevel
+                        .window_frame
+                        .as_ref()
+                        .is_some_and(|frame| !frame.is_hidden())
+                    {
+                        toplevel.sync_frame_motif_policy(policy);
+                        if let Some(frame) = toplevel.window_frame.as_mut()
+                            && frame.is_dirty()
+                        {
+                            frame.draw();
+                        }
+                        toplevel.local_window.wl_surface().commit();
+                    }
                 }
             },
             _ => {},

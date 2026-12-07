@@ -191,14 +191,16 @@ pub struct RematerializeNode<Id> {
 
 /// Orders surviving X11 surfaces deterministically for outer re-materialization:
 ///
-/// 1. Standalone toplevels (sorted by `x11_window_id`).
-/// 2. Iterative passes for subsurfaces and explicit-parent popups whose
-///    surviving `WM_TRANSIENT_FOR` parent is already materialized.
+/// 1. Root toplevels without a surviving `WM_TRANSIENT_FOR` parent (sorted by
+///    `x11_window_id`).
+/// 2. Iterative passes for all explicit-parent dependents (transient toplevels,
+///    nested dialog chains, and explicit-parent popups) whose surviving
+///    `WM_TRANSIENT_FOR` parent is already materialized.
 /// 3. Implicit-parent popups (override-redirect or popup types with no
-///    surviving `WM_TRANSIENT_FOR` parent) once toplevels and explicit-parent
-///    subsurfaces are materialized.
+///    surviving `WM_TRANSIENT_FOR` parent), followed by any explicit-parent
+///    dependents whose parent was an implicit popup.
 /// 4. Any remaining nodes (such as a mutual `WM_TRANSIENT_FOR` cycle), emitted
-///    in `x11_window_id` order so the first falls back to `Toplevel`.
+///    in ascending `x11_window_id` order so the first materializes unparented.
 pub fn order_surfaces_for_rematerialization<Id>(mut nodes: Vec<RematerializeNode<Id>>) -> Vec<Id> {
     nodes.sort_by_key(|node| node.x11_window_id);
 
@@ -212,6 +214,33 @@ pub fn order_surfaces_for_rematerialization<Id>(mut nodes: Vec<RematerializeNode
         explicit_parent_window: Option<u32>,
     }
 
+    fn drain_ready<Id>(
+        pending: &mut Vec<PendingNode<Id>>,
+        materialized_windows: &mut HashSet<u32>,
+        ordered: &mut Vec<Id>,
+    ) {
+        loop {
+            let mut progressed = false;
+            let mut next_pending = Vec::new();
+            for node in pending.drain(..) {
+                if node
+                    .explicit_parent_window
+                    .is_some_and(|parent| materialized_windows.contains(&parent))
+                {
+                    materialized_windows.insert(node.x11_window_id);
+                    ordered.push(node.surface_id);
+                    progressed = true;
+                } else {
+                    next_pending.push(node);
+                }
+            }
+            *pending = next_pending;
+            if !progressed || pending.is_empty() {
+                break;
+            }
+        }
+    }
+
     let mut explicit_dependents = Vec::new();
     let mut implicit_popups = Vec::new();
 
@@ -219,60 +248,48 @@ pub fn order_surfaces_for_rematerialization<Id>(mut nodes: Vec<RematerializeNode
         let explicit_parent_window = node
             .transient_for
             .filter(|&parent| parent != node.x11_window_id && known_windows.contains(&parent));
-        let target_type = classify_wayland_window_type(
-            node.window_type,
-            node.is_override_redirect,
-            explicit_parent_window.is_some(),
-        );
-        match target_type {
-            WaylandWindowType::Toplevel => {
-                materialized_windows.insert(node.x11_window_id);
-                ordered.push(node.surface_id);
-            },
-            WaylandWindowType::SubSurface | WaylandWindowType::Popup => {
-                if explicit_parent_window.is_some() {
-                    explicit_dependents.push(PendingNode {
-                        surface_id: node.surface_id,
-                        x11_window_id: node.x11_window_id,
-                        explicit_parent_window,
-                    });
-                } else {
+        if explicit_parent_window.is_some() {
+            explicit_dependents.push(PendingNode {
+                surface_id: node.surface_id,
+                x11_window_id: node.x11_window_id,
+                explicit_parent_window,
+            });
+        } else {
+            match classify_wayland_window_type(node.window_type, node.is_override_redirect) {
+                WaylandWindowType::Toplevel => {
+                    materialized_windows.insert(node.x11_window_id);
+                    ordered.push(node.surface_id);
+                },
+                WaylandWindowType::Popup => {
                     implicit_popups.push(PendingNode {
                         surface_id: node.surface_id,
                         x11_window_id: node.x11_window_id,
                         explicit_parent_window: None,
                     });
-                }
-            },
+                },
+            }
         }
     }
 
     // Resolve nested explicit `WM_TRANSIENT_FOR` chains iteratively.
-    loop {
-        let mut progressed = false;
-        let mut next_pending = Vec::new();
-        for node in explicit_dependents {
-            if node
-                .explicit_parent_window
-                .is_some_and(|parent| materialized_windows.contains(&parent))
-            {
-                materialized_windows.insert(node.x11_window_id);
-                ordered.push(node.surface_id);
-                progressed = true;
-            } else {
-                next_pending.push(node);
-            }
-        }
-        explicit_dependents = next_pending;
-        if !progressed || explicit_dependents.is_empty() {
-            break;
-        }
-    }
+    drain_ready(
+        &mut explicit_dependents,
+        &mut materialized_windows,
+        &mut ordered,
+    );
 
-    // Emit implicit-parent popups after toplevels and explicit-parent dialogs.
+    // Emit implicit-parent popups after root toplevels and explicit-parent
+    // dialogs, then resolve any explicit dependents of those implicit popups.
     for node in implicit_popups {
         materialized_windows.insert(node.x11_window_id);
         ordered.push(node.surface_id);
+    }
+    if !explicit_dependents.is_empty() {
+        drain_ready(
+            &mut explicit_dependents,
+            &mut materialized_windows,
+            &mut ordered,
+        );
     }
 
     // Fallback for cyclic or unresolved `WM_TRANSIENT_FOR` chains.
@@ -869,9 +886,10 @@ impl WprsState {
                 }
             }
 
-            // Destroy outer role (`xdg_toplevel`/`xdg_popup`/`wl_subsurface`),
-            // outer `wl_surface`, and outer `wl_buffer` strictly before
-            // dropping the old `SlotPool` and `XwaylandClientState`.
+            // Destroy outer role (`xdg_toplevel`/`xdg_popup`, including any
+            // `xdg_dialog_v1` proxy), outer `wl_surface`, and outer `wl_buffer`
+            // strictly before dropping the old `SlotPool` and
+            // `XwaylandClientState`.
             xwayland_surface.role = None;
             xwayland_surface.local_surface = None;
             xwayland_surface.buffer = None;

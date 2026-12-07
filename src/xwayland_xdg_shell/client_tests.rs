@@ -592,6 +592,7 @@ fn test_xdg_decoration_move_resize_and_selection_wire() {
     use smithay::xwayland::xwm::ResizeEdge as X11ResizeEdge;
     use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
     use smithay_client_toolkit::primary_selection::device::PrimarySelectionDevice;
+    use smithay_client_toolkit::reexports::client::Dispatch;
     use smithay_client_toolkit::reexports::client::EventQueue;
     use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
     use smithay_client_toolkit::reexports::client::protocol::wl_callback;

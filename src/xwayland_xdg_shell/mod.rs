@@ -58,8 +58,8 @@ use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::Region;
+use crate::serialization::xdg_shell::DialogHint;
 use crate::systemd::SystemdNotifier;
-use crate::xwayland_xdg_shell::client::XWaylandSubSurface;
 
 pub mod client;
 pub mod compositor;
@@ -83,7 +83,7 @@ use client::XWaylandXdgToplevel;
 use client::XwaylandClientState;
 use compositor::DecorationBehavior;
 use compositor::WprsCompositorState;
-use compositor::X11Parent;
+use compositor::X11RoleTarget;
 use compositor::XwaylandOptions;
 use keyboard_grab::OuterKeyboardShortcutsInhibitor;
 use keyboard_grab::XWaylandKeyboardGrabBridge;
@@ -97,53 +97,77 @@ use shape::x11_shape_input_region;
 pub(crate) enum WaylandWindowType {
     Toplevel,
     Popup,
-    SubSurface,
 }
 
 /// Classifies an X11 window into its target Wayland shell role.
 ///
-/// Override-redirect windows and EWMH popup window types always map to
-/// `Popup` even when `WM_TRANSIENT_FOR` is set, so context menus and dropdowns
-/// receive `xdg_positioner` constraint adjustments instead of being downgraded
-/// to subsurfaces.
+/// Override-redirect windows and EWMH popup window types map to `Popup` so
+/// context menus, dropdowns, and tooltips receive `xdg_positioner` constraint
+/// adjustments. All managed window types (including `WM_TRANSIENT_FOR` dialogs)
+/// map to `Toplevel`, where transient relationships are forwarded via
+/// `xdg_toplevel.set_parent` and `xdg_dialog_v1`.
 pub(crate) fn classify_wayland_window_type(
     window_type: Option<WmWindowType>,
     is_override_redirect: bool,
-    has_explicit_transient_parent: bool,
 ) -> WaylandWindowType {
     if is_override_redirect {
         return WaylandWindowType::Popup;
     }
 
-    // https://specifications.freedesktop.org/wm-spec/wm-spec-latest.html#idm45317634120064
-    let resolved_type = window_type.unwrap_or(if has_explicit_transient_parent {
-        WmWindowType::Dialog
-    } else {
-        WmWindowType::Normal
-    });
-
-    match resolved_type {
-        WmWindowType::Combo
-        | WmWindowType::Dnd
-        | WmWindowType::DropdownMenu
-        | WmWindowType::Menu
-        | WmWindowType::Notification
-        | WmWindowType::PopupMenu
-        | WmWindowType::Toolbar
-        | WmWindowType::Tooltip => WaylandWindowType::Popup,
-        WmWindowType::Desktop
-        | WmWindowType::Dialog
-        | WmWindowType::Dock
-        | WmWindowType::Normal
-        | WmWindowType::Splash
-        | WmWindowType::Utility => {
-            if has_explicit_transient_parent {
-                WaylandWindowType::SubSurface
-            } else {
-                WaylandWindowType::Toplevel
-            }
-        },
+    match window_type {
+        Some(
+            WmWindowType::Combo
+            | WmWindowType::Dnd
+            | WmWindowType::DropdownMenu
+            | WmWindowType::Menu
+            | WmWindowType::Notification
+            | WmWindowType::PopupMenu
+            | WmWindowType::Toolbar
+            | WmWindowType::Tooltip,
+        ) => WaylandWindowType::Popup,
+        None
+        | Some(
+            WmWindowType::Desktop
+            | WmWindowType::Dialog
+            | WmWindowType::Dock
+            | WmWindowType::Normal
+            | WmWindowType::Splash
+            | WmWindowType::Utility,
+        ) => WaylandWindowType::Toplevel,
     }
+}
+
+/// Classifies the `xdg_dialog_v1` hint for a managed X11 toplevel window.
+///
+/// `_NET_WM_STATE_MODAL` maps to [`DialogHint::Modal`]. `_NET_WM_WINDOW_TYPE_DIALOG`
+/// and untyped windows with `WM_TRANSIENT_FOR` (treated as dialogs per EWMH)
+/// map to [`DialogHint::Dialog`]. All other toplevels map to
+/// [`DialogHint::None`].
+pub(crate) fn classify_dialog_hint(
+    window_type: Option<WmWindowType>,
+    has_transient_for: bool,
+    is_modal: bool,
+) -> DialogHint {
+    if is_modal {
+        DialogHint::Modal
+    } else if window_type == Some(WmWindowType::Dialog)
+        || (window_type.is_none() && has_transient_for)
+    {
+        DialogHint::Dialog
+    } else {
+        DialogHint::None
+    }
+}
+
+pub(crate) fn x11_surface_dialog_hint(x11_surface: &X11Surface) -> DialogHint {
+    let has_transient_for = x11_surface
+        .is_transient_for()
+        .is_some_and(|parent| parent != x11_surface.window_id());
+    classify_dialog_hint(
+        x11_surface.window_type(),
+        has_transient_for,
+        x11_surface.is_modal(),
+    )
 }
 
 /// Resolves the outer `wl_surface` input region for an XWayland surface.
@@ -261,10 +285,7 @@ impl XWaylandSurface {
 
     pub(crate) fn has_client_surface(&self) -> bool {
         self.local_surface.is_some()
-            || matches!(
-                self.role,
-                Some(Role::XdgToplevel(_) | Role::XdgPopup(_) | Role::SubSurface(_))
-            )
+            || matches!(self.role, Some(Role::XdgToplevel(_) | Role::XdgPopup(_)))
     }
 
     pub(crate) fn sync_buffer_scale_and_transform(
@@ -373,13 +394,11 @@ impl XWaylandSurface {
     fn update_local_surface(
         &mut self,
         compositor_wl_surface: &CompositorWlSurface,
-        parent: Option<&ClientWlSurface>,
         compositor_state: &CompositorState,
         qh: &QueueHandle<WprsState>,
         surface_bimap: &mut BiMap<CompositorObjectId, ClientObjectId>,
     ) -> Result<()> {
-        let local_surface =
-            Surface::with_data(compositor_state, qh, parent.cloned(), 1, ()).location(loc!())?;
+        let local_surface = Surface::new(compositor_state, qh).location(loc!())?;
         if self.buffer_scale != 1 {
             local_surface
                 .wl_surface()
@@ -441,11 +460,7 @@ impl XWaylandSurface {
     fn commit_buffer(&mut self, qh: &QueueHandle<WprsState>) {
         if !self.buffer_attached && self.buffer.is_some() {
             self.try_draw_buffer();
-
-            if !matches!(&self.role, Some(Role::SubSurface(subsurface)) if subsurface.pending_frame_callback)
-            {
-                self.frame(qh);
-            }
+            self.frame(qh);
             self.commit();
         }
     }
@@ -454,8 +469,7 @@ impl XWaylandSurface {
     fn update_x11_surface(
         &mut self,
         x11_surface: X11Surface,
-        wayland_window_type: WaylandWindowType,
-        parent: Option<X11Parent>,
+        role_target: X11RoleTarget,
         shape_input_region: Option<Region>,
         has_bounding_shape: bool,
         client_state: &XwaylandClientState,
@@ -476,76 +490,29 @@ impl XWaylandSurface {
         )
         .log_and_ignore(loc!());
 
-        match wayland_window_type {
-            WaylandWindowType::Toplevel => {
+        match role_target {
+            X11RoleTarget::Toplevel(parent) => {
                 debug!("creating xdg_toplevel for {self:?}");
-                self.parent_id = None;
-                XWaylandXdgToplevel::set_role(self, client_state, decoration_behavior)
-                    .location(loc!())?;
+                XWaylandXdgToplevel::set_role(
+                    self,
+                    parent.as_ref().map(|p| &p.xdg_toplevel),
+                    client_state,
+                    decoration_behavior,
+                )
+                .location(loc!())?;
+                self.parent_id = parent.map(|p| p.surface_id);
             },
-            WaylandWindowType::Popup => match parent {
-                None => {
-                    debug!(
-                        "creating xdg_toplevel for {self:?} instead of popup because parent was None"
-                    );
-                    self.parent_id = None;
-                    XWaylandXdgToplevel::set_role(self, client_state, decoration_behavior)
-                        .location(loc!())?;
-                },
-                Some(X11Parent {
-                    for_popup: Some(popup_parent),
-                    ..
-                }) => {
-                    debug!("creating xdg_popup for {self:?}");
-                    self.parent_id = Some(popup_parent.surface_id.clone());
-                    XWaylandXdgPopup::set_role(
-                        self,
-                        &popup_parent,
-                        &client_state.xdg_shell_state,
-                        &client_state.qh,
-                    )
-                    .location(loc!())?;
-                },
-                Some(X11Parent {
-                    surface_id,
-                    for_popup: None,
-                    for_subsurface,
-                }) => {
-                    debug!(
-                        "creating subsurface for {self:?} instead of popup because parent has no xdg_surface ancestor"
-                    );
-                    self.parent_id = Some(surface_id);
-                    XWaylandSubSurface::set_role(
-                        self,
-                        for_subsurface,
-                        client_state,
-                        decoration_behavior,
-                    )
-                    .location(loc!())?;
-                },
+            X11RoleTarget::Popup(popup_parent) => {
+                debug!("creating xdg_popup for {self:?}");
+                XWaylandXdgPopup::set_role(
+                    self,
+                    &popup_parent,
+                    &client_state.xdg_shell_state,
+                    &client_state.qh,
+                )
+                .location(loc!())?;
+                self.parent_id = Some(popup_parent.surface_id);
             },
-            WaylandWindowType::SubSurface => match parent {
-                Some(parent) => {
-                    debug!("creating subsurface for {self:?}");
-                    self.parent_id = Some(parent.surface_id);
-                    XWaylandSubSurface::set_role(
-                        self,
-                        parent.for_subsurface,
-                        client_state,
-                        decoration_behavior,
-                    )
-                    .location(loc!())?;
-                },
-                None => {
-                    debug!(
-                        "creating xdg_toplevel for {self:?} instead of subsurface because parent was None"
-                    );
-                    self.parent_id = None;
-                    XWaylandXdgToplevel::set_role(self, client_state, decoration_behavior)
-                        .location(loc!())?;
-                },
-            },
-            // TODO: do we need a None for hidden helper windows?
         }
 
         Ok(())
@@ -560,7 +527,6 @@ impl WaylandSurface for XWaylandSurface {
                 remote_xdg_toplevel.local_window.wl_surface()
             },
             Some(Role::XdgPopup(remote_xdg_popup)) => remote_xdg_popup.local_popup.wl_surface(),
-            Some(Role::SubSurface(remote_subsurface)) => remote_subsurface.wl_surface(),
         }
     }
 }
@@ -985,6 +951,14 @@ impl WprsState {
         // outer `wl_seat.release()`, and `HostRegistryTeardown`.
         self.teardown_dnd();
         self.clear_all_outer_keyboard_shortcuts_inhibitors();
+        // Destroy child `xdg_popup`s strictly before their parent `xdg_surface`s
+        // (and every toplevel's `HostXdgDialog` drops strictly before its
+        // `local_window` and `HostXdgWmDialog`).
+        for surface in self.surfaces.values_mut() {
+            if matches!(surface.role, Some(Role::XdgPopup(_))) {
+                surface.role = None;
+            }
+        }
         self.surfaces.clear();
         self.surface_bimap.clear();
         if let Some(mut outer) = self.outer.take() {
@@ -995,15 +969,40 @@ impl WprsState {
         }
     }
 
+    pub(crate) fn has_mapped_popup_children(&self, surface_id: &CompositorObjectId) -> bool {
+        self.surfaces.get(surface_id).is_some_and(|xws| {
+            xws.children.iter().any(|child_id| {
+                self.surfaces
+                    .get(child_id)
+                    .is_some_and(|child| matches!(child.role, Some(Role::XdgPopup(_))))
+            })
+        })
+    }
+
     #[instrument(skip(self), level = "debug")]
     pub fn remove_surface(&mut self, surface_id: &CompositorObjectId) {
-        let children = match self.surfaces.get(surface_id) {
-            Some(surface) => surface.children.clone(),
-            None => HashSet::new(),
-        };
+        let children: Vec<CompositorObjectId> = self
+            .surfaces
+            .get(surface_id)
+            .map(|surface| surface.children.iter().cloned().collect())
+            .unwrap_or_default();
 
-        for child in children {
-            self.remove_surface(&child);
+        // Destroy child `xdg_popup`s recursively before this surface drops,
+        // while detaching surviving transient `xdg_toplevel` children so
+        // closing a parent window never closes its open dialogs.
+        for child_id in children {
+            let is_popup = self
+                .surfaces
+                .get(&child_id)
+                .is_some_and(|child| matches!(child.role, Some(Role::XdgPopup(_))));
+            if is_popup {
+                self.remove_surface(&child_id);
+            } else if let Some(child) = self.surfaces.get_mut(&child_id) {
+                child.parent_id = None;
+                if let Some(Role::XdgToplevel(toplevel)) = &child.role {
+                    toplevel.local_window.set_parent(None);
+                }
+            }
         }
 
         // Tear down any active outer DnD state and `zwp_keyboard_shortcuts_inhibitor_v1`
@@ -1205,9 +1204,12 @@ impl WprsState {
         }));
 
         let output_rects = self.compositor_state.output_logical_rects();
-        let Some(xwayland_surface) =
-            xsurface_from_client_surface(&self.surface_bimap, &mut self.surfaces, surface)
+        let Some(compositor_surface_id) = self.surface_bimap.get_by_right(&surface.id()).cloned()
         else {
+            return;
+        };
+        let has_popup_children = self.has_mapped_popup_children(&compositor_surface_id);
+        let Some(xwayland_surface) = self.surfaces.get_mut(&compositor_surface_id) else {
             return;
         };
 
@@ -1225,12 +1227,12 @@ impl WprsState {
 
         xwayland_surface.output_ids = new_ids;
 
-        // When a configured toplevel with no active child popups/subsurfaces
-        // moves onto a different output, move its X11 geometry into that output
-        // so RandR-aware apps query the right monitor bounds.
+        // When a configured toplevel with no active child popups moves onto a
+        // different output, move its X11 geometry into that output so
+        // RandR-aware apps query the right monitor bounds.
         if let Some(Role::XdgToplevel(toplevel)) = &xwayland_surface.role
             && toplevel.configured
-            && xwayland_surface.children.is_empty()
+            && !has_popup_children
             && let Some(x11_surface) = &xwayland_surface.x11_surface
         {
             let geo = x11_surface.geometry();

@@ -14,238 +14,6 @@
 
 use super::*;
 
-fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
-    Rectangle::new((x, y).into(), (w, h).into())
-}
-
-/// Simulates what `AdwaitaFrame` border-local pointer coordinates the
-/// Wayland compositor delivers for a cursor displaced by `(dx, dy)` in
-/// screen space once the window is at `cur_geo`.
-fn simulated_border_pointer(
-    start_geo: Rectangle<i32, Logical>,
-    cur_geo: Rectangle<i32, Logical>,
-    anchor: SubSurfaceResizeAnchor,
-    start_pointer: (f64, f64),
-    screen_delta: (f64, f64),
-) -> (f64, f64) {
-    let origin_shift_x = match anchor {
-        SubSurfaceResizeAnchor::TopRight => {
-            (cur_geo.loc.x + cur_geo.size.w) - (start_geo.loc.x + start_geo.size.w)
-        },
-        SubSurfaceResizeAnchor::TopLeft | SubSurfaceResizeAnchor::BottomLeft => {
-            cur_geo.loc.x - start_geo.loc.x
-        },
-    };
-    let origin_shift_y = match anchor {
-        SubSurfaceResizeAnchor::BottomLeft => {
-            (cur_geo.loc.y + cur_geo.size.h) - (start_geo.loc.y + start_geo.size.h)
-        },
-        SubSurfaceResizeAnchor::TopLeft | SubSurfaceResizeAnchor::TopRight => {
-            cur_geo.loc.y - start_geo.loc.y
-        },
-    };
-    (
-        start_pointer.0 + screen_delta.0 - f64::from(origin_shift_x),
-        start_pointer.1 + screen_delta.1 - f64::from(origin_shift_y),
-    )
-}
-
-#[test]
-fn test_resize_edge_cursor_all_edges() {
-    assert_eq!(resize_edge_cursor(ResizeEdge::Top), CursorIcon::NResize);
-    assert_eq!(
-        resize_edge_cursor(ResizeEdge::TopRight),
-        CursorIcon::NeResize
-    );
-    assert_eq!(resize_edge_cursor(ResizeEdge::Right), CursorIcon::EResize);
-    assert_eq!(
-        resize_edge_cursor(ResizeEdge::BottomRight),
-        CursorIcon::SeResize
-    );
-    assert_eq!(resize_edge_cursor(ResizeEdge::Bottom), CursorIcon::SResize);
-    assert_eq!(
-        resize_edge_cursor(ResizeEdge::BottomLeft),
-        CursorIcon::SwResize
-    );
-    assert_eq!(resize_edge_cursor(ResizeEdge::Left), CursorIcon::WResize);
-    assert_eq!(
-        resize_edge_cursor(ResizeEdge::TopLeft),
-        CursorIcon::NwResize
-    );
-    assert_eq!(resize_edge_cursor(ResizeEdge::None), CursorIcon::Default);
-}
-
-#[test]
-fn test_subsurface_resize_geometry_all_edges_and_multi_step_drag() {
-    let start = rect(100, 200, 300, 240);
-    let min = Some((120, 100));
-    let max = Some((450, 360));
-
-    // Simulate a 4-step drag for every `(edge, anchor)` pair produced by
-    // `AdwaitaFrame`'s 4 border subsurfaces (`Top`, `Bottom`, `Left`, `Right`),
-    // including stationary holds and reversals past clamping limits. Corner
-    // drags initiated from `Right` (`TopRight`/`BottomRight`, `TopRight`
-    // anchor) and `Left` (`BottomLeft`, `TopLeft` anchor) have distinct origin
-    // shifts from the same corners initiated on `Top` or `Bottom`.
-    let cases: &[(
-        ResizeEdge,
-        SubSurfaceResizeAnchor,
-        (f64, f64),
-        &[(f64, f64)],
-        Rectangle<i32, Logical>,
-    )] = &[
-        (
-            ResizeEdge::Right,
-            SubSurfaceResizeAnchor::TopRight,
-            (2.0, 50.0),
-            &[(20.0, 10.0), (20.0, 10.0), (200.0, 0.0), (50.0, 0.0)],
-            rect(100, 200, 350, 240),
-        ),
-        (
-            ResizeEdge::Left,
-            SubSurfaceResizeAnchor::TopLeft,
-            (2.0, 50.0),
-            &[(-25.0, 15.0), (-25.0, 15.0), (250.0, 0.0), (40.0, 0.0)],
-            rect(140, 200, 260, 240),
-        ),
-        (
-            ResizeEdge::Bottom,
-            SubSurfaceResizeAnchor::BottomLeft,
-            (150.0, 2.0),
-            &[(10.0, 30.0), (10.0, 30.0), (0.0, 200.0), (0.0, -40.0)],
-            rect(100, 200, 300, 200),
-        ),
-        (
-            ResizeEdge::Top,
-            SubSurfaceResizeAnchor::TopLeft,
-            (150.0, 2.0),
-            &[(10.0, -30.0), (10.0, -30.0), (0.0, 200.0), (0.0, 50.0)],
-            rect(100, 250, 300, 190),
-        ),
-        (
-            ResizeEdge::TopLeft,
-            SubSurfaceResizeAnchor::TopLeft,
-            (2.0, 2.0),
-            &[(-20.0, -15.0), (-20.0, -15.0), (250.0, 250.0), (30.0, 20.0)],
-            rect(130, 220, 270, 220),
-        ),
-        // `TopRight` initiated from `PartId::Top` (`TopLeft` anchor).
-        (
-            ResizeEdge::TopRight,
-            SubSurfaceResizeAnchor::TopLeft,
-            (306.0, 2.0),
-            &[(10.0, -5.0), (10.0, -5.0), (30.0, -5.0), (30.0, -5.0)],
-            rect(100, 195, 330, 245),
-        ),
-        // `TopRight` initiated from `PartId::Right` (`TopRight` anchor).
-        (
-            ResizeEdge::TopRight,
-            SubSurfaceResizeAnchor::TopRight,
-            (4.0, 4.0),
-            &[(10.0, -5.0), (10.0, -5.0), (30.0, -5.0), (30.0, -5.0)],
-            rect(100, 195, 330, 245),
-        ),
-        // `BottomLeft` initiated from `PartId::Bottom` (`BottomLeft` anchor).
-        (
-            ResizeEdge::BottomLeft,
-            SubSurfaceResizeAnchor::BottomLeft,
-            (2.0, 2.0),
-            &[(-15.0, 25.0), (-15.0, 25.0), (50.0, -30.0), (50.0, -30.0)],
-            rect(150, 200, 250, 210),
-        ),
-        // `BottomLeft` initiated from `PartId::Left` (`TopLeft` anchor).
-        (
-            ResizeEdge::BottomLeft,
-            SubSurfaceResizeAnchor::TopLeft,
-            (40.0, 260.0),
-            &[(-15.0, 25.0), (-15.0, 25.0), (50.0, -30.0), (50.0, -30.0)],
-            rect(150, 200, 250, 210),
-        ),
-        // `BottomRight` initiated from `PartId::Bottom` (`BottomLeft` anchor).
-        (
-            ResizeEdge::BottomRight,
-            SubSurfaceResizeAnchor::BottomLeft,
-            (306.0, 2.0),
-            &[(15.0, 20.0), (15.0, 20.0), (40.0, 35.0), (40.0, 35.0)],
-            rect(100, 200, 340, 275),
-        ),
-        // `BottomRight` initiated from `PartId::Right` (`TopRight` anchor).
-        (
-            ResizeEdge::BottomRight,
-            SubSurfaceResizeAnchor::TopRight,
-            (4.0, 260.0),
-            &[(15.0, 20.0), (15.0, 20.0), (40.0, 35.0), (40.0, 35.0)],
-            rect(100, 200, 340, 275),
-        ),
-        (
-            ResizeEdge::None,
-            SubSurfaceResizeAnchor::TopLeft,
-            (10.0, 10.0),
-            &[(50.0, 50.0)],
-            start,
-        ),
-    ];
-
-    for &(edge, anchor, start_ptr, steps, expected_final) in cases {
-        let mut cur = start;
-        for &screen_delta in steps {
-            let ptr = simulated_border_pointer(start, cur, anchor, start_ptr, screen_delta);
-            let next = compute_subsurface_resize_geometry(
-                start, cur, edge, anchor, start_ptr, ptr, min, max,
-            );
-            // Re-running with unchanged cursor after applying `next` must be idempotent.
-            let ptr_after = simulated_border_pointer(start, next, anchor, start_ptr, screen_delta);
-            let steady = compute_subsurface_resize_geometry(
-                start, next, edge, anchor, start_ptr, ptr_after, min, max,
-            );
-            assert_eq!(
-                steady, next,
-                "drift detected for edge {edge:?} ({anchor:?}) at {screen_delta:?}"
-            );
-            cur = next;
-        }
-        assert_eq!(
-            cur, expected_final,
-            "final rect mismatch for edge {edge:?} ({anchor:?})"
-        );
-    }
-
-    // Clamping at `min_size` anchors the opposite edge (`start_x + start_w`
-    // for Left/TopLeft, `start_y + start_h` for Top/TopLeft).
-    let clamped_tl = compute_subsurface_resize_geometry(
-        start,
-        start,
-        ResizeEdge::TopLeft,
-        SubSurfaceResizeAnchor::TopLeft,
-        (2.0, 2.0),
-        (500.0, 500.0),
-        min,
-        max,
-    );
-    assert_eq!(clamped_tl, rect(280, 340, 120, 100));
-    assert_eq!(
-        clamped_tl.loc.x + clamped_tl.size.w,
-        start.loc.x + start.size.w
-    );
-    assert_eq!(
-        clamped_tl.loc.y + clamped_tl.size.h,
-        start.loc.y + start.size.h
-    );
-
-    // Invalid `max < min` and negative/zero bounds must not panic.
-    let bad_hints = compute_subsurface_resize_geometry(
-        start,
-        start,
-        ResizeEdge::BottomRight,
-        SubSurfaceResizeAnchor::BottomLeft,
-        (306.0, 2.0),
-        (506.0, 102.0),
-        Some((200, -5)),
-        Some((100, 0)),
-    );
-    assert_eq!(bad_hints, rect(100, 200, 500, 340));
-}
-
 #[test]
 fn test_motif_decoration_policy_flags_all_exclusion_and_capabilities() {
     // Default (no _MOTIF_WM_HINTS): full decorations and functions.
@@ -360,7 +128,7 @@ fn test_motif_decoration_policy_flags_all_exclusion_and_capabilities() {
 }
 
 #[test]
-fn test_should_decorate_toplevel_and_subsurface_matrix() {
+fn test_should_decorate_toplevel_matrix() {
     let decorated = MotifDecorationPolicy::from_hints(&MwmHints::default());
     let borderless = MotifDecorationPolicy::from_hints(&MwmHints {
         decorations: Some(MwmDecorationsHint::empty()),
@@ -403,44 +171,13 @@ fn test_should_decorate_toplevel_and_subsurface_matrix() {
             ));
         }
     }
-
-    // Subsurface matrix: override-redirect is never decorated; non-OR respects
-    // DecorationBehavior and MotifHints.
-    for behavior in [
-        DecorationBehavior::Auto,
-        DecorationBehavior::AlwaysEnabled,
-        DecorationBehavior::AlwaysDisabled,
-    ] {
-        for policy in [decorated, borderless] {
-            assert!(!should_decorate_subsurface(behavior, true, policy));
-        }
-    }
-    assert!(should_decorate_subsurface(
-        DecorationBehavior::Auto,
-        false,
-        decorated,
-    ));
-    assert!(!should_decorate_subsurface(
-        DecorationBehavior::Auto,
-        false,
-        borderless,
-    ));
-    assert!(should_decorate_subsurface(
-        DecorationBehavior::AlwaysEnabled,
-        false,
-        borderless,
-    ));
-    assert!(!should_decorate_subsurface(
-        DecorationBehavior::AlwaysDisabled,
-        false,
-        decorated,
-    ));
 }
 
 #[cfg(not(miri))]
 mod wire {
     use std::collections::HashMap;
     use std::collections::HashSet;
+    use std::num::NonZeroU32;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::process::Stdio;
@@ -455,6 +192,7 @@ mod wire {
     use calloop::Mode;
     use calloop::PostAction;
     use calloop::generic::Generic;
+    use sctk_adwaita::AdwaitaFrame;
     use sctk_adwaita::FrameConfig;
     use sctk_adwaita::theme::ColorTheme;
     use smithay::backend::input::ButtonState;
@@ -471,18 +209,30 @@ mod wire {
     use smithay::output::Scale as OutputScale;
     use smithay::output::Subpixel;
     use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as ServerDecoMode;
+    use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_dialog_v1;
+    use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_dialog_v1::XdgDialogV1 as ServerXdgDialogV1;
+    use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_wm_dialog_v1;
+    use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_wm_dialog_v1::XdgWmDialogV1 as ServerXdgWmDialogV1;
     use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as ServerToplevelState;
     use smithay::reexports::wayland_server::Client as ServerClient;
+    use smithay::reexports::wayland_server::DataInit;
+    use smithay::reexports::wayland_server::Dispatch as ServerDispatch;
     use smithay::reexports::wayland_server::Display;
+    use smithay::reexports::wayland_server::DisplayHandle;
+    use smithay::reexports::wayland_server::GlobalDispatch;
+    use smithay::reexports::wayland_server::New;
     use smithay::reexports::wayland_server::Resource;
     use smithay::reexports::wayland_server::backend::ClientData;
     use smithay::reexports::wayland_server::backend::ClientId;
     use smithay::reexports::wayland_server::backend::DisconnectReason;
+    use smithay::reexports::wayland_server::backend::GlobalId;
     use smithay::reexports::wayland_server::backend::ObjectId as ServerObjectId;
     use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer as ServerWlBuffer;
     use smithay::reexports::wayland_server::protocol::wl_output::WlOutput as ServerWlOutput;
     use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat as ServerWlSeat;
     use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
+    use smithay::utils::Logical;
+    use smithay::utils::Rectangle;
     use smithay::utils::SERIAL_COUNTER;
     use smithay::utils::Serial as ServerSerial;
     use smithay::utils::Transform as ServerTransform;
@@ -527,10 +277,13 @@ mod wire {
     use smithay_client_toolkit::output::OutputState;
     use smithay_client_toolkit::reexports::client::Dispatch;
     use smithay_client_toolkit::reexports::client::EventQueue;
+    use smithay_client_toolkit::reexports::client::QueueHandle;
+    use smithay_client_toolkit::reexports::client::backend::ObjectId;
     use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
     use smithay_client_toolkit::reexports::client::protocol::wl_callback;
     use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as ClientTransform;
     use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
+    use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
     use smithay_client_toolkit::reexports::csd_frame::WindowState;
     use smithay_client_toolkit::registry::ProvidesRegistryState;
     use smithay_client_toolkit::registry::RegistryState;
@@ -539,7 +292,6 @@ mod wire {
     use smithay_client_toolkit::seat::SeatHandler;
     use smithay_client_toolkit::seat::SeatState;
     use smithay_client_toolkit::seat::pointer::PointerHandler;
-    use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
     use smithay_client_toolkit::shell::WaylandSurface;
     use smithay_client_toolkit::shell::xdg::XdgShell;
     use smithay_client_toolkit::shell::xdg::window::Window;
@@ -561,6 +313,7 @@ mod wire {
     use x11rb::wrapper::ConnectionExt as _;
 
     use super::*;
+    use crate::serialization::xdg_shell::DialogHint;
 
     #[derive(Default)]
     struct TestClientData {
@@ -595,9 +348,23 @@ mod wire {
         primary_selection_state: ServerPrimarySelectionState,
         _output_manager_state: OutputManagerState,
         _output: Option<ServerOutput>,
+        xdg_dialog_global: Option<GlobalId>,
         next_decoration_mode: ServerDecoMode,
         configure_activated: bool,
         toplevels: Vec<ToplevelSurface>,
+        live_toplevels: HashSet<ServerObjectId>,
+        live_popups: HashSet<ServerObjectId>,
+        toplevel_parents: HashMap<ServerObjectId, Option<ServerObjectId>>,
+        xdg_dialogs: HashMap<ServerObjectId, ServerXdgDialogV1>,
+        dialog_hints: HashMap<ServerObjectId, DialogHint>,
+        dialog_set_before_initial_commit: HashSet<ServerObjectId>,
+        dialog_created_count: usize,
+        dialog_destroyed_count: usize,
+        dialog_destroyed_after_toplevel: usize,
+        dialog_manager_destroyed: usize,
+        dialog_destroyed_after_manager: usize,
+        popup_destroyed_after_parent: usize,
+        popup_parents: HashMap<ServerObjectId, ServerObjectId>,
         surfaces: HashMap<ServerObjectId, SurfaceSnapshot>,
         live_buffers: HashMap<ServerObjectId, ServerObjectId>,
         peak_live_buffers: usize,
@@ -650,9 +417,23 @@ mod wire {
                 primary_selection_state: ServerPrimarySelectionState::new::<Self>(dh),
                 _output_manager_state: OutputManagerState::new_with_xdg_output::<Self>(dh),
                 _output: Some(output),
+                xdg_dialog_global: Some(dh.create_global::<Self, ServerXdgWmDialogV1, _>(1, ())),
                 next_decoration_mode: ServerDecoMode::ClientSide,
                 configure_activated: true,
                 toplevels: Vec::new(),
+                live_toplevels: HashSet::new(),
+                live_popups: HashSet::new(),
+                toplevel_parents: HashMap::new(),
+                xdg_dialogs: HashMap::new(),
+                dialog_hints: HashMap::new(),
+                dialog_set_before_initial_commit: HashSet::new(),
+                dialog_created_count: 0,
+                dialog_destroyed_count: 0,
+                dialog_destroyed_after_toplevel: 0,
+                dialog_manager_destroyed: 0,
+                dialog_destroyed_after_manager: 0,
+                popup_destroyed_after_parent: 0,
+                popup_parents: HashMap::new(),
                 surfaces: HashMap::new(),
                 live_buffers: HashMap::new(),
                 peak_live_buffers: 0,
@@ -826,10 +607,43 @@ mod wire {
         }
 
         fn new_toplevel(&mut self, surface: ToplevelSurface) {
+            let sid = surface.wl_surface().id();
+            self.live_toplevels.insert(sid.clone());
+            self.toplevel_parents.insert(sid, None);
             self.toplevels.push(surface);
         }
 
-        fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
+        fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+            let sid = surface.wl_surface().id();
+            self.live_toplevels.remove(&sid);
+            if self.xdg_dialogs.contains_key(&sid) {
+                self.dialog_destroyed_after_toplevel += 1;
+            }
+            if self.popup_parents.values().any(|parent| parent == &sid) {
+                self.popup_destroyed_after_parent += 1;
+            }
+        }
+
+        fn parent_changed(&mut self, surface: ToplevelSurface) {
+            let sid = surface.wl_surface().id();
+            let parent_id = surface.parent().map(|p| p.id());
+            self.toplevel_parents.insert(sid, parent_id);
+        }
+
+        fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+            let sid = surface.wl_surface().id();
+            self.live_popups.insert(sid.clone());
+            if let Some(parent) = surface.get_parent_surface() {
+                self.popup_parents.insert(sid, parent.id());
+            }
+            let _ = surface.send_configure();
+        }
+
+        fn popup_destroyed(&mut self, surface: PopupSurface) {
+            let sid = surface.wl_surface().id();
+            self.live_popups.remove(&sid);
+            self.popup_parents.remove(&sid);
+        }
 
         fn grab(&mut self, _surface: PopupSurface, _seat: ServerWlSeat, _serial: ServerSerial) {}
 
@@ -964,6 +778,93 @@ mod wire {
     }
 
     impl ServerOutputHandler for TestOuterHost {}
+
+    impl GlobalDispatch<ServerXdgWmDialogV1, ()> for TestOuterHost {
+        fn bind(
+            _state: &mut Self,
+            _dh: &DisplayHandle,
+            _client: &ServerClient,
+            resource: New<ServerXdgWmDialogV1>,
+            _global_data: &(),
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            data_init.init(resource, ());
+        }
+    }
+
+    impl ServerDispatch<ServerXdgWmDialogV1, ()> for TestOuterHost {
+        fn request(
+            state: &mut Self,
+            _client: &ServerClient,
+            resource: &ServerXdgWmDialogV1,
+            request: xdg_wm_dialog_v1::Request,
+            _data: &(),
+            _dh: &DisplayHandle,
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            match request {
+                xdg_wm_dialog_v1::Request::GetXdgDialog { id, toplevel } => {
+                    let tl = state
+                        .toplevels
+                        .iter()
+                        .find(|t| t.xdg_toplevel() == &toplevel)
+                        .expect("get_xdg_dialog targeted unknown xdg_toplevel")
+                        .clone();
+                    let sid = tl.wl_surface().id();
+                    if state.xdg_dialogs.contains_key(&sid) {
+                        resource.post_error(
+                            xdg_wm_dialog_v1::Error::AlreadyUsed,
+                            "xdg_toplevel already has an xdg_dialog_v1",
+                        );
+                        return;
+                    }
+                    let dialog = data_init.init(id, sid.clone());
+                    state.dialog_created_count += 1;
+                    state.xdg_dialogs.insert(sid.clone(), dialog);
+                    if !tl.is_initial_configure_sent() {
+                        state.dialog_set_before_initial_commit.insert(sid.clone());
+                    }
+                    state.dialog_hints.insert(sid, DialogHint::Dialog);
+                },
+                xdg_wm_dialog_v1::Request::Destroy => {
+                    if !state.xdg_dialogs.is_empty() {
+                        state.dialog_destroyed_after_manager += 1;
+                    }
+                    state.dialog_manager_destroyed += 1;
+                },
+                _ => {},
+            }
+        }
+    }
+
+    impl ServerDispatch<ServerXdgDialogV1, ServerObjectId> for TestOuterHost {
+        fn request(
+            state: &mut Self,
+            _client: &ServerClient,
+            resource: &ServerXdgDialogV1,
+            request: xdg_dialog_v1::Request,
+            sid: &ServerObjectId,
+            _dh: &DisplayHandle,
+            _data_init: &mut DataInit<'_, Self>,
+        ) {
+            match request {
+                xdg_dialog_v1::Request::SetModal => {
+                    state.dialog_hints.insert(sid.clone(), DialogHint::Modal);
+                },
+                xdg_dialog_v1::Request::UnsetModal => {
+                    state.dialog_hints.insert(sid.clone(), DialogHint::Dialog);
+                },
+                xdg_dialog_v1::Request::Destroy => {
+                    if state.xdg_dialogs.get(sid) == Some(resource) {
+                        state.xdg_dialogs.remove(sid);
+                    }
+                    state.dialog_destroyed_count += 1;
+                    state.dialog_hints.insert(sid.clone(), DialogHint::None);
+                },
+                _ => {},
+            }
+        }
+    }
 
     smithay::delegate_dispatch2!(TestOuterHost);
 
@@ -1130,7 +1031,7 @@ mod wire {
     }
 
     #[test]
-    fn test_adwaita_frame_hover_leak_timestamps_title_scale_and_anchors_wire() {
+    fn test_adwaita_frame_hover_leak_timestamps_title_and_scale_wire() {
         let mut display: Display<TestOuterHost> = Display::new().unwrap();
         let mut dh = display.handle();
         let (mut server, server_seat) = TestOuterHost::new(&dh);
@@ -1260,37 +1161,7 @@ mod wire {
         direct_roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
         assert_eq!(part_ids.len(), 5, "all 5 AdwaitaFrame roles must be mapped");
 
-        // 1. Verify `detect_resize_anchor` on all 4 real border subsurfaces at
-        //    normal (320x200) and degenerate (1x1) sizes without dirtying frame.
-        for &(w, h) in &[(320u32, 200u32), (1u32, 1u32), (320u32, 200u32)] {
-            frame.resize(NonZeroU32::new(w).unwrap(), NonZeroU32::new(h).unwrap());
-            frame.draw();
-            window.wl_surface().commit();
-            direct_roundtrip(&mut display, &mut server, &conn, &mut queue, &mut client);
-            assert!(!frame.is_dirty());
-
-            for &(role, expected_anchor) in &[
-                ("top", SubSurfaceResizeAnchor::TopLeft),
-                ("left", SubSurfaceResizeAnchor::TopLeft),
-                ("right", SubSurfaceResizeAnchor::TopRight),
-                ("bottom", SubSurfaceResizeAnchor::BottomLeft),
-            ] {
-                let id = &part_ids[role];
-                let _ = frame.click_point_moved(Duration::ZERO, id, 2.0, 2.0);
-                assert_eq!(
-                    detect_resize_anchor(&mut frame, id, (2.0, 2.0)),
-                    expected_anchor,
-                    "wrong resize anchor for {role} at {w}x{h}"
-                );
-                assert!(
-                    !frame.is_dirty(),
-                    "detect_resize_anchor must not dirty the frame ({role})"
-                );
-            }
-            frame.click_point_left();
-        }
-
-        // 2. Locate a real header button regardless of host `button-layout`,
+        // 1. Locate a real header button regardless of host `button-layout`,
         //    verify hover highlight + hover-leave cleanup, 0 redraws on
         //    non-button leave, and zero buffer/pool leaks over 120 cycles.
         let header_id = part_ids["header"].clone();
@@ -2183,16 +2054,20 @@ mod wire {
         }
         assert_eq!(h.outer_host.live_buffers_for_children(&csd_id), 5);
 
-        // 8. Transient dialog (`Role::SubSurface`) creates decorated `AdwaitaFrame`,
-        //    renders dynamic title updates, and responds to `preferred_buffer_scale(2)`.
+        // 8. Transient dialog (`Role::XdgToplevel` with `set_parent` +
+        //    `xdg_dialog_v1`, even when placed at off-screen negative X11
+        //    coordinates) creates decorated `AdwaitaFrame` on Client configure,
+        //    repositions X11 geometry onto the active output, renders dynamic
+        //    title updates, and responds to `preferred_buffer_scale(2)`.
+        let toplevels_before_dialog = h.outer_host.toplevels.len();
         let win_dialog = xconn.generate_id().unwrap();
         xconn
             .create_window(
                 x11rb::COPY_DEPTH_FROM_PARENT,
                 win_dialog,
                 root,
-                140,
-                140,
+                -3618,
+                -1377,
                 220,
                 120,
                 0,
@@ -2216,37 +2091,55 @@ mod wire {
 
         assert!(
             h.wait_until(Duration::from_secs(5), |h| {
-                h.state.surfaces.values().any(|s| {
-                    s.x11_surface
-                        .as_ref()
-                        .is_some_and(|x| x.window_id() == win_dialog)
-                        && matches!(s.role, Some(Role::SubSurface(_)))
-                })
+                h.outer_host.toplevels.len() == toplevels_before_dialog + 1
+                    && h.state.surfaces.values().any(|s| {
+                        s.x11_surface
+                            .as_ref()
+                            .is_some_and(|x| x.window_id() == win_dialog)
+                            && matches!(&s.role, Some(Role::XdgToplevel(tl)) if tl.configured)
+                    })
             }),
-            "transient X11 dialog did not get Role::SubSurface"
+            "transient X11 dialog did not get configured Role::XdgToplevel"
         );
         paint_x11_window(&xconn, win_dialog, 220, 120);
 
-        let mut dialog_surface: Option<ServerWlSurface> = None;
+        let dialog_surface = h.outer_host.toplevels[toplevels_before_dialog]
+            .wl_surface()
+            .clone();
+        let dialog_id = dialog_surface.id();
         assert!(
             h.wait_until(Duration::from_secs(5), |h| {
-                let candidate = h
-                    .outer_host
-                    .child_snapshots(&csd_id)
-                    .into_iter()
-                    .find(|snap| h.outer_host.child_snapshots(&snap.surface.id()).len() == 5)
-                    .map(|snap| snap.surface.clone());
-                if let Some(surf) = candidate {
-                    dialog_surface = Some(surf);
-                    true
-                } else {
-                    false
-                }
+                h.outer_host.child_snapshots(&dialog_id).len() == 5
+                    && h.outer_host.header_snapshot(&dialog_id).is_some()
+                    && h.outer_host.toplevel_parents.get(&dialog_id) == Some(&Some(csd_id.clone()))
+                    && h.outer_host.dialog_hints.get(&dialog_id) == Some(&DialogHint::Dialog)
             }),
-            "transient X11 dialog did not materialize as decorated SubSurface with 5 frame parts"
+            "transient X11 dialog did not materialize as decorated parented XdgToplevel dialog"
         );
-        let dialog_surface = dialog_surface.unwrap();
-        let dialog_id = dialog_surface.id();
+        assert!(
+            h.outer_host
+                .dialog_set_before_initial_commit
+                .contains(&dialog_id),
+            "xdg_wm_dialog_v1.get_xdg_dialog must be sent before initial wl_surface.commit"
+        );
+        let dialog_x11_geo = h
+            .state
+            .surfaces
+            .values()
+            .find(|s| {
+                s.x11_surface
+                    .as_ref()
+                    .is_some_and(|x| x.window_id() == win_dialog)
+            })
+            .unwrap()
+            .x11_surface
+            .as_ref()
+            .unwrap()
+            .geometry();
+        assert!(
+            dialog_x11_geo.loc.x >= 0 && dialog_x11_geo.loc.y >= 0,
+            "transient toplevel X11 geometry must land on the active output, got {dialog_x11_geo:?}"
+        );
         let dialog_header_1 = h
             .outer_host
             .header_snapshot(&dialog_id)
@@ -2266,7 +2159,7 @@ mod wire {
                     .header_snapshot(&dialog_id)
                     .is_some_and(|s| s.buffer_commits > dialog_commits_before)
             }),
-            "dynamic title change on transient SubSurface did not redraw header"
+            "dynamic title change on transient XdgToplevel did not redraw header"
         );
         let dialog_header_2 = h
             .outer_host
@@ -2276,7 +2169,7 @@ mod wire {
             .clone();
         assert_ne!(
             dialog_header_2, dialog_header_1,
-            "dynamic title change on SubSurface must change header pixels"
+            "dynamic title change on transient XdgToplevel must change header pixels"
         );
 
         dialog_surface.preferred_buffer_scale(2);
@@ -2286,11 +2179,581 @@ mod wire {
                     .header_snapshot(&dialog_id)
                     .is_some_and(|s| s.buffer_scale == 2 && s.height == 70)
             }),
-            "preferred_buffer_scale(2) on SubSurface did not update frame scale"
+            "preferred_buffer_scale(2) on transient XdgToplevel did not update frame scale"
         );
         for snap in h.outer_host.child_snapshots(&dialog_id) {
             assert_eq!(snap.buffer_scale, 2);
         }
+        assert_eq!(h.outer_host.dialog_destroyed_after_toplevel, 0);
+    }
+
+    #[test]
+    fn test_xwayland_transient_dialog_modal_reparent_and_parent_close_wire() {
+        let Some((mut h, display_num)) = LiveHarness::spawn(ServerDecoMode::ServerSide) else {
+            return;
+        };
+        let (xconn, screen_num) =
+            RustConnection::connect(Some(&format!(":{display_num}"))).unwrap();
+        let root = xconn.setup().roots[screen_num].root;
+        let net_wm_state = intern_atom(&xconn, b"_NET_WM_STATE");
+        let net_wm_state_modal = intern_atom(&xconn, b"_NET_WM_STATE_MODAL");
+        let net_wm_window_type = intern_atom(&xconn, b"_NET_WM_WINDOW_TYPE");
+        let net_wm_window_type_dialog = intern_atom(&xconn, b"_NET_WM_WINDOW_TYPE_DIALOG");
+        let net_wm_window_type_normal = intern_atom(&xconn, b"_NET_WM_WINDOW_TYPE_NORMAL");
+
+        fn find_surface_for_win(
+            state: &WprsState,
+            win: u32,
+        ) -> Option<&crate::xwayland_xdg_shell::XWaylandSurface> {
+            state
+                .surfaces
+                .values()
+                .find(|s| s.x11_surface.as_ref().is_some_and(|x| x.window_id() == win))
+        }
+
+        // 1. Map two root toplevel parents (`parent_a`, `parent_b`) in SSD mode.
+        let parent_a = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                parent_a,
+                root,
+                40,
+                40,
+                400,
+                300,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        xconn.map_window(parent_a).unwrap();
+
+        let parent_b = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                parent_b,
+                root,
+                100,
+                100,
+                400,
+                300,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        xconn.map_window(parent_b).unwrap();
+        xconn.flush().unwrap();
+
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevels.len() == 2
+                    && find_surface_for_win(&h.state, parent_a).is_some_and(
+                        |s| matches!(&s.role, Some(Role::XdgToplevel(tl)) if tl.configured),
+                    )
+                    && find_surface_for_win(&h.state, parent_b).is_some_and(
+                        |s| matches!(&s.role, Some(Role::XdgToplevel(tl)) if tl.configured),
+                    )
+            }),
+            "parent toplevels did not configure"
+        );
+        let parent_a_outer = h.outer_host.toplevels[0].wl_surface().id();
+        let parent_b_outer = h.outer_host.toplevels[1].wl_surface().id();
+        assert_eq!(h.outer_host.dialog_created_count, 0);
+
+        // 2. Map a pre-map modal `Dialog` transient for `parent_a` in SSD mode.
+        let modal_dialog = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                modal_dialog,
+                root,
+                -2000,
+                -1500,
+                260,
+                160,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        xconn
+            .change_property32(
+                PropMode::REPLACE,
+                modal_dialog,
+                net_wm_window_type,
+                AtomEnum::ATOM,
+                &[net_wm_window_type_dialog],
+            )
+            .unwrap();
+        xconn
+            .change_property32(
+                PropMode::REPLACE,
+                modal_dialog,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[parent_a],
+            )
+            .unwrap();
+        xconn
+            .change_property32(
+                PropMode::REPLACE,
+                modal_dialog,
+                net_wm_state,
+                AtomEnum::ATOM,
+                &[net_wm_state_modal],
+            )
+            .unwrap();
+        xconn.map_window(modal_dialog).unwrap();
+        xconn.flush().unwrap();
+
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevels.len() == 3
+                    && find_surface_for_win(&h.state, modal_dialog).is_some_and(
+                        |s| matches!(&s.role, Some(Role::XdgToplevel(tl)) if tl.configured),
+                    )
+            }),
+            "pre-map modal dialog did not configure as Role::XdgToplevel"
+        );
+        let modal_outer = h.outer_host.toplevels[2].wl_surface().id();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevel_parents.get(&modal_outer)
+                    == Some(&Some(parent_a_outer.clone()))
+                    && h.outer_host.dialog_hints.get(&modal_outer) == Some(&DialogHint::Modal)
+            }),
+            "modal dialog must set parent and DialogHint::Modal"
+        );
+        assert!(
+            h.outer_host
+                .dialog_set_before_initial_commit
+                .contains(&modal_outer),
+            "modal dialog must create xdg_dialog_v1 before initial wl_surface.commit"
+        );
+        assert!(
+            h.outer_host.child_snapshots(&modal_outer).is_empty(),
+            "SSD modal dialog must not create Adwaita CSD subsurfaces"
+        );
+
+        // 3. Dynamic `_NET_WM_STATE` ClientMessage: unmodal -> Dialog (via
+        //    `unset_modal`, keeping the same `xdg_dialog_v1`), then re-modal.
+        let destroyed_before_unmodal = h.outer_host.dialog_destroyed_count;
+        send_net_wm_state_client_message(
+            &xconn,
+            root,
+            modal_dialog,
+            net_wm_state,
+            0, // _NET_WM_STATE_REMOVE
+            net_wm_state_modal,
+            0,
+        );
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.dialog_hints.get(&modal_outer) == Some(&DialogHint::Dialog)
+            }),
+            "unmodal ClientMessage on Dialog must call unset_modal"
+        );
+        assert_eq!(
+            h.outer_host.dialog_destroyed_count, destroyed_before_unmodal,
+            "unmodal on Dialog must keep xdg_dialog_v1 alive"
+        );
+
+        send_net_wm_state_client_message(
+            &xconn,
+            root,
+            modal_dialog,
+            net_wm_state,
+            1, // _NET_WM_STATE_ADD
+            net_wm_state_modal,
+            0,
+        );
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.dialog_hints.get(&modal_outer) == Some(&DialogHint::Modal)
+            }),
+            "modal ClientMessage on Dialog must call set_modal"
+        );
+
+        // 4. Dynamic modal toggle on a Normal toplevel: None -> Modal -> None
+        //    (creates then destroys `xdg_dialog_v1`).
+        send_net_wm_state_client_message(
+            &xconn,
+            root,
+            parent_b,
+            net_wm_state,
+            1, // _NET_WM_STATE_ADD
+            net_wm_state_modal,
+            0,
+        );
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.dialog_hints.get(&parent_b_outer) == Some(&DialogHint::Modal)
+            }),
+            "modal ClientMessage on Normal toplevel must create modal xdg_dialog_v1"
+        );
+        send_net_wm_state_client_message(
+            &xconn,
+            root,
+            parent_b,
+            net_wm_state,
+            0, // _NET_WM_STATE_REMOVE
+            net_wm_state_modal,
+            0,
+        );
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.dialog_hints.get(&parent_b_outer) == Some(&DialogHint::None)
+            }),
+            "unmodal ClientMessage on Normal toplevel must destroy xdg_dialog_v1"
+        );
+
+        // 5. Dynamic `WM_TRANSIENT_FOR` update + cycle rejection + clear on an
+        //    untyped transient window.
+        let untyped_child = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                untyped_child,
+                root,
+                120,
+                120,
+                200,
+                140,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        xconn
+            .change_property32(
+                PropMode::REPLACE,
+                untyped_child,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[parent_a],
+            )
+            .unwrap();
+        xconn.map_window(untyped_child).unwrap();
+        xconn.flush().unwrap();
+
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevels.len() == 4
+                    && find_surface_for_win(&h.state, untyped_child).is_some_and(
+                        |s| matches!(&s.role, Some(Role::XdgToplevel(tl)) if tl.configured),
+                    )
+            }),
+            "untyped transient child did not configure"
+        );
+        let untyped_outer = h.outer_host.toplevels[3].wl_surface().id();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevel_parents.get(&untyped_outer)
+                    == Some(&Some(parent_a_outer.clone()))
+                    && h.outer_host.dialog_hints.get(&untyped_outer) == Some(&DialogHint::Dialog)
+            }),
+            "untyped transient child must start parented to parent_a with DialogHint::Dialog"
+        );
+
+        // Reparent `untyped_child` from `parent_a` to `parent_b`.
+        xconn
+            .change_property32(
+                PropMode::REPLACE,
+                untyped_child,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[parent_b],
+            )
+            .unwrap();
+        xconn.flush().unwrap();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevel_parents.get(&untyped_outer)
+                    == Some(&Some(parent_b_outer.clone()))
+            }),
+            "dynamic WM_TRANSIENT_FOR must reparent to parent_b"
+        );
+
+        // Attempt a cycle (`parent_b` transient for `untyped_child`): must be
+        // rejected cleanly without protocol error, leaving `parent_b` unparented.
+        xconn
+            .change_property32(
+                PropMode::REPLACE,
+                parent_b,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[untyped_child],
+            )
+            .unwrap();
+        xconn.flush().unwrap();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                find_surface_for_win(&h.state, parent_b)
+                    .and_then(|s| s.x11_surface.as_ref())
+                    .and_then(X11Surface::is_transient_for)
+                    == Some(untyped_child)
+            }),
+            "XWM did not observe cyclic WM_TRANSIENT_FOR on parent_b"
+        );
+        assert_eq!(
+            h.outer_host.toplevel_parents.get(&parent_b_outer),
+            Some(&None),
+            "cyclic WM_TRANSIENT_FOR must not call xdg_toplevel.set_parent"
+        );
+        assert!(h.outer_conn.protocol_error().is_none());
+
+        // Clear `WM_TRANSIENT_FOR` on `untyped_child` -> detaches parent AND
+        // destroys `xdg_dialog_v1` because untyped non-transient is not a dialog.
+        xconn
+            .delete_property(untyped_child, AtomEnum::WM_TRANSIENT_FOR.into())
+            .unwrap();
+        xconn.flush().unwrap();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevel_parents.get(&untyped_outer) == Some(&None)
+                    && h.outer_host.dialog_hints.get(&untyped_outer) == Some(&DialogHint::None)
+            }),
+            "clearing WM_TRANSIENT_FOR on untyped window must unset parent and destroy xdg_dialog_v1"
+        );
+
+        // Dynamic `_NET_WM_WINDOW_TYPE` toggle: Dialog -> Normal.
+        xconn
+            .change_property32(
+                PropMode::REPLACE,
+                untyped_child,
+                net_wm_window_type,
+                AtomEnum::ATOM,
+                &[net_wm_window_type_dialog],
+            )
+            .unwrap();
+        xconn.flush().unwrap();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.dialog_hints.get(&untyped_outer) == Some(&DialogHint::Dialog)
+            }),
+            "dynamic _NET_WM_WINDOW_TYPE_DIALOG must create xdg_dialog_v1"
+        );
+        xconn
+            .change_property32(
+                PropMode::REPLACE,
+                untyped_child,
+                net_wm_window_type,
+                AtomEnum::ATOM,
+                &[net_wm_window_type_normal],
+            )
+            .unwrap();
+        xconn.flush().unwrap();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.dialog_hints.get(&untyped_outer) == Some(&DialogHint::None)
+            }),
+            "dynamic _NET_WM_WINDOW_TYPE_NORMAL must destroy xdg_dialog_v1"
+        );
+
+        // 6. Dynamic `xdg_wm_dialog_v1` global removal + re-advertisement:
+        //    destroys live `xdg_dialog_v1` strictly before `xdg_wm_dialog_v1.destroy`,
+        //    then re-materializes `modal_dialog` as `Modal` upon re-advertisement.
+        let dialog_global = h.outer_host.xdg_dialog_global.take().unwrap();
+        h.outer_display
+            .handle()
+            .remove_global::<TestOuterHost>(dialog_global);
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.dialog_manager_destroyed == 1
+                    && h.outer_host.xdg_dialogs.is_empty()
+                    && h.state
+                        .client_state()
+                        .is_some_and(|cs| cs.xdg_dialog_manager.is_none())
+            }),
+            "removing xdg_wm_dialog_v1 global must destroy dialogs and manager"
+        );
+        assert_eq!(
+            h.outer_host.dialog_destroyed_after_manager, 0,
+            "every xdg_dialog_v1.destroy must precede xdg_wm_dialog_v1.destroy"
+        );
+        h.outer_host.xdg_dialog_global = Some(
+            h.outer_display
+                .handle()
+                .create_global::<TestOuterHost, ServerXdgWmDialogV1, _>(1, ()),
+        );
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.dialog_hints.get(&modal_outer) == Some(&DialogHint::Modal)
+            }),
+            "re-advertising xdg_wm_dialog_v1 must restore modal dialog hint"
+        );
+
+        // 7. Attach an override-redirect popup child to `parent_a` alongside
+        //    its surviving transient `Role::XdgToplevel` child (`modal_dialog`),
+        //    then close `parent_a`:
+        //    - The `Role::XdgPopup` child MUST be destroyed strictly before `parent_a`.
+        //    - `modal_dialog` MUST survive and be detached (`set_parent(None)`).
+        let or_popup = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                or_popup,
+                root,
+                60,
+                60,
+                120,
+                80,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().override_redirect(1),
+            )
+            .unwrap();
+        xconn
+            .change_property32(
+                PropMode::REPLACE,
+                or_popup,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[parent_a],
+            )
+            .unwrap();
+        xconn.map_window(or_popup).unwrap();
+        xconn.flush().unwrap();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                !h.outer_host.live_popups.is_empty()
+                    && find_surface_for_win(&h.state, or_popup)
+                        .is_some_and(|s| matches!(s.role, Some(Role::XdgPopup(_))))
+            }),
+            "override-redirect child did not map as Role::XdgPopup"
+        );
+
+        // Setting `WM_TRANSIENT_FOR` to a `Role::XdgPopup` walks up to the
+        // nearest `Role::XdgToplevel` ancestor (`parent_a`).
+        xconn
+            .change_property32(
+                PropMode::REPLACE,
+                untyped_child,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[or_popup],
+            )
+            .unwrap();
+        xconn.flush().unwrap();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevel_parents.get(&untyped_outer)
+                    == Some(&Some(parent_a_outer.clone()))
+            }),
+            "WM_TRANSIENT_FOR targeting an XdgPopup must resolve to its XdgToplevel ancestor"
+        );
+
+        // Pre-association `_NET_WM_STATE_MODAL` ClientMessage before `map_window`
+        // must record `_NET_WM_STATE_MODAL` on the `X11Surface` and emit
+        // `xdg_dialog_v1.set_modal` before the initial commit.
+        let premap_modal = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                premap_modal,
+                root,
+                140,
+                140,
+                220,
+                140,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        send_net_wm_state_client_message(
+            &xconn,
+            root,
+            premap_modal,
+            net_wm_state,
+            1, // _NET_WM_STATE_ADD
+            net_wm_state_modal,
+            0,
+        );
+        assert!(
+            h.wait_until(Duration::from_secs(5), |_| {
+                net_wm_state_atoms(&xconn, premap_modal, net_wm_state).contains(&net_wm_state_modal)
+            }),
+            "pre-association modal ClientMessage was not recorded in _NET_WM_STATE"
+        );
+        xconn.map_window(premap_modal).unwrap();
+        xconn.flush().unwrap();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevels.len() == 5
+                    && find_surface_for_win(&h.state, premap_modal).is_some_and(
+                        |s| matches!(&s.role, Some(Role::XdgToplevel(tl)) if tl.configured),
+                    )
+            }),
+            "pre-association modal window did not configure"
+        );
+        let premap_modal_outer = h.outer_host.toplevels[4].wl_surface().id();
+        assert_eq!(
+            h.outer_host.dialog_hints.get(&premap_modal_outer),
+            Some(&DialogHint::Modal)
+        );
+        assert!(
+            h.outer_host
+                .dialog_set_before_initial_commit
+                .contains(&premap_modal_outer),
+            "pre-association modal ClientMessage must create modal xdg_dialog_v1 before initial commit"
+        );
+
+        xconn.unmap_window(parent_a).unwrap();
+        xconn.destroy_window(parent_a).unwrap();
+        xconn.flush().unwrap();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                !h.outer_host.live_toplevels.contains(&parent_a_outer)
+                    && h.outer_host.live_popups.is_empty()
+                    && h.outer_host.live_toplevels.contains(&modal_outer)
+                    && h.outer_host.toplevel_parents.get(&modal_outer) == Some(&None)
+                    && h.outer_host.live_toplevels.contains(&untyped_outer)
+                    && h.outer_host.toplevel_parents.get(&untyped_outer) == Some(&None)
+            }),
+            "closing parent_a must destroy child popup and detach surviving transient toplevels"
+        );
+        assert!(
+            find_surface_for_win(&h.state, modal_dialog).is_some_and(
+                |s| s.parent_id.is_none() && matches!(s.role, Some(Role::XdgToplevel(_)))
+            ),
+            "surviving modal_dialog must remain a Role::XdgToplevel with parent_id == None"
+        );
+        assert_eq!(
+            h.outer_host.popup_destroyed_after_parent, 0,
+            "child xdg_popup must be destroyed strictly before parent toplevel"
+        );
+
+        // Tear down `WprsState` and verify strict `xdg_dialog_v1.destroy` before
+        // `xdg_toplevel.destroy` and `xdg_wm_dialog_v1.destroy` ordering.
+        let LiveHarness {
+            mut outer_display,
+            mut outer_host,
+            outer_conn,
+            state,
+            ..
+        } = h;
+        drop(state);
+        outer_display.dispatch_clients(&mut outer_host).unwrap();
+        outer_display.flush_clients().unwrap();
+        assert_eq!(
+            outer_host.dialog_destroyed_after_toplevel, 0,
+            "xdg_dialog_v1.destroy must strictly precede xdg_toplevel.destroy"
+        );
+        assert_eq!(
+            outer_host.dialog_destroyed_after_manager, 0,
+            "xdg_dialog_v1.destroy must strictly precede xdg_wm_dialog_v1.destroy"
+        );
+        assert!(outer_conn.protocol_error().is_none());
     }
 
     #[test]

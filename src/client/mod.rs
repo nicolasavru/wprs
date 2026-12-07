@@ -205,7 +205,7 @@ mod tests;
 mod text_input;
 mod toplevel_tag;
 mod touch;
-mod xdg_dialog;
+pub(crate) mod xdg_dialog;
 mod xdg_session;
 mod xdg_shell;
 mod xdg_toplevel_drag;

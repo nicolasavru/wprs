@@ -45,7 +45,6 @@ use smithay::xwayland::X11Surface;
 use smithay_client_toolkit::compositor::CompositorHandler;
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::compositor::FrameCallbackData;
-use smithay_client_toolkit::compositor::Surface;
 use smithay_client_toolkit::compositor::SurfaceData;
 use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
 use smithay_client_toolkit::data_device_manager::data_offer::DataOfferHandler;
@@ -62,6 +61,9 @@ use smithay_client_toolkit::primary_selection::PrimarySelectionManagerState;
 use smithay_client_toolkit::primary_selection::device::PrimarySelectionDeviceHandler;
 use smithay_client_toolkit::primary_selection::offer::PrimarySelectionOffer;
 use smithay_client_toolkit::primary_selection::selection::PrimarySelectionSourceHandler;
+use smithay_client_toolkit::reexports::client::Connection;
+use smithay_client_toolkit::reexports::client::Proxy;
+use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
@@ -71,24 +73,20 @@ use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
 use smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
-use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::Event as WlSubcompositorEvent;
-use smithay_client_toolkit::reexports::client::protocol::wl_subcompositor::WlSubcompositor;
-use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::Event as WlSubsurfaceEvent;
-use smithay_client_toolkit::reexports::client::protocol::wl_subsurface::WlSubsurface;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
-use smithay_client_toolkit::reexports::client::Connection;
-use smithay_client_toolkit::reexports::client::Dispatch;
-use smithay_client_toolkit::reexports::client::Proxy;
-use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::csd_frame::CursorIcon;
 use smithay_client_toolkit::reexports::csd_frame::DecorationsFrame;
 use smithay_client_toolkit::reexports::csd_frame::WindowManagerCapabilities;
 use smithay_client_toolkit::reexports::csd_frame::WindowState;
+use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
+use smithay_client_toolkit::reexports::protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::Anchor;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::ConstraintAdjustment;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner::Gravity;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface::XdgSurface as SctkXdgSurface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use smithay_client_toolkit::registry::ProvidesRegistryState;
+use smithay_client_toolkit::registry::RegistryHandler;
 use smithay_client_toolkit::registry::RegistryState;
 use smithay_client_toolkit::registry_handlers;
 use smithay_client_toolkit::seat::keyboard::KeyEvent;
@@ -129,6 +127,10 @@ use x11rb::protocol::xproto::Rectangle as X11Rectangle;
 
 use crate::args;
 use crate::buffer_pointer::BufferPointer;
+use crate::client::xdg_dialog::HostXdgDialog;
+use crate::client::xdg_dialog::HostXdgWmDialog;
+use crate::client::xdg_dialog::XdgDialogAction;
+use crate::client::xdg_dialog::plan_xdg_dialog_update;
 use crate::client_utils::FrameDamage;
 use crate::client_utils::SeatObject;
 use crate::client_utils::SwapchainStep;
@@ -144,16 +146,14 @@ use crate::serialization::geometry::Rectangle as SerRectangle;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::KeyState;
+use crate::serialization::xdg_shell::DialogHint;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::XWaylandSurface;
 use crate::xwayland_xdg_shell::compositor::DecorationBehavior;
 use crate::xwayland_xdg_shell::compositor::X11ParentForPopup;
-use crate::xwayland_xdg_shell::compositor::X11ParentForSubsurface;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
 use crate::xwayland_xdg_shell::decoration::MotifDecorationPolicy;
-use crate::xwayland_xdg_shell::decoration::SubSurfaceResizeState;
 use crate::xwayland_xdg_shell::decoration::handle_window_frame_pointer_event;
-use crate::xwayland_xdg_shell::decoration::should_decorate_subsurface;
 use crate::xwayland_xdg_shell::decoration::should_decorate_toplevel;
 use crate::xwayland_xdg_shell::dnd::XWaylandDndState;
 use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
@@ -162,6 +162,7 @@ use crate::xwayland_xdg_shell::dnd::x11_surface_accepts_input;
 use crate::xwayland_xdg_shell::keyboard_grab::OuterKeyboardShortcutsInhibitManager;
 use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
 use crate::xwayland_xdg_shell::shape::apply_bounding_shape_mask;
+use crate::xwayland_xdg_shell::x11_surface_dialog_hint;
 use crate::xwayland_xdg_shell::xsurface_from_client_surface;
 
 const DEFAULT_WINDOW_SIZE: (NonZeroU32, NonZeroU32) = (
@@ -280,13 +281,13 @@ pub(crate) fn pointer_global_location(
 /// Returns whether entering an X11 surface should call `X11Wm::raise_window`.
 ///
 /// Override-redirect popups must never be pushed into `_NET_CLIENT_LIST_STACKING`,
-/// and a parent with mapped child popups/subsurfaces must not be raised above
-/// its own open children.
+/// and a parent with mapped child popups must not be raised above its own open
+/// popup menus.
 pub(crate) fn should_raise_window_on_enter(
     is_override_redirect: bool,
-    has_mapped_children: bool,
+    has_mapped_popup_children: bool,
 ) -> bool {
-    !is_override_redirect && !has_mapped_children
+    !is_override_redirect && !has_mapped_popup_children
 }
 
 fn configure_popup_positioner(
@@ -402,6 +403,7 @@ pub struct XwaylandClientState {
     pub(crate) primary_selection_offer: Option<PrimarySelectionOffer>,
     pub(crate) primary_selection_source: Option<PrimarySelectionSource>,
     pub(crate) keyboard_shortcuts_inhibit_manager: Option<OuterKeyboardShortcutsInhibitManager>,
+    pub(crate) xdg_dialog_manager: Option<HostXdgWmDialog>,
     pub registry_state: RegistryState,
     pub seat_state: SeatState,
     pub output_state: OutputState,
@@ -450,6 +452,7 @@ impl XwaylandClientState {
         );
         let xdg_shell_state =
             XdgShell::bind(globals, &qh).context(loc!(), "xdg shell is not available")?;
+        let xdg_dialog_manager = HostXdgWmDialog::bind(globals, &xdg_shell_state, &qh);
         // Resolve the Adwaita color scheme once per outer Wayland session so
         // creating windows never re-queries the desktop portal over D-Bus.
         // Unit tests use a deterministic theme without spawning `dbus-send`.
@@ -481,6 +484,7 @@ impl XwaylandClientState {
             primary_selection_offer: None,
             primary_selection_source: None,
             keyboard_shortcuts_inhibit_manager,
+            xdg_dialog_manager,
             registry_state,
             seat_state,
             output_state,
@@ -545,30 +549,19 @@ impl CompositorHandler for WprsState {
                     .map(|b| (b.metadata.width, b.metadata.height))
             })
             .flatten();
-        match &mut xwayland_surface.role {
-            Some(Role::XdgToplevel(toplevel)) => {
-                let matches_committed = toplevel.frame_matches_size(committed_size);
-                if let Some(frame) = toplevel.window_frame.as_mut() {
-                    frame.set_scaling_factor(scale);
-                    if toplevel.configured
-                        && !frame.is_hidden()
-                        && frame.is_dirty()
-                        && matches_committed
-                        && frame.draw()
-                    {
-                        toplevel.local_window.wl_surface().commit();
-                    }
+        if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role {
+            let matches_committed = toplevel.frame_matches_size(committed_size);
+            if let Some(frame) = toplevel.window_frame.as_mut() {
+                frame.set_scaling_factor(scale);
+                if toplevel.configured
+                    && !frame.is_hidden()
+                    && frame.is_dirty()
+                    && matches_committed
+                    && frame.draw()
+                {
+                    toplevel.local_window.wl_surface().commit();
                 }
-            },
-            Some(Role::SubSurface(subsurface)) => {
-                if let Some(frame) = subsurface.frame.as_mut() {
-                    frame.set_scaling_factor(scale);
-                    if !frame.is_hidden() && frame.is_dirty() && frame.draw() {
-                        subsurface.wl_surface().commit();
-                    }
-                }
-            },
-            _ => {},
+            }
         }
     }
 
@@ -592,10 +585,7 @@ impl CompositorHandler for WprsState {
         time: u32,
     ) {
         if let Some(compositor_surface_id) = self.surface_bimap.get_by_right(&surface.id()) {
-            let xwayland_surface = self.surfaces.get_mut(compositor_surface_id).unwrap();
-            if let Some(Role::SubSurface(subsurface)) = &mut xwayland_surface.role {
-                subsurface.pending_frame_callback = false;
-            }
+            let xwayland_surface = self.surfaces.get(compositor_surface_id).unwrap();
             if let Some(x11_surface) = &xwayland_surface.x11_surface
                 && let Some(wl_surface) = x11_surface.wl_surface()
             {
@@ -1270,11 +1260,11 @@ impl KeyboardHandler for WprsState {
 }
 
 impl PointerHandler for WprsState {
-    #[instrument(skip(self, conn, qh, pointer), level = "debug")]
+    #[instrument(skip(self, conn, _qh, pointer), level = "debug")]
     fn pointer_frame(
         &mut self,
         conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
         pointer: &WlPointer,
         events: &[PointerEvent],
     ) {
@@ -1295,17 +1285,17 @@ impl PointerHandler for WprsState {
                 .get_by_right(&event.surface.id())
                 .cloned()
             else {
-                handle_window_frame_pointer_event(self, conn, qh, pointer, event)
+                handle_window_frame_pointer_event(self, conn, pointer, event)
                     .log_and_ignore(loc!());
                 continue;
             };
+            let has_mapped_popup_children = self.has_mapped_popup_children(&compositor_surface_id);
             let Some(xwayland_surface) = self.surfaces.get(&compositor_surface_id) else {
                 continue;
             };
             let Ok(x11_surface) = xwayland_surface.get_x11_surface().cloned() else {
                 continue;
             };
-            let has_mapped_children = !xwayland_surface.children.is_empty();
             let surface_loc = x11_surface.geometry().loc;
             let global_loc = pointer_global_location(surface_loc, event.position);
             handled_xwayland_event = true;
@@ -1323,7 +1313,7 @@ impl PointerHandler for WprsState {
                     }
                     if should_raise_window_on_enter(
                         x11_surface.is_override_redirect(),
-                        has_mapped_children,
+                        has_mapped_popup_children,
                     ) && let Some(xwm) = self.compositor_state.xwm.as_mut()
                     {
                         xwm.raise_window(&x11_surface).log_and_ignore(loc!());
@@ -1863,7 +1853,6 @@ pub enum Role {
     Cursor,
     XdgToplevel(XWaylandXdgToplevel),
     XdgPopup(XWaylandXdgPopup),
-    SubSurface(XWaylandSubSurface),
 }
 
 fn surface_scale_factor(surface: &WlSurface) -> f64 {
@@ -1898,6 +1887,10 @@ fn create_adwaita_frame(
 
 #[derive(Debug)]
 pub struct XWaylandXdgToplevel {
+    // Declared ahead of `local_window` so `xdg_dialog_v1.destroy` is always
+    // sent strictly before `xdg_toplevel.destroy` / `wl_surface.destroy`.
+    pub(crate) dialog: Option<HostXdgDialog>,
+    pub(crate) applied_dialog_hint: DialogHint,
     pub local_window: Window,
     pub window_frame: Option<AdwaitaFrame<WprsState>>,
     pub(crate) frame_size: Option<(NonZeroU32, NonZeroU32)>,
@@ -2151,8 +2144,70 @@ impl XWaylandXdgToplevel {
         self.local_window.set_max_size(max_size);
     }
 
+    pub(crate) fn sync_dialog_hint(
+        &mut self,
+        desired: DialogHint,
+        dialog_manager: Option<&HostXdgWmDialog>,
+        qh: &QueueHandle<WprsState>,
+    ) -> bool {
+        let Some(dialog_manager) = dialog_manager else {
+            return false;
+        };
+        match plan_xdg_dialog_update(self.applied_dialog_hint, desired) {
+            XdgDialogAction::Noop => false,
+            XdgDialogAction::CreateDialog => {
+                assert!(
+                    self.dialog.is_none(),
+                    "DialogHint::None must not have an active HostXdgDialog",
+                );
+                self.dialog =
+                    Some(dialog_manager.get_xdg_dialog(self.local_window.xdg_toplevel(), qh));
+                self.applied_dialog_hint = DialogHint::Dialog;
+                true
+            },
+            XdgDialogAction::CreateModalDialog => {
+                assert!(
+                    self.dialog.is_none(),
+                    "DialogHint::None must not have an active HostXdgDialog",
+                );
+                let dialog = dialog_manager.get_xdg_dialog(self.local_window.xdg_toplevel(), qh);
+                dialog.set_modal();
+                self.dialog = Some(dialog);
+                self.applied_dialog_hint = DialogHint::Modal;
+                true
+            },
+            XdgDialogAction::SetModal => {
+                self.dialog
+                    .as_ref()
+                    .expect("applied DialogHint::Dialog must have an active HostXdgDialog")
+                    .set_modal();
+                self.applied_dialog_hint = DialogHint::Modal;
+                true
+            },
+            XdgDialogAction::UnsetModal => {
+                self.dialog
+                    .as_ref()
+                    .expect("applied DialogHint::Modal must have an active HostXdgDialog")
+                    .unset_modal();
+                self.applied_dialog_hint = DialogHint::Dialog;
+                true
+            },
+            XdgDialogAction::DestroyDialog => {
+                self.dialog = None;
+                self.applied_dialog_hint = DialogHint::None;
+                true
+            },
+        }
+    }
+
+    pub(crate) fn clear_host_dialog(&mut self) {
+        self.dialog = None;
+        self.applied_dialog_hint = DialogHint::None;
+    }
+
     pub fn set_role(
         surface: &mut XWaylandSurface,
+        parent: Option<&XdgToplevel>,
         client_state: &XwaylandClientState,
         decoration_behavior: DecorationBehavior,
     ) -> Result<()> {
@@ -2170,6 +2225,10 @@ impl XWaylandXdgToplevel {
         let class = x11_surface.class();
         if !class.is_empty() {
             local_window.set_app_id(class);
+        }
+
+        if let Some(parent) = parent {
+            local_window.xdg_toplevel().set_parent(Some(parent));
         }
 
         let (min_size, max_size) = sanitize_xdg_size_hints(
@@ -2190,9 +2249,10 @@ impl XWaylandXdgToplevel {
             local_window.set_fullscreen(None);
         }
 
-        local_window.commit();
-
-        let new_toplevel = Self {
+        let desired_dialog_hint = x11_surface_dialog_hint(x11_surface);
+        let mut new_toplevel = Self {
+            dialog: None,
+            applied_dialog_hint: DialogHint::None,
             local_window,
             window_frame: None,
             frame_size: None,
@@ -2204,6 +2264,12 @@ impl XWaylandXdgToplevel {
             requested_decoration_mode,
             last_configure: None,
         };
+        new_toplevel.sync_dialog_hint(
+            desired_dialog_hint,
+            client_state.xdg_dialog_manager.as_ref(),
+            &client_state.qh,
+        );
+        new_toplevel.local_window.commit();
         surface.role = Some(Role::XdgToplevel(new_toplevel));
         Ok(())
     }
@@ -2218,198 +2284,6 @@ impl WaylandSurface for XWaylandXdgToplevel {
 impl XdgSurface for XWaylandXdgToplevel {
     fn xdg_surface(&self) -> &SctkXdgSurface {
         self.local_window.xdg_surface()
-    }
-}
-
-#[derive(Debug)]
-pub struct SubSurface {
-    pub subsurface: WlSubsurface,
-    pub surface: Surface,
-}
-
-impl WaylandSurface for SubSurface {
-    fn wl_surface(&self) -> &WlSurface {
-        self.surface.wl_surface()
-    }
-}
-
-impl Drop for SubSurface {
-    fn drop(&mut self) {
-        self.subsurface.destroy();
-    }
-}
-
-#[derive(Debug)]
-pub struct XWaylandSubSurface {
-    pub local_subsurface: SubSurface,
-    pub parent_surface: WlSurface,
-    pub offset: Point<i32>,
-    pub frame: Option<AdwaitaFrame<WprsState>>,
-    pub(crate) frame_size: Option<(NonZeroU32, NonZeroU32)>,
-    pub move_active: bool,
-    pub move_pointer_location: (f64, f64),
-    pub resize_state: Option<SubSurfaceResizeState>,
-    pub pending_frame_callback: bool,
-    pub buffer_attached: bool,
-}
-
-impl XWaylandSubSurface {
-    pub(crate) fn set_role(
-        surface: &mut XWaylandSurface,
-        parent: X11ParentForSubsurface,
-        client_state: &XwaylandClientState,
-        decoration_behavior: DecorationBehavior,
-    ) -> Result<()> {
-        let local_surface = surface.local_surface.take().unwrap();
-        let subsurface = client_state
-            .subcompositor_state
-            .subsurface_from_surface(local_surface.wl_surface(), &client_state.qh)
-            .unwrap();
-
-        let local_subsurface = SubSurface {
-            subsurface,
-            surface: local_surface,
-        };
-        local_subsurface.subsurface.set_desync();
-
-        let x11_surface = surface.get_x11_surface().location(loc!())?;
-        let geometry = x11_surface.geometry();
-        let motif_policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
-
-        let (frame, frame_size) = if should_decorate_subsurface(
-            decoration_behavior,
-            x11_surface.is_override_redirect(),
-            motif_policy,
-        ) {
-            let mut frame =
-                create_adwaita_frame(&local_subsurface, client_state, x11_surface.title())
-                    .location(loc!())?;
-
-            // Not an xdg-shell window, so we can't fullscreen/maximize/etc.
-            frame.update_wm_capabilities(WindowManagerCapabilities::empty());
-            frame.set_resizable(motif_policy.resizable);
-
-            // We want width and height to be inner dimensions.
-            let width = NonZeroU32::new(geometry.size.w.max(1) as u32).unwrap();
-            let height = NonZeroU32::new(geometry.size.h.max(1) as u32).unwrap();
-            frame.resize(width, height);
-
-            (Some(frame), Some((width, height)))
-        } else {
-            (None, None)
-        };
-
-        x11_surface.configure(None).location(loc!())?;
-
-        let new_subsurface = Self {
-            local_subsurface,
-            parent_surface: parent.surface,
-            offset: (-parent.x11_loc.x, -parent.x11_loc.y).into(),
-            frame,
-            frame_size,
-            move_active: false,
-            move_pointer_location: (0 as f64, 0 as f64),
-            resize_state: None,
-            pending_frame_callback: false,
-            buffer_attached: false,
-        };
-        surface.role = Some(Role::SubSurface(new_subsurface));
-
-        // The initial commit must include both the subsurface position and the
-        // buffer to prevent desyncs.
-        if let Some(Role::SubSurface(subsurface)) = &mut surface.role {
-            subsurface.move_without_commit(geometry.loc.x, geometry.loc.y, &client_state.qh);
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn update_decorations(
-        &mut self,
-        x11_surface: &X11Surface,
-        decoration_behavior: DecorationBehavior,
-        client_state: &XwaylandClientState,
-    ) -> Result<()> {
-        let motif_policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
-        if !should_decorate_subsurface(
-            decoration_behavior,
-            x11_surface.is_override_redirect(),
-            motif_policy,
-        ) {
-            self.move_active = false;
-            self.resize_state = None;
-            self.frame_size = None;
-            if let Some(frame) = self.frame.as_mut() {
-                frame.set_hidden(true);
-            }
-            self.wl_surface().commit();
-            return Ok(());
-        }
-
-        if !motif_policy.resizable {
-            self.resize_state = None;
-        }
-        if !motif_policy.movable {
-            self.move_active = false;
-        }
-
-        let geometry = x11_surface.geometry();
-        let width = NonZeroU32::new(geometry.size.w.max(1) as u32).unwrap();
-        let height = NonZeroU32::new(geometry.size.h.max(1) as u32).unwrap();
-        if let Some(frame) = self.frame.as_mut() {
-            let was_hidden = frame.is_hidden();
-            frame.set_hidden(false);
-            if was_hidden {
-                frame.set_title(x11_surface.title());
-            }
-            frame.set_resizable(motif_policy.resizable);
-            if was_hidden || self.frame_size != Some((width, height)) {
-                frame.resize(width, height);
-                self.frame_size = Some((width, height));
-            }
-            if frame.is_dirty() {
-                frame.draw();
-            }
-        } else {
-            let mut frame =
-                create_adwaita_frame(&self.local_subsurface, client_state, x11_surface.title())
-                    .location(loc!())?;
-            frame.update_wm_capabilities(WindowManagerCapabilities::empty());
-            frame.set_resizable(motif_policy.resizable);
-            frame.resize(width, height);
-            frame.draw();
-            self.frame_size = Some((width, height));
-            self.frame = Some(frame);
-        }
-        self.wl_surface().commit();
-        Ok(())
-    }
-
-    pub(crate) fn move_without_commit(&mut self, x: i32, y: i32, qh: &QueueHandle<WprsState>) {
-        if !self.pending_frame_callback {
-            let local_wl_surface = self.wl_surface();
-
-            self.local_subsurface
-                .subsurface
-                .set_position(x + self.offset.x, y + self.offset.y);
-            local_wl_surface.frame(qh, FrameCallbackData(local_wl_surface.clone()));
-            self.parent_surface.commit();
-
-            self.pending_frame_callback = true;
-        }
-    }
-
-    pub(crate) fn move_(&mut self, x: i32, y: i32, qh: &QueueHandle<WprsState>) {
-        if !self.pending_frame_callback {
-            self.move_without_commit(x, y, qh);
-            self.wl_surface().commit();
-        }
-    }
-}
-
-impl WaylandSurface for XWaylandSubSurface {
-    fn wl_surface(&self) -> &WlSurface {
-        self.local_subsurface.wl_surface()
     }
 }
 
@@ -2760,6 +2634,89 @@ impl PrimarySelectionSourceHandler for WprsState {
     }
 }
 
+impl WprsState {
+    pub(crate) fn on_xdg_dialog_global_added(&mut self, qh: &QueueHandle<Self>, name: u32) {
+        let Some(client_state) = self.client_state_mut() else {
+            return;
+        };
+        if client_state.xdg_dialog_manager.is_some() {
+            return;
+        }
+        let Some(manager) = HostXdgWmDialog::bind_runtime(&client_state.registry_state, qh, name)
+        else {
+            return;
+        };
+        client_state.xdg_dialog_manager = Some(manager);
+        let Some(outer) = self.outer.as_ref() else {
+            return;
+        };
+        let manager = outer.client_state.xdg_dialog_manager.as_ref();
+        let qh = &outer.client_state.qh;
+        let mut changed = false;
+        for surface in self.surfaces.values_mut() {
+            if let Some(x11_surface) = surface.x11_surface.as_ref()
+                && let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
+            {
+                let desired = x11_surface_dialog_hint(x11_surface);
+                changed |= toplevel.sync_dialog_hint(desired, manager, qh);
+            }
+        }
+        if changed {
+            let _ = outer.client_state.conn.flush();
+        }
+    }
+
+    pub(crate) fn on_xdg_dialog_global_removed(&mut self, name: u32) {
+        let matches = self
+            .client_state()
+            .and_then(|cs| cs.xdg_dialog_manager.as_ref())
+            .is_some_and(|mgr| mgr.global_name() == name);
+        if !matches {
+            return;
+        }
+        // Destroy every per-toplevel `xdg_dialog_v1` proxy strictly BEFORE
+        // dropping the outer manager global so a future global re-advertisement
+        // can cleanly re-materialize them.
+        for surface in self.surfaces.values_mut() {
+            if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                toplevel.clear_host_dialog();
+            }
+        }
+        if let Some(outer) = self.outer.as_mut() {
+            outer.client_state.xdg_dialog_manager = None;
+            let _ = outer.client_state.conn.flush();
+        }
+    }
+}
+
+impl RegistryHandler<WprsState> for HostXdgWmDialog {
+    fn new_global(
+        data: &mut WprsState,
+        _conn: &Connection,
+        qh: &QueueHandle<WprsState>,
+        name: u32,
+        interface: &str,
+        _version: u32,
+    ) {
+        if interface == XdgWmDialogV1::interface().name {
+            data.on_xdg_dialog_global_added(qh, name);
+        }
+    }
+
+    fn remove_global(
+        data: &mut WprsState,
+        _conn: &Connection,
+        _qh: &QueueHandle<WprsState>,
+        name: u32,
+        interface: &str,
+    ) {
+        if interface == XdgWmDialogV1::interface().name {
+            data.on_xdg_dialog_global_removed(name);
+        }
+    }
+}
+
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsState: XdgDialogV1);
 smithay_client_toolkit::delegate_dispatch2!(WprsState);
 smithay_client_toolkit::delegate_registry!(WprsState);
 
@@ -2767,37 +2724,12 @@ impl ProvidesRegistryState for WprsState {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.expect_client_state_mut().registry_state
     }
-    registry_handlers![OutputState, SeatState, OuterKeyboardShortcutsInhibitManager,];
-}
-
-struct SubCompositorData;
-
-impl Dispatch<WlSubcompositor, SubCompositorData> for WprsState {
-    fn event(
-        _state: &mut Self,
-        _subcompositor: &WlSubcompositor,
-        _event: WlSubcompositorEvent,
-        _data: &SubCompositorData,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-        dbg!("SUBCOMPOSITOR DISPATCH");
-    }
-}
-
-struct SubSurfaceData;
-
-impl Dispatch<WlSubsurface, SubSurfaceData> for WprsState {
-    fn event(
-        _state: &mut Self,
-        _subsurface: &WlSubsurface,
-        _event: WlSubsurfaceEvent,
-        _data: &SubSurfaceData,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-        dbg!("SUBSURFACE DISPATCH");
-    }
+    registry_handlers![
+        OutputState,
+        SeatState,
+        OuterKeyboardShortcutsInhibitManager,
+        HostXdgWmDialog,
+    ];
 }
 
 #[cfg(test)]

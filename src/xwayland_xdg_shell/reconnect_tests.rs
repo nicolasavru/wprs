@@ -107,6 +107,30 @@ fn test_retained_buffer_create_partial_damage_resize_and_clear() {
 #[test]
 fn test_rematerialize_topological_order_and_cycle_safety() {
     let nodes = vec![
+        // Explicit transient dialog on an implicit-parent popup (50).
+        RematerializeNode {
+            surface_id: "popup-child",
+            x11_window_id: 3,
+            transient_for: Some(50),
+            window_type: Some(WmWindowType::Dialog),
+            is_override_redirect: false,
+        },
+        // Transient Normal window with lower X11 ID than its parent (10).
+        RematerializeNode {
+            surface_id: "lower-id-transient-normal",
+            x11_window_id: 4,
+            transient_for: Some(10),
+            window_type: Some(WmWindowType::Normal),
+            is_override_redirect: false,
+        },
+        // Transient Dialog with lower X11 ID than its parent (10).
+        RematerializeNode {
+            surface_id: "lower-id-dialog",
+            x11_window_id: 5,
+            transient_for: Some(10),
+            window_type: Some(WmWindowType::Dialog),
+            is_override_redirect: false,
+        },
         // Implicit-parent override-redirect tooltip.
         RematerializeNode {
             surface_id: "or-popup",
@@ -123,7 +147,7 @@ fn test_rematerialize_topological_order_and_cycle_safety() {
             window_type: Some(WmWindowType::PopupMenu),
             is_override_redirect: true,
         },
-        // Nested subsurface transient for dialog (20).
+        // Nested dialog transient for dialog (20).
         RematerializeNode {
             surface_id: "nested-dialog",
             x11_window_id: 30,
@@ -139,7 +163,7 @@ fn test_rematerialize_topological_order_and_cycle_safety() {
             window_type: Some(WmWindowType::Dialog),
             is_override_redirect: false,
         },
-        // Orphan transient whose parent (999) no longer exists -> promoted to standalone Toplevel.
+        // Orphan transient whose parent (999) no longer exists -> promoted to root Toplevel.
         RematerializeNode {
             surface_id: "orphan",
             x11_window_id: 15,
@@ -147,7 +171,7 @@ fn test_rematerialize_topological_order_and_cycle_safety() {
             window_type: Some(WmWindowType::Dialog),
             is_override_redirect: false,
         },
-        // Self-transient window -> treated as standalone Toplevel.
+        // Self-transient window -> treated as root Toplevel.
         RematerializeNode {
             surface_id: "self-transient",
             x11_window_id: 12,
@@ -155,7 +179,7 @@ fn test_rematerialize_topological_order_and_cycle_safety() {
             window_type: Some(WmWindowType::Normal),
             is_override_redirect: false,
         },
-        // Root toplevel.
+        // Root toplevels.
         RematerializeNode {
             surface_id: "root-b",
             x11_window_id: 11,
@@ -191,18 +215,22 @@ fn test_rematerialize_topological_order_and_cycle_safety() {
     assert_eq!(
         ordered,
         vec![
-            // Pass 1: standalone toplevels in ascending x11_window_id order.
+            // Pass 1: root toplevels in ascending x11_window_id order.
             "root-a",
             "root-b",
             "self-transient",
             "orphan",
-            // Pass 2a: iterative explicit-parent chain (10 -> 20 -> 30 -> 40).
+            // Pass 2: iterative explicit-parent dependents (including lower-ID
+            // transient toplevels and nested chain 10 -> 20 -> 30 -> 40).
+            "lower-id-transient-normal",
+            "lower-id-dialog",
             "dialog",
             "nested-dialog",
             "dialog-menu",
-            // Pass 2b: implicit-parent popup.
+            // Pass 3: implicit-parent popup, followed by its explicit child.
             "or-popup",
-            // Pass 3: mutual cycle fallback in ascending x11_window_id order.
+            "popup-child",
+            // Pass 4: mutual cycle fallback in ascending x11_window_id order.
             "cycle-a",
             "cycle-b",
         ]
@@ -349,6 +377,10 @@ mod wire_tests {
     use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1 as OuterDecorMgr;
     use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1 as outer_decor;
     use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1 as OuterDecor;
+    use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_dialog_v1 as outer_xdg_dialog;
+    use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_dialog_v1::XdgDialogV1 as OuterXdgDialog;
+    use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_wm_dialog_v1 as outer_xdg_wm_dialog;
+    use smithay::reexports::wayland_protocols::xdg::dialog::v1::server::xdg_wm_dialog_v1::XdgWmDialogV1 as OuterXdgWmDialog;
     use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup as outer_xdg_popup;
     use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup as OuterXdgPopup;
     use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::XdgPositioner as OuterXdgPositioner;
@@ -434,6 +466,7 @@ mod wire_tests {
     use x11rb::wrapper::ConnectionExt as WrapperExt;
 
     use super::*;
+    use crate::serialization::xdg_shell::DialogHint;
     use crate::xwayland_xdg_shell::compositor::DecorationBehavior;
     use crate::xwayland_xdg_shell::compositor::TestXWaylandClientData;
 
@@ -500,6 +533,8 @@ mod wire_tests {
     #[derive(Debug, Clone, Default)]
     struct ToplevelRecord {
         surface_id: u32,
+        parent_surface_id: Option<u32>,
+        dialog_hint: DialogHint,
         title: String,
         app_id: String,
         min_size: Option<(i32, i32)>,
@@ -507,12 +542,6 @@ mod wire_tests {
         maximized: bool,
         fullscreen: bool,
         configured: bool,
-    }
-
-    #[derive(Debug, Clone)]
-    struct SubsurfaceRecord {
-        surface_id: u32,
-        parent_surface_id: u32,
     }
 
     #[derive(Clone)]
@@ -541,8 +570,8 @@ mod wire_tests {
     struct OuterSnapshot {
         events: Vec<OuterEvent>,
         toplevels: HashMap<u32, ToplevelRecord>,
+        toplevel_creation_order: Vec<u32>,
         popups: HashSet<u32>,
-        subsurfaces: HashMap<u32, SubsurfaceRecord>,
         committed_buffers: HashMap<u32, CapturedBuffer>,
         committed_input_regions: HashMap<u32, Option<Vec<OuterRegionOp>>>,
         committed_opaque_regions: HashMap<u32, Option<Vec<OuterRegionOp>>>,
@@ -550,6 +579,8 @@ mod wire_tests {
         set_input_region_calls: usize,
         set_opaque_region_calls: usize,
         active_inhibitors: Vec<(u32, u32)>,
+        dialog_destroyed_after_toplevel: usize,
+        dialog_destroyed_after_manager: usize,
     }
 
     struct OuterServerState {
@@ -563,6 +594,8 @@ mod wire_tests {
         xdg_surface_to_wl_surface: HashMap<u32, u32>,
         xdg_surfaces: HashMap<u32, OuterXdgSurface>,
         xdg_toplevels: HashMap<u32, (u32, OuterXdgToplevel)>,
+        xdg_toplevel_to_wl_surface: HashMap<u32, u32>,
+        xdg_dialogs: HashSet<u32>,
         xdg_popups: HashMap<u32, (u32, OuterXdgPopup)>,
         toplevel_decorations: HashMap<u32, OuterDecor>,
         surfaces_with_initial_configure: HashSet<u32>,
@@ -583,6 +616,8 @@ mod wire_tests {
                 xdg_surface_to_wl_surface: HashMap::new(),
                 xdg_surfaces: HashMap::new(),
                 xdg_toplevels: HashMap::new(),
+                xdg_toplevel_to_wl_surface: HashMap::new(),
+                xdg_dialogs: HashSet::new(),
                 xdg_popups: HashMap::new(),
                 toplevel_decorations: HashMap::new(),
                 surfaces_with_initial_configure: HashSet::new(),
@@ -935,7 +970,7 @@ mod wire_tests {
 
     impl ServerDispatch<OuterWlSubcompositor, ()> for OuterServerState {
         fn request(
-            state: &mut Self,
+            _state: &mut Self,
             _client: &ServerClient,
             _resource: &OuterWlSubcompositor,
             request: outer_subcomp::Request,
@@ -943,44 +978,22 @@ mod wire_tests {
             _dh: &DisplayHandle,
             data_init: &mut DataInit<'_, Self>,
         ) {
-            if let outer_subcomp::Request::GetSubsurface {
-                id,
-                surface,
-                parent,
-            } = request
-            {
-                let surface_id = surface.id().protocol_id();
-                let parent_surface_id = parent.id().protocol_id();
-                data_init.init(id, surface_id);
-                state.snapshot.lock().unwrap().subsurfaces.insert(
-                    surface_id,
-                    SubsurfaceRecord {
-                        surface_id,
-                        parent_surface_id,
-                    },
-                );
+            if let outer_subcomp::Request::GetSubsurface { id, .. } = request {
+                data_init.init(id, ());
             }
         }
     }
 
-    impl ServerDispatch<OuterWlSubsurface, u32> for OuterServerState {
+    impl ServerDispatch<OuterWlSubsurface, ()> for OuterServerState {
         fn request(
-            state: &mut Self,
+            _state: &mut Self,
             _client: &ServerClient,
             _resource: &OuterWlSubsurface,
-            request: outer_subsurface::Request,
-            surface_id: &u32,
+            _request: outer_subsurface::Request,
+            _data: &(),
             _dh: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
-            if let outer_subsurface::Request::Destroy = request {
-                state
-                    .snapshot
-                    .lock()
-                    .unwrap()
-                    .subsurfaces
-                    .remove(surface_id);
-            }
         }
     }
 
@@ -1052,7 +1065,10 @@ mod wire_tests {
                     let tl = data_init.init(id, wl_sid);
                     let tl_id = tl.id().protocol_id();
                     state.xdg_toplevels.insert(tl_id, (xid, tl));
-                    state.snapshot.lock().unwrap().toplevels.insert(
+                    state.xdg_toplevel_to_wl_surface.insert(tl_id, wl_sid);
+                    let mut snap = state.snapshot.lock().unwrap();
+                    snap.toplevel_creation_order.push(wl_sid);
+                    snap.toplevels.insert(
                         wl_sid,
                         ToplevelRecord {
                             surface_id: wl_sid,
@@ -1087,6 +1103,17 @@ mod wire_tests {
         ) {
             let mut snap = state.snapshot.lock().unwrap();
             match request {
+                outer_xdg_toplevel::Request::SetParent { parent } => {
+                    let parent_wl_sid = parent.and_then(|parent_tl| {
+                        state
+                            .xdg_toplevel_to_wl_surface
+                            .get(&parent_tl.id().protocol_id())
+                            .copied()
+                    });
+                    if let Some(rec) = snap.toplevels.get_mut(&wl_sid) {
+                        rec.parent_surface_id = parent_wl_sid;
+                    }
+                },
                 outer_xdg_toplevel::Request::SetTitle { title } => {
                     if let Some(rec) = snap.toplevels.get_mut(&wl_sid) {
                         rec.title = title;
@@ -1128,8 +1155,13 @@ mod wire_tests {
                     }
                 },
                 outer_xdg_toplevel::Request::Destroy => {
+                    if state.xdg_dialogs.contains(&wl_sid) {
+                        snap.dialog_destroyed_after_toplevel += 1;
+                    }
                     drop(snap);
-                    state.xdg_toplevels.remove(&resource.id().protocol_id());
+                    let tl_id = resource.id().protocol_id();
+                    state.xdg_toplevels.remove(&tl_id);
+                    state.xdg_toplevel_to_wl_surface.remove(&tl_id);
                 },
                 _ => {},
             }
@@ -1196,6 +1228,93 @@ mod wire_tests {
         ) {
             if let outer_decor::Request::Destroy = request {
                 state.toplevel_decorations.remove(tl_id);
+            }
+        }
+    }
+
+    impl GlobalDispatch<OuterXdgWmDialog, ()> for OuterServerState {
+        fn bind(
+            _state: &mut Self,
+            _dh: &DisplayHandle,
+            _client: &ServerClient,
+            resource: New<OuterXdgWmDialog>,
+            _global_data: &(),
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            data_init.init(resource, ());
+        }
+    }
+
+    impl ServerDispatch<OuterXdgWmDialog, ()> for OuterServerState {
+        fn request(
+            state: &mut Self,
+            _client: &ServerClient,
+            resource: &OuterXdgWmDialog,
+            request: outer_xdg_wm_dialog::Request,
+            _data: &(),
+            _dh: &DisplayHandle,
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            match request {
+                outer_xdg_wm_dialog::Request::GetXdgDialog { id, toplevel } => {
+                    let Some(&wl_sid) = state
+                        .xdg_toplevel_to_wl_surface
+                        .get(&toplevel.id().protocol_id())
+                    else {
+                        return;
+                    };
+                    if !state.xdg_dialogs.insert(wl_sid) {
+                        resource.post_error(
+                            outer_xdg_wm_dialog::Error::AlreadyUsed,
+                            "xdg_toplevel already has an xdg_dialog_v1",
+                        );
+                        return;
+                    }
+                    data_init.init(id, wl_sid);
+                    if let Some(rec) = state.snapshot.lock().unwrap().toplevels.get_mut(&wl_sid) {
+                        rec.dialog_hint = DialogHint::Dialog;
+                    }
+                },
+                outer_xdg_wm_dialog::Request::Destroy if !state.xdg_dialogs.is_empty() => {
+                    state
+                        .snapshot
+                        .lock()
+                        .unwrap()
+                        .dialog_destroyed_after_manager += 1;
+                },
+                _ => {},
+            }
+        }
+    }
+
+    impl ServerDispatch<OuterXdgDialog, u32> for OuterServerState {
+        fn request(
+            state: &mut Self,
+            _client: &ServerClient,
+            _resource: &OuterXdgDialog,
+            request: outer_xdg_dialog::Request,
+            &wl_sid: &u32,
+            _dh: &DisplayHandle,
+            _data_init: &mut DataInit<'_, Self>,
+        ) {
+            match request {
+                outer_xdg_dialog::Request::SetModal => {
+                    if let Some(rec) = state.snapshot.lock().unwrap().toplevels.get_mut(&wl_sid) {
+                        rec.dialog_hint = DialogHint::Modal;
+                    }
+                },
+                outer_xdg_dialog::Request::UnsetModal => {
+                    if let Some(rec) = state.snapshot.lock().unwrap().toplevels.get_mut(&wl_sid) {
+                        rec.dialog_hint = DialogHint::Dialog;
+                    }
+                },
+                outer_xdg_dialog::Request::Destroy => {
+                    state.xdg_dialogs.remove(&wl_sid);
+                    if let Some(rec) = state.snapshot.lock().unwrap().toplevels.get_mut(&wl_sid) {
+                        rec.dialog_hint = DialogHint::None;
+                    }
+                },
+                _ => {},
             }
         }
     }
@@ -1464,6 +1583,7 @@ mod wire_tests {
                 dh.create_global::<OuterServerState, OuterWlCompositor, _>(6, ());
                 dh.create_global::<OuterServerState, OuterWlSubcompositor, _>(1, ());
                 dh.create_global::<OuterServerState, OuterXdgWmBase, _>(5, ());
+                dh.create_global::<OuterServerState, OuterXdgWmDialog, _>(1, ());
                 dh.create_global::<OuterServerState, OuterDecorMgr, _>(1, ());
                 dh.create_global::<OuterServerState, OuterWlDataDeviceManager, _>(3, ());
                 dh.create_global::<OuterServerState, OuterWlSeat, _>(7, ());
@@ -2055,7 +2175,6 @@ mod wire_tests {
             let xws = state.surfaces.get_mut(&comp_id).unwrap();
             xws.update_local_surface(
                 &comp_wl_surface,
-                None,
                 &outer.client_state.compositor_state,
                 &outer.client_state.qh,
                 &mut state.surface_bimap,
@@ -2161,7 +2280,6 @@ mod wire_tests {
             let xws = state.surfaces.get_mut(&comp_id).unwrap();
             xws.update_local_surface(
                 &comp_wl_surface,
-                None,
                 &outer.client_state.compositor_state,
                 &outer.client_state.qh,
                 &mut state.surface_bimap,
@@ -2205,7 +2323,17 @@ mod wire_tests {
         thread::sleep(Duration::from_millis(30));
         server2.shutdown();
 
-        let events = server2.snapshot.lock().unwrap().events.clone();
+        let snap = server2.snapshot.lock().unwrap();
+        let events = snap.events.clone();
+        assert_eq!(
+            snap.dialog_destroyed_after_toplevel, 0,
+            "xdg_dialog_v1.destroy must strictly precede xdg_toplevel.destroy on teardown."
+        );
+        assert_eq!(
+            snap.dialog_destroyed_after_manager, 0,
+            "xdg_dialog_v1.destroy must strictly precede xdg_wm_dialog_v1.destroy on teardown."
+        );
+        drop(snap);
         let pos = |ev: OuterEvent| {
             events
                 .iter()
@@ -2377,6 +2505,7 @@ mod wire_tests {
         let atom_net_wm_name = intern_atom(&xconn, b"_NET_WM_NAME");
         let atom_net_wm_state = intern_atom(&xconn, b"_NET_WM_STATE");
         let atom_net_wm_state_fullscreen = intern_atom(&xconn, b"_NET_WM_STATE_FULLSCREEN");
+        let atom_net_wm_state_modal = intern_atom(&xconn, b"_NET_WM_STATE_MODAL");
 
         // Window 1: Toplevel with title, WM_CLASS, WM_NORMAL_HINTS min/max, painted 0x112233.
         let win1 = xconn.generate_id().unwrap();
@@ -2496,8 +2625,11 @@ mod wire_tests {
                 .is_empty()
         ));
 
-        // Window 2: Transient dialog subsurface (WM_TRANSIENT_FOR = win1), painted 0x445566.
-        // We will leave Window 2 completely IDLE across disconnect/reconnect!
+        // Window 2: Modal transient dialog toplevel (WM_TRANSIENT_FOR = win1),
+        // painted 0x445566. We leave Window 2 completely IDLE across
+        // disconnect/reconnect to verify parent-before-child ordering,
+        // `xdg_toplevel.set_parent`, `xdg_dialog_v1` modal state, and idle
+        // retained pixels all restore cleanly!
         let win2 = xconn.generate_id().unwrap();
         xconn
             .create_window(
@@ -2517,6 +2649,15 @@ mod wire_tests {
             )
             .unwrap();
         xconn
+            .change_property8(
+                PropMode::REPLACE,
+                win2,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                b"Modal Dialog",
+            )
+            .unwrap();
+        xconn
             .change_property32(
                 PropMode::REPLACE,
                 win2,
@@ -2525,22 +2666,49 @@ mod wire_tests {
                 &[win1],
             )
             .unwrap();
+        xconn
+            .change_property32(
+                PropMode::REPLACE,
+                win2,
+                atom_net_wm_state,
+                AtomEnum::ATOM,
+                &[atom_net_wm_state_modal],
+            )
+            .unwrap();
         xconn.map_window(win2).unwrap();
         xconn.flush().unwrap();
 
         assert!(
             pump_until(&mut event_loop, &mut state, Duration::from_secs(5), |_| {
                 let snap = server1.snapshot.lock().unwrap();
-                !snap.subsurfaces.is_empty()
+                let Some(win1_sid) = snap
+                    .toplevels
+                    .values()
+                    .find(|t| t.title == "Editor Before Restart")
+                    .map(|t| t.surface_id)
+                else {
+                    return false;
+                };
+                snap.toplevels.values().any(|t| {
+                    t.title == "Modal Dialog"
+                        && t.configured
+                        && t.parent_surface_id == Some(win1_sid)
+                        && t.dialog_hint == DialogHint::Modal
+                })
             }),
-            "Window 2 subsurface did not appear on server #1."
+            "Window 2 modal transient dialog toplevel did not appear on server #1."
         );
         paint_x11_window(&xconn, win2, 120, 80, 0x0044_5566);
         assert!(
             pump_until(&mut event_loop, &mut state, Duration::from_secs(5), |_| {
                 let snap = server1.snapshot.lock().unwrap();
-                snap.subsurfaces.keys().any(|sid| {
-                    snap.committed_buffers.get(sid).and_then(buffer_center_rgb) == Some(0x0044_5566)
+                snap.toplevels.values().any(|t| {
+                    t.title == "Modal Dialog"
+                        && snap
+                            .committed_buffers
+                            .get(&t.surface_id)
+                            .and_then(buffer_center_rgb)
+                            == Some(0x0044_5566)
                 })
             }),
             "Window 2 initial pixels did not arrive on server #1."
@@ -2726,29 +2894,39 @@ mod wire_tests {
                     return false;
                 }
                 let snap = server2.snapshot.lock().unwrap();
-                let tl_ok = snap.toplevels.len() == 1
-                    && snap.toplevels.values().all(|t| {
-                        t.title == "Editor Detached Edit"
-                            && t.app_id == "Editor"
+                let win1_rec = snap
+                    .toplevels
+                    .values()
+                    .find(|t| t.title == "Editor Detached Edit");
+                let win2_rec = snap.toplevels.values().find(|t| t.title == "Modal Dialog");
+                let tl_ok = snap.toplevels.len() == 2
+                    && win1_rec.is_some_and(|t| {
+                        t.app_id == "Editor"
                             && t.min_size == Some((100, 80))
                             && t.max_size == Some((800, 600))
                             && t.fullscreen
+                            && t.parent_surface_id.is_none()
+                            && t.dialog_hint == DialogHint::None
                             && snap
                                 .committed_buffers
                                 .get(&t.surface_id)
                                 .and_then(buffer_center_rgb)
                                 == Some(0x00AA_BBCC)
                     });
-                let sub_ok = snap.subsurfaces.values().any(|sub| {
-                    snap.toplevels.contains_key(&sub.parent_surface_id)
-                        && snap
-                            .committed_buffers
-                            .get(&sub.surface_id)
-                            .and_then(buffer_center_rgb)
-                            == Some(0x0044_5566)
-                });
+                let dialog_ok = match (win1_rec, win2_rec) {
+                    (Some(parent), Some(dialog)) => {
+                        dialog.parent_surface_id == Some(parent.surface_id)
+                            && dialog.dialog_hint == DialogHint::Modal
+                            && snap
+                                .committed_buffers
+                                .get(&dialog.surface_id)
+                                .and_then(buffer_center_rgb)
+                                == Some(0x0044_5566)
+                    },
+                    _ => false,
+                };
                 let inh_ok = !snap.active_inhibitors.is_empty();
-                tl_ok && sub_ok && inh_ok
+                tl_ok && dialog_ok && inh_ok
             },
         );
         if !rematerialized {
@@ -2767,20 +2945,47 @@ mod wire_tests {
                 })
                 .collect();
             panic!(
-                "Surviving X11 windows, idle retained pixels, metadata, outputs, or inhibitors failed to re-materialize on server #2: outer={} sessions={} outputs={:?} toplevels={:?} subsurfaces={:?} buffers={buffers:?} inhibitors={:?}",
+                "Surviving X11 windows, idle retained pixels, metadata, outputs, or inhibitors failed to re-materialize on server #2: outer={} sessions={} outputs={:?} toplevels={:?} buffers={buffers:?} inhibitors={:?}",
                 state.outer.is_some(),
                 state.connected_outer_sessions(),
                 state.compositor_state.outputs.keys().collect::<Vec<_>>(),
                 snap.toplevels,
-                snap.subsurfaces,
                 snap.active_inhibitors,
             );
         }
 
-        // Verify Window 1's inhibitor targets Window 1's NEW outer wl_surface on server #2.
+        // Verify parent materialized before child dialog, Window 1's inhibitor
+        // targets Window 1's NEW outer wl_surface on server #2, and Window 3
+        // did not re-materialize.
         {
             let snap = server2.snapshot.lock().unwrap();
-            let win1_new_outer_sid = snap.toplevels.values().next().unwrap().surface_id;
+            let win1_new_outer_sid = snap
+                .toplevels
+                .values()
+                .find(|t| t.title == "Editor Detached Edit")
+                .unwrap()
+                .surface_id;
+            let win2_new_outer_sid = snap
+                .toplevels
+                .values()
+                .find(|t| t.title == "Modal Dialog")
+                .unwrap()
+                .surface_id;
+            let win1_pos = snap
+                .toplevel_creation_order
+                .iter()
+                .position(|&sid| sid == win1_new_outer_sid)
+                .unwrap();
+            let win2_pos = snap
+                .toplevel_creation_order
+                .iter()
+                .position(|&sid| sid == win2_new_outer_sid)
+                .unwrap();
+            assert!(
+                win1_pos < win2_pos,
+                "Parent toplevel must re-materialize strictly before transient child dialog: {:?}",
+                snap.toplevel_creation_order
+            );
             assert!(
                 snap.active_inhibitors
                     .iter()
@@ -2818,7 +3023,17 @@ mod wire_tests {
         thread::sleep(Duration::from_millis(30));
         server2.shutdown();
 
-        let events = server2.snapshot.lock().unwrap().events.clone();
+        let snap = server2.snapshot.lock().unwrap();
+        let events = snap.events.clone();
+        assert_eq!(
+            snap.dialog_destroyed_after_toplevel, 0,
+            "xdg_dialog_v1.destroy must strictly precede xdg_toplevel.destroy on teardown."
+        );
+        assert_eq!(
+            snap.dialog_destroyed_after_manager, 0,
+            "xdg_dialog_v1.destroy must strictly precede xdg_wm_dialog_v1.destroy on teardown."
+        );
+        drop(snap);
         let ksi_d = events
             .iter()
             .position(|e| *e == OuterEvent::KsiManagerDestroy)

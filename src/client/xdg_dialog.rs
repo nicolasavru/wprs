@@ -18,6 +18,7 @@
 use smithay_client_toolkit::globals::GlobalData;
 use smithay_client_toolkit::globals::ProvidesBoundGlobal;
 use smithay_client_toolkit::reexports::client::Connection;
+use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
@@ -115,11 +116,14 @@ pub(crate) struct HostXdgWmDialog {
 }
 
 impl HostXdgWmDialog {
-    pub(crate) fn bind(
+    pub(crate) fn bind<D>(
         globals: &GlobalList,
         xdg_shell_state: &XdgShell,
-        qh: &QueueHandle<WprsClientState>,
-    ) -> Option<Self> {
+        qh: &QueueHandle<D>,
+    ) -> Option<Self>
+    where
+        D: Dispatch<XdgWmDialogV1, GlobalData> + 'static,
+    {
         let global_name = globals.contents().with_list(|list| {
             list.iter()
                 .find(|g| g.interface == XdgWmDialogV1::interface().name)
@@ -154,11 +158,14 @@ impl HostXdgWmDialog {
         }
     }
 
-    pub(crate) fn bind_runtime(
+    pub(crate) fn bind_runtime<D>(
         registry: &RegistryState,
-        qh: &QueueHandle<WprsClientState>,
+        qh: &QueueHandle<D>,
         name: u32,
-    ) -> Option<Self> {
+    ) -> Option<Self>
+    where
+        D: Dispatch<XdgWmDialogV1, GlobalData> + 'static,
+    {
         match registry.bind_specific::<XdgWmDialogV1, _, _>(qh, name, 1..=1, GlobalData) {
             Ok(manager) => Some(Self {
                 global_name: name,
@@ -175,11 +182,14 @@ impl HostXdgWmDialog {
         self.global_name
     }
 
-    pub(crate) fn get_xdg_dialog(
+    pub(crate) fn get_xdg_dialog<D>(
         &self,
         toplevel: &XdgToplevel,
-        qh: &QueueHandle<WprsClientState>,
-    ) -> HostXdgDialog {
+        qh: &QueueHandle<D>,
+    ) -> HostXdgDialog
+    where
+        D: Dispatch<XdgDialogV1, ()> + 'static,
+    {
         HostXdgDialog(self.manager.get_xdg_dialog(toplevel, qh, ()))
     }
 }
