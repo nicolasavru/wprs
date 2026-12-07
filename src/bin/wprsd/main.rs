@@ -19,11 +19,12 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::thread;
+use std::time::Duration;
 
 use bpaf::Parser;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::calloop::Interest;
+use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::Mode;
 use smithay::reexports::calloop::PostAction;
 use smithay::reexports::calloop::channel::Event;
@@ -38,6 +39,8 @@ use wprs::args::Config;
 use wprs::args::FramerateSetting;
 use wprs::args::VideoModeConfig;
 use wprs::args::XwaylandBackend;
+use wprs::child_supervisor::ChildExitMonitor;
+use wprs::child_supervisor::SupervisedChild;
 use wprs::prelude::*;
 use wprs::serialization::Serializer;
 use wprs::serialization::ServerOptions;
@@ -186,27 +189,38 @@ fn build_xwayland_command(config: &WprsdConfig) -> Option<Command> {
     Some(cmd)
 }
 
-fn start_xwayland(config: &WprsdConfig) {
+fn start_xwayland(
+    config: &WprsdConfig,
+    loop_handle: &LoopHandle<'static, WprsServerState>,
+) -> Result<Option<ChildExitMonitor<'static, WprsServerState>>> {
     let Some(mut cmd) = build_xwayland_command(config) else {
-        return;
+        return Ok(None);
     };
     systemd::scrub_child_command_env(&mut cmd);
     let backend = config.xwayland;
     let xwayland_display = config.xwayland_display;
-    let mut child = cmd
-        .spawn()
-        .unwrap_or_else(|err| panic!("Failed executing {backend} on :{xwayland_display}: {err}"));
-
-    thread::spawn(move || {
-        let status = child.wait().unwrap_or_else(|err| {
-            panic!("Failed waiting for {backend} on :{xwayland_display}: {err}")
-        });
-        if !status.success() {
+    let child = SupervisedChild::spawn(cmd).with_context(loc!(), || {
+        format!("Failed executing {backend} on :{xwayland_display}.")
+    })?;
+    let pid = child.id();
+    let monitor = ChildExitMonitor::register(child, loop_handle, move |status, state| {
+        if status.success() {
+            info!(
+                pid,
+                "XWayland backend {backend} on :{xwayland_display} exited cleanly with status {status}.",
+            );
+        } else {
             error!(
-                "XWayland backend {backend} on :{xwayland_display} exited with status {status}."
+                pid,
+                "XWayland backend {backend} on :{xwayland_display} exited with status {status}.",
             );
         }
-    });
+        state.clear_xwayland_display();
+    })
+    .with_context(loc!(), || {
+        format!("Failed registering exit monitor for {backend} on :{xwayland_display}.")
+    })?;
+    Ok(Some(monitor))
 }
 
 #[allow(clippy::missing_panics_doc)]
@@ -250,18 +264,24 @@ pub fn main() -> Result<()> {
         allow_force_disconnect: config.allow_force_disconnect,
         ..ServerOptions::default()
     };
-    let mut serializer = match activation.transport_listener {
+    let (mut serializer, transport_socket_guard) = match activation.transport_listener {
         Some(transport) => {
             info!(
                 path = ?transport.bound_path,
                 "Adopted socket-activated wprsd transport listener.",
             );
-            Serializer::new_server_from_listener(transport.listener, server_options)
-                .location(loc!())?
+            let serializer =
+                Serializer::new_server_from_listener(transport.listener, server_options)
+                    .location(loc!())?;
+            (serializer, None)
         },
         None => {
             fs::create_dir_all(config.socket.parent().location(loc!())?).location(loc!())?;
-            Serializer::new_server_with_options(&config.socket, server_options).location(loc!())?
+            let (listener, socket_guard) =
+                utils::bind_user_socket_owned(&config.socket).location(loc!())?;
+            let serializer =
+                Serializer::new_server_from_listener(listener, server_options).location(loc!())?;
+            (serializer, Some(socket_guard))
         },
     };
     let reader = serializer.reader().location(loc!())?;
@@ -345,8 +365,6 @@ pub fn main() -> Result<()> {
     )
     .location(loc!())?;
 
-    start_xwayland(&config);
-
     event_loop
         .handle()
         .insert_source(reader, |event, _metadata, state| {
@@ -358,20 +376,32 @@ pub fn main() -> Result<()> {
             }
         }).unwrap();
 
+    let xwayland = start_xwayland(&config, &event_loop.handle()).location(loc!())?;
+
     activation.notifier.notify_ready(systemd::STATUS_DETACHED);
 
-    event_loop
+    let run_result = event_loop
         .run(None, &mut state, move |state| {
             state.dh.flush_clients().unwrap();
         })
-        .location(loc!())?;
+        .location(loc!());
 
-    // Drop the calloop loop (owning the Wayland listener, display, and reader
-    // channel) before tearing down `WprsServerState` and its `Serializer`.
+    const XWAYLAND_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+    // Drop the calloop loop (owning the Wayland listener, display, pidfd
+    // monitor, and reader channel) before tearing down `WprsServerState`,
+    // shutting down XWayland, and unlinking our self-bound transport socket.
+    // `_log_guard` drops last at scope exit so all shutdown logs flush.
     drop(event_loop);
     drop(state);
+    if let Some(xwayland) = xwayland
+        && let Err(err) = xwayland.shutdown(XWAYLAND_SHUTDOWN_TIMEOUT)
+    {
+        warn!("Failed shutting down XWayland backend cleanly: {err}");
+    }
+    drop(transport_socket_guard);
 
-    Ok(())
+    run_result
 }
 
 #[cfg(test)]

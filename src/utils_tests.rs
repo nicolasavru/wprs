@@ -16,6 +16,7 @@ use std::fs;
 use std::io;
 use std::io::BufWriter;
 use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::panic;
 use std::path::PathBuf;
 use std::process;
@@ -527,4 +528,95 @@ fn test_serial_map_prune_wraparound_post_zero_evicts_stale_pre_wrap() {
     for s in (second_last - (prune_age - 1))..=second_last {
         assert_eq!(map.get(Serial::from(s)), Some(s + 50_000));
     }
+}
+
+fn unique_test_socket_path(tag: &str) -> PathBuf {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    env::temp_dir().join(format!(
+        "wprs-owned-sock-{tag}-{}-{seq}.sock",
+        process::id(),
+    ))
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Unix domain sockets and filesystem I/O are blocked under Miri isolation.
+fn owned_socket_path_unlinks_bound_socket_on_drop() {
+    let sock_path = unique_test_socket_path("unlink");
+    let (listener, guard) =
+        bind_user_socket_owned(&sock_path).expect("Failed to bind owned user socket.");
+    assert_eq!(guard.path(), sock_path.as_path());
+    assert!(fs::symlink_metadata(&sock_path).is_ok());
+
+    drop(listener);
+    assert!(
+        fs::symlink_metadata(&sock_path).is_ok(),
+        "Dropping UnixListener alone must leave socket path until OwnedSocketPath drops.",
+    );
+
+    drop(guard);
+    assert_eq!(
+        fs::symlink_metadata(&sock_path).unwrap_err().kind(),
+        io::ErrorKind::NotFound,
+        "OwnedSocketPath must unlink its own bound socket on drop.",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Unix domain sockets and filesystem I/O are blocked under Miri isolation.
+fn owned_socket_path_does_not_unlink_replaced_inode() {
+    let sock_path = unique_test_socket_path("replaced");
+    let (old_listener, old_guard) =
+        bind_user_socket_owned(&sock_path).expect("Failed to bind initial socket.");
+    let old_meta = fs::symlink_metadata(&sock_path).expect("Initial socket metadata missing.");
+
+    // Simulate a newer instance replacing the same path with a new socket inode.
+    let (new_listener, new_guard) =
+        bind_user_socket_owned(&sock_path).expect("Failed to bind replacement socket.");
+    let new_meta = fs::symlink_metadata(&sock_path).expect("Replacement socket metadata missing.");
+    assert_ne!(
+        (old_meta.dev(), old_meta.ino()),
+        (new_meta.dev(), new_meta.ino()),
+        "Replacement socket must have a distinct inode.",
+    );
+
+    // Dropping the older instance's guard must NOT remove the newer socket.
+    drop(old_listener);
+    drop(old_guard);
+    let after_old_drop = fs::symlink_metadata(&sock_path)
+        .expect("Dropping stale OwnedSocketPath must not remove replacement socket.");
+    assert_eq!(
+        (after_old_drop.dev(), after_old_drop.ino()),
+        (new_meta.dev(), new_meta.ino()),
+    );
+    let _conn = UnixStream::connect(&sock_path)
+        .expect("Replacement socket must remain connectable after stale guard drops.");
+
+    drop(new_listener);
+    drop(new_guard);
+    assert_eq!(
+        fs::symlink_metadata(&sock_path).unwrap_err().kind(),
+        io::ErrorKind::NotFound,
+        "Dropping active OwnedSocketPath must unlink the replacement socket.",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Unix domain sockets and filesystem I/O are blocked under Miri isolation.
+fn owned_socket_path_tolerates_already_removed_path() {
+    let sock_path = unique_test_socket_path("already-gone");
+    let (listener, guard) =
+        bind_user_socket_owned(&sock_path).expect("Failed to bind owned user socket.");
+    fs::remove_file(&sock_path).expect("Failed to pre-remove socket path.");
+    assert_eq!(
+        fs::symlink_metadata(&sock_path).unwrap_err().kind(),
+        io::ErrorKind::NotFound,
+    );
+
+    drop(listener);
+    drop(guard);
+    assert_eq!(
+        fs::symlink_metadata(&sock_path).unwrap_err().kind(),
+        io::ErrorKind::NotFound,
+    );
 }

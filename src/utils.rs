@@ -24,9 +24,11 @@ use std::fs::File;
 use std::io;
 use std::io::BufWriter;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
 use std::panic;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -359,6 +361,79 @@ impl Default for SerialMap {
     }
 }
 
+/// RAII guard that unlinks a bound Unix domain socket path on drop only if the
+/// directory entry still refers to the exact `(dev, ino)` created when the
+/// socket was bound.
+///
+/// Checking device and inode before unlinking ensures graceful shutdown never
+/// deletes a newer instance's socket that replaced the same filesystem path.
+#[must_use = "dropping `OwnedSocketPath` immediately unlinks the bound socket path"]
+#[derive(Debug)]
+pub struct OwnedSocketPath {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl OwnedSocketPath {
+    /// Records the filesystem device and inode of an already-bound socket at
+    /// `path` (via `lstat`, without following symlinks) so it can be safely
+    /// unlinked on drop.
+    pub fn for_bound_path<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let meta = fs::symlink_metadata(&path).location(loc!())?;
+        Ok(Self {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+
+    /// Returns the guarded socket path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for OwnedSocketPath {
+    fn drop(&mut self) {
+        let meta = match fs::symlink_metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+            Err(err) => {
+                warn!(
+                    path = %self.path.display(),
+                    "Failed to stat owned socket path before cleanup: {err}",
+                );
+                return;
+            },
+        };
+        if (meta.dev(), meta.ino()) != (self.dev, self.ino) {
+            debug!(
+                path = %self.path.display(),
+                expected_dev = self.dev,
+                expected_ino = self.ino,
+                found_dev = meta.dev(),
+                found_ino = meta.ino(),
+                "Skipping socket cleanup because path now refers to a different inode.",
+            );
+            return;
+        }
+        match fs::remove_file(&self.path) {
+            Ok(()) => {
+                debug!(path = %self.path.display(), "Removed owned socket path.");
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {},
+            Err(err) => {
+                warn!(
+                    path = %self.path.display(),
+                    "Failed to remove owned socket path: {err}",
+                );
+            },
+        }
+    }
+}
+
 pub fn bind_user_socket<P: AsRef<Path>>(sock_path: P) -> Result<UnixListener> {
     if sock_path.as_ref().try_exists().location(loc!())? {
         fs::remove_file(&sock_path).location(loc!())?;
@@ -371,6 +446,18 @@ pub fn bind_user_socket<P: AsRef<Path>>(sock_path: P) -> Result<UnixListener> {
     stat::umask(old_umask);
 
     listener.location(loc!())
+}
+
+/// Binds a user-only Unix domain socket at `sock_path` and returns both the
+/// listening socket and an inode-safe [`OwnedSocketPath`] guard that unlinks
+/// the path on drop.
+pub fn bind_user_socket_owned<P: AsRef<Path>>(
+    sock_path: P,
+) -> Result<(UnixListener, OwnedSocketPath)> {
+    let path = sock_path.as_ref();
+    let listener = bind_user_socket(path).location(loc!())?;
+    let guard = OwnedSocketPath::for_bound_path(path).location(loc!())?;
+    Ok((listener, guard))
 }
 
 // https://github.com/nvzqz/static-assertions/issues/21

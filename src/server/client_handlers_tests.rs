@@ -2837,3 +2837,48 @@ fn test_server_capabilities_advertises_xwayland_display() {
         assert_eq!(caps.xwayland_display, expected_display);
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_server_clear_xwayland_display_updates_subsequent_capabilities() {
+    let mut serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let (conn1, rx1) = serializer.connect_test_client();
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        Some(109),
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+    let mut caps1 = None;
+    while let Ok(msg) = rx1.try_recv() {
+        if let SendType::Object(Request::Capabilities(c)) = msg {
+            caps1 = Some(c);
+        }
+    }
+    let caps1 = caps1.expect("Initial connect must emit Capabilities.");
+    assert!(caps1.xwayland);
+    assert_eq!(caps1.xwayland_display, Some(109));
+
+    // Once the supervised XWayland child exits, clearing xwayland_display makes
+    // subsequent Capabilities truthfully report XWayland as unavailable.
+    state.clear_xwayland_display();
+    let (conn2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
+    let mut caps2 = None;
+    while let Ok(msg) = rx2.try_recv() {
+        if let SendType::Object(Request::Capabilities(c)) = msg {
+            caps2 = Some(c);
+        }
+    }
+    let caps2 = caps2.expect("Reconnect must emit Capabilities.");
+    assert!(!caps2.xwayland);
+    assert_eq!(caps2.xwayland_display, None);
+}

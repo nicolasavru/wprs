@@ -1639,6 +1639,13 @@ impl WprsServerState {
         self.systemd_notifier = notifier.is_enabled().then_some(notifier);
     }
 
+    /// Clears the advertised XWayland display number after the XWayland
+    /// backend process exits so future `Capabilities` announcements truthfully
+    /// report XWayland as unavailable.
+    pub fn clear_xwayland_display(&mut self) {
+        self.xwayland_display = None;
+    }
+
     pub(crate) fn notify_systemd_status(&self, status: &str) {
         if let Some(notifier) = &self.systemd_notifier {
             notifier.notify_status(status);
