@@ -253,7 +253,7 @@ impl fmt::Display for DisconnectReason {
                 server_version,
             } => write!(
                 f,
-                "Protocol version mismatch with wprsd (client={client_version}, server={server_version}); restart wprsd or update wprsc."
+                "Incompatible serialization schema hash with wprsd (local client={client_version}, remote server={server_version}); ensure both wprsc and wprsd are built from compatible wprs versions."
             ),
             Self::StallTimeout => {
                 f.write_str("Connection to wprsd timed out waiting for heartbeat ack.")

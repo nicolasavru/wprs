@@ -2355,3 +2355,66 @@ fn test_client_handshake_delivers_tile_cache_resume_and_config_to_server() {
     drop((client, server_rx, server));
     _ = std::fs::remove_file(&sock_path);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_client_handshake_schema_mismatch_fails_cleanly() {
+    let remote_hash = "0000000000000000000000000000000000000000000000000000000000000000";
+    assert_ne!(remote_hash, serialization_version());
+
+    for (label, reply) in [
+        (
+            "VersionMismatch status",
+            ServerHandshake::version_mismatch(remote_hash),
+        ),
+        (
+            "Accepted status with mismatched hash",
+            ServerHandshake::accepted(remote_hash),
+        ),
+    ] {
+        let sock_path = std::env::temp_dir().join(format!(
+            "wprs_schema_mismatch_{}_{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server_thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let client_hs = ClientHandshake::read_from(&mut stream).unwrap();
+            assert_eq!(client_hs.version, serialization_version());
+            reply.write_to(&mut stream).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let err = match Serializer::<Event, Request>::new_client_with_options(
+            &sock_path,
+            ClientConnectOptions::default(),
+        ) {
+            Ok(_) => panic!("{label}: mismatched schema handshake must fail"),
+            Err(err) => err,
+        };
+        server_thread.join().unwrap();
+        _ = std::fs::remove_file(&sock_path);
+
+        assert_eq!(
+            err,
+            DisconnectReason::VersionMismatch {
+                client_version: serialization_version().to_string(),
+                server_version: remote_hash.to_string(),
+            },
+            "{label}: unexpected error variant"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains(serialization_version()) && msg.contains(remote_hash),
+            "{label}: error message must report both schema hashes: {msg}"
+        );
+        assert!(
+            msg.contains("compatible wprs versions"),
+            "{label}: error message must advise compatible wprs versions: {msg}"
+        );
+    }
+}

@@ -1769,9 +1769,9 @@ fn handle_incoming_handshake(
     };
     if handshake.version != server_version {
         warn!(
-            client_version = %handshake.version,
-            server_version = %server_version,
-            "Rejecting incoming wprsc connection due to protocol version mismatch.",
+            remote_client_schema = %handshake.version,
+            local_server_schema = %server_version,
+            "Rejecting incoming wprsc connection due to incompatible serialization schema hash; ensure both wprsc and wprsd are built from compatible wprs versions.",
         );
         // Best-effort rejection reply and teardown on mismatched probe socket.
         _ = ServerHandshake::version_mismatch(server_version).write_to(&mut stream);
@@ -2044,6 +2044,11 @@ fn server_coordinator_loop<ST, RT>(
                 );
                 match decision {
                     HandshakeDecision::RejectVersionMismatch => {
+                        warn!(
+                            remote_client_schema = %handshake.version,
+                            local_server_schema = %server_version,
+                            "Rejecting incoming wprsc connection due to incompatible serialization schema hash; ensure both wprsc and wprsd are built from compatible wprs versions.",
+                        );
                         _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
                         _ = ServerHandshake::version_mismatch(server_version.as_ref())
                             .write_to(&mut stream);
@@ -2459,7 +2464,14 @@ where
             ))
         })?;
         match reply.status {
-            HandshakeStatus::Accepted => {},
+            HandshakeStatus::Accepted => {
+                if reply.server_version != client_version {
+                    return Err(DisconnectReason::VersionMismatch {
+                        client_version: client_version.to_string(),
+                        server_version: reply.server_version,
+                    });
+                }
+            },
             HandshakeStatus::AlreadyConnected => {
                 return Err(DisconnectReason::AlreadyConnected);
             },

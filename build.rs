@@ -16,8 +16,8 @@ use std::env;
 use std::error::Error;
 use std::path::PathBuf;
 
-use merkle_hash::Algorithm;
-use merkle_hash::MerkleTree;
+#[path = "build_support/schema_hash.rs"]
+mod schema_hash;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum ShimSanitizer {
@@ -160,13 +160,30 @@ fn build_svt_av1(sanitizer: ShimSanitizer) -> Result<(), Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo::rustc-check-cfg=cfg(miri_tree_borrows)");
-    println!("cargo:rerun-if-changed=src/serialization");
-    let serialization_tree = MerkleTree::builder("./src/serialization")
-        .algorithm(Algorithm::Blake3)
-        .hash_names(false)
-        .build()?;
-    let serialization_hash = merkle_hash::bytes_to_hex(serialization_tree.root.item.hash);
-    println!("cargo:rustc-env=SERIALIZATION_TREE_HASH={serialization_hash}");
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    println!("cargo:rerun-if-changed=build_support/schema_hash.rs");
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
+    let schema = schema_hash::compute_schema_for_manifest_dir(&manifest_dir)?;
+    for rel_file in &schema.watched_files {
+        println!("cargo:rerun-if-changed={rel_file}");
+    }
+    if schema.digest.hashed_types.is_empty() || schema.digest.hashed_consts.is_empty() {
+        return Err(format!(
+            "Serialization schema extraction unexpectedly found {} types and {} constants.",
+            schema.digest.hashed_types.len(),
+            schema.digest.hashed_consts.len(),
+        )
+        .into());
+    }
+    assert_eq!(
+        schema.digest.hash.len(),
+        64,
+        "Expected 64-char hex SHA-256 schema hash"
+    );
+    println!(
+        "cargo:rustc-env=SERIALIZATION_TREE_HASH={}",
+        schema.digest.hash
+    );
 
     println!("cargo:rerun-if-changed=src/jpeg_dqt_shim.c");
     let turbojpeg_includes: Vec<PathBuf> = env::var("DEP_TURBOJPEG_INCLUDE")

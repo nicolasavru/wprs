@@ -82,7 +82,9 @@ zstd = { version = "0.14.4", features = ["experimental"] }
 cc = "1.11.2"
 cmake = "0.1.58"
 hwcodec-svt-av1-src = "0.1.0"
-merkle_hash = "3.9.0"
+proc-macro2 = { version = "1.0.107", default-features = false }
+quote = { version = "1.0.47", default-features = false }
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
 
 [features]
 default = ["rav1d-asm"]
@@ -99,7 +101,10 @@ tracy-allocator = ["tracy"]
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["html_reports"] }
 png = "0.18.1"
+proc-macro2 = { version = "1.0.107", default-features = false }
 proptest = "1.12.0"
+quote = { version = "1.0.47", default-features = false }
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
 trybuild = "1.0.122"
 
 # Benchmark usage:
