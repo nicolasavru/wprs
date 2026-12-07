@@ -103,7 +103,7 @@ fn main() -> Result<()> {
     let compression_mode = config.resolved_compression_mode();
     let tile_cache_l1_bytes = config.tile_cache_l1_mib.bytes();
     let tile_cache_l2 = config.resolved_tile_cache_l2();
-    config.init_logging().location(loc!())?;
+    let _log_guard = config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
 
     let termination_signals = TerminationSignalSource::install().location(loc!())?;

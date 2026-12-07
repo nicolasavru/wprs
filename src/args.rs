@@ -45,6 +45,7 @@ use crate::serialization::framing::MAX_TILE_CACHE_L1_MIB;
 use crate::serialization::framing::MAX_TILE_CACHE_L2_MIB;
 use crate::systemd::SD_LISTEN_FDS_START;
 use crate::utils;
+use crate::utils::LogFlushGuard;
 
 pub static LOG_PRIV_DATA: AtomicBool = AtomicBool::new(false);
 
@@ -101,8 +102,9 @@ impl Default for LoggingConfig {
 
 impl LoggingConfig {
     /// Applies `log_priv_data` and initializes `tracing` for stderr and any
-    /// configured log file.
-    pub fn init(self) -> Result<()> {
+    /// configured log file, returning a guard that flushes the log file on
+    /// drop.
+    pub fn init(self) -> Result<LogFlushGuard> {
         set_log_priv_data(self.log_priv_data);
         utils::configure_tracing(
             self.stderr_log_level.0,
@@ -117,7 +119,7 @@ pub trait Config: Debug + Default + Serialize {
     fn config_file(&self) -> PathBuf;
     fn logging_config(&self) -> LoggingConfig;
 
-    fn init_logging(&self) -> Result<()> {
+    fn init_logging(&self) -> Result<LogFlushGuard> {
         self.logging_config().init().location(loc!())
     }
 

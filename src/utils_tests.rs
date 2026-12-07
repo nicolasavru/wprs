@@ -12,7 +12,319 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fs;
+use std::io;
+use std::io::BufWriter;
+use std::io::Write;
+use std::panic;
+use std::path::PathBuf;
+use std::process;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
 use super::*;
+
+#[derive(Clone, Default)]
+struct SharedBuffer {
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl SharedBuffer {
+    fn contents(&self) -> String {
+        let guard = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8(guard.clone()).expect("Captured log bytes must be valid UTF-8.")
+    }
+}
+
+impl Write for SharedBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for SharedBuffer {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+struct TempLogFile {
+    path: PathBuf,
+}
+
+impl TempLogFile {
+    fn new(tag: &str) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            path: env::temp_dir()
+                .join(format!("wprs-utils-test-{tag}-{}-{seq}.log", process::id())),
+        }
+    }
+}
+
+impl Drop for TempLogFile {
+    fn drop(&mut self) {
+        // Best-effort cleanup of the temporary test log file on teardown.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[test]
+fn tracing_subscriber_max_level_hint_matches_most_verbose_layer() {
+    let (stderr_info_only, _) =
+        build_tracing_subscriber(io::sink, Level::INFO, None::<(Vec<u8>, Level)>);
+    let (stderr_warn_only, _) =
+        build_tracing_subscriber(io::sink, Level::WARN, None::<(Vec<u8>, Level)>);
+    let (info_and_debug_file, _) = build_tracing_subscriber(
+        io::sink,
+        Level::INFO,
+        Some((Vec::<u8>::new(), Level::DEBUG)),
+    );
+    let (info_and_trace_file, _) = build_tracing_subscriber(
+        io::sink,
+        Level::INFO,
+        Some((Vec::<u8>::new(), Level::TRACE)),
+    );
+    let (debug_and_warn_file, _) = build_tracing_subscriber(
+        io::sink,
+        Level::DEBUG,
+        Some((Vec::<u8>::new(), Level::WARN)),
+    );
+
+    #[cfg(not(feature = "tracy"))]
+    {
+        assert_eq!(stderr_info_only.max_level_hint(), Some(LevelFilter::INFO));
+        assert_eq!(stderr_warn_only.max_level_hint(), Some(LevelFilter::WARN));
+        assert_eq!(
+            info_and_debug_file.max_level_hint(),
+            Some(LevelFilter::DEBUG),
+        );
+        assert_eq!(
+            info_and_trace_file.max_level_hint(),
+            Some(LevelFilter::TRACE),
+        );
+        assert_eq!(
+            debug_and_warn_file.max_level_hint(),
+            Some(LevelFilter::DEBUG),
+        );
+
+        let mut debug_evaluated = false;
+        let mut trace_evaluated = false;
+        tracing::subscriber::with_default(stderr_info_only, || {
+            debug!(
+                evaluated = {
+                    debug_evaluated = true;
+                    1
+                },
+                "debug event must short-circuit at callsite",
+            );
+            trace!(
+                evaluated = {
+                    trace_evaluated = true;
+                    1
+                },
+                "trace event must short-circuit at callsite",
+            );
+        });
+        assert!(!debug_evaluated);
+        assert!(!trace_evaluated);
+    }
+
+    #[cfg(feature = "tracy")]
+    {
+        assert_eq!(stderr_info_only.max_level_hint(), None);
+        assert_eq!(stderr_warn_only.max_level_hint(), None);
+        assert_eq!(info_and_debug_file.max_level_hint(), None);
+        assert_eq!(info_and_trace_file.max_level_hint(), None);
+        assert_eq!(debug_and_warn_file.max_level_hint(), None);
+    }
+}
+
+#[test]
+fn buffered_file_writer_flushes_on_drop_and_recovers_from_poison_and_contention() {
+    let sink = SharedBuffer::default();
+    let shared: SharedBufWriter<SharedBuffer> = Arc::new(Mutex::new(BufWriter::with_capacity(
+        LOG_FILE_BUFFER_CAPACITY,
+        sink.clone(),
+    )));
+    let make_writer = BufferedFileWriter {
+        writer: Arc::clone(&shared),
+    };
+
+    // Unfiltered `make_writer()` keeps bytes buffered in memory until flushed.
+    {
+        let mut writer = make_writer.make_writer();
+        writer
+            .write_all(b"buffered-line\n")
+            .expect("In-memory buffered write should succeed.");
+    }
+    assert!(sink.contents().is_empty());
+
+    // Holding the mutex causes `try_flush_writer` to return without blocking.
+    {
+        let _held = shared.lock().expect("Shared writer mutex should lock.");
+        try_flush_writer(&shared);
+    }
+    assert!(sink.contents().is_empty());
+
+    // Dropping the lock lets `try_flush_writer` flush the buffered line.
+    try_flush_writer(&shared);
+    assert_eq!(sink.contents(), "buffered-line\n");
+
+    // Poisoning the mutex does not cause a secondary panic on write or flush.
+    let poisoned = Arc::clone(&shared);
+    let _ = panic::catch_unwind(panic::AssertUnwindSafe(move || {
+        let mut guard = poisoned
+            .lock()
+            .expect("Shared writer mutex should lock before panic.");
+        guard
+            .write_all(b"before-poison\n")
+            .expect("In-memory write before poison should succeed.");
+        panic!("intentional poison");
+    }));
+    assert!(shared.is_poisoned());
+
+    {
+        let mut writer = make_writer.make_writer();
+        writer
+            .write_all(b"after-poison\n")
+            .expect("Write after poison recovery should succeed.");
+    }
+    flush_writer_on_drop(&shared);
+    assert_eq!(
+        sink.contents(),
+        "buffered-line\nbefore-poison\nafter-poison\n",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Real filesystem I/O and `SystemTime` timestamps are blocked under Miri isolation.
+fn per_layer_filtering_buffers_debug_until_warn_or_error_and_omits_ansi() {
+    let temp_log = TempLogFile::new("per-layer");
+    let file = File::create(&temp_log.path).expect("Failed to create temp log file.");
+    let stderr = SharedBuffer::default();
+
+    let (subscriber, active_file) =
+        build_tracing_subscriber(stderr.clone(), Level::WARN, Some((file, Level::DEBUG)));
+    let _guard = LogFlushGuard {
+        writer: active_file,
+    };
+
+    tracing::subscriber::with_default(subscriber, || {
+        trace!("trace-filtered-out");
+
+        let debug_span = debug_span!("buffered_span", item = 42);
+        let debug_enter = debug_span.enter();
+        debug!("buffered-debug-line");
+        drop(debug_enter);
+        drop(debug_span);
+
+        assert!(
+            stderr.contents().is_empty(),
+            "Expected stderr at WARN to drop DEBUG/TRACE, got:\n{}",
+            stderr.contents(),
+        );
+        assert!(
+            fs::read_to_string(&temp_log.path)
+                .expect("Failed to read temp log file.")
+                .is_empty(),
+            "Expected DEBUG line to remain buffered in memory before WARN/ERROR.",
+        );
+
+        let warn_span = warn_span!("warn_span", code = 7);
+        let warn_enter = warn_span.enter();
+        warn!("warn-triggers-flush");
+        drop(warn_enter);
+        drop(warn_span);
+
+        let stderr_after_warn = stderr.contents();
+        assert!(stderr_after_warn.contains("warn-triggers-flush"));
+        assert!(stderr_after_warn.contains("warn_span"));
+        assert!(!stderr_after_warn.contains("buffered-debug-line"));
+        assert!(!stderr_after_warn.contains("trace-filtered-out"));
+
+        let disk_after_warn =
+            fs::read_to_string(&temp_log.path).expect("Failed to read temp log file after WARN.");
+        assert!(disk_after_warn.contains("buffered_span"));
+        assert!(disk_after_warn.contains("item=42"));
+        assert!(disk_after_warn.contains("buffered-debug-line"));
+        assert!(disk_after_warn.contains("warn_span"));
+        assert!(disk_after_warn.contains("code=7"));
+        assert!(disk_after_warn.contains("warn-triggers-flush"));
+        assert!(!disk_after_warn.contains("trace-filtered-out"));
+        assert!(
+            !disk_after_warn.contains("\x1b["),
+            "Expected no ANSI escape sequences in log file:\n{disk_after_warn}",
+        );
+
+        info!("buffered-info-before-error");
+        let disk_before_error =
+            fs::read_to_string(&temp_log.path).expect("Failed to read temp log file after INFO.");
+        assert!(!disk_before_error.contains("buffered-info-before-error"));
+
+        error!("error-triggers-flush");
+        let disk_after_error =
+            fs::read_to_string(&temp_log.path).expect("Failed to read temp log file after ERROR.");
+        assert!(disk_after_error.contains("buffered-info-before-error"));
+        assert!(disk_after_error.contains("error-triggers-flush"));
+        assert!(
+            !disk_after_error.contains("\x1b["),
+            "Expected no ANSI escape sequences in log file:\n{disk_after_error}",
+        );
+    });
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Real filesystem I/O and `SystemTime` timestamps are blocked under Miri isolation.
+fn log_flush_guard_drop_flushes_buffered_info_and_debug_to_disk() {
+    let temp_log = TempLogFile::new("guard-drop");
+    let file = File::create(&temp_log.path).expect("Failed to create temp log file.");
+    let stderr = SharedBuffer::default();
+
+    let (subscriber, active_file) =
+        build_tracing_subscriber(stderr.clone(), Level::WARN, Some((file, Level::DEBUG)));
+    let guard = LogFlushGuard {
+        writer: active_file,
+    };
+
+    tracing::subscriber::with_default(subscriber, || {
+        info!("buffered-info-only");
+        debug!("buffered-debug-only");
+    });
+
+    assert!(stderr.contents().is_empty());
+    assert!(
+        fs::read_to_string(&temp_log.path)
+            .expect("Failed to read temp log file before guard drop.")
+            .is_empty(),
+        "Expected INFO/DEBUG lines to stay buffered until LogFlushGuard drops.",
+    );
+
+    drop(guard);
+
+    let disk_after_drop =
+        fs::read_to_string(&temp_log.path).expect("Failed to read temp log file after guard drop.");
+    assert!(disk_after_drop.contains("buffered-info-only"));
+    assert!(disk_after_drop.contains("buffered-debug-only"));
+    assert!(
+        !disk_after_drop.contains("\x1b["),
+        "Expected no ANSI escape sequences in log file:\n{disk_after_drop}",
+    );
+}
 
 #[test]
 fn capture_panic_backtrace_for_respects_opt_out() {

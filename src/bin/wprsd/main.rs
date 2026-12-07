@@ -231,7 +231,7 @@ pub fn main() -> Result<()> {
     // environments explicitly in `start_xwayland`.
     let systemd_env = systemd::capture_systemd_env();
 
-    config.init_logging().location(loc!())?;
+    let _log_guard = config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
 
     let termination_signals = TerminationSignalSource::install().location(loc!())?;

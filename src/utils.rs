@@ -17,15 +17,22 @@ use std::backtrace::BacktraceStatus;
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsStr;
+use std::fmt;
 use std::fmt::Display;
 use std::fs;
 use std::fs::File;
 use std::io;
+use std::io::BufWriter;
+use std::io::Write;
 use std::os::unix::net::UnixListener;
 use std::panic;
 use std::path::Path;
 use std::process;
+use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
+use std::sync::TryLockError;
 use std::thread;
 use std::thread::ScopedJoinHandle;
 
@@ -34,36 +41,196 @@ use nix::sys::stat::Mode;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
 use tracing::Level;
+use tracing::Metadata;
+use tracing::Subscriber;
+use tracing_subscriber::Layer;
+use tracing_subscriber::Registry;
+use tracing_subscriber::field::RecordFields;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt::FormatFields;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::format::DefaultFields;
 use tracing_subscriber::fmt::format::FmtSpan;
+use tracing_subscriber::fmt::format::Format;
+use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::prelude::*;
 
 use crate::prelude::*;
 
-pub fn configure_tracing<P: AsRef<Path>>(
-    stderr_log_level: Level,
-    path: Option<P>,
-    file_log_level: Level,
-) -> Result<()> {
-    let mut layers = Vec::new();
+type SharedBufWriter<W> = Arc<Mutex<BufWriter<W>>>;
 
-    let layer = tracing_subscriber::fmt::layer()
-        .with_writer(io::stderr.with_max_level(stderr_log_level))
+struct BufferedFileWriterGuard<'a, W: Write> {
+    guard: MutexGuard<'a, BufWriter<W>>,
+    flush_on_drop: bool,
+}
+
+impl<W: Write> Write for BufferedFileWriterGuard<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.guard.write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.guard.write_all(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.guard.flush()
+    }
+}
+
+impl<W: Write> Drop for BufferedFileWriterGuard<'_, W> {
+    fn drop(&mut self) {
+        if self.flush_on_drop {
+            // Best-effort flush on WARN/ERROR write completion; `Drop` cannot
+            // propagate I/O errors.
+            let _ = self.guard.flush();
+        }
+    }
+}
+
+struct BufferedFileWriter<W: Write> {
+    writer: SharedBufWriter<W>,
+}
+
+impl<'a, W: Write + 'a> MakeWriter<'a> for BufferedFileWriter<W> {
+    type Writer = BufferedFileWriterGuard<'a, W>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        BufferedFileWriterGuard {
+            guard: self.writer.lock().unwrap_or_else(PoisonError::into_inner),
+            flush_on_drop: false,
+        }
+    }
+
+    fn make_writer_for(&'a self, meta: &Metadata<'_>) -> Self::Writer {
+        BufferedFileWriterGuard {
+            guard: self.writer.lock().unwrap_or_else(PoisonError::into_inner),
+            flush_on_drop: *meta.level() <= Level::WARN,
+        }
+    }
+}
+
+/// Distinct `FormatFields` wrapper for the non-ANSI file layer so its cached
+/// span `FormattedFields<FileFormatFields>` extension does not collide with
+/// ANSI-styled span fields cached by the `stderr` layer's `DefaultFields`.
+#[derive(Default)]
+struct FileFormatFields(DefaultFields);
+
+impl<'writer> FormatFields<'writer> for FileFormatFields {
+    fn format_fields<R: RecordFields>(&self, writer: Writer<'writer>, fields: R) -> fmt::Result {
+        self.0.format_fields(writer, fields)
+    }
+}
+
+fn try_flush_writer<W: Write>(writer: &Mutex<BufWriter<W>>) {
+    let mut guard = match writer.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    // Best-effort flush at panic/shutdown boundaries where I/O errors cannot be
+    // propagated.
+    let _ = guard.flush();
+}
+
+fn flush_writer_on_drop<W: Write>(writer: &Mutex<BufWriter<W>>) {
+    if thread::panicking() {
+        try_flush_writer(writer);
+    } else {
+        let mut guard = writer.lock().unwrap_or_else(PoisonError::into_inner);
+        // Best-effort flush on graceful shutdown; `Drop` cannot return I/O
+        // errors.
+        let _ = guard.flush();
+    }
+}
+
+static ACTIVE_LOG_FILE: Mutex<Option<SharedBufWriter<File>>> = Mutex::new(None);
+
+/// Performs a non-blocking best-effort flush of the active buffered `--log-file`.
+///
+/// Safe to call from panic hooks: uses `try_lock` on both the global handle and
+/// the writer mutex so it cannot deadlock if a thread panicked while logging.
+pub fn flush_log_file() {
+    let writer = match ACTIVE_LOG_FILE.try_lock() {
+        Ok(guard) => guard.clone(),
+        Err(TryLockError::Poisoned(err)) => err.into_inner().clone(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    if let Some(writer) = writer {
+        try_flush_writer(&writer);
+    }
+}
+
+/// Flushes the buffered `--log-file` writer when dropped on graceful shutdown
+/// or normal exit.
+#[must_use = "dropping `LogFlushGuard` immediately flushes only at startup instead of on exit"]
+#[derive(Debug)]
+pub struct LogFlushGuard {
+    writer: Option<SharedBufWriter<File>>,
+}
+
+impl Drop for LogFlushGuard {
+    fn drop(&mut self) {
+        if let Some(writer) = &self.writer {
+            flush_writer_on_drop(writer);
+        }
+    }
+}
+
+fn fmt_layer<W>(writer: W) -> tracing_subscriber::fmt::Layer<Registry, DefaultFields, Format, W>
+where
+    W: for<'writer> MakeWriter<'writer> + 'static,
+{
+    tracing_subscriber::fmt::layer()
+        .with_writer(writer)
         // TODO(https://github.com/tokio-rs/tracing/pull/2655): uncomment
         // .with_binary_name(true, None)
         // .with_process_id(true)
         .with_thread_ids(true)
         .with_file(true)
         .with_line_number(true)
-        .with_span_events(FmtSpan::NEW | FmtSpan::CLOSE);
+        .with_span_events(FmtSpan::NEW | FmtSpan::CLOSE)
+}
 
-    if let Some(path) = path {
-        let log_file = File::create(path).location(loc!())?;
-        let log_file_writer = Mutex::new(log_file).with_max_level(file_log_level);
-        let layer = layer.map_writer(|w| w.and(log_file_writer));
-        layers.push(layer.boxed());
-    } else {
-        layers.push(layer.boxed());
-    };
+const LOG_FILE_BUFFER_CAPACITY: usize = 64 * 1024;
+
+fn build_tracing_subscriber<S, F>(
+    stderr_writer: S,
+    stderr_log_level: Level,
+    file: Option<(F, Level)>,
+) -> (
+    impl Subscriber + Send + Sync + 'static,
+    Option<SharedBufWriter<F>>,
+)
+where
+    S: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+    F: Write + Send + 'static,
+{
+    let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> = Vec::new();
+
+    layers.push(
+        fmt_layer(stderr_writer)
+            .with_filter(LevelFilter::from_level(stderr_log_level))
+            .boxed(),
+    );
+
+    let shared_file = file.map(|(file, file_log_level)| {
+        let shared = Arc::new(Mutex::new(BufWriter::with_capacity(
+            LOG_FILE_BUFFER_CAPACITY,
+            file,
+        )));
+        let buffered_writer = BufferedFileWriter {
+            writer: Arc::clone(&shared),
+        };
+        layers.push(
+            fmt_layer(buffered_writer)
+                .fmt_fields(FileFormatFields::default())
+                .with_ansi(false)
+                .with_filter(LevelFilter::from_level(file_log_level))
+                .boxed(),
+        );
+        shared
+    });
 
     #[cfg(feature = "tracy")]
     {
@@ -71,8 +238,29 @@ pub fn configure_tracing<P: AsRef<Path>>(
             .push(tracing_tracy::TracyLayer::new(tracing_tracy::DefaultConfig::default()).boxed());
     }
 
-    tracing_subscriber::registry().with(layers).init();
-    Ok(())
+    (tracing_subscriber::registry().with(layers), shared_file)
+}
+
+/// Initializes the global `tracing` subscriber with per-layer `LevelFilter`s
+/// for `stderr` and an optional buffered `--log-file`, returning a guard that
+/// flushes the log file on drop.
+pub fn configure_tracing<P: AsRef<Path>>(
+    stderr_log_level: Level,
+    path: Option<P>,
+    file_log_level: Level,
+) -> Result<LogFlushGuard> {
+    let file = match path {
+        Some(path) => Some((File::create(path).location(loc!())?, file_log_level)),
+        None => None,
+    };
+    let (subscriber, active_file) = build_tracing_subscriber(io::stderr, stderr_log_level, file);
+    subscriber.init();
+    *ACTIVE_LOG_FILE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = active_file.clone();
+    Ok(LogFlushGuard {
+        writer: active_file,
+    })
 }
 
 fn capture_panic_backtrace_for(rust_backtrace: Option<&OsStr>) -> Backtrace {
@@ -100,8 +288,8 @@ fn format_panic_message(
 
 /// Installs a panic hook that captures a backtrace by default (unless
 /// `RUST_BACKTRACE=0`), writes the panic report once via `tracing::error!` when
-/// a global subscriber is installed (or directly to `stderr` otherwise), and
-/// exits the process with code 1.
+/// a global subscriber is installed (or directly to `stderr` otherwise), flushes
+/// any buffered log file, and exits the process with code 1.
 pub fn exit_on_thread_panic() {
     panic::set_hook(Box::new(|panic_info| {
         let backtrace = capture_panic_backtrace_for(env::var_os("RUST_BACKTRACE").as_deref());
@@ -109,6 +297,7 @@ pub fn exit_on_thread_panic() {
         let message = format_panic_message(thread::current().name(), panic_info, captured);
         if tracing::dispatcher::has_been_set() {
             error!("{message}");
+            flush_log_file();
         } else {
             eprintln!("{message}");
         }
