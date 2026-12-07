@@ -19,6 +19,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::thread;
 
 use bpaf::Parser;
 use smithay::reexports::calloop::EventLoop;
@@ -191,14 +192,20 @@ fn start_xwayland(config: &WprsdConfig) {
     };
     systemd::scrub_child_command_env(&mut cmd);
     let backend = config.xwayland;
+    let xwayland_display = config.xwayland_display;
     let mut child = cmd
         .spawn()
-        .unwrap_or_else(|err| panic!("failed executing {backend}: {err}"));
+        .unwrap_or_else(|err| panic!("Failed executing {backend} on :{xwayland_display}: {err}"));
 
-    std::thread::spawn(move || {
-        child
-            .wait()
-            .unwrap_or_else(|err| panic!("failed waiting {backend}: {err}"));
+    thread::spawn(move || {
+        let status = child.wait().unwrap_or_else(|err| {
+            panic!("Failed waiting for {backend} on :{xwayland_display}: {err}")
+        });
+        if !status.success() {
+            error!(
+                "XWayland backend {backend} on :{xwayland_display} exited with status {status}."
+            );
+        }
     });
 }
 
@@ -287,7 +294,10 @@ pub fn main() -> Result<()> {
         display.handle(),
         event_loop.handle(),
         serializer,
-        config.xwayland.is_enabled(),
+        config
+            .xwayland
+            .is_enabled()
+            .then_some(config.xwayland_display),
         frame_interval,
         config.kde_server_side_decorations,
         state_dir::default_wprs_state_dir(),

@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
+use std::io;
 use std::os::fd::OwnedFd;
 use std::process::Stdio;
 use std::time::Duration;
@@ -119,6 +120,27 @@ where
 {
     pub display: Option<u32>,
     pub env: I,
+}
+
+pub(crate) fn format_xwayland_spawn_error(display: Option<u32>, err: &io::Error) -> String {
+    if err.kind() == io::ErrorKind::AddrInUse {
+        match display {
+            Some(display) => format!(
+                "Failed to start Xwayland on display :{display}: /tmp/.X11-unix/X{display} or \
+                 /tmp/.X{display}-lock is already in use or stale. Remove any stale socket or \
+                 lockfile, or select another display via --display or --xwayland-display."
+            ),
+            None => "Failed to start Xwayland: no free X11 display socket was available. Remove \
+                     any stale X11 sockets or select a display via --display or \
+                     --xwayland-display."
+                .to_string(),
+        }
+    } else {
+        match display {
+            Some(display) => format!("Failed to start Xwayland on display :{display}: {err}."),
+            None => format!("Failed to start Xwayland: {err}."),
+        }
+    }
 }
 
 /// Returns an output's logical bounding rectangle matching what Smithay
@@ -344,8 +366,6 @@ impl WprsCompositorState {
         Self::new_without_xwayland(dh, decoration_behavior)
     }
 
-    /// # Panics
-    /// On failure launching xwayland.
     pub fn new<K, V, I>(
         dh: DisplayHandle,
         event_loop_handle: &LoopHandle<'static, WprsState>,
@@ -360,17 +380,23 @@ impl WprsCompositorState {
     {
         let state = Self::new_without_xwayland(dh.clone(), decoration_behavior).location(loc!())?;
 
-        let (xwayland, client) = XWayland::spawn(
+        let requested_display = xwayland_options.display;
+        let (xwayland, client) = match XWayland::spawn(
             &dh,
-            xwayland_options.display,
+            requested_display,
             xwayland_options.env,
             [] as [&OsStr; 0],
             false,
             Stdio::inherit(),
             Stdio::inherit(),
             |_| {},
-        )
-        .expect("failed to start xwayland.");
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let message = format_xwayland_spawn_error(requested_display, &err);
+                return Err(err).with_context(loc!(), || message);
+            },
+        };
 
         let ret = event_loop_handle.insert_source(xwayland, move |event, _, data| match event {
             XWaylandEvent::Ready {

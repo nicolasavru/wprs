@@ -762,7 +762,7 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
         display.handle(),
         event_loop.handle(),
         serializer,
-        false,
+        None,
         Duration::from_millis(16),
         false,
         None,
@@ -1215,7 +1215,7 @@ fn test_set_compression_mode_and_connect_reset() {
         display.handle(),
         event_loop.handle(),
         serializer,
-        false,
+        None,
         Duration::from_millis(16),
         false,
         None,
@@ -1328,7 +1328,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
         display.handle(),
         event_loop.handle(),
         serializer,
-        false,
+        None,
         Duration::from_millis(16),
         false,
         None,
@@ -1370,7 +1370,7 @@ fn test_server_heartbeat_ack_and_stalled_client_disconnect() {
         test_display.handle(),
         test_loop.handle(),
         test_ser,
-        false,
+        None,
         Duration::from_millis(16),
         false,
         None,
@@ -1520,7 +1520,7 @@ fn test_fractional_scale_ordering_fallback_zero_guard_and_disconnect() {
         display.handle(),
         event_loop.handle(),
         serializer,
-        false,
+        None,
         Duration::from_millis(16),
         false,
         None,
@@ -1720,7 +1720,7 @@ fn test_cursor_shape_v1_dispatch_serial_enforcement_and_reconnect() {
         display.handle(),
         event_loop.handle(),
         serializer,
-        false,
+        None,
         Duration::from_millis(16),
         false,
         None,
@@ -1845,7 +1845,7 @@ fn test_pointer_gestures_v3_dispatch_serial_map_focus_and_cancellation_wire() {
         display.handle(),
         event_loop.handle(),
         serializer,
-        false,
+        None,
         Duration::from_millis(16),
         false,
         None,
@@ -2256,7 +2256,7 @@ fn test_relative_pointer_v1_advertise_forward_filters_and_unfocused_wire() {
         display.handle(),
         event_loop.handle(),
         serializer,
-        false,
+        None,
         Duration::from_millis(16),
         false,
         None,
@@ -2525,7 +2525,7 @@ fn test_server_instance_id_stable_and_initial_sync_complete_after_deferred_surfa
         display.handle(),
         event_loop.handle(),
         serializer,
-        false,
+        None,
         Duration::from_millis(16),
         false,
         None,
@@ -2542,7 +2542,7 @@ fn test_server_instance_id_stable_and_initial_sync_complete_after_deferred_surfa
         display_other.handle(),
         loop_other.handle(),
         ser_other,
-        false,
+        None,
         Duration::from_millis(16),
         false,
         None,
@@ -2712,7 +2712,7 @@ fn test_server_remote_host_id_persists_across_restarts_and_capabilities() {
             display.handle(),
             event_loop.handle(),
             serializer,
-            false,
+            None,
             Duration::from_millis(16),
             false,
             Some(dir.to_path_buf()),
@@ -2756,7 +2756,7 @@ fn test_server_negotiates_supported_video_codecs_across_reconnects() {
         display.handle(),
         event_loop.handle(),
         serializer,
-        false,
+        None,
         Duration::from_millis(16),
         false,
         None,
@@ -2800,4 +2800,40 @@ fn test_server_negotiates_supported_video_codecs_across_reconnects() {
     let caps2 = caps2.expect("Reconnect must emit Capabilities");
     assert!(!state.peer_supports_av1());
     assert!(caps2.supported_video_codecs.is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_server_capabilities_advertises_xwayland_display() {
+    for (configured, expected_enabled, expected_display) in [
+        (Some(107), true, Some(107)),
+        (Some(0), true, Some(0)),
+        (None, false, None),
+    ] {
+        let mut serializer: Serializer<Request, Event> = Serializer::new_test_server();
+        let (conn_id, rx) = serializer.connect_test_client();
+        let display: Display<WprsServerState> = Display::new().unwrap();
+        let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+        let mut state = WprsServerState::new(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            configured,
+            Duration::from_millis(16),
+            false,
+            None,
+        )
+        .unwrap();
+        state.handle_event(conn_id, RecvType::Connected(ClientAttachInfo::default()));
+
+        let mut caps = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let SendType::Object(Request::Capabilities(c)) = msg {
+                caps = Some(c);
+            }
+        }
+        let caps = caps.expect("Connect must emit Capabilities");
+        assert_eq!(caps.xwayland, expected_enabled);
+        assert_eq!(caps.xwayland_display, expected_display);
+    }
 }

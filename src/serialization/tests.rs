@@ -171,6 +171,7 @@ fn test_capabilities_wire_roundtrip() {
         Request::Capabilities(Capabilities::default()),
         Request::Capabilities(Capabilities {
             xwayland: true,
+            xwayland_display: Some(101),
             server_instance_id: [0xA5; 16],
             remote_host_id: [0x3C; 16],
             tile_cache_session_id: [0x5A; 16],
@@ -178,12 +179,69 @@ fn test_capabilities_wire_roundtrip() {
             local_shm: true,
             supported_video_codecs: vec![VideoCodec::Av1],
         }),
+        Request::Capabilities(Capabilities {
+            xwayland: true,
+            xwayland_display: Some(0),
+            ..Capabilities::default()
+        }),
     ];
     for req in &requests {
         let req_bytes = rkyv::to_bytes::<RancorError>(req).unwrap();
         let decoded = rkyv::from_bytes::<Request, RancorError>(&req_bytes).unwrap();
         assert_eq!(&decoded, req);
     }
+}
+
+#[test]
+fn test_capabilities_json_serialization() {
+    let enabled = Capabilities {
+        xwayland: true,
+        xwayland_display: Some(101),
+        server_instance_id: [0xA5; 16],
+        remote_host_id: [0x3C; 16],
+        tile_cache_session_id: [0x5A; 16],
+        tile_cache_resumed: true,
+        local_shm: true,
+        supported_video_codecs: vec![VideoCodec::Av1],
+    };
+    let enabled_json = serde_json::to_string(&enabled).unwrap();
+    let enabled_val: serde_json::Value = serde_json::from_str(&enabled_json).unwrap();
+    assert_eq!(enabled_val["xwayland"], serde_json::Value::Bool(true));
+    assert_eq!(
+        enabled_val["xwayland_display"],
+        serde_json::Value::from(101u32)
+    );
+    assert_eq!(
+        enabled_val["tile_cache_resumed"],
+        serde_json::Value::Bool(true)
+    );
+    assert_eq!(enabled_val["local_shm"], serde_json::Value::Bool(true));
+    assert_eq!(
+        enabled_val["supported_video_codecs"],
+        serde_json::json!(["Av1"])
+    );
+    assert_eq!(
+        enabled_val["server_instance_id"],
+        serde_json::to_value([0xA5u8; 16]).unwrap()
+    );
+    assert_eq!(
+        enabled_val["remote_host_id"],
+        serde_json::to_value([0x3Cu8; 16]).unwrap()
+    );
+    assert_eq!(
+        enabled_val["tile_cache_session_id"],
+        serde_json::to_value([0x5Au8; 16]).unwrap()
+    );
+
+    let disabled_json = serde_json::to_string(&Capabilities::default()).unwrap();
+    let disabled_val: serde_json::Value = serde_json::from_str(&disabled_json).unwrap();
+    assert_eq!(disabled_val["xwayland"], serde_json::Value::Bool(false));
+    assert_eq!(disabled_val["xwayland_display"], serde_json::Value::Null);
+
+    assert_eq!(
+        serde_json::to_string(&Option::<Capabilities>::None).unwrap(),
+        "null"
+    );
 }
 
 #[test]

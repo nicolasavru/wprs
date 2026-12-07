@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 from typing import Any, TypeVar
@@ -3727,6 +3728,285 @@ class GtkPortalsTest(_WprsTestCase):
             portal, gdk_debug = f.read().split('|', 1)
 
           self.assertEqual((portal, gdk_debug), expected)
+
+
+class CapabilitiesAndXwaylandDisplayTest(_WprsTestCase):
+
+  def test_capabilities_from_json_handles_full_rust_payload_and_compat(
+      self,
+  ) -> None:
+    full_rust_json = json.dumps({
+        'xwayland': True,
+        'xwayland_display': 101,
+        'server_instance_id': [165] * 16,
+        'remote_host_id': [60] * 16,
+        'tile_cache_session_id': [90] * 16,
+        'tile_cache_resumed': True,
+        'local_shm': True,
+        'supported_video_codecs': ['Av1'],
+        'future_unknown_field': {'nested': [1, 2, 3]},
+    })
+    self.assertEqual(
+        wprs.Capabilities.from_json(full_rust_json),
+        wprs.Capabilities(xwayland=True, xwayland_display=101),
+    )
+
+    display_zero_json = json.dumps({
+        'xwayland': True,
+        'xwayland_display': 0,
+        'server_instance_id': [0] * 16,
+    })
+    self.assertEqual(
+        wprs.Capabilities.from_json(display_zero_json),
+        wprs.Capabilities(xwayland=True, xwayland_display=0),
+    )
+
+    null_display_json = json.dumps({
+        'xwayland': False,
+        'xwayland_display': None,
+        'server_instance_id': [0] * 16,
+        'remote_host_id': [0] * 16,
+        'tile_cache_session_id': [0] * 16,
+        'tile_cache_resumed': False,
+        'local_shm': False,
+        'supported_video_codecs': [],
+    })
+    self.assertEqual(
+        wprs.Capabilities.from_json(null_display_json),
+        wprs.Capabilities(xwayland=False, xwayland_display=None),
+    )
+
+    omitted_display_json = json.dumps({
+        'xwayland': True,
+        'server_instance_id': [1] * 16,
+    })
+    self.assertEqual(
+        wprs.Capabilities.from_json(omitted_display_json),
+        wprs.Capabilities(xwayland=True, xwayland_display=None),
+    )
+
+    self.assertIsNone(wprs.Capabilities.from_json('null'))
+
+  def test_capabilities_from_json_rejects_malformed_values(self) -> None:
+    invalid_payloads = (
+        '[]',
+        '123',
+        '"ok"',
+        '{}',
+        json.dumps({'xwayland': 'true'}),
+        json.dumps({'xwayland': 1}),
+        json.dumps({'xwayland': True, 'xwayland_display': True}),
+        json.dumps({'xwayland': True, 'xwayland_display': False}),
+        json.dumps({'xwayland': True, 'xwayland_display': ':101'}),
+        json.dumps({'xwayland': True, 'xwayland_display': -1}),
+    )
+    for payload in invalid_payloads:
+      with self.subTest(payload=payload):
+        with self.assertRaises(ValueError):
+          wprs.Capabilities.from_json(payload)
+
+  def test_query_capabilities_parses_full_rust_json_over_unix_socket(
+      self,
+  ) -> None:
+    ctrl_sock_path = os.path.join(self.runtime_dir, 'wprsc-ctrl-caps.sock')
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_wprs_control_socket_path',
+            autospec=True,
+            return_value=ctrl_sock_path,
+        )
+    )
+    full_caps_payload = json.dumps({
+        'xwayland': True,
+        'xwayland_display': 101,
+        'server_instance_id': [1] * 16,
+        'remote_host_id': [2] * 16,
+        'tile_cache_session_id': [3] * 16,
+        'tile_cache_resumed': False,
+        'local_shm': True,
+        'supported_video_codecs': ['Av1'],
+    })
+    responses = [
+        json.dumps({'status': 'Ok', 'payload': full_caps_payload}),
+        json.dumps({'status': 'Ok', 'payload': 'null'}),
+    ]
+    received_commands: list[str] = []
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(ctrl_sock_path)
+    server.listen(2)
+    self.addCleanup(server.close)
+
+    def serve() -> None:
+      for resp_line in responses:
+        conn, _ = server.accept()
+        with conn:
+          with conn.makefile('rw', encoding='utf-8') as fp:
+            received_commands.append(fp.readline())
+            fp.write(f'{resp_line}\n')
+            fp.flush()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    args = self.parse_args(['myhost', 'attach'])
+    caps = wprs.query_capabilities(args)
+    caps_none = wprs.query_capabilities(args)
+    thread.join(timeout=5)
+    self.assertFalse(thread.is_alive())
+    self.assertEqual(received_commands, ['caps\n', 'caps\n'])
+    self.assertEqual(
+        caps, wprs.Capabilities(xwayland=True, xwayland_display=101)
+    )
+    self.assertIsNone(caps_none)
+
+  def test_resolve_xwayland_display_precedence(self) -> None:
+    default_args = self.parse_args(['myhost', 'run', 'xclock'])
+    self.assertIsNone(default_args.wprsd_xwayland_display)
+    self.assertEqual(
+        wprs.resolve_xwayland_display(
+            default_args,
+            wprs.Capabilities(xwayland=True, xwayland_display=101),
+        ),
+        ':101',
+    )
+    self.assertEqual(
+        wprs.resolve_xwayland_display(
+            default_args,
+            wprs.Capabilities(xwayland=True, xwayland_display=0),
+        ),
+        ':0',
+    )
+    self.assertEqual(
+        wprs.resolve_xwayland_display(
+            default_args,
+            wprs.Capabilities(xwayland=True, xwayland_display=None),
+        ),
+        ':100',
+    )
+    self.assertEqual(wprs.resolve_xwayland_display(default_args, None), ':100')
+
+    override_args = self.parse_args(
+        ['--wprsd-xwayland-display=:105', 'myhost', 'run', 'xclock']
+    )
+    self.assertEqual(
+        wprs.resolve_xwayland_display(
+            override_args,
+            wprs.Capabilities(xwayland=True, xwayland_display=101),
+        ),
+        ':105',
+    )
+    self.assertEqual(
+        wprs.resolve_xwayland_display(override_args, None),
+        ':105',
+    )
+
+  def test_run_local_selects_advertised_override_and_fallback_display(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {
+                'PATH': os.environ['PATH'],
+                'XDG_RUNTIME_DIR': self.runtime_dir,
+                'XCURSOR_SIZE': '24',
+                'DISPLAY': ':0',
+            },
+            clear=True,
+        )
+    )
+    out_file = os.path.join(self.runtime_dir, 'local_xwayland_display.txt')
+    cases = (
+        ([], wprs.Capabilities(xwayland=True, xwayland_display=101), ':101'),
+        (
+            ['--wprsd-xwayland-display=:105'],
+            wprs.Capabilities(xwayland=True, xwayland_display=101),
+            ':105',
+        ),
+        ([], wprs.Capabilities(xwayland=True, xwayland_display=None), ':100'),
+    )
+    mock_attach = self.enter_context(
+        mock.patch.object(wprs, 'attach', autospec=True)
+    )
+    for extra_cli, caps, expected_display in cases:
+      with self.subTest(extra_cli=extra_cli, caps=caps):
+        mock_attach.return_value = caps
+        args = self.parse_args([
+            *extra_cli,
+            'localhost',
+            'run',
+            '--',
+            'sh',
+            '-c',
+            'printf "%s" "$DISPLAY" > "$1"',
+            '_',
+            out_file,
+        ])
+        self.assertEqual(wprs.run(args), 0)
+        with open(out_file, 'r', encoding='utf-8') as f:
+          self.assertEqual(f.read(), expected_display)
+
+  def test_run_remote_selects_advertised_override_and_fallback_display(
+      self,
+  ) -> None:
+    remote_dir = self.enter_context(tempfile.TemporaryDirectory())
+    out_file = os.path.join(remote_dir, 'remote_xwayland_display.txt')
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'remote_socket_dir', autospec=True, return_value=remote_dir
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs.secrets,
+            'token_hex',
+            autospec=True,
+            return_value='feedface01234567',
+        )
+    )
+    real_popen = subprocess.Popen
+
+    def fake_popen(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.Popen[bytes]:
+      return real_popen(['sh', '-c', cmd[-1]])
+
+    self.enter_context(
+        mock.patch.object(
+            subprocess, 'Popen', autospec=True, side_effect=fake_popen
+        )
+    )
+    mock_attach = self.enter_context(
+        mock.patch.object(wprs, 'attach', autospec=True)
+    )
+    cases = (
+        ([], wprs.Capabilities(xwayland=True, xwayland_display=101), ':101'),
+        (
+            ['--wprsd-xwayland-display=:105'],
+            wprs.Capabilities(xwayland=True, xwayland_display=101),
+            ':105',
+        ),
+        ([], wprs.Capabilities(xwayland=True, xwayland_display=None), ':100'),
+    )
+    for extra_cli, caps, expected_display in cases:
+      with self.subTest(extra_cli=extra_cli, caps=caps):
+        mock_attach.return_value = caps
+        args = self.parse_args([
+            *extra_cli,
+            'myhost',
+            'run',
+            '--',
+            'sh',
+            '-c',
+            'printf "%s" "$DISPLAY" > "$1"',
+            '_',
+            out_file,
+        ])
+        self.assertEqual(wprs.run(args), 0)
+        with open(out_file, 'r', encoding='utf-8') as f:
+          self.assertEqual(f.read(), expected_display)
 
 
 if __name__ == '__main__':

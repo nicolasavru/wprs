@@ -145,6 +145,9 @@ impl ClientId {
 )]
 pub struct Capabilities {
     pub xwayland: bool,
+    /// Configured X11 display number (e.g. `100` for `:100`) when XWayland is
+    /// enabled on `wprsd`, or `None` when XWayland is disabled.
+    pub xwayland_display: Option<u32>,
     /// Process-lifetime 128-bit identity minted once by `wprsd` on startup and
     /// never rotated across reconnects or tile-cache resets.
     pub server_instance_id: [u8; 16],

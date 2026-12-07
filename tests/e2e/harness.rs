@@ -145,7 +145,7 @@ impl WprsdNode {
             display.handle(),
             event_loop.handle(),
             serializer,
-            false,
+            None,
             Duration::from_millis(16),
             false,
             state_dir,
