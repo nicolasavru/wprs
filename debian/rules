@@ -13,3 +13,16 @@ export DH_VERBOSE = 1
 
 override_dh_auto_build:
 	cargo build --profile=release-lto
+
+# Skip `dh_dwz`: `dwz` multifile optimization moves shared DWARF into an
+# external `.dwz` file and rewrites cross-unit DIE references in a way that
+# drops inlined function names in Rust's `std::backtrace::Backtrace`.
+override_dh_dwz:
+
+# Keep `.symtab` and `.debug_*` sections intact so packaged binaries produce
+# symbolized stack traces with `file:line:col` and inlined frames on panic;
+# compress DWARF sections with zlib (`SHF_COMPRESSED`) to reduce installed size.
+override_dh_strip:
+	objcopy --compress-debug-sections=zlib debian/wprs/usr/bin/wprsc
+	objcopy --compress-debug-sections=zlib debian/wprs/usr/bin/wprsd
+	objcopy --compress-debug-sections=zlib debian/wprs/usr/bin/xwayland-xdg-shell
