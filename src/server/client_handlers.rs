@@ -766,6 +766,9 @@ impl WprsServerState {
             if session.session_locked
                 || session.is_surface_paused(surface_id)
                 || session.frame_backpressure.is_deferred(surface_id)
+                || session
+                    .frame_backpressure
+                    .has_in_flight_for_surface(surface_id)
             {
                 return;
             }
@@ -929,11 +932,14 @@ impl WprsServerState {
         if !self.is_connected() || !self.can_start_encode() {
             return;
         }
-        let synced_meta = {
+        let (synced_meta, needs_refresh) = {
             let session = self.session_ref();
             if session.session_locked
                 || session.is_surface_paused(surface_id)
                 || session.frame_backpressure.is_deferred(surface_id)
+                || session
+                    .frame_backpressure
+                    .has_in_flight_for_surface(surface_id)
             {
                 return;
             }
@@ -948,7 +954,10 @@ impl WprsServerState {
             let Some(synced) = surface_state.synced_buffer.as_ref() else {
                 return;
             };
-            synced.metadata
+            (
+                synced.metadata,
+                surface_state.video_tracker.needs_full_speshka_refresh(),
+            )
         };
 
         let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
@@ -1018,6 +1027,9 @@ impl WprsServerState {
         // Exit AV1 mode and tear down the per-surface encoder immediately to
         // reclaim its memory/threads before sending the native-res lossless refresh.
         self.session_mut().clear_surface_video_state(surface_id);
+        if !needs_refresh {
+            return;
+        }
         let Some(mut synced) = self
             .session_mut()
             .surfaces
@@ -1105,7 +1117,10 @@ impl WprsServerState {
                     .surfaces
                     .iter()
                     .filter_map(|(&id, surface_state)| {
-                        if surface_state.paused || session.frame_backpressure.is_deferred(id) {
+                        if surface_state.paused
+                            || session.frame_backpressure.is_deferred(id)
+                            || session.frame_backpressure.has_in_flight_for_surface(id)
+                        {
                             return None;
                         }
                         let synced = surface_state.synced_buffer.as_ref()?;
@@ -1220,16 +1235,28 @@ impl WprsServerState {
 
     fn handle_frame_ack(&mut self, seq: u64) -> Result<()> {
         let now = Instant::now();
-        match self.session_mut().frame_backpressure.ack(seq, now) {
-            AckOutcome::Unknown => {
-                debug!("ignoring stale or duplicate FrameAck({seq})");
-                return Ok(());
-            },
-            AckOutcome::Acked(maybe_sample) => {
-                if let Some(sample) = maybe_sample {
-                    self.session_mut().link_estimator.record_delivery(sample);
-                }
-            },
+        {
+            let session = self.session_mut();
+            match session.frame_backpressure.ack(seq, now) {
+                AckOutcome::Unknown => {
+                    debug!("ignoring stale or duplicate FrameAck({seq})");
+                    return Ok(());
+                },
+                AckOutcome::Acked { surface_id, sample } => {
+                    if let Some(sample) = sample {
+                        session.link_estimator.record_delivery(sample);
+                    }
+                    if let Some(surface_state) = session.surfaces.get_mut(&surface_id) {
+                        #[cfg(feature = "av1")]
+                        surface_state.video_tracker.note_frame_acked(now);
+                        if let Some(synced) = surface_state.synced_buffer.as_mut()
+                            && !synced.shadow.is_compressed()
+                        {
+                            synced.last_active = now;
+                        }
+                    }
+                },
+            }
         }
         self.flush_deferred_surfaces();
         self.maybe_schedule_or_run_idle_refresh(now);

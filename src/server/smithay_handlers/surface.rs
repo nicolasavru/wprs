@@ -147,7 +147,7 @@ impl WprsServerState {
             }
             (
                 session.conn_id,
-                session.frame_backpressure.allocate_seq(sent_at),
+                session.frame_backpressure.allocate_seq(surface_id, sent_at),
             )
         };
         header.frame_seq = frame_seq;
@@ -255,7 +255,7 @@ impl WprsServerState {
         let (conn_id, frame_seq, encoder, fps_num) = {
             let session = self.session_mut();
             let conn_id = session.conn_id;
-            let frame_seq = session.frame_backpressure.allocate_seq(sent_at);
+            let frame_seq = session.frame_backpressure.allocate_seq(surface_id, sent_at);
             let encoder = session.take_video_encoder(surface_id);
             let fps_num = session.link_estimator.target_framerate_hz().max(1);
             (conn_id, frame_seq, encoder, fps_num)
@@ -390,7 +390,9 @@ impl WprsServerState {
                 let sent_at = Instant::now();
                 let (pending_resize, local_ref, damage) = {
                     let session = self.session_mut();
-                    let frame_seq = session.frame_backpressure.allocate_local_shm_seq(sent_at);
+                    let frame_seq = session
+                        .frame_backpressure
+                        .allocate_local_shm_seq(surface_id, sent_at);
                     let local_shm = session
                         .local_shm
                         .as_mut()

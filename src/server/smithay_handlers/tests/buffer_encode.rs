@@ -1236,3 +1236,239 @@ fn test_wprsd_commit_truncated_shm_worker_sigbus_full_frame_fails_pre_send() {
         "full-frame Phase-A SIGBUS must fail pre-send without emitting RawBuffer"
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_idle_refresh_gated_until_frame_ack_and_reanchored_on_ack() {
+    use std::io::Write;
+    use std::time::Instant;
+
+    use crate::args::AdaptiveHybridConfig;
+    #[cfg(feature = "av1")]
+    use crate::args::VideoModeConfig;
+    use crate::filtering::tile_cache::LOSSY_MASK_FULL;
+    use crate::serialization::CompressionMode;
+    use crate::serialization::framing::TileRect;
+    #[cfg(feature = "av1")]
+    use crate::serialization::wayland::ContentType;
+    #[cfg(feature = "av1")]
+    use crate::video::VideoSnapshotStats;
+    #[cfg(feature = "av1")]
+    use crate::video::tracker::ActiveVideoDecision;
+    #[cfg(feature = "av1")]
+    use crate::video::tracker::LinkSnapshot;
+    #[cfg(feature = "av1")]
+    use crate::video::tracker::SpeshkaFrameObservation;
+
+    let mut h = WaylandTestHarness::new(true);
+    let conn_id = h.conn_id.unwrap();
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::SetCompressionMode(CompressionMode::hybrid_default())),
+    );
+    h.state
+        .set_adaptive_hybrid_config(AdaptiveHybridConfig {
+            enabled: true,
+            idle_refresh_delay_ms: 250,
+            ..AdaptiveHybridConfig::default()
+        })
+        .unwrap();
+    #[cfg(feature = "av1")]
+    let video_cfg = VideoModeConfig {
+        enabled: true,
+        enter_frames: 1,
+        min_fps: 1,
+        exit_idle_ms: 250,
+        max_bandwidth_bps: 0,
+        ..VideoModeConfig::default()
+    };
+    #[cfg(feature = "av1")]
+    h.state.set_video_mode_config(video_cfg.clone()).unwrap();
+
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let shm = h.client_data.shm.clone().unwrap();
+    let width = 384usize;
+    let height = 256usize;
+    let stride = width * 4;
+    let byte_len = height * stride;
+    let pixels = vec![0x80u8; byte_len];
+
+    let path = std::env::temp_dir().join(format!(
+        "wprs_idle_refresh_ack_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(&pixels).unwrap();
+    _ = std::fs::remove_file(&path);
+
+    let pool = shm.create_pool(file.as_fd(), byte_len as i32, &h.qh, ());
+    let buf = pool.create_buffer(
+        0,
+        width as i32,
+        height as i32,
+        stride as i32,
+        wl_shm::Format::Xrgb8888,
+        &h.qh,
+        (),
+    );
+    let surface = compositor.create_surface(&h.qh, ());
+    surface.attach(Some(&buf), 0, 0);
+    surface.commit();
+    h.roundtrip();
+    let sid = h.server_surface_id(&surface);
+
+    let mut frame_seq = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            frame_seq = Some(rb.header.frame_seq);
+        }
+    }
+    let seq1 = frame_seq.expect("expected initial RawBuffer");
+    assert!(
+        h.state
+            .session_ref()
+            .frame_backpressure
+            .has_in_flight_for_surface(sid)
+    );
+
+    // 1. `HybridSharp`: mark degraded quads with an expired `last_active` while
+    //    `seq1` is still un-ACKed -> idle refresh must NOT fire or arm a timer.
+    let stale_ts = Instant::now() - Duration::from_secs(1);
+    {
+        let synced = h
+            .state
+            .session_mut()
+            .surfaces
+            .get_mut(&sid)
+            .and_then(|s| s.synced_buffer.as_mut())
+            .expect("synced buffer must exist after encode completes");
+        synced.degraded_quads.apply_tile_mask(
+            width as u32,
+            height as u32,
+            TileRect {
+                x: 0,
+                y: 0,
+                w: 128,
+                h: 128,
+            },
+            LOSSY_MASK_FULL,
+        );
+        synced.last_active = stale_ts;
+    }
+    h.state.maybe_schedule_or_run_idle_refresh(Instant::now());
+    assert_eq!(h.state.session_ref().idle_refresh_frames, 0);
+    assert!(h.state.encode_in_flight.is_none());
+    assert!(h.state.idle_refresh_timer_deadline.is_none());
+
+    // `FrameAck` clears in-flight status and re-anchors `synced.last_active` to
+    // `now`, so `HybridSharp` must NOT fire synchronously even though delivery
+    // exceeded `idle_refresh_delay_ms`.
+    h.ack_frame(seq1);
+    assert!(
+        !h.state
+            .session_ref()
+            .frame_backpressure
+            .has_in_flight_for_surface(sid)
+    );
+    assert_eq!(h.state.session_ref().idle_refresh_frames, 0);
+    assert!(h.state.encode_in_flight.is_none());
+    assert!(h.state.idle_refresh_timer_deadline.is_some());
+
+    // Once `idle_refresh_delay_ms` elapses after `FrameAck`, `HybridSharp` fires.
+    h.state
+        .maybe_schedule_or_run_idle_refresh(Instant::now() + Duration::from_secs(1));
+    assert_eq!(h.state.session_ref().idle_refresh_frames, 1);
+    assert!(h.state.encode_in_flight.is_some());
+    h.drain_pending_encode();
+    let mut seq2 = None;
+    for msg in h.drain_messages() {
+        if let SendType::RawBuffer(rb) = msg {
+            seq2 = Some(rb.header.frame_seq);
+        }
+    }
+    let seq2 = seq2.expect("expected HybridSharp idle refresh RawBuffer");
+    assert_eq!(h.state.total_degraded_quad_count(), 0);
+
+    // 2. `VideoLossless`: keep `seq2` un-ACKed while putting the tracker into
+    //    active AV1 mode with an expired `last_video_frame_at`.
+    #[cfg(feature = "av1")]
+    {
+        let link = LinkSnapshot::default();
+        let tracker = &mut h
+            .state
+            .session_mut()
+            .surfaces
+            .get_mut(&sid)
+            .expect("surface state must exist")
+            .video_tracker;
+        assert!(tracker.observe_speshka_frame(
+            &video_cfg,
+            SpeshkaFrameObservation {
+                width: width as u32,
+                height: height as u32,
+                dirty_pixels: (width * height) as u64,
+                photo_pixels: (width * height) as u64,
+                had_copy_rects: false,
+                has_translucent_alpha: false,
+                content_type: ContentType::Video,
+                now: stale_ts,
+            },
+            link,
+        ));
+        assert!(matches!(
+            tracker.evaluate_active_snapshot(
+                &video_cfg,
+                width as u32,
+                height as u32,
+                VideoSnapshotStats {
+                    dirty_pixels: (width * height) as u64,
+                    has_translucent_alpha: false,
+                },
+                link,
+                stale_ts,
+            ),
+            ActiveVideoDecision::Encode { .. }
+        ));
+
+        // Un-ACKed `seq2` blocks `VideoLossless` even though `stale_ts` is 1 s old.
+        h.state.maybe_schedule_or_run_idle_refresh(Instant::now());
+        assert_eq!(h.state.video_idle_lossless_refreshes(), 0);
+        assert!(h.state.is_surface_in_video_mode(sid));
+        assert!(h.state.encode_in_flight.is_none());
+        assert!(h.state.idle_refresh_timer_deadline.is_none());
+
+        // `FrameAck` re-anchors `last_video_frame_at` via `note_frame_acked`:
+        // must stay in video mode synchronously and arm the post-ACK timer.
+        h.ack_frame(seq2);
+        assert_eq!(h.state.video_idle_lossless_refreshes(), 0);
+        assert!(h.state.is_surface_in_video_mode(sid));
+        assert!(h.state.encode_in_flight.is_none());
+        assert!(h.state.idle_refresh_timer_deadline.is_some());
+
+        // Once `exit_idle_ms` elapses after `FrameAck`, `VideoLossless` fires,
+        // exits video mode, and dispatches the lossless refresh.
+        h.state
+            .maybe_schedule_or_run_idle_refresh(Instant::now() + Duration::from_secs(1));
+        assert_eq!(h.state.video_idle_lossless_refreshes(), 1);
+        assert!(!h.state.is_surface_in_video_mode(sid));
+        assert!(h.state.encode_in_flight.is_some());
+        h.drain_pending_encode();
+        for msg in h.drain_messages() {
+            if let SendType::RawBuffer(rb) = msg {
+                h.ack_frame(rb.header.frame_seq);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "av1"))]
+    h.ack_frame(seq2);
+}

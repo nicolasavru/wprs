@@ -4189,7 +4189,10 @@ fn e2e_subsurface_scoped_av1_video_mode_and_idle_lossless_refresh() {
             enabled: true,
             enter_frames: 4,
             min_fps: 1,
-            exit_idle_ms: 500,
+            // Leave comfortable headroom over sibling 512x512 parent commits
+            // under ASan + UBSan on contended runners while keeping the pause
+            // phase fast.
+            exit_idle_ms: 1_000,
             max_bandwidth_bps: 0,
             max_encoder_threads: 2,
             preset: 12,
@@ -4365,7 +4368,7 @@ fn e2e_subsurface_scoped_av1_video_mode_and_idle_lossless_refresh() {
         "Decoded AV1 pixels must set alpha to 0xFF."
     );
 
-    // Pause video updates: after `exit_idle_ms` (500 ms), wprsd must exit AV1,
+    // Pause video updates: after `exit_idle_ms` (1000 ms), wprsd must exit AV1,
     // drop the encoder, and snap the child subsurface to bit-exact native lossless!
     let expected_idle_child_commits = child_commits + 1;
     h.pump_until(

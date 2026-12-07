@@ -529,6 +529,166 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
     assert!(!tracker.is_downscaled());
 }
 
+#[test]
+fn test_video_tracker_record_encode_duration_refreshes_idle_anchor_without_downscale() {
+    let cfg = VideoModeConfig {
+        enter_frames: 2,
+        exit_idle_ms: 500,
+        max_bandwidth_bps: 0,
+        downscale_threshold_px: 1920 * 1080,
+        ..VideoModeConfig::default()
+    };
+    let link = LinkSnapshot {
+        estimated_bps: Some(25_000_000),
+        queue_delay: Duration::from_millis(5),
+        in_flight_frames: 1,
+        tier_idx: 0,
+        target_framerate_hz: 60,
+    };
+
+    let t0 = Instant::now();
+    let mut tracker = VideoModeTracker::default();
+    for i in 0..2 {
+        tracker.observe_speshka_frame(
+            &cfg,
+            SpeshkaFrameObservation {
+                width: 384,
+                height: 256,
+                dirty_pixels: 384 * 256,
+                photo_pixels: 384 * 256,
+                had_copy_rects: false,
+                has_translucent_alpha: false,
+                content_type: ContentType::Video,
+                now: t0 + Duration::from_millis(33 * i),
+            },
+            link,
+        );
+    }
+    assert!(tracker.is_active());
+
+    // Dispatch a small 384x256 frame (`can_downscale_2x == false`).
+    let t_dispatch = t0 + Duration::from_millis(66);
+    let decision = tracker.evaluate_active_snapshot(
+        &cfg,
+        384,
+        256,
+        VideoSnapshotStats {
+            dirty_pixels: 384 * 256,
+            has_translucent_alpha: false,
+        },
+        link,
+        t_dispatch,
+    );
+    assert!(matches!(
+        decision,
+        ActiveVideoDecision::Encode {
+            encoded_width: 384,
+            encoded_height: 256,
+            force_keyframe: true,
+            ..
+        }
+    ));
+    assert_eq!(tracker.last_video_frame_at(), Some(t_dispatch));
+
+    // Cold encoder init + keyframe encode takes longer than `exit_idle_ms`.
+    // Completing the encode must refresh `last_video_frame_at` even when
+    // `can_downscale_2x` is false, so idle refresh is not immediately due.
+    let encode_dur = Duration::from_millis(750);
+    let t_done = t_dispatch + encode_dur;
+    tracker.record_encode_duration(&cfg, 384, 256, encode_dur, t_done);
+    assert!(!tracker.is_downscaled());
+    assert_eq!(tracker.last_video_frame_at(), Some(t_done));
+    assert_eq!(
+        tracker.idle_lossless_refresh_due_at(&cfg),
+        Some(t_done + Duration::from_millis(500))
+    );
+
+    // Once inactive, `record_encode_duration` must not touch `last_video_frame_at`.
+    tracker.exit_to_speshka();
+    tracker.record_encode_duration(&cfg, 384, 256, encode_dur, t_done + Duration::from_secs(2));
+    assert_eq!(tracker.last_video_frame_at(), Some(t_done));
+}
+
+#[test]
+fn test_video_tracker_note_frame_acked_advances_idle_deadline() {
+    let cfg = VideoModeConfig {
+        enter_frames: 1,
+        exit_idle_ms: 500,
+        max_bandwidth_bps: 0,
+        ..VideoModeConfig::default()
+    };
+    let link = LinkSnapshot::default();
+    let t0 = Instant::now();
+    let mut tracker = VideoModeTracker::default();
+
+    // Inactive clean tracker ignores `note_frame_acked` and remains prunable.
+    tracker.note_frame_acked(t0);
+    assert_eq!(tracker.last_video_frame_at(), None);
+    assert_eq!(tracker.idle_lossless_refresh_due_at(&cfg), None);
+    assert!(tracker.is_empty());
+
+    // Enter video mode and dispatch one AV1 frame.
+    assert!(tracker.observe_speshka_frame(
+        &cfg,
+        SpeshkaFrameObservation {
+            width: 384,
+            height: 256,
+            dirty_pixels: 384 * 256,
+            photo_pixels: 384 * 256,
+            had_copy_rects: false,
+            has_translucent_alpha: false,
+            content_type: ContentType::Video,
+            now: t0,
+        },
+        link,
+    ));
+    let t_dispatch = t0 + Duration::from_millis(16);
+    assert!(matches!(
+        tracker.evaluate_active_snapshot(
+            &cfg,
+            384,
+            256,
+            VideoSnapshotStats {
+                dirty_pixels: 384 * 256,
+                has_translucent_alpha: false,
+            },
+            link,
+            t_dispatch,
+        ),
+        ActiveVideoDecision::Encode { .. }
+    ));
+
+    // Active surface advances idle deadline when `FrameAck` arrives late.
+    let t_ack1 = t_dispatch + Duration::from_millis(900);
+    tracker.note_frame_acked(t_ack1);
+    assert_eq!(tracker.last_video_frame_at(), Some(t_ack1));
+    assert_eq!(
+        tracker.idle_lossless_refresh_due_at(&cfg),
+        Some(t_ack1 + Duration::from_millis(500))
+    );
+
+    // Exited surface that still needs a full `speshka` refresh also advances.
+    tracker.exit_to_speshka();
+    assert!(!tracker.is_active());
+    assert!(tracker.needs_full_speshka_refresh());
+    let t_ack2 = t_ack1 + Duration::from_millis(400);
+    tracker.note_frame_acked(t_ack2);
+    assert_eq!(tracker.last_video_frame_at(), Some(t_ack2));
+    assert_eq!(
+        tracker.idle_lossless_refresh_due_at(&cfg),
+        Some(t_ack2 + Duration::from_millis(500))
+    );
+
+    // Clearing the pending refresh on an inactive surface drops the stale
+    // timestamp so the tracker is empty and ignores subsequent ACKs.
+    tracker.clear_full_speshka_refresh();
+    assert!(tracker.is_empty());
+    assert_eq!(tracker.idle_lossless_refresh_due_at(&cfg), None);
+    tracker.note_frame_acked(t_ack2 + Duration::from_secs(1));
+    assert_eq!(tracker.last_video_frame_at(), None);
+    assert!(tracker.is_empty());
+}
+
 #[cfg(feature = "av1")]
 #[test]
 #[cfg_attr(miri, ignore)]

@@ -303,6 +303,7 @@ enum InFlightWireState {
 
 #[derive(Debug, Copy, Clone)]
 struct InFlightFrame {
+    surface_id: WlSurfaceId,
     sent_at: Instant,
     wire: InFlightWireState,
 }
@@ -319,11 +320,15 @@ struct AwaitingWireBytes {
 pub(crate) enum AckOutcome {
     /// Stale or duplicate `frame_seq` not currently in flight.
     Unknown,
-    /// Valid `frame_seq` acknowledged; carries a complete [`FrameDeliverySample`]
-    /// when `EncodeJobDone` already recorded `wire_bytes`, or `None` when
-    /// `FrameAck` arrived before `EncodeJobDone` (the sample will emit once
-    /// [`FrameBackpressure::record_wire_bytes`] arrives).
-    Acked(Option<FrameDeliverySample>),
+    /// Valid `frame_seq` acknowledged; carries the acknowledged surface and a
+    /// complete [`FrameDeliverySample`] when `EncodeJobDone` already recorded
+    /// `wire_bytes`, or `None` when `FrameAck` arrived before `EncodeJobDone`
+    /// (the sample will emit once [`FrameBackpressure::record_wire_bytes`]
+    /// arrives).
+    Acked {
+        surface_id: WlSurfaceId,
+        sample: Option<FrameDeliverySample>,
+    },
 }
 
 /// Maximum number of times a deferred surface may be skipped by higher-priority
@@ -396,6 +401,12 @@ impl FrameBackpressure {
         self.in_flight.len()
     }
 
+    pub(crate) fn has_in_flight_for_surface(&self, surface_id: WlSurfaceId) -> bool {
+        self.in_flight
+            .values()
+            .any(|frame| frame.surface_id == surface_id)
+    }
+
     pub(crate) fn in_flight_wire_bytes(&self) -> u64 {
         self.in_flight
             .values()
@@ -413,12 +424,13 @@ impl FrameBackpressure {
             .max()
     }
 
-    pub(crate) fn allocate_seq(&mut self, sent_at: Instant) -> u64 {
+    pub(crate) fn allocate_seq(&mut self, surface_id: WlSurfaceId, sent_at: Instant) -> u64 {
         self.next_frame_seq += 1;
         let seq = self.next_frame_seq;
         self.in_flight.insert(
             seq,
             InFlightFrame {
+                surface_id,
                 sent_at,
                 wire: InFlightWireState::PendingEncode,
             },
@@ -426,12 +438,17 @@ impl FrameBackpressure {
         seq
     }
 
-    pub(crate) fn allocate_local_shm_seq(&mut self, sent_at: Instant) -> u64 {
+    pub(crate) fn allocate_local_shm_seq(
+        &mut self,
+        surface_id: WlSurfaceId,
+        sent_at: Instant,
+    ) -> u64 {
         self.next_frame_seq += 1;
         let seq = self.next_frame_seq;
         self.in_flight.insert(
             seq,
             InFlightFrame {
+                surface_id,
                 sent_at,
                 wire: InFlightWireState::LocalShm,
             },
@@ -479,16 +496,14 @@ impl FrameBackpressure {
         let Some(frame) = self.in_flight.remove(&seq) else {
             return AckOutcome::Unknown;
         };
-        match frame.wire {
-            InFlightWireState::Encoded(wire_bytes, encode_done_at) => {
-                AckOutcome::Acked(Some(FrameDeliverySample {
-                    sent_at: encode_done_at.max(frame.sent_at),
-                    ack_at,
-                    wire_bytes,
-                    in_flight_before_ack,
-                }))
-            },
-            InFlightWireState::LocalShm => AckOutcome::Acked(None),
+        let sample = match frame.wire {
+            InFlightWireState::Encoded(wire_bytes, encode_done_at) => Some(FrameDeliverySample {
+                sent_at: encode_done_at.max(frame.sent_at),
+                ack_at,
+                wire_bytes,
+                in_flight_before_ack,
+            }),
+            InFlightWireState::LocalShm => None,
             InFlightWireState::PendingEncode => {
                 if self.awaiting_wire_bytes.len() >= MAX_AWAITING_WIRE_BYTES {
                     self.awaiting_wire_bytes.pop_front();
@@ -501,8 +516,12 @@ impl FrameBackpressure {
                         in_flight_before_ack,
                     },
                 ));
-                AckOutcome::Acked(None)
+                None
             },
+        };
+        AckOutcome::Acked {
+            surface_id: frame.surface_id,
+            sample,
         }
     }
 

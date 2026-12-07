@@ -212,6 +212,9 @@ impl VideoModeTracker {
     #[inline]
     pub fn clear_full_speshka_refresh(&mut self) {
         self.needs_full_speshka_refresh = false;
+        if !self.active {
+            self.last_video_frame_at = None;
+        }
     }
 
     #[inline]
@@ -444,8 +447,8 @@ impl VideoModeTracker {
     }
 
     /// Records the measured CPU encode duration for the just-completed AV1
-    /// frame and updates 2x auto-downscale hysteresis for `> downscale_threshold_px`
-    /// surfaces.
+    /// frame, refreshes the idle-exit anchor, and updates 2x auto-downscale
+    /// hysteresis for `> downscale_threshold_px` surfaces.
     pub fn record_encode_duration(
         &mut self,
         config: &VideoModeConfig,
@@ -454,7 +457,13 @@ impl VideoModeTracker {
         encode_duration: Duration,
         now: Instant,
     ) {
-        if !self.active || !can_downscale_2x(config, display_w, display_h) {
+        if !self.active {
+            self.over_budget_streak = 0;
+            self.under_budget_streak = 0;
+            return;
+        }
+        self.last_video_frame_at = Some(now);
+        if !can_downscale_2x(config, display_w, display_h) {
             self.over_budget_streak = 0;
             self.under_budget_streak = 0;
             return;
@@ -499,6 +508,16 @@ impl VideoModeTracker {
             } else {
                 self.under_budget_streak = 0;
             }
+        }
+    }
+
+    /// Refreshes the idle-exit anchor when `wprsc` acknowledges a frame for
+    /// this surface so idle exit measures post-delivery idle time rather than
+    /// encode, transport, or decode latency.
+    #[inline]
+    pub fn note_frame_acked(&mut self, now: Instant) {
+        if self.active || self.needs_full_speshka_refresh {
+            self.last_video_frame_at = Some(now);
         }
     }
 
