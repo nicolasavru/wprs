@@ -85,6 +85,7 @@ fn test_client_session_remove_surface_and_state_isolation() {
         4,
         60,
         false,
+        None,
     );
     let s1 = WlSurfaceId(10);
     let s2 = WlSurfaceId(20);
@@ -140,6 +141,7 @@ fn test_client_session_remove_surface_and_state_isolation() {
         4,
         60,
         false,
+        None,
     );
     assert!(fresh.surfaces.is_empty());
     assert!(fresh.pressed_keys.is_empty());
@@ -156,6 +158,7 @@ fn test_client_session_is_surface_paused_combines_session_locked_and_surface_pau
         4,
         60,
         false,
+        None,
     );
     let s_visible = WlSurfaceId(1);
     let s_suspended = WlSurfaceId(2);
@@ -3037,6 +3040,7 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
         4,
         60,
         false,
+        None,
     ));
 
     let big_meta = BufferMetadata {

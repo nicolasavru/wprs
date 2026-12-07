@@ -52,6 +52,8 @@ use crate::constants;
 use crate::filtering;
 use crate::filtering::IncrementalSnapshotOutcome;
 use crate::filtering::PreparedFrame;
+use crate::local_shm::PrepareLocalShmOutcome;
+use crate::local_shm::SlotReservation;
 use crate::prelude::*;
 #[cfg(feature = "av1")]
 use crate::serialization::ClientId;
@@ -71,6 +73,7 @@ use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::ContentType;
+use crate::serialization::wayland::LocalShmBufferRef;
 use crate::serialization::wayland::Region;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::SinglePixelBuffer;
@@ -458,6 +461,10 @@ pub(crate) enum EncodeBufferOutcome {
         metadata: BufferMetadata,
         damage: Option<Vec<Rectangle<i32>>>,
     },
+    SentLocalShm {
+        local_ref: LocalShmBufferRef,
+        damage: Option<Vec<Rectangle<i32>>>,
+    },
     Unchanged,
     Failed(anyhow::Error),
 }
@@ -668,6 +675,116 @@ impl WprsServerState {
             .expect("wprsd-encode worker must remain alive while WprsServerState exists");
     }
 
+    fn try_encode_and_send_local_shm(
+        &mut self,
+        wl_buffer: &wl_buffer::WlBuffer,
+        surface_state: &mut SurfaceState,
+        scan_damage: ScanDamage<'_>,
+    ) -> Option<EncodeBufferOutcome> {
+        self.session_ref().local_shm.as_ref()?;
+        let surface_id = surface_state.id;
+        let buffer_scale = surface_state.buffer_scale;
+        let buffer_transform = surface_state
+            .buffer_transform
+            .unwrap_or(Transform::Normal)
+            .into_smithay();
+        let viewport_state = surface_state.viewport_state;
+
+        // Track the reservation outside `with_buffer_contents` so a `SIGBUS`
+        // (`Err(BadMap)`) that discards the closure return value still rolls
+        // back the slot cleanly without advancing surface history.
+        let mut pending_reservation: Option<(SlotReservation, BufferMetadata)> = None;
+        let copy_res = {
+            let local_shm = self
+                .session_mut()
+                .local_shm
+                .as_mut()
+                .expect("checked local_shm.is_some() above");
+            compositor_utils::with_buffer_contents(wl_buffer, |data, spec| -> Result<bool> {
+                let app_metadata = BufferMetadata::try_from_smithay(&spec).location(loc!())?;
+                let damage_rects: Option<Vec<Rectangle<i32>>> = match scan_damage {
+                    ScanDamage::Full | ScanDamage::Raw([]) | ScanDamage::BufferRects([]) => None,
+                    ScanDamage::Raw(raw) => Some(compositor_utils::damage_to_buffer_rects(
+                        raw,
+                        buffer_scale,
+                        buffer_transform,
+                        viewport_state.as_ref(),
+                        Some((app_metadata.width, app_metadata.height)),
+                    )),
+                    ScanDamage::BufferRects(rects) => Some(rects.to_vec()),
+                };
+                match local_shm.prepare_and_copy(
+                    surface_id,
+                    data,
+                    app_metadata,
+                    damage_rects.as_deref(),
+                ) {
+                    PrepareLocalShmOutcome::Ready {
+                        reservation,
+                        app_metadata,
+                    } => {
+                        pending_reservation = Some((reservation, app_metadata));
+                        Ok(true)
+                    },
+                    PrepareLocalShmOutcome::FallbackToSpeshka => Ok(false),
+                }
+            })
+        };
+
+        match copy_res {
+            Ok(Ok(true)) => {
+                let (reservation, app_metadata) = pending_reservation
+                    .take()
+                    .expect("PrepareLocalShmOutcome::Ready populates pending_reservation");
+                let sent_at = Instant::now();
+                let (pending_resize, local_ref, damage) = {
+                    let session = self.session_mut();
+                    let frame_seq = session
+                        .frame_backpressure
+                        .allocate_local_shm_seq(surface_id, sent_at);
+                    let local_shm = session
+                        .local_shm
+                        .as_mut()
+                        .expect("local_shm active for session");
+                    let pending_resize = local_shm.take_pending_resize();
+                    let (local_ref, damage) = local_shm.commit_reservation(reservation, frame_seq);
+                    session.clear_synced_buffer(surface_id);
+                    session.clear_surface_video_state(surface_id);
+                    (pending_resize, local_ref, damage)
+                };
+                if let Some((pool_id, new_size)) = pending_resize {
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Request::LocalShmPoolResize {
+                            pool_id,
+                            new_size,
+                        }));
+                }
+                surface_state.buffer = Some(BufferAssignment::New(app_metadata));
+                Some(EncodeBufferOutcome::SentLocalShm { local_ref, damage })
+            },
+            Ok(Ok(false)) => None,
+            Ok(Err(err)) => {
+                if let Some((res, _)) = pending_reservation.take()
+                    && let Some(local_shm) = self.session_mut().local_shm.as_mut()
+                {
+                    local_shm.rollback_reservation(res);
+                }
+                Some(EncodeBufferOutcome::Failed(err))
+            },
+            Err(err) => {
+                if let Some((res, _)) = pending_reservation.take()
+                    && let Some(local_shm) = self.session_mut().local_shm.as_mut()
+                {
+                    local_shm.rollback_reservation(res);
+                }
+                Some(EncodeBufferOutcome::Failed(
+                    Err::<(), _>(err).location(loc!()).unwrap_err(),
+                ))
+            },
+        }
+    }
+
     pub(crate) fn encode_and_send_buffer(
         &mut self,
         wl_buffer: &wl_buffer::WlBuffer,
@@ -701,6 +818,12 @@ impl WprsServerState {
         }
 
         debug_assert!(self.can_start_encode());
+
+        if let Some(outcome) =
+            self.try_encode_and_send_local_shm(wl_buffer, surface_state, scan_damage)
+        {
+            return outcome;
+        }
 
         // Remove the existing shadow buffer before reading `wl_shm` so a
         // `BadMap` or validation failure never leaves a half-updated shadow
@@ -1445,6 +1568,7 @@ pub fn commit_impl(
     let mut buffer_removed = false;
     let mut raw_buffer_sent = false;
     let mut encoded_damage: Option<Option<Vec<Rectangle<i32>>>> = None;
+    let mut local_shm_buffer_to_send: Option<LocalShmBufferRef> = None;
     let single_pixel = match &surface_attributes.buffer {
         Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
             single_pixel_buffer::get_single_pixel_buffer(buffer)
@@ -1573,6 +1697,13 @@ pub fn commit_impl(
                             raw_buffer_sent = true;
                             encoded_damage = Some(damage);
                         },
+                        EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
+                            surface_attributes.damage.clear();
+                            has_new_buffer = true;
+                            raw_buffer_sent = true;
+                            encoded_damage = Some(damage);
+                            local_shm_buffer_to_send = Some(local_ref);
+                        },
                         EncodeBufferOutcome::Unchanged => {
                             surface_attributes.damage.clear();
                             encoded_damage = Some(None);
@@ -1590,6 +1721,9 @@ pub fn commit_impl(
                 tracked.state.buffer = None;
                 let released = state.session.as_mut().and_then(|session| {
                     session.clear_synced_buffer(surface_id);
+                    if let Some(pool) = session.local_shm.as_mut() {
+                        pool.invalidate_surface(surface_id);
+                    }
                     session.frame_backpressure.remove_deferred(surface_id);
                     session.take_held_frame_callbacks(surface_id)
                 });
@@ -1747,9 +1881,13 @@ pub fn commit_impl(
         surface_state_to_send.damage = None;
     } else if let Some(damage) = encoded_damage {
         if raw_buffer_sent && !buffer_removed {
-            surface_state_to_send
-                .buffer
-                .clone_from(&tracked.state.buffer);
+            if let Some(local_ref) = local_shm_buffer_to_send {
+                surface_state_to_send.buffer = Some(BufferAssignment::LocalShm(local_ref));
+            } else {
+                surface_state_to_send
+                    .buffer
+                    .clone_from(&tracked.state.buffer);
+            }
         }
         surface_state_to_send.damage = damage;
     } else {
@@ -1765,6 +1903,9 @@ pub fn commit_impl(
             .as_ref()
             .and_then(|buffer| match buffer {
                 BufferAssignment::New(metadata) => Some((metadata.width, metadata.height)),
+                BufferAssignment::LocalShm(buf_ref) => {
+                    Some((buf_ref.metadata.width, buf_ref.metadata.height))
+                },
                 BufferAssignment::SinglePixel(_) => Some((1, 1)),
                 BufferAssignment::Removed => None,
             });

@@ -330,13 +330,34 @@ pub enum ToplevelIconUpdate {
     Set(ToplevelIcon),
 }
 
+/// Reference to a pixel buffer slot inside a same-kernel shared `memfd` pool
+/// transferred out-of-band over the local `SCM_RIGHTS` descriptor side-channel.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct LocalShmBufferRef {
+    pub pool_id: u32,
+    pub slot_id: u32,
+    pub offset: u32,
+    pub metadata: BufferMetadata,
+    pub frame_seq: u64,
+}
+
 // TODO: consider splitting SurfaceState, this only really makes sense for the
 // surface state we're sending, not the one we're storing.
 #[derive(Debug, Clone, Eq, PartialEq, EnumAsInner, Archive, Deserialize, Serialize)]
 pub enum BufferAssignment {
     New(BufferMetadata),
+    LocalShm(LocalShmBufferRef),
     SinglePixel(SinglePixelBuffer),
     Removed,
+}
+
+impl BufferAssignment {
+    /// Returns `true` for pixel buffer assignments (`New` or `LocalShm`) that
+    /// carry surface-buffer damage semantics.
+    #[inline]
+    pub const fn is_pixel_buffer(&self) -> bool {
+        matches!(self, Self::New(_) | Self::LocalShm(_))
+    }
 }
 
 /// Named cursor shape matching `wp_cursor_shape_device_v1::Shape` (v1 & v2)

@@ -110,6 +110,8 @@ use crate::client_utils::tile_rects_in_bounds_and_disjoint;
 use crate::constants;
 use crate::filtering;
 use crate::filtering::SlotCopyRegion;
+use crate::local_shm::LocalShmBuffer;
+use crate::local_shm::LocalShmClientState;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
@@ -1787,6 +1789,7 @@ pub struct WprsClientState {
     // channels and joins `"wprsc-decode"`, while `ShmSlotPool` still drops
     // before `wl_fixes.destroy_registry`.
     decode_pipeline: DecodePipeline,
+    pub(crate) local_shm: LocalShmClientState,
 
     // Declared LAST so `wl_fixes.destroy_registry`, `wl_fixes.destroy`, and
     // the final `Connection::flush` run strictly after every child proxy,
@@ -1805,7 +1808,7 @@ impl WprsClientState {
         qh: QueueHandle<Self>,
         globals: GlobalList,
         conn: Connection,
-        serializer: Serializer<Event, Request>,
+        mut serializer: Serializer<Event, Request>,
         lh: LoopHandle<'static, Self>,
         options: ClientOptions,
     ) -> Result<Self> {
@@ -1826,6 +1829,7 @@ impl WprsClientState {
         );
         let decode_pipeline =
             DecodePipeline::new(pool, decompressor, tile_cache).location(loc!())?;
+        let local_shm = LocalShmClientState::new(serializer.take_local_fd_channel());
         let initially_connected = serializer.other_end_connected();
         let desktop_env = normalize_desktop_env(&options.desktop_env);
         let host_session_store = HostSessionStore::load_from_dir(options.state_dir.as_deref());
@@ -1875,6 +1879,7 @@ impl WprsClientState {
             tile_cache_dirty: false,
             last_connect_tile_cache_resumed: false,
             decode_pipeline,
+            local_shm,
             _host_registry_teardown: host_registry_teardown,
         };
         let initial_seats: Vec<WlSeat> = state.globals.seat_state.seats().collect();
@@ -4427,6 +4432,7 @@ impl WprsClientState {
         self.last_disconnect_reason = Some(reason.clone());
         self.serializer.disconnect_active_connection();
         self.serializer = Serializer::new_disconnected_client();
+        self.local_shm.clear();
         self.transport_closed = true;
         self.heartbeat.reset(BootTime::now());
 
@@ -4536,7 +4542,9 @@ impl WprsClientState {
     /// persistent host state (compression/cache config, outputs, keyboard,
     /// touch, tablets, icon sizes, lock state, and local selections) to `wprsd`.
     #[instrument(skip(self, serializer), level = "debug")]
-    pub fn on_transport_reconnected(&mut self, serializer: Serializer<Event, Request>) {
+    pub fn on_transport_reconnected(&mut self, mut serializer: Serializer<Event, Request>) {
+        self.local_shm
+            .reset_with_channel(serializer.take_local_fd_channel());
         self.serializer = serializer;
         self.last_disconnect_reason = None;
         self.transport_closed = false;
@@ -5251,10 +5259,17 @@ fn reorder_children_list(
 }
 
 #[derive(Debug)]
+pub(crate) struct LocalShmSurfaceBuffer {
+    buffer: LocalShmBuffer,
+    dirty: bool,
+}
+
+#[derive(Debug)]
 pub struct RemoteSurface {
     pub client: ClientId,
     pub id: WlSurfaceId,
     pub buffer: Option<RemoteBuffer>,
+    pub(crate) local_shm_buffer: Option<LocalShmSurfaceBuffer>,
     /// True while this surface's `RemoteBuffer` is checked out to the
     /// `"wprsc-decode"` worker thread for an in-flight `RawBuffer`.
     pub(crate) decoding: bool,
@@ -5329,6 +5344,7 @@ impl RemoteSurface {
             client: client_id,
             id,
             buffer: None,
+            local_shm_buffer: None,
             decoding: false,
             single_pixel_buffer: None,
             alpha_modifier_surface: None,
@@ -5379,6 +5395,7 @@ impl RemoteSurface {
         self.buffer
             .as_ref()
             .is_some_and(|buffer| buffer.state == RemoteBufferState::Dirty)
+            || self.local_shm_buffer.as_ref().is_some_and(|buf| buf.dirty)
             || self
                 .single_pixel_buffer
                 .as_ref()
@@ -5408,6 +5425,7 @@ impl RemoteSurface {
 
     pub(crate) fn drop_buffer(&mut self) {
         self.buffer = None;
+        self.local_shm_buffer = None;
         self.pending_decoded_damage = None;
     }
 
@@ -5415,6 +5433,7 @@ impl RemoteSurface {
     fn clear_buffer(&mut self) -> Option<bool> {
         let wl_surface = self.wl_surface().clone();
         self.buffer = None;
+        self.local_shm_buffer = None;
         self.single_pixel_buffer = None;
         self.frame_damage = FrameDamage::Empty;
         self.pending_decoded_damage = None;
@@ -5455,7 +5474,9 @@ impl RemoteSurface {
         decode_pipeline: &DecodePipeline,
     ) -> Result<()> {
         self.buffer = None;
+        self.local_shm_buffer = None;
         self.frame_damage = FrameDamage::Empty;
+        self.pending_decoded_damage = None;
 
         if let Some(manager) = single_pixel_manager {
             if let Some(existing) = &mut self.single_pixel_buffer
@@ -5511,6 +5532,7 @@ impl RemoteSurface {
     pub(crate) fn apply_buffer(
         &mut self,
         new_buffer: Option<BufferAssignment>,
+        local_shm_buffer: Option<LocalShmBuffer>,
         single_pixel_manager: Option<&WpSinglePixelBufferManagerV1>,
         qh: &QueueHandle<WprsClientState>,
         decode_pipeline: &DecodePipeline,
@@ -5531,7 +5553,23 @@ impl RemoteSurface {
                     ));
                 }
                 buffer.state = RemoteBufferState::Dirty;
+                self.local_shm_buffer = None;
                 self.single_pixel_buffer = None;
+                Ok(None)
+            },
+            Some(BufferAssignment::LocalShm(_)) => {
+                let buffer = local_shm_buffer
+                    .context(loc!(), "LocalShm commit missing imported host wl_buffer.")?;
+                if self.buffer.take().is_some() || self.single_pixel_buffer.take().is_some() {
+                    decode_pipeline
+                        .drop_video_decoder(self.client, self.id)
+                        .log_and_ignore(loc!());
+                }
+                self.pending_decoded_damage = None;
+                self.local_shm_buffer = Some(LocalShmSurfaceBuffer {
+                    buffer,
+                    dirty: true,
+                });
                 Ok(None)
             },
             Some(BufferAssignment::SinglePixel(spb)) => {
@@ -5586,6 +5624,23 @@ impl RemoteSurface {
             }
             self.frame_damage.apply_and_clear(wl_surface);
             buffer.state = RemoteBufferState::Clean;
+            true
+        } else if let Some(local_buf) = &mut self.local_shm_buffer
+            && local_buf.dirty
+        {
+            if let Some(delta) = (!use_surface_offset).then_some(buffer_delta).flatten() {
+                local_buf
+                    .buffer
+                    .attach_to_with_offset(wl_surface, delta.x, delta.y)
+                    .context(loc!(), "attaching a local SHM buffer failed")?;
+            } else {
+                local_buf
+                    .buffer
+                    .attach_to(wl_surface)
+                    .context(loc!(), "attaching a local SHM buffer failed")?;
+            }
+            self.frame_damage.apply_and_clear(wl_surface);
+            local_buf.dirty = false;
             true
         } else if let Some(spb_buf) = &mut self.single_pixel_buffer
             && spb_buf.dirty
@@ -5726,6 +5781,7 @@ impl RemoteSurface {
         if let Some(buffer) = &mut self.buffer {
             buffer.state = RemoteBufferState::Clean;
         }
+        self.local_shm_buffer = None;
         if let Some(spb) = &mut self.single_pixel_buffer {
             spb.dirty = false;
         }

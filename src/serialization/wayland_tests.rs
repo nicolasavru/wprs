@@ -657,6 +657,18 @@ fn test_single_pixel_buffer_to_bgra8_and_wire_roundtrip() {
             stride: 320 * 4,
             format: BufferFormat::Argb8888,
         }),
+        BufferAssignment::LocalShm(LocalShmBufferRef {
+            pool_id: 1,
+            slot_id: 7,
+            offset: 4096,
+            metadata: BufferMetadata {
+                width: 320,
+                height: 240,
+                stride: 320 * 4,
+                format: BufferFormat::Xrgb8888,
+            },
+            frame_seq: 42,
+        }),
         BufferAssignment::SinglePixel(SinglePixelBuffer {
             r: 0x1111_1111,
             g: 0x2222_2222,
@@ -665,6 +677,10 @@ fn test_single_pixel_buffer_to_bgra8_and_wire_roundtrip() {
         }),
         BufferAssignment::Removed,
     ];
+    assert!(assignments[0].is_pixel_buffer());
+    assert!(assignments[1].is_pixel_buffer());
+    assert!(!assignments[2].is_pixel_buffer());
+    assert!(!assignments[3].is_pixel_buffer());
     for assignment in assignments {
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&assignment).unwrap();
         let decoded = rkyv::from_bytes::<BufferAssignment, rkyv::rancor::Error>(&bytes).unwrap();

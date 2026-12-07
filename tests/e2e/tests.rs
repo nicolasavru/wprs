@@ -14153,6 +14153,7 @@ fn e2e_video_codec_negotiation_empty_client_codecs_stays_on_speshka() {
         options,
         E2eConfig {
             supported_video_codecs: Vec::new(),
+            ..E2eConfig::default()
         },
     );
 
@@ -14330,6 +14331,7 @@ fn e2e_server_without_av1_ignores_client_av1_advertisement() {
         options,
         E2eConfig {
             supported_video_codecs: vec![VideoCodec::Av1],
+            ..E2eConfig::default()
         },
     );
 
@@ -14731,6 +14733,7 @@ fn e2e_no_force_and_server_policy_reject_second_client_without_disrupting_active
             ClientOptions::default(),
             ServerOptions {
                 allow_force_disconnect: false,
+                allow_local_shm: false,
             },
         );
         let frame1 = make_pattern_frame(192, 144, 131);
@@ -16257,6 +16260,7 @@ fn e2e_reconnect_resets_tile_cache_on_wprsd_restart_or_seq_mismatch() {
                     session_id: stats_s2.session_id,
                     last_applied_seq: stats_s2.committed_seq - 1,
                 },
+                allow_local_shm: false,
                 ..ClientConnectOptions::default()
             },
         )
@@ -16307,6 +16311,7 @@ fn e2e_reconnect_resets_tile_cache_on_wprsd_restart_or_seq_mismatch() {
                     session_id: stats_s3.session_id,
                     last_applied_seq: stats_s3.committed_seq,
                 },
+                allow_local_shm: false,
                 ..ClientConnectOptions::default()
             },
         )
@@ -18806,4 +18811,711 @@ fn e2e_xwayland_xdg_shell_survives_wprsd_restart() {
     drop(xw_display);
     drop(wl_listener);
     let _ = fs::remove_file(&wayland_sock);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_local_scm_rights_shm_full_partial_pingpong_and_release() {
+    let mut h = E2eHarness::with_config(
+        "local-shm-pingpong",
+        ClientOptions::default(),
+        E2eConfig {
+            allow_local_shm: true,
+            ..E2eConfig::default()
+        },
+    );
+
+    let caps = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .capabilities
+        .get(Duration::ZERO)
+        .expect("Capabilities must be received after handshake.");
+    assert!(
+        caps.local_shm,
+        "Local same-kernel connection must advertise Capabilities.local_shm == true."
+    );
+    assert!(h.server.state().local_shm_stats().active);
+
+    // Use a non-64-byte-aligned width (130 * 4 = 520 -> dst_stride = 576) to
+    // exercise row stride padding end-to-end as well.
+    let w = 130i32;
+    let h_px = 96i32;
+    let mut pixels = make_pattern_frame(w as usize, h_px as usize, 11);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Local SHM Window",
+        "org.wprs.e2e.local_shm",
+        None,
+        w,
+        h_px,
+        &pixels,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+    assert_eq!(h.server.state().synced_shadow_buffer_count(), 0);
+    assert_eq!(h.server.state().tile_cache_stats().committed_seq, 0);
+    assert_eq!(h.server.state().local_shm_stats().frames_sent, 1);
+    assert_eq!(h.server.state().local_shm_stats().slots_busy, 1);
+
+    // Frame 2: partial damage while Slot 1 is held by MockHost -> allocates
+    // Slot 2 (full copy), MockHost switches to Slot 2 and releases Slot 1!
+    patch_ui_rect(
+        &mut pixels,
+        w as usize,
+        8,
+        12,
+        24,
+        20,
+        [0x11, 0xEE, 0x22, 0xFF],
+        [0x33, 0x44, 0x55, 0xFF],
+    );
+    let prev_commits = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let _buf2 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w,
+        h_px,
+        (8, 12, 24, 20),
+        &pixels,
+        prev_commits + 1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+    h.pump_until(DEFAULT_TIMEOUT, "slot 1 released after frame 2", |h| {
+        h.server.state().local_shm_stats().slots_released >= 1
+    });
+
+    // Frame 3: partial damage reuses released Slot 1 (age == 2 ping-pong:
+    // copies R2 U R3), MockHost releases Slot 2!
+    patch_ui_rect(
+        &mut pixels,
+        w as usize,
+        64,
+        40,
+        32,
+        24,
+        [0xFE, 0x20, 0x80, 0xFF],
+        [0x10, 0x20, 0x30, 0xFF],
+    );
+    let prev_commits = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let _buf3 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w,
+        h_px,
+        (64, 40, 32, 24),
+        &pixels,
+        prev_commits + 1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+    h.pump_until(DEFAULT_TIMEOUT, "slot 2 released after frame 3", |h| {
+        h.server.state().local_shm_stats().slots_released >= 2
+    });
+
+    // Frame 4: partial damage reuses released Slot 2 (age == 2 ping-pong:
+    // copies R3 U R4)!
+    patch_ui_rect(
+        &mut pixels,
+        w as usize,
+        16,
+        60,
+        40,
+        18,
+        [0xAA, 0xBB, 0xCC, 0xFF],
+        [0x40, 0x50, 0x60, 0xFF],
+    );
+    let prev_commits = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let _buf4 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w,
+        h_px,
+        (16, 60, 40, 18),
+        &pixels,
+        prev_commits + 1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+    h.pump_until(DEFAULT_TIMEOUT, "slot 1 released after frame 4", |h| {
+        h.server.state().local_shm_stats().slots_released >= 3
+    });
+
+    let stats = h.server.state().local_shm_stats();
+    assert!(stats.active);
+    assert_eq!(stats.pool_id, 1);
+    assert_eq!(stats.frames_sent, 4);
+    assert!(
+        stats.slot_reuses >= 2,
+        "expected >= 2 slot reuses, got {stats:?}"
+    );
+    assert!(
+        stats.partial_damage_frames >= 2,
+        "expected >= 2 partial-damage frames, got {stats:?}"
+    );
+    assert!(
+        stats.slots_released >= 3,
+        "expected >= 3 slot releases, got {stats:?}"
+    );
+    assert_eq!(stats.speshka_fallbacks, 0);
+    assert_eq!(h.server.state().synced_shadow_buffer_count(), 0);
+    assert_eq!(h.server.state().tile_cache_stats().committed_seq, 0);
+
+    // Resize surface to 192x144: old slot releases and new pixels are bit-exact.
+    let w2 = 192i32;
+    let h2 = 144i32;
+    let resized_pixels = make_pattern_frame(w2 as usize, h2 as usize, 77);
+    let prev_commits = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let _buf_resized = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w2,
+        h2,
+        (0, 0, w2, h2),
+        &resized_pixels,
+        prev_commits + 1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().width, w2);
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().height, h2);
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, resized_pixels);
+    h.pump_until(DEFAULT_TIMEOUT, "pre-resize slot released", |h| {
+        h.server.state().local_shm_stats().slots_busy == 1
+    });
+
+    // Unmap (`attach(NULL)`) releases the active slot cleanly (`slots_busy == 0`).
+    let xdg_id = toplevel.xdg_surface.id();
+    let cfg_count_before_unmap = h.app.state.toplevel_configures.len();
+    let commits_before_unmap = h.host.toplevel_buffer(0).unwrap().commit_count;
+    toplevel.surface.attach(None, 0, 0);
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "unmap releases active local SHM slot",
+        |h| {
+            h.host.toplevel_buffer(0).is_none()
+                && h.server.state().local_shm_stats().slots_busy == 0
+        },
+    );
+
+    // Remap and then destroy the toplevel: `MockHostState::destroyed` releases
+    // `record.active_buffer`, returning `slots_busy == 0` on `wprsd`.
+    toplevel.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "remap toplevel configure", |h| {
+        h.app.state.toplevel_configures.len() > cfg_count_before_unmap
+            && h.app
+                .state
+                .toplevel_configures
+                .last()
+                .is_some_and(|c| c.xdg_surface_id == xdg_id)
+    });
+    let remap_serial = h.app.state.toplevel_configures.last().unwrap().serial;
+    toplevel.xdg_surface.ack_configure(remap_serial);
+    let remap_pixels = make_pattern_frame(w2 as usize, h2 as usize, 99);
+    let _buf_remap = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w2,
+        h2,
+        (0, 0, w2, h2),
+        &remap_pixels,
+        commits_before_unmap + 1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, remap_pixels);
+    assert_eq!(h.server.state().local_shm_stats().slots_busy, 1);
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "window destroy releases active local SHM slot",
+        |h| h.host.toplevel_count() == 0 && h.server.state().local_shm_stats().slots_busy == 0,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_local_scm_rights_shm_pool_growth() {
+    let mut h = E2eHarness::with_config(
+        "local-shm-growth",
+        ClientOptions::default(),
+        E2eConfig {
+            allow_local_shm: true,
+            ..E2eConfig::default()
+        },
+    );
+
+    // 1. Start with a small 128x96 surface (initial pool = 4 MiB, 0 resizes).
+    let small_px = make_pattern_frame(128, 96, 15);
+    let (tl_small, _buf_small) = map_initial_toplevel(
+        &mut h,
+        "Small Surface",
+        "org.wprs.e2e.local_shm.small",
+        None,
+        128,
+        96,
+        &small_px,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, small_px);
+    let stats_initial = h.server.state().local_shm_stats();
+    assert_eq!(
+        stats_initial.pool_size_bytes,
+        wprs::local_shm::INITIAL_LOCAL_SHM_POOL_BYTES
+    );
+    assert_eq!(stats_initial.pool_resizes, 0);
+
+    // 2. Map a large 1280x1024 surface (5 MiB per slot) while the small surface
+    //    is still live, forcing `ftruncate` + `Request::LocalShmPoolResize` +
+    //    host `wl_shm_pool.resize` from 4 MiB -> 8 MiB!
+    let large_w = 1280i32;
+    let large_h = 1024i32;
+    let large_px = make_pattern_frame(large_w as usize, large_h as usize, 42);
+    let (tl_large, _buf_large) = map_initial_toplevel(
+        &mut h,
+        "Large Surface",
+        "org.wprs.e2e.local_shm.large",
+        None,
+        large_w,
+        large_h,
+        &large_px,
+    );
+    assert_eq!(h.host.toplevel_buffer(1).unwrap().pixels, large_px);
+
+    // 3. Commit a second large frame while frame 1 is still held on MockHost,
+    //    requiring two concurrent 5 MiB slots (> 8 MiB -> grows to 16 MiB!).
+    let mut large_px2 = large_px;
+    patch_ui_rect(
+        &mut large_px2,
+        large_w as usize,
+        200,
+        150,
+        120,
+        90,
+        [0xEE, 0x11, 0x99, 0xFF],
+        [0x12, 0x34, 0x56, 0xFF],
+    );
+    let prev_commits = h.host.toplevel_buffer(1).unwrap().commit_count;
+    let buf_large2 =
+        h.app
+            .create_shm_buffer(large_w, large_h, wl_shm::Format::Argb8888, &large_px2);
+    tl_large.surface.attach(Some(&buf_large2.wl_buffer), 0, 0);
+    tl_large.surface.damage_buffer(200, 150, 120, 90);
+    tl_large.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "large toplevel second commit", |h| {
+        h.host
+            .toplevel_buffer(1)
+            .is_some_and(|snap| snap.commit_count > prev_commits)
+    });
+    assert_eq!(h.host.toplevel_buffer(1).unwrap().pixels, large_px2);
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, small_px);
+
+    let stats_grown = h.server.state().local_shm_stats();
+    assert!(
+        stats_grown.pool_resizes >= 2,
+        "expected >= 2 pool resizes (4 MiB -> 8 MiB -> 16 MiB), got {stats_grown:?}"
+    );
+    assert!(
+        stats_grown.pool_size_bytes >= 16 * 1024 * 1024,
+        "expected pool_size_bytes >= 16 MiB, got {stats_grown:?}"
+    );
+    assert_eq!(stats_grown.speshka_fallbacks, 0);
+    assert_eq!(h.server.state().synced_shadow_buffer_count(), 0);
+
+    tl_large.destroy();
+    tl_small.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "both surfaces destroyed", |h| {
+        h.host.toplevel_count() == 0 && h.server.state().local_shm_stats().slots_busy == 0
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_local_scm_rights_shm_ssh_proxy_fallback() {
+    // Both server and client request `allow_local_shm: true`, routed through a
+    // raw byte-stream proxy that strips `SCM_RIGHTS` and chunks bytes like `ssh -L`.
+    let mut h =
+        E2eHarness::with_raw_byte_proxy("local-shm-ssh-proxy", ClientOptions::default(), true);
+
+    let caps = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .capabilities
+        .get(Duration::ZERO)
+        .expect("Capabilities must arrive cleanly after stripped-fd probe fallback.");
+    assert!(
+        !caps.local_shm,
+        "Stripped SCM_RIGHTS proxy must fall back with Capabilities.local_shm == false."
+    );
+    assert!(!h.server.state().local_shm_stats().active);
+
+    let mut pixels = make_pattern_frame(192, 128, 33);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "SSH Tunneled Window",
+        "org.wprs.e2e.ssh_fallback",
+        None,
+        192,
+        128,
+        &pixels,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+    assert_eq!(h.server.state().synced_shadow_buffer_count(), 1);
+    assert_eq!(h.server.state().local_shm_stats().frames_sent, 0);
+
+    // Incremental update renders bit-exact via speshka.
+    patch_ui_rect(
+        &mut pixels,
+        192,
+        32,
+        24,
+        48,
+        32,
+        [0x22, 0xCC, 0xEE, 0xFF],
+        [0x11, 0x22, 0x33, 0xFF],
+    );
+    let prev_commits = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let _buf2 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        192,
+        128,
+        (32, 24, 48, 32),
+        &pixels,
+        prev_commits + 1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+    assert!(!h.server.state().local_shm_stats().active);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_local_scm_rights_shm_remote_displacement_and_local_reattach() {
+    // 1. Start attached with a local `wprsc` (`local_shm == true`).
+    let mut h = E2eHarness::with_config(
+        "local-shm-displace",
+        ClientOptions::default(),
+        E2eConfig {
+            allow_local_shm: true,
+            ..E2eConfig::default()
+        },
+    );
+    assert!(
+        h.client
+            .as_ref()
+            .unwrap()
+            .state
+            .capabilities
+            .get(Duration::ZERO)
+            .unwrap()
+            .local_shm
+    );
+    assert!(h.server.state().local_shm_stats().active);
+
+    let mut pixels = make_pattern_frame(160, 120, 51);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Displaceable Window",
+        "org.wprs.e2e.local_shm.displace",
+        None,
+        160,
+        120,
+        &pixels,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+    assert_eq!(h.server.state().synced_shadow_buffer_count(), 0);
+    assert_eq!(h.server.state().local_shm_stats().frames_sent, 1);
+
+    // 2. Displace with a remote `wprsc` (`allow_local_shm: false`): old local
+    //    client sees `Displaced`, live window re-syncs seamlessly into speshka!
+    let (mut old_local_client, mut old_local_host, _old_hc) =
+        h.displace_client_on_fresh_host_with_local_shm(ClientOptions::default(), false);
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while old_local_client.state.disconnect_reason().is_none() {
+        old_local_client.pump();
+        old_local_host.dispatch();
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for displaced local wprsc to observe DisconnectReason::Displaced."
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        old_local_client.state.disconnect_reason(),
+        Some(DisconnectReason::Displaced)
+    );
+    old_local_client.close();
+    drop(old_local_host);
+
+    assert!(
+        !h.client
+            .as_ref()
+            .unwrap()
+            .state
+            .capabilities
+            .get(Duration::ZERO)
+            .unwrap()
+            .local_shm
+    );
+    assert!(!h.server.state().local_shm_stats().active);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "displaced remote wprsc receives bit-exact speshka resync",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|snap| snap.pixels == pixels)
+        },
+    );
+    assert_eq!(h.server.state().synced_shadow_buffer_count(), 1);
+
+    // Incremental update on remote speshka client is bit-exact.
+    patch_ui_rect(
+        &mut pixels,
+        160,
+        20,
+        20,
+        40,
+        30,
+        [0xF0, 0x0D, 0xCA, 0xFF],
+        [0x01, 0x02, 0x03, 0xFF],
+    );
+    let prev_commits = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let _buf2 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        160,
+        120,
+        (20, 20, 40, 30),
+        &pixels,
+        prev_commits + 1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+
+    // 3. Displace BACK with a local `wprsc` (`allow_local_shm: true`): upgrades
+    //    seamlessly back to `SCM_RIGHTS` with bit-exact resync + incremental update!
+    let (old_remote_client, _old_remote_host, _old_remote_hc) =
+        h.displace_client_on_fresh_host_with_local_shm(ClientOptions::default(), true);
+    old_remote_client.close();
+
+    assert!(
+        h.client
+            .as_ref()
+            .unwrap()
+            .state
+            .capabilities
+            .get(Duration::ZERO)
+            .unwrap()
+            .local_shm
+    );
+    assert!(h.server.state().local_shm_stats().active);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "reattached local wprsc receives bit-exact SCM_RIGHTS resync",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|snap| snap.pixels == pixels)
+        },
+    );
+    assert_eq!(h.server.state().synced_shadow_buffer_count(), 0);
+    assert_eq!(h.server.state().local_shm_stats().frames_sent, 1);
+
+    // Subsequent partial-damage updates render bit-exact via local SHM.
+    patch_ui_rect(
+        &mut pixels,
+        160,
+        80,
+        60,
+        40,
+        24,
+        [0x12, 0xAB, 0x34, 0xFF],
+        [0x99, 0x88, 0x77, 0xFF],
+    );
+    let prev_commits = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let _buf3 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        160,
+        120,
+        (80, 60, 40, 24),
+        &pixels,
+        prev_commits + 1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+    assert_eq!(h.server.state().local_shm_stats().frames_sent, 2);
+    assert_eq!(h.server.state().local_shm_stats().speshka_fallbacks, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_local_scm_rights_shm_auto_reconnect_preserves_windows() {
+    let mut h = E2eHarness::with_auto_reconnect_config(
+        "local-shm-autoreconnect",
+        ClientOptions::default(),
+        true,
+        E2eConfig {
+            allow_local_shm: true,
+            ..E2eConfig::default()
+        },
+    );
+    assert!(
+        h.client
+            .as_ref()
+            .unwrap()
+            .state
+            .capabilities
+            .get(Duration::ZERO)
+            .unwrap()
+            .local_shm
+    );
+    assert!(h.server.state().local_shm_stats().active);
+
+    let mut pixels = make_pattern_frame(192, 128, 63);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Preserved Local SHM",
+        "org.wprs.e2e.local_shm.preserve",
+        None,
+        192,
+        128,
+        &pixels,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+    assert_eq!(h.server.state().local_shm_stats().frames_sent, 1);
+    assert_eq!(h.server.state().local_shm_stats().slots_busy, 1);
+
+    let initial_surface_id = h.host.toplevel_surface_id(0);
+    let initial_xdg_id = h.host.toplevel_xdg_id(0);
+    let commits_before = h.host.toplevel_buffer(0).unwrap().commit_count;
+
+    // Trigger retryable StallTimeout disconnect against the SAME running wprsd.
+    // The preserved host toplevel keeps its active session-1 `LocalShmBuffer`
+    // (pool_id=1, slot_id=1) displayed until session 2 commits a replacement!
+    let t0 = BootTime::now();
+    assert_eq!(
+        h.client.as_mut().unwrap().state.drive_heartbeat_tick(t0),
+        HeartbeatTickAction::Continue,
+    );
+    assert_eq!(
+        h.client
+            .as_mut()
+            .unwrap()
+            .state
+            .drive_heartbeat_tick(t0 + constants::STALL_TIMEOUT),
+        HeartbeatTickAction::TimedOut,
+    );
+    h.host.dispatch();
+    assert_eq!(h.host.toplevel_count(), 1);
+    assert_eq!(h.host.toplevel_surface_id(0), initial_surface_id);
+    assert_eq!(h.host.toplevel_xdg_id(0), initial_xdg_id);
+
+    // Wait for auto-reconnect to the SAME wprsd, in-place window rebind, and
+    // fresh session-2 local SHM frame delivery.
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "auto-reconnect rebinds preserved window over new local SHM pool",
+        |h| {
+            let client = h.client.as_ref().unwrap();
+            client.state.connected_sessions() == 2
+                && !client.state.is_transport_closed()
+                && client
+                    .state
+                    .capabilities
+                    .get(Duration::ZERO)
+                    .is_some_and(|c| c.local_shm)
+                && client.state.initial_sync_completed_sessions() >= 2
+                && client.state.preserved_surface_count() == 0
+                && h.host.toplevel_count() == 1
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|b| b.commit_count > commits_before)
+        },
+    );
+
+    // Pump extra ticks so MockHost's `wl_buffer.release` for session 1's old
+    // `(pool_id=1, slot_id=1)` buffer is definitely dispatched on wprsc and any
+    // leaked Event::LocalShmSlotReleased would have arrived on wprsd.
+    for _ in 0..8 {
+        h.pump_once();
+    }
+
+    assert_eq!(h.host.toplevel_surface_id(0), initial_surface_id);
+    assert_eq!(h.host.toplevel_xdg_id(0), initial_xdg_id);
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+    let post_rebind_stats = h.server.state().local_shm_stats();
+    assert!(post_rebind_stats.active);
+    assert_eq!(post_rebind_stats.frames_sent, 1);
+    assert_eq!(
+        post_rebind_stats.slots_busy, 1,
+        "Stale wl_buffer.release from session 1 must NEVER release session 2's slot 1: {post_rebind_stats:?}"
+    );
+    assert_eq!(
+        post_rebind_stats.slots_released, 0,
+        "Session 2 must have zero releases before a second frame replaces slot 1: {post_rebind_stats:?}"
+    );
+
+    // Commit two more partial-damage frames after reconnect to confirm ping-pong
+    // slot reuse and bit-exact pixels on the new session's pool.
+    patch_ui_rect(
+        &mut pixels,
+        192,
+        16,
+        16,
+        48,
+        32,
+        [0x55, 0xFF, 0x22, 0xFF],
+        [0x20, 0x30, 0x40, 0xFF],
+    );
+    let commits_s2_1 = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let _buf2 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        192,
+        128,
+        (16, 16, 48, 32),
+        &pixels,
+        commits_s2_1 + 1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+    h.pump_until(DEFAULT_TIMEOUT, "session 2 slot 1 released", |h| {
+        h.server.state().local_shm_stats().slots_released >= 1
+    });
+
+    patch_ui_rect(
+        &mut pixels,
+        192,
+        96,
+        64,
+        48,
+        32,
+        [0xEE, 0x99, 0x11, 0xFF],
+        [0x05, 0x15, 0x25, 0xFF],
+    );
+    let commits_s2_2 = h.host.toplevel_buffer(0).unwrap().commit_count;
+    let _buf3 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        192,
+        128,
+        (96, 64, 48, 32),
+        &pixels,
+        commits_s2_2 + 1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, pixels);
+    let final_stats = h.server.state().local_shm_stats();
+    assert_eq!(final_stats.frames_sent, 3);
+    assert!(final_stats.slot_reuses >= 1);
+    assert!(final_stats.partial_damage_frames >= 1);
+    assert_eq!(final_stats.speshka_fallbacks, 0);
 }

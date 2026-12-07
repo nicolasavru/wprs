@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::mem;
 use std::num::NonZeroU32;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -68,6 +69,8 @@ use crate::compositor_utils;
 use crate::constants;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;
+use crate::local_shm::LocalShmServerPool;
+use crate::local_shm::LocalShmServerStats;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
@@ -239,6 +242,9 @@ impl TrackedSurfaceState {
     pub(crate) fn pending_damage_area_px(&self) -> u64 {
         let dims = match self.state.buffer {
             Some(BufferAssignment::New(meta)) => Some((meta.width, meta.height)),
+            Some(BufferAssignment::LocalShm(buf_ref)) => {
+                Some((buf_ref.metadata.width, buf_ref.metadata.height))
+            },
             Some(BufferAssignment::SinglePixel(_)) => Some((1, 1)),
             Some(BufferAssignment::Removed) | None => None,
         };
@@ -294,10 +300,17 @@ struct LockedSurfaceState(Mutex<TrackedSurfaceState>);
 const MAX_AWAITING_WIRE_BYTES: usize = 16;
 
 #[derive(Debug, Copy, Clone)]
+enum InFlightWireState {
+    PendingEncode,
+    Encoded(u64, Instant),
+    LocalShm,
+}
+
+#[derive(Debug, Copy, Clone)]
 struct InFlightFrame {
     surface_id: WlSurfaceId,
     sent_at: Instant,
-    encoded: Option<(u64, Instant)>,
+    wire: InFlightWireState,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -402,7 +415,10 @@ impl FrameBackpressure {
     pub(crate) fn in_flight_wire_bytes(&self) -> u64 {
         self.in_flight
             .values()
-            .filter_map(|frame| frame.encoded.map(|(bytes, _)| bytes))
+            .filter_map(|frame| match frame.wire {
+                InFlightWireState::Encoded(bytes, _) => Some(bytes),
+                InFlightWireState::PendingEncode | InFlightWireState::LocalShm => None,
+            })
             .fold(0u64, u64::saturating_add)
     }
 
@@ -421,7 +437,25 @@ impl FrameBackpressure {
             InFlightFrame {
                 surface_id,
                 sent_at,
-                encoded: None,
+                wire: InFlightWireState::PendingEncode,
+            },
+        );
+        seq
+    }
+
+    pub(crate) fn allocate_local_shm_seq(
+        &mut self,
+        surface_id: WlSurfaceId,
+        sent_at: Instant,
+    ) -> u64 {
+        self.next_frame_seq += 1;
+        let seq = self.next_frame_seq;
+        self.in_flight.insert(
+            seq,
+            InFlightFrame {
+                surface_id,
+                sent_at,
+                wire: InFlightWireState::LocalShm,
             },
         );
         seq
@@ -447,7 +481,7 @@ impl FrameBackpressure {
         encode_done_at: Instant,
     ) -> Option<FrameDeliverySample> {
         if let Some(frame) = self.in_flight.get_mut(&seq) {
-            frame.encoded = Some((wire_bytes, encode_done_at));
+            frame.wire = InFlightWireState::Encoded(wire_bytes, encode_done_at);
             return None;
         }
         if let Some(pos) = self.awaiting_wire_bytes.iter().position(|(s, _)| *s == seq) {
@@ -467,26 +501,28 @@ impl FrameBackpressure {
         let Some(frame) = self.in_flight.remove(&seq) else {
             return AckOutcome::Unknown;
         };
-        let sample = if let Some((wire_bytes, encode_done_at)) = frame.encoded {
-            Some(FrameDeliverySample {
+        let sample = match frame.wire {
+            InFlightWireState::Encoded(wire_bytes, encode_done_at) => Some(FrameDeliverySample {
                 sent_at: encode_done_at.max(frame.sent_at),
                 ack_at,
                 wire_bytes,
                 in_flight_before_ack,
-            })
-        } else {
-            if self.awaiting_wire_bytes.len() >= MAX_AWAITING_WIRE_BYTES {
-                self.awaiting_wire_bytes.pop_front();
-            }
-            self.awaiting_wire_bytes.push_back((
-                seq,
-                AwaitingWireBytes {
-                    sent_at: frame.sent_at,
-                    ack_at,
-                    in_flight_before_ack,
-                },
-            ));
-            None
+            }),
+            InFlightWireState::LocalShm => None,
+            InFlightWireState::PendingEncode => {
+                if self.awaiting_wire_bytes.len() >= MAX_AWAITING_WIRE_BYTES {
+                    self.awaiting_wire_bytes.pop_front();
+                }
+                self.awaiting_wire_bytes.push_back((
+                    seq,
+                    AwaitingWireBytes {
+                        sent_at: frame.sent_at,
+                        ack_at,
+                        in_flight_before_ack,
+                    },
+                ));
+                None
+            },
         };
         AckOutcome::Acked {
             surface_id: frame.surface_id,
@@ -771,9 +807,11 @@ pub(crate) struct ClientSession {
     /// [`Event::SetCompressionMode`]; resets to [`CompressionMode::Lossless`]
     /// on every new client session.
     pub(crate) compression_mode: CompressionMode,
+    pub(crate) local_shm: Option<LocalShmServerPool>,
 }
 
 impl ClientSession {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         conn_id: u64,
         connected_at: BootTime,
@@ -782,6 +820,7 @@ impl ClientSession {
         worker_count: usize,
         base_framerate_hz: u32,
         peer_supports_av1: bool,
+        local_fd_channel: Option<OwnedFd>,
     ) -> Self {
         Self {
             conn_id,
@@ -811,6 +850,7 @@ impl ClientSession {
             session_locked: false,
             peer_supports_av1,
             compression_mode: base_mode,
+            local_shm: local_fd_channel.map(LocalShmServerPool::new),
         }
     }
 
@@ -990,6 +1030,20 @@ impl ClientSession {
     }
 
     #[inline]
+    pub(crate) fn has_synced_local_shm(&self, surface_id: WlSurfaceId) -> bool {
+        self.local_shm
+            .as_ref()
+            .is_some_and(|pool| pool.has_synced_surface(surface_id))
+    }
+
+    pub(crate) fn synced_buffer_count(&self) -> usize {
+        self.surfaces
+            .values()
+            .filter(|s| s.synced_buffer.is_some())
+            .count()
+    }
+
+    #[inline]
     pub(crate) fn is_surface_committed(&self, surface_id: WlSurfaceId) -> bool {
         self.surfaces.get(&surface_id).is_some_and(|s| s.committed)
     }
@@ -1048,6 +1102,9 @@ impl ClientSession {
         self.complete_initial_sync_surface(surface_id);
         self.sync_tree.remove_surface(surface_id);
         let was_deferred = self.frame_backpressure.remove_deferred(surface_id);
+        if let Some(pool) = self.local_shm.as_mut() {
+            pool.invalidate_surface(surface_id);
+        }
         if self
             .last_pointer_pos
             .is_some_and(|(sid, _)| sid == surface_id)
@@ -1921,13 +1978,36 @@ impl WprsServerState {
         }
     }
 
-    /// Removes `surface_id`'s cached shadow buffer and video encoder state and
-    /// marks any active in-flight encode for `surface_id` to discard its
-    /// returned shadow and encoder.
+    /// Returns the number of surfaces currently holding a compressed/raw
+    /// `ShadowBuffer` in the active session (zero while all surfaces use local
+    /// `SCM_RIGHTS` SHM passthrough).
+    pub fn synced_shadow_buffer_count(&self) -> usize {
+        self.session
+            .as_ref()
+            .map_or(0, ClientSession::synced_buffer_count)
+    }
+
+    /// Returns diagnostics for the active session's same-kernel `SCM_RIGHTS`
+    /// `wl_shm` passthrough pool (with `active: false` when inactive or
+    /// disconnected).
+    pub fn local_shm_stats(&self) -> LocalShmServerStats {
+        self.session
+            .as_ref()
+            .and_then(|session| session.local_shm.as_ref())
+            .map(LocalShmServerPool::stats)
+            .unwrap_or_default()
+    }
+
+    /// Removes `surface_id`'s cached shadow buffer, video encoder state, and
+    /// local SHM slot cache entries, and marks any active in-flight encode for
+    /// `surface_id` to discard its returned shadow and encoder.
     pub(crate) fn invalidate_surface_shadow(&mut self, surface_id: WlSurfaceId) {
         if let Some(session) = self.session.as_mut() {
             session.clear_synced_buffer(surface_id);
             session.clear_surface_video_state(surface_id);
+            if let Some(pool) = session.local_shm.as_mut() {
+                pool.invalidate_surface(surface_id);
+            }
         }
         self.discard_in_flight_shadow_for(surface_id);
     }

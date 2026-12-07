@@ -119,17 +119,19 @@ impl DragResizePacer {
         now: Instant,
     ) -> Option<ToplevelConfigure> {
         match buffer {
-            Some(BufferAssignment::New(_) | BufferAssignment::SinglePixel(_)) => {
-                match self.pending.take() {
-                    Some(next) => {
-                        self.in_flight_since = Some(now);
-                        Some(next)
-                    },
-                    None => {
-                        self.in_flight_since = None;
-                        None
-                    },
-                }
+            Some(
+                BufferAssignment::New(_)
+                | BufferAssignment::LocalShm(_)
+                | BufferAssignment::SinglePixel(_),
+            ) => match self.pending.take() {
+                Some(next) => {
+                    self.in_flight_since = Some(now);
+                    Some(next)
+                },
+                None => {
+                    self.in_flight_since = None;
+                    None
+                },
             },
             Some(BufferAssignment::Removed) => {
                 self.in_flight_since = None;

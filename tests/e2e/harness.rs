@@ -18,15 +18,21 @@
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
+use std::io::Read;
+use std::io::Write;
+use std::net::Shutdown;
+use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::thread;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -417,19 +423,27 @@ impl WprscNode {
         host: &mut MockHost,
         options: ClientOptions,
         supported_video_codecs: Vec<VideoCodec>,
+        allow_local_shm: bool,
     ) -> (Self, Client) {
         let connect_options = ClientConnectOptions {
             force: true,
             tile_cache_l2: options.tile_cache_l2.clamped(),
             cache_resume: TileCacheResumeToken::NONE,
             supported_video_codecs,
+            allow_local_shm,
         };
         Self::try_connect(socket_path, host, options, connect_options)
             .expect("wprsc Serializer::new_client_with_options failed.")
     }
 
     fn connect(socket_path: &Path, host: &mut MockHost, options: ClientOptions) -> (Self, Client) {
-        Self::connect_with_options(socket_path, host, options, video::supported_video_codecs())
+        Self::connect_with_options(
+            socket_path,
+            host,
+            options,
+            video::supported_video_codecs(),
+            false,
+        )
     }
 
     pub fn pump(&mut self) {
@@ -455,17 +469,152 @@ impl WprscNode {
     }
 }
 
-/// Extra test-only configuration for [`E2eHarness::with_config`].
+/// Harness-level configuration for [`E2eHarness::with_config`].
+///
+/// Defaults to `allow_local_shm: false` so existing compressed/tile-cache/video
+/// E2E tests exercise the full wire codec path; local `SCM_RIGHTS` tests opt in
+/// explicitly via [`E2eHarness::with_config`].
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct E2eConfig {
     pub supported_video_codecs: Vec<VideoCodec>,
+    pub allow_local_shm: bool,
 }
 
 impl Default for E2eConfig {
     fn default() -> Self {
         Self {
             supported_video_codecs: video::supported_video_codecs(),
+            allow_local_shm: false,
         }
+    }
+}
+
+/// Raw byte-stream Unix socket proxy that forwards bytes only via `read`/`write`
+/// (stripping all `SCM_RIGHTS` ancillary descriptors) to simulate `ssh -L`.
+pub struct RawByteUnixProxy {
+    proxy_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    streams: Arc<Mutex<Vec<UnixStream>>>,
+    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl RawByteUnixProxy {
+    pub fn start(proxy_path: PathBuf, target_path: PathBuf) -> Self {
+        let listener =
+            UnixListener::bind(&proxy_path).expect("Failed to bind RawByteUnixProxy listener.");
+        listener
+            .set_nonblocking(true)
+            .expect("Failed to set RawByteUnixProxy listener non-blocking.");
+        let stop = Arc::new(AtomicBool::new(false));
+        let streams: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let workers: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let accept_stop = Arc::clone(&stop);
+        let accept_streams = Arc::clone(&streams);
+        let accept_workers = Arc::clone(&workers);
+        let accept_thread = thread::spawn(move || {
+            fn pump_bytes(mut src: UnixStream, mut dst: UnixStream, small_initial_chunks: bool) {
+                let mut buf = [0u8; 4096];
+                let mut forwarded = 0usize;
+                loop {
+                    let read_cap = if small_initial_chunks && forwarded < 128 {
+                        3
+                    } else {
+                        buf.len()
+                    };
+                    match src.read(&mut buf[..read_cap]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if dst.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                            let _ = dst.flush();
+                            forwarded = forwarded.saturating_add(n);
+                        },
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let _ = dst.shutdown(Shutdown::Write);
+            }
+
+            while !accept_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((client_stream, _)) => {
+                        if client_stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        let Ok(server_stream) = UnixStream::connect(&target_path) else {
+                            let _ = client_stream.shutdown(Shutdown::Both);
+                            continue;
+                        };
+                        let Ok(c_read) = client_stream.try_clone() else {
+                            continue;
+                        };
+                        let Ok(c_write) = client_stream.try_clone() else {
+                            continue;
+                        };
+                        let Ok(s_read) = server_stream.try_clone() else {
+                            continue;
+                        };
+                        let Ok(s_write) = server_stream.try_clone() else {
+                            continue;
+                        };
+                        {
+                            let mut guard = accept_streams.lock().unwrap();
+                            guard.push(client_stream);
+                            guard.push(server_stream);
+                        }
+                        let t1 = thread::spawn(move || pump_bytes(c_read, s_write, false));
+                        let t2 = thread::spawn(move || pump_bytes(s_read, c_write, true));
+                        let mut guard = accept_workers.lock().unwrap();
+                        guard.push(t1);
+                        guard.push(t2);
+                    },
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    },
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            proxy_path,
+            stop,
+            streams,
+            workers,
+            accept_thread: Some(accept_thread),
+        }
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.proxy_path
+    }
+}
+
+impl Drop for RawByteUnixProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        {
+            let guard = self.streams.lock().unwrap();
+            for stream in guard.iter() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.workers.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.proxy_path);
     }
 }
 
@@ -474,11 +623,13 @@ pub struct E2eHarness {
     // Drop order matters:
     // 1. `client` drops FIRST while `server` is still alive so `wprsc`'s
     //    `Serializer::drop` shuts down its client socket cleanly.
-    // 2. `app` and `extra_apps` close their Wayland sockets to `wprsd`.
-    // 3. `server` tears down `wprsd` and wakes `accept_loop`.
-    // 4. `host_client` and `host` tear down the mock host display.
-    // 5. `temp_dir` removes the socket directory last.
+    // 2. `proxy` (if any) closes forwarded streams and joins proxy threads.
+    // 3. `app` and `extra_apps` close their Wayland sockets to `wprsd`.
+    // 4. `server` tears down `wprsd` and wakes `accept_loop`.
+    // 5. `host_client` and `host` tear down the mock host display.
+    // 6. `temp_dir` removes the temp socket directory last.
     pub client: Option<WprscNode>,
+    _proxy: Option<RawByteUnixProxy>,
     pub app: RemoteApp,
     pub extra_apps: Vec<RemoteApp>,
     pub server: WprsdNode,
@@ -496,6 +647,8 @@ impl E2eHarness {
         mut host: MockHost,
         focus_host_data_device: bool,
         supported_video_codecs: Vec<VideoCodec>,
+        allow_local_shm: bool,
+        use_raw_byte_proxy: bool,
     ) -> Self {
         let temp_dir = TempSocketDir::new(tag);
         let socket_path = temp_dir.path().join("wprs.sock");
@@ -512,15 +665,23 @@ impl E2eHarness {
 
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
+        let proxy = use_raw_byte_proxy.then(|| {
+            RawByteUnixProxy::start(temp_dir.path().join("proxy.sock"), socket_path.clone())
+        });
+        let connect_path = proxy
+            .as_ref()
+            .map_or(socket_path.as_path(), RawByteUnixProxy::socket_path);
         let (client, host_client) = WprscNode::connect_with_options(
-            &socket_path,
+            connect_path,
             &mut host,
             options,
             supported_video_codecs,
+            allow_local_shm,
         );
 
         let mut harness = Self {
             client: Some(client),
+            _proxy: proxy,
             app,
             extra_apps: Vec::new(),
             server,
@@ -544,11 +705,33 @@ impl E2eHarness {
         Self::with_mock_host_focus(
             tag,
             options,
-            ServerOptions::default(),
+            ServerOptions {
+                allow_local_shm: config.allow_local_shm,
+                ..ServerOptions::default()
+            },
             None,
             MockHost::new(),
             true,
             config.supported_video_codecs,
+            config.allow_local_shm,
+            false,
+        )
+    }
+
+    pub fn with_raw_byte_proxy(tag: &str, options: ClientOptions, allow_local_shm: bool) -> Self {
+        Self::with_mock_host_focus(
+            tag,
+            options,
+            ServerOptions {
+                allow_local_shm,
+                ..ServerOptions::default()
+            },
+            None,
+            MockHost::new(),
+            true,
+            video::supported_video_codecs(),
+            allow_local_shm,
+            true,
         )
     }
 
@@ -561,6 +744,8 @@ impl E2eHarness {
             host,
             true,
             video::supported_video_codecs(),
+            false,
+            false,
         )
     }
 
@@ -578,6 +763,8 @@ impl E2eHarness {
             host,
             true,
             video::supported_video_codecs(),
+            false,
+            false,
         )
     }
 
@@ -590,6 +777,8 @@ impl E2eHarness {
             host,
             false,
             video::supported_video_codecs(),
+            false,
+            false,
         )
     }
 
@@ -606,6 +795,8 @@ impl E2eHarness {
             MockHost::new(),
             true,
             video::supported_video_codecs(),
+            false,
+            false,
         )
     }
 
@@ -650,13 +841,50 @@ impl E2eHarness {
         )
     }
 
+    pub fn with_auto_reconnect_config(
+        tag: &str,
+        options: ClientOptions,
+        auto_reconnect: bool,
+        config: E2eConfig,
+    ) -> Self {
+        Self::with_auto_reconnect_full(
+            tag,
+            options,
+            auto_reconnect,
+            MockHost::new(),
+            Duration::from_millis(20),
+            None,
+            config.allow_local_shm,
+        )
+    }
+
     pub fn with_auto_reconnect_mock_host_and_state_dir(
+        tag: &str,
+        options: ClientOptions,
+        auto_reconnect: bool,
+        host: MockHost,
+        initial_backoff: Duration,
+        server_state_dir: Option<PathBuf>,
+    ) -> Self {
+        Self::with_auto_reconnect_full(
+            tag,
+            options,
+            auto_reconnect,
+            host,
+            initial_backoff,
+            server_state_dir,
+            false,
+        )
+    }
+
+    fn with_auto_reconnect_full(
         tag: &str,
         options: ClientOptions,
         auto_reconnect: bool,
         mut host: MockHost,
         initial_backoff: Duration,
         server_state_dir: Option<PathBuf>,
+        allow_local_shm: bool,
     ) -> Self {
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
@@ -665,7 +893,10 @@ impl E2eHarness {
         let socket_path = temp_dir.path().join("wprs.sock");
         let server = WprsdNode::new_with_options_and_state_dir(
             &socket_path,
-            ServerOptions::default(),
+            ServerOptions {
+                allow_local_shm,
+                ..ServerOptions::default()
+            },
             server_state_dir,
         );
 
@@ -680,6 +911,7 @@ impl E2eHarness {
                 force: true,
                 tile_cache_l2: options.tile_cache_l2.clamped(),
                 cache_resume: TileCacheResumeToken::NONE,
+                allow_local_shm,
                 ..ClientConnectOptions::default()
             },
             auto_reconnect,
@@ -694,6 +926,7 @@ impl E2eHarness {
 
         let mut harness = Self {
             client: Some(client),
+            _proxy: None,
             app,
             extra_apps: Vec::new(),
             server,
@@ -769,17 +1002,23 @@ impl E2eHarness {
     /// Connects a replacement `wprsc` on a fresh `MockHost` while the existing
     /// `wprsc` is still live, displacing the old client and returning it with
     /// its `MockHost` so the caller can verify its `Displaced` shutdown.
-    pub fn displace_client_on_fresh_host(
+    pub fn displace_client_on_fresh_host_with_local_shm(
         &mut self,
         options: ClientOptions,
+        allow_local_shm: bool,
     ) -> (WprscNode, MockHost, Option<Client>) {
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
         let socket_path = self.socket_path();
 
         let mut new_host = MockHost::new();
-        let (new_client, new_host_client) =
-            WprscNode::connect(&socket_path, &mut new_host, options);
+        let (new_client, new_host_client) = WprscNode::connect_with_options(
+            &socket_path,
+            &mut new_host,
+            options,
+            video::supported_video_codecs(),
+            allow_local_shm,
+        );
         let old_client = self
             .client
             .replace(new_client)
@@ -788,6 +1027,13 @@ impl E2eHarness {
         let old_host_client = self.host_client.replace(new_host_client);
         self.wait_for_session_ready(expected_mode, expected_tile_cache_l2, true);
         (old_client, old_host, old_host_client)
+    }
+
+    pub fn displace_client_on_fresh_host(
+        &mut self,
+        options: ClientOptions,
+    ) -> (WprscNode, MockHost, Option<Client>) {
+        self.displace_client_on_fresh_host_with_local_shm(options, false)
     }
 
     pub fn focus_host_data_device(&mut self) {
@@ -842,6 +1088,7 @@ impl E2eHarness {
 
         let mut harness = Self {
             client: None,
+            _proxy: None,
             app,
             extra_apps: Vec::new(),
             server,
