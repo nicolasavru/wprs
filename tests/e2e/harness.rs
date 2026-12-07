@@ -1124,6 +1124,10 @@ impl E2eHarness {
         if let Some(client) = &mut self.client {
             client.pump();
         }
+        // Dispatch any host-bound Wayland requests flushed by the second client
+        // pump (e.g., `[reconnecting] ` title updates on EOF) before callers or
+        // `pump_until` predicates inspect `self.host`.
+        self.host.dispatch();
         if self.server.is_running() {
             self.server.pump();
             self.app.pump();

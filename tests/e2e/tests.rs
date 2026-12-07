@@ -14849,6 +14849,7 @@ fn e2e_wprsc_auto_reconnect_across_stall_and_wprsd_restart() {
                 && client.state.initial_sync_completed_sessions() >= 2
                 && client.state.preserved_surface_count() == 0
                 && h.host.toplevel_count() == 1
+                && h.host.toplevel_title(0).as_deref() == Some("Before Stall")
                 && h.host
                     .toplevel_buffer(0)
                     .is_some_and(|b| b.commit_count > commits_before_stall)
@@ -14909,6 +14910,7 @@ fn e2e_wprsc_auto_reconnect_across_stall_and_wprsd_restart() {
             client.state.is_transport_closed()
                 && !client.state.is_transport_stopped()
                 && h.host.toplevel_count() == 1
+                && h.host.toplevel_title(0).as_deref() == Some("[reconnecting] Before Stall")
                 && client.state.reconnect_attempts() > attempts_before_restart
         },
     );
@@ -15380,6 +15382,7 @@ fn e2e_reconnect_preserves_ram_tile_cache_on_same_wprsd() {
                 && client.state.initial_sync_completed_sessions() >= 2
                 && client.state.preserved_surface_count() == 0
                 && h.host.toplevel_count() == 1
+                && h.host.toplevel_title(0).as_deref() == Some("Warm Cache Window")
                 && h.host
                     .toplevel_buffer(0)
                     .is_some_and(|b| b.commit_count > commits_before_first_reconnect)
@@ -15502,6 +15505,7 @@ fn e2e_reconnect_preserves_ram_tile_cache_on_same_wprsd() {
                 && client.state.initial_sync_completed_sessions() >= 3
                 && client.state.preserved_surface_count() == 0
                 && h.host.toplevel_count() == 1
+                && h.host.toplevel_title(0).as_deref() == Some("Warm Cache Window")
                 && h.host
                     .toplevel_buffer(0)
                     .is_some_and(|b| b.commit_count > commits_before_second_reconnect)
@@ -16017,6 +16021,10 @@ fn e2e_in_place_window_preservation_across_reconnect() {
                 && client.state.initial_sync_completed_sessions() >= 2
                 && client.state.preserved_surface_count() == 0
                 && h.host.toplevel_count() == 1
+                && h.host.toplevel_child_surface_count(0) == 1
+                && h.host.toplevel_title(0).as_deref() == Some("[remote] Primary")
+                && h.host.toplevel_alpha_multiplier(0).is_none()
+                && h.host.surface_alpha_multiplier(&host_sub1_id).is_none()
                 && h.host
                     .toplevel_buffer(0)
                     .is_some_and(|b| b.commit_count > tl1_commits_before)
@@ -16140,6 +16148,7 @@ fn e2e_in_place_preservation_tears_down_on_wprsd_restart_and_displacement() {
                 && !client.state.is_transport_stopped()
                 && client.state.preserved_surface_count() == 1
                 && h.host.toplevel_count() == 1
+                && h.host.toplevel_title(0).as_deref() == Some("[reconnecting] Server One App")
         },
     );
     assert_eq!(h.host.toplevel_surface_id(0), host_surface_1);

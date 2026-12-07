@@ -1,5 +1,13 @@
 name: presubmit
-on: [push, pull_request, workflow_call, workflow_dispatch]
+on:
+  push:
+    branches:
+      - '**'
+    tags-ignore:
+      - 'tip'
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
