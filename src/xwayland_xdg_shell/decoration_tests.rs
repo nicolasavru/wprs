@@ -480,6 +480,7 @@ mod wire {
     use smithay::reexports::wayland_server::backend::DisconnectReason;
     use smithay::reexports::wayland_server::backend::ObjectId as ServerObjectId;
     use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer as ServerWlBuffer;
+    use smithay::reexports::wayland_server::protocol::wl_output::WlOutput as ServerWlOutput;
     use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat as ServerWlSeat;
     use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
     use smithay::utils::SERIAL_COUNTER;
@@ -550,8 +551,10 @@ mod wire {
     use smithay_client_toolkit::subcompositor::SubcompositorState;
     use x11rb::connection::Connection as X11Connection;
     use x11rb::protocol::xproto::AtomEnum;
+    use x11rb::protocol::xproto::ClientMessageEvent;
     use x11rb::protocol::xproto::ConnectionExt;
     use x11rb::protocol::xproto::CreateWindowAux;
+    use x11rb::protocol::xproto::EventMask;
     use x11rb::protocol::xproto::PropMode;
     use x11rb::protocol::xproto::WindowClass;
     use x11rb::rust_connection::RustConnection;
@@ -602,6 +605,8 @@ mod wire {
         move_requests: Vec<u32>,
         maximize_requests: usize,
         unmaximize_requests: usize,
+        fullscreen_requests: usize,
+        unfullscreen_requests: usize,
         toplevel_geometries: HashMap<ServerObjectId, Rectangle<i32, Logical>>,
     }
 
@@ -655,6 +660,8 @@ mod wire {
                 move_requests: Vec::new(),
                 maximize_requests: 0,
                 unmaximize_requests: 0,
+                fullscreen_requests: 0,
+                unfullscreen_requests: 0,
                 toplevel_geometries: HashMap::new(),
             };
             (host, seat)
@@ -848,7 +855,9 @@ mod wire {
             surface.with_pending_state(|state| {
                 state.states.set(ServerToplevelState::Maximized);
             });
-            surface.send_configure();
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
         }
 
         fn unmaximize_request(&mut self, surface: ToplevelSurface) {
@@ -856,7 +865,33 @@ mod wire {
             surface.with_pending_state(|state| {
                 state.states.unset(ServerToplevelState::Maximized);
             });
-            surface.send_configure();
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
+        }
+
+        fn fullscreen_request(
+            &mut self,
+            surface: ToplevelSurface,
+            _output: Option<ServerWlOutput>,
+        ) {
+            self.fullscreen_requests += 1;
+            surface.with_pending_state(|state| {
+                state.states.set(ServerToplevelState::Fullscreen);
+            });
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
+        }
+
+        fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+            self.unfullscreen_requests += 1;
+            surface.with_pending_state(|state| {
+                state.states.unset(ServerToplevelState::Fullscreen);
+            });
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
         }
     }
 
@@ -1426,6 +1461,129 @@ mod wire {
     }
 
     impl LiveHarness {
+        fn spawn(initial_decoration_mode: ServerDecoMode) -> Option<(Self, u32)> {
+            let mut inner_display: Display<WprsState> = Display::new().unwrap();
+            let (xwayland, xw_client) = match XWayland::spawn(
+                &inner_display.handle(),
+                None,
+                std::iter::empty::<(&str, &str)>(),
+                [] as [&str; 0],
+                false,
+                Stdio::null(),
+                Stdio::null(),
+                |_| {},
+            ) {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(err) => panic!("Failed to spawn Xwayland: {err}"),
+            };
+
+            let mut outer_display: Display<TestOuterHost> = Display::new().unwrap();
+            let mut odh = outer_display.handle();
+            let (mut outer_host, outer_seat) = TestOuterHost::new(&odh);
+            outer_host.next_decoration_mode = initial_decoration_mode;
+
+            let (outer_srv_sock, outer_cli_sock) = UnixStream::pair().unwrap();
+            odh.insert_client(outer_srv_sock, Arc::new(TestClientData::default()))
+                .unwrap();
+            let outer_conn = Connection::from_socket(outer_cli_sock).unwrap();
+
+            let (globals, outer_queue) = std::thread::scope(|s| {
+                let h = s.spawn(|| registry_queue_init::<WprsState>(&outer_conn).unwrap());
+                loop {
+                    outer_display.dispatch_clients(&mut outer_host).unwrap();
+                    outer_display.flush_clients().unwrap();
+                    if h.is_finished() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                h.join().unwrap()
+            });
+
+            let event_loop: EventLoop<WprsState> = EventLoop::try_new().unwrap();
+            let mut state = WprsState::new_for_test(
+                inner_display.handle(),
+                globals,
+                outer_queue.handle(),
+                outer_conn.clone(),
+                event_loop.handle(),
+                DecorationBehavior::Auto,
+            )
+            .unwrap();
+
+            let ready_display: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+            let ready_cb = Arc::clone(&ready_display);
+            let xw_token = event_loop
+                .handle()
+                .insert_source(xwayland, move |event, _, data| match event {
+                    XWaylandEvent::Ready {
+                        x11_socket,
+                        display_number,
+                    } => {
+                        let wm = X11Wm::start_wm(
+                            data.event_loop_handle.clone(),
+                            &data.compositor_state.dh,
+                            x11_socket,
+                            xw_client.clone(),
+                        )
+                        .expect("Failed to attach X11Wm.");
+                        data.compositor_state.xwm = Some(wm);
+                        data.on_xwayland_ready(display_number);
+                        *ready_cb.lock().unwrap() = Some(display_number);
+                    },
+                    XWaylandEvent::Error => {
+                        data.on_xwayland_error();
+                    },
+                })
+                .unwrap();
+            state.registration_tokens.push(xw_token);
+
+            let inner_token = event_loop
+                .handle()
+                .insert_source(
+                    Generic::new(
+                        inner_display
+                            .backend()
+                            .poll_fd()
+                            .try_clone_to_owned()
+                            .unwrap(),
+                        Interest::READ,
+                        Mode::Level,
+                    ),
+                    move |_, _, data| {
+                        inner_display.dispatch_clients(data).unwrap();
+                        inner_display.flush_clients().unwrap();
+                        Ok(PostAction::Continue)
+                    },
+                )
+                .unwrap();
+            state.registration_tokens.push(inner_token);
+
+            let mut harness = Self {
+                outer_display,
+                outer_host,
+                outer_seat,
+                outer_conn,
+                outer_queue,
+                event_loop,
+                state,
+            };
+
+            assert!(
+                harness.wait_until(Duration::from_secs(8), |h| {
+                    ready_display.lock().unwrap().is_some()
+                        && !h.state.compositor_state.outputs.is_empty()
+                        && h.state
+                            .client_state()
+                            .is_some_and(|cs| !cs.seat_objects.is_empty())
+                }),
+                "Xwayland and outer seat/output did not become ready"
+            );
+            let display_num = ready_display.lock().unwrap().unwrap();
+            Some((harness, display_num))
+        }
+
         fn pump_once(&mut self) {
             self.outer_conn.flush().unwrap();
             self.outer_display
@@ -1537,127 +1695,43 @@ mod wire {
         xconn.flush().unwrap();
     }
 
-    #[test]
-    fn test_xwayland_adwaita_decorations_live_xwayland_wire() {
-        let mut inner_display: Display<WprsState> = Display::new().unwrap();
-        let (xwayland, xw_client) = match XWayland::spawn(
-            &inner_display.handle(),
-            None,
-            std::iter::empty::<(&str, &str)>(),
-            [] as [&str; 0],
-            false,
-            Stdio::null(),
-            Stdio::null(),
-            |_| {},
-        ) {
-            Ok(pair) => pair,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-            Err(err) => panic!("Failed to spawn Xwayland: {err}"),
-        };
-
-        let mut outer_display: Display<TestOuterHost> = Display::new().unwrap();
-        let mut odh = outer_display.handle();
-        let (mut outer_host, outer_seat) = TestOuterHost::new(&odh);
-        outer_host.next_decoration_mode = ServerDecoMode::ServerSide;
-
-        let (outer_srv_sock, outer_cli_sock) = UnixStream::pair().unwrap();
-        odh.insert_client(outer_srv_sock, Arc::new(TestClientData::default()))
-            .unwrap();
-        let outer_conn = Connection::from_socket(outer_cli_sock).unwrap();
-
-        let (globals, outer_queue) = std::thread::scope(|s| {
-            let h = s.spawn(|| registry_queue_init::<WprsState>(&outer_conn).unwrap());
-            loop {
-                outer_display.dispatch_clients(&mut outer_host).unwrap();
-                outer_display.flush_clients().unwrap();
-                if h.is_finished() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            h.join().unwrap()
-        });
-
-        let event_loop: EventLoop<WprsState> = EventLoop::try_new().unwrap();
-        let mut state = WprsState::new_for_test(
-            inner_display.handle(),
-            globals,
-            outer_queue.handle(),
-            outer_conn.clone(),
-            event_loop.handle(),
-            DecorationBehavior::Auto,
-        )
-        .unwrap();
-
-        let ready_display: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
-        let ready_cb = Arc::clone(&ready_display);
-        let xw_token = event_loop
-            .handle()
-            .insert_source(xwayland, move |event, _, data| match event {
-                XWaylandEvent::Ready {
-                    x11_socket,
-                    display_number,
-                } => {
-                    let wm = X11Wm::start_wm(
-                        data.event_loop_handle.clone(),
-                        &data.compositor_state.dh,
-                        x11_socket,
-                        xw_client.clone(),
-                    )
-                    .expect("Failed to attach X11Wm.");
-                    data.compositor_state.xwm = Some(wm);
-                    data.on_xwayland_ready(display_number);
-                    *ready_cb.lock().unwrap() = Some(display_number);
-                },
-                XWaylandEvent::Error => {
-                    data.on_xwayland_error();
-                },
-            })
-            .unwrap();
-        state.registration_tokens.push(xw_token);
-
-        let inner_token = event_loop
-            .handle()
-            .insert_source(
-                Generic::new(
-                    inner_display
-                        .backend()
-                        .poll_fd()
-                        .try_clone_to_owned()
-                        .unwrap(),
-                    Interest::READ,
-                    Mode::Level,
-                ),
-                move |_, _, data| {
-                    inner_display.dispatch_clients(data).unwrap();
-                    inner_display.flush_clients().unwrap();
-                    Ok(PostAction::Continue)
-                },
+    fn send_net_wm_state_client_message(
+        xconn: &RustConnection,
+        root: u32,
+        win: u32,
+        net_wm_state: u32,
+        action: u32,
+        atom1: u32,
+        atom2: u32,
+    ) {
+        let event = ClientMessageEvent::new(32, win, net_wm_state, [action, atom1, atom2, 1, 0]);
+        xconn
+            .send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                event,
             )
             .unwrap();
-        state.registration_tokens.push(inner_token);
+        xconn.flush().unwrap();
+    }
 
-        let mut h = LiveHarness {
-            outer_display,
-            outer_host,
-            outer_seat,
-            outer_conn,
-            outer_queue,
-            event_loop,
-            state,
+    fn net_wm_state_atoms(xconn: &RustConnection, win: u32, net_wm_state: u32) -> Vec<u32> {
+        xconn
+            .get_property(false, win, net_wm_state, AtomEnum::ATOM, 0, 32)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .map(Iterator::collect)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn test_xwayland_adwaita_decorations_live_xwayland_wire() {
+        let Some((mut h, display_num)) = LiveHarness::spawn(ServerDecoMode::ServerSide) else {
+            return;
         };
-
-        assert!(
-            h.wait_until(Duration::from_secs(8), |h| {
-                ready_display.lock().unwrap().is_some()
-                    && !h.state.compositor_state.outputs.is_empty()
-                    && h.state
-                        .client_state()
-                        .is_some_and(|cs| !cs.seat_objects.is_empty())
-            }),
-            "Xwayland and outer seat/output did not become ready"
-        );
-        let display_num = ready_display.lock().unwrap().unwrap();
         let (xconn, screen_num) =
             RustConnection::connect(Some(&format!(":{display_num}"))).unwrap();
         let root = xconn.setup().roots[screen_num].root;
@@ -2217,5 +2291,437 @@ mod wire {
         for snap in h.outer_host.child_snapshots(&dialog_id) {
             assert_eq!(snap.buffer_scale, 2);
         }
+    }
+
+    #[test]
+    fn test_xwayland_initial_geometry_before_buffer_and_premap_state_wire() {
+        let Some((mut h, display_num)) = LiveHarness::spawn(ServerDecoMode::ServerSide) else {
+            return;
+        };
+        let (xconn, screen_num) =
+            RustConnection::connect(Some(&format!(":{display_num}"))).unwrap();
+        let root = xconn.setup().roots[screen_num].root;
+        let net_wm_state = intern_atom(&xconn, b"_NET_WM_STATE");
+        let net_wm_state_max_horz = intern_atom(&xconn, b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let net_wm_state_max_vert = intern_atom(&xconn, b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let net_wm_state_fullscreen = intern_atom(&xconn, b"_NET_WM_STATE_FULLSCREEN");
+
+        fn find_surface_for_win(
+            state: &WprsState,
+            win: u32,
+        ) -> Option<&crate::xwayland_xdg_shell::XWaylandSurface> {
+            state
+                .surfaces
+                .values()
+                .find(|s| s.x11_surface.as_ref().is_some_and(|x| x.window_id() == win))
+        }
+
+        // 1a. SSD mode: initial host `configure(0, 0)` arriving before first
+        //     buffer commit must preserve `520x288` X11 geometry (not `512x256`).
+        let win_ssd = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win_ssd,
+                root,
+                40,
+                40,
+                520,
+                288,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        xconn.map_window(win_ssd).unwrap();
+        xconn.flush().unwrap();
+
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevels.len() == 1
+                    && find_surface_for_win(&h.state, win_ssd).is_some_and(
+                        |s| matches!(&s.role, Some(Role::XdgToplevel(tl)) if tl.configured),
+                    )
+            }),
+            "SSD toplevel was not configured"
+        );
+        {
+            let surf = find_surface_for_win(&h.state, win_ssd).unwrap();
+            assert!(
+                surf.buffer.is_none(),
+                "expected initial SSD configure(0, 0) to run before first buffer commit"
+            );
+            assert_eq!(
+                surf.x11_surface.as_ref().unwrap().geometry().size,
+                (520, 288).into()
+            );
+        }
+        paint_x11_window(&xconn, win_ssd, 520, 288);
+        let ssd_id = h.outer_host.toplevels[0].wl_surface().id();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.surfaces.contains_key(&ssd_id)
+            }),
+            "SSD toplevel did not commit first buffer"
+        );
+        assert_eq!(
+            (
+                h.outer_host.surfaces[&ssd_id].width,
+                h.outer_host.surfaces[&ssd_id].height,
+            ),
+            (520, 288)
+        );
+        assert_eq!(
+            h.outer_host.toplevel_geometries.get(&ssd_id).copied(),
+            Some(Rectangle::new((0, 0).into(), (520, 288).into()))
+        );
+
+        // 1b. CSD mode: initial host `configure(0, 0)` arriving before first
+        //     buffer commit must size both `AdwaitaFrame` and `window_geometry`
+        //     for `520x288` (outer `520x323`), not `512x256` (`512x291`).
+        h.outer_host.next_decoration_mode = ServerDecoMode::ClientSide;
+        let win_csd = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win_csd,
+                root,
+                80,
+                80,
+                520,
+                288,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        xconn.map_window(win_csd).unwrap();
+        xconn.flush().unwrap();
+
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevels.len() == 2
+                    && find_surface_for_win(&h.state, win_csd).is_some_and(
+                        |s| matches!(&s.role, Some(Role::XdgToplevel(tl)) if tl.configured),
+                    )
+            }),
+            "CSD toplevel was not configured"
+        );
+        {
+            let surf = find_surface_for_win(&h.state, win_csd).unwrap();
+            assert!(
+                surf.buffer.is_none(),
+                "expected initial CSD configure(0, 0) to run before first buffer commit"
+            );
+            assert_eq!(
+                surf.x11_surface.as_ref().unwrap().geometry().size,
+                (520, 288).into()
+            );
+            let Some(Role::XdgToplevel(tl)) = &surf.role else {
+                panic!("expected Role::XdgToplevel");
+            };
+            assert_eq!(
+                tl.frame_size,
+                Some((NonZeroU32::new(520).unwrap(), NonZeroU32::new(288).unwrap()))
+            );
+        }
+        paint_x11_window(&xconn, win_csd, 520, 288);
+        let csd_id = h.outer_host.toplevels[1].wl_surface().id();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.surfaces.contains_key(&csd_id)
+                    && h.outer_host.child_snapshots(&csd_id).len() == 5
+                    && h.outer_host.header_snapshot(&csd_id).is_some()
+            }),
+            "CSD toplevel did not commit main buffer + 5 frame subsurfaces"
+        );
+        assert_eq!(
+            (
+                h.outer_host.surfaces[&csd_id].width,
+                h.outer_host.surfaces[&csd_id].height,
+            ),
+            (520, 288)
+        );
+        assert_eq!(
+            h.outer_host.toplevel_geometries.get(&csd_id).copied(),
+            Some(Rectangle::new((0, -35).into(), (520, 288 + 35).into()))
+        );
+        let header = h.outer_host.header_snapshot(&csd_id).unwrap();
+        assert_eq!(
+            header.width + 2 * header.location.0,
+            520,
+            "AdwaitaFrame headerbar inner span must match 520px X11 geometry"
+        );
+
+        // 2a. Pre-association `_NET_WM_STATE` maximize ClientMessage before map
+        //     must be recorded on the `X11Surface` and forwarded via
+        //     `xdg_toplevel.set_maximized` on initial commit.
+        h.outer_host.next_decoration_mode = ServerDecoMode::ServerSide;
+        let win_max = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win_max,
+                root,
+                60,
+                60,
+                400,
+                300,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        send_net_wm_state_client_message(
+            &xconn,
+            root,
+            win_max,
+            net_wm_state,
+            1, // _NET_WM_STATE_ADD
+            net_wm_state_max_vert,
+            net_wm_state_max_horz,
+        );
+        assert!(
+            h.wait_until(Duration::from_secs(5), |_| {
+                let atoms = net_wm_state_atoms(&xconn, win_max, net_wm_state);
+                atoms.contains(&net_wm_state_max_vert) && atoms.contains(&net_wm_state_max_horz)
+            }),
+            "pre-association maximize ClientMessage was not recorded in _NET_WM_STATE"
+        );
+        assert!(
+            find_surface_for_win(&h.state, win_max).is_none(),
+            "unmapped window must not be associated with a wl_surface yet"
+        );
+        xconn.map_window(win_max).unwrap();
+        xconn.flush().unwrap();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevels.len() == 3
+                    && find_surface_for_win(&h.state, win_max).is_some_and(
+                        |s| matches!(&s.role, Some(Role::XdgToplevel(tl)) if tl.configured),
+                    )
+            }),
+            "pre-maximized toplevel was not configured"
+        );
+        assert_eq!(
+            h.outer_host.maximize_requests, 1,
+            "pre-association maximize must emit xdg_toplevel.set_maximized on initial commit"
+        );
+        assert!(
+            find_surface_for_win(&h.state, win_max)
+                .unwrap()
+                .x11_surface
+                .as_ref()
+                .unwrap()
+                .is_maximized()
+        );
+
+        // 2b. Pre-association maximize followed by unmaximize before map must
+        //     clear the pending state so `set_maximized` is NOT sent.
+        let win_unmax = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win_unmax,
+                root,
+                60,
+                60,
+                400,
+                300,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        send_net_wm_state_client_message(
+            &xconn,
+            root,
+            win_unmax,
+            net_wm_state,
+            1, // _NET_WM_STATE_ADD
+            net_wm_state_max_vert,
+            net_wm_state_max_horz,
+        );
+        assert!(
+            h.wait_until(Duration::from_secs(5), |_| {
+                let atoms = net_wm_state_atoms(&xconn, win_unmax, net_wm_state);
+                atoms.contains(&net_wm_state_max_vert) && atoms.contains(&net_wm_state_max_horz)
+            }),
+            "pre-association maximize was not recorded before unmaximize"
+        );
+        send_net_wm_state_client_message(
+            &xconn,
+            root,
+            win_unmax,
+            net_wm_state,
+            0, // _NET_WM_STATE_REMOVE
+            net_wm_state_max_vert,
+            net_wm_state_max_horz,
+        );
+        assert!(
+            h.wait_until(Duration::from_secs(5), |_| {
+                let atoms = net_wm_state_atoms(&xconn, win_unmax, net_wm_state);
+                !atoms.contains(&net_wm_state_max_vert) && !atoms.contains(&net_wm_state_max_horz)
+            }),
+            "pre-association unmaximize did not clear _NET_WM_STATE"
+        );
+        xconn.map_window(win_unmax).unwrap();
+        xconn.flush().unwrap();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevels.len() == 4
+                    && find_surface_for_win(&h.state, win_unmax).is_some_and(
+                        |s| matches!(&s.role, Some(Role::XdgToplevel(tl)) if tl.configured),
+                    )
+            }),
+            "unmaximized toplevel was not configured"
+        );
+        assert_eq!(
+            h.outer_host.maximize_requests, 1,
+            "pre-association unmaximize must suppress xdg_toplevel.set_maximized"
+        );
+        assert!(
+            !find_surface_for_win(&h.state, win_unmax)
+                .unwrap()
+                .x11_surface
+                .as_ref()
+                .unwrap()
+                .is_maximized()
+        );
+
+        // 2c. Pre-association `_NET_WM_STATE_FULLSCREEN` ClientMessage before
+        //     map must emit `xdg_toplevel.set_fullscreen` on initial commit.
+        let win_fs = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win_fs,
+                root,
+                60,
+                60,
+                400,
+                300,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        send_net_wm_state_client_message(
+            &xconn,
+            root,
+            win_fs,
+            net_wm_state,
+            1, // _NET_WM_STATE_ADD
+            net_wm_state_fullscreen,
+            0,
+        );
+        assert!(
+            h.wait_until(Duration::from_secs(5), |_| {
+                net_wm_state_atoms(&xconn, win_fs, net_wm_state).contains(&net_wm_state_fullscreen)
+            }),
+            "pre-association fullscreen ClientMessage was not recorded in _NET_WM_STATE"
+        );
+        xconn.map_window(win_fs).unwrap();
+        xconn.flush().unwrap();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevels.len() == 5
+                    && find_surface_for_win(&h.state, win_fs).is_some_and(
+                        |s| matches!(&s.role, Some(Role::XdgToplevel(tl)) if tl.configured),
+                    )
+            }),
+            "pre-fullscreen toplevel was not configured"
+        );
+        assert_eq!(
+            h.outer_host.fullscreen_requests, 1,
+            "pre-association fullscreen must emit xdg_toplevel.set_fullscreen on initial commit"
+        );
+        assert!(
+            find_surface_for_win(&h.state, win_fs)
+                .unwrap()
+                .x11_surface
+                .as_ref()
+                .unwrap()
+                .is_fullscreen()
+        );
+
+        // 2d. Pre-association fullscreen followed by unfullscreen before map
+        //     must clear the pending state so `set_fullscreen` is NOT sent.
+        let win_unfs = xconn.generate_id().unwrap();
+        xconn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win_unfs,
+                root,
+                60,
+                60,
+                400,
+                300,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        send_net_wm_state_client_message(
+            &xconn,
+            root,
+            win_unfs,
+            net_wm_state,
+            1, // _NET_WM_STATE_ADD
+            net_wm_state_fullscreen,
+            0,
+        );
+        assert!(
+            h.wait_until(Duration::from_secs(5), |_| {
+                net_wm_state_atoms(&xconn, win_unfs, net_wm_state)
+                    .contains(&net_wm_state_fullscreen)
+            }),
+            "pre-association fullscreen was not recorded before unfullscreen"
+        );
+        send_net_wm_state_client_message(
+            &xconn,
+            root,
+            win_unfs,
+            net_wm_state,
+            0, // _NET_WM_STATE_REMOVE
+            net_wm_state_fullscreen,
+            0,
+        );
+        assert!(
+            h.wait_until(Duration::from_secs(5), |_| {
+                !net_wm_state_atoms(&xconn, win_unfs, net_wm_state)
+                    .contains(&net_wm_state_fullscreen)
+            }),
+            "pre-association unfullscreen did not clear _NET_WM_STATE"
+        );
+        xconn.map_window(win_unfs).unwrap();
+        xconn.flush().unwrap();
+        assert!(
+            h.wait_until(Duration::from_secs(5), |h| {
+                h.outer_host.toplevels.len() == 6
+                    && find_surface_for_win(&h.state, win_unfs).is_some_and(
+                        |s| matches!(&s.role, Some(Role::XdgToplevel(tl)) if tl.configured),
+                    )
+            }),
+            "unfullscreened toplevel was not configured"
+        );
+        assert_eq!(
+            h.outer_host.fullscreen_requests, 1,
+            "pre-association unfullscreen must suppress xdg_toplevel.set_fullscreen"
+        );
+        assert!(
+            !find_surface_for_win(&h.state, win_unfs)
+                .unwrap()
+                .x11_surface
+                .as_ref()
+                .unwrap()
+                .is_fullscreen()
+        );
     }
 }

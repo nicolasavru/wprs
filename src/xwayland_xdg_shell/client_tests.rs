@@ -436,6 +436,121 @@ fn test_active_selection_source_guard() {
 }
 
 #[test]
+fn test_resolve_toplevel_inner_size() {
+    let nz = |v: u32| NonZeroU32::new(v).unwrap();
+    let identity = |w: NonZeroU32, h: NonZeroU32| (Some(w), Some(h));
+    let adwaita_borders =
+        |w: NonZeroU32, h: NonZeroU32| (Some(w), NonZeroU32::new(h.get().saturating_sub(35)));
+    let symmetric_borders = |w: NonZeroU32, h: NonZeroU32| {
+        (
+            NonZeroU32::new(w.get().saturating_sub(16)),
+            NonZeroU32::new(h.get().saturating_sub(35)),
+        )
+    };
+
+    // 1. Full `(Some, Some)` configure takes priority over buffer and X11 geometry.
+    assert_eq!(
+        resolve_toplevel_inner_size(
+            (Some(nz(640)), Some(nz(480))),
+            Some((320, 200)),
+            (520, 288),
+            identity,
+        ),
+        (nz(640), nz(480))
+    );
+    assert_eq!(
+        resolve_toplevel_inner_size(
+            (Some(nz(640)), Some(nz(480))),
+            Some((320, 200)),
+            (520, 288),
+            adwaita_borders,
+        ),
+        (nz(640), nz(445))
+    );
+
+    // Border subtraction yielding `<= 0` clamps each axis to `1`.
+    assert_eq!(
+        resolve_toplevel_inner_size(
+            (Some(nz(300)), Some(nz(35))),
+            Some((320, 200)),
+            (520, 288),
+            adwaita_borders,
+        ),
+        (nz(300), nz(1))
+    );
+    assert_eq!(
+        resolve_toplevel_inner_size(
+            (Some(nz(10)), Some(nz(20))),
+            Some((320, 200)),
+            (520, 288),
+            symmetric_borders,
+        ),
+        (nz(1), nz(1))
+    );
+
+    // 2. Partial single-axis configures subtract borders only from the
+    //    configured axis and take the unconfigured axis from fallback inner size.
+    assert_eq!(
+        resolve_toplevel_inner_size(
+            (Some(nz(800)), None),
+            Some((320, 200)),
+            (520, 288),
+            symmetric_borders,
+        ),
+        (nz(784), nz(200))
+    );
+    assert_eq!(
+        resolve_toplevel_inner_size((None, Some(nz(400))), None, (520, 288), adwaita_borders),
+        (nz(520), nz(365))
+    );
+    assert_eq!(
+        resolve_toplevel_inner_size((Some(nz(800)), None), None, (0, 0), identity),
+        (nz(800), DEFAULT_WINDOW_SIZE.1)
+    );
+    assert_eq!(
+        resolve_toplevel_inner_size((None, Some(nz(20))), None, (520, 288), adwaita_borders),
+        (nz(520), nz(1))
+    );
+
+    // 3. `(None, None)` uses positive `buffer_metadata` ahead of X11 geometry
+    //    without subtracting frame borders.
+    assert_eq!(
+        resolve_toplevel_inner_size((None, None), Some((320, 200)), (520, 288), |_, _| {
+            panic!("subtract_borders must not be called for (None, None) configure")
+        }),
+        (nz(320), nz(200))
+    );
+
+    // 4. `(None, None)` with missing or non-positive `buffer_metadata` falls
+    //    back to positive `x11_surface.geometry().size`.
+    for invalid_buffer in [
+        None,
+        Some((0, 200)),
+        Some((320, 0)),
+        Some((-10, 200)),
+        Some((320, -1)),
+    ] {
+        assert_eq!(
+            resolve_toplevel_inner_size((None, None), invalid_buffer, (520, 288), adwaita_borders),
+            (nz(520), nz(288))
+        );
+    }
+
+    // 5. `(None, None)` with no valid buffer and non-positive X11 geometry
+    //    falls all the way through to `DEFAULT_WINDOW_SIZE` (`512x256`).
+    for invalid_x11 in [(0, 0), (0, 288), (520, 0), (-5, 288), (520, -1)] {
+        assert_eq!(
+            resolve_toplevel_inner_size((None, None), None, invalid_x11, adwaita_borders),
+            DEFAULT_WINDOW_SIZE
+        );
+        assert_eq!(
+            resolve_toplevel_inner_size((None, None), None, invalid_x11, identity),
+            DEFAULT_WINDOW_SIZE
+        );
+    }
+}
+
+#[test]
 #[cfg_attr(miri, ignore)]
 fn test_xdg_decoration_move_resize_and_selection_wire() {
     use std::os::fd::OwnedFd;

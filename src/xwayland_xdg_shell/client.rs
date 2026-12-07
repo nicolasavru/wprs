@@ -164,7 +164,71 @@ use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
 use crate::xwayland_xdg_shell::shape::apply_bounding_shape_mask;
 use crate::xwayland_xdg_shell::xsurface_from_client_surface;
 
-const DEFAULT_WINDOW_SIZE: (i32, i32) = (512, 256);
+const DEFAULT_WINDOW_SIZE: (NonZeroU32, NonZeroU32) = (
+    NonZeroU32::new(512).expect("default window width must be non-zero"),
+    NonZeroU32::new(256).expect("default window height must be non-zero"),
+);
+
+fn positive_size(width: i32, height: i32) -> Option<(NonZeroU32, NonZeroU32)> {
+    Some((
+        NonZeroU32::new(u32::try_from(width).ok()?)?,
+        NonZeroU32::new(u32::try_from(height).ok()?)?,
+    ))
+}
+
+/// Resolves the inner (client-content) size for an X11 toplevel configure.
+///
+/// Priority order:
+/// 1. Host `configure.new_size` (subtracting CSD frame borders when decorated,
+///    handling both full and single-axis configures, clamping to `>= 1`).
+/// 2. Committed `buffer_metadata` dimensions when positive.
+/// 3. `x11_surface.geometry().size` when positive (avoids squashing newly
+///    mapped X11 windows to [`DEFAULT_WINDOW_SIZE`] when the initial host
+///    `configure(0, 0)` arrives before the first Xwayland buffer commit).
+/// 4. [`DEFAULT_WINDOW_SIZE`] (`512x256`), logging a warning only when falling
+///    all the way through to the default.
+pub(crate) fn resolve_toplevel_inner_size(
+    configure_size: (Option<NonZeroU32>, Option<NonZeroU32>),
+    buffer_size: Option<(i32, i32)>,
+    x11_geometry_size: (i32, i32),
+    subtract_borders: impl FnOnce(NonZeroU32, NonZeroU32) -> (Option<NonZeroU32>, Option<NonZeroU32>),
+) -> (NonZeroU32, NonZeroU32) {
+    let fallback_inner_size = || {
+        buffer_size
+            .and_then(|(w, h)| positive_size(w, h))
+            .or_else(|| positive_size(x11_geometry_size.0, x11_geometry_size.1))
+            .unwrap_or_else(|| {
+                warn!(
+                    ?buffer_size,
+                    ?x11_geometry_size,
+                    "Unable to determine window size from configure, buffer_metadata, or X11 geometry; using default size: {:?}",
+                    DEFAULT_WINDOW_SIZE
+                );
+                DEFAULT_WINDOW_SIZE
+            })
+    };
+
+    match configure_size {
+        (Some(w), Some(h)) => {
+            let (inner_w, inner_h) = subtract_borders(w, h);
+            (
+                inner_w.unwrap_or(NonZeroU32::MIN),
+                inner_h.unwrap_or(NonZeroU32::MIN),
+            )
+        },
+        (Some(w), None) => {
+            let (_, fallback_h) = fallback_inner_size();
+            let (inner_w, _) = subtract_borders(w, fallback_h);
+            (inner_w.unwrap_or(NonZeroU32::MIN), fallback_h)
+        },
+        (None, Some(h)) => {
+            let (fallback_w, _) = fallback_inner_size();
+            let (_, inner_h) = subtract_borders(fallback_w, h);
+            (fallback_w, inner_h.unwrap_or(NonZeroU32::MIN))
+        },
+        (None, None) => fallback_inner_size(),
+    }
+}
 
 pub(crate) const POPUP_CONSTRAINT_ADJUSTMENT: ConstraintAdjustment = ConstraintAdjustment::SlideX
     .union(ConstraintAdjustment::SlideY)
@@ -1865,10 +1929,6 @@ impl XWaylandXdgToplevel {
         client_state: &XwaylandClientState,
         x11_location: impl FnOnce(i32, i32) -> Point<i32>,
     ) -> Result<(i32, i32)> {
-        let default_window_size = (
-            NonZeroU32::new(DEFAULT_WINDOW_SIZE.0 as u32),
-            NonZeroU32::new(DEFAULT_WINDOW_SIZE.1 as u32),
-        );
         let motif_policy = MotifDecorationPolicy::for_x11_surface(x11_surface);
         let was_hidden = self
             .window_frame
@@ -1910,30 +1970,13 @@ impl XWaylandXdgToplevel {
 
         // configure.new_size has outer_dimensions, we want width and height to
         // be inner dimensions.
-        let (width, height) = match (configure, buffer_metadata) {
-            (
-                Some(WindowConfigure {
-                    new_size: (Some(width), Some(height)),
-                    ..
-                }),
-                _,
-            ) => window_frame.subtract_borders(*width, *height),
-            (_, Some(buffer_metadata)) => (
-                NonZeroU32::new(buffer_metadata.width as u32),
-                NonZeroU32::new(buffer_metadata.height as u32),
-            ),
-            _ => {
-                warn!(
-                    "Unable to get size from either configure or buffer_metadata, using default size: {:?}",
-                    default_window_size
-                );
-                default_window_size
-            },
-        };
-
-        // Clamp the size to at least one pixel.
-        let width = width.unwrap_or(NonZeroU32::new(1).unwrap());
-        let height = height.unwrap_or(NonZeroU32::new(1).unwrap());
+        let x11_size = x11_surface.geometry().size;
+        let (width, height) = resolve_toplevel_inner_size(
+            configure.map_or((None, None), |c| c.new_size),
+            buffer_metadata.map(|b| (b.width, b.height)),
+            (x11_size.w, x11_size.h),
+            |w, h| window_frame.subtract_borders(w, h),
+        );
 
         let size_changed = self.frame_size != Some((width, height));
         let resize_in_flight = committed_size != Some((width.get() as i32, height.get() as i32));
@@ -1988,30 +2031,21 @@ impl XWaylandXdgToplevel {
         buffer_metadata: Option<&BufferMetadata>,
         x11_location: impl FnOnce(i32, i32) -> Point<i32>,
     ) -> Result<(i32, i32)> {
-        let default_window_size = DEFAULT_WINDOW_SIZE;
         if let Some(window_frame) = self.window_frame.as_mut() {
             window_frame.set_hidden(true);
         }
         self.frame_size = None;
         self.frame_offset = (0, 0).into();
 
-        let (width, height) = match (configure, buffer_metadata) {
-            (
-                Some(WindowConfigure {
-                    new_size: (Some(width), Some(height)),
-                    ..
-                }),
-                _,
-            ) => (width.get() as i32, height.get() as i32),
-            (_, Some(buffer_metadata)) => (buffer_metadata.width, buffer_metadata.height),
-            _ => {
-                warn!(
-                    "Unable to get size from either configure or buffer_metadata, using default size: {:?}",
-                    default_window_size
-                );
-                default_window_size
-            },
-        };
+        let x11_size = x11_surface.geometry().size;
+        let (width, height) = resolve_toplevel_inner_size(
+            configure.map_or((None, None), |c| c.new_size),
+            buffer_metadata.map(|b| (b.width, b.height)),
+            (x11_size.w, x11_size.h),
+            |w, h| (Some(w), Some(h)),
+        );
+        let width = width.get() as i32;
+        let height = height.get() as i32;
 
         let loc = x11_location(width, height);
         x11_surface
