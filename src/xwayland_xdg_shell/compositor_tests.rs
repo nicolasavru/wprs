@@ -735,3 +735,135 @@ fn test_select_x11_parent_id_priority_and_edge_cases() {
         Some(3)
     );
 }
+
+#[cfg(not(miri))]
+#[test]
+fn test_xwayland_compositor_initial_keyboard_repeat_info_wire() {
+    use calloop::EventLoop;
+    use smithay_client_toolkit::reexports::client::protocol::wl_keyboard;
+    use smithay_client_toolkit::reexports::client::protocol::wl_seat;
+
+    #[derive(Default)]
+    struct RepeatInfoClient {
+        seat: Option<wl_seat::WlSeat>,
+        keyboard: Option<wl_keyboard::WlKeyboard>,
+        repeat_infos: Vec<(i32, i32)>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for RepeatInfoClient {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+                && interface == "wl_seat"
+            {
+                state.seat =
+                    Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(9), qh, ()));
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, Arc<AtomicBool>> for RepeatInfoClient {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            done: &Arc<AtomicBool>,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                done.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Dispatch<wl_seat::WlSeat, ()> for RepeatInfoClient {
+        fn event(
+            state: &mut Self,
+            seat: &wl_seat::WlSeat,
+            event: wl_seat::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(caps),
+            } = event
+                && caps.contains(wl_seat::Capability::Keyboard)
+                && state.keyboard.is_none()
+            {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+
+    impl Dispatch<wl_keyboard::WlKeyboard, ()> for RepeatInfoClient {
+        fn event(
+            state: &mut Self,
+            _proxy: &wl_keyboard::WlKeyboard,
+            event: wl_keyboard::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let wl_keyboard::Event::RepeatInfo { rate, delay } = event {
+                state.repeat_infos.push((rate, delay));
+            }
+        }
+    }
+
+    let do_roundtrip = |display: &mut Display<WprsState>,
+                        state: &mut WprsState,
+                        conn: &Connection,
+                        queue: &mut EventQueue<RepeatInfoClient>,
+                        client: &mut RepeatInfoClient| {
+        let done = Arc::new(AtomicBool::new(false));
+        let _cb = conn.display().sync(&queue.handle(), Arc::clone(&done));
+        conn.flush().unwrap();
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+        while !done.load(Ordering::Acquire) {
+            queue.blocking_dispatch(client).unwrap();
+        }
+    };
+
+    let mut display: Display<WprsState> = Display::new().unwrap();
+    let event_loop: EventLoop<'static, WprsState> = EventLoop::try_new().unwrap();
+    let mut state = WprsState::new_detached_for_test(
+        display.handle(),
+        event_loop.handle(),
+        DecorationBehavior::Auto,
+    )
+    .unwrap();
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(server_sock, Arc::new(TestXWaylandClientData::default()))
+        .unwrap();
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue: EventQueue<RepeatInfoClient> = conn.new_event_queue();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut client = RepeatInfoClient::default();
+
+    // Roundtrip 1 binds `wl_seat`; roundtrip 2 receives keyboard capability and
+    // calls `get_keyboard`; roundtrip 3 delivers initial `repeat_info`.
+    do_roundtrip(&mut display, &mut state, &conn, &mut queue, &mut client);
+    do_roundtrip(&mut display, &mut state, &conn, &mut queue, &mut client);
+    assert!(client.keyboard.is_some());
+    do_roundtrip(&mut display, &mut state, &conn, &mut queue, &mut client);
+
+    assert_eq!(client.repeat_infos, vec![(25, 600)]);
+}

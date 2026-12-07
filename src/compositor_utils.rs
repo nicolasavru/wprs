@@ -756,6 +756,14 @@ pub fn build_axis_frame(
     axis_frame
 }
 
+/// Default initial keyboard repeat delay in milliseconds (matching X11/Wayland
+/// defaults) before a host compositor advertises `wl_keyboard.repeat_info`.
+pub const DEFAULT_KEYBOARD_REPEAT_DELAY_MS: i32 = 600;
+
+/// Default keyboard repeat rate in keys per second (matching X11/Wayland
+/// defaults) before a host compositor advertises `wl_keyboard.repeat_info`.
+pub const DEFAULT_KEYBOARD_REPEAT_RATE_HZ: i32 = 25;
+
 /// Evdev keycodes for standard modifier keys (see `linux/input-event-codes.h`).
 const MODIFIER_KEYCODES: [u32; 8] = [
     /* KEY_LEFTCTRL */ 29, /* KEY_RIGHTCTRL */ 97, /* KEY_LEFTALT */ 56,

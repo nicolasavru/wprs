@@ -795,6 +795,16 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     surf_b.commit();
     roundtrip_app(&mut display, &mut state, &conn, &mut queue, &mut app);
 
+    // Newly bound clients receive the default (25 Hz, 600 ms) repeat info
+    // before any host `RepeatInfo` event arrives.
+    assert_eq!(
+        app.kbd_events,
+        vec![KbdWireEvent::RepeatInfo {
+            rate: 25,
+            delay: 600,
+        }]
+    );
+
     let wid_a = server_surface_id(&state, &surf_a);
     let wid_b = server_surface_id(&state, &surf_b);
     let pid_a = surf_a.id().protocol_id();

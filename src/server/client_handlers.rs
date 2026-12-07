@@ -1923,8 +1923,9 @@ impl WprsServerState {
                 self.send_key_input(keycode, SmithayKeyState::Released, serial)?;
             },
             KeyState::Repeated => {
-                // Map repeated to released + pressed since Smithay keystates
-                // do not support repetition.
+                // TODO: Forward `wl_keyboard::KeyState::Repeated` directly once
+                // upstream Smithay supports `wl_seat` v10; until then,
+                // synthesize `Released` + `Pressed`.
                 if self.session_ref().pressed_keys.contains(&keycode) {
                     self.send_key_input(keycode, SmithayKeyState::Released, serial)?;
                 }

@@ -19394,3 +19394,135 @@ fn e2e_csd_underlay_shadow_dialog_popup_configure_and_clean_teardown() {
         "No zombie host wl_surface may be created during teardown.",
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_keyboard_repeat_info_and_v10_compositor_repeat() {
+    const KEY_A: u32 = 30;
+
+    // 1. Fresh app binding `wl_keyboard` before any host `RepeatInfo` arrives
+    //    must receive the default `(rate=25, delay=600)` repeat info.
+    let mut h = E2eHarness::without_client("keyboard-repeat-forwarding");
+    assert_eq!(
+        h.app.state.keyboard_events,
+        vec![AppKeyboardEvent::RepeatInfo {
+            rate: 25,
+            delay: 600,
+        }],
+        "Fresh app should receive default (25 Hz, 600 ms) repeat_info before host connects.",
+    );
+
+    // 2. Attach `wprsc` on `MockHost`, map a toplevel, and focus keyboard.
+    h.reconnect_client_on_host(ClientOptions::default(), MockHost::new());
+    let pixels = make_pattern_frame(160, 120, 41);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Repeat Info Window",
+        "org.wprs.e2e.keyboard_repeat",
+        None,
+        160,
+        120,
+        &pixels,
+    );
+    let app_surface_id = toplevel.surface.id();
+    let host_surface = h.host.toplevel_surface(0);
+
+    h.host.keyboard_focus(Some(&host_surface));
+    h.pump_until(DEFAULT_TIMEOUT, "keyboard enter on remote app", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+            )
+        })
+    });
+    h.roundtrip_app();
+    h.app.state.keyboard_events.clear();
+
+    // 3. Host compositor advertising `wl_seat` v10 compositor-driven repeat
+    //    (`repeat_info(0, 600)` -> `RepeatInfo::Disable`) disables client-side
+    //    repeat on the remote app (`repeat_info(0, 0)`) and forwards
+    //    `Pressed` -> `Repeated` -> `Released` cleanly.
+    h.host.keyboard_set_repeat_info(0, 600);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives disabled repeat_info(0, 0)",
+        |h| {
+            h.app
+                .state
+                .keyboard_events
+                .contains(&AppKeyboardEvent::RepeatInfo { rate: 0, delay: 0 })
+        },
+    );
+    h.app.state.keyboard_events.clear();
+
+    h.host.keyboard_key(KEY_A, true);
+    h.host.keyboard_repeat_key(&host_surface, KEY_A);
+    h.host.keyboard_repeat_key(&host_surface, KEY_A);
+    h.host.keyboard_key(KEY_A, false);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives press, two synthesized repeats, and release",
+        |h| {
+            h.app
+                .state
+                .keyboard_events
+                .iter()
+                .filter(|ev| matches!(ev, AppKeyboardEvent::Key { .. }))
+                .count()
+                == 6
+        },
+    );
+    h.roundtrip_app();
+    let key_events: Vec<(u32, bool)> = h
+        .app
+        .state
+        .keyboard_events
+        .iter()
+        .filter_map(|ev| match ev {
+            AppKeyboardEvent::Key { key, pressed, .. } => Some((*key, *pressed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        key_events,
+        vec![
+            (KEY_A, true),
+            (KEY_A, false),
+            (KEY_A, true),
+            (KEY_A, false),
+            (KEY_A, true),
+            (KEY_A, false),
+        ],
+    );
+    h.app.state.keyboard_events.clear();
+
+    // 4. Host compositor advertising client-side repeat (`repeat_info(33, 500)`)
+    //    forwards `(33, 500)` directly to the remote app.
+    h.host.keyboard_set_repeat_info(33, 500);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives client-side repeat_info(33, 500)",
+        |h| {
+            h.app
+                .state
+                .keyboard_events
+                .contains(&AppKeyboardEvent::RepeatInfo {
+                    rate: 33,
+                    delay: 500,
+                })
+        },
+    );
+    h.roundtrip_app();
+    let repeat_events: Vec<(i32, i32)> = h
+        .app
+        .state
+        .keyboard_events
+        .iter()
+        .filter_map(|ev| match ev {
+            AppKeyboardEvent::RepeatInfo { rate, delay } => Some((*rate, *delay)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(repeat_events, vec![(33, 500)]);
+}

@@ -784,8 +784,9 @@ impl WprsState {
                 );
             },
             KeyState::Repeated => {
-                // Map repeated to released + pressed since Smithay keystates
-                // don't support repetition.
+                // TODO: Forward `wl_keyboard::KeyState::Repeated` directly once
+                // upstream Smithay supports `wl_seat` v10; until then,
+                // synthesize `Released` + `Pressed`.
                 if self.compositor_state.pressed_keys.contains(&keycode) {
                     keyboard.input::<(), _>(
                         self,

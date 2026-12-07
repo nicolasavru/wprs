@@ -447,6 +447,10 @@ pub enum AppKeyboardEvent {
         locked: u32,
         group: u32,
     },
+    RepeatInfo {
+        rate: i32,
+        delay: i32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2552,6 +2556,11 @@ impl Dispatch<WlKeyboard, ()> for AppClientState {
                     locked: mods_locked,
                     group,
                 });
+            },
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state
+                    .keyboard_events
+                    .push(AppKeyboardEvent::RepeatInfo { rate, delay });
             },
             _ => {},
         }
