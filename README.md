@@ -125,6 +125,12 @@ Explicit SSH overrides (such as `user@localhost`, `ssh://...`,
 `--additional-ssh-tunnel-args`, or `--additional-ssh-command-args`) still use
 SSH.
 
+By default, `wprs run` sets `GTK_USE_PORTAL=0` and appends `no-portals` to
+`GDK_DEBUG` so GTK3/GTK4 file dialogs open inside the `wprs` session rather than
+through a desktop portal daemon bound to another display. Pass
+`--disable-gtk-portals=false` to leave the host environment's portal settings
+unchanged (or override individual variables via `--additional-command-env-vars`).
+
 ## System Tuning
 
 Increasing linux's socket buffer limits as described in
