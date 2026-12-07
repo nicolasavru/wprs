@@ -1228,6 +1228,25 @@ _REMOTE_RUN_OUTER = (
     ' rc=$?; rm -f "$pidfile"; exit "$rc"'
 )
 _REMOTE_RUN_INNER = 'printf "%s\\n" "$$" > "$1"; shift; exec "$@"'
+# Append `no-portals` to the remote host's existing GDK_DEBUG (splitting on
+# GLib's g_parse_debug_string delimiters) before exec'ing `env ... <cmd>` so
+# explicit overrides in --additional-command-env-vars still take precedence.
+_REMOTE_RUN_INNER_NO_GTK_PORTALS = (
+    'printf "%s\\n" "$$" > "$1"; shift;'
+    ' case "${GDK_DEBUG:-}" in'
+    ' *[!,:\\;[:space:]]*)'
+    ' case ",$GDK_DEBUG," in'
+    ' *[,:\\;[:space:]]no-portals[,:\\;[:space:]]*) ;;'
+    ' *) while :; do case "$GDK_DEBUG" in'
+    ' *[,:\\;[:space:]]) GDK_DEBUG=${GDK_DEBUG%?} ;;'
+    ' *) break ;;'
+    ' esac; done;'
+    ' GDK_DEBUG="$GDK_DEBUG,no-portals"; export GDK_DEBUG ;;'
+    ' esac ;;'
+    ' *) GDK_DEBUG=no-portals; export GDK_DEBUG ;;'
+    ' esac;'
+    ' exec "$@"'
+)
 
 
 def _signal_remote_pid(
@@ -1254,6 +1273,24 @@ def _signal_remote_pid(
     pass
 
 
+_GDK_DEBUG_DELIM_RE = re.compile(r'[,:;\s]+')
+_GDK_DEBUG_TRAILING_DELIM_RE = re.compile(r'[,:;\s]+$')
+
+
+def _append_gdk_debug_flag(existing: str | None, flag: str) -> str:
+  """Appends `flag` to a GLib/GDK debug flag string if not already present."""
+  if not existing:
+    return flag
+
+  tokens = [tok for tok in _GDK_DEBUG_DELIM_RE.split(existing) if tok]
+  if not tokens:
+    return flag
+  elif flag in tokens:
+    return existing
+  else:
+    return f'{_GDK_DEBUG_TRAILING_DELIM_RE.sub("", existing)},{flag}'
+
+
 def _start_local_command(
     args: argparse.Namespace, caps: Capabilities | None
 ) -> int:
@@ -1266,6 +1303,14 @@ def _start_local_command(
       # Ensure session type is set to wayland for Qt apps.
       'XDG_SESSION_TYPE': 'wayland',
   })
+  if args.disable_gtk_portals:
+    # Disable GTK3/GTK4 desktop portals so file dialogs open inside the wprs
+    # session rather than via a portal daemon bound to another display.
+    env['GTK_USE_PORTAL'] = '0'
+    env['GDK_DEBUG'] = _append_gdk_debug_flag(
+        env.get('GDK_DEBUG'), 'no-portals'
+    )
+
   if args.xwayland and caps and caps.xwayland:
     env['DISPLAY'] = args.wprsd_xwayland_display
   else:
@@ -1330,6 +1375,14 @@ def start_remote_command(
   }
   env.update(get_env_vars_to_forward())
 
+  if args.disable_gtk_portals:
+    # Disable GTK3/GTK4 desktop portals so file dialogs open inside the wprs
+    # session rather than via a portal daemon bound to another display.
+    env['GTK_USE_PORTAL'] = '0'
+    inner_script = _REMOTE_RUN_INNER_NO_GTK_PORTALS
+  else:
+    inner_script = _REMOTE_RUN_INNER
+
   if args.xwayland:
     if caps and caps.xwayland:
       env['DISPLAY'] = args.wprsd_xwayland_display
@@ -1344,7 +1397,7 @@ def start_remote_command(
 
   pidfile = f'{remote_dir}/wprs-cmd-{secrets.token_hex(8)}.pid'
   remote_argv = (
-      ['sh', '-c', _REMOTE_RUN_OUTER, '_', pidfile, _REMOTE_RUN_INNER]
+      ['sh', '-c', _REMOTE_RUN_OUTER, '_', pidfile, inner_script]
       + _build_remote_env_argv(
           args, [args.remote_command] + list(args.argument), env
       )
@@ -1766,6 +1819,18 @@ def build_parser() -> argparse.ArgumentParser:
       type=boolean,
       choices=[True, False],
       default=False,
+  )
+  parser.add_argument(
+      '--disable-gtk-portals',
+      type=boolean,
+      choices=[True, False],
+      default=True,
+      help=(
+          'Sets GTK_USE_PORTAL=0 and appends no-portals to GDK_DEBUG when'
+          ' launching applications via `wprs run`, so GTK3/GTK4 native dialogs'
+          ' open inside the wprs session rather than via a desktop portal bound'
+          ' to another display.'
+      ),
   )
   parser.add_argument(
       '--wprsd-wayland-display',

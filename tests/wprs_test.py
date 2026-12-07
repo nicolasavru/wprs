@@ -1,6 +1,7 @@
 """Unit tests for the wprs launcher script."""
 
 import argparse
+from collections.abc import Sequence
 import contextlib
 import getpass
 import hashlib
@@ -3357,6 +3358,375 @@ class LocalDirectConnectionTest(_WprsTestCase):
       self.assertEqual(stdout_buf.getvalue(), 'hello local log\n')
 
     self.assertEqual(mock_run.mock_calls, [])
+
+
+class GtkPortalsTest(_WprsTestCase):
+
+  def _run_local_env_probe(
+      self,
+      base_env: dict[str, str],
+      extra_cli_args: Sequence[str] = (),
+  ) -> tuple[str, str]:
+    env = {
+        'PATH': os.environ['PATH'],
+        'XDG_RUNTIME_DIR': self.runtime_dir,
+        'XCURSOR_SIZE': '24',
+        **base_env,
+    }
+    self.enter_context(mock.patch.dict(os.environ, env, clear=True))
+    out_file = os.path.join(self.runtime_dir, 'gtk_local_env.txt')
+    args = self.parse_args([
+        *extra_cli_args,
+        'localhost',
+        'run',
+        '--',
+        'sh',
+        '-c',
+        'printf "%s|%s" "${GTK_USE_PORTAL-UNSET}" "${GDK_DEBUG-UNSET}" > "$1"',
+        '_',
+        out_file,
+    ])
+    rc = wprs.start_remote_command(args, wprs.Capabilities(xwayland=False))
+    self.assertEqual(rc, 0)
+    with open(out_file, 'r', encoding='utf-8') as f:
+      portal, gdk_debug = f.read().split('|', 1)
+
+    return portal, gdk_debug
+
+  def _remote_shells(self) -> list[tuple[str, str, str | None]]:
+    shells: list[tuple[str, str, str | None]] = [('/bin/sh', '/bin/sh', None)]
+    for name in ('dash', 'bash'):
+      resolved = shutil.which(name)
+      if resolved is not None:
+        shim_dir = self.enter_context(tempfile.TemporaryDirectory())
+        os.symlink(resolved, os.path.join(shim_dir, 'sh'))
+        shells.append((name, resolved, shim_dir))
+
+    return shells
+
+  def test_cli_parses_disable_gtk_portals_option_forms(self) -> None:
+    parsed_default = self.parse_args(['myhost', 'run', 'gedit'])
+    self.assertTrue(parsed_default.disable_gtk_portals)
+
+    parsed_eq_false = self.parse_args([
+        '--disable-gtk-portals=false',
+        'myhost',
+        'run',
+        '--',
+        'gedit',
+        '--new-window',
+    ])
+    self.assertFalse(parsed_eq_false.disable_gtk_portals)
+    self.assertEqual(parsed_eq_false.subcommands, 'run')
+    self.assertEqual(parsed_eq_false.destination, 'myhost')
+    self.assertEqual(parsed_eq_false.remote_command, 'gedit')
+    self.assertEqual(parsed_eq_false.argument, ['--new-window'])
+
+    parsed_space_false = self.parse_args(
+        ['--disable-gtk-portals', 'false', 'myhost', 'run', 'gedit', 'file.txt']
+    )
+    self.assertFalse(parsed_space_false.disable_gtk_portals)
+    self.assertEqual(parsed_space_false.subcommands, 'run')
+    self.assertEqual(parsed_space_false.destination, 'myhost')
+    self.assertEqual(parsed_space_false.remote_command, 'gedit')
+    self.assertEqual(parsed_space_false.argument, ['file.txt'])
+
+    parsed_space_true = self.parse_args(
+        ['--disable-gtk-portals', 'true', 'localhost', 'run', 'gedit']
+    )
+    self.assertTrue(parsed_space_true.disable_gtk_portals)
+    self.assertEqual(parsed_space_true.destination, 'localhost')
+
+    self.enter_context(mock.patch.object(sys, 'stderr', io.StringIO()))
+    with self.assertRaises(SystemExit) as cm:
+      self.parse_args(['--disable-gtk-portals=maybe', 'myhost', 'run', 'gedit'])
+
+    self.assertEqual(cm.exception.code, 2)
+
+  def test_append_gdk_debug_flag(self) -> None:
+    cases: tuple[tuple[str | None, str], ...] = (
+        (None, 'no-portals'),
+        ('', 'no-portals'),
+        ('   ', 'no-portals'),
+        (',:; \t', 'no-portals'),
+        ('vulkan', 'vulkan,no-portals'),
+        ('gl-disable:vulkan', 'gl-disable:vulkan,no-portals'),
+        (
+            'gl-disable;vulkan opengl\tcairo',
+            'gl-disable;vulkan opengl\tcairo,no-portals',
+        ),
+        ('no-portals', 'no-portals'),
+        ('vulkan,no-portals', 'vulkan,no-portals'),
+        ('vulkan:no-portals', 'vulkan:no-portals'),
+        ('vulkan;no-portals,gl-disable', 'vulkan;no-portals,gl-disable'),
+        ('vulkan no-portals', 'vulkan no-portals'),
+        ('vulkan\tno-portals', 'vulkan\tno-portals'),
+        ('no-portals-foo', 'no-portals-foo,no-portals'),
+        ('foo-no-portals', 'foo-no-portals,no-portals'),
+        ('no-portals-foo,no-portals', 'no-portals-foo,no-portals'),
+        ('vulkan,', 'vulkan,no-portals'),
+        ('vulkan:', 'vulkan,no-portals'),
+        ('vulkan; ', 'vulkan,no-portals'),
+        ('vulkan,,:', 'vulkan,no-portals'),
+    )
+    for existing, expected in cases:
+      with self.subTest(existing=existing):
+        self.assertEqual(
+            wprs._append_gdk_debug_flag(existing, 'no-portals'), expected
+        )
+
+  def test_local_run_disables_gtk_portals_and_preserves_existing_gdk_debug(
+      self,
+  ) -> None:
+    self.assertEqual(self._run_local_env_probe({}), ('0', 'no-portals'))
+    self.assertEqual(
+        self._run_local_env_probe(
+            {'GDK_DEBUG': 'gl-disable:vulkan', 'GTK_USE_PORTAL': '1'}
+        ),
+        ('0', 'gl-disable:vulkan,no-portals'),
+    )
+    self.assertEqual(
+        self._run_local_env_probe({'GDK_DEBUG': 'vulkan:no-portals'}),
+        ('0', 'vulkan:no-portals'),
+    )
+    self.assertEqual(
+        self._run_local_env_probe({'GDK_DEBUG': 'no-portals-extra'}),
+        ('0', 'no-portals-extra,no-portals'),
+    )
+
+  def test_local_run_respects_disable_gtk_portals_false_and_env_overrides(
+      self,
+  ) -> None:
+    self.assertEqual(
+        self._run_local_env_probe({}, ('--disable-gtk-portals=false',)),
+        ('UNSET', 'UNSET'),
+    )
+    self.assertEqual(
+        self._run_local_env_probe(
+            {'GTK_USE_PORTAL': '1', 'GDK_DEBUG': 'vulkan'},
+            ('--disable-gtk-portals=false',),
+        ),
+        ('1', 'vulkan'),
+    )
+    self.assertEqual(
+        self._run_local_env_probe(
+            {'GDK_DEBUG': 'vulkan'},
+            ('--additional-command-env-vars', 'GTK_USE_PORTAL=1 GDK_DEBUG=opengl'),
+        ),
+        ('1', 'opengl'),
+    )
+    self.assertEqual(
+        self._run_local_env_probe(
+            {},
+            ('--additional-command-env-vars', '-u GDK_DEBUG GTK_USE_PORTAL=1'),
+        ),
+        ('1', 'UNSET'),
+    )
+
+  def test_start_remote_command_argv_for_disable_gtk_portals_true_and_false(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'remote_socket_dir', autospec=True, return_value='/run/user/42'
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs.secrets,
+            'token_hex',
+            autospec=True,
+            return_value='0123456789abcdef',
+        )
+    )
+    fake_proc = mock.create_autospec(subprocess.Popen, instance=True)
+    fake_proc.wait.return_value = 0
+    mock_popen = self.enter_context(
+        mock.patch.object(
+            subprocess, 'Popen', autospec=True, return_value=fake_proc
+        )
+    )
+
+    args_on = self.parse_args([
+        '--additional-command-env-vars',
+        'GDK_DEBUG=opengl GTK_USE_PORTAL=1',
+        'myhost',
+        'run',
+        'gedit',
+    ])
+    self.assertEqual(
+        wprs.start_remote_command(args_on, wprs.Capabilities(xwayland=False)), 0
+    )
+    ssh_cmd_on = mock_popen.call_args.args[0]
+    remote_argv_on = shlex.split(ssh_cmd_on[-1])
+    self.assertEqual(
+        remote_argv_on[:6],
+        [
+            'sh',
+            '-c',
+            wprs._REMOTE_RUN_OUTER,
+            '_',
+            '/run/user/42/wprs-cmd-0123456789abcdef.pid',
+            wprs._REMOTE_RUN_INNER_NO_GTK_PORTALS,
+        ],
+    )
+    self.assertEqual(remote_argv_on[6], 'env')
+    self.assertIn('GTK_USE_PORTAL=0', remote_argv_on[7:])
+    self.assertLess(
+        remote_argv_on.index('GTK_USE_PORTAL=0'),
+        remote_argv_on.index('GTK_USE_PORTAL=1'),
+    )
+    self.assertLess(
+        remote_argv_on.index('GDK_DEBUG=opengl'),
+        remote_argv_on.index('gedit'),
+    )
+
+    args_off = self.parse_args(
+        ['--disable-gtk-portals=false', 'myhost', 'run', 'gedit']
+    )
+    self.assertEqual(
+        wprs.start_remote_command(args_off, wprs.Capabilities(xwayland=False)),
+        0,
+    )
+    ssh_cmd_off = mock_popen.call_args.args[0]
+    remote_argv_off = shlex.split(ssh_cmd_off[-1])
+    self.assertEqual(
+        remote_argv_off[:6],
+        [
+            'sh',
+            '-c',
+            wprs._REMOTE_RUN_OUTER,
+            '_',
+            '/run/user/42/wprs-cmd-0123456789abcdef.pid',
+            wprs._REMOTE_RUN_INNER,
+        ],
+    )
+    self.assertNotIn('GTK_USE_PORTAL=0', remote_argv_off)
+    self.assertNotIn('GDK_DEBUG', ssh_cmd_off[-1])
+
+  def test_start_remote_command_live_posix_shells_disable_gtk_portals(
+      self,
+  ) -> None:
+    cases: tuple[
+        tuple[dict[str, str], tuple[str, ...], tuple[str, str]], ...
+    ] = (
+        ({}, (), ('0', 'no-portals')),
+        ({'GDK_DEBUG': ''}, (), ('0', 'no-portals')),
+        ({'GDK_DEBUG': ' , : ; \t '}, (), ('0', 'no-portals')),
+        ({'GDK_DEBUG': 'vulkan'}, (), ('0', 'vulkan,no-portals')),
+        (
+            {'GDK_DEBUG': 'gl-disable:vulkan'},
+            (),
+            ('0', 'gl-disable:vulkan,no-portals'),
+        ),
+        ({'GDK_DEBUG': 'vulkan:'}, (), ('0', 'vulkan,no-portals')),
+        ({'GDK_DEBUG': 'vulkan,'}, (), ('0', 'vulkan,no-portals')),
+        ({'GDK_DEBUG': 'no-portals'}, (), ('0', 'no-portals')),
+        ({'GDK_DEBUG': 'vulkan:no-portals'}, (), ('0', 'vulkan:no-portals')),
+        (
+            {'GDK_DEBUG': 'vulkan;no-portals,gl-disable'},
+            (),
+            ('0', 'vulkan;no-portals,gl-disable'),
+        ),
+        ({'GDK_DEBUG': 'vulkan no-portals'}, (), ('0', 'vulkan no-portals')),
+        ({'GDK_DEBUG': 'vulkan\tno-portals'}, (), ('0', 'vulkan\tno-portals')),
+        (
+            {'GDK_DEBUG': 'no-portals-extra'},
+            (),
+            ('0', 'no-portals-extra,no-portals'),
+        ),
+        (
+            {'GDK_DEBUG': 'extra-no-portals'},
+            (),
+            ('0', 'extra-no-portals,no-portals'),
+        ),
+        (
+            {'GDK_DEBUG': 'vulkan'},
+            (
+                '--additional-command-env-vars',
+                'GDK_DEBUG=opengl GTK_USE_PORTAL=1',
+            ),
+            ('1', 'opengl'),
+        ),
+        (
+            {},
+            (
+                '--additional-command-env-vars',
+                'GDK_DEBUG=opengl GTK_USE_PORTAL=1',
+            ),
+            ('1', 'opengl'),
+        ),
+        ({}, ('--disable-gtk-portals=false',), ('UNSET', 'UNSET')),
+        (
+            {'GDK_DEBUG': 'vulkan', 'GTK_USE_PORTAL': '1'},
+            ('--disable-gtk-portals=false',),
+            ('1', 'vulkan'),
+        ),
+    )
+    remote_dir = self.enter_context(tempfile.TemporaryDirectory())
+    out_file = os.path.join(remote_dir, 'gtk_remote_env.txt')
+    pidfile = f'{remote_dir}/wprs-cmd-abcdef0123456789.pid'
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'remote_socket_dir', autospec=True, return_value=remote_dir
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs.secrets,
+            'token_hex',
+            autospec=True,
+            return_value='abcdef0123456789',
+        )
+    )
+    real_popen = subprocess.Popen
+    active_shell = '/bin/sh'
+    active_env: dict[str, str] = {}
+
+    def fake_popen(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.Popen[bytes]:
+      return real_popen([active_shell, '-c', cmd[-1]], env=active_env)
+
+    self.enter_context(
+        mock.patch.object(
+            subprocess, 'Popen', autospec=True, side_effect=fake_popen
+        )
+    )
+    base_path = os.environ['PATH']
+    for shell_name, shell_path, shim_dir in self._remote_shells():
+      child_path = f'{shim_dir}:{base_path}' if shim_dir is not None else base_path
+      active_shell = shell_path
+      for remote_env, extra_cli_args, expected in cases:
+        with self.subTest(
+            shell=shell_name,
+            remote_env=remote_env,
+            extra_cli_args=extra_cli_args,
+        ):
+          active_env = {'PATH': child_path, **remote_env}
+          args = self.parse_args([
+              *extra_cli_args,
+              'myhost',
+              'run',
+              '--',
+              'sh',
+              '-c',
+              (
+                  'printf "%s|%s" "${GTK_USE_PORTAL-UNSET}"'
+                  ' "${GDK_DEBUG-UNSET}" > "$1"'
+              ),
+              '_',
+              out_file,
+          ])
+          rc = wprs.start_remote_command(
+              args, wprs.Capabilities(xwayland=False)
+          )
+          self.assertEqual(rc, 0)
+          self.assertFalse(os.path.exists(pidfile))
+          with open(out_file, 'r', encoding='utf-8') as f:
+            portal, gdk_debug = f.read().split('|', 1)
+
+          self.assertEqual((portal, gdk_debug), expected)
 
 
 if __name__ == '__main__':
