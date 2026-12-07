@@ -22,6 +22,7 @@ default-members = [
     "crates/wprs-e2e",
 ]
 exclude = [
+    "fuzz",
     "fidofwd",
     "audiofwd",
     "shellfwd",

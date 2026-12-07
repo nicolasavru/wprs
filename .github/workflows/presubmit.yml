@@ -347,6 +347,7 @@ jobs:
           toolchain: nightly
           components: rustfmt
       - run: cargo +nightly fmt --all -- --check
+      - run: cargo +nightly fmt --manifest-path fuzz/Cargo.toml --all -- --check
       - run: cargo +nightly fmt --manifest-path fidofwd/Cargo.toml --all -- --check
       - run: cargo +nightly fmt --manifest-path audiofwd/Cargo.toml --all -- --check
       - run: cargo +nightly fmt --manifest-path shellfwd/Cargo.toml --all -- --check
@@ -368,6 +369,7 @@ jobs:
       - run: cargo +nightly clippy --workspace --locked --all-targets --no-default-features -- -D warnings
       - run: cargo +nightly clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --workspace --locked --all-targets --all-features -- -D warnings
+      - run: cargo +nightly clippy --manifest-path fuzz/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path fidofwd/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path shellfwd/Cargo.toml --locked --all-targets -- -D warnings
