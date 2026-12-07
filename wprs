@@ -1130,23 +1130,62 @@ class Capabilities:
     return cls(xwayland=xwayland, xwayland_display=xwayland_display)
 
 
-def query_capabilities(args: argparse.Namespace) -> Capabilities | None:
+def _format_wprsc_log_guidance(
+    args: argparse.Namespace, session: SessionRecord | None
+) -> str:
+  logs_cmd = f'wprs logs {shlex.quote(args.destination)}'
+  if session is not None and session.log_file:
+    return f'Run `{logs_cmd}` or check {session.log_file} for details.'
+  elif (
+      session is not None
+      and session.supervisor == 'systemd'
+      and session.unit_name
+  ):
+    return f'Run `{logs_cmd}` (systemd unit {session.unit_name}) for details.'
+  else:
+    return f'Run `{logs_cmd}` for details.'
+
+
+def query_capabilities(
+    args: argparse.Namespace, session: SessionRecord | None = None
+) -> Capabilities | None:
+  ctrl_sock = get_wprs_control_socket_path(args)
+  max_attempts = 11
   # Wait for wprsc to start and connect through the control socket.
-  for attempt in range(11):
+  for attempt in range(max_attempts):
     try:
       with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.connect(get_wprs_control_socket_path(args))
+        s.settimeout(10.0)
+        s.connect(ctrl_sock)
         with s.makefile('rw', encoding='utf-8') as f:
           f.write('caps\n')
           f.flush()
-          resp = Response.from_json(f.readline().strip())
-          return Capabilities.from_json(resp.payload_if_ok())
+          line = f.readline().strip()
 
-    except ConnectionError:
-      if attempt == 10:
-        raise
+      if not line:
+        raise ConnectionResetError(
+            'Control socket closed before returning a response.'
+        )
+
+    except (FileNotFoundError, ConnectionError, TimeoutError) as ex:
+      if session is not None and not is_session_alive(session):
+        raise RuntimeError(
+            'Failed to query wprsc capabilities: wprsc exited before becoming'
+            f' ready. {_format_wprsc_log_guidance(args, session)}'
+        ) from None
+
+      if isinstance(ex, TimeoutError) or attempt == max_attempts - 1:
+        detail = str(ex) or type(ex).__name__
+        raise RuntimeError(
+            'Failed to query wprsc capabilities: wprsc did not respond on'
+            f' control socket {ctrl_sock} ({detail}).'
+            f' {_format_wprsc_log_guidance(args, session)}'
+        ) from None
 
       time.sleep(1)
+    else:
+      resp = Response.from_json(line)
+      return Capabilities.from_json(resp.payload_if_ok())
 
   raise RuntimeError('Failed to query wprsc capabilities.')
 
@@ -1181,17 +1220,18 @@ def maybe_start_wprsc(args: argparse.Namespace) -> Capabilities | None:
   dest_hash = get_hashed_destination_params(args)
   session_entry = find_session_by_hash(dest_hash)
   expected_env = wprsc_env(args.wprsc_wayland_debug)
-  should_start_wprsc = (
+  if (
       session_entry is None
       or not is_session_alive(session_entry[1])
       or session_entry[1].wprsc_cmd != cmd
       or session_entry[1].wprsc_env != expected_env
-  )
-  if should_start_wprsc:
+  ):
     stop_wprsc(args)
-    start_wprsc(args, cmd, args.wprsc_wayland_debug)
+    record = start_wprsc(args, cmd, args.wprsc_wayland_debug)
+  else:
+    record = session_entry[1]
 
-  return query_capabilities(args)
+  return query_capabilities(args, session=record)
 
 
 def get_x_cursor_size() -> str:

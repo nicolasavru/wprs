@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import types
 from typing import Any, TypeVar
 import unittest
@@ -1807,21 +1808,22 @@ class DetachedSupervisionTest(_WprsTestCase):
 
 class MaybeStartWprscTest(_WprsTestCase):
 
-  def _save_existing_session(
+  def _make_session(
       self,
       args: argparse.Namespace,
       dest_hash: str,
       cmd: list[str],
       *,
       wayland_debug: bool = False,
-  ) -> None:
-    record = wprs.SessionRecord(
+      pid: int = 2222,
+  ) -> Any:
+    return wprs.SessionRecord(
         version=1,
         destination=args.destination,
         destination_hash=dest_hash,
         supervisor='systemd',
         unit_name=wprs.systemd_unit_name(dest_hash),
-        pid=2222,
+        pid=pid,
         log_file=None,
         socket_path=wprs.get_wprs_socket_path(args),
         control_socket_path=wprs.get_wprs_control_socket_path(args),
@@ -1830,7 +1832,20 @@ class MaybeStartWprscTest(_WprsTestCase):
         ssh_tunnel_args=[],
         started_at='2026-12-06T23:00:00Z',
     )
+
+  def _save_existing_session(
+      self,
+      args: argparse.Namespace,
+      dest_hash: str,
+      cmd: list[str],
+      *,
+      wayland_debug: bool = False,
+  ) -> Any:
+    record = self._make_session(
+        args, dest_hash, cmd, wayland_debug=wayland_debug
+    )
     wprs.save_session_record(record)
+    return record
 
   def test_reuses_active_session_when_cmd_and_env_match(self) -> None:
     dest_hash = 'aaaa1111bbbb2222cccc3333dddd4444'
@@ -1848,7 +1863,9 @@ class MaybeStartWprscTest(_WprsTestCase):
         f'--socket={wprs.get_wprs_socket_path(args)}',
         f'--control-socket={wprs.get_wprs_control_socket_path(args)}',
     ]
-    self._save_existing_session(args, dest_hash, cmd, wayland_debug=False)
+    record = self._save_existing_session(
+        args, dest_hash, cmd, wayland_debug=False
+    )
 
     self.enter_context(
         mock.patch.object(
@@ -1873,7 +1890,9 @@ class MaybeStartWprscTest(_WprsTestCase):
     self.assertEqual(caps, expected_caps)
     self.assertEqual(mock_stop.mock_calls, [])
     self.assertEqual(mock_start.mock_calls, [])
-    self.assertEqual(mock_caps.mock_calls, [mock.call(args)])
+    self.assertEqual(
+        mock_caps.mock_calls, [mock.call(args, session=record)]
+    )
 
   def test_restarts_when_cmd_changes(self) -> None:
     dest_hash = 'aaaa1111bbbb2222cccc3333dddd4444'
@@ -1900,6 +1919,9 @@ class MaybeStartWprscTest(_WprsTestCase):
         f'--socket={wprs.get_wprs_socket_path(new_args)}',
         f'--control-socket={wprs.get_wprs_control_socket_path(new_args)}',
     ]
+    started_record = self._make_session(
+        new_args, dest_hash, expected_new_cmd, pid=3333
+    )
     self.enter_context(
         mock.patch.object(
             wprs, 'is_session_alive', autospec=True, return_value=True
@@ -1909,9 +1931,11 @@ class MaybeStartWprscTest(_WprsTestCase):
         mock.patch.object(wprs, 'stop_wprsc', autospec=True)
     )
     mock_start = self.enter_context(
-        mock.patch.object(wprs, 'start_wprsc', autospec=True)
+        mock.patch.object(
+            wprs, 'start_wprsc', autospec=True, return_value=started_record
+        )
     )
-    self.enter_context(
+    mock_caps = self.enter_context(
         mock.patch.object(
             wprs, 'query_capabilities', autospec=True, return_value=None
         )
@@ -1922,6 +1946,9 @@ class MaybeStartWprscTest(_WprsTestCase):
     self.assertEqual(mock_stop.mock_calls, [mock.call(new_args)])
     self.assertEqual(
         mock_start.mock_calls, [mock.call(new_args, expected_new_cmd, False)]
+    )
+    self.assertEqual(
+        mock_caps.mock_calls, [mock.call(new_args, session=started_record)]
     )
 
   def test_restarts_when_env_changes_or_session_dead(self) -> None:
@@ -1941,6 +1968,12 @@ class MaybeStartWprscTest(_WprsTestCase):
         f'--control-socket={wprs.get_wprs_control_socket_path(args)}',
     ]
     self._save_existing_session(args, dest_hash, cmd, wayland_debug=False)
+    debug_record = self._make_session(
+        args, dest_hash, cmd, wayland_debug=True, pid=4444
+    )
+    restarted_record = self._make_session(
+        args, dest_hash, cmd, wayland_debug=False, pid=5555
+    )
 
     mock_alive = self.enter_context(
         mock.patch.object(
@@ -1951,9 +1984,14 @@ class MaybeStartWprscTest(_WprsTestCase):
         mock.patch.object(wprs, 'stop_wprsc', autospec=True)
     )
     mock_start = self.enter_context(
-        mock.patch.object(wprs, 'start_wprsc', autospec=True)
+        mock.patch.object(
+            wprs,
+            'start_wprsc',
+            autospec=True,
+            side_effect=[debug_record, restarted_record],
+        )
     )
-    self.enter_context(
+    mock_caps = self.enter_context(
         mock.patch.object(
             wprs, 'query_capabilities', autospec=True, return_value=None
         )
@@ -1962,15 +2000,22 @@ class MaybeStartWprscTest(_WprsTestCase):
     wprs.maybe_start_wprsc(args)
     self.assertEqual(mock_stop.mock_calls, [mock.call(args)])
     self.assertEqual(mock_start.mock_calls, [mock.call(args, cmd, True)])
+    self.assertEqual(
+        mock_caps.mock_calls, [mock.call(args, session=debug_record)]
+    )
 
     # Same cmd/env, but session is dead -> must restart.
     mock_stop.reset_mock()
     mock_start.reset_mock()
+    mock_caps.reset_mock()
     mock_alive.return_value = False
     args_off = self.parse_args(['myhost', 'attach'])
     wprs.maybe_start_wprsc(args_off)
     self.assertEqual(mock_stop.mock_calls, [mock.call(args_off)])
     self.assertEqual(mock_start.mock_calls, [mock.call(args_off, cmd, False)])
+    self.assertEqual(
+        mock_caps.mock_calls, [mock.call(args_off, session=restarted_record)]
+    )
 
 
 class ListLogsAndDetachAllTest(_WprsTestCase):
@@ -4007,6 +4052,536 @@ class CapabilitiesAndXwaylandDisplayTest(_WprsTestCase):
         self.assertEqual(wprs.run(args), 0)
         with open(out_file, 'r', encoding='utf-8') as f:
           self.assertEqual(f.read(), expected_display)
+
+
+class QueryCapabilitiesRetryAndErrorTest(_WprsTestCase):
+
+  def _make_session(
+      self,
+      args: argparse.Namespace,
+      ctrl_sock: str,
+      *,
+      supervisor: str = 'detached',
+      unit_name: str | None = None,
+      pid: int | None = 12345,
+      log_file: str | None = None,
+  ) -> Any:
+    return wprs.SessionRecord(
+        version=1,
+        destination=args.destination,
+        destination_hash='aaaa1111bbbb2222cccc3333dddd4444',
+        supervisor=supervisor,
+        unit_name=unit_name,
+        pid=pid,
+        log_file=log_file,
+        socket_path=os.path.join(self.runtime_dir, 'wprs_test.sock'),
+        control_socket_path=ctrl_sock,
+        wprsc_cmd=['wprsc'],
+        wprsc_env=wprs.wprsc_env(False),
+        ssh_tunnel_args=[],
+        started_at='2026-12-07T15:00:00Z',
+    )
+
+  def _create_stale_socket(self, path: str) -> None:
+    stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+      stale.bind(path)
+    finally:
+      stale.close()
+
+  def test_retries_file_not_found_and_connection_refused_until_socket_ready(
+      self,
+  ) -> None:
+    ctrl_sock = os.path.join(self.runtime_dir, 'wprsc-ctrl-startup.sock')
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_wprs_control_socket_path',
+            autospec=True,
+            return_value=ctrl_sock,
+        )
+    )
+    args = self.parse_args(['myhost', 'attach'])
+    session = self._make_session(
+        args,
+        ctrl_sock,
+        log_file=os.path.join(self.state_dir, 'wprs', 'wprsc-startup.log'),
+    )
+    mock_alive = self.enter_context(
+        mock.patch.object(
+            wprs, 'is_session_alive', autospec=True, return_value=True
+        )
+    )
+    received_commands: list[str] = []
+    threads: list[threading.Thread] = []
+
+    def serve_once(server: socket.socket) -> None:
+      conn, _ = server.accept()
+      with conn:
+        with conn.makefile('rw', encoding='utf-8') as fp:
+          received_commands.append(fp.readline())
+          payload = json.dumps({'xwayland': True, 'xwayland_display': 102})
+          resp = json.dumps({'status': 'Ok', 'payload': payload})
+          fp.write(f'{resp}\n')
+          fp.flush()
+
+    sleep_count = 0
+
+    def advance_startup(_seconds: float) -> None:
+      nonlocal sleep_count
+      sleep_count += 1
+      if sleep_count == 1:
+        # Transition from FileNotFoundError to ConnectionRefusedError.
+        self._create_stale_socket(ctrl_sock)
+      elif sleep_count == 2:
+        # Bind and listen so the next attempt succeeds.
+        os.unlink(ctrl_sock)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.settimeout(5.0)
+        server.bind(ctrl_sock)
+        server.listen(1)
+        self.addCleanup(server.close)
+        thread = threading.Thread(target=serve_once, args=(server,), daemon=True)
+        thread.start()
+        threads.append(thread)
+
+    mock_sleep = self.enter_context(
+        mock.patch.object(
+            time, 'sleep', autospec=True, side_effect=advance_startup
+        )
+    )
+
+    caps = wprs.query_capabilities(args, session=session)
+
+    self.assertEqual(len(threads), 1)
+    threads[0].join(timeout=5)
+    self.assertFalse(threads[0].is_alive())
+    self.assertEqual(received_commands, ['caps\n'])
+    self.assertEqual(
+        caps, wprs.Capabilities(xwayland=True, xwayland_display=102)
+    )
+    self.assertEqual(mock_sleep.mock_calls, [mock.call(1), mock.call(1)])
+    self.assertEqual(
+        mock_alive.mock_calls, [mock.call(session), mock.call(session)]
+    )
+
+  def test_fails_fast_when_detached_wprsc_exits_before_binding_socket(
+      self,
+  ) -> None:
+    ctrl_sock = os.path.join(self.runtime_dir, 'wprsc-ctrl-missing.sock')
+    log_file = os.path.join(self.state_dir, 'wprs', 'wprsc-dead.log')
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_wprs_control_socket_path',
+            autospec=True,
+            return_value=ctrl_sock,
+        )
+    )
+    args = self.parse_args(['myhost', 'attach'])
+    session = self._make_session(
+        args, ctrl_sock, supervisor='detached', log_file=log_file
+    )
+    mock_alive = self.enter_context(
+        mock.patch.object(
+            wprs, 'is_session_alive', autospec=True, return_value=False
+        )
+    )
+    mock_sleep = self.enter_context(
+        mock.patch.object(time, 'sleep', autospec=True)
+    )
+
+    with self.assertRaises(RuntimeError) as ctx:
+      wprs.query_capabilities(args, session=session)
+
+    err = ctx.exception
+    msg = str(err)
+    self.assertIn('wprsc exited before becoming ready', msg)
+    self.assertIn('wprs logs myhost', msg)
+    self.assertIn(log_file, msg)
+    self.assertIsNone(err.__cause__)
+    self.assertTrue(err.__suppress_context__)
+    formatted = ''.join(traceback.format_exception(type(err), err, None))
+    self.assertNotIn('FileNotFoundError', formatted)
+    self.assertEqual(mock_sleep.mock_calls, [])
+    self.assertEqual(mock_alive.mock_calls, [mock.call(session)])
+
+    stderr_buf = io.StringIO()
+    self.enter_context(mock.patch.object(wprs, '_print_stacktrace', False))
+    self.enter_context(mock.patch.object(sys, 'stderr', stderr_buf))
+    wprs.exception_handler(RuntimeError, err, None)
+    self.assertEqual(stderr_buf.getvalue(), f'RuntimeError: {msg}\n')
+
+  def test_fails_fast_when_systemd_wprsc_exits_with_stale_socket(self) -> None:
+    ctrl_sock = os.path.join(self.runtime_dir, 'wprsc-ctrl-stale.sock')
+    self._create_stale_socket(ctrl_sock)
+    unit_name = 'wprs-wprsc-aaaa1111bbbb.service'
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_wprs_control_socket_path',
+            autospec=True,
+            return_value=ctrl_sock,
+        )
+    )
+    args = self.parse_args(['myhost', 'attach'])
+    session = self._make_session(
+        args,
+        ctrl_sock,
+        supervisor='systemd',
+        unit_name=unit_name,
+        log_file=None,
+    )
+    mock_alive = self.enter_context(
+        mock.patch.object(
+            wprs, 'is_session_alive', autospec=True, return_value=False
+        )
+    )
+    mock_sleep = self.enter_context(
+        mock.patch.object(time, 'sleep', autospec=True)
+    )
+
+    with self.assertRaisesRegex(
+        RuntimeError,
+        re.escape('wprsc exited before becoming ready.')
+        + '.*'
+        + re.escape('wprs logs myhost')
+        + '.*'
+        + re.escape(unit_name),
+    ):
+      wprs.query_capabilities(args, session=session)
+
+    self.assertEqual(mock_sleep.mock_calls, [])
+    self.assertEqual(mock_alive.mock_calls, [mock.call(session)])
+
+  def test_fails_fast_when_wprsc_crashes_after_accept_with_empty_eof(
+      self,
+  ) -> None:
+    ctrl_sock = os.path.join(self.runtime_dir, 'wprsc-ctrl-eof-dead.sock')
+    log_file = os.path.join(self.state_dir, 'wprs', 'wprsc-eof.log')
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_wprs_control_socket_path',
+            autospec=True,
+            return_value=ctrl_sock,
+        )
+    )
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.settimeout(5.0)
+    server.bind(ctrl_sock)
+    server.listen(1)
+    self.addCleanup(server.close)
+
+    def accept_and_drop() -> None:
+      conn, _ = server.accept()
+      with conn:
+        with conn.makefile('r', encoding='utf-8') as fp:
+          fp.readline()
+
+    thread = threading.Thread(target=accept_and_drop, daemon=True)
+    thread.start()
+
+    args = self.parse_args(['myhost', 'attach'])
+    session = self._make_session(
+        args, ctrl_sock, supervisor='detached', log_file=log_file
+    )
+    mock_alive = self.enter_context(
+        mock.patch.object(
+            wprs, 'is_session_alive', autospec=True, return_value=False
+        )
+    )
+    mock_sleep = self.enter_context(
+        mock.patch.object(time, 'sleep', autospec=True)
+    )
+
+    with self.assertRaisesRegex(
+        RuntimeError,
+        re.escape('wprsc exited before becoming ready.')
+        + '.*'
+        + re.escape('wprs logs myhost')
+        + '.*'
+        + re.escape(log_file),
+    ):
+      wprs.query_capabilities(args, session=session)
+
+    thread.join(timeout=5)
+    self.assertFalse(thread.is_alive())
+    self.assertEqual(mock_sleep.mock_calls, [])
+    self.assertEqual(mock_alive.mock_calls, [mock.call(session)])
+
+  def test_exhausts_retries_with_actionable_error_when_alive_wprsc_never_binds(
+      self,
+  ) -> None:
+    ctrl_sock = os.path.join(self.runtime_dir, 'wprsc-ctrl-never-bound.sock')
+    log_file = os.path.join(self.state_dir, 'wprs', 'wprsc-alive.log')
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_wprs_control_socket_path',
+            autospec=True,
+            return_value=ctrl_sock,
+        )
+    )
+    args = self.parse_args(['myhost', 'attach'])
+    session = self._make_session(
+        args, ctrl_sock, supervisor='detached', log_file=log_file
+    )
+    mock_alive = self.enter_context(
+        mock.patch.object(
+            wprs, 'is_session_alive', autospec=True, return_value=True
+        )
+    )
+    mock_sleep = self.enter_context(
+        mock.patch.object(time, 'sleep', autospec=True)
+    )
+
+    with self.assertRaisesRegex(
+        RuntimeError,
+        re.escape(f'wprsc did not respond on control socket {ctrl_sock}')
+        + '.*'
+        + re.escape('No such file or directory')
+        + '.*'
+        + re.escape('wprs logs myhost')
+        + '.*'
+        + re.escape(log_file),
+    ):
+      wprs.query_capabilities(args, session=session)
+
+    self.assertEqual(mock_sleep.mock_calls, [mock.call(1)] * 10)
+    self.assertEqual(mock_alive.mock_calls, [mock.call(session)] * 11)
+
+  def test_exhausts_retries_without_session_reports_connection_refused(
+      self,
+  ) -> None:
+    ctrl_sock = os.path.join(self.runtime_dir, 'wprsc-ctrl-refused.sock')
+    self._create_stale_socket(ctrl_sock)
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_wprs_control_socket_path',
+            autospec=True,
+            return_value=ctrl_sock,
+        )
+    )
+    mock_sleep = self.enter_context(
+        mock.patch.object(time, 'sleep', autospec=True)
+    )
+    args = self.parse_args(['myhost', 'attach'])
+
+    with self.assertRaisesRegex(
+        RuntimeError,
+        re.escape(f'wprsc did not respond on control socket {ctrl_sock}')
+        + '.*'
+        + re.escape('Connection refused')
+        + '.*'
+        + re.escape('wprs logs myhost'),
+    ):
+      wprs.query_capabilities(args)
+
+    self.assertEqual(mock_sleep.mock_calls, [mock.call(1)] * 10)
+
+  def test_empty_eof_retries_and_exhausts_cleanly_when_server_stays_alive(
+      self,
+  ) -> None:
+    ctrl_sock = os.path.join(self.runtime_dir, 'wprsc-ctrl-eof-alive.sock')
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_wprs_control_socket_path',
+            autospec=True,
+            return_value=ctrl_sock,
+        )
+    )
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.settimeout(5.0)
+    server.bind(ctrl_sock)
+    server.listen(16)
+    self.addCleanup(server.close)
+
+    def accept_and_drop_all() -> None:
+      for _ in range(11):
+        conn, _ = server.accept()
+        with conn:
+          with conn.makefile('r', encoding='utf-8') as fp:
+            fp.readline()
+
+    thread = threading.Thread(target=accept_and_drop_all, daemon=True)
+    thread.start()
+
+    args = self.parse_args(['myhost', 'attach'])
+    session = self._make_session(args, ctrl_sock, supervisor='detached')
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'is_session_alive', autospec=True, return_value=True
+        )
+    )
+    mock_sleep = self.enter_context(
+        mock.patch.object(time, 'sleep', autospec=True)
+    )
+
+    with self.assertRaisesRegex(
+        RuntimeError,
+        re.escape(
+            f'wprsc did not respond on control socket {ctrl_sock}'
+            ' (Control socket closed before returning a response.).'
+        )
+        + '.*'
+        + re.escape('wprs logs myhost'),
+    ):
+      wprs.query_capabilities(args, session=session)
+
+    thread.join(timeout=5)
+    self.assertFalse(thread.is_alive())
+    self.assertEqual(mock_sleep.mock_calls, [mock.call(1)] * 10)
+
+  def test_socket_timeout_raises_actionable_error_without_retrying(
+      self,
+  ) -> None:
+    ctrl_sock = os.path.join(self.runtime_dir, 'wprsc-ctrl-hung.sock')
+    unit_name = 'wprs-wprsc-hung1111bbbb.service'
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_wprs_control_socket_path',
+            autospec=True,
+            return_value=ctrl_sock,
+        )
+    )
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.settimeout(5.0)
+    server.bind(ctrl_sock)
+    server.listen(1)
+    self.addCleanup(server.close)
+    release = threading.Event()
+
+    def accept_and_hang() -> None:
+      conn, _ = server.accept()
+      with conn:
+        with conn.makefile('r', encoding='utf-8') as fp:
+          fp.readline()
+          release.wait(timeout=5.0)
+
+    thread = threading.Thread(target=accept_and_hang, daemon=True)
+    thread.start()
+    self.addCleanup(thread.join, 5.0)
+    self.addCleanup(release.set)
+
+    real_socket = socket.socket
+    recorded_timeouts: list[float | None] = []
+
+    class _ShortTimeoutSocket(real_socket):
+
+      def settimeout(self, value: float | None) -> None:
+        recorded_timeouts.append(value)
+        super().settimeout(0.05)
+
+    self.enter_context(
+        mock.patch.object(
+            socket, 'socket', autospec=True, side_effect=_ShortTimeoutSocket
+        )
+    )
+    args = self.parse_args(['myhost', 'attach'])
+    session = self._make_session(
+        args, ctrl_sock, supervisor='systemd', unit_name=unit_name
+    )
+    mock_alive = self.enter_context(
+        mock.patch.object(
+            wprs, 'is_session_alive', autospec=True, return_value=True
+        )
+    )
+    mock_sleep = self.enter_context(
+        mock.patch.object(time, 'sleep', autospec=True)
+    )
+
+    with self.assertRaisesRegex(
+        RuntimeError,
+        re.escape(f'wprsc did not respond on control socket {ctrl_sock}')
+        + '.*'
+        + re.escape('timed out')
+        + '.*'
+        + re.escape('wprs logs myhost')
+        + '.*'
+        + re.escape(unit_name),
+    ):
+      wprs.query_capabilities(args, session=session)
+
+    release.set()
+    thread.join(timeout=5)
+    self.assertFalse(thread.is_alive())
+    self.assertEqual(recorded_timeouts, [10.0])
+    self.assertEqual(mock_sleep.mock_calls, [])
+    self.assertEqual(mock_alive.mock_calls, [mock.call(session)])
+
+  def test_socket_timeout_reports_exited_when_session_dies(self) -> None:
+    ctrl_sock = os.path.join(self.runtime_dir, 'wprsc-ctrl-hung-dead.sock')
+    log_file = os.path.join(self.state_dir, 'wprs', 'wprsc-hung-dead.log')
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_wprs_control_socket_path',
+            autospec=True,
+            return_value=ctrl_sock,
+        )
+    )
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.settimeout(5.0)
+    server.bind(ctrl_sock)
+    server.listen(1)
+    self.addCleanup(server.close)
+    release = threading.Event()
+
+    def accept_and_hang() -> None:
+      conn, _ = server.accept()
+      with conn:
+        with conn.makefile('r', encoding='utf-8') as fp:
+          fp.readline()
+          release.wait(timeout=5.0)
+
+    thread = threading.Thread(target=accept_and_hang, daemon=True)
+    thread.start()
+    self.addCleanup(thread.join, 5.0)
+    self.addCleanup(release.set)
+
+    real_socket = socket.socket
+
+    class _ShortTimeoutSocket(real_socket):
+
+      def settimeout(self, value: float | None) -> None:
+        super().settimeout(0.05)
+
+    self.enter_context(
+        mock.patch.object(
+            socket, 'socket', autospec=True, side_effect=_ShortTimeoutSocket
+        )
+    )
+    args = self.parse_args(['myhost', 'attach'])
+    session = self._make_session(
+        args, ctrl_sock, supervisor='detached', log_file=log_file
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'is_session_alive', autospec=True, return_value=False
+        )
+    )
+    mock_sleep = self.enter_context(
+        mock.patch.object(time, 'sleep', autospec=True)
+    )
+
+    with self.assertRaisesRegex(
+        RuntimeError,
+        re.escape('wprsc exited before becoming ready.')
+        + '.*'
+        + re.escape('wprs logs myhost')
+        + '.*'
+        + re.escape(log_file),
+    ):
+      wprs.query_capabilities(args, session=session)
+
+    release.set()
+    thread.join(timeout=5)
+    self.assertFalse(thread.is_alive())
+    self.assertEqual(mock_sleep.mock_calls, [])
 
 
 if __name__ == '__main__':
