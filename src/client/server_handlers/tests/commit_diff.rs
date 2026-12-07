@@ -27,8 +27,10 @@ use crate::serialization::Request;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::RectangleKind;
 use crate::serialization::wayland::Region;
+use crate::serialization::wayland::SinglePixelBuffer;
 use crate::serialization::wayland::SubSurfaceState;
 use crate::serialization::wayland::SubsurfacePosition;
 use crate::serialization::wayland::SurfaceRequest;
@@ -38,6 +40,10 @@ use crate::serialization::wayland::Transform;
 use crate::serialization::wayland::ViewportState;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell;
+use crate::serialization::xdg_shell::PopupRequest;
+use crate::serialization::xdg_shell::PopupRequestPayload;
+use crate::serialization::xdg_shell::ToplevelRequest;
+use crate::serialization::xdg_shell::ToplevelRequestPayload;
 
 fn commit_and_sync(h: &mut ClientDndHarness, state: SurfaceState) {
     let surface = state.client_surface();
@@ -78,6 +84,7 @@ fn test_wprsc_commit_diff_skips_unchanged_surface_transform_viewport_and_regions
     let client_id = ClientId(1);
     let sid = WlSurfaceId(500);
 
+    let _host_surf = h.create_remote_surface(client_id.0, sid.0);
     // 1. Initial commit with default Wayland state emits zero redundant
     //    scale/transform/viewport/region requests.
     let base = make_client_surface_state(client_id, sid, None);
@@ -826,5 +833,173 @@ fn test_wprsc_commit_diff_skips_unchanged_xdg_toplevel_and_popup_state() {
             width: 140,
             height: 90,
         }]
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_skips_zombie_roleless_commit_after_xdg_destroy_wire() {
+    let mut h = ClientDndHarness::new_with_single_pixel(true);
+    let client_id = ClientId(1);
+    let tl_id = WlSurfaceId(900);
+    let popup_id = WlSurfaceId(901);
+    let spb_id = WlSurfaceId(902);
+
+    let mut tl_state = make_client_surface_state(
+        client_id,
+        tl_id,
+        Some(wayland::Role::XdgToplevel(Default::default())),
+    );
+    tl_state.viewport_state = Some(ViewportState {
+        src: None,
+        dst: Some((400, 300).into()),
+    });
+    commit_and_sync(&mut h, tl_state);
+
+    let mut popup_state = make_client_surface_state(
+        client_id,
+        popup_id,
+        Some(wayland::Role::XdgPopup(xdg_shell::XdgPopupState {
+            parent_surface_id: tl_id,
+            positioner: xdg_shell::XdgPositioner {
+                width: 120,
+                height: 80,
+                anchor_rect: Rectangle {
+                    loc: (10, 10).into(),
+                    size: (1, 1).into(),
+                },
+                anchor_edges: 0,
+                gravity: 0,
+                constraint_adjustment: 0,
+                offset: (0, 0).into(),
+                reactive: false,
+                parent_size: None,
+                parent_configure: None,
+            },
+            grab_serial: None,
+            reposition_token: None,
+        })),
+    );
+    popup_state.viewport_state = Some(ViewportState {
+        src: None,
+        dst: Some((120, 80).into()),
+    });
+    commit_and_sync(&mut h, popup_state);
+    assert!(
+        h.client
+            .remote_display
+            .client(&client_id)
+            .surfaces
+            .contains_key(&popup_id)
+    );
+
+    // 1. Destroying the popup followed by a trailing roleless unmap commit with
+    //    `viewport_state` must not create a zombie host `wl_surface` or `wp_viewport`.
+    h.client
+        .handle_request(RecvType::Object(Request::Popup(PopupRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: popup_id,
+            },
+            payload: PopupRequestPayload::Destroyed,
+        })));
+    h.sync();
+
+    let surfaces_before_popup_trailing = h.host.surfaces.len();
+    h.host.commit_state_reqs.clear();
+    h.host.xdg_reqs.clear();
+    let mut popup_trailing = make_client_surface_state(client_id, popup_id, None);
+    popup_trailing.buffer = Some(BufferAssignment::Removed);
+    popup_trailing.viewport_state = Some(ViewportState {
+        src: None,
+        dst: Some((120, 80).into()),
+    });
+    commit_and_sync(&mut h, popup_trailing);
+
+    assert_eq!(
+        h.host.surfaces.len(),
+        surfaces_before_popup_trailing,
+        "Trailing roleless unmap commit after popup destroy must not create a host wl_surface.",
+    );
+    assert!(
+        h.host.commit_state_reqs.is_empty(),
+        "Trailing roleless unmap commit after popup destroy must not create a host wp_viewport: {:?}",
+        h.host.commit_state_reqs,
+    );
+    assert!(
+        h.host.xdg_reqs.is_empty(),
+        "Trailing roleless unmap commit after popup destroy must not emit attach/commit: {:?}",
+        h.host.xdg_reqs,
+    );
+    assert!(
+        !h.client
+            .remote_display
+            .client(&client_id)
+            .surfaces
+            .contains_key(&popup_id)
+    );
+
+    // 2. Destroying the toplevel followed by a trailing roleless unmap commit
+    //    with `viewport_state` likewise creates zero zombie host objects.
+    h.client
+        .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: tl_id,
+            },
+            payload: ToplevelRequestPayload::Destroyed,
+        })));
+    h.sync();
+
+    let surfaces_before_tl_trailing = h.host.surfaces.len();
+    h.host.commit_state_reqs.clear();
+    h.host.xdg_reqs.clear();
+    let mut tl_trailing = make_client_surface_state(client_id, tl_id, None);
+    tl_trailing.buffer = Some(BufferAssignment::Removed);
+    tl_trailing.viewport_state = Some(ViewportState {
+        src: None,
+        dst: Some((400, 300).into()),
+    });
+    commit_and_sync(&mut h, tl_trailing);
+
+    assert_eq!(
+        h.host.surfaces.len(),
+        surfaces_before_tl_trailing,
+        "Trailing roleless unmap commit after toplevel destroy must not create a host wl_surface.",
+    );
+    assert!(
+        h.host.commit_state_reqs.is_empty(),
+        "Trailing roleless unmap commit after toplevel destroy must not create a host wp_viewport: {:?}",
+        h.host.commit_state_reqs,
+    );
+    assert!(
+        h.host.xdg_reqs.is_empty(),
+        "Trailing roleless unmap commit after toplevel destroy must not emit attach/commit: {:?}",
+        h.host.xdg_reqs,
+    );
+    assert!(
+        !h.client
+            .remote_display
+            .client(&client_id)
+            .surfaces
+            .contains_key(&tl_id)
+    );
+
+    // 3. A roleless surface attaching a `SinglePixel` buffer must NOT be dropped.
+    let mut spb_state = make_client_surface_state(client_id, spb_id, None);
+    spb_state.buffer = Some(BufferAssignment::SinglePixel(SinglePixelBuffer {
+        r: u32::MAX,
+        g: 0,
+        b: 0,
+        a: u32::MAX,
+    }));
+    commit_and_sync(&mut h, spb_state);
+    assert_eq!(h.host.surfaces.len(), surfaces_before_tl_trailing + 1);
+    assert!(
+        h.client
+            .remote_display
+            .client(&client_id)
+            .surfaces
+            .contains_key(&spb_id)
     );
 }

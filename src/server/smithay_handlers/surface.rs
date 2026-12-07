@@ -1452,6 +1452,28 @@ pub fn commit_impl(
         });
     };
 
+    // Skip forwarding an uncommitted roleless surface with no attached buffer
+    // and no child subsurfaces (such as an initial empty commit or a trailing
+    // `attach(NULL)` + `commit()` after destroying `xdg_toplevel`/`xdg_popup`
+    // and before `wl_surface.destroy()`). Local double-buffered state above has
+    // already been updated so later reuse of the `wl_surface` with a role or
+    // buffer still forwards its complete state.
+    if !was_committed
+        && tracked.state.role.is_none()
+        && !tracked
+            .state
+            .z_ordered_children
+            .iter()
+            .any(|child| child.id != surface_id)
+        && matches!(buffer_to_send, None | Some(BufferAssignment::Removed))
+    {
+        tracked.dirty = true;
+        return Ok(CommitOutcome {
+            sent: false,
+            unmapped_xdg_surface,
+        });
+    }
+
     let mut surface_state_to_send = tracked.state.clone_without_buffer();
     surface_state_to_send.buffer = buffer_to_send;
     surface_state_to_send.buffer_delta = tracked.pending_buffer_delta.take();

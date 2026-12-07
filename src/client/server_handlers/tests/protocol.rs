@@ -3471,7 +3471,11 @@ fn test_wprsc_idle_inhibit_raii_ordering_dedup_pre_commit_and_session_lock() {
     assert!(h.host.ii_lifecycle.is_empty());
     assert_eq!(h.client.active_idle_inhibitor_count(), 0);
 
-    let commit_b = make_client_surface_state(cs_b.client, cs_b.surface, None);
+    let commit_b = make_client_surface_state(
+        cs_b.client,
+        cs_b.surface,
+        Some(wayland::Role::XdgToplevel(Default::default())),
+    );
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
             surface: cs_b,

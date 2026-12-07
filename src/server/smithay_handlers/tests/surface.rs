@@ -1141,6 +1141,8 @@ fn test_monotonic_client_and_surface_ids_across_clients_and_protocol_reuse() {
         shared_proto_id,
         "client A must reuse the destroyed surface's protocol object ID"
     );
+    let xdg_a2 = xdg_wm_base_a.get_xdg_surface(&surf_a2, &h.qh, ());
+    let _tl_a2 = xdg_a2.get_toplevel(&h.qh, ());
     surf_a2.commit();
     h.roundtrip();
     let (client_a2_id, surf_a2_id) = h

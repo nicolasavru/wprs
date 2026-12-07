@@ -15,7 +15,9 @@
 use std::io::Write;
 use std::os::fd::AsFd;
 
+use smithay::reexports::wayland_server::Resource;
 use smithay::wayland::compositor;
+use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
@@ -29,6 +31,7 @@ use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client
 use super::ClientConfigureEvent;
 use super::WaylandTestHarness;
 use super::WireClientData;
+use super::WireRegistryEvent;
 use crate::serialization::Event;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
@@ -36,6 +39,7 @@ use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::DEFAULT_TOPLEVEL_ICON_SIZES;
 use crate::serialization::wayland::Role;
+use crate::serialization::wayland::SinglePixelBuffer;
 use crate::serialization::wayland::SurfaceRequest;
 use crate::serialization::wayland::SurfaceRequestPayload;
 use crate::serialization::wayland::ToplevelIcon;
@@ -44,6 +48,11 @@ use crate::serialization::wayland::ToplevelIconUpdate;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::DecorationMode;
 use crate::serialization::xdg_shell::FullscreenState;
+use crate::serialization::xdg_shell::PopupConfigure;
+use crate::serialization::xdg_shell::PopupConfigureKind;
+use crate::serialization::xdg_shell::PopupEvent;
+use crate::serialization::xdg_shell::PopupRequest;
+use crate::serialization::xdg_shell::PopupRequestPayload;
 use crate::serialization::xdg_shell::ToplevelConfigure;
 use crate::serialization::xdg_shell::ToplevelEvent;
 use crate::serialization::xdg_shell::ToplevelRequest;
@@ -497,10 +506,6 @@ fn test_detached_toplevel_initial_and_post_commit_configures_wire() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire() {
-    use crate::serialization::xdg_shell::PopupConfigure;
-    use crate::serialization::xdg_shell::PopupConfigureKind;
-    use crate::serialization::xdg_shell::PopupEvent;
-
     let mut h = WaylandTestHarness::new(true);
     let conn_id = h.conn_id.unwrap();
     let compositor = h.client_data.compositor.clone().unwrap();
@@ -719,7 +724,6 @@ fn test_detached_popup_initial_and_reposition_configures_wire() {
 fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
     use crate::serialization::wayland::PointerEvent;
     use crate::serialization::wayland::PointerEventKind;
-    use crate::serialization::xdg_shell::PopupEvent;
 
     let mut h = WaylandTestHarness::new(true);
     let conn_id = h.conn_id.unwrap();
@@ -1813,9 +1817,6 @@ fn test_indexed_toplevel_and_popup_lookups_across_lifecycle() {
 
     use crate::serialization::geometry::Size;
     use crate::serialization::xdg_shell::DecorationMode;
-    use crate::serialization::xdg_shell::PopupConfigure;
-    use crate::serialization::xdg_shell::PopupConfigureKind;
-    use crate::serialization::xdg_shell::PopupEvent;
     use crate::serialization::xdg_shell::ToplevelConfigure;
     use crate::serialization::xdg_shell::ToplevelEvent;
     use crate::serialization::xdg_shell::WindowState;
@@ -1981,4 +1982,536 @@ fn test_indexed_toplevel_and_popup_lookups_across_lifecycle() {
     assert!(h.state.find_toplevel_surface(tl_sid).is_none());
     assert!(h.state.toplevel_surfaces.is_empty());
     assert!(h.state.popup_surfaces.is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_skip_zombie_roleless_commit_and_preserve_reuse_and_buffered_roleless_wire() {
+    let mut h = WaylandTestHarness::new(true);
+    let conn_id = h.conn_id.unwrap();
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let subcompositor = h.client_data.subcompositor.clone().unwrap();
+    let shm = h.client_data.shm.clone().unwrap();
+    let wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+    let viewporter = h.client_data.viewporter.clone().unwrap();
+    let spb_mgr = h.client_data.single_pixel_buffer_manager.clone().unwrap();
+
+    let (_pool, shm_buf) = create_test_shm_buffer_with_bytes(
+        &shm,
+        &h.qh,
+        2,
+        2,
+        8,
+        wl_shm::Format::Argb8888,
+        &[0x42; 16],
+    );
+
+    // 1. Initial empty roleless commit (even with `wp_viewport` attached) does
+    //    not emit a wire `Commit` or mark the surface committed.
+    let empty_surface = compositor.create_surface(&h.qh, ());
+    let empty_vp = viewporter.get_viewport(&empty_surface, &h.qh, ());
+    empty_vp.set_destination(120, 90);
+    empty_surface.commit();
+    h.roundtrip();
+    let empty_sid = h.server_surface_id(&empty_surface);
+    assert!(
+        h.drain_requests().is_empty(),
+        "Initial empty roleless commit must not emit SurfaceRequestPayload::Commit.",
+    );
+    assert!(!h.state.session_ref().is_surface_committed(empty_sid));
+
+    // 2. Toplevel destroy followed by trailing `attach(NULL)` + `commit()` with
+    //    `wp_viewport` still attached emits NO trailing `Commit`, while reusing
+    //    the `wl_surface` with a fresh `xdg_toplevel` forwards its full
+    //    double-buffered state (including updated `viewport_state`).
+    let tl_surface = compositor.create_surface(&h.qh, ());
+    let tl_xdg = wm_base.get_xdg_surface(&tl_surface, &h.qh, ());
+    let tl = tl_xdg.get_toplevel(&h.qh, ());
+    let tl_vp = viewporter.get_viewport(&tl_surface, &h.qh, ());
+    tl_vp.set_destination(640, 480);
+    tl_surface.commit();
+    h.roundtrip();
+    let tl_sid = h.server_surface_id(&tl_surface);
+    h.configure_toplevel(tl_sid);
+    tl_surface.attach(Some(&shm_buf), 0, 0);
+    tl_surface.commit();
+    h.roundtrip();
+    h.drain_requests();
+
+    tl.destroy();
+    tl_xdg.destroy();
+    h.roundtrip();
+    let tl_destroy_reqs = h.drain_requests();
+    assert!(tl_destroy_reqs.iter().any(|r| matches!(
+        r,
+        Request::Toplevel(ToplevelRequest {
+            surface,
+            payload: ToplevelRequestPayload::Destroyed,
+        }) if surface.surface == tl_sid
+    )));
+
+    tl_vp.set_destination(320, 240);
+    tl_surface.attach(None, 0, 0);
+    tl_surface.commit();
+    h.roundtrip();
+    let trailing_tl_reqs = h.drain_requests();
+    assert!(
+        trailing_tl_reqs.is_empty(),
+        "Trailing roleless attach(NULL)+commit after toplevel destroy must not send Commit: {trailing_tl_reqs:?}",
+    );
+    assert!(!h.state.session_ref().is_surface_committed(tl_sid));
+
+    let tl_xdg2 = wm_base.get_xdg_surface(&tl_surface, &h.qh, ());
+    let _tl2 = tl_xdg2.get_toplevel(&h.qh, ());
+    tl_surface.commit();
+    h.roundtrip();
+    let reuse_reqs = h.drain_requests();
+    let reused_state = reuse_reqs
+        .iter()
+        .find_map(|r| match r {
+            Request::Surface(SurfaceRequest {
+                surface,
+                payload: SurfaceRequestPayload::Commit(st),
+            }) if surface.surface == tl_sid => Some(st),
+            _ => None,
+        })
+        .expect("Reusing wl_surface with a new xdg_toplevel must forward Commit.");
+    assert!(matches!(reused_state.role, Some(Role::XdgToplevel(_))));
+    assert_eq!(
+        reused_state.viewport_state.and_then(|vp| vp.dst),
+        Some((320, 240).into()),
+    );
+    h.configure_toplevel(tl_sid);
+
+    // 3. Popup destroy followed by trailing `attach(NULL)` + `commit()` with
+    //    `wp_viewport` still attached emits NO trailing `Commit`.
+    let popup_surface = compositor.create_surface(&h.qh, ());
+    let popup_xdg = wm_base.get_xdg_surface(&popup_surface, &h.qh, ());
+    let pos = wm_base.create_positioner(&h.qh, ());
+    pos.set_size(200, 100);
+    pos.set_anchor_rect(10, 10, 1, 1);
+    let popup = popup_xdg.get_popup(Some(&tl_xdg2), &pos, &h.qh, ());
+    let popup_vp = viewporter.get_viewport(&popup_surface, &h.qh, ());
+    popup_vp.set_destination(200, 100);
+    popup_surface.commit();
+    h.roundtrip();
+    let popup_sid = h.server_surface_id(&popup_surface);
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
+            surface_id: popup_sid,
+            position: (10, 10).into(),
+            width: 200,
+            height: 100,
+            kind: PopupConfigureKind::Initial,
+        }))),
+    );
+    h.roundtrip();
+    popup_surface.attach(Some(&shm_buf), 0, 0);
+    popup_surface.commit();
+    h.roundtrip();
+    h.drain_requests();
+
+    popup.destroy();
+    popup_xdg.destroy();
+    h.roundtrip();
+    let popup_destroy_reqs = h.drain_requests();
+    assert!(popup_destroy_reqs.iter().any(|r| matches!(
+        r,
+        Request::Popup(PopupRequest {
+            surface,
+            payload: PopupRequestPayload::Destroyed,
+        }) if surface.surface == popup_sid
+    )));
+
+    popup_surface.attach(None, 0, 0);
+    popup_surface.commit();
+    h.roundtrip();
+    let trailing_popup_reqs = h.drain_requests();
+    assert!(
+        trailing_popup_reqs.is_empty(),
+        "Trailing roleless attach(NULL)+commit after popup destroy must not send Commit: {trailing_popup_reqs:?}",
+    );
+    assert!(!h.state.session_ref().is_surface_committed(popup_sid));
+
+    popup_vp.destroy();
+    popup_surface.destroy();
+    h.roundtrip();
+    assert!(h.drain_requests().iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Destroyed,
+        }) if surface.surface == popup_sid
+    )));
+
+    // 4. Roleless surfaces attaching a real `wl_shm` buffer (`New`), a
+    //    `SinglePixel` buffer, or owning a child `wl_subsurface` MUST still
+    //    forward normally.
+    let roleless_shm = compositor.create_surface(&h.qh, ());
+    roleless_shm.attach(Some(&shm_buf), 0, 0);
+    roleless_shm.commit();
+    h.roundtrip();
+    let roleless_shm_sid = h.server_surface_id(&roleless_shm);
+    assert!(h.drain_requests().iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == roleless_shm_sid
+            && st.role.is_none()
+            && matches!(st.buffer, Some(BufferAssignment::New(_)))
+    )));
+
+    let spb_color = SinglePixelBuffer {
+        r: 0,
+        g: u32::MAX,
+        b: 0,
+        a: u32::MAX,
+    };
+    let spb_buf = spb_mgr.create_u32_rgba_buffer(
+        spb_color.r,
+        spb_color.g,
+        spb_color.b,
+        spb_color.a,
+        &h.qh,
+        (),
+    );
+    let roleless_spb = compositor.create_surface(&h.qh, ());
+    roleless_spb.attach(Some(&spb_buf), 0, 0);
+    roleless_spb.commit();
+    h.roundtrip();
+    let roleless_spb_sid = h.server_surface_id(&roleless_spb);
+    assert!(h.drain_requests().iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == roleless_spb_sid
+            && st.role.is_none()
+            && st.buffer == Some(BufferAssignment::SinglePixel(spb_color))
+    )));
+
+    let roleless_parent = compositor.create_surface(&h.qh, ());
+    let sub_child = compositor.create_surface(&h.qh, ());
+    let _sub = subcompositor.get_subsurface(&sub_child, &roleless_parent, &h.qh, ());
+    sub_child.commit();
+    roleless_parent.commit();
+    h.roundtrip();
+    let roleless_parent_sid = h.server_surface_id(&roleless_parent);
+    let sub_child_sid = h.server_surface_id(&sub_child);
+    assert!(h.drain_requests().iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == roleless_parent_sid
+            && st.role.is_none()
+            && st.z_ordered_children.iter().any(|c| c.id == sub_child_sid)
+    )));
+
+    empty_vp.destroy();
+    tl_vp.destroy();
+    spb_buf.destroy();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_popup_configure_ignores_nonreactive_and_v2_while_forwarding_v3_reactive_wire() {
+    let mut h = WaylandTestHarness::new(true);
+    let conn_id = h.conn_id.unwrap();
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let shm = h.client_data.shm.clone().unwrap();
+    let wm_base = h.client_data.xdg_wm_base.clone().unwrap();
+
+    let (_pool, shm_buf) = create_test_shm_buffer_with_bytes(
+        &shm,
+        &h.qh,
+        2,
+        2,
+        8,
+        wl_shm::Format::Argb8888,
+        &[0x33; 16],
+    );
+
+    let popup_server_geometry = |h: &WaylandTestHarness, sid: WlSurfaceId| {
+        let popup = h.state.find_popup_surface(sid).unwrap();
+        compositor::with_states(popup.wl_surface(), |states| {
+            let attrs = states
+                .data_map
+                .get::<XdgPopupSurfaceData>()
+                .unwrap()
+                .lock()
+                .unwrap();
+            (attrs.current_server_state().geometry, attrs.server_pending)
+        })
+    };
+
+    let parent_surface = compositor.create_surface(&h.qh, ());
+    let parent_xdg = wm_base.get_xdg_surface(&parent_surface, &h.qh, ());
+    let _parent_tl = parent_xdg.get_toplevel(&h.qh, ());
+    parent_surface.commit();
+    h.roundtrip();
+    let parent_sid = h.server_surface_id(&parent_surface);
+    h.configure_toplevel(parent_sid);
+    h.client_data.configures.clear();
+
+    // 1. v3+ non-reactive popup: initial configure forwards; subsequent
+    //    `Reactive` and reconnect `Initial` configures are cleanly ignored
+    //    without mutating pending geometry or emitting extra wire configures.
+    let nonreactive_surface = compositor.create_surface(&h.qh, ());
+    let nonreactive_xdg = wm_base.get_xdg_surface(&nonreactive_surface, &h.qh, ());
+    let nonreactive_pos = wm_base.create_positioner(&h.qh, ());
+    nonreactive_pos.set_size(200, 150);
+    nonreactive_pos.set_anchor_rect(10, 10, 1, 1);
+    let _nonreactive_popup =
+        nonreactive_xdg.get_popup(Some(&parent_xdg), &nonreactive_pos, &h.qh, ());
+    nonreactive_surface.commit();
+    h.roundtrip();
+    let nonreactive_sid = h.server_surface_id(&nonreactive_surface);
+
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
+            surface_id: nonreactive_sid,
+            position: (40, 20).into(),
+            width: 200,
+            height: 150,
+            kind: PopupConfigureKind::Initial,
+        }))),
+    );
+    h.roundtrip();
+    assert_eq!(
+        h.client_data.configures,
+        vec![
+            ClientConfigureEvent::Popup {
+                x: 40,
+                y: 20,
+                width: 200,
+                height: 150,
+            },
+            ClientConfigureEvent::SurfaceConfigure,
+        ]
+    );
+    nonreactive_surface.attach(Some(&shm_buf), 0, 0);
+    nonreactive_surface.commit();
+    h.roundtrip();
+    h.client_data.configures.clear();
+
+    for extra_kind in [PopupConfigureKind::Reactive, PopupConfigureKind::Initial] {
+        h.state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
+                surface_id: nonreactive_sid,
+                position: (99, 88).into(),
+                width: 300,
+                height: 250,
+                kind: extra_kind,
+            }))),
+        );
+        h.roundtrip();
+        assert!(
+            h.client_data.configures.is_empty(),
+            "Non-reactive popup must ignore follow-up {extra_kind:?} configure: {:?}",
+            h.client_data.configures,
+        );
+        let (cur_geo, pending) = popup_server_geometry(&h, nonreactive_sid);
+        assert_eq!(
+            cur_geo,
+            smithay::utils::Rectangle::new((40, 20).into(), (200, 150).into())
+        );
+        assert!(
+            pending.is_none(),
+            "Ignored configure must not mutate server_pending: {pending:?}",
+        );
+    }
+
+    // 2. v2 (`< EVT_REPOSITIONED_SINCE`) popup ignores subsequent configures cleanly.
+    let wm_base_global_name = h
+        .client_data
+        .registry_events
+        .iter()
+        .find_map(|ev| match ev {
+            WireRegistryEvent::Global {
+                name, interface, ..
+            } if interface == "xdg_wm_base" => Some(*name),
+            _ => None,
+        })
+        .expect("xdg_wm_base global must be advertised");
+    let wm_base_v2 = h
+        .client_data
+        .registry
+        .as_ref()
+        .unwrap()
+        .bind::<XdgWmBase, _, _>(wm_base_global_name, 2, &h.qh, ());
+    let v2_parent_surface = compositor.create_surface(&h.qh, ());
+    let v2_parent_xdg = wm_base_v2.get_xdg_surface(&v2_parent_surface, &h.qh, ());
+    let _v2_parent_tl = v2_parent_xdg.get_toplevel(&h.qh, ());
+    v2_parent_surface.commit();
+    h.roundtrip();
+    let v2_parent_sid = h.server_surface_id(&v2_parent_surface);
+    h.configure_toplevel(v2_parent_sid);
+    h.client_data.configures.clear();
+
+    let v2_popup_surface = compositor.create_surface(&h.qh, ());
+    let v2_popup_xdg = wm_base_v2.get_xdg_surface(&v2_popup_surface, &h.qh, ());
+    let v2_pos = wm_base_v2.create_positioner(&h.qh, ());
+    v2_pos.set_size(160, 100);
+    v2_pos.set_anchor_rect(15, 25, 1, 1);
+    let _v2_popup = v2_popup_xdg.get_popup(Some(&v2_parent_xdg), &v2_pos, &h.qh, ());
+    v2_popup_surface.commit();
+    h.roundtrip();
+    let v2_popup_sid = h.server_surface_id(&v2_popup_surface);
+    assert_eq!(
+        h.state
+            .find_popup_surface(v2_popup_sid)
+            .unwrap()
+            .xdg_popup()
+            .version(),
+        2,
+    );
+
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
+            surface_id: v2_popup_sid,
+            position: (15, 25).into(),
+            width: 160,
+            height: 100,
+            kind: PopupConfigureKind::Initial,
+        }))),
+    );
+    h.roundtrip();
+    assert_eq!(
+        h.client_data.configures,
+        vec![
+            ClientConfigureEvent::Popup {
+                x: 15,
+                y: 25,
+                width: 160,
+                height: 100,
+            },
+            ClientConfigureEvent::SurfaceConfigure,
+        ]
+    );
+    v2_popup_surface.attach(Some(&shm_buf), 0, 0);
+    v2_popup_surface.commit();
+    h.roundtrip();
+    h.client_data.configures.clear();
+
+    for extra_kind in [PopupConfigureKind::Reactive, PopupConfigureKind::Initial] {
+        h.state.handle_event(
+            conn_id,
+            RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
+                surface_id: v2_popup_sid,
+                position: (50, 60).into(),
+                width: 180,
+                height: 120,
+                kind: extra_kind,
+            }))),
+        );
+        h.roundtrip();
+        assert!(h.client_data.configures.is_empty());
+        let (cur_geo, pending) = popup_server_geometry(&h, v2_popup_sid);
+        assert_eq!(
+            cur_geo,
+            smithay::utils::Rectangle::new((15, 25).into(), (160, 100).into())
+        );
+        assert!(pending.is_none());
+    }
+
+    // 3. v3+ reactive popup: ignores a premature `Reactive` configure before
+    //    the popup has mapped, then forwards `Reactive` configures with updated
+    //    geometry once mapped.
+    let reactive_surface = compositor.create_surface(&h.qh, ());
+    let reactive_xdg = wm_base.get_xdg_surface(&reactive_surface, &h.qh, ());
+    let reactive_pos = wm_base.create_positioner(&h.qh, ());
+    reactive_pos.set_size(180, 90);
+    reactive_pos.set_anchor_rect(10, 12, 1, 1);
+    reactive_pos.set_reactive();
+    let _reactive_popup = reactive_xdg.get_popup(Some(&parent_xdg), &reactive_pos, &h.qh, ());
+    reactive_surface.commit();
+    h.roundtrip();
+    let reactive_sid = h.server_surface_id(&reactive_surface);
+
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
+            surface_id: reactive_sid,
+            position: (10, 12).into(),
+            width: 180,
+            height: 90,
+            kind: PopupConfigureKind::Initial,
+        }))),
+    );
+    h.roundtrip();
+    assert_eq!(
+        h.client_data.configures,
+        vec![
+            ClientConfigureEvent::Popup {
+                x: 10,
+                y: 12,
+                width: 180,
+                height: 90,
+            },
+            ClientConfigureEvent::SurfaceConfigure,
+        ]
+    );
+    h.client_data.configures.clear();
+
+    // Premature reactive configure before client commits its first buffer.
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
+            surface_id: reactive_sid,
+            position: (20, 22).into(),
+            width: 190,
+            height: 95,
+            kind: PopupConfigureKind::Reactive,
+        }))),
+    );
+    h.roundtrip();
+    assert!(h.client_data.configures.is_empty());
+    let (cur_geo, pending) = popup_server_geometry(&h, reactive_sid);
+    assert_eq!(
+        cur_geo,
+        smithay::utils::Rectangle::new((10, 12).into(), (180, 90).into())
+    );
+    assert!(pending.is_none());
+
+    // Map the reactive popup; subsequent `Reactive` configure MUST forward.
+    reactive_surface.attach(Some(&shm_buf), 0, 0);
+    reactive_surface.commit();
+    h.roundtrip();
+    h.client_data.configures.clear();
+
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::Popup(PopupEvent::Configure(PopupConfigure {
+            surface_id: reactive_sid,
+            position: (30, 45).into(),
+            width: 210,
+            height: 110,
+            kind: PopupConfigureKind::Reactive,
+        }))),
+    );
+    h.roundtrip();
+    assert_eq!(
+        h.client_data.configures,
+        vec![
+            ClientConfigureEvent::Popup {
+                x: 30,
+                y: 45,
+                width: 210,
+                height: 110,
+            },
+            ClientConfigureEvent::SurfaceConfigure,
+        ]
+    );
+    let (cur_geo, pending) = popup_server_geometry(&h, reactive_sid);
+    assert_eq!(
+        cur_geo,
+        smithay::utils::Rectangle::new((30, 45).into(), (210, 110).into())
+    );
+    assert!(pending.is_none());
 }

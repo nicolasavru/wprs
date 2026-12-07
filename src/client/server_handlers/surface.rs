@@ -225,6 +225,30 @@ impl WprsClientState {
             .is_some_and(BufferAssignment::is_pixel_buffer);
         let buffer_removed = matches!(buffer_assignment, Some(BufferAssignment::Removed));
 
+        let surface_exists = self
+            .remote_display
+            .clients
+            .get(&client_id)
+            .is_some_and(|client| client.surfaces.contains_key(&surface_id));
+        if !was_preserved
+            && !surface_exists
+            && surface_state.role.is_none()
+            && matches!(buffer_assignment, None | Some(BufferAssignment::Removed))
+            && !surface_state
+                .z_ordered_children
+                .iter()
+                .any(|child| child.id != surface_id)
+        {
+            if buffer_removed {
+                self.selection
+                    .clear_pending_toplevel_drag_attach_for(target);
+                self.decode_pipeline
+                    .drop_video_decoder(client_id, surface_id)
+                    .log_and_ignore(loc!());
+            }
+            return Ok(());
+        }
+
         let local_shm_buffer = if let Some(buf_ref) = local_shm_ref {
             match self.local_shm.create_buffer(
                 buf_ref,

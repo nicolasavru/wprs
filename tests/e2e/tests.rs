@@ -19156,3 +19156,241 @@ fn e2e_local_scm_rights_shm_auto_reconnect_preserves_windows() {
     assert!(final_stats.partial_damage_frames >= 1);
     assert_eq!(final_stats.speshka_fallbacks, 0);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_csd_underlay_shadow_dialog_popup_configure_and_clean_teardown() {
+    let mut h = E2eHarness::with_default_options("csd-underlay-popup-teardown");
+
+    // 1. CSD toplevel with `wp_viewport` + underlay drop-shadow subsurface
+    //    placed below parent at `(-20, -20)` with an empty click-through
+    //    `input_region` and its own `wp_viewport`.
+    let parent_pixels = make_pattern_frame(320, 240, 11);
+    let (parent, _parent_buf) = map_initial_toplevel(
+        &mut h,
+        "CSD Main Window",
+        "org.wprs.e2e.csd.shadow",
+        Some(ClientDecoMode::ClientSide),
+        320,
+        240,
+        &parent_pixels,
+    );
+    let parent_vp = h.app.get_viewport(&parent.surface);
+    parent_vp.set_destination(320, 240);
+
+    let shadow = h.app.create_subsurface(&parent.surface, -20, -20, true);
+    shadow.subsurface.place_below(&parent.surface);
+    let empty_input_region = h.app.create_region();
+    shadow.surface.set_input_region(Some(&empty_input_region));
+    empty_input_region.destroy();
+    let shadow_vp = h.app.get_viewport(&shadow.surface);
+    shadow_vp.set_destination(360, 280);
+    let shadow_pixels = make_pattern_frame(180, 140, 22);
+    let shadow_buf = h
+        .app
+        .create_shm_buffer(180, 140, wl_shm::Format::Argb8888, &shadow_pixels);
+    shadow.surface.attach(Some(&shadow_buf.wl_buffer), 0, 0);
+    shadow.surface.damage_buffer(0, 0, 180, 140);
+    shadow.surface.commit();
+    parent.surface.commit();
+    h.app.flush();
+
+    let host_parent_id = h.host.toplevel_surface(0).id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "underlay drop-shadow subsurface and viewports committed on host",
+        |h| {
+            let z = h.host.toplevel_z_order(0);
+            z.len() == 2
+                && h.host
+                    .surface_record(&z[0])
+                    .is_some_and(|rec| rec.buffer.is_some() && rec.viewport_dst.is_some())
+                && h.host.toplevel_viewport_dst(0) == Some((320, 240).into())
+        },
+    );
+
+    let z_order = h.host.toplevel_z_order(0).to_vec();
+    assert_eq!(
+        z_order[1], host_parent_id,
+        "Underlay shadow must sit below parent in host z-order: {z_order:?}",
+    );
+    let host_shadow = h
+        .host
+        .surface_record(&z_order[0])
+        .expect("Missing host record for underlay shadow subsurface.");
+    assert_eq!(host_shadow.subsurface_location, Some((-20, -20)));
+    assert_eq!(host_shadow.subsurface_sync, Some(true));
+    assert_eq!(host_shadow.input_region, Some(Region::new()));
+    assert_eq!(host_shadow.viewport_dst, Some((360, 280).into()));
+
+    // 2. Child dialog toplevel (`set_parent`) with `wp_viewport`.
+    let dialog_pixels = make_pattern_frame(240, 160, 33);
+    let (dialog, _dialog_buf) = map_initial_toplevel(
+        &mut h,
+        "Transient Dialog",
+        "org.wprs.e2e.csd.dialog",
+        Some(ClientDecoMode::ClientSide),
+        240,
+        160,
+        &dialog_pixels,
+    );
+    dialog.xdg_toplevel.set_parent(Some(&parent.xdg_toplevel));
+    let dialog_vp = h.app.get_viewport(&dialog.surface);
+    dialog_vp.set_destination(240, 160);
+    dialog.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "dialog viewport committed on host", |h| {
+        h.host.toplevel_count() == 2 && h.host.toplevel_viewport_dst(1) == Some((240, 160).into())
+    });
+
+    // 3. Non-reactive popup receiving an extra host configure after initial
+    //    configure must not error, crash, or deliver a bogus second configure.
+    let popup_placement = PopupPlacement {
+        width: 120,
+        height: 80,
+        anchor_x: 16,
+        anchor_y: 20,
+        anchor_w: 24,
+        anchor_h: 16,
+        offset_x: 4,
+        offset_y: 4,
+    };
+    let popup = h.app.create_popup(&dialog.xdg_surface, popup_placement);
+    let popup_xdg_id = popup.xdg_surface.id();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "initial non-reactive popup configure",
+        |h| {
+            h.app
+                .state
+                .popup_configures
+                .iter()
+                .any(|cfg| cfg.xdg_surface_id == popup_xdg_id)
+        },
+    );
+    let init_popup_cfg = h
+        .app
+        .state
+        .popup_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == popup_xdg_id)
+        .expect("Initial popup configure must exist.")
+        .clone();
+    let popup_vp = h.app.get_viewport(&popup.surface);
+    popup_vp.set_destination(120, 80);
+    popup.xdg_surface.ack_configure(init_popup_cfg.serial);
+    popup.xdg_surface.set_window_geometry(0, 0, 120, 80);
+    let popup_pixels = make_pattern_frame(120, 80, 44);
+    let popup_buf = h
+        .app
+        .create_shm_buffer(120, 80, wl_shm::Format::Argb8888, &popup_pixels);
+    popup.surface.attach(Some(&popup_buf.wl_buffer), 0, 0);
+    popup.surface.damage_buffer(0, 0, 120, 80);
+    popup.surface.commit();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "popup mapped on host", |h| {
+        h.host.popup_count() == 1
+            && h.host
+                .popup_buffer(0)
+                .is_some_and(|snap| snap.commit_count >= 1)
+    });
+
+    let configures_before_spurious = h.app.state.popup_configures.len();
+    h.host.send_spurious_popup_configure(0, 99, 77, 150, 95);
+    for _ in 0..8 {
+        h.roundtrip_app();
+        h.pump_once();
+    }
+    assert_eq!(
+        h.app.state.popup_configures.len(),
+        configures_before_spurious,
+        "Extra host xdg_popup.configure on non-reactive popup must be ignored cleanly.",
+    );
+    assert_eq!(h.host.popup_count(), 1);
+    assert!(h.server.is_running());
+    assert!(h.server.state().serializer.other_end_connected());
+    assert!(h.client.is_some());
+
+    // 4. Teardown via `xdg_popup`/`xdg_toplevel` destroy + `xdg_surface.destroy`
+    //    + trailing `wl_surface.attach(NULL)` + `commit()` (while `wp_viewport`
+    //    is still alive) + `wl_surface.destroy()` must create ZERO zombie host
+    //    `wl_surface` or `wp_viewport` objects.
+    let created_before_teardown = h.host.state.created_surfaces;
+
+    popup.xdg_popup.destroy();
+    popup.xdg_surface.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host popup destroyed", |h| {
+        h.host.popup_count() == 0
+    });
+    popup.surface.attach(None, 0, 0);
+    popup.surface.commit();
+    h.app.flush();
+    for _ in 0..6 {
+        h.roundtrip_app();
+        h.pump_once();
+    }
+    assert_eq!(
+        h.host.state.created_surfaces, created_before_teardown,
+        "Trailing roleless unmap commit on torn-down popup created a zombie host surface.",
+    );
+    popup_vp.destroy();
+    popup.surface.destroy();
+    h.app.flush();
+    for _ in 0..4 {
+        h.roundtrip_app();
+        h.pump_once();
+    }
+    assert_eq!(h.host.state.created_surfaces, created_before_teardown);
+
+    let dialog_surface = dialog.destroy_role();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host dialog toplevel destroyed", |h| {
+        h.host.toplevel_count() == 1
+    });
+    dialog_surface.attach(None, 0, 0);
+    dialog_surface.commit();
+    h.app.flush();
+    for _ in 0..6 {
+        h.roundtrip_app();
+        h.pump_once();
+    }
+    assert_eq!(
+        h.host.state.created_surfaces, created_before_teardown,
+        "Trailing roleless unmap commit on torn-down dialog created a zombie host surface.",
+    );
+    dialog_vp.destroy();
+    dialog_surface.destroy();
+    h.app.flush();
+
+    shadow_vp.destroy();
+    shadow.subsurface.destroy();
+    shadow.surface.destroy();
+    let parent_surface = parent.destroy_role();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host main toplevel destroyed", |h| {
+        h.host.toplevel_count() == 0
+    });
+    parent_surface.attach(None, 0, 0);
+    parent_surface.commit();
+    h.app.flush();
+    for _ in 0..6 {
+        h.roundtrip_app();
+        h.pump_once();
+    }
+    assert_eq!(
+        h.host.state.created_surfaces, created_before_teardown,
+        "Trailing roleless unmap commit on torn-down main toplevel created a zombie host surface.",
+    );
+
+    parent_vp.destroy();
+    parent_surface.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "all host surfaces cleaned up", |h| {
+        h.host.state.surfaces.is_empty()
+    });
+    assert_eq!(
+        h.host.state.created_surfaces, created_before_teardown,
+        "No zombie host wl_surface may be created during teardown.",
+    );
+}

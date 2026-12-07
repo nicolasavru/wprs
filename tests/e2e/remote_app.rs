@@ -3410,13 +3410,17 @@ pub struct AppToplevel {
 }
 
 impl AppToplevel {
-    pub fn destroy(self) {
+    pub fn destroy_role(self) -> WlSurface {
         if let Some(decoration) = self.decoration {
             decoration.destroy();
         }
         self.xdg_toplevel.destroy();
         self.xdg_surface.destroy();
-        self.surface.destroy();
+        self.surface
+    }
+
+    pub fn destroy(self) {
+        self.destroy_role().destroy();
     }
 }
 

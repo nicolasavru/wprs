@@ -45,6 +45,7 @@ use smithay::output::Output;
 use smithay::output::PhysicalProperties;
 use smithay::reexports::calloop::timer::TimeoutAction;
 use smithay::reexports::calloop::timer::Timer;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::DisplayHandle;
@@ -63,7 +64,9 @@ use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::fractional_scale::FractionalScaleStateUserData;
+use smithay::wayland::shell::xdg::PopupCachedState;
 use smithay::wayland::shell::xdg::ToplevelStateSet;
+use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
 
 use crate::args;
 use crate::compositor_utils;
@@ -2174,17 +2177,50 @@ impl WprsServerState {
             .find_popup_surface(configure.surface_id)
             .location(loc!())?;
         debug!("matched popup surface {:?}", configure.surface_id);
-        surface.with_pending_state(|state| {
-            state.geometry = Rectangle::new(
-                configure.position.into(),
-                (configure.width, configure.height).into(),
-            );
-        });
+        let geometry = Rectangle::new(
+            configure.position.into(),
+            (configure.width, configure.height).into(),
+        );
         match configure.kind {
             PopupConfigureKind::Reposition { token } => {
+                surface.with_pending_state(|state| {
+                    state.geometry = geometry;
+                });
                 surface.send_repositioned(token);
             },
             PopupConfigureKind::Initial | PopupConfigureKind::Reactive => {
+                let can_configure = compositor::with_states(surface.wl_surface(), |states| {
+                    let attrs = states
+                        .data_map
+                        .get::<XdgPopupSurfaceData>()
+                        .expect("popup surface missing XdgPopupSurfaceData")
+                        .lock()
+                        .unwrap();
+                    if !attrs.initial_configure_sent {
+                        return true;
+                    }
+                    if surface.xdg_popup().version() < xdg_popup::EVT_REPOSITIONED_SINCE {
+                        return false;
+                    }
+                    states
+                        .cached_state
+                        .get::<PopupCachedState>()
+                        .current()
+                        .last_acked
+                        .as_ref()
+                        .is_some_and(|c| c.state.positioner.reactive)
+                });
+                if !can_configure {
+                    debug!(
+                        surface_id = ?configure.surface_id,
+                        kind = ?configure.kind,
+                        "Ignoring host xdg_popup.configure for already-configured non-reactive or v<3 popup.",
+                    );
+                    return Ok(());
+                }
+                surface.with_pending_state(|state| {
+                    state.geometry = geometry;
+                });
                 surface.send_configure().log_and_ignore(loc!());
             },
         }

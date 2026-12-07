@@ -215,6 +215,7 @@ use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
 use smithay::wayland::selection::primary_selection;
 use smithay::wayland::selection::primary_selection::PrimarySelectionHandler;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
+use smithay::wayland::shell::xdg::PopupCachedState;
 use smithay::wayland::shell::xdg::PopupSurface;
 use smithay::wayland::shell::xdg::PositionerState;
 use smithay::wayland::shell::xdg::SurfaceCachedState;
@@ -315,6 +316,7 @@ pub struct HostSurfaceRecord {
     pub window_geometry: Option<Rectangle<i32, Logical>>,
     pub viewport_src: Option<Rectangle<f64, Logical>>,
     pub viewport_dst: Option<Size<i32, Logical>>,
+    pub input_region: Option<Region>,
     pub buffer_scale: i32,
     pub content_type: ContentType,
     pub has_content_type_state: bool,
@@ -1036,6 +1038,7 @@ impl MockHostState {
 
                 let mut attrs_guard = surface_data.cached_state.get::<SurfaceAttributes>();
                 let attrs = attrs_guard.current();
+                record.input_region = attrs.input_region.as_ref().map(Region::from);
                 record.buffer_scale = attrs.buffer_scale;
 
                 match attrs.buffer.take() {
@@ -6175,6 +6178,43 @@ impl MockHost {
 
     pub fn popup_geometry(&self, idx: usize) -> Rectangle<i32, Logical> {
         self.state.popups[idx].with_pending_state(|state| state.geometry)
+    }
+
+    /// Simulates a host compositor emitting an extra `xdg_popup.configure`
+    /// without `repositioned` for an already-mapped non-reactive popup.
+    pub fn send_spurious_popup_configure(
+        &mut self,
+        idx: usize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) {
+        let popup = self.state.popups[idx].clone();
+        popup.with_pending_state(|state| {
+            state.geometry = Rectangle::new((x, y).into(), (width, height).into());
+        });
+        let prev_reactive = compositor::with_states(popup.wl_surface(), |states| {
+            let mut cached = states.cached_state.get::<PopupCachedState>();
+            let last_acked = cached
+                .current()
+                .last_acked
+                .as_mut()
+                .expect("Popup must be mapped before sending an extra configure.");
+            mem::replace(&mut last_acked.state.positioner.reactive, true)
+        });
+        popup
+            .send_configure()
+            .expect("Extra host popup configure should succeed.");
+        compositor::with_states(popup.wl_surface(), |states| {
+            let mut cached = states.cached_state.get::<PopupCachedState>();
+            if let Some(last_acked) = cached.current().last_acked.as_mut() {
+                last_acked.state.positioner.reactive = prev_reactive;
+            }
+        });
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
     }
 
     pub fn dismiss_popup(&mut self, idx: usize) {

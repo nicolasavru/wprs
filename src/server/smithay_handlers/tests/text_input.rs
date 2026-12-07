@@ -70,9 +70,12 @@ fn test_text_input_v1_enter_leave_multi_client_late_bind_double_buffer_and_done_
         .clone()
         .expect("Client 1 must bind zwp_text_input_manager_v3.");
     let comp1 = h.client_data.compositor.clone().unwrap();
+    let wm_base1 = h.client_data.xdg_wm_base.clone().unwrap();
     let seat1 = h.client_data.seat.clone().unwrap();
 
     let surf1 = comp1.create_surface(&h.qh, ());
+    let xdg1 = wm_base1.get_xdg_surface(&surf1, &h.qh, ());
+    let _tl1 = xdg1.get_toplevel(&h.qh, ());
     let surf1_proto = surf1.id().protocol_id();
     surf1.commit();
     h.roundtrip();
@@ -85,9 +88,12 @@ fn test_text_input_v1_enter_leave_multi_client_late_bind_double_buffer_and_done_
         .clone()
         .expect("Client 2 must bind zwp_text_input_manager_v3.");
     let comp2 = extra.client_data.compositor.clone().unwrap();
+    let wm_base2 = extra.client_data.xdg_wm_base.clone().unwrap();
     let seat2 = extra.client_data.seat.clone().unwrap();
 
     let surf2 = comp2.create_surface(&extra.qh, ());
+    let xdg2 = wm_base2.get_xdg_surface(&surf2, &extra.qh, ());
+    let _tl2 = xdg2.get_toplevel(&extra.qh, ());
     let surf2_proto = surf2.id().protocol_id();
     surf2.commit();
     h.roundtrip_extra(&mut extra);
@@ -360,9 +366,12 @@ fn test_text_input_lock_disconnect_destroy_and_surface_destroy_ordering_wire() {
         .clone()
         .expect("wprsd must advertise zwp_text_input_manager_v3.");
     let comp = h.client_data.compositor.clone().unwrap();
+    let wm_base = h.client_data.xdg_wm_base.clone().unwrap();
     let seat = h.client_data.seat.clone().unwrap();
 
     let surf = comp.create_surface(&h.qh, ());
+    let xdg = wm_base.get_xdg_surface(&surf, &h.qh, ());
+    let tl = xdg.get_toplevel(&h.qh, ());
     let surf_proto = surf.id().protocol_id();
     surf.commit();
     h.roundtrip();
@@ -477,6 +486,8 @@ fn test_text_input_lock_disconnect_destroy_and_surface_destroy_ordering_wire() {
     };
 
     events2.lock().unwrap().clear();
+    tl.destroy();
+    xdg.destroy();
     surf.destroy();
     h.roundtrip();
     assert_eq!(
