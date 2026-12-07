@@ -42,12 +42,14 @@ use crate::serialization::wayland::WlSurfaceId;
 
 trait SubSurfaceNode {
     fn subsurface_parent(&self) -> Option<WlSurfaceId>;
+    fn subsurface_sync(&self) -> Option<bool>;
     fn has_non_subsurface_role(&self) -> bool;
     fn z_ordered_children(&self) -> &[SubsurfacePosition];
     fn z_ordered_children_mut(&mut self) -> &mut Vec<SubsurfacePosition>;
     /// Destroys the active `wl_subsurface` while keeping the underlying
     /// `wl_surface` alive. Returns the previous parent ID if detached.
     fn detach_local_subsurface(&mut self) -> Option<WlSurfaceId>;
+    fn draw_buffer(&mut self) -> Result<()>;
 }
 
 impl SubSurfaceNode for RemoteSurface {
@@ -56,6 +58,13 @@ impl SubSurfaceNode for RemoteSurface {
             .as_ref()
             .and_then(Role::as_sub_surface)
             .map(|sub| sub.parent)
+    }
+
+    fn subsurface_sync(&self) -> Option<bool> {
+        self.role
+            .as_ref()
+            .and_then(Role::as_sub_surface)
+            .map(|sub| sub.sync)
     }
 
     fn has_non_subsurface_role(&self) -> bool {
@@ -82,6 +91,10 @@ impl SubSurfaceNode for RemoteSurface {
         let parent_id = subsurface.parent;
         self.local_surface = Some(subsurface.into_surface());
         Some(parent_id)
+    }
+
+    fn draw_buffer(&mut self) -> Result<()> {
+        Self::draw_buffer(self)
     }
 }
 
@@ -342,31 +355,48 @@ pub(crate) fn populate_subsurfaces(
     )
 }
 
-fn commit_sync_children_impl(
+fn commit_sync_children_impl<S: SubSurfaceNode>(
     surface_id: WlSurfaceId,
-    surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
+    surfaces: &mut HashMap<WlSurfaceId, S>,
     parent_is_sync: bool,
+    visited: &mut HashSet<WlSurfaceId>,
 ) -> Result<()> {
+    if !visited.insert(surface_id) {
+        return Ok(());
+    }
     let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
-    let surface_is_sync = remote_surface
-        .role
-        .as_ref()
-        .location(loc!())?
-        .as_sub_surface()
-        .location(loc!())?
-        .sync;
+    let surface_is_sync = remote_surface.subsurface_sync().location(loc!())?;
     let is_sync = parent_is_sync | surface_is_sync;
     if is_sync {
         remote_surface.draw_buffer()?;
     }
 
-    let children = surfaces
-        .get(&surface_id)
-        .location(loc!())?
-        .z_ordered_children
-        .clone();
+    let children = remote_surface.z_ordered_children().to_vec();
     for child in children.into_iter().filter(|c| c.id != surface_id) {
-        commit_sync_children_impl(child.id, surfaces, is_sync).location(loc!())?;
+        commit_sync_children_impl(child.id, surfaces, is_sync, visited).location(loc!())?;
+    }
+    Ok(())
+}
+
+fn commit_sync_children_in<S: SubSurfaceNode>(
+    surface_id: WlSurfaceId,
+    surfaces: &mut HashMap<WlSurfaceId, S>,
+) -> Result<()> {
+    let Some(surface) = surfaces.get(&surface_id) else {
+        return Ok(());
+    };
+
+    // If the current surface is a sync subsurface, then don't process its
+    // children and let them be processed when the closest desync ancestor is
+    // being processed.
+    if surface.subsurface_sync() == Some(true) {
+        return Ok(());
+    }
+
+    let mut visited = HashSet::from([surface_id]);
+    let children = surface.z_ordered_children().to_vec();
+    for child in children.into_iter().filter(|c| c.id != surface_id) {
+        commit_sync_children_impl(child.id, surfaces, false, &mut visited)?;
     }
     Ok(())
 }
@@ -424,24 +454,7 @@ pub(crate) fn commit_sync_children(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
 ) -> Result<()> {
-    let Some(surface) = surfaces.get(&surface_id) else {
-        return Ok(());
-    };
-
-    // If the current surface is a sync subsurface, then don't process its
-    // children and let them be processed when the closest desync ancestor is
-    // being processed.
-    if let Some(Role::SubSurface(subsurface)) = &surface.role
-        && subsurface.sync
-    {
-        return Ok(());
-    }
-
-    let children = surface.z_ordered_children.clone();
-    for child in children.into_iter().filter(|c| c.id != surface_id) {
-        commit_sync_children_impl(child.id, surfaces, false)?;
-    }
-    Ok(())
+    commit_sync_children_in(surface_id, surfaces)
 }
 
 pub(crate) fn reorder_subsurfaces(

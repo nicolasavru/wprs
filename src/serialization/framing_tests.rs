@@ -2222,13 +2222,23 @@ fn test_read_exact_bounded_capacity_and_untrusted_cap() {
         assert!(CompressedTile::read_framed(&[rect], *has_alpha, &mut short_reader).is_err());
     }
 
-    // Unbounded `Vec::<u8>::framed_read` keeps `TILE_PIXELS` initial-cap
-    // protection against huge forged lengths on truncated streams.
-    for forged_len in [0x4000_0000u32, u32::MAX] {
+    // `Vec::<u8>::framed_read` rejects lengths above `MAX_OBJECT_UNCOMPRESSED_BYTES`
+    // immediately and keeps `TILE_PIXELS` initial-cap protection for valid-but-large
+    // truncated streams.
+    for forged_len in [
+        MAX_OBJECT_UNCOMPRESSED_BYTES as u32,
+        (MAX_OBJECT_UNCOMPRESSED_BYTES as u32) + 1,
+        0x4000_0000u32,
+        u32::MAX,
+    ] {
         let mut forged = Vec::new();
         forged_len.framed_write(&mut forged).unwrap();
         forged.extend_from_slice(&[1, 2, 3, 4]);
-        assert!(Vec::<u8>::framed_read(&mut forged.as_slice()).is_err());
+        let mut rdr = forged.as_slice();
+        assert!(Vec::<u8>::framed_read(&mut rdr).is_err());
+        if forged_len as usize > MAX_OBJECT_UNCOMPRESSED_BYTES {
+            assert_eq!(rdr.len(), 4);
+        }
     }
 
     // Valid > TILE_PIXELS payloads still round-trip through `Vec::<u8>::framed_read`.
@@ -2542,4 +2552,140 @@ fn test_video_frame_framing_roundtrip_and_bounds() {
     bad_frame.dst_width = 256;
     bad_frame.encoded_width = 300;
     assert!(bad_frame.validate().is_err());
+}
+
+#[test]
+fn test_vec_u8_and_object_bound_invariants() {
+    assert!(
+        zstd_compress_bound(MAX_OBJECT_UNCOMPRESSED_BYTES) <= MAX_OBJECT_COMPRESSED_BYTES,
+        "MAX_OBJECT_COMPRESSED_BYTES ({MAX_OBJECT_COMPRESSED_BYTES}) must cover zstd compress_bound({MAX_OBJECT_UNCOMPRESSED_BYTES}) ({})",
+        zstd_compress_bound(MAX_OBJECT_UNCOMPRESSED_BYTES)
+    );
+
+    // `Vec::<u8>::framed_read` rejects `MAX_OBJECT_UNCOMPRESSED_BYTES + 1`
+    // immediately without draining trailing stream bytes.
+    let mut oversized_vec = Vec::new();
+    (MAX_OBJECT_UNCOMPRESSED_BYTES + 1)
+        .framed_write(&mut oversized_vec)
+        .unwrap();
+    oversized_vec.extend_from_slice(&[0x5Au8; 16]);
+    let mut rdr = oversized_vec.as_slice();
+    assert!(Vec::<u8>::framed_read(&mut rdr).is_err());
+    assert_eq!(rdr.len(), 16);
+
+    // Truncated `VideoFrame` claiming `MAX_VIDEO_FRAME_PAYLOAD_BYTES` fails
+    // cleanly without preallocating the full 16 MiB payload buffer.
+    let mut truncated_video = [0u8; VIDEO_FRAME_HEADER_LEN];
+    truncated_video[24..28].copy_from_slice(&640i32.to_be_bytes());
+    truncated_video[28..32].copy_from_slice(&360i32.to_be_bytes());
+    truncated_video[32..36].copy_from_slice(&(640i32 * 4).to_be_bytes());
+    truncated_video[36] = u8::from(BufferFormat::Xrgb8888);
+    truncated_video[37] = u8::from(VideoCodec::Av1);
+    truncated_video[38] = u8::from(VideoColorSpace::Bt709Full);
+    truncated_video[40..44].copy_from_slice(&640u32.to_be_bytes());
+    truncated_video[44..48].copy_from_slice(&360u32.to_be_bytes());
+    truncated_video[48..52].copy_from_slice(&(MAX_VIDEO_FRAME_PAYLOAD_BYTES as u32).to_be_bytes());
+    let mut video_wire = truncated_video.to_vec();
+    video_wire.extend_from_slice(&[0xAB; 4]);
+    assert!(VideoFrame::framed_read(&mut video_wire.as_slice()).is_err());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_object_compressor_and_decompressor_size_bounds() {
+    assert!(
+        zstd_safe::compress_bound(MAX_OBJECT_UNCOMPRESSED_BYTES) <= MAX_OBJECT_COMPRESSED_BYTES
+    );
+
+    let mut comp = ObjectCompressor::new(1).unwrap();
+    let mut decomp = ObjectDecompressor::new().unwrap();
+
+    // Real tiny valid zstd decompression bomb expanding to
+    // `MAX_OBJECT_UNCOMPRESSED_BYTES + 1` bytes.
+    let bomb_raw = vec![0u8; MAX_OBJECT_UNCOMPRESSED_BYTES + 1];
+
+    // Write-side bounds reject oversized inputs before writing any bytes.
+    let mut comp_out = Vec::new();
+    assert!(comp.write_framed(&bomb_raw, &mut comp_out).is_err());
+    assert!(comp_out.is_empty());
+
+    let mut vec_out = Vec::new();
+    assert!(bomb_raw.framed_write(&mut vec_out).is_err());
+    assert!(vec_out.is_empty());
+
+    let mut raw_zstd = Compressor::new(1).unwrap();
+    let bomb_zstd = raw_zstd.compress(&bomb_raw).unwrap();
+    assert!(
+        bomb_zstd.len() < 64 * 1024,
+        "expected tiny compressed bomb frame, got {} bytes",
+        bomb_zstd.len()
+    );
+    drop(bomb_raw);
+
+    // 1. `uncompressed_size = MAX_OBJECT_UNCOMPRESSED_BYTES + 1` with a real
+    // zstd bomb payload must be rejected immediately before reading compressed
+    // bytes or growing `output_buf` / `compressed_scratch`.
+    let mut bomb_wire = Vec::new();
+    (MAX_OBJECT_UNCOMPRESSED_BYTES + 1)
+        .framed_write(&mut bomb_wire)
+        .unwrap();
+    u8::from(CompressionTag::Zstd)
+        .framed_write(&mut bomb_wire)
+        .unwrap();
+    bomb_zstd.len().framed_write(&mut bomb_wire).unwrap();
+    bomb_wire.extend_from_slice(&bomb_zstd);
+    let mut bomb_rdr = bomb_wire.as_slice();
+    assert!(decomp.read_framed_with(&mut bomb_rdr, |_| Ok(())).is_err());
+    assert_eq!(bomb_rdr.len(), 4 + bomb_zstd.len());
+    assert!(decomp.output_buf.is_empty());
+    assert!(decomp.compressed_scratch.is_empty());
+
+    // 2. Crafted `uncompressed_size = u32::MAX` also fails immediately.
+    let mut huge_uncomp_wire = Vec::new();
+    u32::MAX.framed_write(&mut huge_uncomp_wire).unwrap();
+    u8::from(CompressionTag::Zstd)
+        .framed_write(&mut huge_uncomp_wire)
+        .unwrap();
+    huge_uncomp_wire.extend_from_slice(&[0xCC; 12]);
+    let mut huge_uncomp_rdr = huge_uncomp_wire.as_slice();
+    assert!(
+        decomp
+            .read_framed_with(&mut huge_uncomp_rdr, |_| Ok(()))
+            .is_err()
+    );
+    assert_eq!(huge_uncomp_rdr.len(), 12);
+    assert!(decomp.output_buf.is_empty());
+    assert!(decomp.compressed_scratch.is_empty());
+
+    // 3. `compressed_len = MAX_OBJECT_COMPRESSED_BYTES + 1` (and `u32::MAX`)
+    // must be rejected immediately before reading payload bytes or allocating
+    // `compressed_scratch`.
+    for bad_compressed_len in [MAX_OBJECT_COMPRESSED_BYTES + 1, u32::MAX as usize] {
+        let mut oversized_comp_wire = Vec::new();
+        (MAX_RAW_OBJECT_BYTES + 128)
+            .framed_write(&mut oversized_comp_wire)
+            .unwrap();
+        u8::from(CompressionTag::Zstd)
+            .framed_write(&mut oversized_comp_wire)
+            .unwrap();
+        bad_compressed_len
+            .framed_write(&mut oversized_comp_wire)
+            .unwrap();
+        oversized_comp_wire.extend_from_slice(&[0xDD; 16]);
+        let mut comp_rdr = oversized_comp_wire.as_slice();
+        assert!(decomp.read_framed_with(&mut comp_rdr, |_| Ok(())).is_err());
+        assert_eq!(comp_rdr.len(), 16);
+        assert!(decomp.compressed_scratch.is_empty());
+        assert!(decomp.output_buf.is_empty());
+    }
+
+    // 4. Normal payload still round-trips and reuses high-water `output_buf`.
+    let normal: Vec<u8> = (0..16_384).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect();
+    let mut normal_wire = Vec::new();
+    comp.write_framed(&normal, &mut normal_wire).unwrap();
+    let decoded = decomp
+        .read_framed_with(&mut normal_wire.as_slice(), |s| Ok(s.to_vec()))
+        .unwrap();
+    assert_eq!(decoded, normal);
+    assert_eq!(decomp.output_buf.len(), normal.len());
 }

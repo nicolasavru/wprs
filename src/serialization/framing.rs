@@ -573,7 +573,7 @@ fn read_exact_vec<R: Read>(stream: &mut R, len: usize) -> Result<Vec<u8>> {
 }
 
 /// Reads an exact known `len` bytes from `stream`, capping initial capacity so
-/// truncated streams with unbounded length headers cannot trigger oversized
+/// truncated streams with large length headers cannot trigger oversized
 /// pre-allocations.
 fn read_exact_vec_capped<R: Read>(stream: &mut R, len: usize) -> Result<Vec<u8>> {
     read_exact_vec_with_cap(stream, len, len.min(TILE_PIXELS))
@@ -660,8 +660,25 @@ impl Framed for usize {
     }
 }
 
+/// Hard upper bound on uncompressed framed object and byte-vector payload size
+/// (64 MiB).
+pub const MAX_OBJECT_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Hard upper bound on compressed zstd object payload size (65 MiB; strictly
+/// greater than `zstd_safe::compress_bound(MAX_OBJECT_UNCOMPRESSED_BYTES)`).
+pub const MAX_OBJECT_COMPRESSED_BYTES: usize = MAX_OBJECT_UNCOMPRESSED_BYTES + 1024 * 1024;
+
+const_assert!(MAX_OBJECT_UNCOMPRESSED_BYTES <= u32::MAX as usize);
+const_assert!(MAX_OBJECT_COMPRESSED_BYTES <= u32::MAX as usize);
+
 impl Framed for Vec<u8> {
     fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        if self.len() > MAX_OBJECT_UNCOMPRESSED_BYTES {
+            bail!(
+                "Framed byte vector length {} exceeds MAX_OBJECT_UNCOMPRESSED_BYTES ({MAX_OBJECT_UNCOMPRESSED_BYTES}).",
+                self.len()
+            );
+        }
         self.len().framed_write(stream).location(loc!())?;
         stream.write_all(self).location(loc!())?;
         Ok(())
@@ -669,6 +686,11 @@ impl Framed for Vec<u8> {
 
     fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
         let len = u32::framed_read(stream).location(loc!())? as usize;
+        if len > MAX_OBJECT_UNCOMPRESSED_BYTES {
+            bail!(
+                "Framed byte vector length {len} exceeds MAX_OBJECT_UNCOMPRESSED_BYTES ({MAX_OBJECT_UNCOMPRESSED_BYTES})."
+            );
+        }
         read_exact_vec_capped(stream, len)
     }
 }
@@ -701,6 +723,8 @@ enum CompressionTag {
 /// (wire-format contract; ~1 Gbps breakeven for serial level-1 object framing).
 const MAX_RAW_OBJECT_BYTES: usize = 4096;
 
+const_assert!(MAX_RAW_OBJECT_BYTES <= MAX_OBJECT_UNCOMPRESSED_BYTES);
+
 pub struct ObjectCompressor {
     compressor: Compressor<'static>,
     zstd_scratch: Vec<u8>,
@@ -715,8 +739,13 @@ impl ObjectCompressor {
     }
 
     pub fn write_framed<W: Write>(&mut self, data: &[u8], stream: &mut W) -> Result<usize> {
-        let uncompressed_len =
-            u32::try_from(data.len()).context(loc!(), "framed object exceeds u32::MAX")?;
+        if data.len() > MAX_OBJECT_UNCOMPRESSED_BYTES {
+            bail!(
+                "Framed object length {} exceeds MAX_OBJECT_UNCOMPRESSED_BYTES ({MAX_OBJECT_UNCOMPRESSED_BYTES}).",
+                data.len()
+            );
+        }
+        let uncompressed_len = data.len() as u32;
         if data.len() > MAX_RAW_OBJECT_BYTES {
             let bound = zstd_safe::compress_bound(data.len());
             self.zstd_scratch.clear();
@@ -725,8 +754,12 @@ impl ObjectCompressor {
                 .compressor
                 .compress_to_buffer(data, &mut self.zstd_scratch)
                 .location(loc!())?;
-            let compressed_u32 = u32::try_from(compressed_len)
-                .context(loc!(), "compressed object exceeds u32::MAX")?;
+            if compressed_len > MAX_OBJECT_COMPRESSED_BYTES {
+                bail!(
+                    "Compressed object length {compressed_len} exceeds MAX_OBJECT_COMPRESSED_BYTES ({MAX_OBJECT_COMPRESSED_BYTES})."
+                );
+            }
+            let compressed_u32 = compressed_len as u32;
             write_fixed::<9, _>(stream, |cur| {
                 cur.put_u32(uncompressed_len);
                 cur.put_u8(CompressionTag::Zstd.into());
@@ -790,7 +823,17 @@ impl ObjectDecompressor {
 
         let output_slice: &[u8] = match tag {
             CompressionTag::Zstd => {
+                if uncompressed_size > MAX_OBJECT_UNCOMPRESSED_BYTES {
+                    bail!(
+                        "Compressed object uncompressed length {uncompressed_size} exceeds MAX_OBJECT_UNCOMPRESSED_BYTES ({MAX_OBJECT_UNCOMPRESSED_BYTES})."
+                    );
+                }
                 let compressed_len = usize::framed_read(stream).location(loc!())?;
+                if compressed_len > MAX_OBJECT_COMPRESSED_BYTES {
+                    bail!(
+                        "Compressed object length {compressed_len} exceeds MAX_OBJECT_COMPRESSED_BYTES ({MAX_OBJECT_COMPRESSED_BYTES})."
+                    );
+                }
                 self.compressed_scratch.clear();
                 let read = stream
                     .take(compressed_len as u64)
@@ -2897,7 +2940,7 @@ impl Framed for VideoFrame {
             ))
         })
         .location(loc!())?;
-        frame.payload = read_exact_vec(stream, payload_len).location(loc!())?;
+        frame.payload = read_exact_vec_capped(stream, payload_len).location(loc!())?;
         Ok(frame)
     }
 }

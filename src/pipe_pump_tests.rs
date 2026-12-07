@@ -315,6 +315,7 @@ fn test_pipe_pump_byte_cap_idle_timeout_epipe_and_cancel_on_drop() {
         max_transfer_bytes: 128 * 1024,
         max_queued_write_bytes: 128 * 1024,
         idle_timeout: Duration::from_millis(200),
+        max_concurrent_transfers: DEFAULT_MAX_CONCURRENT_TRANSFERS,
     };
     let mut event_loop: EventLoop<TestPumpHost> = EventLoop::try_new().unwrap();
     let mut host = TestPumpHost {
@@ -478,4 +479,211 @@ fn test_pipe_pump_byte_cap_idle_timeout_epipe_and_cancel_on_drop() {
     drop(host);
     let mut got_drop = Vec::new();
     assert_eq!(File::from(r_drop).read_to_end(&mut got_drop).unwrap(), 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_pipe_pump_max_concurrent_transfers_cap() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use smithay::reexports::calloop::EventLoop;
+
+    assert_eq!(
+        PipePumpConfig::default().max_concurrent_transfers,
+        DEFAULT_MAX_CONCURRENT_TRANSFERS
+    );
+
+    let config = PipePumpConfig {
+        max_concurrent_transfers: 3,
+        ..PipePumpConfig::default()
+    };
+    let mut event_loop: EventLoop<TestPumpHost> = EventLoop::try_new().unwrap();
+    let mut host = TestPumpHost {
+        pump: PipePump::with_config(event_loop.handle(), config),
+    };
+    assert_eq!(host.pump.active_transfer_count(), 0);
+
+    // Fill all 3 slots across readers, writers, and relays combined.
+    let (r1, _w1_held) = create_nonblocking_read_pipe().unwrap();
+    let (r2, w2) = create_nonblocking_read_pipe().unwrap();
+    let (rel_src_r, _rel_src_w_held) = create_nonblocking_read_pipe().unwrap();
+    let (_rel_dst_r_held, rel_dst_w) = create_nonblocking_read_pipe().unwrap();
+
+    host.pump.start_read(TransferId(1), r1, |_| true);
+    assert!(host.pump.start_write(TransferId(2), w2));
+    host.pump.start_relay(rel_src_r, rel_dst_w);
+    assert_eq!(host.pump.active_reader_count(), 1);
+    assert_eq!(host.pump.active_writer_count(), 1);
+    assert_eq!(host.pump.active_relay_count(), 1);
+    assert_eq!(host.pump.active_transfer_count(), 3);
+
+    // 1. (cap + 1)th `start_read` emits immediate `empty_eof`, closes its fd,
+    // and leaves active count unchanged.
+    let (rej_r, rej_w) = create_nonblocking_read_pipe().unwrap();
+    let rej_chunks: Rc<RefCell<Vec<DataToTransfer>>> = Rc::new(RefCell::new(Vec::new()));
+    let rej_chunks_cb = Rc::clone(&rej_chunks);
+    host.pump.start_read(TransferId(100), rej_r, move |chunk| {
+        rej_chunks_cb.borrow_mut().push(chunk);
+        true
+    });
+    assert_eq!(*rej_chunks.borrow(), vec![DataToTransfer::empty_eof()]);
+    assert_eq!(
+        File::from(rej_w).write(b"x").unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+    assert_eq!(host.pump.active_transfer_count(), 3);
+
+    // 2. (cap + 1)th `start_write` returns false, closes its fd immediately so
+    // the destination sees EOF, and subsequent `push_chunk` drops cleanly.
+    let (rej_dst_r, rej_dst_w) = create_nonblocking_read_pipe().unwrap();
+    assert!(!host.pump.start_write(TransferId(101), rej_dst_w));
+    let mut got_rej = Vec::new();
+    assert_eq!(File::from(rej_dst_r).read_to_end(&mut got_rej).unwrap(), 0);
+    host.pump.push_chunk(
+        TransferId(101),
+        DataToTransfer::final_chunk(b"ignored".to_vec()),
+    );
+    assert_eq!(host.pump.active_transfer_count(), 3);
+
+    // 3. (cap + 1)th `start_relay` closes both fds immediately.
+    let (rej_rel_src_r, rej_rel_src_w) = create_nonblocking_read_pipe().unwrap();
+    let (rej_rel_dst_r, rej_rel_dst_w) = create_nonblocking_read_pipe().unwrap();
+    host.pump.start_relay(rej_rel_src_r, rej_rel_dst_w);
+    assert_eq!(
+        File::from(rej_rel_src_w).write(b"x").unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+    let mut got_rel_rej = Vec::new();
+    assert_eq!(
+        File::from(rej_rel_dst_r)
+            .read_to_end(&mut got_rel_rej)
+            .unwrap(),
+        0
+    );
+    assert_eq!(host.pump.active_transfer_count(), 3);
+
+    // 4. Overwriting an existing `transfer_id` while at cap removes the old
+    // entry first without leaking fds or exceeding the cap.
+    let (r1_rep, _w1_rep_held) = create_nonblocking_read_pipe().unwrap();
+    let rep_chunks: Rc<RefCell<Vec<DataToTransfer>>> = Rc::new(RefCell::new(Vec::new()));
+    let rep_chunks_cb = Rc::clone(&rep_chunks);
+    host.pump.start_read(TransferId(1), r1_rep, move |chunk| {
+        rep_chunks_cb.borrow_mut().push(chunk);
+        true
+    });
+    assert!(rep_chunks.borrow().is_empty());
+    assert_eq!(host.pump.active_transfer_count(), 3);
+
+    let (r2_rep, w2_rep) = create_nonblocking_read_pipe().unwrap();
+    assert!(host.pump.start_write(TransferId(2), w2_rep));
+    // Replaced old writer fd (`w2`) closed immediately.
+    let mut old_r2 = Vec::new();
+    assert_eq!(File::from(r2).read_to_end(&mut old_r2).unwrap(), 0);
+    assert_eq!(host.pump.active_transfer_count(), 3);
+
+    // 5. Finishing one transfer frees a slot for new writer, reader, and relay
+    // transfers.
+    host.pump
+        .push_chunk(TransferId(2), DataToTransfer::final_chunk(b"done".to_vec()));
+    assert_eq!(host.pump.active_transfer_count(), 2);
+    let mut got_r2_rep = Vec::new();
+    File::from(r2_rep).read_to_end(&mut got_r2_rep).unwrap();
+    assert_eq!(got_r2_rep, b"done");
+
+    // Accepted writer finishes cleanly.
+    let (new_w_r, new_w_w) = create_nonblocking_read_pipe().unwrap();
+    assert!(host.pump.start_write(TransferId(200), new_w_w));
+    assert_eq!(host.pump.active_transfer_count(), 3);
+    host.pump.push_chunk(
+        TransferId(200),
+        DataToTransfer::final_chunk(b"fresh-write".to_vec()),
+    );
+    assert_eq!(host.pump.active_transfer_count(), 2);
+    let mut got_new_w = Vec::new();
+    File::from(new_w_r).read_to_end(&mut got_new_w).unwrap();
+    assert_eq!(got_new_w, b"fresh-write");
+
+    // Accepted reader streams payload and frees slot on EOF.
+    let (new_r_r, new_r_w) = create_nonblocking_read_pipe().unwrap();
+    File::from(new_r_w).write_all(b"fresh-read").unwrap();
+    let new_r_chunks: Rc<RefCell<Vec<DataToTransfer>>> = Rc::new(RefCell::new(Vec::new()));
+    let new_r_chunks_cb = Rc::clone(&new_r_chunks);
+    host.pump
+        .start_read(TransferId(201), new_r_r, move |chunk| {
+            new_r_chunks_cb.borrow_mut().push(chunk);
+            true
+        });
+    assert_eq!(host.pump.active_transfer_count(), 3);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.pump.active_transfer_count() > 2 {
+        assert!(Instant::now() < deadline, "new reader did not finish");
+        event_loop
+            .dispatch(Some(Duration::from_millis(5)), &mut host)
+            .unwrap();
+    }
+    assert_eq!(
+        *new_r_chunks.borrow(),
+        vec![DataToTransfer::final_chunk(b"fresh-read".to_vec())]
+    );
+
+    // Accepted relay copies payload and frees slot on EOF.
+    let (new_rel_src_r, new_rel_src_w) = create_nonblocking_read_pipe().unwrap();
+    let (new_rel_dst_r, new_rel_dst_w) = create_nonblocking_read_pipe().unwrap();
+    File::from(new_rel_src_w).write_all(b"fresh-relay").unwrap();
+    host.pump.start_relay(new_rel_src_r, new_rel_dst_w);
+    assert_eq!(host.pump.active_transfer_count(), 3);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.pump.active_transfer_count() > 2 {
+        assert!(Instant::now() < deadline, "new relay did not finish");
+        event_loop
+            .dispatch(Some(Duration::from_millis(5)), &mut host)
+            .unwrap();
+    }
+    let mut got_new_rel = Vec::new();
+    File::from(new_rel_dst_r)
+        .read_to_end(&mut got_new_rel)
+        .unwrap();
+    assert_eq!(got_new_rel, b"fresh-relay");
+
+    // 6. Zero cap rejects every transfer immediately.
+    let zero_loop: EventLoop<TestPumpHost> = EventLoop::try_new().unwrap();
+    let mut zero_host = TestPumpHost {
+        pump: PipePump::with_config(
+            zero_loop.handle(),
+            PipePumpConfig {
+                max_concurrent_transfers: 0,
+                ..PipePumpConfig::default()
+            },
+        ),
+    };
+    let (zr, zw) = create_nonblocking_read_pipe().unwrap();
+    let zero_eof = Rc::new(RefCell::new(false));
+    let zero_eof_cb = Rc::clone(&zero_eof);
+    zero_host.pump.start_read(TransferId(1), zr, move |chunk| {
+        if chunk.eof && chunk.data.is_empty() {
+            *zero_eof_cb.borrow_mut() = true;
+        }
+        true
+    });
+    assert!(*zero_eof.borrow());
+    assert_eq!(
+        File::from(zw).write(b"x").unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+    let (zwr, zww) = create_nonblocking_read_pipe().unwrap();
+    assert!(!zero_host.pump.start_write(TransferId(2), zww));
+    let mut zgot = Vec::new();
+    assert_eq!(File::from(zwr).read_to_end(&mut zgot).unwrap(), 0);
+    let (zrr, zrw) = create_nonblocking_read_pipe().unwrap();
+    let (zdr, zdw) = create_nonblocking_read_pipe().unwrap();
+    zero_host.pump.start_relay(zrr, zdw);
+    assert_eq!(
+        File::from(zrw).write(b"x").unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+    assert_eq!(File::from(zdr).read_to_end(&mut zgot).unwrap(), 0);
+    assert_eq!(zero_host.pump.active_transfer_count(), 0);
+    drop(zero_host);
+    drop(zero_loop);
 }

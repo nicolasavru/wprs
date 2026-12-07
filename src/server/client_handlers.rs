@@ -3257,17 +3257,18 @@ impl WprsServerState {
             return;
         }
         let transfer_id = self.data_device_state.selection.allocate_transfer_id();
-        self.pipe_pump.start_write(transfer_id, fd);
-        self.serializer
-            .writer()
-            .send(SendType::Object(Request::Selection(
-                SelectionMessage::Read {
-                    kind,
-                    selection_id,
-                    transfer_id,
-                    mime_type,
-                },
-            )));
+        if self.pipe_pump.start_write(transfer_id, fd) {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Selection(
+                    SelectionMessage::Read {
+                        kind,
+                        selection_id,
+                        transfer_id,
+                        mime_type,
+                    },
+                )));
+        }
     }
 
     pub(crate) fn request_host_dnd_transfer(
@@ -3280,16 +3281,19 @@ impl WprsServerState {
             return;
         }
         let transfer_id = self.data_device_state.selection.allocate_transfer_id();
-        self.pipe_pump.start_write(transfer_id, fd);
-        self.serializer
-            .writer()
-            .send(SendType::Object(Request::Data(
-                DataRequest::DestinationRequest(DataDestinationRequest::DnDRequestDataTransfer {
-                    offer_id,
-                    mime_type,
-                    transfer_id,
-                }),
-            )));
+        if self.pipe_pump.start_write(transfer_id, fd) {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Data(
+                    DataRequest::DestinationRequest(
+                        DataDestinationRequest::DnDRequestDataTransfer {
+                            offer_id,
+                            mime_type,
+                            transfer_id,
+                        },
+                    ),
+                )));
+        }
     }
 
     #[instrument(skip_all, level = "debug")]

@@ -1359,17 +1359,20 @@ impl DataSourceHandler for WprsClientState {
             return;
         };
         let transfer_id = self.selection.coordinator.allocate_transfer_id();
-        self.pipe_pump
-            .start_write(transfer_id, OwnedFd::from(write_pipe));
-        self.serializer
-            .writer()
-            .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
-                DataSourceEvent::DnDSendRequested {
-                    source_id,
-                    mime_type: mime,
-                    transfer_id,
-                },
-            ))));
+        if self
+            .pipe_pump
+            .start_write(transfer_id, OwnedFd::from(write_pipe))
+        {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
+                    DataSourceEvent::DnDSendRequested {
+                        source_id,
+                        mime_type: mime,
+                        transfer_id,
+                    },
+                ))));
+        }
     }
 
     #[instrument(skip(self, _conn, _qh), level = "debug")]
