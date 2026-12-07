@@ -14418,7 +14418,13 @@ fn e2e_systemd_socket_activation_notify_watchdog_and_restart() {
     let notify_rx = UnixDatagram::bind(&notify_sock).unwrap();
 
     // Executable probe script acting as the XWayland backend to inspect what
-    // child processes inherit from `wprsd`.
+    // child processes inherit from `wprsd`. Read `/proc/self/status` first with
+    // POSIX shell builtins instead of spawning `grep` against `/proc/$$/status`:
+    // across `vfork()`, `dash` blocks all catchable signals in the parent and
+    // then restores an empty mask (`rt_sigprocmask(SIG_SETMASK, [])`), so a
+    // spawned `grep` racing ahead of the restore observes a transiently
+    // non-zero `SigBlk`, and any earlier external command (`env`, `readlink`)
+    // would wipe inherited blocked signals before the probe reads them.
     let probe_script = temp_dir.path().join("probe_xwayland.sh");
     let probe_done = temp_dir.path().join("probe.done");
     let probe_env = temp_dir.path().join("probe.env");
@@ -14427,11 +14433,18 @@ fn e2e_systemd_socket_activation_notify_watchdog_and_restart() {
     std::fs::write(
         &probe_script,
         format!(
-            "#!/bin/sh\nenv > '{}'\n: > '{}'\nfor fd in 3 4; do [ -e \"/proc/$$/fd/$fd\" ] && readlink \"/proc/$$/fd/$fd\" >> '{}' || true; done\ngrep '^SigBlk:' /proc/$$/status > '{}'\ntouch '{}'\n",
+            concat!(
+                "#!/bin/sh\n",
+                "while IFS= read -r line; do case \"$line\" in SigBlk:*) printf '%s\\n' \"$line\" > '{}'; break ;; esac; done < /proc/self/status\n",
+                "env > '{}'\n",
+                ": > '{}'\n",
+                "for fd in 3 4; do [ -e \"/proc/$$/fd/$fd\" ] && readlink \"/proc/$$/fd/$fd\" >> '{}' || true; done\n",
+                "touch '{}'\n",
+            ),
+            probe_sigblk.display(),
             probe_env.display(),
             probe_fds.display(),
             probe_fds.display(),
-            probe_sigblk.display(),
             probe_done.display(),
         ),
     )
