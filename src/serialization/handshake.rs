@@ -279,29 +279,32 @@ impl fmt::Display for DisconnectReason {
 
 impl Error for DisconnectReason {}
 
+/// Wire status returned by `wprsd` in [`ServerHandshake`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
 #[repr(u8)]
-pub(crate) enum HandshakeStatus {
+pub enum HandshakeStatus {
     Accepted = 0,
     AlreadyConnected = 1,
     VersionMismatch = 2,
 }
 
+/// Initial wire handshake frame sent by `wprsc` when connecting to `wprsd`.
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) struct ClientHandshake {
-    pub(crate) force: bool,
-    pub(crate) local_shm: bool,
-    pub(crate) version: String,
-    pub(crate) cache_resume: TileCacheResumeToken,
-    pub(crate) tile_cache_l2: TileCacheConfig,
-    pub(crate) supported_video_codecs: Vec<VideoCodec>,
+pub struct ClientHandshake {
+    pub force: bool,
+    pub local_shm: bool,
+    pub version: String,
+    pub cache_resume: TileCacheResumeToken,
+    pub tile_cache_l2: TileCacheConfig,
+    pub supported_video_codecs: Vec<VideoCodec>,
 }
 
+/// Wire handshake reply sent by `wprsd` in response to [`ClientHandshake`].
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) struct ServerHandshake {
-    pub(crate) status: HandshakeStatus,
-    pub(crate) server_version: String,
-    pub(crate) local_shm_probe: bool,
+pub struct ServerHandshake {
+    pub status: HandshakeStatus,
+    pub server_version: String,
+    pub local_shm_probe: bool,
 }
 
 fn write_handshake_frame_with_trailer<W: Write>(
@@ -386,7 +389,7 @@ fn validate_handshake_video_codecs(codecs: &[VideoCodec]) -> Result<()> {
 }
 
 impl ClientHandshake {
-    pub(crate) fn new(
+    pub fn new(
         force: bool,
         local_shm: bool,
         version: impl Into<String>,
@@ -404,7 +407,7 @@ impl ClientHandshake {
         }
     }
 
-    pub(crate) fn write_to<W: Write>(&self, stream: &mut W) -> Result<()> {
+    pub fn write_to<W: Write>(&self, stream: &mut W) -> Result<()> {
         self.tile_cache_l2.validate().location(loc!())?;
         validate_handshake_video_codecs(&self.supported_video_codecs).location(loc!())?;
         let mut flags = 0u8;
@@ -431,7 +434,7 @@ impl ClientHandshake {
         write_handshake_frame_with_trailer(flags, &self.version, &trailer[..trailer_len], stream)
     }
 
-    pub(crate) fn read_from<R: Read>(stream: &mut R) -> Result<Self> {
+    pub fn read_from<R: Read>(stream: &mut R) -> Result<Self> {
         let (flags, version) = read_handshake_frame(stream).location(loc!())?;
         if (flags & !HANDSHAKE_FLAGS_VALID) != 0 {
             bail!("Invalid client handshake flags: 0x{flags:02x}.");
@@ -512,7 +515,7 @@ impl ServerHandshake {
         }
     }
 
-    pub(crate) fn write_to<W: Write>(&self, stream: &mut W) -> Result<()> {
+    pub fn write_to<W: Write>(&self, stream: &mut W) -> Result<()> {
         let server_flags = if self.local_shm_probe {
             HANDSHAKE_SERVER_FLAG_LOCAL_SHM_PROBE
         } else {
@@ -526,7 +529,7 @@ impl ServerHandshake {
         )
     }
 
-    pub(crate) fn read_from<R: Read>(stream: &mut R) -> Result<Self> {
+    pub fn read_from<R: Read>(stream: &mut R) -> Result<Self> {
         let (status_byte, server_version) = read_handshake_frame(stream).location(loc!())?;
         let status = HandshakeStatus::try_from(status_byte).with_context(loc!(), || {
             format!("Invalid server handshake status tag: {status_byte}.")

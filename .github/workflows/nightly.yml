@@ -86,5 +86,37 @@ jobs:
       # presubmit and release-lto.
       - run: cargo +nightly test --locked --all-features -- --skip compile_fail
 
+  fuzz-smoke:
+    name: Fuzz smoke (ASan + SanCov)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master (2026-11-15)
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          workspaces: fuzz
+          shared-key: fuzz-smoke
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm llvm
+      - name: Build and run libFuzzer smoke passes (ASan + SanCov + LSan)
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v3 -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=4 -C llvm-args=-sanitizer-coverage-inline-8bit-counters -C llvm-args=-sanitizer-coverage-pc-table -C llvm-args=-sanitizer-coverage-trace-compares -Z sanitizer=address -C debug-assertions --cfg=rustix_use_libc"
+          ASAN_OPTIONS: "detect_leaks=1:symbolize=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          cargo +nightly build --manifest-path fuzz/Cargo.toml --locked --release --target x86_64-unknown-linux-gnu
+          corpus_dir="$(mktemp -d)"
+          trap 'rm -rf "$corpus_dir"' EXIT
+          for target in framed_read rkyv_wire decompress_and_unfilter; do
+            mkdir -p "$corpus_dir/$target"
+            echo "=== Fuzz smoke: $target ==="
+            cargo +nightly run --manifest-path fuzz/Cargo.toml --locked --release --target x86_64-unknown-linux-gnu --bin "$target" -- \
+              "$corpus_dir/$target" -artifact_prefix="$corpus_dir/${target}_" -max_total_time=15 -rss_limit_mb=2048 -max_len=65536 -print_final_stats=1
+          done
+
   postsubmit:
     uses: ./.github/workflows/presubmit.yml
