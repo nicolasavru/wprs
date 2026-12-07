@@ -1730,3 +1730,50 @@ fn test_wprsc_tight_decoded_damage_full_app_damage_scroll_dedup_and_coalescing()
         "same-size non-incremental frame must emit Full damage"
     );
 }
+
+#[cfg(not(feature = "av1"))]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_without_av1_rejects_unexpected_video_frame_and_requests_resync() {
+    use crate::serialization::VideoCodec;
+    use crate::serialization::VideoColorSpace;
+    use crate::serialization::VideoFrame;
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::wayland::BufferMetadata;
+
+    let mut h = ClientDndHarness::new();
+    let client_id = ClientId(11);
+    let sid = WlSurfaceId(1101);
+    let video_frame = VideoFrame {
+        frame_seq: 42,
+        client: client_id,
+        surface: sid,
+        metadata: BufferMetadata {
+            width: 128,
+            height: 128,
+            stride: 128 * 4,
+            format: BufferFormat::Xrgb8888,
+        },
+        codec: VideoCodec::Av1,
+        color_space: VideoColorSpace::Bt709Full,
+        encoded_width: 128,
+        encoded_height: 128,
+        is_keyframe: true,
+        payload: vec![0x12, 0x00, 0x0A, 0x0A],
+    };
+
+    h.client.handle_request(RecvType::VideoFrame(video_frame));
+    h.client.drain_pending_decode();
+
+    assert_eq!(
+        h.drain_events(),
+        vec![
+            Event::Surface(SurfaceEvent {
+                surface_id: sid,
+                payload: SurfaceEventPayload::BufferResyncRequested,
+            }),
+            Event::FrameAck { seq: 42 },
+        ],
+        "Unexpected AV1 VideoFrame without `av1` feature must trigger BufferResyncRequested before FrameAck.",
+    );
+}

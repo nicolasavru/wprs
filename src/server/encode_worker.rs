@@ -22,6 +22,7 @@
 //! commit ordering and connection-wide `ServerTileCache` lockstep.
 
 use std::thread;
+#[cfg(feature = "av1")]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -34,20 +35,28 @@ use crate::filtering;
 use crate::filtering::PreparedFrame;
 use crate::filtering::ServerTileCache;
 use crate::prelude::*;
+#[cfg(feature = "av1")]
 use crate::serialization::ClientId;
+#[cfg(feature = "av1")]
 use crate::serialization::VideoCodec;
+#[cfg(feature = "av1")]
 use crate::serialization::VideoColorSpace;
+#[cfg(feature = "av1")]
 use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::TileRect;
+#[cfg(feature = "av1")]
 use crate::serialization::wayland::ContentType;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::server::SyncedSurfaceBuffer;
 use crate::sharding_compression::ShardingCompressor;
+#[cfg(feature = "av1")]
 use crate::video::box_downscale_2x_bgra;
+#[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1Encoder;
+#[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1EncoderConfig;
 
 /// Codec-specific Phase-B payload for an [`EncodeJob`].
@@ -56,13 +65,16 @@ pub(crate) enum EncodeJobKind {
         header_wire_bytes: u64,
         tier0_mode: Option<CompressionMode>,
         track_lossy: bool,
+        #[cfg(feature = "av1")]
         had_copy_rects: bool,
+        #[cfg(feature = "av1")]
         content_type: ContentType,
         copy_rects: Vec<CopyRect>,
         clear_rects: Vec<TileRect>,
         prepared: PreparedFrame,
         tiles_tx: Sender<CompressedTile>,
     },
+    #[cfg(feature = "av1")]
     Video {
         client: ClientId,
         color_space: VideoColorSpace,
@@ -95,15 +107,21 @@ pub(crate) struct EncodeJob {
 /// Codec-specific completion payload returned in [`EncodeJobDone`].
 pub(crate) enum EncodeJobOutcome {
     Tiles {
+        #[cfg(feature = "av1")]
         dirty_pixels: u64,
+        #[cfg(feature = "av1")]
         photo_pixels: u64,
+        #[cfg(feature = "av1")]
         had_copy_rects: bool,
+        #[cfg(feature = "av1")]
         has_translucent_alpha: bool,
+        #[cfg(feature = "av1")]
         content_type: ContentType,
         disconnected: bool,
         cache_hits: u32,
         cache_puts: u32,
     },
+    #[cfg(feature = "av1")]
     Video {
         encoder: Option<Av1Encoder>,
         encode_duration: Duration,
@@ -134,7 +152,10 @@ pub(crate) struct EncodeJobDone {
     ),
     level = "debug"
 )]
-fn run_encode_job(mut job: EncodeJob, downscale_scratch: &mut Vec<u8>) -> EncodeJobDone {
+fn run_encode_job(
+    mut job: EncodeJob,
+    #[cfg(feature = "av1")] downscale_scratch: &mut Vec<u8>,
+) -> EncodeJobDone {
     #[cfg(test)]
     if let Some(hook) = job.test_hook.take() {
         hook();
@@ -148,7 +169,9 @@ fn run_encode_job(mut job: EncodeJob, downscale_scratch: &mut Vec<u8>) -> Encode
             header_wire_bytes,
             tier0_mode,
             track_lossy,
+            #[cfg(feature = "av1")]
             had_copy_rects,
+            #[cfg(feature = "av1")]
             content_type,
             copy_rects,
             clear_rects,
@@ -200,10 +223,15 @@ fn run_encode_job(mut job: EncodeJob, downscale_scratch: &mut Vec<u8>) -> Encode
                 tile_cache: job.tile_cache,
                 synced: job.synced,
                 outcome: EncodeJobOutcome::Tiles {
+                    #[cfg(feature = "av1")]
                     dirty_pixels: stats.dirty_pixels,
+                    #[cfg(feature = "av1")]
                     photo_pixels: stats.photo_pixels,
+                    #[cfg(feature = "av1")]
                     had_copy_rects,
+                    #[cfg(feature = "av1")]
                     has_translucent_alpha: stats.has_translucent_alpha,
+                    #[cfg(feature = "av1")]
                     content_type,
                     disconnected: stats.disconnected,
                     cache_hits: stats.cache_hits,
@@ -211,6 +239,7 @@ fn run_encode_job(mut job: EncodeJob, downscale_scratch: &mut Vec<u8>) -> Encode
                 },
             }
         },
+        #[cfg(feature = "av1")]
         EncodeJobKind::Video {
             client,
             color_space,
@@ -324,9 +353,14 @@ fn run_encode_job(mut job: EncodeJob, downscale_scratch: &mut Vec<u8>) -> Encode
 }
 
 fn encode_worker_loop(cmd_rx: Receiver<EncodeJob>, result_tx: channel::Sender<EncodeJobDone>) {
+    #[cfg(feature = "av1")]
     let mut downscale_scratch = Vec::new();
     while let Ok(job) = cmd_rx.recv() {
-        let done = run_encode_job(job, &mut downscale_scratch);
+        let done = run_encode_job(
+            job,
+            #[cfg(feature = "av1")]
+            &mut downscale_scratch,
+        );
         if result_tx.send(done).is_err() {
             break;
         }

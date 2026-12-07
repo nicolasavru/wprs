@@ -2735,3 +2735,59 @@ fn test_server_remote_host_id_persists_across_restarts_and_capabilities() {
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_server_negotiates_supported_video_codecs_across_reconnects() {
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        false,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+
+    // 1. Client advertising AV1 negotiates AV1 iff the server has the `av1` feature.
+    let (conn1, rx1) = state.serializer.connect_test_client();
+    state.handle_event(
+        conn1,
+        RecvType::Connected(ClientAttachInfo {
+            supported_video_codecs: vec![VideoCodec::Av1],
+            ..ClientAttachInfo::default()
+        }),
+    );
+    let mut caps1 = None;
+    while let Ok(msg) = rx1.try_recv() {
+        if let SendType::Object(Request::Capabilities(c)) = msg {
+            caps1 = Some(c);
+        }
+    }
+    let caps1 = caps1.expect("Connect must emit Capabilities");
+    assert_eq!(state.peer_supports_av1(), cfg!(feature = "av1"));
+    assert_eq!(
+        caps1.supported_video_codecs,
+        crate::video::supported_video_codecs()
+    );
+
+    // 2. Disconnect clears session state; reconnect with empty codecs disables AV1.
+    state.handle_event(conn1, RecvType::Disconnected);
+    assert!(!state.peer_supports_av1());
+
+    let (conn2, rx2) = state.serializer.connect_test_client();
+    state.handle_event(conn2, RecvType::Connected(ClientAttachInfo::default()));
+    let mut caps2 = None;
+    while let Ok(msg) = rx2.try_recv() {
+        if let SendType::Object(Request::Capabilities(c)) = msg {
+            caps2 = Some(c);
+        }
+    }
+    let caps2 = caps2.expect("Reconnect must emit Capabilities");
+    assert!(!state.peer_supports_av1());
+    assert!(caps2.supported_video_codecs.is_empty());
+}

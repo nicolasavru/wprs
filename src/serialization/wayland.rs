@@ -155,6 +155,7 @@ pub enum BufferFormat {
     Archive,
     Deserialize,
     Serialize,
+    serde_derive::Serialize,
     Debug,
     Copy,
     Clone,

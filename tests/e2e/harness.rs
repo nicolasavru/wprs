@@ -56,9 +56,11 @@ use wprs::serialization::Serializer;
 use wprs::serialization::ServerOptions;
 use wprs::serialization::TileCacheConfig;
 use wprs::serialization::TileCacheResumeToken;
+use wprs::serialization::VideoCodec;
 use wprs::server::WprsServerState;
 use wprs::server::smithay_handlers::ClientState;
 use wprs::time::BootTime;
+use wprs::video;
 
 use crate::mock_host::MockHost;
 use crate::pipe_io::AsyncPipeReader;
@@ -339,7 +341,7 @@ impl WprscNode {
     ) -> std::result::Result<(Self, Client), DisconnectReason> {
         let (serializer, initial_retry_reason) = match Serializer::new_client_with_options(
             &reconnect_config.socket_path,
-            reconnect_config.connect_options,
+            reconnect_config.connect_options.clone(),
         ) {
             Ok(serializer) => (serializer, None),
             Err(reason) if should_retry_disconnect(reconnect_config.auto_reconnect, &reason) => {
@@ -417,20 +419,37 @@ impl WprscNode {
         ))
     }
 
-    fn connect_with_local_shm(
+    fn connect_with_options(
         socket_path: &Path,
         host: &mut MockHost,
         options: ClientOptions,
         allow_local_shm: bool,
+        supported_video_codecs: Vec<VideoCodec>,
     ) -> (Self, Client) {
         let connect_options = ClientConnectOptions {
             force: true,
             tile_cache_l2: options.tile_cache_l2.clamped(),
             cache_resume: TileCacheResumeToken::NONE,
             allow_local_shm,
+            supported_video_codecs,
         };
         Self::try_connect(socket_path, host, options, connect_options)
             .expect("wprsc Serializer::new_client_with_options failed.")
+    }
+
+    fn connect_with_local_shm(
+        socket_path: &Path,
+        host: &mut MockHost,
+        options: ClientOptions,
+        allow_local_shm: bool,
+    ) -> (Self, Client) {
+        Self::connect_with_options(
+            socket_path,
+            host,
+            options,
+            allow_local_shm,
+            video::supported_video_codecs(),
+        )
     }
 
     fn connect(socket_path: &Path, host: &mut MockHost, options: ClientOptions) -> (Self, Client) {
@@ -465,9 +484,19 @@ impl WprscNode {
 /// Defaults to `allow_local_shm: false` so existing compressed/tile-cache/video
 /// E2E tests exercise the full wire codec path; local `SCM_RIGHTS` tests opt in
 /// explicitly via [`E2eHarness::with_config`].
-#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct E2eConfig {
     pub allow_local_shm: bool,
+    pub supported_video_codecs: Vec<VideoCodec>,
+}
+
+impl Default for E2eConfig {
+    fn default() -> Self {
+        Self {
+            allow_local_shm: false,
+            supported_video_codecs: video::supported_video_codecs(),
+        }
+    }
 }
 
 /// Raw byte-stream Unix socket proxy that forwards bytes only via `read`/`write`
@@ -629,6 +658,7 @@ impl E2eHarness {
         focus_host_data_device: bool,
         allow_local_shm: bool,
         use_raw_byte_proxy: bool,
+        supported_video_codecs: Vec<VideoCodec>,
     ) -> Self {
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
@@ -652,8 +682,13 @@ impl E2eHarness {
         let connect_path = proxy
             .as_ref()
             .map_or(socket_path.as_path(), RawByteUnixProxy::socket_path);
-        let (client, host_client) =
-            WprscNode::connect_with_local_shm(connect_path, &mut host, options, allow_local_shm);
+        let (client, host_client) = WprscNode::connect_with_options(
+            connect_path,
+            &mut host,
+            options,
+            allow_local_shm,
+            supported_video_codecs,
+        );
 
         let mut harness = Self {
             client: Some(client),
@@ -690,6 +725,7 @@ impl E2eHarness {
             true,
             config.allow_local_shm,
             false,
+            config.supported_video_codecs,
         )
     }
 
@@ -706,6 +742,7 @@ impl E2eHarness {
             true,
             allow_local_shm,
             true,
+            video::supported_video_codecs(),
         )
     }
 
@@ -719,6 +756,7 @@ impl E2eHarness {
             true,
             false,
             false,
+            video::supported_video_codecs(),
         )
     }
 
@@ -737,6 +775,7 @@ impl E2eHarness {
             true,
             false,
             false,
+            video::supported_video_codecs(),
         )
     }
 
@@ -750,6 +789,7 @@ impl E2eHarness {
             false,
             false,
             false,
+            video::supported_video_codecs(),
         )
     }
 
@@ -767,6 +807,7 @@ impl E2eHarness {
             true,
             false,
             false,
+            video::supported_video_codecs(),
         )
     }
 
@@ -825,6 +866,7 @@ impl E2eHarness {
             Duration::from_millis(20),
             None,
             config.allow_local_shm,
+            config.supported_video_codecs,
         )
     }
 
@@ -844,6 +886,7 @@ impl E2eHarness {
             initial_backoff,
             server_state_dir,
             false,
+            video::supported_video_codecs(),
         )
     }
 
@@ -855,6 +898,7 @@ impl E2eHarness {
         initial_backoff: Duration,
         server_state_dir: Option<PathBuf>,
         allow_local_shm: bool,
+        supported_video_codecs: Vec<VideoCodec>,
     ) -> Self {
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
@@ -882,6 +926,7 @@ impl E2eHarness {
                 tile_cache_l2: options.tile_cache_l2.clamped(),
                 cache_resume: TileCacheResumeToken::NONE,
                 allow_local_shm,
+                supported_video_codecs,
             },
             auto_reconnect,
             initial_backoff,

@@ -30,6 +30,7 @@ use num_enum::TryFromPrimitive;
 
 use crate::prelude::*;
 use crate::serialization::framing::TileCacheConfig;
+use crate::serialization::wayland::VideoCodec;
 
 pub(crate) const HANDSHAKE_MAGIC: [u8; 4] = *b"WPRS";
 pub(crate) const HANDSHAKE_PROTOCOL_VERSION: u8 = 2;
@@ -41,12 +42,17 @@ pub(crate) const HANDSHAKE_SERVER_FLAGS_VALID: u8 = HANDSHAKE_SERVER_FLAG_LOCAL_
 const HANDSHAKE_HEADER_LEN: usize = 8;
 const SERVER_HANDSHAKE_TRAILER_LEN: usize = 1;
 
+/// Maximum number of video codec identifiers carried in [`ClientHandshake`].
+pub(crate) const MAX_HANDSHAKE_VIDEO_CODECS: usize = 16;
+
 /// Wire size of [`TileCacheResumeToken`]: 16-byte session ID + 8-byte
 /// big-endian `last_applied_seq`.
 pub const TILE_CACHE_RESUME_TOKEN_LEN: usize = 24;
 const TILE_CACHE_CONFIG_WIRE_LEN: usize = TileCacheConfig::WIRE_LEN;
-const CLIENT_HANDSHAKE_TRAILER_LEN: usize =
-    TILE_CACHE_RESUME_TOKEN_LEN + TILE_CACHE_CONFIG_WIRE_LEN;
+const CLIENT_HANDSHAKE_FIXED_TRAILER_LEN: usize =
+    TILE_CACHE_RESUME_TOKEN_LEN + TILE_CACHE_CONFIG_WIRE_LEN + 1;
+const MAX_CLIENT_HANDSHAKE_TRAILER_LEN: usize =
+    CLIENT_HANDSHAKE_FIXED_TRAILER_LEN + MAX_HANDSHAKE_VIDEO_CODECS;
 
 /// Maximum accepted length of a handshake schema version string in bytes.
 /// Actual `SERIALIZATION_TREE_HASH` values are 64 ASCII hex bytes.
@@ -157,6 +163,8 @@ pub struct ClientAttachInfo {
     /// same-kernel `SCM_RIGHTS` transfers, present only when the handshake
     /// probe succeeded.
     pub local_fd_channel: Option<OwnedFd>,
+    /// Video codecs the connected client advertised as decodable.
+    pub supported_video_codecs: Vec<VideoCodec>,
 }
 
 impl Default for ClientAttachInfo {
@@ -165,12 +173,13 @@ impl Default for ClientAttachInfo {
             cache_resume: TileCacheResumeToken::NONE,
             tile_cache_l2: TileCacheConfig::DISABLED,
             local_fd_channel: None,
+            supported_video_codecs: Vec::new(),
         }
     }
 }
 
 /// Client-side connection options for [`crate::serialization::Serializer`].
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ClientConnectOptions {
     /// Whether to displace an already-connected `wprsc` peer on `wprsd`
     /// (default: `true`; cleared by `--no-force`).
@@ -184,6 +193,9 @@ pub struct ClientConnectOptions {
     /// Whether to request same-kernel `SCM_RIGHTS` `wl_shm` passthrough during
     /// handshake (default: `true` on Linux, `false` elsewhere).
     pub allow_local_shm: bool,
+    /// Video codecs the client supports decoding (advertised to `wprsd` during
+    /// handshake so `wprsd` never encodes unsupported codecs).
+    pub supported_video_codecs: Vec<VideoCodec>,
 }
 
 impl Default for ClientConnectOptions {
@@ -193,6 +205,7 @@ impl Default for ClientConnectOptions {
             tile_cache_l2: TileCacheConfig::DISABLED,
             cache_resume: TileCacheResumeToken::NONE,
             allow_local_shm: cfg!(target_os = "linux"),
+            supported_video_codecs: Vec::new(),
         }
     }
 }
@@ -281,6 +294,7 @@ pub(crate) struct ClientHandshake {
     pub(crate) version: String,
     pub(crate) cache_resume: TileCacheResumeToken,
     pub(crate) tile_cache_l2: TileCacheConfig,
+    pub(crate) supported_video_codecs: Vec<VideoCodec>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -304,12 +318,13 @@ fn write_handshake_frame_with_trailer<W: Write>(
         );
     }
     assert!(
-        trailer.len() <= CLIENT_HANDSHAKE_TRAILER_LEN,
-        "Handshake trailer length {} exceeds maximum {CLIENT_HANDSHAKE_TRAILER_LEN}.",
+        trailer.len() <= MAX_CLIENT_HANDSHAKE_TRAILER_LEN,
+        "Handshake trailer length {} exceeds maximum {MAX_CLIENT_HANDSHAKE_TRAILER_LEN}.",
         trailer.len(),
     );
-    let mut buf =
-        [0u8; HANDSHAKE_HEADER_LEN + MAX_HANDSHAKE_VERSION_BYTES + CLIENT_HANDSHAKE_TRAILER_LEN];
+    let mut buf = [0u8; HANDSHAKE_HEADER_LEN
+        + MAX_HANDSHAKE_VERSION_BYTES
+        + MAX_CLIENT_HANDSHAKE_TRAILER_LEN];
     let mut cur = buf.as_mut_slice();
     cur.put_slice(&HANDSHAKE_MAGIC);
     cur.put_u8(HANDSHAKE_PROTOCOL_VERSION);
@@ -355,6 +370,21 @@ fn read_handshake_frame<R: Read>(stream: &mut R) -> Result<(u8, String)> {
     Ok((byte5, version))
 }
 
+fn validate_handshake_video_codecs(codecs: &[VideoCodec]) -> Result<()> {
+    if codecs.len() > MAX_HANDSHAKE_VIDEO_CODECS {
+        bail!(
+            "Invalid handshake video codec count {}: expected 0..={MAX_HANDSHAKE_VIDEO_CODECS}.",
+            codecs.len()
+        );
+    }
+    for (idx, &codec) in codecs.iter().enumerate() {
+        if codecs[idx + 1..].contains(&codec) {
+            bail!("Duplicate video codec in client handshake: {codec:?}.");
+        }
+    }
+    Ok(())
+}
+
 impl ClientHandshake {
     pub(crate) fn new(
         force: bool,
@@ -362,6 +392,7 @@ impl ClientHandshake {
         version: impl Into<String>,
         cache_resume: TileCacheResumeToken,
         tile_cache_l2: TileCacheConfig,
+        supported_video_codecs: Vec<VideoCodec>,
     ) -> Self {
         Self {
             force,
@@ -369,11 +400,13 @@ impl ClientHandshake {
             version: version.into(),
             cache_resume,
             tile_cache_l2,
+            supported_video_codecs,
         }
     }
 
     pub(crate) fn write_to<W: Write>(&self, stream: &mut W) -> Result<()> {
         self.tile_cache_l2.validate().location(loc!())?;
+        validate_handshake_video_codecs(&self.supported_video_codecs).location(loc!())?;
         let mut flags = 0u8;
         if self.force {
             flags |= HANDSHAKE_FLAG_FORCE;
@@ -381,16 +414,21 @@ impl ClientHandshake {
         if self.local_shm {
             flags |= HANDSHAKE_FLAG_LOCAL_SHM;
         }
-        let mut trailer = [0u8; CLIENT_HANDSHAKE_TRAILER_LEN];
-        let mut cur = trailer.as_mut_slice();
+        let trailer_len = CLIENT_HANDSHAKE_FIXED_TRAILER_LEN + self.supported_video_codecs.len();
+        let mut trailer = [0u8; MAX_CLIENT_HANDSHAKE_TRAILER_LEN];
+        let mut cur = &mut trailer[..trailer_len];
         cur.put_slice(&self.cache_resume.to_bytes());
         self.tile_cache_l2.put_to(&mut cur);
+        cur.put_u8(self.supported_video_codecs.len() as u8);
+        for &codec in &self.supported_video_codecs {
+            cur.put_u8(codec.into());
+        }
         assert_eq!(
             cur.remaining_mut(),
             0,
             "ClientHandshake trailer size mismatch"
         );
-        write_handshake_frame_with_trailer(flags, &self.version, &trailer, stream)
+        write_handshake_frame_with_trailer(flags, &self.version, &trailer[..trailer_len], stream)
     }
 
     pub(crate) fn read_from<R: Read>(stream: &mut R) -> Result<Self> {
@@ -398,20 +436,45 @@ impl ClientHandshake {
         if (flags & !HANDSHAKE_FLAGS_VALID) != 0 {
             bail!("Invalid client handshake flags: 0x{flags:02x}.");
         }
-        let mut trailer = [0u8; CLIENT_HANDSHAKE_TRAILER_LEN];
-        stream.read_exact(&mut trailer).location(loc!())?;
-        let mut cur = trailer.as_slice();
+        let mut fixed_trailer = [0u8; CLIENT_HANDSHAKE_FIXED_TRAILER_LEN];
+        stream.read_exact(&mut fixed_trailer).location(loc!())?;
+        let mut cur = fixed_trailer.as_slice();
         let mut token_bytes = [0u8; TILE_CACHE_RESUME_TOKEN_LEN];
         cur.copy_to_slice(&mut token_bytes);
         let cache_resume = TileCacheResumeToken::from_bytes(token_bytes);
         let tile_cache_l2 = TileCacheConfig::get_from(&mut cur).location(loc!())?;
-        assert_eq!(cur.remaining(), 0, "ClientHandshake trailer size mismatch");
+        let codec_count = usize::from(cur.get_u8());
+        assert_eq!(
+            cur.remaining(),
+            0,
+            "ClientHandshake fixed trailer size mismatch"
+        );
+        if codec_count > MAX_HANDSHAKE_VIDEO_CODECS {
+            bail!(
+                "Invalid client handshake video codec count {codec_count}: expected 0..={MAX_HANDSHAKE_VIDEO_CODECS}."
+            );
+        }
+        let mut codec_bytes = [0u8; MAX_HANDSHAKE_VIDEO_CODECS];
+        stream
+            .read_exact(&mut codec_bytes[..codec_count])
+            .location(loc!())?;
+        let mut supported_video_codecs = Vec::with_capacity(codec_count);
+        for &tag in &codec_bytes[..codec_count] {
+            let codec = VideoCodec::try_from(tag).with_context(loc!(), || {
+                format!("Invalid client handshake video codec tag: {tag}.")
+            })?;
+            if supported_video_codecs.contains(&codec) {
+                bail!("Duplicate video codec in client handshake: {codec:?}.");
+            }
+            supported_video_codecs.push(codec);
+        }
         Ok(Self {
             force: (flags & HANDSHAKE_FLAG_FORCE) != 0,
             local_shm: (flags & HANDSHAKE_FLAG_LOCAL_SHM) != 0,
             version,
             cache_resume,
             tile_cache_l2,
+            supported_video_codecs,
         })
     }
 }

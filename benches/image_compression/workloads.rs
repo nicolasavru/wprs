@@ -33,16 +33,22 @@ use wprs::serialization::framing::JpegSubsamp;
 use wprs::serialization::framing::RawBufferHeader;
 use wprs::serialization::framing::StreamingCompressedTiles;
 use wprs::serialization::framing::TileCacheConfig;
+#[cfg(feature = "av1")]
 use wprs::serialization::framing::VIDEO_FRAME_HEADER_LEN;
+#[cfg(feature = "av1")]
 use wprs::serialization::framing::VideoColorSpace;
 use wprs::serialization::wayland::BufferFormat;
 use wprs::serialization::wayland::BufferMetadata;
 use wprs::serialization::wayland::WlSurfaceId;
 use wprs::sharding_compression::ShardingCompressor;
 use wprs::sharding_compression::ShardingDecompressor;
+#[cfg(feature = "av1")]
 use wprs::video;
+#[cfg(feature = "av1")]
 use wprs::video::rav1d_dec::Av1Decoder;
+#[cfg(feature = "av1")]
 use wprs::video::svt_av1::Av1Encoder;
+#[cfg(feature = "av1")]
 use wprs::video::svt_av1::Av1EncoderConfig;
 
 use crate::corpus::Corpus;
@@ -1287,27 +1293,36 @@ impl PreparedIncremental {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum VideoKind {
+    #[cfg(feature = "av1")]
     Av11080p,
     Hybrid1080p,
+    #[cfg(feature = "av1")]
     Av14kDown2x,
+    #[cfg(feature = "av1")]
     Av14kNative,
     Hybrid4k,
 }
 
 impl VideoKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: &'static [Self] = &[
+        #[cfg(feature = "av1")]
         Self::Av11080p,
         Self::Hybrid1080p,
+        #[cfg(feature = "av1")]
         Self::Av14kDown2x,
+        #[cfg(feature = "av1")]
         Self::Av14kNative,
         Self::Hybrid4k,
     ];
 
     pub const fn name(self) -> &'static str {
         match self {
+            #[cfg(feature = "av1")]
             Self::Av11080p => "1080p_av1_8mbps",
             Self::Hybrid1080p => "1080p_hybrid_q85_420",
+            #[cfg(feature = "av1")]
             Self::Av14kDown2x => "4k_av1_down2x_8mbps",
+            #[cfg(feature = "av1")]
             Self::Av14kNative => "4k_av1_native_12mbps",
             Self::Hybrid4k => "4k_hybrid_q85_420",
         }
@@ -1315,10 +1330,12 @@ impl VideoKind {
 
     pub const fn raw_bytes(self) -> u64 {
         match self {
-            Self::Av11080p | Self::Hybrid1080p => (WIDTH_1080P * HEIGHT_1080P * 4) as u64,
-            Self::Av14kDown2x | Self::Av14kNative | Self::Hybrid4k => {
-                (WIDTH_4K * HEIGHT_4K * 4) as u64
-            },
+            #[cfg(feature = "av1")]
+            Self::Av11080p => (WIDTH_1080P * HEIGHT_1080P * 4) as u64,
+            Self::Hybrid1080p => (WIDTH_1080P * HEIGHT_1080P * 4) as u64,
+            #[cfg(feature = "av1")]
+            Self::Av14kDown2x | Self::Av14kNative => (WIDTH_4K * HEIGHT_4K * 4) as u64,
+            Self::Hybrid4k => (WIDTH_4K * HEIGHT_4K * 4) as u64,
         }
     }
 }
@@ -1353,6 +1370,7 @@ pub fn build_panning_frames(
 }
 
 /// Prepared stateful AV1 (`SVT-AV1` + `rav1d`) panning video workload.
+#[cfg(feature = "av1")]
 pub struct PreparedAv1Video {
     pub name: String,
     frames: Vec<AlignedVec<64>>,
@@ -1371,6 +1389,7 @@ pub struct PreparedAv1Video {
     pub ssim: f64,
 }
 
+#[cfg(feature = "av1")]
 impl PreparedAv1Video {
     fn encoder_config(&self) -> Av1EncoderConfig {
         Av1EncoderConfig {
@@ -1648,6 +1667,7 @@ impl PreparedAv1Video {
 
 /// Prepared video comparison workload (either AV1 or `speshka` Hybrid).
 pub enum PreparedVideo {
+    #[cfg(feature = "av1")]
     Av1(PreparedAv1Video),
     Hybrid(PreparedIncremental),
 }
@@ -1656,13 +1676,14 @@ impl PreparedVideo {
     pub fn prepare(
         kind: VideoKind,
         corpus: &Corpus,
-        av1_enc_threads: usize,
-        av1_dec_threads: u32,
+        #[cfg(feature = "av1")] av1_enc_threads: usize,
+        #[cfg(feature = "av1")] av1_dec_threads: u32,
         compressor: &mut ShardingCompressor,
         decompressor: &mut ShardingDecompressor,
     ) -> Self {
         let name = format!("video/{}", kind.name());
         match kind {
+            #[cfg(feature = "av1")]
             VideoKind::Av11080p => {
                 let frames =
                     build_panning_frames(corpus, WIDTH_1080P, HEIGHT_1080P, 16, 10, 0xA108);
@@ -1690,6 +1711,7 @@ impl PreparedVideo {
                     decompressor,
                 ))
             },
+            #[cfg(feature = "av1")]
             VideoKind::Av14kDown2x => {
                 let frames = build_panning_frames(corpus, WIDTH_4K, HEIGHT_4K, 32, 20, 0xA400);
                 Self::Av1(PreparedAv1Video::prepare(
@@ -1703,6 +1725,7 @@ impl PreparedVideo {
                     av1_dec_threads,
                 ))
             },
+            #[cfg(feature = "av1")]
             VideoKind::Av14kNative => {
                 let frames = build_panning_frames(corpus, WIDTH_4K, HEIGHT_4K, 32, 20, 0xA400);
                 Self::Av1(PreparedAv1Video::prepare(
@@ -1733,6 +1756,7 @@ impl PreparedVideo {
 
     pub fn raw_bytes_per_frame(&self) -> u64 {
         match self {
+            #[cfg(feature = "av1")]
             Self::Av1(v) => v.raw_bytes_per_frame,
             Self::Hybrid(h) => h.raw_bytes_per_frame,
         }
@@ -1740,6 +1764,7 @@ impl PreparedVideo {
 
     pub fn wire_bytes_per_frame(&self) -> f64 {
         match self {
+            #[cfg(feature = "av1")]
             Self::Av1(v) => v.wire_bytes_per_frame,
             Self::Hybrid(h) => h.wire_bytes_per_frame,
         }
@@ -1747,6 +1772,7 @@ impl PreparedVideo {
 
     pub fn bench_encode(&self, b: &mut Bencher<'_>, compressor: &mut ShardingCompressor) {
         match self {
+            #[cfg(feature = "av1")]
             Self::Av1(v) => v.bench_encode(b),
             Self::Hybrid(h) => h.bench_encode(b, compressor),
         }
@@ -1754,6 +1780,7 @@ impl PreparedVideo {
 
     pub fn bench_decode(&self, b: &mut Bencher<'_>, decompressor: &mut ShardingDecompressor) {
         match self {
+            #[cfg(feature = "av1")]
             Self::Av1(v) => v.bench_decode(b),
             Self::Hybrid(h) => h.bench_decode(b, decompressor),
         }
@@ -1766,6 +1793,7 @@ impl PreparedVideo {
         decompressor: &mut ShardingDecompressor,
     ) -> SummaryRow {
         match self {
+            #[cfg(feature = "av1")]
             Self::Av1(v) => v.measure_summary(passes),
             Self::Hybrid(h) => h.measure_summary(passes, compressor, decompressor),
         }

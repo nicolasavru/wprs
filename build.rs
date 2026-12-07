@@ -90,6 +90,7 @@ fn apply_shim_sanitizer(build: &mut cc::Build, sanitizer: ShimSanitizer) {
     }
 }
 
+#[cfg(feature = "av1")]
 fn link_svt_av1_deps() {
     println!("cargo:rustc-link-lib=static=SvtAv1Enc");
     if env::var("CARGO_CFG_TARGET_FAMILY").as_deref() == Ok("unix") {
@@ -97,6 +98,7 @@ fn link_svt_av1_deps() {
     }
 }
 
+#[cfg(feature = "av1")]
 fn build_svt_av1(sanitizer: ShimSanitizer) -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=src/svt_av1_shim.c");
     println!("cargo:rerun-if-env-changed=SVT_AV1_SOURCE");
@@ -217,6 +219,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     apply_shim_sanitizer(&mut cc_build, sanitizer);
     cc_build.compile("wprs_jpeg_dqt_shim");
 
+    #[cfg(feature = "av1")]
     build_svt_av1(sanitizer)?;
 
     Ok(())

@@ -79,6 +79,7 @@ use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::TileCacheConfig;
+use crate::serialization::VideoCodec;
 use crate::serialization::decide_tile_cache_resume;
 use crate::serialization::geometry::Rectangle as WprsRectangle;
 use crate::serialization::wayland::BufferAssignment;
@@ -920,6 +921,7 @@ impl WprsServerState {
         }
     }
 
+    #[cfg(feature = "av1")]
     fn run_idle_video_lossless_refresh(&mut self, surface_id: WlSurfaceId) {
         if !self.is_connected() || !self.can_start_encode() {
             return;
@@ -1077,6 +1079,7 @@ impl WprsServerState {
     pub(crate) fn maybe_schedule_or_run_idle_refresh(&mut self, now: Instant) {
         #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
         enum IdleRefreshKind {
+            #[cfg(feature = "av1")]
             VideoLossless,
             HybridSharp,
         }
@@ -1103,10 +1106,17 @@ impl WprsServerState {
                             return None;
                         }
                         let synced = surface_state.synced_buffer.as_ref()?;
+                        #[cfg(feature = "av1")]
                         let video_due = surface_state
                             .video_tracker
                             .idle_lossless_refresh_due_at(&self.video_mode)
                             .map(|due_at| (due_at, IdleRefreshKind::VideoLossless, id));
+                        #[cfg(not(feature = "av1"))]
+                        let video_due: Option<(
+                            Instant,
+                            IdleRefreshKind,
+                            WlSurfaceId,
+                        )> = None;
                         let hybrid_due = hybrid_delay.and_then(|delay| {
                             (!synced.degraded_quads.is_empty()).then_some((
                                 synced.last_active + delay,
@@ -1134,6 +1144,7 @@ impl WprsServerState {
             if self.can_start_encode() {
                 self.idle_refresh_timer_deadline = None;
                 match kind {
+                    #[cfg(feature = "av1")]
                     IdleRefreshKind::VideoLossless => {
                         self.run_idle_video_lossless_refresh(surface_id);
                     },
@@ -2371,6 +2382,14 @@ impl WprsServerState {
         self.refresh_target_framerate();
         self.compression_mode = CompressionMode::Lossless;
         let local_shm_active = attach_info.local_fd_channel.is_some();
+        let server_codecs = crate::video::supported_video_codecs();
+        let negotiated_video_codecs: Vec<VideoCodec> = attach_info
+            .supported_video_codecs
+            .iter()
+            .copied()
+            .filter(|codec| server_codecs.contains(codec))
+            .collect();
+        let peer_supports_av1 = negotiated_video_codecs.contains(&VideoCodec::Av1);
         self.session = Some(ClientSession::new(
             conn_id,
             BootTime::now(),
@@ -2379,6 +2398,7 @@ impl WprsServerState {
             self.worker_count,
             self.resolve_base_framerate_hz(),
             attach_info.local_fd_channel,
+            peer_supports_av1,
         ));
         self.notify_systemd_status(systemd::STATUS_ATTACHED);
         if let Some(in_flight) = &mut self.encode_in_flight {
@@ -2430,6 +2450,7 @@ impl WprsServerState {
                 tile_cache_session_id: self.tile_cache_session_id,
                 tile_cache_resumed,
                 local_shm: local_shm_active,
+                supported_video_codecs: negotiated_video_codecs,
             })));
 
         let mut toplevel_surfaces = Vec::new();
@@ -2804,7 +2825,7 @@ impl WprsServerState {
                     if let Some(in_flight) = &mut self.encode_in_flight
                         && in_flight.surface_id == surface_id
                     {
-                        in_flight.discard_video_encoder = true;
+                        in_flight.mark_discard_video_encoder();
                     }
                 } else if was_paused {
                     if self.resume_surface_if_unpaused(surface_id) {
@@ -2911,7 +2932,7 @@ impl WprsServerState {
             if let Some(in_flight) = &mut self.encode_in_flight {
                 in_flight.clear_degraded_on_return = true;
                 if matches!(mode, CompressionMode::Lossless) {
-                    in_flight.discard_video_encoder = true;
+                    in_flight.mark_discard_video_encoder();
                 }
             }
             self.idle_refresh_timer_deadline = None;
@@ -2945,7 +2966,7 @@ impl WprsServerState {
             self.on_tablet_session_locked();
             self.session_mut().drop_all_video_encoders();
             if let Some(in_flight) = &mut self.encode_in_flight {
-                in_flight.discard_video_encoder = true;
+                in_flight.mark_discard_video_encoder();
             }
             self.pipe_pump.cancel_all(false);
             self.clear_host_selections();

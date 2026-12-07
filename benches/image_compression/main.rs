@@ -84,7 +84,9 @@ struct BenchConfig {
     image_dir: Option<PathBuf>,
     enc_threads: NonZeroUsize,
     dec_threads: NonZeroUsize,
+    #[cfg(feature = "av1")]
     av1_enc_threads: usize,
+    #[cfg(feature = "av1")]
     av1_dec_threads: u32,
     summary_tsv: Option<PathBuf>,
     summary_csv: Option<PathBuf>,
@@ -103,11 +105,13 @@ impl BenchConfig {
         };
         let enc_threads = parse_env_nonzero("WPRS_BENCH_ENC_THREADS").unwrap_or(default_workers);
         let dec_threads = parse_env_nonzero("WPRS_BENCH_DEC_THREADS").unwrap_or(default_workers);
+        #[cfg(feature = "av1")]
         let av1_enc_threads = if single_thread {
             1
         } else {
             enc_threads.get().min(6)
         };
+        #[cfg(feature = "av1")]
         let av1_dec_threads = if single_thread {
             1
         } else {
@@ -122,7 +126,9 @@ impl BenchConfig {
             image_dir: parse_env_path("WPRS_BENCH_IMAGE_DIR"),
             enc_threads,
             dec_threads,
+            #[cfg(feature = "av1")]
             av1_enc_threads,
+            #[cfg(feature = "av1")]
             av1_dec_threads,
             summary_tsv: parse_env_path("WPRS_BENCH_SUMMARY_TSV"),
             summary_csv: parse_env_path("WPRS_BENCH_SUMMARY_CSV"),
@@ -517,7 +523,7 @@ fn bench_video(c: &mut Criterion, ctx: &mut BenchContext) {
     group.sample_size(10);
     group.sampling_mode(SamplingMode::Flat);
 
-    for kind in VideoKind::ALL {
+    for &kind in VideoKind::ALL {
         let label = kind.name();
         let cache_key = format!("video/{label}");
         group.throughput(Throughput::Bytes(kind.raw_bytes()));
@@ -528,7 +534,9 @@ fn bench_video(c: &mut Criterion, ctx: &mut BenchContext) {
                 let p = PreparedVideo::prepare(
                     kind,
                     &ctx.corpus,
+                    #[cfg(feature = "av1")]
                     ctx.config.av1_enc_threads,
+                    #[cfg(feature = "av1")]
                     ctx.config.av1_dec_threads,
                     &mut ctx.compressor,
                     &mut ctx.decompressor,
@@ -547,7 +555,9 @@ fn bench_video(c: &mut Criterion, ctx: &mut BenchContext) {
                 let p = PreparedVideo::prepare(
                     kind,
                     &ctx.corpus,
+                    #[cfg(feature = "av1")]
                     ctx.config.av1_enc_threads,
+                    #[cfg(feature = "av1")]
                     ctx.config.av1_dec_threads,
                     &mut ctx.compressor,
                     &mut ctx.decompressor,
@@ -764,7 +774,7 @@ fn bench_compressed_bytes(c: &mut Criterion<CompressedBytes>, ctx: &mut BenchCon
         );
     }
 
-    for kind in VideoKind::ALL {
+    for &kind in VideoKind::ALL {
         bench_cached_wire_bytes(
             &mut group,
             ctx,
@@ -775,7 +785,9 @@ fn bench_compressed_bytes(c: &mut Criterion<CompressedBytes>, ctx: &mut BenchCon
                 PreparedVideo::prepare(
                     kind,
                     &ctx.corpus,
+                    #[cfg(feature = "av1")]
                     ctx.config.av1_enc_threads,
+                    #[cfg(feature = "av1")]
                     ctx.config.av1_dec_threads,
                     &mut ctx.compressor,
                     &mut ctx.decompressor,
@@ -881,11 +893,13 @@ fn collect_summary_rows(ctx: &mut BenchContext, passes: usize) -> Vec<SummaryRow
         rows.push(prep.measure_summary(passes, &mut ctx.compressor, &mut ctx.decompressor));
     }
 
-    for kind in VideoKind::ALL {
+    for &kind in VideoKind::ALL {
         let prep = PreparedVideo::prepare(
             kind,
             &ctx.corpus,
+            #[cfg(feature = "av1")]
             ctx.config.av1_enc_threads,
+            #[cfg(feature = "av1")]
             ctx.config.av1_dec_threads,
             &mut ctx.compressor,
             &mut ctx.decompressor,

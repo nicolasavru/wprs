@@ -17,6 +17,8 @@ use std::time::Instant;
 
 use crate::args::VideoModeConfig;
 use crate::buffer_pointer::BufferPointer;
+use crate::serialization::VideoCodec;
+#[cfg(feature = "av1")]
 use crate::serialization::VideoColorSpace;
 use crate::serialization::wayland::ContentType;
 use crate::video::VideoSnapshotStats;
@@ -25,10 +27,15 @@ use crate::video::blend_3_1_u32;
 use crate::video::box_downscale_2x_bgra;
 use crate::video::copy_diff_and_check_opaque_bgra;
 use crate::video::copy_full_and_check_opaque_bgra;
+#[cfg(feature = "av1")]
 use crate::video::rav1d_dec::Av1Decoder;
 use crate::video::snapshot_video_buffer;
+use crate::video::supported_video_codecs;
+#[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1Encoder;
+#[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1EncoderConfig;
+#[cfg(feature = "av1")]
 use crate::video::svt_av1::map_threads_to_svt_lp;
 use crate::video::tracker::ActiveVideoDecision;
 use crate::video::tracker::LinkSnapshot;
@@ -84,6 +91,17 @@ fn psnr_bgra(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize, w: usize, h: 
     }
 }
 
+#[test]
+fn test_supported_video_codecs_matches_av1_feature() {
+    let expected = if cfg!(feature = "av1") {
+        vec![VideoCodec::Av1]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(supported_video_codecs(), expected);
+}
+
+#[cfg(feature = "av1")]
 #[test]
 fn test_map_threads_to_svt_lp_bounds() {
     assert_eq!(map_threads_to_svt_lp(0), 1);
@@ -511,6 +529,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
     assert!(!tracker.is_downscaled());
 }
 
+#[cfg(feature = "av1")]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_svt_av1_rav1d_roundtrip_1080p_and_dynamic_bitrate() {
@@ -572,6 +591,7 @@ fn test_svt_av1_rav1d_roundtrip_1080p_and_dynamic_bitrate() {
     }
 }
 
+#[cfg(feature = "av1")]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_svt_av1_rav1d_roundtrip_odd_dims_and_downscale_upscale() {

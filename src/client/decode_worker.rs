@@ -19,6 +19,7 @@
 //! frame decodes never stall `wprsc`'s main Wayland `calloop` thread while
 //! preserving strict wire commit order and connection-wide tile-cache lockstep.
 
+#[cfg(feature = "av1")]
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::thread;
@@ -43,10 +44,13 @@ use crate::serialization::VideoCodec;
 use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::wayland::BufferFormat;
+#[cfg(feature = "av1")]
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
+#[cfg(feature = "av1")]
 use crate::sharding_compression::default_worker_count;
+#[cfg(feature = "av1")]
 use crate::video::rav1d_dec::Av1Decoder;
 
 pub(crate) struct DecodedFrame {
@@ -206,6 +210,49 @@ fn decode_frame(
     Ok(DecodedFrame { buffer, damage })
 }
 
+#[cfg(feature = "av1")]
+struct VideoDecoderMap {
+    decoders: HashMap<ClientSurface, (u32, u32, Av1Decoder)>,
+}
+
+#[cfg(feature = "av1")]
+impl VideoDecoderMap {
+    fn new() -> Self {
+        Self {
+            decoders: HashMap::new(),
+        }
+    }
+
+    fn remove(&mut self, client: ClientId, surface: WlSurfaceId) {
+        self.decoders.remove(&ClientSurface { client, surface });
+    }
+
+    fn drop_client(&mut self, client: ClientId) {
+        self.decoders.retain(|cs, _| cs.client != client);
+    }
+
+    fn clear(&mut self) {
+        self.decoders.clear();
+    }
+}
+
+#[cfg(not(feature = "av1"))]
+struct VideoDecoderMap;
+
+#[cfg(not(feature = "av1"))]
+impl VideoDecoderMap {
+    fn new() -> Self {
+        Self
+    }
+
+    fn remove(&mut self, _client: ClientId, _surface: WlSurfaceId) {}
+
+    fn drop_client(&mut self, _client: ClientId) {}
+
+    fn clear(&mut self) {}
+}
+
+#[cfg(feature = "av1")]
 #[instrument(
     skip_all,
     fields(
@@ -223,7 +270,7 @@ fn decode_video_frame(
     prev_buffer: Option<RemoteBuffer>,
     pool: &mut ShmSlotPool,
     decompressor: &mut ShardingDecompressor,
-    video_decoders: &mut HashMap<ClientSurface, (u32, u32, Av1Decoder)>,
+    video_decoders: &mut VideoDecoderMap,
 ) -> Result<DecodedFrame> {
     video_frame.validate().location(loc!())?;
     let key = ClientSurface {
@@ -251,13 +298,16 @@ fn decode_video_frame(
 
     let decode_res = match video_frame.codec {
         VideoCodec::Av1 => {
-            let needs_new = video_decoders.get(&key).is_none_or(|&(ew, eh, _)| {
-                ew != video_frame.encoded_width || eh != video_frame.encoded_height
-            });
+            let needs_new = video_decoders
+                .decoders
+                .get(&key)
+                .is_none_or(|&(ew, eh, _)| {
+                    ew != video_frame.encoded_width || eh != video_frame.encoded_height
+                });
             if needs_new {
                 let n_threads = default_worker_count().get().min(4) as u32;
                 let decoder = Av1Decoder::new(n_threads).location(loc!())?;
-                video_decoders.insert(
+                video_decoders.decoders.insert(
                     key,
                     (
                         video_frame.encoded_width,
@@ -267,6 +317,7 @@ fn decode_video_frame(
                 );
             }
             let (_, _, decoder) = video_decoders
+                .decoders
                 .get_mut(&key)
                 .expect("video decoder inserted above");
             decoder.decode_to_bgra(
@@ -282,7 +333,7 @@ fn decode_video_frame(
         },
     };
     if let Err(err) = decode_res {
-        video_decoders.remove(&key);
+        video_decoders.decoders.remove(&key);
         return Err(err).location(loc!());
     }
 
@@ -290,6 +341,34 @@ fn decode_video_frame(
         buffer,
         damage: DecodedDamage::full(),
     })
+}
+
+#[cfg(not(feature = "av1"))]
+#[instrument(
+    skip_all,
+    fields(
+        client = video_frame.client.0,
+        surface = video_frame.surface.0,
+        frame_seq = video_frame.frame_seq,
+        encoded_w = video_frame.encoded_width,
+        encoded_h = video_frame.encoded_height,
+        payload_len = video_frame.payload.len(),
+    ),
+    level = "debug"
+)]
+fn decode_video_frame(
+    video_frame: VideoFrame,
+    _prev_buffer: Option<RemoteBuffer>,
+    _pool: &mut ShmSlotPool,
+    _decompressor: &mut ShardingDecompressor,
+    _video_decoders: &mut VideoDecoderMap,
+) -> Result<DecodedFrame> {
+    video_frame.validate().location(loc!())?;
+    match video_frame.codec {
+        VideoCodec::Av1 => bail!(
+            "Received unexpected AV1 VideoFrame, but this wprsc build does not include the `av1` feature."
+        ),
+    }
 }
 
 #[instrument(skip_all, level = "debug")]
@@ -327,7 +406,7 @@ fn decode_worker_loop(
     mut decompressor: ShardingDecompressor,
     mut tile_cache: filtering::ClientTileCache,
 ) {
-    let mut video_decoders: HashMap<ClientSurface, (u32, u32, Av1Decoder)> = HashMap::new();
+    let mut video_decoders = VideoDecoderMap::new();
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             DecodeCommand::DecodeFrame {
@@ -339,10 +418,7 @@ fn decode_worker_loop(
                 prev_buffer,
             } => {
                 // Switching back to `speshka` reclaims the per-surface AV1 decoder immediately.
-                video_decoders.remove(&ClientSurface {
-                    client: client_id,
-                    surface: surface_id,
-                });
+                video_decoders.remove(client_id, surface_id);
                 let cache_seq = buffer_stream.header.cache_seq;
                 let had_reset = buffer_stream.header.reset_tile_cache.is_some();
                 let outcome = decode_frame(
@@ -422,10 +498,7 @@ fn decode_worker_loop(
                 prev_buffer,
                 reply_tx,
             } => {
-                video_decoders.remove(&ClientSurface {
-                    client: client_id,
-                    surface: surface_id,
-                });
+                video_decoders.remove(client_id, surface_id);
                 let outcome = fill_single_pixel_shm_buffer(bgra, format, prev_buffer, &mut pool);
                 let _ = reply_tx.send(outcome);
             },
@@ -433,13 +506,10 @@ fn decode_worker_loop(
                 client_id,
                 surface_id,
             } => {
-                video_decoders.remove(&ClientSurface {
-                    client: client_id,
-                    surface: surface_id,
-                });
+                video_decoders.remove(client_id, surface_id);
             },
             DecodeCommand::DropClientVideoDecoders { client_id } => {
-                video_decoders.retain(|cs, _| cs.client != client_id);
+                video_decoders.drop_client(client_id);
             },
             DecodeCommand::ClearTileCache => {
                 tile_cache.clear_and_trim();

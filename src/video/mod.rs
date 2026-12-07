@@ -16,7 +16,9 @@
 //! (`rav1d` pure-Rust / SIMD), BT.709 color conversion (`yuv`), scaling, and
 //! subsurface-scoped video-mode classification / ABR control.
 
+#[cfg(feature = "av1")]
 pub mod rav1d_dec;
+#[cfg(feature = "av1")]
 pub mod svt_av1;
 pub mod tracker;
 
@@ -24,6 +26,19 @@ pub mod tracker;
 mod tests;
 
 use crate::buffer_pointer::BufferPointer;
+use crate::serialization::VideoCodec;
+
+/// Returns the video codecs supported by this build.
+pub fn supported_video_codecs() -> Vec<VideoCodec> {
+    #[cfg(feature = "av1")]
+    {
+        vec![VideoCodec::Av1]
+    }
+    #[cfg(not(feature = "av1"))]
+    {
+        Vec::new()
+    }
+}
 
 /// Statistics collected while snapshotting a `wl_shm` BGRA frame into a
 /// surface's native-resolution shadow buffer for active video encoding.

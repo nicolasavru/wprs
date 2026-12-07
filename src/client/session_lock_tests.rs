@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "dbus")]
 use std::collections::HashMap;
 
+#[cfg(feature = "dbus")]
 use zbus::message::Message;
+#[cfg(feature = "dbus")]
 use zbus::zvariant::OwnedValue;
 
 use super::*;
@@ -64,6 +67,7 @@ fn test_session_lock_state_logind_screensaver_combined_and_dedup() {
     assert!(!state.is_locked());
 }
 
+#[cfg(feature = "dbus")]
 #[test]
 fn test_parse_logind_properties_changed() {
     let mut changed = HashMap::new();
@@ -110,6 +114,7 @@ fn test_parse_logind_properties_changed() {
     );
 }
 
+#[cfg(feature = "dbus")]
 #[test]
 fn test_parse_logind_and_screensaver_dbus_signals() {
     let session_path = "/org/freedesktop/login1/session/_31";
@@ -177,6 +182,7 @@ fn test_parse_logind_and_screensaver_dbus_signals() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_session_lock_monitor_start_and_drop_cleanly() {
+    use std::thread;
     use std::time::Duration;
     use std::time::Instant;
 

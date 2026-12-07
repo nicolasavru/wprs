@@ -26,9 +26,9 @@ env:
 
 jobs:
   test:
-    name: cargo test --locked --all-features
+    name: cargo test --locked (--all-features & --no-default-features)
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Install toolchain from rust-toolchain.toml
@@ -36,6 +36,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm dmz-cursor-theme
       - run: cargo test --locked --all-features
+      - run: cargo test --locked --no-default-features
 
   test-x86-simd:
     name: cargo test x86 SIMD tiers
@@ -47,12 +48,11 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
-      # `--no-default-features` disables `default = ["rav1d-asm"]`, avoiding
-      # redundant `nasm` builds across the 4 `RUSTFLAGS` tiers and
-      # `nasm-rs 0.3.2`'s parallel error-swallowing bug (`rav1d-asm` is covered
-      # by `test`, `test-aarch64`, `clippy`, `clippy-aarch64`, and the static
-      # AVX-512 step below; pass `--features ...` if pure-Rust features are
-      # later added to `default` in Cargo.toml).
+      # `--no-default-features` disables `default = ["av1", "rav1d-asm", "dbus"]`,
+      # avoiding redundant SVT-AV1 CMake and `nasm` builds across the 4 `RUSTFLAGS`
+      # tiers and `nasm-rs 0.3.2`'s parallel error-swallowing bug (`av1`, `rav1d-asm`,
+      # and `dbus` are covered by `test`, `test-aarch64`, `clippy`, `clippy-aarch64`,
+      # and the static AVX-512 step below).
       - name: Test x86 SIMD tiers & runtime dispatch
         run: |
           for flags in \
@@ -175,12 +175,12 @@ jobs:
         with:
           shared-key: miri-${{ matrix.cfg.label }}
           save-if: ${{ matrix.shard.name == 'core' }}
-      # `--no-default-features` disables `default = ["rav1d-asm"]` (assembly
-      # kernels cannot run under Miri, and skipping them avoids redundant
-      # `nasm` builds and `nasm-rs 0.3.2`'s parallel error-swallowing bug;
-      # `nasm` is still needed on x86_64 for `turbojpeg-sys`'s `require-simd`
-      # build script; pass `--features ...` if pure-Rust features are later
-      # added to `default` in Cargo.toml).
+      # `--no-default-features --features av1,dbus` keeps full pure-Rust `video::`
+      # and `session_lock` coverage from `default = ["av1", "rav1d-asm", "dbus"]`
+      # while disabling only `rav1d-asm` (assembly kernels cannot run under Miri,
+      # and skipping them avoids redundant `nasm` builds and `nasm-rs 0.3.2`'s
+      # parallel error-swallowing bug; `nasm` is still needed on x86_64 for
+      # `turbojpeg-sys`'s `require-simd` build script).
       - name: Install system dependencies
         run: |
           if [ "${{ matrix.cfg.target }}" = "x86_64-unknown-linux-gnu" ]; then
@@ -191,12 +191,12 @@ jobs:
       - name: "Miri Stacked Borrows (${{ matrix.cfg.label }}, ${{ matrix.shard.name }})"
         env:
           RUSTFLAGS: "${{ matrix.cfg.features }}"
-        run: cargo +nightly miri test --locked --no-default-features --target ${{ matrix.cfg.target }} ${{ matrix.shard.args }}
+        run: cargo +nightly miri test --locked --no-default-features --features av1,dbus --target ${{ matrix.cfg.target }} ${{ matrix.shard.args }}
       - name: "Miri Tree Borrows (${{ matrix.cfg.label }}, ${{ matrix.shard.name }})"
         env:
           MIRIFLAGS: "-Zmiri-tree-borrows"
           RUSTFLAGS: "${{ matrix.cfg.features }} --cfg miri_tree_borrows"
-        run: cargo +nightly miri test --locked --no-default-features --target ${{ matrix.cfg.target }} ${{ matrix.shard.args }}
+        run: cargo +nightly miri test --locked --no-default-features --features av1,dbus --target ${{ matrix.cfg.target }} ${{ matrix.shard.args }}
 
   rustfmt:
     name: cargo +nightly fmt --all -- --check
@@ -226,6 +226,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
+      - run: cargo +nightly clippy --locked --all-targets --no-default-features -- -D warnings
       - run: cargo +nightly clippy --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --locked --all-targets --all-features -- -D warnings
 
@@ -243,11 +244,10 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
-      # Skip `default = ["rav1d-asm"]` in the per-tier `RUSTFLAGS` loop to avoid
-      # redundant `nasm` rebuilds and `nasm-rs 0.3.2`'s parallel error-swallowing
-      # bug (`rav1d-asm` is already linted by `clippy`, `clippy-stable`, and
-      # `clippy-aarch64`; pass `--features ...` if pure-Rust features are later
-      # added to `default` in Cargo.toml).
+      # Skip `default = ["av1", "rav1d-asm", "dbus"]` in the per-tier `RUSTFLAGS`
+      # loop to avoid redundant SVT-AV1 CMake and `nasm` rebuilds and
+      # `nasm-rs 0.3.2`'s parallel error-swallowing bug (`av1`, `rav1d-asm`, and
+      # `dbus` are already linted by `clippy`, `clippy-stable`, and `clippy-aarch64`).
       - name: Lint non-default x86 SIMD backends
         run: |
           for flags in \
@@ -273,10 +273,13 @@ jobs:
           rustup component add clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
+      - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: cargo doc --locked --no-deps --all-features
         run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
+      - name: cargo doc --locked --no-deps --no-default-features
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --no-default-features
 
   test-aarch64:
     name: cargo test --locked --all-features (aarch64)
@@ -304,6 +307,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake
+      - run: cargo +nightly clippy --locked --all-targets --no-default-features -- -D warnings
       - run: cargo +nightly clippy --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --locked --all-targets --all-features -- -D warnings
 

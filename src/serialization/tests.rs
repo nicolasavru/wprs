@@ -132,14 +132,6 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
         Request::HeartbeatAck { seq: 0 },
         Request::HeartbeatAck { seq: 42 },
         Request::HeartbeatAck { seq: u64::MAX },
-        Request::Capabilities(Capabilities {
-            xwayland: true,
-            server_instance_id: [0xA5; 16],
-            remote_host_id: [0x3C; 16],
-            tile_cache_session_id: [0x5A; 16],
-            tile_cache_resumed: true,
-            local_shm: true,
-        }),
         Request::LocalShmPoolResize {
             pool_id: 1,
             new_size: 8 * 1024 * 1024,
@@ -165,6 +157,32 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
         let ev_bytes = rkyv::to_bytes::<RancorError>(ev).unwrap();
         let decoded = rkyv::from_bytes::<Event, RancorError>(&ev_bytes).unwrap();
         assert_eq!(&decoded, ev);
+    }
+}
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedVec` (for
+// `Capabilities.supported_video_codecs`) dereferences `RelPtr` outside
+// `&self`'s Stacked Borrows tag; run under Tree Borrows via
+// `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_capabilities_wire_roundtrip() {
+    let requests = [
+        Request::Capabilities(Capabilities::default()),
+        Request::Capabilities(Capabilities {
+            xwayland: true,
+            server_instance_id: [0xA5; 16],
+            remote_host_id: [0x3C; 16],
+            tile_cache_session_id: [0x5A; 16],
+            tile_cache_resumed: true,
+            local_shm: true,
+            supported_video_codecs: vec![VideoCodec::Av1],
+        }),
+    ];
+    for req in &requests {
+        let req_bytes = rkyv::to_bytes::<RancorError>(req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, RancorError>(&req_bytes).unwrap();
+        assert_eq!(&decoded, req);
     }
 }
 
@@ -2099,6 +2117,7 @@ fn test_invalid_and_stalled_probes_never_displace_active_client() {
         "0.0.0-incompatible",
         TileCacheResumeToken::NONE,
         TileCacheConfig::DISABLED,
+        Vec::new(),
     )
     .write_to(&mut bad_ver)
     .unwrap();
@@ -2339,6 +2358,7 @@ fn test_client_handshake_delivers_tile_cache_resume_and_config_to_server() {
             force: true,
             tile_cache_l2,
             cache_resume: resume,
+            supported_video_codecs: vec![VideoCodec::Av1],
             ..ClientConnectOptions::default()
         },
     )
@@ -2349,7 +2369,9 @@ fn test_client_handshake_delivers_tile_cache_resume_and_config_to_server() {
     assert_matches!(
         msg,
         RecvType::Connected(info)
-            if info.cache_resume == resume && info.tile_cache_l2 == tile_cache_l2
+            if info.cache_resume == resume
+                && info.tile_cache_l2 == tile_cache_l2
+                && info.supported_video_codecs == [VideoCodec::Av1]
     );
 
     drop((client, server_rx, server));

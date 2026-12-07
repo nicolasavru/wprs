@@ -96,8 +96,11 @@ use crate::state_dir;
 use crate::systemd::SystemdNotifier;
 use crate::time::BootTime;
 use crate::utils::SerialMap;
+#[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1Encoder;
+#[cfg(feature = "av1")]
 use crate::video::tracker::SpeshkaFrameObservation;
+#[cfg(feature = "av1")]
 use crate::video::tracker::VideoModeTracker;
 
 pub mod client_handlers;
@@ -670,15 +673,21 @@ pub(crate) struct SessionSurfaceState {
     /// the last `SurfaceRequestPayload::Commit` sent to the active `wprsc`.
     pub(crate) toplevel_icon_dirty: bool,
     /// Per-surface AV1 video-mode classification, ABR, and auto-downscale state.
+    #[cfg(feature = "av1")]
     pub(crate) video_tracker: VideoModeTracker,
     /// Lazily initialized per-surface SVT-AV1 encoder (dropped immediately on
     /// idle exit, pause, destroy, or switch back to `speshka`).
+    #[cfg(feature = "av1")]
     pub(crate) video_encoder: Option<Av1Encoder>,
 }
 
 impl SessionSurfaceState {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
+        #[cfg(feature = "av1")]
+        let video_empty = self.video_tracker.is_empty() && self.video_encoder.is_none();
+        #[cfg(not(feature = "av1"))]
+        let video_empty = true;
         self.synced_buffer.is_none()
             && self.pending_pointer_hint.is_none()
             && !self.committed
@@ -686,8 +695,7 @@ impl SessionSurfaceState {
             && !self.paused
             && self.preferred_fractional_scale.is_none()
             && !self.toplevel_icon_dirty
-            && self.video_tracker.is_empty()
-            && self.video_encoder.is_none()
+            && video_empty
     }
 }
 
@@ -748,6 +756,7 @@ pub(crate) struct ClientSession {
     pub(crate) pressed_keys: HashSet<u32>,
     pub(crate) pressed_buttons: HashSet<u32>,
     pub(crate) session_locked: bool,
+    pub(crate) peer_supports_av1: bool,
     pub(crate) local_shm: Option<LocalShmServerPool>,
 }
 
@@ -760,6 +769,7 @@ impl ClientSession {
         worker_count: usize,
         base_framerate_hz: u32,
         local_fd_channel: Option<OwnedFd>,
+        peer_supports_av1: bool,
     ) -> Self {
         Self {
             conn_id,
@@ -787,6 +797,7 @@ impl ClientSession {
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             session_locked: false,
+            peer_supports_av1,
             local_shm: local_fd_channel.map(LocalShmServerPool::new),
         }
     }
@@ -805,6 +816,7 @@ impl ClientSession {
         }
     }
 
+    #[cfg(feature = "av1")]
     pub(crate) fn drop_all_video_encoders(&mut self) {
         let mut dropped_any = false;
         self.surfaces.retain(|_, surface_state| {
@@ -819,6 +831,10 @@ impl ClientSession {
         }
     }
 
+    #[cfg(not(feature = "av1"))]
+    pub(crate) fn drop_all_video_encoders(&mut self) {}
+
+    #[cfg(feature = "av1")]
     pub(crate) fn reset_all_video_state(&mut self) {
         let mut dropped_any = false;
         self.surfaces.retain(|_, surface_state| {
@@ -833,6 +849,10 @@ impl ClientSession {
         }
     }
 
+    #[cfg(not(feature = "av1"))]
+    pub(crate) fn reset_all_video_state(&mut self) {}
+
+    #[cfg(feature = "av1")]
     pub(crate) fn clear_surface_video_state(&mut self, surface_id: WlSurfaceId) {
         let dropped = self
             .clear_surface_field(surface_id, |s| {
@@ -845,6 +865,10 @@ impl ClientSession {
         }
     }
 
+    #[cfg(not(feature = "av1"))]
+    pub(crate) fn clear_surface_video_state(&mut self, _surface_id: WlSurfaceId) {}
+
+    #[cfg(feature = "av1")]
     pub(crate) fn drop_surface_video_encoder(&mut self, surface_id: WlSurfaceId) {
         let dropped = self
             .clear_surface_field(surface_id, |s| {
@@ -857,6 +881,10 @@ impl ClientSession {
         }
     }
 
+    #[cfg(not(feature = "av1"))]
+    pub(crate) fn drop_surface_video_encoder(&mut self, _surface_id: WlSurfaceId) {}
+
+    #[cfg(feature = "av1")]
     pub(crate) fn take_video_encoder(&mut self, surface_id: WlSurfaceId) -> Option<Av1Encoder> {
         self.clear_surface_field(surface_id, |s| s.video_encoder.take())
             .flatten()
@@ -1259,9 +1287,20 @@ pub(crate) struct InFlightEncode {
     pub(crate) cache_session_id: [u8; 16],
     pub(crate) cache_seq: u64,
     pub(crate) discard_shadow: bool,
+    #[cfg(feature = "av1")]
     pub(crate) discard_video_encoder: bool,
     pub(crate) clear_degraded_on_return: bool,
     pub(crate) pending_cache_op: Option<PendingTileCacheOp>,
+}
+
+impl InFlightEncode {
+    #[inline]
+    pub(crate) fn mark_discard_video_encoder(&mut self) {
+        #[cfg(feature = "av1")]
+        {
+            self.discard_video_encoder = true;
+        }
+    }
 }
 
 pub struct WprsServerState {
@@ -1273,6 +1312,8 @@ pub struct WprsServerState {
     framerate_setting: FramerateSetting,
     adaptive_hybrid: AdaptiveHybridConfig,
     pub(crate) video_mode: VideoModeConfig,
+    #[cfg(not(feature = "av1"))]
+    logged_av1_unavailable: bool,
     worker_count: usize,
     pub(crate) idle_refresh_timer_deadline: Option<Instant>,
     pub(crate) idle_refresh_timer_gen: u64,
@@ -1458,6 +1499,8 @@ impl WprsServerState {
             framerate_setting,
             adaptive_hybrid: AdaptiveHybridConfig::default(),
             video_mode: VideoModeConfig::default(),
+            #[cfg(not(feature = "av1"))]
+            logged_av1_unavailable: false,
             worker_count: workers.get(),
             idle_refresh_timer_deadline: None,
             idle_refresh_timer_gen: 0,
@@ -1627,6 +1670,13 @@ impl WprsServerState {
     /// active per-surface AV1 encoders immediately when disabled.
     pub fn set_video_mode_config(&mut self, config: VideoModeConfig) -> Result<()> {
         config.validate().location(loc!())?;
+        #[cfg(not(feature = "av1"))]
+        if config.enabled && !self.logged_av1_unavailable {
+            self.logged_av1_unavailable = true;
+            info!(
+                "Video mode is enabled in configuration, but this wprsd build does not include the `av1` feature; staying on speshka encoding."
+            );
+        }
         let disabled = !config.enabled;
         self.video_mode = config;
         if disabled {
@@ -1634,18 +1684,34 @@ impl WprsServerState {
                 session.drop_all_video_encoders();
             }
             if let Some(in_flight) = &mut self.encode_in_flight {
-                in_flight.discard_video_encoder = true;
+                in_flight.mark_discard_video_encoder();
             }
         }
         Ok(())
     }
 
-    /// Returns whether `surface_id` is currently streaming in AV1 video mode.
-    pub fn is_surface_in_video_mode(&self, surface_id: WlSurfaceId) -> bool {
+    /// Returns whether both this `wprsd` build and the active connected `wprsc`
+    /// client support AV1 video mode.
+    pub fn peer_supports_av1(&self) -> bool {
         self.session
             .as_ref()
-            .and_then(|session| session.surfaces.get(&surface_id))
-            .is_some_and(|surface| surface.video_tracker.is_active())
+            .is_some_and(|session| session.peer_supports_av1)
+    }
+
+    /// Returns whether `surface_id` is currently streaming in AV1 video mode.
+    pub fn is_surface_in_video_mode(&self, surface_id: WlSurfaceId) -> bool {
+        #[cfg(feature = "av1")]
+        {
+            self.session
+                .as_ref()
+                .and_then(|session| session.surfaces.get(&surface_id))
+                .is_some_and(|surface| surface.video_tracker.is_active())
+        }
+        #[cfg(not(feature = "av1"))]
+        {
+            let _ = surface_id;
+            false
+        }
     }
 
     /// Returns the latest host `wp_fractional_scale_v1` numerator
@@ -1730,10 +1796,18 @@ impl WprsServerState {
 
     /// Returns whether `surface_id` is currently 2x auto-downscaled in AV1 video mode.
     pub fn is_surface_video_downscaled(&self, surface_id: WlSurfaceId) -> bool {
-        self.session
-            .as_ref()
-            .and_then(|session| session.surfaces.get(&surface_id))
-            .is_some_and(|surface| surface.video_tracker.is_downscaled())
+        #[cfg(feature = "av1")]
+        {
+            self.session
+                .as_ref()
+                .and_then(|session| session.surfaces.get(&surface_id))
+                .is_some_and(|surface| surface.video_tracker.is_downscaled())
+        }
+        #[cfg(not(feature = "av1"))]
+        {
+            let _ = surface_id;
+            false
+        }
     }
 
     /// Returns the total number of AV1 video frames encoded in the active session.
@@ -1927,7 +2001,7 @@ impl WprsServerState {
             && in_flight.surface_id == surface_id
         {
             in_flight.discard_shadow = true;
-            in_flight.discard_video_encoder = true;
+            in_flight.mark_discard_video_encoder();
         }
     }
 
@@ -2006,30 +2080,34 @@ impl WprsServerState {
 
         self.compressor = Some(done.compressor);
         let mut tile_cache = done.tile_cache;
-        if let EncodeJobOutcome::Tiles {
-            disconnected,
-            cache_hits,
-            cache_puts,
-            ..
-        } = &done.outcome
-        {
-            self.tile_cache_last_frame_hits = *cache_hits;
-            self.tile_cache_last_frame_puts = *cache_puts;
-            self.tile_cache_last_frame_wire_bytes = done.wire_bytes;
-            self.tile_cache_total_hits = self
-                .tile_cache_total_hits
-                .saturating_add(u64::from(*cache_hits));
-            self.tile_cache_total_puts = self
-                .tile_cache_total_puts
-                .saturating_add(u64::from(*cache_puts));
-            if in_flight.cache_session_id == self.tile_cache_session_id && in_flight.cache_seq != 0
-            {
-                if *disconnected {
-                    self.tile_cache_committed_seq = 0;
-                } else {
-                    self.tile_cache_committed_seq = in_flight.cache_seq;
+        match &done.outcome {
+            EncodeJobOutcome::Tiles {
+                disconnected,
+                cache_hits,
+                cache_puts,
+                ..
+            } => {
+                self.tile_cache_last_frame_hits = *cache_hits;
+                self.tile_cache_last_frame_puts = *cache_puts;
+                self.tile_cache_last_frame_wire_bytes = done.wire_bytes;
+                self.tile_cache_total_hits = self
+                    .tile_cache_total_hits
+                    .saturating_add(u64::from(*cache_hits));
+                self.tile_cache_total_puts = self
+                    .tile_cache_total_puts
+                    .saturating_add(u64::from(*cache_puts));
+                if in_flight.cache_session_id == self.tile_cache_session_id
+                    && in_flight.cache_seq != 0
+                {
+                    if *disconnected {
+                        self.tile_cache_committed_seq = 0;
+                    } else {
+                        self.tile_cache_committed_seq = in_flight.cache_seq;
+                    }
                 }
-            }
+            },
+            #[cfg(feature = "av1")]
+            EncodeJobOutcome::Video { .. } => {},
         }
         if let Some(op) = in_flight.pending_cache_op {
             match op {
@@ -2041,9 +2119,14 @@ impl WprsServerState {
         self.tile_cache = Some(tile_cache);
 
         let now = Instant::now();
+        #[cfg(feature = "av1")]
         let display_w = done.synced.metadata.width as u32;
+        #[cfg(feature = "av1")]
         let display_h = done.synced.metadata.height as u32;
+        #[cfg(feature = "av1")]
         let video_failed = matches!(done.outcome, EncodeJobOutcome::Video { failed: true, .. });
+        #[cfg(not(feature = "av1"))]
+        let video_failed = false;
 
         if let Some(session) = self.session.as_mut()
             && session.conn_id == in_flight.conn_id
@@ -2070,6 +2153,7 @@ impl WprsServerState {
                 .set_synced_buffer(done.surface_id, done.synced);
         }
 
+        #[cfg(feature = "av1")]
         if let Some(session) = self.session.as_mut()
             && session.conn_id == in_flight.conn_id
         {
@@ -2085,6 +2169,7 @@ impl WprsServerState {
                     if !in_flight.discard_shadow
                         && matches!(self.compression_mode, CompressionMode::Hybrid { .. })
                         && self.video_mode.enabled
+                        && session.peer_supports_av1
                     {
                         let link = session
                             .link_estimator
@@ -2122,6 +2207,7 @@ impl WprsServerState {
                         if !in_flight.discard_shadow
                             && !in_flight.discard_video_encoder
                             && self.video_mode.enabled
+                            && session.peer_supports_av1
                             && let Some(surface_state) = session.surfaces.get_mut(&done.surface_id)
                         {
                             if let Some(enc) = encoder {

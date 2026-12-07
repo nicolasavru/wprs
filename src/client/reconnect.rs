@@ -507,7 +507,7 @@ impl WprsClientState {
                 Some((
                     attempt_id,
                     driver.config.socket_path.clone(),
-                    driver.config.connect_options,
+                    driver.config.connect_options.clone(),
                 ))
             })
         else {

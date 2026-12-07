@@ -48,6 +48,7 @@ use wprs::state_dir;
 use wprs::systemd::TerminationSignalSource;
 use wprs::time::BootTime;
 use wprs::utils;
+use wprs::video;
 
 wprs::define_bin_config! {
     bin_name = "wprsc",
@@ -122,10 +123,11 @@ fn main() -> Result<()> {
         force: config.force,
         tile_cache_l2: tile_cache_l2.clamped(),
         cache_resume: TileCacheResumeToken::NONE,
+        supported_video_codecs: video::supported_video_codecs(),
         ..ClientConnectOptions::default()
     };
     let (serializer, initial_retry_reason) =
-        match Serializer::new_client_with_options(&config.socket, connect_options) {
+        match Serializer::new_client_with_options(&config.socket, connect_options.clone()) {
             Ok(serializer) => (serializer, None),
             Err(reason) if should_retry_disconnect(config.auto_reconnect, &reason) => {
                 info!(

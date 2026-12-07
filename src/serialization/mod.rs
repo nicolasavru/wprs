@@ -156,6 +156,9 @@ pub struct Capabilities {
     /// Whether same-kernel `SCM_RIGHTS` `wl_shm` passthrough is active for this
     /// session.
     pub local_shm: bool,
+    /// Video codecs mutually supported by both `wprsd` and the connected
+    /// `wprsc` for this session.
+    pub supported_video_codecs: Vec<VideoCodec>,
 }
 
 // TODO: https://github.com/rust-lang/rfcs/pull/2593 - simplify all the enums.
@@ -466,6 +469,7 @@ pub(crate) fn test_client_handshake(stream: &mut UnixStream, force: bool) -> Res
         serialization_version(),
         TileCacheResumeToken::NONE,
         TileCacheConfig::DISABLED,
+        Vec::new(),
     )
     .write_to(stream)
     .location(loc!())?;
@@ -2141,6 +2145,7 @@ fn server_coordinator_loop<ST, RT>(
                             cache_resume: handshake.cache_resume,
                             tile_cache_l2: handshake.tile_cache_l2,
                             local_fd_channel,
+                            supported_video_codecs: handshake.supported_video_codecs,
                         };
                         info!(conn_id, "wprs client connected");
                         if read_channel_tx
@@ -2449,6 +2454,7 @@ where
             client_version,
             options.cache_resume,
             options.tile_cache_l2.clamped(),
+            options.supported_video_codecs,
         )
         .write_to(&mut stream)
         .and_then(|()| stream.flush().location(loc!()))
