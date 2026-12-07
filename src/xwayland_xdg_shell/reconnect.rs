@@ -81,7 +81,7 @@ use crate::xwayland_xdg_shell::WaylandWindowType;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::classify_wayland_window_type;
 use crate::xwayland_xdg_shell::client::Role;
-use crate::xwayland_xdg_shell::client::WprsClientState;
+use crate::xwayland_xdg_shell::client::XwaylandClientState;
 use crate::xwayland_xdg_shell::client::copy_row_bands_or_full;
 use crate::xwayland_xdg_shell::compositor::associate_x11_surface;
 
@@ -812,7 +812,7 @@ impl WprsState {
 
         // 7. Snapshot pixels from the old `SlotPool` into `RetainedBuffer` for
         //    every surviving non-cursor surface and clear all outer surface
-        //    resources strictly BEFORE dropping `WprsClientState` (`SlotPool`,
+        //    resources strictly BEFORE dropping `XwaylandClientState` (`SlotPool`,
         //    seats, managers) and `HostRegistryTeardown`.
         let mut drop_ids = Vec::new();
         for (surface_id, xwayland_surface) in &self.surfaces {
@@ -871,7 +871,7 @@ impl WprsState {
 
             // Destroy outer role (`xdg_toplevel`/`xdg_popup`/`wl_subsurface`),
             // outer `wl_surface`, and outer `wl_buffer` strictly before
-            // dropping the old `SlotPool` and `WprsClientState`.
+            // dropping the old `SlotPool` and `XwaylandClientState`.
             xwayland_surface.role = None;
             xwayland_surface.local_surface = None;
             xwayland_surface.buffer = None;
@@ -973,7 +973,7 @@ impl WprsState {
 
         let outer_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
         let mut session_tokens = Vec::new();
-        let client_state = match WprsClientState::new(
+        let client_state = match XwaylandClientState::new(
             outer_registry_teardown.globals(),
             qh.clone(),
             conn.clone(),

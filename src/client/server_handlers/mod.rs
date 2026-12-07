@@ -156,7 +156,7 @@ impl WprsClientState {
             self.on_remote_toplevel_session_detached(&removed_session_keys);
             subsurface::detach_all_subsurfaces(&mut remote_client.surfaces);
         }
-        self.object_bimap.retain(|(cid, _), _| *cid != client);
+        self.object_bimap.retain(|cs, _| cs.client != client);
         Ok(())
     }
 

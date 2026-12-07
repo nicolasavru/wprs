@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use bpaf::Parser;
 use optional_struct::Applicable;
 use ron::Options;
 use ron::extensions::Extensions;
@@ -57,7 +58,7 @@ fn test_wprsc_config_compression_cli_and_ron() {
     assert_eq!(
         hybrid_cfg.resolved_compression_mode(),
         CompressionMode::Hybrid {
-            quality: 85,
+            quality: JpegQuality::new(85).unwrap(),
             subsamp: JpegSubsamp::Sub420,
         }
     );
@@ -90,7 +91,7 @@ fn test_wprsc_config_compression_cli_and_ron() {
     assert_eq!(
         cli_cfg.resolved_compression_mode(),
         CompressionMode::Hybrid {
-            quality: 88,
+            quality: JpegQuality::new(88).unwrap(),
             subsamp: JpegSubsamp::Sub422,
         }
     );

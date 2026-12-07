@@ -163,8 +163,10 @@ impl WprsServerState {
             self.serializer
                 .writer()
                 .send(SendType::Object(Request::Toplevel(ToplevelRequest {
-                    client: serialization::ClientId::new(&client),
-                    surface: surface_id,
+                    surface: ClientSurface {
+                        client: serialization::ClientId::new(&client),
+                        surface: surface_id,
+                    },
                     payload: ToplevelRequestPayload::SetParent(desired_parent),
                 })));
         }
@@ -185,8 +187,10 @@ impl WprsServerState {
         self.serializer
             .writer()
             .send(SendType::Object(Request::Toplevel(ToplevelRequest {
-                client: serialization::ClientId::new(&client),
-                surface: surface_id,
+                surface: ClientSurface {
+                    client: serialization::ClientId::new(&client),
+                    surface: surface_id,
+                },
                 payload,
             })));
     }
@@ -310,13 +314,11 @@ impl WprsServerState {
                 if changed {
                     tracked.state.z_ordered_children = surface_order;
                     let surface_state_to_send = tracked.state.clone_without_buffer();
-                    let client = surface_state_to_send.client;
-                    let surface = surface_state_to_send.id;
+                    let client_surface = surface_state_to_send.client_surface();
                     self.serializer
                         .writer()
                         .send(SendType::Object(Request::Surface(SurfaceRequest {
-                            client,
-                            surface,
+                            surface: client_surface,
                             payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                         })));
                     if tracked.state.buffer.is_some()
@@ -450,8 +452,10 @@ impl XdgShellHandler for WprsServerState {
                 self.serializer
                     .writer()
                     .send(SendType::Object(Request::Toplevel(ToplevelRequest {
-                        client: serialization::ClientId::new(&client),
-                        surface: surface_id,
+                        surface: ClientSurface {
+                            client: serialization::ClientId::new(&client),
+                            surface: surface_id,
+                        },
                         payload: ToplevelRequestPayload::Destroyed,
                     })));
             }
@@ -526,8 +530,10 @@ impl XdgShellHandler for WprsServerState {
                     self.serializer
                         .writer()
                         .send(SendType::Object(Request::Popup(PopupRequest {
-                            client: serialization::ClientId::new(&client),
-                            surface: surface_id,
+                            surface: ClientSurface {
+                                client: serialization::ClientId::new(&client),
+                                surface: surface_id,
+                            },
                             payload: PopupRequestPayload::Destroyed,
                         })));
                 }
@@ -696,13 +702,11 @@ impl XdgShellHandler for WprsServerState {
             if let Some(surface_order) = surface_order {
                 tracked.state.z_ordered_children = surface_order;
                 let surface_state_to_send = tracked.state.clone_without_buffer();
-                let client = surface_state_to_send.client;
-                let surface = surface_state_to_send.id;
+                let client_surface = surface_state_to_send.client_surface();
                 self.serializer
                     .writer()
                     .send(SendType::Object(Request::Surface(SurfaceRequest {
-                        client,
-                        surface,
+                        surface: client_surface,
                         payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                     })));
                 if tracked.state.buffer.is_some()

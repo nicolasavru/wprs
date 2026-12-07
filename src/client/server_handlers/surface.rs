@@ -393,7 +393,7 @@ impl WprsClientState {
             .and_then(|c| c.surfaces.get(&surface_id))
             .is_some_and(|s| matches!(s.role, Some(Role::XdgToplevel(_))));
         if !had_toplevel_role_before && let Some(binding) = &incoming_session_binding {
-            self.release_active_app_session_holder(&binding.key, Some((client_id, surface_id)));
+            self.release_active_app_session_holder(&binding.key, Some(target));
         }
         if self.preserved_server_instance_id.is_some() {
             for child in &surface_state.z_ordered_children {
@@ -647,7 +647,7 @@ impl WprsClientState {
         if let Some(name) = removed_session_key {
             self.on_remote_toplevel_session_detached(&[name]);
         }
-        self.object_bimap.remove_by_left(&(client_id, surface_id));
+        self.object_bimap.remove_by_left(&target);
         if let Some(client) = self.remote_display.clients.get_mut(&client_id) {
             subsurface::destroy_surface(surface_id, &mut client.surfaces);
         }
@@ -657,11 +657,15 @@ impl WprsClientState {
     pub(super) fn handle_surface(&mut self, request: SurfaceRequest) -> Result<()> {
         match request.payload {
             SurfaceRequestPayload::Commit(surface_state) => {
-                self.handle_commit(request.client, request.surface, surface_state)
-                    .location(loc!())?;
+                self.handle_commit(
+                    request.surface.client,
+                    request.surface.surface,
+                    surface_state,
+                )
+                .location(loc!())?;
             },
             SurfaceRequestPayload::Destroyed => {
-                self.handle_surface_destroy(request.client, request.surface);
+                self.handle_surface_destroy(request.surface.client, request.surface.surface);
             },
         }
         Ok(())

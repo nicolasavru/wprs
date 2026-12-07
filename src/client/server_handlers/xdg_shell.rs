@@ -121,20 +121,17 @@ impl WprsClientState {
             // without destroying its underlying `WlSurface`. Do not drop
             // `surface.role` before `handle_surface_destroy`: child
             // `wl_subsurface`s must be destroyed before the parent `wl_surface`.
-            self.handle_surface_destroy(request.client, request.surface);
+            self.handle_surface_destroy(request.surface.client, request.surface.surface);
             return Ok(());
         }
 
         if let ToplevelRequestPayload::SetParent(parent) = request.payload {
-            let child = ClientSurface {
-                client: request.client,
-                surface: request.surface,
-            };
-            let (desired_parent, parent_window) = self.resolve_toplevel_parent(child, parent);
-            let Some(client) = self.remote_display.clients.get_mut(&request.client) else {
+            let (desired_parent, parent_window) =
+                self.resolve_toplevel_parent(request.surface, parent);
+            let Some(client) = self.remote_display.clients.get_mut(&request.surface.client) else {
                 return Ok(());
             };
-            let Ok(surface) = client.surface(&request.surface) else {
+            let Ok(surface) = client.surface(&request.surface.surface) else {
                 warn!("Received SetParent request for unknown surface.");
                 return Ok(());
             };
@@ -145,7 +142,11 @@ impl WprsClientState {
         }
 
         if let ToplevelRequestPayload::SetSessionBinding(binding) = request.payload {
-            self.apply_toplevel_session_binding(request.client, request.surface, binding);
+            self.apply_toplevel_session_binding(
+                request.surface.client,
+                request.surface.surface,
+                binding,
+            );
             return Ok(());
         }
 
@@ -156,10 +157,10 @@ impl WprsClientState {
         .then(|| self.primary_seat())
         .flatten();
 
-        let Some(client) = self.remote_display.clients.get_mut(&request.client) else {
+        let Some(client) = self.remote_display.clients.get_mut(&request.surface.client) else {
             return Ok(());
         };
-        let Ok(surface) = client.surface(&request.surface) else {
+        let Ok(surface) = client.surface(&request.surface.surface) else {
             warn!("received request for unknown surface");
             return Ok(());
         };
@@ -237,7 +238,7 @@ impl WprsClientState {
                 // without destroying its underlying `WlSurface`. Do not drop
                 // `surface.role` before `handle_surface_destroy`: child
                 // `wl_subsurface`s must be destroyed before the parent `wl_surface`.
-                self.handle_surface_destroy(request.client, request.surface);
+                self.handle_surface_destroy(request.surface.client, request.surface.surface);
             },
         }
         Ok(())

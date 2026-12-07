@@ -135,8 +135,7 @@ fn test_idle_inhibit_global_v1_refcounting_immediate_and_surface_destroy_wire() 
                 inhibit: false,
             }),
             Request::Surface(SurfaceRequest {
-                client: cs_b.client,
-                surface: sid_b,
+                surface: cs_b,
                 payload: SurfaceRequestPayload::Destroyed,
             }),
         ]
@@ -254,8 +253,7 @@ fn test_idle_inhibit_client_disconnect_and_wprsc_reconnect_resync_wire() {
         .iter()
         .position(|req| {
             *req == Request::Surface(SurfaceRequest {
-                client: cs_extra.client,
-                surface: cs_extra.surface,
+                surface: cs_extra,
                 payload: SurfaceRequestPayload::Destroyed,
             })
         })
@@ -291,8 +289,7 @@ fn test_idle_inhibit_client_disconnect_and_wprsc_reconnect_resync_wire() {
                 Request::Surface(SurfaceRequest {
                     surface,
                     payload: SurfaceRequestPayload::Commit(_),
-                    ..
-                }) if *surface == sid_1
+                }) if surface.surface == sid_1
             )
         })
         .expect("Reconnect resync must emit Surface(Commit) for surface_1.");

@@ -271,8 +271,7 @@ fn test_keyboard_shortcuts_inhibit_v1_active_inactive_dedup_lock_and_surface_des
                 inhibit: false,
             }),
             Request::Surface(SurfaceRequest {
-                client: cs_b.client,
-                surface: sid_b,
+                surface: cs_b,
                 payload: SurfaceRequestPayload::Destroyed,
             }),
         ]
@@ -473,8 +472,7 @@ fn test_keyboard_shortcuts_inhibit_disconnect_and_wprsc_reconnect_resync_wire() 
         .iter()
         .position(|req| {
             *req == Request::Surface(SurfaceRequest {
-                client: cs_extra.client,
-                surface: cs_extra.surface,
+                surface: cs_extra,
                 payload: SurfaceRequestPayload::Destroyed,
             })
         })
@@ -519,8 +517,7 @@ fn test_keyboard_shortcuts_inhibit_disconnect_and_wprsc_reconnect_resync_wire() 
                 Request::Surface(SurfaceRequest {
                     surface,
                     payload: SurfaceRequestPayload::Commit(_),
-                    ..
-                }) if *surface == sid_1
+                }) if surface.surface == sid_1
             )
         })
         .expect("Reconnect resync must emit Surface(Commit) for surface_1.");
@@ -701,8 +698,7 @@ fn test_xwayland_keyboard_grab_v1_refcounting_disconnect_and_coexistence_wire() 
         .iter()
         .position(|req| {
             *req == Request::Surface(SurfaceRequest {
-                client: cs_extra.client,
-                surface: cs_extra.surface,
+                surface: cs_extra,
                 payload: SurfaceRequestPayload::Destroyed,
             })
         })

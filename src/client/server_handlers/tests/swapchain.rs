@@ -31,6 +31,7 @@ use crate::serialization::Request;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::wayland;
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::SurfaceRequest;
@@ -412,8 +413,10 @@ fn test_wprsc_scroll_blit_end_to_end_swapchain_damage_and_resync() {
         };
         h.client
             .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                client: client_id,
-                surface: sid,
+                surface: ClientSurface {
+                    client: client_id,
+                    surface: sid,
+                },
                 payload: SurfaceRequestPayload::Commit(state),
             })));
         h.sync();
@@ -697,8 +700,10 @@ fn test_wprsc_tile_cache_aba_swapchain_damage_resync_lockstep_and_reconnect() {
             };
             h.client
                 .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                    client: client_id,
-                    surface: sid,
+                    surface: ClientSurface {
+                        client: client_id,
+                        surface: sid,
+                    },
                     payload: SurfaceRequestPayload::Commit(state),
                 })));
             h.sync();
@@ -1149,8 +1154,10 @@ fn test_wprsc_cropped_subtile_scroll_scrollbar_and_odd_edits_swapchain() {
         };
         h.client
             .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                client: client_id,
-                surface: sid,
+                surface: ClientSurface {
+                    client: client_id,
+                    surface: sid,
+                },
                 payload: SurfaceRequestPayload::Commit(state),
             })));
         h.sync();
@@ -1438,8 +1445,10 @@ fn test_wprsc_tight_decoded_damage_full_app_damage_scroll_dedup_and_coalescing()
         };
         h.client
             .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                client: client_id,
-                surface: sid,
+                surface: ClientSurface {
+                    client: client_id,
+                    surface: sid,
+                },
                 payload: SurfaceRequestPayload::Commit(state),
             })));
         h.sync();

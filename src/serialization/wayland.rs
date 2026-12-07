@@ -67,7 +67,6 @@ use smithay_client_toolkit::seat::pointer::AxisScroll as SctkAxisScroll;
 use smithay_client_toolkit::seat::pointer::PointerEvent as SctkPointerEvent;
 use smithay_client_toolkit::seat::pointer::PointerEventKind as SctkPointerEventKind;
 
-use super::tuple::Tuple2;
 use crate::args;
 use crate::prelude::*;
 use crate::serialization::ClientId;
@@ -1449,9 +1448,21 @@ impl From<&SmithayRectangleKind> for RectangleKind {
     }
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct RegionRect {
+    pub kind: RectangleKind,
+    pub rect: Rectangle<i32>,
+}
+
+impl From<(RectangleKind, Rectangle<i32>)> for RegionRect {
+    fn from((kind, rect): (RectangleKind, Rectangle<i32>)) -> Self {
+        Self { kind, rect }
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct Region {
-    rects: Vec<Tuple2<RectangleKind, Rectangle<i32>>>,
+    rects: Vec<RegionRect>,
 }
 
 impl From<&RegionAttributes> for Region {
@@ -1460,7 +1471,10 @@ impl From<&RegionAttributes> for Region {
             rects: region
                 .rects
                 .iter()
-                .map(|(kind, rect)| (kind.into(), (*rect).into()).into())
+                .map(|(kind, rect)| RegionRect {
+                    kind: kind.into(),
+                    rect: (*rect).into(),
+                })
                 .collect(),
         }
     }
@@ -1471,13 +1485,13 @@ impl Region {
         Self { rects: Vec::new() }
     }
 
-    pub fn from_rects(rects: Vec<(RectangleKind, Rectangle<i32>)>) -> Self {
+    pub fn from_rects(rects: impl IntoIterator<Item = impl Into<RegionRect>>) -> Self {
         Self {
             rects: rects.into_iter().map(Into::into).collect(),
         }
     }
 
-    pub fn rects(&self) -> &[Tuple2<RectangleKind, Rectangle<i32>>] {
+    pub fn rects(&self) -> &[RegionRect] {
         &self.rects
     }
 
@@ -1487,7 +1501,7 @@ impl Region {
     pub(crate) fn has_positive_add_rect(&self) -> bool {
         self.rects
             .iter()
-            .any(|rect| rect.0 == RectangleKind::Add && rect.1.size.w > 0 && rect.1.size.h > 0)
+            .any(|r| r.kind == RectangleKind::Add && r.rect.size.w > 0 && r.rect.size.h > 0)
     }
 
     pub fn create_compositor_region(
@@ -1495,14 +1509,16 @@ impl Region {
         compositor_state: &CompositorState,
     ) -> Result<SctkRegion> {
         let region = SctkRegion::new(compositor_state).location(loc!())?;
-        self.rects.iter().for_each(|rect| match rect.0 {
-            RectangleKind::Add => {
-                region.add(rect.1.loc.x, rect.1.loc.y, rect.1.size.w, rect.1.size.h);
-            },
-            RectangleKind::Subtract => {
-                region.subtract(rect.1.loc.x, rect.1.loc.y, rect.1.size.w, rect.1.size.h);
-            },
-        });
+        for r in &self.rects {
+            match r.kind {
+                RectangleKind::Add => {
+                    region.add(r.rect.loc.x, r.rect.loc.y, r.rect.size.w, r.rect.size.h);
+                },
+                RectangleKind::Subtract => {
+                    region.subtract(r.rect.loc.x, r.rect.loc.y, r.rect.size.w, r.rect.size.h);
+                },
+            }
+        }
         Ok(region)
     }
 }
@@ -2333,6 +2349,13 @@ impl SurfaceState {
         })
     }
 
+    pub const fn client_surface(&self) -> ClientSurface {
+        ClientSurface {
+            client: self.client,
+            surface: self.id,
+        }
+    }
+
     pub fn set_buffer(&mut self, metadata: &SmithayBufferData) -> Result<BufferMetadata> {
         let metadata = BufferMetadata::try_from(metadata).location(loc!())?;
         self.buffer = Some(BufferAssignment::New(metadata));
@@ -2475,8 +2498,7 @@ pub enum SurfaceRequestPayload {
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
 pub struct SurfaceRequest {
-    pub client: ClientId,
-    pub surface: WlSurfaceId,
+    pub surface: ClientSurface,
     pub payload: SurfaceRequestPayload,
 }
 

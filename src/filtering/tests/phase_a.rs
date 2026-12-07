@@ -74,6 +74,7 @@ use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
+use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::RowBand;
 use crate::serialization::framing::SUBTILE_H;
@@ -2235,7 +2236,7 @@ fn test_phase_ab_affinity_multithreaded_incremental_parity() {
     for &mode in &[
         CompressionMode::Lossless,
         CompressionMode::Hybrid {
-            quality: 85,
+            quality: JpegQuality::new(85).unwrap(),
             subsamp: JpegSubsamp::Sub420,
         },
     ] {

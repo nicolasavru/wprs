@@ -79,10 +79,10 @@ pub mod wmname;
 pub mod xwayland;
 
 use client::Role;
-use client::WprsClientState;
 use client::XWaylandBuffer;
 use client::XWaylandXdgPopup;
 use client::XWaylandXdgToplevel;
+use client::XwaylandClientState;
 use compositor::DecorationBehavior;
 use compositor::WprsCompositorState;
 use compositor::X11Parent;
@@ -443,7 +443,7 @@ impl WaylandSurface for XWaylandSurface {
 /// disconnect and recreated on reconnect while inner `Xwayland` state persists.
 #[derive(Debug)]
 pub struct OuterWaylandSession {
-    pub client_state: WprsClientState,
+    pub client_state: XwaylandClientState,
     pub(crate) session_id: u64,
     pub(crate) initial_sync_done: bool,
     pub(crate) session_tokens: Vec<RegistrationToken>,
@@ -463,14 +463,14 @@ pub struct WprsState {
     pub surface_bimap: BiMap<CompositorObjectId, ClientObjectId>,
     // Declared ahead of `surfaces` and `outer` so outer
     // `zwp_keyboard_shortcuts_inhibitor_v1` proxies drop strictly before outer
-    // `wl_surface`s, `WprsClientState`, and `HostRegistryTeardown`.
+    // `wl_surface`s, `XwaylandClientState`, and `HostRegistryTeardown`.
     pub(crate) keyboard_shortcuts_inhibit_bridge: XWaylandKeyboardGrabBridge<
         CompositorObjectId,
         ClientObjectId,
         OuterKeyboardShortcutsInhibitor,
     >,
     // Declared ahead of `outer` so outer roles, `wl_surface`s, and `wl_buffer`s
-    // drop strictly before `WprsClientState` (`SlotPool`, seats, managers) and
+    // drop strictly before `XwaylandClientState` (`SlotPool`, seats, managers) and
     // `HostRegistryTeardown`.
     pub surfaces: HashMap<CompositorObjectId, XWaylandSurface>,
     pub outer: Option<OuterWaylandSession>,
@@ -590,15 +590,15 @@ impl WprsState {
         Ok(state)
     }
 
-    pub fn client_state(&self) -> Option<&WprsClientState> {
+    pub fn client_state(&self) -> Option<&XwaylandClientState> {
         self.outer.as_ref().map(|outer| &outer.client_state)
     }
 
-    pub fn client_state_mut(&mut self) -> Option<&mut WprsClientState> {
+    pub fn client_state_mut(&mut self) -> Option<&mut XwaylandClientState> {
         self.outer.as_mut().map(|outer| &mut outer.client_state)
     }
 
-    pub(crate) fn expect_client_state(&self) -> &WprsClientState {
+    pub(crate) fn expect_client_state(&self) -> &XwaylandClientState {
         &self
             .outer
             .as_ref()
@@ -606,7 +606,7 @@ impl WprsState {
             .client_state
     }
 
-    pub(crate) fn expect_client_state_mut(&mut self) -> &mut WprsClientState {
+    pub(crate) fn expect_client_state_mut(&mut self) -> &mut XwaylandClientState {
         &mut self
             .outer
             .as_mut()

@@ -107,34 +107,44 @@ fn test_xdg_dialog_v1_lifecycle_pre_commit_live_dedup_destroy_recreate_inert_and
         .iter()
         .find_map(|req| match req {
             Request::Surface(SurfaceRequest {
-                client,
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-            }) if *surface == sid_modal => {
+            }) if surface.surface == sid_modal => {
                 let Some(Role::XdgToplevel(tl)) = &st.role else {
                     panic!("Expected XdgToplevel role on surf_modal, got {:?}", st.role);
                 };
                 assert_eq!(
                     tl.parent,
                     Some(ClientSurface {
-                        client: *client,
+                        client: surface.client,
                         surface: sid_parent,
                     })
                 );
                 assert_eq!(tl.dialog_hint, DialogHint::Modal);
-                Some(*client)
+                Some(surface.client)
             },
             _ => None,
         })
         .expect("Initial commit for surf_modal must include DialogHint::Modal.");
+    let cs_modal = ClientSurface {
+        client: client_id,
+        surface: sid_modal,
+    };
+    let cs_modeless = ClientSurface {
+        client: client_id,
+        surface: sid_modeless,
+    };
+    let cs_cleared = ClientSurface {
+        client: client_id,
+        surface: sid_cleared,
+    };
     assert!(
         init_reqs.iter().any(|req| matches!(
             req,
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == sid_modeless
+            }) if surface.surface == sid_modeless
                 && matches!(
                     &st.role,
                     Some(Role::XdgToplevel(tl))
@@ -149,8 +159,7 @@ fn test_xdg_dialog_v1_lifecycle_pre_commit_live_dedup_destroy_recreate_inert_and
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == sid_cleared
+            }) if surface.surface == sid_cleared
                 && matches!(
                     &st.role,
                     Some(Role::XdgToplevel(tl)) if tl.dialog_hint == DialogHint::None
@@ -181,28 +190,23 @@ fn test_xdg_dialog_v1_lifecycle_pre_commit_live_dedup_destroy_recreate_inert_and
         h.drain_requests(),
         vec![
             Request::Toplevel(ToplevelRequest {
-                client: client_id,
-                surface: sid_modal,
+                surface: cs_modal,
                 payload: ToplevelRequestPayload::SetDialogHint(DialogHint::Dialog),
             }),
             Request::Toplevel(ToplevelRequest {
-                client: client_id,
-                surface: sid_modal,
+                surface: cs_modal,
                 payload: ToplevelRequestPayload::SetDialogHint(DialogHint::Modal),
             }),
             Request::Toplevel(ToplevelRequest {
-                client: client_id,
-                surface: sid_modal,
+                surface: cs_modal,
                 payload: ToplevelRequestPayload::SetDialogHint(DialogHint::None),
             }),
             Request::Toplevel(ToplevelRequest {
-                client: client_id,
-                surface: sid_modal,
+                surface: cs_modal,
                 payload: ToplevelRequestPayload::SetDialogHint(DialogHint::Dialog),
             }),
             Request::Toplevel(ToplevelRequest {
-                client: client_id,
-                surface: sid_modal,
+                surface: cs_modal,
                 payload: ToplevelRequestPayload::SetDialogHint(DialogHint::Modal),
             }),
         ]
@@ -224,8 +228,7 @@ fn test_xdg_dialog_v1_lifecycle_pre_commit_live_dedup_destroy_recreate_inert_and
     assert_eq!(
         h.drain_requests(),
         vec![Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_modeless,
+            surface: cs_modeless,
             payload: ToplevelRequestPayload::SetDialogHint(DialogHint::Modal),
         })]
     );
@@ -245,8 +248,7 @@ fn test_xdg_dialog_v1_lifecycle_pre_commit_live_dedup_destroy_recreate_inert_and
     assert_eq!(
         h.drain_requests(),
         vec![Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_modeless,
+            surface: cs_modeless,
             payload: ToplevelRequestPayload::SetDialogHint(DialogHint::Dialog),
         })]
     );
@@ -279,8 +281,7 @@ fn test_xdg_dialog_v1_lifecycle_pre_commit_live_dedup_destroy_recreate_inert_and
                 Request::Surface(SurfaceRequest {
                     surface,
                     payload: SurfaceRequestPayload::Commit(st),
-                    ..
-                }) if *surface == sid
+                }) if surface.surface == sid
                     && matches!(&st.role, Some(Role::XdgToplevel(tl)) if tl.dialog_hint == expected)
             )),
             "Reconnect resync for {sid:?} must carry {expected:?}: {resync_reqs:?}"
@@ -316,8 +317,7 @@ fn test_xdg_dialog_v1_lifecycle_pre_commit_live_dedup_destroy_recreate_inert_and
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == sid_cleared
+            }) if surface.surface == sid_cleared
                 && matches!(
                     &st.role,
                     Some(Role::XdgToplevel(tl)) if tl.dialog_hint == DialogHint::None
@@ -331,8 +331,7 @@ fn test_xdg_dialog_v1_lifecycle_pre_commit_live_dedup_destroy_recreate_inert_and
     assert_eq!(
         h.drain_requests(),
         vec![Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_cleared,
+            surface: cs_cleared,
             payload: ToplevelRequestPayload::SetDialogHint(DialogHint::Dialog),
         })]
     );
@@ -355,13 +354,11 @@ fn test_xdg_dialog_v1_lifecycle_pre_commit_live_dedup_destroy_recreate_inert_and
         h.drain_requests(),
         vec![
             Request::Toplevel(ToplevelRequest {
-                client: client_id,
-                surface: sid_cleared,
+                surface: cs_cleared,
                 payload: ToplevelRequestPayload::SetDialogHint(DialogHint::Modal),
             }),
             Request::Toplevel(ToplevelRequest {
-                client: client_id,
-                surface: sid_cleared,
+                surface: cs_cleared,
                 payload: ToplevelRequestPayload::SetDialogHint(DialogHint::None),
             }),
         ]

@@ -1450,8 +1450,8 @@ pub fn commit_impl(
 
     surface_state_to_send.damage = damage_to_send;
 
-    let client = surface_state_to_send.client;
-    let surface = surface_state_to_send.id;
+    let client_surface = surface_state_to_send.client_surface();
+    let surface = client_surface.surface;
     if matches!(surface_state_to_send.role, Some(Role::XdgToplevel(_))) {
         state.flush_pending_xdg_toplevel_drag_attach(surface);
     }
@@ -1459,8 +1459,7 @@ pub fn commit_impl(
         .serializer
         .writer()
         .send(SendType::Object(Request::Surface(SurfaceRequest {
-            client,
-            surface,
+            surface: client_surface,
             payload: SurfaceRequestPayload::Commit(surface_state_to_send),
         })));
     {

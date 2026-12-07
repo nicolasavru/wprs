@@ -66,6 +66,7 @@ use crate::serialization::framing::CachePut;
 use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::CompressionMode;
+use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::RawBufferHeader;
@@ -457,7 +458,7 @@ fn test_uninit_shadow_slot_and_row_scratch_miri_safe() {
     let px = Vec4u8(0x11, 0x22, 0x33, 0xFF);
     let dummy_l1_payload = || {
         TilePayload::Leaf(LeafPayload::Jpeg {
-            quality: 90,
+            quality: JpegQuality::DEFAULT,
             data: vec![0xFF, 0xD8, 0xFF, 0xD9],
             alpha: AlphaChannel::Omitted,
         })
@@ -2183,7 +2184,7 @@ fn test_motion_bypass_triggers_after_k_and_settles_immediately() {
         for mode in [
             CompressionMode::Lossless,
             CompressionMode::Hybrid {
-                quality: 85,
+                quality: JpegQuality::new(85).unwrap(),
                 subsamp: JpegSubsamp::Sub420,
             },
         ] {

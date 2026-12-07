@@ -33,6 +33,7 @@ use smithay_client_toolkit::registry::RegistryState;
 use crate::client::WprsClientState;
 use crate::prelude::*;
 use crate::serialization::ClientId;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::PointerRelativeMotionEvent;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::time::BootTime;
@@ -56,18 +57,18 @@ pub(crate) const MAX_PENDING_RELATIVE_MOTION: usize = 64;
 /// `wl_pointer.frame`) forward immediately.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct RelativePointerFrameState {
-    entered_surface: Option<(ClientId, WlSurfaceId)>,
+    entered_surface: Option<ClientSurface>,
     last_dispatched_enter_serial: Option<u32>,
     last_dispatched_button_serial: Option<u32>,
     pending_frame_events: Vec<PointerRelativeMotionEvent>,
 }
 
 impl RelativePointerFrameState {
-    pub(crate) fn entered_surface(&self) -> Option<(ClientId, WlSurfaceId)> {
+    pub(crate) fn entered_surface(&self) -> Option<ClientSurface> {
         self.entered_surface
     }
 
-    pub(crate) fn set_entered_surface(&mut self, target: (ClientId, WlSurfaceId)) {
+    pub(crate) fn set_entered_surface(&mut self, target: ClientSurface) {
         self.entered_surface = Some(target);
     }
 
@@ -126,7 +127,7 @@ impl RelativePointerFrameState {
 
     pub(crate) fn on_pointer_frame(
         &mut self,
-        focus_update: Option<Option<(ClientId, WlSurfaceId)>>,
+        focus_update: Option<Option<ClientSurface>>,
         latest_enter_serial: Option<u32>,
         latest_button_serial: Option<u32>,
         suppressed: bool,
@@ -157,7 +158,12 @@ impl RelativePointerFrameState {
     }
 
     pub(crate) fn clear_for_surface(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
-        if self.entered_surface == Some((client_id, surface_id)) {
+        if self.entered_surface
+            == Some(ClientSurface {
+                client: client_id,
+                surface: surface_id,
+            })
+        {
             self.entered_surface = None;
             self.pending_frame_events.clear();
         }
@@ -166,7 +172,7 @@ impl RelativePointerFrameState {
     pub(crate) fn clear_for_client(&mut self, client_id: ClientId) {
         if self
             .entered_surface
-            .is_some_and(|(cid, _)| cid == client_id)
+            .is_some_and(|cs| cs.client == client_id)
         {
             self.entered_surface = None;
             self.pending_frame_events.clear();
@@ -333,7 +339,7 @@ impl Dispatch<ZwpRelativePointerV1, RelativePointerProxyData> for WprsClientStat
                 .host_pointer_for_mut(&data.pointer_id)
                 .filter(|hp| hp.relative_pointer().is_some_and(|rp| rp.matches(proxy)))
                 .and_then(|hp| hp.entered_surface())
-            && state.is_surface_detached(entered.0, entered.1)
+            && state.is_surface_detached(entered.client, entered.surface)
         {
             suppressed = true;
         }

@@ -28,6 +28,7 @@ use wprs::serialization::ClientId;
 use wprs::serialization::framing::CompressedTile;
 use wprs::serialization::framing::CompressedTileStream;
 use wprs::serialization::framing::CompressionMode;
+use wprs::serialization::framing::JpegQuality;
 use wprs::serialization::framing::JpegSubsamp;
 use wprs::serialization::framing::RawBufferHeader;
 use wprs::serialization::framing::StreamingCompressedTiles;
@@ -67,12 +68,12 @@ const BENCH_CLIENT: ClientId = ClientId(1);
 const BENCH_SURFACE: WlSurfaceId = WlSurfaceId(1);
 
 pub const HYBRID_Q90_444: CompressionMode = CompressionMode::Hybrid {
-    quality: 90,
+    quality: JpegQuality::DEFAULT,
     subsamp: JpegSubsamp::Sub444,
 };
 
 pub const HYBRID_Q85_420: CompressionMode = CompressionMode::Hybrid {
-    quality: 85,
+    quality: JpegQuality::new_checked(85).unwrap(),
     subsamp: JpegSubsamp::Sub420,
 };
 

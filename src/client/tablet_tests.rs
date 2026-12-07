@@ -173,7 +173,10 @@ fn test_client_tablet_non_remote_filtering_lock_surface_and_seat_teardown() {
 
     // Enter a remote surface, start a stroke + button + pad ring/strip/dial,
     // reject non-finite floats and zero dial deltas.
-    let s1 = Some((ClientId(1), WlSurfaceId(50)));
+    let s1 = Some(ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(50),
+    });
     assert_eq!(
         tracker.on_tool_proximity_in(tool_id, tablet_id, s1, 20, false),
         vec![TabletEvent::ToolProximityIn {

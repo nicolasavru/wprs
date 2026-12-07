@@ -25,6 +25,7 @@ use crate::filtering::tile_cache::LOSSY_MASK_SPLIT;
 use crate::filtering::tile_cache::quadrant_region;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
+use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::SUBTILE_H;
 use crate::serialization::framing::SUBTILE_W;
@@ -196,7 +197,7 @@ pub struct LinkEstimator {
     max_in_flight: usize,
     /// Effective clamped `(quality, subsamp)` ladder with Tier 0 at index 0.
     /// Empty when inactive (`Lossless` or `!config.enabled`).
-    tiers: Vec<(u8, JpegSubsamp)>,
+    tiers: Vec<(JpegQuality, JpegSubsamp)>,
     tier_idx: usize,
     optimize_jpeg_coding: bool,
     optimize_coding_streak: u32,
@@ -276,7 +277,7 @@ impl LinkEstimator {
         };
         self.tiers.push((q0, s0));
         for tier in &self.config.tiers {
-            let clamped = (tier.quality.get().min(q0), clamp_subsamp(tier.subsamp, s0));
+            let clamped = (tier.quality.min(q0), clamp_subsamp(tier.subsamp, s0));
             if self.tiers.last() != Some(&clamped) {
                 self.tiers.push(clamped);
             }

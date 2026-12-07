@@ -31,7 +31,6 @@ use smithay_client_toolkit::shell::xdg::window::DecorationMode as SctkDecoration
 use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
 
 use crate::prelude::*;
-use crate::serialization::ClientId;
 use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::geometry::Size;
@@ -397,8 +396,7 @@ pub enum ToplevelRequestPayload {
 
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct ToplevelRequest {
-    pub client: ClientId,
-    pub surface: WlSurfaceId,
+    pub surface: ClientSurface,
     pub payload: ToplevelRequestPayload,
 }
 
@@ -415,8 +413,7 @@ pub enum PopupRequestPayload {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct PopupRequest {
-    pub client: ClientId,
-    pub surface: WlSurfaceId,
+    pub surface: ClientSurface,
     pub payload: PopupRequestPayload,
 }
 

@@ -23,6 +23,7 @@ use crate::filtering::tile_cache::LOSSY_MASK_SPLIT;
 use crate::filtering::tile_cache::LOSSY_MASK_TOP_LEFT;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
+use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::TileRect;
 use crate::server::link_estimator::DegradedQuads;
@@ -87,7 +88,7 @@ fn test_tier_ladder_clamping_and_deduplication() {
     assert_eq!(
         est_default.current_encode_params().mode,
         CompressionMode::Hybrid {
-            quality: 90,
+            quality: JpegQuality::DEFAULT,
             subsamp: JpegSubsamp::Sub444,
         }
     );
@@ -95,7 +96,7 @@ fn test_tier_ladder_clamping_and_deduplication() {
     // Client requests Q80 4:2:0: first configured tier (Q85 4:2:0) clamps to
     // Q80 4:2:0 and deduplicates against Tier 0, leaving [Q80 4:2:0, Q70 4:2:0].
     let mode_q80 = CompressionMode::Hybrid {
-        quality: 80,
+        quality: JpegQuality::new(80).unwrap(),
         subsamp: JpegSubsamp::Sub420,
     };
     let est_q80 = LinkEstimator::new(cfg.clone(), mode_q80, 8, 60, 3);
@@ -103,7 +104,7 @@ fn test_tier_ladder_clamping_and_deduplication() {
 
     // Client requests Q65 4:2:0: all default step-down tiers clamp to Tier 0.
     let mode_q65 = CompressionMode::Hybrid {
-        quality: 65,
+        quality: JpegQuality::new(65).unwrap(),
         subsamp: JpegSubsamp::Sub420,
     };
     let est_q65 = LinkEstimator::new(cfg, mode_q65, 8, 60, 3);
@@ -200,7 +201,7 @@ fn test_step_down_hysteresis_and_conservative_ramp_up() {
     assert_eq!(
         est.current_encode_params().mode,
         CompressionMode::Hybrid {
-            quality: 85,
+            quality: JpegQuality::new(85).unwrap(),
             subsamp: JpegSubsamp::Sub420,
         }
     );
@@ -231,7 +232,7 @@ fn test_step_down_hysteresis_and_conservative_ramp_up() {
     assert_eq!(
         p2.mode,
         CompressionMode::Hybrid {
-            quality: 70,
+            quality: JpegQuality::new(70).unwrap(),
             subsamp: JpegSubsamp::Sub420,
         }
     );

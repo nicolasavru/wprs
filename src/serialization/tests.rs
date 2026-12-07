@@ -382,8 +382,7 @@ fn test_request_and_event_priority_classification() {
     );
     assert_eq!(
         Request::Surface(wayland::SurfaceRequest {
-            client: ClientId(1),
-            surface: wayland::WlSurfaceId(2),
+            surface: client_surface,
             payload: wayland::SurfaceRequestPayload::Destroyed,
         })
         .priority(),
@@ -391,8 +390,7 @@ fn test_request_and_event_priority_classification() {
     );
     assert_eq!(
         Request::Toplevel(xdg_shell::ToplevelRequest {
-            client: ClientId(1),
-            surface: wayland::WlSurfaceId(2),
+            surface: client_surface,
             payload: xdg_shell::ToplevelRequestPayload::SetMaximized,
         })
         .priority(),
@@ -400,8 +398,7 @@ fn test_request_and_event_priority_classification() {
     );
     assert_eq!(
         Request::Popup(xdg_shell::PopupRequest {
-            client: ClientId(1),
-            surface: wayland::WlSurfaceId(2),
+            surface: client_surface,
             payload: xdg_shell::PopupRequestPayload::Destroyed,
         })
         .priority(),
@@ -812,22 +809,21 @@ fn test_live_write_read_loop_strict_surface_fifo_ordering() {
         transfer_id: wayland::TransferId(1),
         chunk: wayland::DataToTransfer::final_chunk(b"chunk1".to_vec()),
     });
+    let client_surface = wayland::ClientSurface { client, surface };
     let surf_destroy_1 = Request::Surface(wayland::SurfaceRequest {
-        client,
-        surface,
+        surface: client_surface,
         payload: wayland::SurfaceRequestPayload::Destroyed,
     });
     let cursor_surface = Request::CursorImage(wayland::CursorImage {
         serial: None,
         seq: 1,
         status: wayland::CursorImageStatus::Surface {
-            client_surface: wayland::ClientSurface { client, surface },
+            client_surface,
             hotspot: (1, 2).into(),
         },
     });
     let toplevel_req = Request::Toplevel(xdg_shell::ToplevelRequest {
-        client,
-        surface,
+        surface: client_surface,
         payload: xdg_shell::ToplevelRequestPayload::SetMaximized,
     });
     let client_disc = Request::ClientDisconnected(client);
@@ -1134,8 +1130,10 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
         let burst: Vec<Request> = (1..=10u64)
             .map(|i| {
                 Request::Toplevel(xdg_shell::ToplevelRequest {
-                    client: ClientId(1),
-                    surface: wayland::WlSurfaceId(i),
+                    surface: wayland::ClientSurface {
+                        client: ClientId(1),
+                        surface: wayland::WlSurfaceId(i),
+                    },
                     payload: xdg_shell::ToplevelRequestPayload::Move(xdg_shell::Move {
                         serial: i as u32,
                     }),
@@ -1192,8 +1190,10 @@ fn test_write_loop_zero_delay_batching_and_raw_buffer_boundary() {
 
         let req = |id: u64| {
             Request::Surface(wayland::SurfaceRequest {
-                client: ClientId(1),
-                surface: wayland::WlSurfaceId(id),
+                surface: wayland::ClientSurface {
+                    client: ClientId(1),
+                    surface: wayland::WlSurfaceId(id),
+                },
                 payload: wayland::SurfaceRequestPayload::Destroyed,
             })
         };

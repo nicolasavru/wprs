@@ -449,12 +449,11 @@ impl WprsServerState {
                 .binding_for_wire(surface, true);
         }
 
-        let client = surface_state_to_send.client;
+        let client_surface = surface_state_to_send.client_surface();
         self.serializer
             .writer()
             .send(SendType::Object(Request::Surface(SurfaceRequest {
-                client,
-                surface,
+                surface: client_surface,
                 payload: SurfaceRequestPayload::Commit(surface_state_to_send),
             })));
         self.session_mut().mark_surface_committed(surface);
@@ -637,12 +636,11 @@ impl WprsServerState {
                 }
             }
 
-            let client = surface_state_to_send.client;
+            let client_surface = surface_state_to_send.client_surface();
             self.serializer
                 .writer()
                 .send(SendType::Object(Request::Surface(SurfaceRequest {
-                    client,
-                    surface: surface_id,
+                    surface: client_surface,
                     payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                 })));
             {
@@ -730,12 +728,11 @@ impl WprsServerState {
                 }
                 tracked.state.z_ordered_children = surface_order;
                 let surface_state_to_send = tracked.state.clone_without_buffer();
-                let client = surface_state_to_send.client;
+                let client_surface = surface_state_to_send.client_surface();
                 self.serializer
                     .writer()
                     .send(SendType::Object(Request::Surface(SurfaceRequest {
-                        client,
-                        surface: ancestor_id,
+                        surface: client_surface,
                         payload: SurfaceRequestPayload::Commit(surface_state_to_send),
                     })));
                 self.session_mut().mark_surface_committed(ancestor_id);
@@ -900,12 +897,11 @@ impl WprsServerState {
         surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
         surface_state_to_send.buffer_delta = None;
         surface_state_to_send.damage = damage;
-        let client = surface_state_to_send.client;
+        let client_surface = surface_state_to_send.client_surface();
         self.serializer
             .writer()
             .send(SendType::Object(Request::Surface(SurfaceRequest {
-                client,
-                surface: surface_id,
+                surface: client_surface,
                 payload: SurfaceRequestPayload::Commit(surface_state_to_send),
             })));
         {
@@ -1056,12 +1052,11 @@ impl WprsServerState {
         surface_state_to_send.buffer = Some(BufferAssignment::New(metadata));
         surface_state_to_send.buffer_delta = None;
         surface_state_to_send.damage = None;
-        let client = surface_state_to_send.client;
+        let client_surface = surface_state_to_send.client_surface();
         self.serializer
             .writer()
             .send(SendType::Object(Request::Surface(SurfaceRequest {
-                client,
-                surface: surface_id,
+                surface: client_surface,
                 payload: SurfaceRequestPayload::Commit(surface_state_to_send),
             })));
         {
@@ -2904,7 +2899,6 @@ impl WprsServerState {
 
     #[instrument(skip(self), level = "debug")]
     fn handle_set_compression_mode(&mut self, mode: CompressionMode) -> Result<()> {
-        mode.validate().location(loc!())?;
         info!("client set compression mode: {mode:?}");
         if self.compression_mode != mode {
             self.compression_mode = mode;

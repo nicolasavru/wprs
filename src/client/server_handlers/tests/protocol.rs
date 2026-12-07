@@ -56,8 +56,10 @@ fn test_wprsc_popup_grab_ordering_skip_without_serial_and_done_wire() {
     // Create parent toplevel first.
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: parent_id,
+            surface: ClientSurface {
+                client: client_id,
+                surface: parent_id,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 parent_id,
@@ -85,8 +87,10 @@ fn test_wprsc_popup_grab_ordering_skip_without_serial_and_done_wire() {
     //    BEFORE its initial `wl_surface.commit()`.
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: popup_grab_id,
+            surface: ClientSurface {
+                client: client_id,
+                surface: popup_grab_id,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 popup_grab_id,
@@ -135,8 +139,10 @@ fn test_wprsc_popup_grab_ordering_skip_without_serial_and_done_wire() {
     h.host.xdg_reqs.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: popup_nograb_id,
+            surface: ClientSurface {
+                client: client_id,
+                surface: popup_nograb_id,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 popup_nograb_id,
@@ -205,8 +211,10 @@ fn test_wprsc_subsurface_z_order_above_below_parent_and_nested_wire() {
     p_state.z_ordered_children = vec![sp(c2, 30, 40), sp(c1, 10, 20), sp(p, 0, 0), sp(c3, 50, 60)];
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: p,
+            surface: ClientSurface {
+                client: client_id,
+                surface: p,
+            },
             payload: SurfaceRequestPayload::Commit(p_state),
         })));
     h.sync();
@@ -246,8 +254,10 @@ fn test_wprsc_subsurface_z_order_above_below_parent_and_nested_wire() {
     c1_state.z_ordered_children = vec![sp(gc, 7, 8), sp(c1, 0, 0)];
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: c1,
+            surface: ClientSurface {
+                client: client_id,
+                surface: c1,
+            },
             payload: SurfaceRequestPayload::Commit(c1_state),
         })));
     h.sync();
@@ -272,8 +282,10 @@ fn test_wprsc_subsurface_z_order_above_below_parent_and_nested_wire() {
     p_state2.z_ordered_children = vec![sp(c3, 50, 60), sp(p, 0, 0), sp(c2, 30, 40), sp(c1, 10, 20)];
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: p,
+            surface: ClientSurface {
+                client: client_id,
+                surface: p,
+            },
             payload: SurfaceRequestPayload::Commit(p_state2.clone()),
         })));
     h.sync();
@@ -286,8 +298,10 @@ fn test_wprsc_subsurface_z_order_above_below_parent_and_nested_wire() {
     h.host.xdg_reqs.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: p,
+            surface: ClientSurface {
+                client: client_id,
+                surface: p,
+            },
             payload: SurfaceRequestPayload::Commit(p_state2),
         })));
     h.sync();
@@ -306,8 +320,10 @@ fn test_wprsc_toplevel_show_window_menu_wire() {
 
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: tl_id,
+            surface: ClientSurface {
+                client: client_id,
+                surface: tl_id,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 tl_id,
@@ -319,8 +335,10 @@ fn test_wprsc_toplevel_show_window_menu_wire() {
 
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: tl_id,
+            surface: ClientSurface {
+                client: client_id,
+                surface: tl_id,
+            },
             payload: ToplevelRequestPayload::ShowWindowMenu {
                 serial: 777,
                 location: (120, 45).into(),
@@ -406,8 +424,10 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
         st.buffer_delta = delta;
         h.client
             .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                client: client_id,
-                surface: surface_id,
+                surface: ClientSurface {
+                    client: client_id,
+                    surface: surface_id,
+                },
                 payload: SurfaceRequestPayload::Commit(st),
             })));
         h.sync();
@@ -476,8 +496,10 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
         throttled.buffer_delta = Some(delta.into());
         h5.client
             .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                client: client_id,
-                surface: sid,
+                surface: ClientSurface {
+                    client: client_id,
+                    surface: sid,
+                },
                 payload: SurfaceRequestPayload::Commit(throttled),
             })));
     }
@@ -505,8 +527,10 @@ fn test_wprsc_buffer_delta_v5_offset_and_v4_attach_wire() {
     offset_only.buffer_delta = Some((5, -2).into());
     h5.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
             payload: SurfaceRequestPayload::Commit(offset_only),
         })));
     h5.sync();
@@ -588,8 +612,10 @@ fn test_wprsc_toplevel_set_fullscreen_output_and_unset_wire() {
     };
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: tl_id,
+            surface: ClientSurface {
+                client: client_id,
+                surface: tl_id,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 tl_id,
@@ -632,8 +658,10 @@ fn test_wprsc_toplevel_set_fullscreen_output_and_unset_wire() {
     ] {
         h.client
             .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-                client: client_id,
-                surface: tl_id,
+                surface: ClientSurface {
+                    client: client_id,
+                    surface: tl_id,
+                },
                 payload,
             })));
     }
@@ -913,16 +941,20 @@ fn test_wprsc_single_pixel_native_reuse_ordering_and_destroy_no_leaks() {
     shm_commit.buffer = Some(BufferAssignment::New(meta));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
             payload: SurfaceRequestPayload::Commit(shm_commit),
         })));
     let mut spb1_commit = make_client_surface_state(client_id, sid, None);
     spb1_commit.buffer = Some(BufferAssignment::SinglePixel(color1));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
             payload: SurfaceRequestPayload::Commit(spb1_commit.clone()),
         })));
 
@@ -960,8 +992,10 @@ fn test_wprsc_single_pixel_native_reuse_ordering_and_destroy_no_leaks() {
     h.host.damage_buffers.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
             payload: SurfaceRequestPayload::Commit(spb1_commit),
         })));
     h.sync();
@@ -984,8 +1018,10 @@ fn test_wprsc_single_pixel_native_reuse_ordering_and_destroy_no_leaks() {
     spb2_commit.buffer = Some(BufferAssignment::SinglePixel(color2));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
             payload: SurfaceRequestPayload::Commit(spb2_commit),
         })));
     h.sync();
@@ -1003,8 +1039,10 @@ fn test_wprsc_single_pixel_native_reuse_ordering_and_destroy_no_leaks() {
     //    destroys `color2` cleanly after `wl_surface.destroy` (zero leaks).
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
             payload: SurfaceRequestPayload::Destroyed,
         })));
     h.sync();
@@ -1043,8 +1081,10 @@ fn test_wprsc_single_pixel_shm_fallback_when_host_lacks_global() {
         st.buffer = Some(BufferAssignment::SinglePixel(color));
         h.client
             .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                client: client_id,
-                surface: sid,
+                surface: ClientSurface {
+                    client: client_id,
+                    surface: sid,
+                },
                 payload: SurfaceRequestPayload::Commit(st),
             })));
         h.sync();
@@ -1071,8 +1111,10 @@ fn test_wprsc_single_pixel_shm_fallback_when_host_lacks_global() {
     removed.buffer = Some(BufferAssignment::Removed);
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
             payload: SurfaceRequestPayload::Commit(removed),
         })));
     h.sync();
@@ -1119,8 +1161,10 @@ fn test_wprsc_toplevel_icon_sizes_apply_diff_skip_replace_clear_and_noop() {
     // 1. Initial toplevel commit sets icon1 with exact name + pixel bytes.
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 sid,
@@ -1152,8 +1196,10 @@ fn test_wprsc_toplevel_icon_sizes_apply_diff_skip_replace_clear_and_noop() {
     // 2. Re-sending identical icon is diff-skipped.
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 sid,
@@ -1174,8 +1220,10 @@ fn test_wprsc_toplevel_icon_sizes_apply_diff_skip_replace_clear_and_noop() {
     };
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 sid,
@@ -1197,8 +1245,10 @@ fn test_wprsc_toplevel_icon_sizes_apply_diff_skip_replace_clear_and_noop() {
     // 4. Clearing destroys icon2 and sends `set_icon(None)`.
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 sid,
@@ -1233,8 +1283,10 @@ fn test_wprsc_toplevel_icon_sizes_apply_diff_skip_replace_clear_and_noop() {
     h_noop
         .client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: WlSurfaceId(701),
+            surface: ClientSurface {
+                client: client_id,
+                surface: WlSurfaceId(701),
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 WlSurfaceId(701),
@@ -1857,8 +1909,10 @@ fn test_wprsc_pointer_gestures_lifecycle_lock_stall_destroy_and_pointer_churn() 
 
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
             payload: SurfaceRequestPayload::Destroyed,
         })));
     swipe2.update(710, 5.0, 5.0);
@@ -2187,8 +2241,10 @@ fn test_wprsc_relative_pointer_frame_ordering_standalone_churn_lock_stall_and_fi
     //    `relative_motion` before host `leave` is ignored.
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
             payload: SurfaceRequestPayload::Destroyed,
         })));
     rp2.relative_motion(0, 1_400, 9.0, 9.0, 9.0, 9.0);
@@ -2357,8 +2413,10 @@ fn test_wprsc_pointer_constraints_raii_drop_surface_destroy_and_client_disconnec
     h.host.pc_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(1),
-            surface: WlSurfaceId(972),
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(972),
+            },
             payload: SurfaceRequestPayload::Destroyed,
         })));
     h.sync();
@@ -3279,8 +3337,10 @@ fn test_wprsc_text_input_serial_translation_double_buffering_lock_and_teardown()
     h.host.ti_reqs.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(2),
-            surface: WlSurfaceId(996),
+            surface: ClientSurface {
+                client: ClientId(2),
+                surface: WlSurfaceId(996),
+            },
             payload: SurfaceRequestPayload::Destroyed,
         })));
     h.sync();
@@ -3414,8 +3474,7 @@ fn test_wprsc_idle_inhibit_raii_ordering_dedup_pre_commit_and_session_lock() {
     let commit_b = make_client_surface_state(cs_b.client, cs_b.surface, None);
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: cs_b.client,
-            surface: cs_b.surface,
+            surface: cs_b,
             payload: SurfaceRequestPayload::Commit(commit_b),
         })));
     h.sync();
@@ -3494,8 +3553,7 @@ fn test_wprsc_idle_inhibit_raii_ordering_dedup_pre_commit_and_session_lock() {
     h.host.ii_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: cs_a.client,
-            surface: cs_a.surface,
+            surface: cs_a,
             payload: SurfaceRequestPayload::Destroyed,
         })));
     h.sync();
@@ -3732,8 +3790,7 @@ fn test_wprsc_system_bell_ring_lock_destroyed_surface_and_drop() {
         })));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: cs_a.client,
-            surface: cs_a.surface,
+            surface: cs_a,
             payload: SurfaceRequestPayload::Destroyed,
         })));
     h.client
@@ -3995,8 +4052,10 @@ fn test_wprsc_touch_dynamic_capability_forwarding_filtering_lock_and_surface_des
     // 7. Destroying the remote surface locally prunes tracked slot 4 cleanly.
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(1),
-            surface: WlSurfaceId(1050),
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(1050),
+            },
             payload: SurfaceRequestPayload::Destroyed,
         })));
     touch.motion(55, 4, 9.0, 10.0);
@@ -4290,8 +4349,7 @@ fn test_wprsc_keyboard_shortcuts_inhibit_active_relay_precommit_lock_and_drop_or
     ];
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: cs_b.client,
-            surface: cs_b.surface,
+            surface: cs_b,
             payload: SurfaceRequestPayload::Commit(commit_b),
         })));
     h.sync();
@@ -4432,8 +4490,7 @@ fn test_wprsc_keyboard_shortcuts_inhibit_active_relay_precommit_lock_and_drop_or
     h.host.ksi_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: cs_a.client,
-            surface: cs_a.surface,
+            surface: cs_a,
             payload: SurfaceRequestPayload::Destroyed,
         })));
     h.sync();
@@ -4687,8 +4744,10 @@ fn test_wprsc_alpha_modifier_commit_dedup_reset_and_raii_destroy_ordering() {
             state.alpha_multiplier = alpha_multiplier;
             h.client
                 .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                    client: ClientId(client),
-                    surface: WlSurfaceId(sid),
+                    surface: ClientSurface {
+                        client: ClientId(client),
+                        surface: WlSurfaceId(sid),
+                    },
                     payload: SurfaceRequestPayload::Commit(state),
                 })));
             h.sync();
@@ -4790,8 +4849,10 @@ fn test_wprsc_alpha_modifier_commit_dedup_reset_and_raii_destroy_ordering() {
     h.host.am_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(1),
-            surface: WlSurfaceId(2001),
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2001),
+            },
             payload: SurfaceRequestPayload::Destroyed,
         })));
     h.sync();
@@ -4870,8 +4931,10 @@ fn test_wprsc_alpha_modifier_missing_global_and_dynamic_global_lifecycle() {
     child_state.alpha_multiplier = Some(0x4000_0003);
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(1),
-            surface: WlSurfaceId(2101),
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2101),
+            },
             payload: SurfaceRequestPayload::Commit(child_state),
         })));
 
@@ -4888,16 +4951,20 @@ fn test_wprsc_alpha_modifier_missing_global_and_dynamic_global_lifecycle() {
     ];
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(1),
-            surface: WlSurfaceId(2100),
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2100),
+            },
             payload: SurfaceRequestPayload::Commit(parent_state),
         })));
 
     let other_state = make_client_surface_state(ClientId(1), WlSurfaceId(2102), None);
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(1),
-            surface: WlSurfaceId(2102),
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2102),
+            },
             payload: SurfaceRequestPayload::Commit(other_state),
         })));
 
@@ -4905,8 +4972,10 @@ fn test_wprsc_alpha_modifier_missing_global_and_dynamic_global_lifecycle() {
     b_state.alpha_multiplier = Some(0x8000_0001);
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(2),
-            surface: WlSurfaceId(2103),
+            surface: ClientSurface {
+                client: ClientId(2),
+                surface: WlSurfaceId(2103),
+            },
             payload: SurfaceRequestPayload::Commit(b_state),
         })));
     h.sync();
@@ -5031,16 +5100,20 @@ fn test_wprsc_alpha_modifier_missing_global_and_dynamic_global_lifecycle() {
     child_reset.alpha_multiplier = None;
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(1),
-            surface: WlSurfaceId(2101),
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2101),
+            },
             payload: SurfaceRequestPayload::Commit(child_reset),
         })));
     let mut b_updated = make_client_surface_state(ClientId(2), WlSurfaceId(2103), None);
     b_updated.alpha_multiplier = Some(0x9999_AAAA);
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(2),
-            surface: WlSurfaceId(2103),
+            surface: ClientSurface {
+                client: ClientId(2),
+                surface: WlSurfaceId(2103),
+            },
             payload: SurfaceRequestPayload::Commit(b_updated),
         })));
     h.sync();
@@ -5093,8 +5166,10 @@ fn test_wprsc_toplevel_tag_v1_create_live_clear_dedup_title_prefix_and_drop_wire
     h.host.toplevel_titles.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid_a,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_a,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 sid_a,
@@ -5143,8 +5218,10 @@ fn test_wprsc_toplevel_tag_v1_create_live_clear_dedup_title_prefix_and_drop_wire
     h.host.toplevel_tag_reqs.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid_b,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_b,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 sid_b,
@@ -5170,14 +5247,18 @@ fn test_wprsc_toplevel_tag_v1_create_live_clear_dedup_title_prefix_and_drop_wire
     h.host.toplevel_tag_reqs.clear();
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_b,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_b,
+            },
             payload: ToplevelRequestPayload::SetTag(None),
         })));
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_b,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_b,
+            },
             payload: ToplevelRequestPayload::SetDescription(Some(String::new())),
         })));
     h.sync();
@@ -5194,14 +5275,18 @@ fn test_wprsc_toplevel_tag_v1_create_live_clear_dedup_title_prefix_and_drop_wire
     h.host.toplevel_tag_reqs.clear();
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_a,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_a,
+            },
             payload: ToplevelRequestPayload::SetTag(Some("settings".to_string())),
         })));
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_a,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_a,
+            },
             payload: ToplevelRequestPayload::SetDescription(Some(
                 "Application Settings".to_string(),
             )),
@@ -5214,14 +5299,18 @@ fn test_wprsc_toplevel_tag_v1_create_live_clear_dedup_title_prefix_and_drop_wire
 
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_a,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_a,
+            },
             payload: ToplevelRequestPayload::SetTag(Some("e-mail composer".to_string())),
         })));
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_a,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_a,
+            },
             payload: ToplevelRequestPayload::SetDescription(Some("Compose E-Mail".to_string())),
         })));
     h.sync();
@@ -5244,8 +5333,10 @@ fn test_wprsc_toplevel_tag_v1_create_live_clear_dedup_title_prefix_and_drop_wire
     h.host.toplevel_tag_reqs.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid_a,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_a,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 sid_a,
@@ -5268,20 +5359,26 @@ fn test_wprsc_toplevel_tag_v1_create_live_clear_dedup_title_prefix_and_drop_wire
     h.host.toplevel_tag_reqs.clear();
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_a,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_a,
+            },
             payload: ToplevelRequestPayload::SetTag(None),
         })));
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_a,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_a,
+            },
             payload: ToplevelRequestPayload::SetTag(None),
         })));
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_a,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_a,
+            },
             payload: ToplevelRequestPayload::SetDescription(None),
         })));
     h.sync();
@@ -5335,8 +5432,10 @@ fn test_wprsc_toplevel_tag_v1_missing_global_and_dynamic_remove_readd_wire() {
     h.host.toplevel_tag_reqs.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_a,
-            surface: sid_a,
+            surface: ClientSurface {
+                client: client_a,
+                surface: sid_a,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_a,
                 sid_a,
@@ -5349,8 +5448,10 @@ fn test_wprsc_toplevel_tag_v1_missing_global_and_dynamic_remove_readd_wire() {
         })));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_b,
-            surface: sid_b,
+            surface: ClientSurface {
+                client: client_b,
+                surface: sid_b,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_b,
                 sid_b,
@@ -5359,8 +5460,10 @@ fn test_wprsc_toplevel_tag_v1_missing_global_and_dynamic_remove_readd_wire() {
         })));
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_a,
-            surface: sid_a,
+            surface: ClientSurface {
+                client: client_a,
+                surface: sid_a,
+            },
             payload: ToplevelRequestPayload::SetTag(Some("main window".to_string())),
         })));
     h.sync();
@@ -5426,20 +5529,26 @@ fn test_wprsc_toplevel_tag_v1_missing_global_and_dynamic_remove_readd_wire() {
     h.host.toplevel_tag_reqs.clear();
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_a,
-            surface: sid_a,
+            surface: ClientSurface {
+                client: client_a,
+                surface: sid_a,
+            },
             payload: ToplevelRequestPayload::SetTag(Some("composer".to_string())),
         })));
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_a,
-            surface: sid_a,
+            surface: ClientSurface {
+                client: client_a,
+                surface: sid_a,
+            },
             payload: ToplevelRequestPayload::SetDescription(None),
         })));
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_b,
-            surface: sid_b,
+            surface: ClientSurface {
+                client: client_b,
+                surface: sid_b,
+            },
             payload: ToplevelRequestPayload::SetDescription(Some("Secondary".to_string())),
         })));
     h.sync();
@@ -6722,8 +6831,7 @@ fn test_wprsc_pointer_warp_forwarding_focus_preference_lock_guards_and_drop() {
         })));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: cs_a.client,
-            surface: cs_a.surface,
+            surface: cs_a,
             payload: SurfaceRequestPayload::Destroyed,
         })));
     h.client
@@ -7142,8 +7250,10 @@ fn test_wprsc_xdg_dialog_v1_create_live_toggle_destroy_order_and_drop_wire() {
     h.host.xdg_dialog_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid_parent,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_parent,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 sid_parent,
@@ -7171,8 +7281,10 @@ fn test_wprsc_xdg_dialog_v1_create_live_toggle_destroy_order_and_drop_wire() {
     h.host.xdg_dialog_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid_modal,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_modal,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 sid_modal,
@@ -7215,8 +7327,10 @@ fn test_wprsc_xdg_dialog_v1_create_live_toggle_destroy_order_and_drop_wire() {
     h.host.xdg_dialog_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid_modeless,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_modeless,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 sid_modeless,
@@ -7260,8 +7374,10 @@ fn test_wprsc_xdg_dialog_v1_create_live_toggle_destroy_order_and_drop_wire() {
     ] {
         h.client
             .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-                client: client_id,
-                surface: sid_modal,
+                surface: ClientSurface {
+                    client: client_id,
+                    surface: sid_modal,
+                },
                 payload,
             })));
     }
@@ -7282,8 +7398,10 @@ fn test_wprsc_xdg_dialog_v1_create_live_toggle_destroy_order_and_drop_wire() {
     h.host.xdg_dialog_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid_modal,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_modal,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 sid_modal,
@@ -7315,8 +7433,10 @@ fn test_wprsc_xdg_dialog_v1_create_live_toggle_destroy_order_and_drop_wire() {
     h.host.xdg_dialog_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_modeless,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_modeless,
+            },
             payload: ToplevelRequestPayload::Destroyed,
         })));
     h.sync();
@@ -7388,8 +7508,10 @@ fn test_wprsc_xdg_dialog_v1_missing_global_and_dynamic_remove_readd_wire() {
     ] {
         h.client
             .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                client: client_id,
-                surface: sid,
+                surface: ClientSurface {
+                    client: client_id,
+                    surface: sid,
+                },
                 payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                     client_id,
                     sid,
@@ -7508,14 +7630,18 @@ fn test_wprsc_xdg_dialog_v1_missing_global_and_dynamic_remove_readd_wire() {
     h.host.xdg_dialog_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_modal,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_modal,
+            },
             payload: ToplevelRequestPayload::SetDialogHint(DialogHint::None),
         })));
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_plain,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_plain,
+            },
             payload: ToplevelRequestPayload::SetDialogHint(DialogHint::Modal),
         })));
     h.sync();
@@ -7579,8 +7705,10 @@ fn test_wprsc_background_effect_v1_commit_dedup_reset_and_raii_destroy_ordering(
             state.blur_region = blur_region;
             h.client
                 .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                    client: ClientId(client),
-                    surface: WlSurfaceId(sid),
+                    surface: ClientSurface {
+                        client: ClientId(client),
+                        surface: WlSurfaceId(sid),
+                    },
                     payload: SurfaceRequestPayload::Commit(state),
                 })));
             h.sync();
@@ -7705,8 +7833,10 @@ fn test_wprsc_background_effect_v1_commit_dedup_reset_and_raii_destroy_ordering(
     h.host.be_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(1),
-            surface: WlSurfaceId(2601),
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2601),
+            },
             payload: SurfaceRequestPayload::Destroyed,
         })));
     h.sync();
@@ -7804,8 +7934,10 @@ fn test_wprsc_background_effect_v1_missing_global_capabilities_and_dynamic_globa
     child_state.blur_region = Some(child_blur.clone());
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(1),
-            surface: WlSurfaceId(2701),
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2701),
+            },
             payload: SurfaceRequestPayload::Commit(child_state),
         })));
 
@@ -7822,16 +7954,20 @@ fn test_wprsc_background_effect_v1_missing_global_capabilities_and_dynamic_globa
     ];
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(1),
-            surface: WlSurfaceId(2700),
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2700),
+            },
             payload: SurfaceRequestPayload::Commit(parent_state),
         })));
 
     let other_state = make_client_surface_state(ClientId(1), WlSurfaceId(2702), None);
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(1),
-            surface: WlSurfaceId(2702),
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2702),
+            },
             payload: SurfaceRequestPayload::Commit(other_state),
         })));
 
@@ -7839,8 +7975,10 @@ fn test_wprsc_background_effect_v1_missing_global_capabilities_and_dynamic_globa
     b_state.blur_region = Some(b_blur.clone());
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(2),
-            surface: WlSurfaceId(2703),
+            surface: ClientSurface {
+                client: ClientId(2),
+                surface: WlSurfaceId(2703),
+            },
             payload: SurfaceRequestPayload::Commit(b_state),
         })));
     h.sync();
@@ -7994,16 +8132,20 @@ fn test_wprsc_background_effect_v1_missing_global_capabilities_and_dynamic_globa
     child_reset.blur_region = None;
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(1),
-            surface: WlSurfaceId(2701),
+            surface: ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(2701),
+            },
             payload: SurfaceRequestPayload::Commit(child_reset),
         })));
     let mut b_updated = make_client_surface_state(ClientId(2), WlSurfaceId(2703), None);
     b_updated.blur_region = Some(b_blur_2.clone());
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: ClientId(2),
-            surface: WlSurfaceId(2703),
+            surface: ClientSurface {
+                client: ClientId(2),
+                surface: WlSurfaceId(2703),
+            },
             payload: SurfaceRequestPayload::Commit(b_updated),
         })));
     h.sync();
@@ -8099,8 +8241,10 @@ fn test_cross_client_toplevel_parent_initial_live_deferred_cycle_and_teardown() 
     // 1. Create parent P1 in client A.
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_a,
-            surface: sid_p1,
+            surface: ClientSurface {
+                client: client_a,
+                surface: sid_p1,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_a,
                 sid_p1,
@@ -8127,8 +8271,10 @@ fn test_cross_client_toplevel_parent_initial_live_deferred_cycle_and_teardown() 
     h.host.xdg_dialog_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_b,
-            surface: sid_c1,
+            surface: ClientSurface {
+                client: client_b,
+                surface: sid_c1,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_b,
                 sid_c1,
@@ -8166,8 +8312,10 @@ fn test_cross_client_toplevel_parent_initial_live_deferred_cycle_and_teardown() 
     for parent in [Some(cs_p1), None, None, Some(cs_p1)] {
         h.client
             .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-                client: client_b,
-                surface: sid_c1,
+                surface: ClientSurface {
+                    client: client_b,
+                    surface: sid_c1,
+                },
                 payload: ToplevelRequestPayload::SetParent(parent),
             })));
     }
@@ -8192,8 +8340,10 @@ fn test_cross_client_toplevel_parent_initial_live_deferred_cycle_and_teardown() 
     h.host.xdg_dialog_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_b,
-            surface: sid_c2,
+            surface: ClientSurface {
+                client: client_b,
+                surface: sid_c2,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_b,
                 sid_c2,
@@ -8222,8 +8372,10 @@ fn test_cross_client_toplevel_parent_initial_live_deferred_cycle_and_teardown() 
     h.host.xdg_dialog_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_a,
-            surface: sid_p2,
+            surface: ClientSurface {
+                client: client_a,
+                surface: sid_p2,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_a,
                 sid_p2,
@@ -8259,8 +8411,10 @@ fn test_cross_client_toplevel_parent_initial_live_deferred_cycle_and_teardown() 
     h.host.xdg_dialog_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Toplevel(ToplevelRequest {
-            client: client_a,
-            surface: sid_p2,
+            surface: ClientSurface {
+                client: client_a,
+                surface: sid_p2,
+            },
             payload: ToplevelRequestPayload::SetParent(Some(ClientSurface {
                 client: client_b,
                 surface: sid_c2,
@@ -8279,8 +8433,10 @@ fn test_cross_client_toplevel_parent_initial_live_deferred_cycle_and_teardown() 
     h.host.xdg_dialog_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_a,
-            surface: sid_p1,
+            surface: ClientSurface {
+                client: client_a,
+                surface: sid_p1,
+            },
             payload: SurfaceRequestPayload::Destroyed,
         })));
     h.sync();
@@ -8340,8 +8496,10 @@ fn test_wprsc_xdg_toplevel_drag_v1_pre_commit_live_pre_start_and_teardown_order_
     for sid in [sid_origin, sid_existing] {
         h.client
             .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                client: client_id,
-                surface: sid,
+                surface: ClientSurface {
+                    client: client_id,
+                    surface: sid,
+                },
                 payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                     client_id,
                     sid,
@@ -8445,8 +8603,10 @@ fn test_wprsc_xdg_toplevel_drag_v1_pre_commit_live_pre_start_and_teardown_order_
     // Initial commit of sid_tear must emit Attach STRICTLY BEFORE WlSurfaceCommit!
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid_tear,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_tear,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 sid_tear,
@@ -8727,8 +8887,10 @@ fn test_wprsc_xdg_toplevel_drag_v1_missing_global_and_dynamic_registry_lifecycle
     for sid in [sid_origin, sid_target] {
         h.client
             .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                client: client_id,
-                surface: sid,
+                surface: ClientSurface {
+                    client: client_id,
+                    surface: sid,
+                },
                 payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                     client_id,
                     sid,

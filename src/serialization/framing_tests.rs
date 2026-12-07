@@ -297,7 +297,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             tile_idx: 0,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
-                quality: 90,
+                quality: JpegQuality::DEFAULT,
                 data: vec![0xFF, 0xD8, 0xFF, 0xD9],
                 alpha: AlphaChannel::Omitted,
             }),
@@ -359,7 +359,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             tile_idx: 0,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
-                quality: 90,
+                quality: JpegQuality::DEFAULT,
                 data: vec![0xFF, 0xD8, 0xAA, 0xFF, 0xD9],
                 alpha: AlphaChannel::Constant(0x80),
             }),
@@ -368,7 +368,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             tile_idx: 0,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
-                quality: 85,
+                quality: JpegQuality::new(85).unwrap(),
                 data: vec![0xFF, 0xD8, 0xBB, 0xFF, 0xD9],
                 alpha: AlphaChannel::Uncompressed(vec![0x42; 12]),
             }),
@@ -377,7 +377,7 @@ fn test_raw_buffer_header_and_tile_payload_framing() {
             tile_idx: 0,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
-                quality: 70,
+                quality: JpegQuality::new(70).unwrap(),
                 data: vec![0xFF, 0xD8, 0xCC, 0xFF, 0xD9],
                 alpha: AlphaChannel::Zstd(vec![7, 8, 9]),
             }),
@@ -907,7 +907,7 @@ fn test_compression_mode_and_jpeg_subsamp() {
     assert_eq!(
         CompressionMode::hybrid_default(),
         CompressionMode::Hybrid {
-            quality: 90,
+            quality: JpegQuality::DEFAULT,
             subsamp: JpegSubsamp::Sub444,
         }
     );
@@ -925,32 +925,52 @@ fn test_compression_mode_and_jpeg_subsamp() {
         assert!(JpegSubsamp::from_str(bad).is_err());
     }
 
-    assert!(CompressionMode::Lossless.validate().is_ok());
-    assert!(CompressionMode::hybrid_default().validate().is_ok());
-    assert!(
-        CompressionMode::Hybrid {
-            quality: 1,
-            subsamp: JpegSubsamp::Sub420,
-        }
-        .validate()
-        .is_ok()
+    assert_eq!(
+        JpegQuality::new_checked(MIN_JPEG_QUALITY),
+        Some(JpegQuality::MIN)
     );
-    assert!(
-        CompressionMode::Hybrid {
-            quality: 100,
-            subsamp: JpegSubsamp::Sub422,
-        }
-        .validate()
-        .is_ok()
+    assert_eq!(
+        JpegQuality::new_checked(MAX_JPEG_QUALITY),
+        Some(JpegQuality::MAX)
     );
+    assert_eq!(JpegQuality::try_from(85).unwrap().get(), 85);
+    assert_eq!(u8::from(JpegQuality::DEFAULT), DEFAULT_JPEG_QUALITY);
     for bad_q in [0u8, 101, 255] {
-        assert!(
+        assert_eq!(JpegQuality::new_checked(bad_q), None);
+        assert!(JpegQuality::new(bad_q).is_err());
+        assert!(JpegQuality::try_from(bad_q).is_err());
+    }
+
+    // `rkyv` bytecheck rejects tampered out-of-range quality bytes on the wire.
+    let sentinel_q = 73u8;
+    let mode = CompressionMode::Hybrid {
+        quality: JpegQuality::new(sentinel_q).unwrap(),
+        subsamp: JpegSubsamp::Sub420,
+    };
+    let mut bytes = rkyv::to_bytes::<rancor::Error>(&mode).unwrap();
+    let decoded: CompressionMode = rkyv::from_bytes::<_, rancor::Error>(&bytes).unwrap();
+    assert_eq!(decoded, mode);
+
+    let q_idx = bytes
+        .iter()
+        .position(|&b| b == sentinel_q)
+        .expect("serialized CompressionMode::Hybrid must contain quality byte");
+    for valid_q in [MIN_JPEG_QUALITY, 50, MAX_JPEG_QUALITY] {
+        bytes[q_idx] = valid_q;
+        let roundtrip: CompressionMode = rkyv::from_bytes::<_, rancor::Error>(&bytes).unwrap();
+        assert_eq!(
+            roundtrip,
             CompressionMode::Hybrid {
-                quality: bad_q,
-                subsamp: JpegSubsamp::Sub444,
+                quality: JpegQuality::new(valid_q).unwrap(),
+                subsamp: JpegSubsamp::Sub420,
             }
-            .validate()
-            .is_err()
+        );
+    }
+    for bad_q in [0u8, MAX_JPEG_QUALITY + 1, 255] {
+        bytes[q_idx] = bad_q;
+        assert!(
+            rkyv::from_bytes::<CompressionMode, rancor::Error>(&bytes).is_err(),
+            "rkyv bytecheck must reject invalid JPEG quality {bad_q}"
         );
     }
 }
@@ -974,7 +994,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
             SubTile {
                 rect: tr(384, 0, 128, 128),
                 payload: LeafPayload::Jpeg {
-                    quality: 90,
+                    quality: JpegQuality::DEFAULT,
                     data: vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9],
                     alpha: AlphaChannel::Omitted,
                 },
@@ -990,7 +1010,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
             SubTile {
                 rect: tr(384, 128, 128, 128),
                 payload: LeafPayload::Jpeg {
-                    quality: 85,
+                    quality: JpegQuality::new(85).unwrap(),
                     data: vec![0xFF, 0xD8, 0x02, 0xFF, 0xD9],
                     alpha: AlphaChannel::Constant(0x80),
                 },
@@ -1021,7 +1041,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
             SubTile {
                 rect: tr(128, 256, 128, 128),
                 payload: LeafPayload::Jpeg {
-                    quality: 70,
+                    quality: JpegQuality::new(70).unwrap(),
                     data: vec![0xFF, 0xD8, 0xFF, 0xD9],
                     alpha: AlphaChannel::Omitted,
                 },
@@ -1058,7 +1078,7 @@ fn test_jpeg_and_split_framing_and_bounds() {
         tile_idx: 0,
         cache_put: None,
         payload: TilePayload::Leaf(LeafPayload::Jpeg {
-            quality: 90,
+            quality: JpegQuality::DEFAULT,
             data: Vec::new(),
             alpha: AlphaChannel::Omitted,
         }),
@@ -2330,7 +2350,7 @@ fn exact_capacity_test_tiles() -> (TileRect, Vec<(CompressedTile, bool)>) {
                 tile_idx: 0,
                 cache_put: None,
                 payload: TilePayload::Leaf(LeafPayload::Jpeg {
-                    quality: 90,
+                    quality: JpegQuality::DEFAULT,
                     data: vec![0x33; j1],
                     alpha: AlphaChannel::Omitted,
                 }),
@@ -2544,7 +2564,8 @@ fn test_jpeg_leaf_quality_roundtrip_and_bounds() {
     };
     let tile_rects = [rect];
 
-    for quality in [MIN_JPEG_QUALITY, 50, 70, 85, 90, 95, MAX_JPEG_QUALITY] {
+    for raw_q in [MIN_JPEG_QUALITY, 50, 70, 85, 90, 95, MAX_JPEG_QUALITY] {
+        let quality = JpegQuality::new(raw_q).unwrap();
         for (alpha, has_alpha) in [
             (AlphaChannel::Omitted, false),
             (AlphaChannel::Constant(0x7F), true),
@@ -2554,7 +2575,7 @@ fn test_jpeg_leaf_quality_roundtrip_and_bounds() {
                 cache_put: None,
                 payload: TilePayload::Leaf(LeafPayload::Jpeg {
                     quality,
-                    data: vec![0xFF, 0xD8, quality, 0xFF, 0xD9],
+                    data: vec![0xFF, 0xD8, raw_q, 0xFF, 0xD9],
                     alpha,
                 }),
             };
@@ -2571,20 +2592,10 @@ fn test_jpeg_leaf_quality_roundtrip_and_bounds() {
         }
     }
 
-    // Out-of-range qualities (`0`, `101`, `255`) must fail on `validate_put`,
-    // `write_framed`, and `read_framed` BEFORE reading the payload length.
+    // Out-of-range wire quality bytes (`0`, `101`, `255`) must fail on
+    // `read_framed` BEFORE reading the payload length.
     for bad_q in [0u8, MAX_JPEG_QUALITY + 1, 255] {
-        let bad_tile = CompressedTile {
-            tile_idx: 0,
-            cache_put: None,
-            payload: TilePayload::Leaf(LeafPayload::Jpeg {
-                quality: bad_q,
-                data: vec![0xFF, 0xD8, 0xFF, 0xD9],
-                alpha: AlphaChannel::Omitted,
-            }),
-        };
-        assert!(bad_tile.payload.validate_put(rect, false).is_err());
-        assert!(bad_tile.write_framed(rect, false, &mut Vec::new()).is_err());
+        assert!(JpegQuality::new(bad_q).is_err());
 
         for (tag, has_alpha) in [
             (PayloadTag::JpegOpaque, false),
@@ -2910,7 +2921,7 @@ fn test_write_side_zstd_bound_validation() {
         ),
         (
             LeafPayload::Jpeg {
-                quality: 90,
+                quality: JpegQuality::DEFAULT,
                 data: vec![0xFF, 0xD8, 0xFF, 0xD9],
                 alpha: AlphaChannel::Zstd(over_alpha),
             },

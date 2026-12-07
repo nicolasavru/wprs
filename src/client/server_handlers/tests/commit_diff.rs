@@ -40,11 +40,9 @@ use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell;
 
 fn commit_and_sync(h: &mut ClientDndHarness, state: SurfaceState) {
-    let client = state.client;
-    let surface = state.id;
+    let surface = state.client_surface();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client,
             surface,
             payload: SurfaceRequestPayload::Commit(state),
         })));

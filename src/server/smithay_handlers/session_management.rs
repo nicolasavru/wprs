@@ -41,6 +41,7 @@ use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::Request;
 use crate::serialization::SendType;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::Role;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::serialization::xdg_shell::ToplevelRequest;
@@ -322,8 +323,10 @@ impl WprsServerState {
             self.serializer
                 .writer()
                 .send(SendType::Object(Request::Toplevel(ToplevelRequest {
-                    client: ClientId::new(&client),
-                    surface: surface_id,
+                    surface: ClientSurface {
+                        client: ClientId::new(&client),
+                        surface: surface_id,
+                    },
                     payload: ToplevelRequestPayload::SetSessionBinding(binding),
                 })));
         }

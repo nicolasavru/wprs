@@ -33,13 +33,9 @@ fn extract_committed_surface(requests: &[Request]) -> ClientSurface {
         .iter()
         .find_map(|req| match req {
             Request::Surface(SurfaceRequest {
-                client,
                 surface,
                 payload: SurfaceRequestPayload::Commit(_),
-            }) => Some(ClientSurface {
-                client: *client,
-                surface: *surface,
-            }),
+            }) => Some(*surface),
             _ => None,
         })
         .expect("Expected a SurfaceRequestPayload::Commit in wire requests.")
@@ -155,8 +151,7 @@ fn test_xdg_foreign_v2_cross_client_pre_commit_live_multi_import_revoke_and_reco
     assert_eq!(
         h.drain_requests(),
         vec![Request::Toplevel(ToplevelRequest {
-            client: c_live_cs.client,
-            surface: c_live_cs.surface,
+            surface: c_live_cs,
             payload: ToplevelRequestPayload::SetParent(Some(p_cs)),
         })]
     );
@@ -175,8 +170,7 @@ fn test_xdg_foreign_v2_cross_client_pre_commit_live_multi_import_revoke_and_reco
     assert_eq!(
         h.drain_requests(),
         vec![Request::Toplevel(ToplevelRequest {
-            client: c_second_cs.client,
-            surface: c_second_cs.surface,
+            surface: c_second_cs,
             payload: ToplevelRequestPayload::SetParent(Some(p_cs)),
         })]
     );
@@ -202,7 +196,6 @@ fn test_xdg_foreign_v2_cross_client_pre_commit_live_multi_import_revoke_and_reco
         .iter()
         .find_map(|req| match req {
             Request::Surface(SurfaceRequest {
-                client,
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
             }) => {
@@ -210,10 +203,7 @@ fn test_xdg_foreign_v2_cross_client_pre_commit_live_multi_import_revoke_and_reco
                     panic!("Expected XdgToplevel role, got {:?}", st.role);
                 };
                 assert_eq!(tl.parent, Some(p_cs));
-                Some(ClientSurface {
-                    client: *client,
-                    surface: *surface,
-                })
+                Some(*surface)
             },
             _ => None,
         })
@@ -228,7 +218,6 @@ fn test_xdg_foreign_v2_cross_client_pre_commit_live_multi_import_revoke_and_reco
         .into_iter()
         .filter_map(|req| match req {
             Request::Surface(SurfaceRequest {
-                client,
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
             }) => {
@@ -236,7 +225,7 @@ fn test_xdg_foreign_v2_cross_client_pre_commit_live_multi_import_revoke_and_reco
                     Some(Role::XdgToplevel(tl)) => tl.parent,
                     _ => None,
                 };
-                Some((ClientSurface { client, surface }, parent))
+                Some((surface, parent))
             },
             _ => None,
         })
@@ -264,13 +253,11 @@ fn test_xdg_foreign_v2_cross_client_pre_commit_live_multi_import_revoke_and_reco
     let imp1_reqs = h.drain_requests();
     assert_eq!(imp1_reqs.len(), 2);
     assert!(imp1_reqs.contains(&Request::Toplevel(ToplevelRequest {
-        client: c_live_cs.client,
-        surface: c_live_cs.surface,
+        surface: c_live_cs,
         payload: ToplevelRequestPayload::SetParent(None),
     })));
     assert!(imp1_reqs.contains(&Request::Toplevel(ToplevelRequest {
-        client: c_second_cs.client,
-        surface: c_second_cs.surface,
+        surface: c_second_cs,
         payload: ToplevelRequestPayload::SetParent(None),
     })));
     assert_eq!(h.state.xdg_foreign_state.live_import_count(), 1);
@@ -292,8 +279,7 @@ fn test_xdg_foreign_v2_cross_client_pre_commit_live_multi_import_revoke_and_reco
     assert_eq!(
         h.drain_requests(),
         vec![Request::Toplevel(ToplevelRequest {
-            client: c_pre_cs.client,
-            surface: c_pre_cs.surface,
+            surface: c_pre_cs,
             payload: ToplevelRequestPayload::SetParent(None),
         })]
     );
@@ -387,8 +373,7 @@ fn test_xdg_foreign_v2_exported_toplevel_destroy_and_abrupt_disconnect() {
         .iter()
         .position(|req| {
             *req == Request::Toplevel(ToplevelRequest {
-                client: c1_cs.client,
-                surface: c1_cs.surface,
+                surface: c1_cs,
                 payload: ToplevelRequestPayload::SetParent(None),
             })
         })
@@ -397,8 +382,7 @@ fn test_xdg_foreign_v2_exported_toplevel_destroy_and_abrupt_disconnect() {
         .iter()
         .position(|req| {
             *req == Request::Toplevel(ToplevelRequest {
-                client: p1_cs.client,
-                surface: p1_cs.surface,
+                surface: p1_cs,
                 payload: ToplevelRequestPayload::Destroyed,
             })
         })
@@ -425,8 +409,7 @@ fn test_xdg_foreign_v2_exported_toplevel_destroy_and_abrupt_disconnect() {
         .iter()
         .position(|req| {
             *req == Request::Toplevel(ToplevelRequest {
-                client: c2_cs.client,
-                surface: c2_cs.surface,
+                surface: c2_cs,
                 payload: ToplevelRequestPayload::SetParent(None),
             })
         })
@@ -437,17 +420,15 @@ fn test_xdg_foreign_v2_exported_toplevel_destroy_and_abrupt_disconnect() {
             matches!(
                 req,
                 Request::Surface(SurfaceRequest {
-                    client,
                     surface,
                     payload: SurfaceRequestPayload::Destroyed,
-                }) if *client == p2_cs.client && *surface == p2_cs.surface
+                }) if *surface == p2_cs
             ) || matches!(
                 req,
                 Request::Toplevel(ToplevelRequest {
-                    client,
                     surface,
                     payload: ToplevelRequestPayload::Destroyed,
-                }) if *client == p2_cs.client && *surface == p2_cs.surface
+                }) if *surface == p2_cs
             )
         })
         .expect("Abrupt exporter disconnect must destroy P2.");
@@ -516,8 +497,7 @@ fn test_xdg_foreign_v2_native_set_parent_override_and_reattribution() {
     assert_eq!(
         h.drain_requests(),
         vec![Request::Toplevel(ToplevelRequest {
-            client: c_cs.client,
-            surface: c_cs.surface,
+            surface: c_cs,
             payload: ToplevelRequestPayload::SetParent(Some(p_cs)),
         })]
     );
@@ -546,8 +526,7 @@ fn test_xdg_foreign_v2_native_set_parent_override_and_reattribution() {
     assert_eq!(
         h.drain_requests(),
         vec![Request::Toplevel(ToplevelRequest {
-            client: c_cs.client,
-            surface: c_cs.surface,
+            surface: c_cs,
             payload: ToplevelRequestPayload::SetParent(Some(l_cs)),
         })]
     );
@@ -566,8 +545,7 @@ fn test_xdg_foreign_v2_native_set_parent_override_and_reattribution() {
     assert_eq!(
         h.drain_requests(),
         vec![Request::Toplevel(ToplevelRequest {
-            client: c_cs.client,
-            surface: c_cs.surface,
+            surface: c_cs,
             payload: ToplevelRequestPayload::SetParent(None),
         })]
     );

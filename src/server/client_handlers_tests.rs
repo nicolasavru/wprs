@@ -65,6 +65,7 @@ use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::cli
 use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 
 use super::*;
+use crate::serialization::JpegQuality;
 use crate::serialization::JpegSubsamp;
 use crate::serialization::Serializer;
 use crate::server::smithay_handlers::ClientState;
@@ -1248,22 +1249,25 @@ fn test_set_compression_mode_and_connect_reset() {
     assert_eq!(state.current_tile_cache_config(), TileCacheConfig::DISABLED);
 
     let hybrid = CompressionMode::Hybrid {
-        quality: 85,
+        quality: JpegQuality::new(85).unwrap(),
         subsamp: JpegSubsamp::Sub420,
     };
     state.handle_event(conn1, RecvType::Object(Event::SetCompressionMode(hybrid)));
     assert_eq!(state.compression_mode, hybrid);
 
-    // Invalid wire quality (`0` and `101`) must be rejected without mutating state.
+    // Invalid wire quality (`0` and `101`) is rejected by `rkyv` bytecheck
+    // before an invalid `Event::SetCompressionMode` can reach `handle_event`.
+    let mut wire =
+        rkyv::to_bytes::<rkyv::rancor::Error>(&Event::SetCompressionMode(hybrid)).unwrap();
+    let q_idx = wire
+        .iter()
+        .position(|&b| b == 85)
+        .expect("serialized Event::SetCompressionMode must carry quality byte");
     for bad_q in [0u8, 101] {
-        let bad = CompressionMode::Hybrid {
-            quality: bad_q,
-            subsamp: JpegSubsamp::Sub444,
-        };
-        assert!(state.handle_set_compression_mode(bad).is_err());
-        state.handle_event(conn1, RecvType::Object(Event::SetCompressionMode(bad)));
-        assert_eq!(state.compression_mode, hybrid);
+        wire[q_idx] = bad_q;
+        assert!(rkyv::from_bytes::<Event, rkyv::rancor::Error>(&wire).is_err());
     }
+    assert_eq!(state.compression_mode, hybrid);
 
     // Client 1 disconnects and Client 2 connects -> `handle_connect` resets
     // both compression mode (`Lossless`) and tile cache (`DISABLED`) until
@@ -2633,8 +2637,7 @@ fn test_server_instance_id_stable_and_initial_sync_complete_after_deferred_surfa
             SendType::Object(Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(_),
-                ..
-            })) => committed.push((idx, *surface)),
+            })) => committed.push((idx, surface.surface)),
             SendType::Object(Request::InitialSyncComplete) => {
                 assert!(
                     sync_complete_idx.is_none(),

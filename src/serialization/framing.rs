@@ -16,6 +16,7 @@ use std::fmt;
 use std::io::Read;
 use std::io::Write;
 use std::mem;
+use std::num::NonZeroU8;
 use std::str::FromStr;
 
 use bytes::Buf;
@@ -26,8 +27,11 @@ use num_enum::TryFromPrimitive;
 use rkyv::Archive;
 use rkyv::Deserialize;
 use rkyv::Serialize;
+use rkyv::bytecheck;
+use rkyv::rancor;
 use rkyv::util::AlignedVec;
 use static_assertions::const_assert;
+use static_assertions::const_assert_eq;
 use zstd::bulk::Compressor;
 use zstd::bulk::Decompressor;
 use zstd::zstd_safe;
@@ -52,12 +56,144 @@ pub const MAX_JPEG_QUALITY: u8 = 100;
 /// Default JPEG quality for [`CompressionMode::Hybrid`].
 pub const DEFAULT_JPEG_QUALITY: u8 = 90;
 
-#[inline]
-fn validate_jpeg_quality(quality: u8) -> Result<()> {
-    if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
-        bail!("invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}");
+/// Validated JPEG quality (`1..=100`, default `90`).
+///
+/// Wraps [`NonZeroU8`] so [`Option<JpegQuality>`] is 1 byte, serializes as a
+/// plain `u8` in RON configs and `RawBuffer` frames, and enforces `1..=100`
+/// during `rkyv` `bytecheck` validation on untrusted wire streams.
+#[derive(
+    Archive, Deserialize, Serialize, Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash,
+)]
+#[rkyv(bytecheck(verify))]
+pub struct JpegQuality(NonZeroU8);
+
+const_assert_eq!(mem::size_of::<JpegQuality>(), 1);
+const_assert_eq!(mem::size_of::<Option<JpegQuality>>(), 1);
+const_assert_eq!(mem::size_of::<ArchivedJpegQuality>(), 1);
+
+impl JpegQuality {
+    pub const MIN: Self = Self(NonZeroU8::new(MIN_JPEG_QUALITY).unwrap());
+    pub const MAX: Self = Self(NonZeroU8::new(MAX_JPEG_QUALITY).unwrap());
+    pub const DEFAULT: Self = Self(NonZeroU8::new(DEFAULT_JPEG_QUALITY).unwrap());
+
+    #[inline]
+    pub const fn new_checked(value: u8) -> Option<Self> {
+        if value >= MIN_JPEG_QUALITY && value <= MAX_JPEG_QUALITY {
+            match NonZeroU8::new(value) {
+                Some(nz) => Some(Self(nz)),
+                None => None,
+            }
+        } else {
+            None
+        }
     }
-    Ok(())
+
+    #[inline]
+    pub fn new(value: u8) -> Result<Self> {
+        Self::new_checked(value).with_context(loc!(), || {
+            format!(
+                "invalid JPEG quality {value}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
+            )
+        })
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0.get()
+    }
+}
+
+impl Default for JpegQuality {
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TryFrom<u8> for JpegQuality {
+    type Error = anyhow::Error;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+impl From<JpegQuality> for u8 {
+    #[inline]
+    fn from(quality: JpegQuality) -> Self {
+        quality.get()
+    }
+}
+
+impl fmt::Display for JpegQuality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl FromStr for JpegQuality {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let value = u8::from_str(s).with_context(loc!(), || {
+            format!(
+                "invalid JPEG quality {s:?}: expected integer {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
+            )
+        })?;
+        Self::new(value)
+    }
+}
+
+impl serde::Serialize for JpegQuality {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.get())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for JpegQuality {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <u8 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug)]
+struct InvalidJpegQualityError(u8);
+
+impl fmt::Display for InvalidJpegQualityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid JPEG quality {}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvalidJpegQualityError {}
+
+// SAFETY:
+// Operation: `rkyv::bytecheck::Verify<C>` for `ArchivedJpegQuality`.
+// Contract from `bytecheck::Verify`: `verify` must return `Ok(())` only if all
+// invariants of `ArchivedJpegQuality` hold, without assuming those invariants
+// before checking them.
+// Evidence: `ArchivedJpegQuality` wraps a single `NonZeroU8` whose non-zero
+// invariant was already checked by the derived `CheckBytes` impl before
+// `verify` runs. `verify` checks `MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY` and
+// rejects any out-of-range byte (`> 100`) with `C::Error`.
+unsafe impl<C> bytecheck::Verify<C> for ArchivedJpegQuality
+where
+    C: rancor::Fallible + ?Sized,
+    C::Error: rancor::Source,
+{
+    fn verify(&self, _context: &mut C) -> std::result::Result<(), C::Error> {
+        let value = self.0.get();
+        if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&value) {
+            rancor::fail!(InvalidJpegQualityError(value));
+        }
+        Ok(())
+    }
 }
 
 /// Chroma subsampling mode for lossy TurboJPEG tiles in hybrid compression.
@@ -133,7 +269,7 @@ pub enum CompressionMode {
     #[default]
     Lossless,
     Hybrid {
-        quality: u8,
+        quality: JpegQuality,
         subsamp: JpegSubsamp,
     },
 }
@@ -141,15 +277,8 @@ pub enum CompressionMode {
 impl CompressionMode {
     pub const fn hybrid_default() -> Self {
         Self::Hybrid {
-            quality: DEFAULT_JPEG_QUALITY,
+            quality: JpegQuality::DEFAULT,
             subsamp: JpegSubsamp::Sub444,
-        }
-    }
-
-    pub fn validate(self) -> Result<()> {
-        match self {
-            Self::Lossless => Ok(()),
-            Self::Hybrid { quality, .. } => validate_jpeg_quality(quality),
         }
     }
 }
@@ -1618,7 +1747,7 @@ pub enum LeafPayload {
         alpha: AlphaChannel,
     },
     Jpeg {
-        quality: u8,
+        quality: JpegQuality,
         data: Vec<u8>,
         alpha: AlphaChannel,
     },
@@ -1793,11 +1922,10 @@ impl LeafPayload {
                 alpha.validate(pixels, has_alpha).location(loc!())
             },
             Self::Jpeg {
-                quality,
+                quality: _,
                 data,
                 alpha,
             } => {
-                validate_jpeg_quality(*quality)?;
                 let max_bytes = max_jpeg_bytes(pixels);
                 if data.is_empty() || data.len() > max_bytes {
                     bail!(
@@ -1851,7 +1979,7 @@ impl LeafPayload {
                 data,
                 alpha,
             } => {
-                quality.framed_write(stream).location(loc!())?;
+                quality.get().framed_write(stream).location(loc!())?;
                 data.framed_write(stream).location(loc!())?;
                 if !matches!(alpha, AlphaChannel::Omitted) {
                     alpha.write_framed(pixels, stream).location(loc!())?;
@@ -1929,8 +2057,8 @@ impl LeafPayload {
                 })
             },
             PayloadTag::JpegOpaque | PayloadTag::JpegAlpha => {
-                let quality = u8::framed_read(stream).location(loc!())?;
-                validate_jpeg_quality(quality)?;
+                let quality =
+                    JpegQuality::new(u8::framed_read(stream).location(loc!())?).location(loc!())?;
                 let data = read_bounded_vec(stream, max_jpeg_bytes(pixels)).location(loc!())?;
                 if data.is_empty() {
                     bail!("empty JPEG payload");

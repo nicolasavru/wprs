@@ -56,6 +56,7 @@ use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::CompressedTiles;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::EncodedBytes;
+use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::MAX_FRAME_TILES;
 use crate::serialization::framing::TILE_PIXELS;
@@ -328,7 +329,7 @@ impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
 fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
     allow_stream: bool,
-    quality: u8,
+    quality: JpegQuality,
     data: &[u8],
     alpha: &AlphaChannel,
     mut dst: TileViewMut<'_, MaybeUninit<Vec4u8>>,

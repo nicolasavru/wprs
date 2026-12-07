@@ -30,7 +30,10 @@ fn test_pointer_gestures_version_gating() {
 #[test]
 fn test_tracker_swipe_pinch_hold_lifecycle() {
     let mut tracker = PointerGestureTracker::<u32>::default();
-    let target = Some((ClientId(1), WlSurfaceId(42)));
+    let target = Some(ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(42),
+    });
 
     // Swipe begin -> update -> end.
     assert_eq!(
@@ -164,7 +167,10 @@ fn test_tracker_unknown_surface_orphan_and_non_finite_rejection() {
 
     // Active swipe on pointer 1 ignores cross-kind, wrong-pointer, and
     // non-finite updates without disturbing the active swipe.
-    let target = Some((ClientId(2), WlSurfaceId(99)));
+    let target = Some(ClientSurface {
+        client: ClientId(2),
+        surface: WlSurfaceId(99),
+    });
     assert_eq!(
         tracker
             .on_begin(PointerGestureKind::Swipe, 1, target, 7, 300, 3, false)
@@ -247,8 +253,14 @@ fn test_tracker_unknown_surface_orphan_and_non_finite_rejection() {
 #[test]
 fn test_tracker_overlapping_begin_and_cancellation_synthesis() {
     let mut tracker = PointerGestureTracker::<u32>::default();
-    let s1 = Some((ClientId(1), WlSurfaceId(10)));
-    let s2 = Some((ClientId(2), WlSurfaceId(20)));
+    let s1 = Some(ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(10),
+    });
+    let s2 = Some(ClientSurface {
+        client: ClientId(2),
+        surface: WlSurfaceId(20),
+    });
 
     // Overlapping Hold -> Swipe cancels Hold first before beginning Swipe.
     assert_eq!(

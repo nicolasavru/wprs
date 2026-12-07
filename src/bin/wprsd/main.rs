@@ -21,9 +21,6 @@ use std::process::Command;
 use std::sync::Arc;
 
 use bpaf::Parser;
-use optional_struct::optional_struct;
-use serde_derive::Deserialize;
-use serde_derive::Serialize;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::calloop::Interest;
 use smithay::reexports::calloop::Mode;
@@ -34,13 +31,10 @@ use smithay::reexports::calloop::timer::TimeoutAction;
 use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::wayland_server::Display;
 use smithay::wayland::socket::ListeningSocketSource;
-use tracing::Level;
 use wprs::args;
 use wprs::args::AdaptiveHybridConfig;
 use wprs::args::Config;
 use wprs::args::FramerateSetting;
-use wprs::args::OptionalConfig;
-use wprs::args::SerializableLevel;
 use wprs::args::VideoModeConfig;
 use wprs::args::XwaylandBackend;
 use wprs::prelude::*;
@@ -53,71 +47,6 @@ use wprs::systemd;
 use wprs::systemd::InheritedSocketSource;
 use wprs::systemd::TerminationSignalSource;
 use wprs::utils;
-
-#[optional_struct]
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-pub struct WprsdConfig {
-    // Skip serializing fields which aren't ever useful to put into a config
-    // file.
-    #[serde(skip_serializing)]
-    print_default_config_and_exit: bool,
-    #[serde(skip_serializing)]
-    config_file: PathBuf,
-    wayland_display: String,
-    #[serde(skip_serializing)]
-    #[optional_wrap]
-    wayland_fd: Option<RawFd>,
-    socket: PathBuf,
-    framerate: FramerateSetting,
-    adaptive_hybrid: AdaptiveHybridConfig,
-    video_mode: VideoModeConfig,
-    // Optional fields don't get wrapped unless we specify it ourselves
-    #[optional_wrap]
-    log_file: Option<PathBuf>,
-    stderr_log_level: SerializableLevel,
-    file_log_level: SerializableLevel,
-    log_priv_data: bool,
-    xwayland: XwaylandBackend,
-    xwayland_display: u32,
-    #[optional_wrap]
-    xwayland_path: Option<String>,
-    xwayland_wayland_debug: bool,
-    xwayland_args: Vec<String>,
-    kde_server_side_decorations: bool,
-    allow_force_disconnect: bool,
-}
-
-impl Default for WprsdConfig {
-    fn default() -> Self {
-        Self {
-            print_default_config_and_exit: false,
-            config_file: args::default_config_file("wprsd"),
-            wayland_display: "wprs-0".to_string(),
-            wayland_fd: None,
-            socket: args::default_socket_path(),
-            framerate: FramerateSetting::default(),
-            adaptive_hybrid: AdaptiveHybridConfig::default(),
-            video_mode: VideoModeConfig::default(),
-            log_file: None,
-            stderr_log_level: SerializableLevel(Level::INFO),
-            file_log_level: SerializableLevel(Level::TRACE),
-            log_priv_data: false,
-            xwayland: XwaylandBackend::default(),
-            xwayland_display: 100,
-            xwayland_path: None,
-            xwayland_wayland_debug: false,
-            xwayland_args: Vec::new(),
-            kde_server_side_decorations: false,
-            allow_force_disconnect: true,
-        }
-    }
-}
-
-impl Config for WprsdConfig {
-    fn config_file(&self) -> PathBuf {
-        self.config_file.clone()
-    }
-}
 
 fn xwayland_display() -> impl Parser<Option<u32>> {
     bpaf::long("xwayland-display")
@@ -132,12 +61,6 @@ fn xwayland_path() -> impl Parser<Option<Option<String>>> {
         .help("Override the XWayland backend executable path.")
         .optional()
         .map(|path| path.map(Some))
-}
-
-fn xwayland_wayland_debug() -> impl Parser<Option<bool>> {
-    bpaf::long("xwayland-wayland-debug")
-        .argument::<bool>("BOOL")
-        .optional()
 }
 
 fn xwayland_args() -> impl Parser<Option<Vec<String>>> {
@@ -155,62 +78,26 @@ fn kde_server_side_decorations() -> impl Parser<Option<bool>> {
         .optional()
 }
 
-impl OptionalWprsdConfig {
-    fn args_parser() -> impl Parser<Self> {
-        let print_default_config_and_exit = args::print_default_config_and_exit();
-        let config_file = args::config_file();
-        let wayland_display = args::wayland_display();
-        let wayland_fd = args::wayland_fd();
-        let socket = args::socket();
-        let framerate = args::framerate();
-        let adaptive_hybrid = bpaf::pure(None);
-        let video_mode = args::video_mode();
-        let log_file = args::log_file();
-        let stderr_log_level = args::stderr_log_level();
-        let file_log_level = args::file_log_level();
-        let log_priv_data = args::log_priv_data();
-        let xwayland = args::xwayland();
-        let xwayland_display = xwayland_display();
-        let xwayland_path = xwayland_path();
-        let xwayland_wayland_debug = xwayland_wayland_debug();
-        let xwayland_args = xwayland_args();
-        let kde_server_side_decorations = kde_server_side_decorations();
-        let allow_force_disconnect = args::allow_force_disconnect();
-        bpaf::construct!(Self {
-            print_default_config_and_exit,
-            config_file,
-            wayland_display,
-            wayland_fd,
-            socket,
-            framerate,
-            adaptive_hybrid,
-            video_mode,
-            log_file,
-            stderr_log_level,
-            file_log_level,
-            log_priv_data,
-            xwayland,
-            xwayland_display,
-            xwayland_path,
-            xwayland_wayland_debug,
-            xwayland_args,
-            kde_server_side_decorations,
-            allow_force_disconnect,
-        })
-    }
-}
-
-impl OptionalConfig<WprsdConfig> for OptionalWprsdConfig {
-    fn parse_args() -> Self {
-        Self::args_parser().to_options().run()
-    }
-
-    fn print_default_config_and_exit(&self) -> Option<bool> {
-        self.print_default_config_and_exit
-    }
-
-    fn config_file(&self) -> Option<PathBuf> {
-        self.config_file.clone()
+wprs::define_bin_config! {
+    bin_name = "wprsd",
+    config = pub struct WprsdConfig,
+    optional = pub struct OptionalWprsdConfig,
+    common_vis = ,
+    fields = {
+        wayland_display: String = args::default_wayland_display() => args::wayland_display(),
+        #[serde(skip_serializing)]
+        wayland_fd: Option<RawFd> = None => args::wayland_fd(),
+        socket: PathBuf = args::default_socket_path() => args::socket(),
+        framerate: FramerateSetting = FramerateSetting::default() => args::framerate(),
+        adaptive_hybrid: AdaptiveHybridConfig = AdaptiveHybridConfig::default() => bpaf::pure(None),
+        video_mode: VideoModeConfig = VideoModeConfig::default() => args::video_mode(),
+        xwayland: XwaylandBackend = XwaylandBackend::default() => args::xwayland(),
+        xwayland_display: u32 = 100 => xwayland_display(),
+        xwayland_path: Option<String> = None => xwayland_path(),
+        xwayland_wayland_debug: bool = false => args::xwayland_wayland_debug(),
+        xwayland_args: Vec<String> = Vec::new() => xwayland_args(),
+        kde_server_side_decorations: bool = false => kde_server_side_decorations(),
+        allow_force_disconnect: bool = true => args::allow_force_disconnect(),
     }
 }
 
@@ -317,7 +204,7 @@ fn start_xwayland(config: &WprsdConfig) {
 
 #[allow(clippy::missing_panics_doc)]
 pub fn main() -> Result<()> {
-    let mut config = args::init_config::<WprsdConfig, OptionalWprsdConfig>();
+    let mut config = args::init_config::<WprsdConfig, OptionalWprsdConfig>().location(loc!())?;
     config.adaptive_hybrid.validate().location(loc!())?;
     config.video_mode.validate().location(loc!())?;
 
@@ -337,13 +224,7 @@ pub fn main() -> Result<()> {
     // environments explicitly in `start_xwayland`.
     let systemd_env = systemd::capture_systemd_env();
 
-    args::set_log_priv_data(config.log_priv_data);
-    utils::configure_tracing(
-        config.stderr_log_level.0,
-        config.log_file.clone(),
-        config.file_log_level.0,
-    )
-    .location(loc!())?;
+    config.init_logging().location(loc!())?;
     utils::exit_on_thread_panic();
 
     let termination_signals = TerminationSignalSource::install().location(loc!())?;

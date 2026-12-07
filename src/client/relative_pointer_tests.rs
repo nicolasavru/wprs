@@ -17,7 +17,10 @@ use super::*;
 #[test]
 fn test_standalone_relative_motion_forwards_immediately_when_focused_and_drops_unfocused() {
     let mut state = RelativePointerFrameState::default();
-    let target = (ClientId(1), WlSurfaceId(10));
+    let target = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(10),
+    };
     let ev1 = PointerRelativeMotionEvent::from_parts(1, 500, 3.5, -1.25, 4.0, -2.0);
     let ev2 = PointerRelativeMotionEvent::from_parts(1, 1_500, -2.0, 5.5, -2.5, 6.0);
 
@@ -58,8 +61,14 @@ fn test_standalone_relative_motion_forwards_immediately_when_focused_and_drops_u
 #[test]
 fn test_same_frame_enter_and_button_barriers_buffer_until_pointer_frame() {
     let mut state = RelativePointerFrameState::default();
-    let s1 = (ClientId(1), WlSurfaceId(10));
-    let s2 = (ClientId(1), WlSurfaceId(20));
+    let s1 = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(10),
+    };
+    let s2 = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(20),
+    };
     let ev1 = PointerRelativeMotionEvent::from_parts(2, 100, 1.5, 2.5, 2.0, 3.0);
     let ev2 = PointerRelativeMotionEvent::from_parts(2, 200, -0.5, 1.0, -1.0, 1.5);
     let ev3 = PointerRelativeMotionEvent::from_parts(2, 300, 4.0, -4.0, 5.0, -5.0);
@@ -115,8 +124,14 @@ fn test_same_frame_enter_and_button_barriers_buffer_until_pointer_frame() {
 #[test]
 fn test_non_finite_suppression_teardown_and_pending_cap() {
     let mut state = RelativePointerFrameState::default();
-    let s1 = (ClientId(1), WlSurfaceId(10));
-    let s2 = (ClientId(2), WlSurfaceId(20));
+    let s1 = ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(10),
+    };
+    let s2 = ClientSurface {
+        client: ClientId(2),
+        surface: WlSurfaceId(20),
+    };
 
     assert!(
         state
@@ -151,10 +166,10 @@ fn test_non_finite_suppression_teardown_and_pending_cap() {
     // 3. Surface and client teardown clear matching focus and pending events
     //    without disturbing unrelated clients/surfaces.
     assert_eq!(state.on_relative_motion(ev, Some(3), None, false), None);
-    state.clear_for_surface(s2.0, s2.1);
+    state.clear_for_surface(s2.client, s2.surface);
     assert_eq!(state.entered_surface(), Some(s1));
     assert_eq!(state.pending_len(), 1);
-    state.clear_for_surface(s1.0, s1.1);
+    state.clear_for_surface(s1.client, s1.surface);
     assert_eq!(state.entered_surface(), None);
     assert_eq!(state.pending_len(), 0);
 
@@ -164,10 +179,10 @@ fn test_non_finite_suppression_teardown_and_pending_cap() {
             .is_empty()
     );
     assert_eq!(state.on_relative_motion(ev, Some(4), None, false), None);
-    state.clear_for_client(s1.0);
+    state.clear_for_client(s1.client);
     assert_eq!(state.entered_surface(), Some(s2));
     assert_eq!(state.pending_len(), 1);
-    state.clear_for_client(s2.0);
+    state.clear_for_client(s2.client);
     assert_eq!(state.entered_surface(), None);
     assert_eq!(state.pending_len(), 0);
 

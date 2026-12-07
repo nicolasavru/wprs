@@ -73,6 +73,7 @@ use crate::serialization::tablet::TabletToolDescriptor;
 use crate::serialization::tablet::TabletToolId;
 use crate::serialization::tablet::TabletToolType;
 use crate::serialization::tablet::is_valid_wayland_string;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::DataSourceEvent;
 use crate::serialization::wayland::WlSurfaceId;
@@ -657,7 +658,7 @@ impl<S: Eq + Hash + Clone> ClientTabletTracker<S> {
         &mut self,
         tool_id: TabletToolId,
         tablet_id: TabletId,
-        target: Option<(ClientId, WlSurfaceId)>,
+        target: Option<ClientSurface>,
         serial: u32,
         suppressed: bool,
     ) -> Vec<TabletEvent> {
@@ -679,7 +680,11 @@ impl<S: Eq + Hash + Clone> ClientTabletTracker<S> {
         {
             self.end_tool_focus_into(tool_id, &mut out);
         }
-        let Some((client_id, surface_id)) = target else {
+        let Some(ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = target
+        else {
             return out;
         };
         if let Some(tool) = self.tools.get_mut(&tool_id) {
@@ -1051,7 +1056,7 @@ impl<S: Eq + Hash + Clone> ClientTabletTracker<S> {
         &mut self,
         pad_id: TabletPadId,
         tablet_id: TabletId,
-        target: Option<(ClientId, WlSurfaceId)>,
+        target: Option<ClientSurface>,
         serial: u32,
         suppressed: bool,
     ) -> Vec<TabletEvent> {
@@ -1073,7 +1078,11 @@ impl<S: Eq + Hash + Clone> ClientTabletTracker<S> {
         {
             self.end_pad_focus_into(pad_id, None, &mut out);
         }
-        let Some((client_id, surface_id)) = target else {
+        let Some(ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = target
+        else {
             return out;
         };
         if let Some(pad) = self.pads.get_mut(&pad_id) {
@@ -2425,7 +2434,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for WprsClientState {
                     .object_bimap
                     .get_by_right(&surface.id())
                     .copied()
-                    .filter(|&(c, s)| !state.is_surface_detached(c, s));
+                    .filter(|cs| !state.is_surface_detached(cs.client, cs.surface));
                 let events = state
                     .tablet
                     .tracker
@@ -2621,7 +2630,7 @@ impl Dispatch<ZwpTabletPadV2, ()> for WprsClientState {
                     .object_bimap
                     .get_by_right(&surface.id())
                     .copied()
-                    .filter(|&(c, s)| !state.is_surface_detached(c, s));
+                    .filter(|cs| !state.is_surface_detached(cs.client, cs.surface));
                 let events = state
                     .tablet
                     .tracker

@@ -109,7 +109,7 @@ fn test_xdg_toplevel_drag_v1_tab_tear_pre_commit_live_unmap_reattach_and_existin
         .drain_requests()
         .into_iter()
         .find_map(|r| match r {
-            Request::Surface(SurfaceRequest { client, .. }) => Some(client),
+            Request::Surface(SurfaceRequest { surface, .. }) => Some(surface.client),
             _ => None,
         })
         .unwrap();
@@ -181,8 +181,7 @@ fn test_xdg_toplevel_drag_v1_tab_tear_pre_commit_live_unmap_reattach_and_existin
                 Request::Surface(SurfaceRequest {
                     surface,
                     payload: SurfaceRequestPayload::Commit(_),
-                    ..
-                }) if *surface == tear_sid
+                }) if surface.surface == tear_sid
             )
         })
         .expect("Initial commit must emit Surface::Commit");

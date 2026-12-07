@@ -139,8 +139,7 @@ fn test_subsurface_reparent_and_detach_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == child_id
+        }) if surface.surface == child_id
             && st.role == Some(Role::SubSurface(SubSurfaceState {
                 parent: p1_id,
                 location: (10, 20).into(),
@@ -160,16 +159,14 @@ fn test_subsurface_reparent_and_detach_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Destroyed,
-            ..
-        }) if *surface == p1_id
+        }) if surface.surface == p1_id
     )));
     assert!(reqs.iter().any(|r| matches!(
         r,
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == child_id && st.role.is_none()
+        }) if surface.surface == child_id && st.role.is_none()
     )));
     assert!(!h.state.session_ref().sync_tree.is_dirty_sync(child_id));
 
@@ -190,8 +187,7 @@ fn test_subsurface_reparent_and_detach_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == child_id
+        }) if surface.surface == child_id
             && st.role == Some(Role::SubSurface(SubSurfaceState {
                 parent: p2_id,
                 location: (30, 40).into(),
@@ -203,8 +199,7 @@ fn test_subsurface_reparent_and_detach_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == p2_id
+        }) if surface.surface == p2_id
             && st.z_ordered_children.contains(&SubsurfacePosition {
                 id: child_id,
                 position: (30, 40).into(),
@@ -230,8 +225,7 @@ fn test_subsurface_reparent_and_detach_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == child_id
+        }) if surface.surface == child_id
             && matches!(
                 st.role,
                 Some(Role::SubSurface(SubSurfaceState { parent, .. })) if parent == p3_id
@@ -247,8 +241,7 @@ fn test_subsurface_reparent_and_detach_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == p3_id
+        }) if surface.surface == p3_id
             && st.z_ordered_children.iter().any(|c| c.id == child_id)
     )));
     assert!(sync_reqs.iter().any(|r| matches!(
@@ -256,8 +249,7 @@ fn test_subsurface_reparent_and_detach_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == child_id
+        }) if surface.surface == child_id
             && matches!(
                 st.role,
                 Some(Role::SubSurface(SubSurfaceState { parent, .. })) if parent == p3_id
@@ -315,8 +307,7 @@ fn test_subsurface_parent_z_order_and_nested_subsurfaces_wire() {
                 Request::Surface(SurfaceRequest {
                     surface,
                     payload: SurfaceRequestPayload::Commit(state),
-                    ..
-                }) if *surface == target_sid => Some(state.z_ordered_children.clone()),
+                }) if surface.surface == target_sid => Some(state.z_ordered_children.clone()),
                 _ => None,
             })
             .expect("expected Commit for surface")
@@ -431,8 +422,7 @@ fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == sid => Some(st),
+            }) if surface.surface == sid => Some(st),
             _ => None,
         })
         .expect("first commit must be forwarded");
@@ -451,8 +441,7 @@ fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == sid => Some(st),
+            }) if surface.surface == sid => Some(st),
             _ => None,
         })
         .expect("second commit with new pixels must be forwarded");
@@ -470,8 +459,7 @@ fn test_buffer_delta_forwarded_once_and_not_replayed_wire() {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == sid => Some(st),
+            }) if surface.surface == sid => Some(st),
             _ => None,
         })
         .expect("offset-only commit must not be deduplicated");
@@ -686,9 +674,8 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
             SendType::Object(Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
             })) => {
-                assert_eq!(surface, sid1);
+                assert_eq!(surface.surface, sid1);
                 s1_flushed_delta = st.buffer_delta;
             },
             other => panic!("unexpected message on S1 flush: {other:?}"),
@@ -745,8 +732,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == sid1 && matches!(st.buffer, Some(BufferAssignment::Removed))
+        }) if surface.surface == sid1 && matches!(st.buffer, Some(BufferAssignment::Removed))
     )));
 
     // 7. Destroying a deferred surface removes it cleanly from deferred queue.
@@ -766,8 +752,7 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Destroyed,
-            ..
-        }) if *surface == sid2
+        }) if surface.surface == sid2
     )));
 
     // 8. Deferred sync subsurface: parent commits while sync child is deferred,
@@ -803,15 +788,13 @@ fn test_frame_backpressure_coalescing_fair_fifo_pixels_and_reconnect_wire() {
             SendType::Object(Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(_),
-                ..
-            })) if surface == cid => {
+            })) if surface.surface == cid => {
                 saw_child_commit = true;
             },
             SendType::Object(Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            })) if surface == pid && st.buffer.is_none() => {
+            })) if surface.surface == pid && st.buffer.is_none() => {
                 saw_parent_flush_commit = true;
             },
             _ => {},
@@ -1046,10 +1029,9 @@ fn test_monotonic_client_and_surface_ids_across_clients_and_protocol_reuse() {
         .into_iter()
         .find_map(|req| match req {
             Request::Surface(SurfaceRequest {
-                client,
                 surface,
                 payload: SurfaceRequestPayload::Commit(_),
-            }) => Some((client, surface)),
+            }) => Some((surface.client, surface.surface)),
             _ => None,
         })
         .expect("client A commit must emit SurfaceRequest::Commit");
@@ -1061,10 +1043,9 @@ fn test_monotonic_client_and_surface_ids_across_clients_and_protocol_reuse() {
         .into_iter()
         .find_map(|req| match req {
             Request::Surface(SurfaceRequest {
-                client,
                 surface,
                 payload: SurfaceRequestPayload::Commit(_),
-            }) => Some((client, surface)),
+            }) => Some((surface.client, surface.surface)),
             _ => None,
         })
         .expect("client B commit must emit SurfaceRequest::Commit");
@@ -1124,10 +1105,9 @@ fn test_monotonic_client_and_surface_ids_across_clients_and_protocol_reuse() {
         .into_iter()
         .filter_map(|req| match req {
             Request::Surface(SurfaceRequest {
-                client,
                 surface,
                 payload: SurfaceRequestPayload::Commit(_),
-            }) => Some((client, surface)),
+            }) => Some((surface.client, surface.surface)),
             _ => None,
         })
         .collect();
@@ -1146,10 +1126,13 @@ fn test_monotonic_client_and_surface_ids_across_clients_and_protocol_reuse() {
     assert!(h.drain_requests().iter().any(|req| matches!(
         req,
         Request::Surface(SurfaceRequest {
-            client,
             surface,
             payload: SurfaceRequestPayload::Destroyed,
-        }) if *client == client_a_id && *surface == surf_a1_id
+        }) if *surface
+            == ClientSurface {
+                client: client_a_id,
+                surface: surf_a1_id,
+            }
     )));
 
     let surf_a2 = compositor_a.create_surface(&h.qh, ());
@@ -1165,10 +1148,9 @@ fn test_monotonic_client_and_surface_ids_across_clients_and_protocol_reuse() {
         .into_iter()
         .find_map(|req| match req {
             Request::Surface(SurfaceRequest {
-                client,
                 surface,
                 payload: SurfaceRequestPayload::Commit(_),
-            }) => Some((client, surface)),
+            }) => Some((surface.client, surface.surface)),
             _ => None,
         })
         .expect("recreated surface must emit SurfaceRequest::Commit");
@@ -1570,8 +1552,7 @@ fn test_single_pixel_buffer_release_shadow_invalidation_pause_and_reconnect_wire
             SendType::Object(Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            })) if surface == sid => Some(st),
+            })) if surface.surface == sid => Some(st),
             _ => None,
         })
         .expect("SinglePixel commit must emit SurfaceRequest::Commit");
@@ -1662,8 +1643,7 @@ fn test_single_pixel_buffer_release_shadow_invalidation_pause_and_reconnect_wire
         SendType::Object(Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        })) if *surface == sid && st.buffer == Some(BufferAssignment::SinglePixel(color2))
+        })) if surface.surface == sid && st.buffer == Some(BufferAssignment::SinglePixel(color2))
     )));
     assert_eq!(h.client_data.frame_callbacks_done, vec![901]);
 
@@ -1682,8 +1662,7 @@ fn test_single_pixel_buffer_release_shadow_invalidation_pause_and_reconnect_wire
             SendType::Object(Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            })) if surface == sid => Some(st),
+            })) if surface.surface == sid => Some(st),
             _ => None,
         })
         .expect("Reconnect resync must replay SinglePixel surface");

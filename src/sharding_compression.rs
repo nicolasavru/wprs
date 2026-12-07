@@ -45,9 +45,8 @@ use zstd::zstd_safe::zstd_sys;
 use crate::filtering::palette::PaletteScratch;
 use crate::prelude::*;
 use crate::serialization::framing::EncodedBytes;
+use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::JpegSubsamp;
-use crate::serialization::framing::MAX_JPEG_QUALITY;
-use crate::serialization::framing::MIN_JPEG_QUALITY;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TILE_W;
 use crate::vec4u8::Vec4u8;
@@ -897,8 +896,8 @@ const JPEGLI_DISTANCE_EXPONENT: [f32; 64] = [
 /// Maps JPEG quality `1..=100` to `jpegli` Butteraugli distance
 /// (`jpegli_quality_to_distance` in upstream `libjxl` `lib/jpegli/encode.cc`),
 /// returning `1.0` at `quality == 90`.
-fn jpegli_quality_to_distance(quality: u8) -> f32 {
-    let q = quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
+fn jpegli_quality_to_distance(quality: JpegQuality) -> f32 {
+    let q = quality.get();
     if q >= 100 {
         0.01
     } else if q >= 30 {
@@ -912,7 +911,7 @@ fn jpegli_quality_to_distance(quality: u8) -> f32 {
 /// Computes the baseline 8-bit (`1..=255`) `jpegli-YC135` luma (`Y`) and
 /// chroma (`Cb`/`Cr`) quantization tables in natural 8x8 DCT order for
 /// `quality` (`1..=100`), normalized to `d = 1.15` at `quality == 90`.
-fn compute_jpegli_yc135_tables(quality: u8) -> ([c_uint; 64], [c_uint; 64]) {
+fn compute_jpegli_yc135_tables(quality: JpegQuality) -> ([c_uint; 64], [c_uint; 64]) {
     let distance = jpegli_quality_to_distance(quality) * JPEGLI_Q90_DISTANCE;
     let mut y_table = [1 as c_uint; 64];
     let mut c_table = [1 as c_uint; 64];
@@ -983,7 +982,7 @@ struct RawJpegCompressor {
     // Safety invariant: non-null, exclusively owned handle returned by
     // `wprs_jpeg_compressor_new` and freed once in `Drop`.
     handle: *mut WprsJpegCompressor,
-    cached_quality: Option<u8>,
+    cached_quality: Option<JpegQuality>,
     y_table: [c_uint; 64],
     c_table: [c_uint; 64],
 }
@@ -1034,16 +1033,11 @@ impl RawJpegCompressor {
         width: usize,
         pitch: usize,
         height: usize,
-        quality: u8,
+        quality: JpegQuality,
         subsamp: JpegSubsamp,
         optimize_coding: bool,
         dst: &mut [u8],
     ) -> Result<usize> {
-        if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
-            bail!(
-                "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
-            );
-        }
         if width == 0 || height == 0 || pitch < width.saturating_mul(4) {
             bail!("invalid JPEG encode geometry {width}x{height} pitch={pitch}");
         }
@@ -1114,7 +1108,7 @@ struct RawJpegDecompressor {
     // Safety invariant: non-null, exclusively owned handle returned by
     // `wprs_jpeg_decompressor_new` and freed once in `Drop`.
     handle: *mut WprsJpegDecompressor,
-    cached_quality: Option<u8>,
+    cached_quality: Option<JpegQuality>,
     y_table: [c_uint; 64],
     c_table: [c_uint; 64],
 }
@@ -1162,17 +1156,12 @@ impl RawJpegDecompressor {
     unsafe fn decompress_bgrx_into(
         &mut self,
         data: &[u8],
-        quality: u8,
+        quality: JpegQuality,
         expected_w: usize,
         expected_h: usize,
         dst: *mut u8,
         pitch: usize,
     ) -> Result<()> {
-        if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
-            bail!(
-                "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
-            );
-        }
         if data.is_empty() {
             bail!("empty JPEG payload");
         }
@@ -1565,15 +1554,10 @@ impl CompressorWorkerState {
         width: usize,
         pitch: usize,
         height: usize,
-        quality: u8,
+        quality: JpegQuality,
         subsamp: JpegSubsamp,
         optimize_coding: bool,
     ) -> Result<Vec<u8>> {
-        if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&quality) {
-            bail!(
-                "invalid JPEG quality {quality}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
-            );
-        }
         if width == 0 || height == 0 || pitch < width.saturating_mul(4) {
             bail!("invalid JPEG encode geometry {width}x{height} pitch={pitch}");
         }
@@ -1616,7 +1600,7 @@ impl CompressorWorkerState {
         &mut self,
         width: usize,
         height: usize,
-        quality: u8,
+        quality: JpegQuality,
         subsamp: JpegSubsamp,
         optimize_coding: bool,
     ) -> Result<Vec<u8>> {
@@ -1714,7 +1698,7 @@ impl DecompressorWorkerState {
     pub(crate) unsafe fn decompress_jpeg_into_raw(
         &mut self,
         data: &[u8],
-        quality: u8,
+        quality: JpegQuality,
         expected_w: usize,
         expected_h: usize,
         dst: *mut u8,
@@ -1741,7 +1725,7 @@ impl DecompressorWorkerState {
     pub(crate) fn decompress_jpeg_to_scratch(
         &mut self,
         data: &[u8],
-        quality: u8,
+        quality: JpegQuality,
         expected_w: usize,
         expected_h: usize,
     ) -> Result<()> {

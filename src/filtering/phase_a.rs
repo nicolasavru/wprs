@@ -3860,8 +3860,6 @@ pub(crate) fn snapshot_incremental_frame_impl(
     let total_pixels = metadata
         .validate()
         .expect("server passed invalid BufferMetadata");
-    mode.validate()
-        .expect("server passed invalid CompressionMode");
     let byte_len = total_pixels * 4;
     assert!(data.len() >= byte_len);
     assert!(shadow.len() >= byte_len);
@@ -4368,8 +4366,6 @@ fn snapshot_full_frame_with_tier(
     let total_pixels = metadata
         .validate()
         .expect("server passed invalid BufferMetadata");
-    mode.validate()
-        .expect("server passed invalid CompressionMode");
     let byte_len = total_pixels * 4;
     assert!(data.len() >= byte_len);
 
@@ -4736,8 +4732,6 @@ pub fn prepare_shadow_refresh_frame(
     let total_pixels = metadata
         .validate()
         .expect("server passed invalid BufferMetadata");
-    mode.validate()
-        .expect("server passed invalid CompressionMode");
     assert!(
         !tile_rects.is_empty(),
         "Shadow refresh requires at least one tile rect."

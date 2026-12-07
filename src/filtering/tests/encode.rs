@@ -64,6 +64,7 @@ use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::CompressedTiles;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::EncodedBytes;
+use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::RawBufferHeader;
@@ -965,7 +966,7 @@ fn test_split_phase_ab_full_and_incremental_wire_and_pixel_parity() {
         let modes = [
             CompressionMode::Lossless,
             CompressionMode::Hybrid {
-                quality: 90,
+                quality: JpegQuality::DEFAULT,
                 subsamp: JpegSubsamp::Sub444,
             },
         ];
@@ -1500,7 +1501,7 @@ fn test_fused_alpha_aos_and_jpeg_bit_exact_parity() {
                             owned_shadow,
                             stride_px,
                             rect,
-                            85,
+                            JpegQuality::new(85).unwrap(),
                             JpegSubsamp::Sub420,
                             false,
                             state,
@@ -1634,7 +1635,7 @@ fn test_fused_alpha_aos_and_jpeg_bit_exact_parity() {
                             owned_shadow,
                             stride_px,
                             rect,
-                            85,
+                            JpegQuality::new(85).unwrap(),
                             JpegSubsamp::Sub420,
                             false,
                             state,
@@ -1780,7 +1781,7 @@ fn test_wire_byte_accounting_matches_framed_write_exactly() {
             tile_idx: 3,
             cache_put: None,
             payload: TilePayload::Leaf(LeafPayload::Jpeg {
-                quality: 90,
+                quality: JpegQuality::DEFAULT,
                 data: vec![0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9],
                 alpha: AlphaChannel::Zstd(vec![0xCC; 13]),
             }),
@@ -1806,7 +1807,7 @@ fn test_wire_byte_accounting_matches_framed_write_exactly() {
                         h: 256,
                     },
                     payload: LeafPayload::Jpeg {
-                        quality: 85,
+                        quality: JpegQuality::new(85).unwrap(),
                         data: vec![0xFF, 0xD8, 0xAA, 0xFF, 0xD9],
                         alpha: AlphaChannel::Omitted,
                     },

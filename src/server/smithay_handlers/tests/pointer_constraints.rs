@@ -557,8 +557,7 @@ fn test_pointer_constraints_lock_confine_double_buffered_oneshot_lock_and_reconn
                 Request::Surface(SurfaceRequest {
                     surface,
                     payload: SurfaceRequestPayload::Destroyed,
-                    ..
-                }) if *surface == sid_a
+                }) if surface.surface == sid_a
             )
         })
         .expect("Surface destruction must emit SurfaceRequestPayload::Destroyed.");

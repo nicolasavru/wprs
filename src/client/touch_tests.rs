@@ -26,8 +26,14 @@ fn test_supports_touch_release_version_gating() {
 #[test]
 fn test_touch_tracker_multitouch_lifecycle_and_frame_filtering() {
     let mut tracker = TouchTracker::<u32>::default();
-    let s1 = Some((ClientId(1), WlSurfaceId(10)));
-    let s2 = Some((ClientId(2), WlSurfaceId(20)));
+    let s1 = Some(ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(10),
+    });
+    let s2 = Some(ClientSurface {
+        client: ClientId(2),
+        surface: WlSurfaceId(20),
+    });
 
     // Empty frame and orphan motion/shape/orientation/up/cancel produce nothing.
     assert_eq!(tracker.on_frame(&1, false), None);
@@ -156,8 +162,14 @@ fn test_touch_tracker_multitouch_lifecycle_and_frame_filtering() {
 #[test]
 fn test_touch_tracker_multiseat_slot_collision_remapping() {
     let mut tracker = TouchTracker::<u32>::default();
-    let s1 = Some((ClientId(1), WlSurfaceId(10)));
-    let s2 = Some((ClientId(1), WlSurfaceId(11)));
+    let s1 = Some(ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(10),
+    });
+    let s2 = Some(ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(11),
+    });
 
     // Seat 1 presses host slot 0 -> keeps remote ID 0.
     let ev1 = tracker.on_down(1, s1, 1, 10, 0, Point { x: 1.0, y: 1.0 }, false);
@@ -221,8 +233,14 @@ fn test_touch_tracker_multiseat_slot_collision_remapping() {
 #[test]
 fn test_touch_tracker_suppression_cancel_removal_and_teardown() {
     let mut tracker = TouchTracker::<u32>::default();
-    let s1 = Some((ClientId(1), WlSurfaceId(10)));
-    let s2 = Some((ClientId(2), WlSurfaceId(20)));
+    let s1 = Some(ClientSurface {
+        client: ClientId(1),
+        surface: WlSurfaceId(10),
+    });
+    let s2 = Some(ClientSurface {
+        client: ClientId(2),
+        surface: WlSurfaceId(20),
+    });
 
     // Active touch cancelled by suppression (`SessionLocked` or stall).
     assert_eq!(

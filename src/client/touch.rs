@@ -33,6 +33,7 @@ use crate::serialization::ClientId;
 use crate::serialization::Event;
 use crate::serialization::SendType;
 use crate::serialization::geometry::Point;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::DataEvent;
 use crate::serialization::wayland::DataSourceEvent;
 use crate::serialization::wayland::TouchEvent;
@@ -154,7 +155,7 @@ impl<T: Eq + Hash + Clone> TouchTracker<T> {
     pub(crate) fn on_down(
         &mut self,
         touch: T,
-        target: Option<(ClientId, WlSurfaceId)>,
+        target: Option<ClientSurface>,
         serial: u32,
         time: u32,
         host_id: i32,
@@ -189,7 +190,11 @@ impl<T: Eq + Hash + Clone> TouchTracker<T> {
             }
         }
 
-        let Some((client_id, surface_id)) = target else {
+        let Some(ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = target
+        else {
             return events;
         };
 
@@ -406,7 +411,7 @@ impl Dispatch<WlTouch, HostTouchData> for WprsClientState {
                     .object_bimap
                     .get_by_right(&surface.id())
                     .copied()
-                    .filter(|&(c, s)| !state.is_surface_detached(c, s));
+                    .filter(|cs| !state.is_surface_detached(cs.client, cs.surface));
                 if !suppress && target.is_some() && x.is_finite() && y.is_finite() {
                     state.input.last_implicit_grab_serial = Some(serial);
                 }

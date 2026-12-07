@@ -32,8 +32,7 @@ fn last_committed_alpha(reqs: &[Request], target: WlSurfaceId) -> Option<Option<
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(state),
-            ..
-        }) if *surface == target => Some(state.alpha_multiplier),
+        }) if surface.surface == target => Some(state.alpha_multiplier),
         _ => None,
     })
 }

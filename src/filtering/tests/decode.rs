@@ -41,6 +41,7 @@ use crate::serialization::framing::CompressedTiles;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::EncodedBytes;
+use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::RawBufferHeader;
@@ -302,7 +303,7 @@ fn test_tile_pipeline_errors_and_disjoint_validation() {
                 alpha: AlphaChannel::Constant(0x80),
             },
             LeafPayload::Jpeg {
-                quality: 90,
+                quality: JpegQuality::DEFAULT,
                 data: vec![0xFF, 0xD8, 0xFF, 0xD9],
                 alpha: AlphaChannel::Constant(0x80),
             },
@@ -691,7 +692,7 @@ fn test_jpeg_and_split_decoder_errors() {
                     tile_idx: 0,
                     cache_put: None,
                     payload: TilePayload::Leaf(LeafPayload::Jpeg {
-                        quality: 90,
+                        quality: JpegQuality::DEFAULT,
                         data: bad_bytes,
                         alpha: AlphaChannel::Omitted,
                     }),
@@ -1093,7 +1094,7 @@ fn test_padded_stride_decode_roundtrip_scroll_cache_and_validation() {
             WlSurfaceId(1),
             meta,
             CompressionMode::Hybrid {
-                quality: 85,
+                quality: JpegQuality::new(85).unwrap(),
                 subsamp: JpegSubsamp::Sub420,
             },
             None,

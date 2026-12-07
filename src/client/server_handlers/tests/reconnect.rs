@@ -54,6 +54,7 @@ use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
 use crate::serialization::DisconnectReason;
 use crate::serialization::Event;
+use crate::serialization::JpegQuality;
 use crate::serialization::JpegSubsamp;
 use crate::serialization::PriorityReceiver;
 use crate::serialization::RecvType;
@@ -193,8 +194,10 @@ fn test_wprsc_reset_for_disconnect_raii_order_and_preserves_host_globals() {
     )]));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: s1,
+            surface: ClientSurface {
+                client: client_id,
+                surface: s1,
+            },
             payload: SurfaceRequestPayload::Commit(s1_state),
         })));
 
@@ -210,8 +213,10 @@ fn test_wprsc_reset_for_disconnect_raii_order_and_preserves_host_globals() {
     );
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: s2,
+            surface: ClientSurface {
+                client: client_id,
+                surface: s2,
+            },
             payload: SurfaceRequestPayload::Commit(s2_state),
         })));
 
@@ -227,8 +232,10 @@ fn test_wprsc_reset_for_disconnect_raii_order_and_preserves_host_globals() {
     );
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sub_id,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sub_id,
+            },
             payload: SurfaceRequestPayload::Commit(sub_state),
         })));
     let mut s1_with_sub = make_client_surface_state(
@@ -253,8 +260,10 @@ fn test_wprsc_reset_for_disconnect_raii_order_and_preserves_host_globals() {
     ];
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: s1,
+            surface: ClientSurface {
+                client: client_id,
+                surface: s1,
+            },
             payload: SurfaceRequestPayload::Commit(s1_with_sub),
         })));
 
@@ -274,8 +283,10 @@ fn test_wprsc_reset_for_disconnect_raii_order_and_preserves_host_globals() {
     for (popup_id, parent_id) in [(p1, s1), (p2, p1)] {
         h.client
             .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-                client: client_id,
-                surface: popup_id,
+                surface: ClientSurface {
+                    client: client_id,
+                    surface: popup_id,
+                },
                 payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                     client_id,
                     popup_id,
@@ -719,7 +730,7 @@ fn test_wprsc_reset_for_disconnect_raii_order_and_preserves_host_globals() {
 fn test_wprsc_on_transport_reconnected_replays_host_state_and_respects_session_lock() {
     let mut h = new_full_extensions_harness();
     h.client.compression_mode = CompressionMode::Hybrid {
-        quality: 85,
+        quality: JpegQuality::new(85).unwrap(),
         subsamp: JpegSubsamp::Sub420,
     };
     h.client.tile_cache_l2 = TileCacheConfig::from_l2_bytes(64 * 1024 * 1024);
@@ -797,7 +808,7 @@ fn test_wprsc_on_transport_reconnected_replays_host_state_and_respects_session_l
 
     assert!(
         replayed.contains(&Event::SetCompressionMode(CompressionMode::Hybrid {
-            quality: 85,
+            quality: JpegQuality::new(85).unwrap(),
             subsamp: JpegSubsamp::Sub420,
         }))
     );
@@ -1287,8 +1298,10 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
     t1_state.alpha_multiplier = Some(0x8000_0000);
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: t1,
+            surface: ClientSurface {
+                client: client_id,
+                surface: t1,
+            },
             payload: SurfaceRequestPayload::Commit(t1_state.clone()),
         })));
 
@@ -1303,8 +1316,10 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
     );
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: s1,
+            surface: ClientSurface {
+                client: client_id,
+                surface: s1,
+            },
             payload: SurfaceRequestPayload::Commit(s1_state.clone()),
         })));
 
@@ -1320,8 +1335,10 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
     ];
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: t1,
+            surface: ClientSurface {
+                client: client_id,
+                surface: t1,
+            },
             payload: SurfaceRequestPayload::Commit(t1_state.clone()),
         })));
 
@@ -1336,8 +1353,10 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
     );
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: t2,
+            surface: ClientSurface {
+                client: client_id,
+                surface: t2,
+            },
             payload: SurfaceRequestPayload::Commit(t2_state),
         })));
 
@@ -1351,8 +1370,10 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
     );
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: t3_unconfigured,
+            surface: ClientSurface {
+                client: client_id,
+                surface: t3_unconfigured,
+            },
             payload: SurfaceRequestPayload::Commit(t3_state),
         })));
 
@@ -1370,8 +1391,10 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
     };
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: p1,
+            surface: ClientSurface {
+                client: client_id,
+                surface: p1,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 p1,
@@ -1386,8 +1409,10 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
 
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: c1,
+            surface: ClientSurface {
+                client: client_id,
+                surface: c1,
+            },
             payload: SurfaceRequestPayload::Commit(make_client_surface_state(
                 client_id,
                 c1,
@@ -1613,8 +1638,10 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
     h.host.am_lifecycle.clear();
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: t1,
+            surface: ClientSurface {
+                client: client_id,
+                surface: t1,
+            },
             payload: SurfaceRequestPayload::Commit(t1_state.clone()),
         })));
     h.sync();
@@ -1663,14 +1690,18 @@ fn test_wprsc_in_place_window_preservation_rebind_multiflap_restart_and_input_su
         })));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: t1,
+            surface: ClientSurface {
+                client: client_id,
+                surface: t1,
+            },
             payload: SurfaceRequestPayload::Commit(t1_state),
         })));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: s1,
+            surface: ClientSurface {
+                client: client_id,
+                surface: s1,
+            },
             payload: SurfaceRequestPayload::Commit(s1_state),
         })));
     h.client

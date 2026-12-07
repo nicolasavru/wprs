@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::serialization::ClientId;
 
 #[test]
 fn test_window_state_suspended_roundtrip_and_toplevel_state_set() {
@@ -87,19 +88,20 @@ fn test_toplevel_tag_normalization_priority_and_non_coalescing() {
         Some("Einstellungen — Hauptfenster".to_string()),
     );
 
-    let mut set_tag = Request::Toplevel(ToplevelRequest {
+    let target = ClientSurface {
         client: ClientId(7),
         surface: WlSurfaceId(11),
+    };
+    let mut set_tag = Request::Toplevel(ToplevelRequest {
+        surface: target,
         payload: ToplevelRequestPayload::SetTag(Some("settings".to_string())),
     });
     let clear_tag = Request::Toplevel(ToplevelRequest {
-        client: ClientId(7),
-        surface: WlSurfaceId(11),
+        surface: target,
         payload: ToplevelRequestPayload::SetTag(None),
     });
     let set_desc = Request::Toplevel(ToplevelRequest {
-        client: ClientId(7),
-        surface: WlSurfaceId(11),
+        surface: target,
         payload: ToplevelRequestPayload::SetDescription(Some("Settings".to_string())),
     });
     assert_eq!(set_tag.priority(), OutboundPriority::Normal);
@@ -138,8 +140,10 @@ fn test_toplevel_tag_wire_roundtrip() {
         ToplevelRequestPayload::SetDescription(None),
     ] {
         let req = Request::Toplevel(ToplevelRequest {
-            client: ClientId(3),
-            surface: WlSurfaceId(19),
+            surface: ClientSurface {
+                client: ClientId(3),
+                surface: WlSurfaceId(19),
+            },
             payload,
         });
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
@@ -158,19 +162,20 @@ fn test_dialog_hint_default_priority_non_coalescing_and_wire_roundtrip() {
     assert_eq!(DialogHint::default(), DialogHint::None);
     assert_eq!(XdgToplevelState::default().dialog_hint, DialogHint::None);
 
-    let mut set_dialog = Request::Toplevel(ToplevelRequest {
+    let target = ClientSurface {
         client: ClientId(5),
         surface: WlSurfaceId(21),
+    };
+    let mut set_dialog = Request::Toplevel(ToplevelRequest {
+        surface: target,
         payload: ToplevelRequestPayload::SetDialogHint(DialogHint::Dialog),
     });
     let set_modal = Request::Toplevel(ToplevelRequest {
-        client: ClientId(5),
-        surface: WlSurfaceId(21),
+        surface: target,
         payload: ToplevelRequestPayload::SetDialogHint(DialogHint::Modal),
     });
     let clear_dialog = Request::Toplevel(ToplevelRequest {
-        client: ClientId(5),
-        surface: WlSurfaceId(21),
+        surface: target,
         payload: ToplevelRequestPayload::SetDialogHint(DialogHint::None),
     });
     assert_eq!(set_dialog.priority(), OutboundPriority::Normal);
@@ -188,8 +193,7 @@ fn test_dialog_hint_default_priority_non_coalescing_and_wire_roundtrip() {
         assert_eq!(decoded_hint, hint);
 
         let req = Request::Toplevel(ToplevelRequest {
-            client: ClientId(5),
-            surface: WlSurfaceId(21),
+            surface: target,
             payload: ToplevelRequestPayload::SetDialogHint(hint),
         });
         let req_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&req).unwrap();
@@ -222,14 +226,16 @@ fn test_toplevel_set_parent_cross_client_priority_non_coalescing_and_wire_roundt
         client: ClientId(2),
         surface: WlSurfaceId(77),
     };
-    let mut set_parent = Request::Toplevel(ToplevelRequest {
+    let child = ClientSurface {
         client: ClientId(9),
         surface: WlSurfaceId(101),
+    };
+    let mut set_parent = Request::Toplevel(ToplevelRequest {
+        surface: child,
         payload: ToplevelRequestPayload::SetParent(Some(foreign_parent)),
     });
     let clear_parent = Request::Toplevel(ToplevelRequest {
-        client: ClientId(9),
-        surface: WlSurfaceId(101),
+        surface: child,
         payload: ToplevelRequestPayload::SetParent(None),
     });
 
@@ -286,20 +292,21 @@ fn test_toplevel_session_binding_and_app_session_requests_wire_roundtrip() {
         rkyv::from_bytes::<XdgToplevelState, rkyv::rancor::Error>(&state_bytes).unwrap();
     assert_eq!(decoded_state, state);
 
+    let target = ClientSurface {
+        client: ClientId(4),
+        surface: WlSurfaceId(12),
+    };
     let mut reqs = [
         Request::Toplevel(ToplevelRequest {
-            client: ClientId(4),
-            surface: WlSurfaceId(12),
+            surface: target,
             payload: ToplevelRequestPayload::SetSessionBinding(Some(add_binding)),
         }),
         Request::Toplevel(ToplevelRequest {
-            client: ClientId(4),
-            surface: WlSurfaceId(12),
+            surface: target,
             payload: ToplevelRequestPayload::SetSessionBinding(Some(restore_binding)),
         }),
         Request::Toplevel(ToplevelRequest {
-            client: ClientId(4),
-            surface: WlSurfaceId(12),
+            surface: target,
             payload: ToplevelRequestPayload::SetSessionBinding(None),
         }),
         Request::RemoveAppSessionKeys(vec![

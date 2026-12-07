@@ -36,6 +36,7 @@ use smithay_client_toolkit::registry::RegistryState;
 use crate::client::WprsClientState;
 use crate::prelude::*;
 use crate::serialization::ClientId;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::PointerGestureEvent;
 use crate::serialization::wayland::PointerGestureEventKind;
 use crate::serialization::wayland::PointerGestureKind;
@@ -160,7 +161,7 @@ impl<P: Eq> PointerGestureTracker<P> {
         &mut self,
         kind: PointerGestureKind,
         pointer: P,
-        target: Option<(ClientId, WlSurfaceId)>,
+        target: Option<ClientSurface>,
         serial: u32,
         time: u32,
         fingers: u32,
@@ -169,7 +170,11 @@ impl<P: Eq> PointerGestureTracker<P> {
         if suppressed {
             return self.cancel_all();
         }
-        let Some((client_id, surface_id)) = target else {
+        let Some(ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = target
+        else {
             return self.cancel_for_pointer(&pointer);
         };
         // Wayland forbids simultaneous swipe, pinch, and hold gestures on a
@@ -465,7 +470,7 @@ impl Dispatch<ZwpPointerGestureSwipeV1, PointerGestureProxyData> for WprsClientS
                     .object_bimap
                     .get_by_right(&surface.id())
                     .copied()
-                    .filter(|&(c, s)| !state.is_surface_detached(c, s));
+                    .filter(|cs| !state.is_surface_detached(cs.client, cs.surface));
                 state.input.pointer_gestures.on_begin(
                     PointerGestureKind::Swipe,
                     data.pointer_id.clone(),
@@ -523,7 +528,7 @@ impl Dispatch<ZwpPointerGesturePinchV1, PointerGestureProxyData> for WprsClientS
                     .object_bimap
                     .get_by_right(&surface.id())
                     .copied()
-                    .filter(|&(c, s)| !state.is_surface_detached(c, s));
+                    .filter(|cs| !state.is_surface_detached(cs.client, cs.surface));
                 state.input.pointer_gestures.on_begin(
                     PointerGestureKind::Pinch,
                     data.pointer_id.clone(),
@@ -592,7 +597,7 @@ impl Dispatch<ZwpPointerGestureHoldV1, PointerGestureProxyData> for WprsClientSt
                     .object_bimap
                     .get_by_right(&surface.id())
                     .copied()
-                    .filter(|&(c, s)| !state.is_surface_detached(c, s));
+                    .filter(|cs| !state.is_surface_detached(cs.client, cs.surface));
                 state.input.pointer_gestures.on_begin(
                     PointerGestureKind::Hold,
                     data.pointer_id.clone(),

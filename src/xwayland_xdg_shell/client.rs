@@ -316,7 +316,7 @@ where
 }
 
 #[derive(Debug)]
-pub struct WprsClientState {
+pub struct XwaylandClientState {
     pub qh: QueueHandle<WprsState>,
     pub(crate) conn: Connection,
 
@@ -357,7 +357,7 @@ pub struct WprsClientState {
     pub(crate) cursor_icon: Option<CursorIcon>,
 }
 
-impl WprsClientState {
+impl XwaylandClientState {
     pub fn new(
         globals: &GlobalList,
         qh: QueueHandle<WprsState>,

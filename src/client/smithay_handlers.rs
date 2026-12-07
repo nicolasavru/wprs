@@ -182,7 +182,11 @@ use crate::xdg_session_protocol::client::xdg_toplevel_session_v1::XdgToplevelSes
 
 impl WprsClientState {
     pub(crate) fn send_surface_outputs(&self, surface: &WlSurface) {
-        let Some(&(client_id, surface_id)) = self.object_bimap.get_by_right(&surface.id()) else {
+        let Some(&ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&surface.id())
+        else {
             return;
         };
         if self.is_surface_detached(client_id, surface_id) {
@@ -252,7 +256,11 @@ impl CompositorHandler for WprsClientState {
         surface: &WlSurface,
         _time: u32,
     ) {
-        let Some(&(client_id, surface_id)) = self.object_bimap.get_by_right(&surface.id()) else {
+        let Some(&ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&surface.id())
+        else {
             return;
         };
         let is_detached = self.is_surface_detached(client_id, surface_id);
@@ -345,8 +353,10 @@ impl OutputHandler for WprsClientState {
 impl WindowHandler for WprsClientState {
     #[instrument(skip_all, level = "debug")]
     fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, window: &Window) {
-        let Some(&(client_id, surface_id)) =
-            self.object_bimap.get_by_right(&window.wl_surface().id())
+        let Some(&ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&window.wl_surface().id())
         else {
             return;
         };
@@ -380,8 +390,10 @@ impl WindowHandler for WprsClientState {
         configure: WindowConfigure,
         _serial: u32,
     ) {
-        let Some(&(client_id, surface_id)) =
-            self.object_bimap.get_by_right(&window.wl_surface().id())
+        let Some(&ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&window.wl_surface().id())
         else {
             return;
         };
@@ -445,8 +457,10 @@ impl popup::PopupHandler for WprsClientState {
         popup: &popup::Popup,
         configure: popup::PopupConfigure,
     ) {
-        let Some(&(client_id, surface_id)) =
-            self.object_bimap.get_by_right(&popup.wl_surface().id())
+        let Some(&ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&popup.wl_surface().id())
         else {
             return;
         };
@@ -471,7 +485,10 @@ impl popup::PopupHandler for WprsClientState {
     }
 
     fn done(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, popup: &popup::Popup) {
-        let Some(&(_, surface_id)) = self.object_bimap.get_by_right(&popup.wl_surface().id())
+        let Some(&ClientSurface {
+            surface: surface_id,
+            ..
+        }) = self.object_bimap.get_by_right(&popup.wl_surface().id())
         else {
             return;
         };
@@ -667,15 +684,15 @@ impl KeyboardHandler for WprsClientState {
         raw: &[u32],
         keysyms: &[Keysym],
     ) {
-        let Some(&(client_id, surface_id)) = self.object_bimap.get_by_right(&surface.id()) else {
+        let Some(&target) = self.object_bimap.get_by_right(&surface.id()) else {
             // Ignore host enter events for surfaces already removed from
             // `object_bimap` (e.g., racing with destruction or reconnect).
             return;
         };
-        let target = ClientSurface {
+        let ClientSurface {
             client: client_id,
             surface: surface_id,
-        };
+        } = target;
         self.input.host_keyboard_focus = Some((target, serial));
         if self.is_session_locked() || self.is_surface_detached(client_id, surface_id) {
             self.input.sent_pressed_keys.clear();
@@ -715,9 +732,7 @@ impl KeyboardHandler for WprsClientState {
         self.input.host_keyboard_focus = None;
         self.input.sent_pressed_keys.clear();
         if self.transport_closed
-            || target.is_some_and(|(client_id, surface_id)| {
-                self.is_surface_detached(client_id, surface_id)
-            })
+            || target.is_some_and(|cs| self.is_surface_detached(cs.client, cs.surface))
         {
             return;
         }
@@ -914,23 +929,17 @@ impl PointerHandler for WprsClientState {
         let has_enter = events
             .iter()
             .any(|event| matches!(event.kind, PointerEventKind::Enter { .. }));
-        let mut focus_update: Option<Option<(ClientId, WlSurfaceId)>> = None;
+        let mut focus_update: Option<Option<ClientSurface>> = None;
         let mut serialized_events = Vec::with_capacity(events.len());
         for event in events {
             let target = self.object_bimap.get_by_right(&event.surface.id()).copied();
-            let surface_detached = target.is_some_and(|(client_id, surface_id)| {
-                self.is_surface_detached(client_id, surface_id)
-            });
+            let surface_detached =
+                target.is_some_and(|cs| self.is_surface_detached(cs.client, cs.surface));
             let event_suppress = suppress || surface_detached;
             match event.kind {
                 PointerEventKind::Enter { serial } => {
-                    self.input.host_pointer_focus = target.map(|(client, surface)| {
-                        (
-                            ClientSurface { client, surface },
-                            event.position.into(),
-                            serial,
-                        )
-                    });
+                    self.input.host_pointer_focus =
+                        target.map(|cs| (cs, event.position.into(), serial));
                     focus_update = Some(if event_suppress { None } else { target });
                 },
                 PointerEventKind::Leave { .. } => {
@@ -938,9 +947,9 @@ impl PointerHandler for WprsClientState {
                     focus_update = Some(None);
                 },
                 PointerEventKind::Motion { .. } => {
-                    if let Some((client, surface)) = target
+                    if let Some(cs) = target
                         && let Some((focused, pos, _)) = &mut self.input.host_pointer_focus
-                        && *focused == (ClientSurface { client, surface })
+                        && *focused == cs
                     {
                         *pos = event.position.into();
                     }
@@ -950,7 +959,11 @@ impl PointerHandler for WprsClientState {
                 },
                 _ => {},
             }
-            let Some((_, surface_id)) = target else {
+            let Some(ClientSurface {
+                surface: surface_id,
+                ..
+            }) = target
+            else {
                 continue;
             };
 
@@ -1024,7 +1037,7 @@ impl PointerHandler for WprsClientState {
             .input
             .host_pointer_for_mut(&pointer_id)
             .and_then(|hp| hp.entered_surface())
-            .is_some_and(|(client_id, surface_id)| self.is_surface_detached(client_id, surface_id));
+            .is_some_and(|cs| self.is_surface_detached(cs.client, cs.surface));
         if let Some((pending_constraints, pending_relative)) =
             self.input.host_pointer_for_mut(&pointer_id).map(|hp| {
                 let constraints = hp.take_pending_constraint_events();
@@ -1088,8 +1101,10 @@ impl DataDeviceHandler for WprsClientState {
             drag_offer.x, drag_offer.y
         );
         let mime_types = drag_offer.with_mime_types(<[String]>::to_vec);
-        let Some(&(client_id, surface_id)) =
-            self.object_bimap.get_by_right(&drag_offer.surface.id())
+        let Some(&ClientSurface {
+            client: client_id,
+            surface: surface_id,
+        }) = self.object_bimap.get_by_right(&drag_offer.surface.id())
         else {
             return;
         };

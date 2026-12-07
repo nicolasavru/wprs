@@ -84,13 +84,13 @@ mod handshake;
 pub mod tablet;
 #[cfg(test)]
 mod tests;
-pub mod tuple;
 pub mod wayland;
 pub mod xdg_shell;
 
 use framing::CompressedTileStream;
 pub use framing::CompressionMode;
 use framing::Framed;
+pub use framing::JpegQuality;
 pub use framing::JpegSubsamp;
 use framing::ObjectCompressor;
 use framing::ObjectDecompressor;

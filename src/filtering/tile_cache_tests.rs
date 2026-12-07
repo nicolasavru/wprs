@@ -15,8 +15,13 @@
 use super::*;
 use crate::filtering::tile_hash::TileHashResult;
 use crate::serialization::framing::AlphaChannel;
+use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::TilePayload;
+
+fn q(v: u8) -> JpegQuality {
+    JpegQuality::new(v).unwrap()
+}
 
 fn make_hash(id: u64) -> TileHash {
     let mut h = [0u8; 16];
@@ -32,7 +37,7 @@ fn make_synthetic_payload(id: u64, raw_len: usize) -> TilePayload {
         *b = (id as u8).wrapping_add(i as u8);
     }
     TilePayload::Leaf(LeafPayload::Jpeg {
-        quality: 90,
+        quality: JpegQuality::DEFAULT,
         data,
         alpha: AlphaChannel::Omitted,
     })
@@ -782,15 +787,15 @@ fn test_flat_server_client_lockstep_10k_subquads_hybrid_and_cold_fill() {
     };
 
     let hybrid_420 = CompressionMode::Hybrid {
-        quality: 85,
+        quality: q(85),
         subsamp: JpegSubsamp::Sub420,
     };
     let hybrid_444 = CompressionMode::Hybrid {
-        quality: 85,
+        quality: q(85),
         subsamp: JpegSubsamp::Sub444,
     };
     let hybrid_q75 = CompressionMode::Hybrid {
-        quality: 75,
+        quality: q(75),
         subsamp: JpegSubsamp::Sub420,
     };
 
@@ -918,7 +923,7 @@ fn test_flat_server_client_lockstep_10k_subquads_hybrid_and_cold_fill() {
     // higher-quality/chroma step-up (`Hybrid(85, 444)` or `Hybrid(90, 420)`),
     // and hit on exact (`Hybrid(85, 420)`) or lower-quality step-down (`Hybrid(75, 420)`).
     let hybrid_q90_420 = CompressionMode::Hybrid {
-        quality: 90,
+        quality: q(90),
         subsamp: JpegSubsamp::Sub420,
     };
     for &(id, exp_reg) in &[
@@ -1556,23 +1561,23 @@ fn test_lossy_higher_quality_reuse_stepdown_miss_on_stepup_and_lossless_isolatio
     let mut cli = ClientTileCache::with_budgets(0, cfg);
 
     let q90_444 = CompressionMode::Hybrid {
-        quality: 90,
+        quality: q(90),
         subsamp: JpegSubsamp::Sub444,
     };
     let q85_420 = CompressionMode::Hybrid {
-        quality: 85,
+        quality: q(85),
         subsamp: JpegSubsamp::Sub420,
     };
     let q70_420 = CompressionMode::Hybrid {
-        quality: 70,
+        quality: q(70),
         subsamp: JpegSubsamp::Sub420,
     };
     let q90_420 = CompressionMode::Hybrid {
-        quality: 90,
+        quality: q(90),
         subsamp: JpegSubsamp::Sub420,
     };
     let q85_444 = CompressionMode::Hybrid {
-        quality: 85,
+        quality: q(85),
         subsamp: JpegSubsamp::Sub444,
     };
 
@@ -1726,11 +1731,11 @@ fn test_lossy_slot_hit_lossy_mask_for_degraded_split_tile() {
         },
     ];
     let q85_420 = CompressionMode::Hybrid {
-        quality: 85,
+        quality: q(85),
         subsamp: JpegSubsamp::Sub420,
     };
     let q90_444 = CompressionMode::Hybrid {
-        quality: 90,
+        quality: q(90),
         subsamp: JpegSubsamp::Sub444,
     };
     let plan = srv.plan_frame(&entries, None, &scans, false, q85_420);

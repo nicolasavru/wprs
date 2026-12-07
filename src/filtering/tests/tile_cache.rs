@@ -51,6 +51,7 @@ use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::DEFAULT_TILE_CACHE_L2_BYTES;
 use crate::serialization::framing::EncodedBytes;
+use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::MAX_TILE_CACHE_SLOTS;
@@ -995,11 +996,11 @@ fn test_tile_cache_hybrid_lossless_lossy_quality_isolation() {
         };
 
         let hybrid_85 = CompressionMode::Hybrid {
-            quality: 85,
+            quality: JpegQuality::new(85).unwrap(),
             subsamp: JpegSubsamp::Sub420,
         };
         let hybrid_95 = CompressionMode::Hybrid {
-            quality: 95,
+            quality: JpegQuality::new(95).unwrap(),
             subsamp: JpegSubsamp::Sub444,
         };
 
@@ -1900,7 +1901,7 @@ fn test_in_register_solid_cache_non_pollution_and_argb_opaque_roundtrip() {
         }
 
         let hybrid = CompressionMode::Hybrid {
-            quality: 85,
+            quality: JpegQuality::new(85).unwrap(),
             subsamp: JpegSubsamp::Sub420,
         };
 
@@ -2107,7 +2108,7 @@ fn test_client_tile_cache_evict_resync_capacity_retention_and_rss_cap() {
                 put: CachePut::small(slot_id),
                 rect,
                 payload: TilePayload::Leaf(LeafPayload::Jpeg {
-                    quality: 90,
+                    quality: JpegQuality::DEFAULT,
                     data: px.to_vec(),
                     alpha: AlphaChannel::Omitted,
                 }),
@@ -2281,7 +2282,7 @@ fn test_direct_cold_fill_concurrent_dedup_hybrid_disconnect_and_overflow() {
         frame[(260 * width + 520) * 4] ^= 0x7F;
 
         let hybrid = CompressionMode::Hybrid {
-            quality: 85,
+            quality: JpegQuality::new(85).unwrap(),
             subsamp: JpegSubsamp::Sub420,
         };
         let mut srv = ServerTileCache::new();
@@ -3529,7 +3530,7 @@ fn test_s3fifo_l1_zero_l2_zero_and_220_frame_lockstep_stress() {
         //    `128x128` quadrant hits (direct decode via `quad_scratch_pixels` and
         //    direct sub-tile decode with zero L1 allocation).
         let hybrid_mode = CompressionMode::Hybrid {
-            quality: 85,
+            quality: JpegQuality::new(85).unwrap(),
             subsamp: JpegSubsamp::Sub420,
         };
         let mut srv_l1z = ServerTileCache::with_config(TileCacheConfig::DEFAULT);

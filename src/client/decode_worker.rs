@@ -43,6 +43,7 @@ use crate::serialization::VideoCodec;
 use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::wayland::BufferFormat;
+use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
 use crate::sharding_compression::default_worker_count;
@@ -222,10 +223,13 @@ fn decode_video_frame(
     prev_buffer: Option<RemoteBuffer>,
     pool: &mut ShmSlotPool,
     decompressor: &mut ShardingDecompressor,
-    video_decoders: &mut HashMap<(ClientId, WlSurfaceId), (u32, u32, Av1Decoder)>,
+    video_decoders: &mut HashMap<ClientSurface, (u32, u32, Av1Decoder)>,
 ) -> Result<DecodedFrame> {
     video_frame.validate().location(loc!())?;
-    let key = (video_frame.client, video_frame.surface);
+    let key = ClientSurface {
+        client: video_frame.client,
+        surface: video_frame.surface,
+    };
     let metadata = video_frame.metadata;
     let display_w = metadata.width as u32;
     let display_h = metadata.height as u32;
@@ -323,8 +327,7 @@ fn decode_worker_loop(
     mut decompressor: ShardingDecompressor,
     mut tile_cache: filtering::ClientTileCache,
 ) {
-    let mut video_decoders: HashMap<(ClientId, WlSurfaceId), (u32, u32, Av1Decoder)> =
-        HashMap::new();
+    let mut video_decoders: HashMap<ClientSurface, (u32, u32, Av1Decoder)> = HashMap::new();
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             DecodeCommand::DecodeFrame {
@@ -336,7 +339,10 @@ fn decode_worker_loop(
                 prev_buffer,
             } => {
                 // Switching back to `speshka` reclaims the per-surface AV1 decoder immediately.
-                video_decoders.remove(&(client_id, surface_id));
+                video_decoders.remove(&ClientSurface {
+                    client: client_id,
+                    surface: surface_id,
+                });
                 let cache_seq = buffer_stream.header.cache_seq;
                 let had_reset = buffer_stream.header.reset_tile_cache.is_some();
                 let outcome = decode_frame(
@@ -416,7 +422,10 @@ fn decode_worker_loop(
                 prev_buffer,
                 reply_tx,
             } => {
-                video_decoders.remove(&(client_id, surface_id));
+                video_decoders.remove(&ClientSurface {
+                    client: client_id,
+                    surface: surface_id,
+                });
                 let outcome = fill_single_pixel_shm_buffer(bgra, format, prev_buffer, &mut pool);
                 let _ = reply_tx.send(outcome);
             },
@@ -424,10 +433,13 @@ fn decode_worker_loop(
                 client_id,
                 surface_id,
             } => {
-                video_decoders.remove(&(client_id, surface_id));
+                video_decoders.remove(&ClientSurface {
+                    client: client_id,
+                    surface: surface_id,
+                });
             },
             DecodeCommand::DropClientVideoDecoders { client_id } => {
-                video_decoders.retain(|&(cid, _), _| cid != client_id);
+                video_decoders.retain(|cs, _| cs.client != client_id);
             },
             DecodeCommand::ClearTileCache => {
                 tile_cache.clear_and_trim();

@@ -55,8 +55,7 @@ fn last_committed_surface_id(reqs: &[Request]) -> WlSurfaceId {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(_),
-                ..
-            }) => Some(*surface),
+            }) => Some(surface.surface),
             _ => None,
         })
         .expect("Expected SurfaceRequestPayload::Commit.")

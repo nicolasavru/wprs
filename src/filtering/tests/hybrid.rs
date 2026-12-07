@@ -48,6 +48,7 @@ use crate::serialization::framing::CompressedTile;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::framing::CompressedTiles;
 use crate::serialization::framing::CompressionMode;
+use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::SUBTILE_H;
@@ -110,7 +111,7 @@ fn test_hybrid_quadtree_merge_split_and_quality() {
             (JpegSubsamp::Sub420, 34.0),
         ] {
             let mode = CompressionMode::Hybrid {
-                quality: 90,
+                quality: JpegQuality::DEFAULT,
                 subsamp,
             };
             let ptr = photo_buf.as_ptr();
@@ -368,7 +369,7 @@ fn test_hybrid_incremental_skip_zero_generation_loss() {
             format: BufferFormat::Xrgb8888,
         };
         let mode = CompressionMode::Hybrid {
-            quality: 85,
+            quality: JpegQuality::new(85).unwrap(),
             subsamp: JpegSubsamp::Sub420,
         };
         let mut frame = vec![0u8; 256 * 256 * 4];
@@ -539,7 +540,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
         aos: BufferPointer<Vec4u8>,
         stride_px: usize,
         rect: TileRect,
-        quality: u8,
+        quality: JpegQuality,
         subsamp: JpegSubsamp,
         meta: &TileEncodeMeta,
         state: &mut CompressorWorkerState,
@@ -764,6 +765,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
             ("known", meta_xrgb, meta_argb),
             ("unknown", TileEncodeMeta::UNKNOWN, TileEncodeMeta::UNKNOWN),
         ] {
+            let q85 = JpegQuality::new(85).unwrap();
             let got_pair = Mutex::new(None);
             comp_got.pool.execute(1, |st_got| {
                 let gx = filter_hybrid_tile::<false>(
@@ -772,7 +774,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     true,
                     stride,
                     rect,
-                    85,
+                    q85,
                     JpegSubsamp::Sub420,
                     false,
                     &m_x,
@@ -784,7 +786,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     true,
                     stride,
                     rect,
-                    85,
+                    q85,
                     JpegSubsamp::Sub420,
                     false,
                     &m_a,
@@ -800,7 +802,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     aos,
                     stride,
                     rect,
-                    85,
+                    q85,
                     JpegSubsamp::Sub420,
                     &m_x,
                     st_ref,
@@ -811,7 +813,7 @@ fn test_filter_hybrid_tile_single_pass_bit_exact_parity() {
                     aos,
                     stride,
                     rect,
-                    85,
+                    q85,
                     JpegSubsamp::Sub420,
                     &m_a,
                     st_ref,
@@ -984,7 +986,7 @@ fn test_hybrid_bimodal_protects_gradient_text_and_keeps_photos_jpeg() {
     let mut comp = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
     let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(1).unwrap()).unwrap();
     let hybrid = CompressionMode::Hybrid {
-        quality: 90,
+        quality: JpegQuality::DEFAULT,
         subsamp: JpegSubsamp::Sub444,
     };
     let encode_and_check = |label: &str,
@@ -1189,6 +1191,7 @@ fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
         let src = make_photo_bgra(stride_px, th + 5, stride_px * 4, |x, y| {
             ((x * 11 + y * 7) & 0xFE) as u8
         });
+        let q85 = JpegQuality::new(85).unwrap();
         let jpeg_slot = Mutex::new(Vec::new());
         comp.pool.execute(1, |state| {
             let tile_ptr = unsafe { src.as_ptr().add((3 * stride_px + 7) * 4) };
@@ -1199,7 +1202,7 @@ fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
                         tw,
                         stride_px * 4,
                         th,
-                        85,
+                        q85,
                         JpegSubsamp::Sub420,
                         false,
                     )
@@ -1219,7 +1222,7 @@ fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
             state.jpeg_pixels.resize(packed.len(), 0);
             state.jpeg_pixels[..packed.len()].copy_from_slice(&packed);
             let out = state
-                .compress_jpeg_from_scratch(tw, th, 85, JpegSubsamp::Sub420, false)
+                .compress_jpeg_from_scratch(tw, th, q85, JpegSubsamp::Sub420, false)
                 .unwrap();
             *jpeg_packed_slot.lock().unwrap() = out;
         });
@@ -1241,7 +1244,7 @@ fn test_turbojpeg_bgra_sets_alpha_0xff_strided_and_edges() {
                 let dst_ptr = unsafe { canvas.as_mut_ptr().add((2 * dst_stride_px + x_off) * 4) };
                 unsafe {
                     state
-                        .decompress_jpeg_into_raw(&jpeg, 85, tw, th, dst_ptr, dst_stride_px * 4)
+                        .decompress_jpeg_into_raw(&jpeg, q85, tw, th, dst_ptr, dst_stride_px * 4)
                         .unwrap();
                 }
             });
@@ -1274,7 +1277,7 @@ fn test_hybrid_strided_jpeg_corners_edges_and_alpha() {
     let mut comp = ShardingCompressor::new(NonZeroUsize::new(4).unwrap(), 1).unwrap();
     let mut decomp = ShardingDecompressor::new(NonZeroUsize::new(4).unwrap()).unwrap();
     let mode = CompressionMode::Hybrid {
-        quality: 85,
+        quality: JpegQuality::new(85).unwrap(),
         subsamp: JpegSubsamp::Sub420,
     };
 
@@ -1523,12 +1526,13 @@ fn test_hybrid_l2_cache_hit_across_adaptive_quality_shifts() {
     // `LeafPayload::Jpeg` slot using its self-contained `quality` byte.
     let mut cli_cache = ClientTileCache::with_budgets(0, TileCacheConfig::DEFAULT);
 
+    let q70 = JpegQuality::new(70).unwrap();
     let mode_q90 = CompressionMode::Hybrid {
-        quality: 90,
+        quality: JpegQuality::DEFAULT,
         subsamp: JpegSubsamp::Sub444,
     };
     let mode_q70 = CompressionMode::Hybrid {
-        quality: 70,
+        quality: q70,
         subsamp: JpegSubsamp::Sub420,
     };
 
@@ -1615,7 +1619,10 @@ fn test_hybrid_l2_cache_hit_across_adaptive_quality_shifts() {
     );
     assert_matches!(
         tiles1[0].payload,
-        TilePayload::Leaf(LeafPayload::Jpeg { quality: 90, .. })
+        TilePayload::Leaf(LeafPayload::Jpeg {
+            quality: JpegQuality::DEFAULT,
+            ..
+        })
     );
     assert!(tiles1[0].cache_put.is_some());
 
@@ -1635,7 +1642,7 @@ fn test_hybrid_l2_cache_hit_across_adaptive_quality_shifts() {
     );
     assert_matches!(
         tiles2[0].payload,
-        TilePayload::Leaf(LeafPayload::Jpeg { quality: 70, .. })
+        TilePayload::Leaf(LeafPayload::Jpeg { quality, .. }) if quality == q70
     );
 
     // Frame 3 returns to `frame_a` while still in Q70 mode: must hit the L2

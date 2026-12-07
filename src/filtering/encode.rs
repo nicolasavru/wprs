@@ -78,6 +78,7 @@ use crate::serialization::framing::CompressedTiles;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::EncodedBytes;
+use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::RawBufferHeader;
@@ -777,7 +778,7 @@ pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
     aos_is_owned_shadow: bool,
     stride_px: usize,
     rect: TileRect,
-    quality: u8,
+    quality: JpegQuality,
     subsamp: JpegSubsamp,
     optimize_coding: bool,
     state: &mut CompressorWorkerState,
@@ -898,7 +899,7 @@ pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
     aos_is_owned_shadow: bool,
     stride_px: usize,
     rect: TileRect,
-    quality: u8,
+    quality: JpegQuality,
     subsamp: JpegSubsamp,
     optimize_coding: bool,
     meta: &TileEncodeMeta,
@@ -1213,8 +1214,6 @@ pub(crate) fn filter_and_compress_full_streaming_with_tier(
     let total_pixels = metadata
         .validate()
         .expect("server passed invalid BufferMetadata");
-    mode.validate()
-        .expect("server passed invalid CompressionMode");
     let byte_len = total_pixels * 4;
     assert!(data.len() >= byte_len);
 

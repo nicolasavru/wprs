@@ -739,22 +739,22 @@ const EXPECTED_Q90_C: [c_uint; 64] = [
 
 #[test]
 fn test_jpegli_yc135_tables_monotonic_bounds_and_q90_values() {
-    let (y90, c90) = compute_jpegli_yc135_tables(90);
+    let (y90, c90) = compute_jpegli_yc135_tables(JpegQuality::DEFAULT);
     assert_eq!(y90, EXPECTED_Q90_Y);
     assert_eq!(c90, EXPECTED_Q90_C);
 
-    let (y100, c100) = compute_jpegli_yc135_tables(100);
+    let (y100, c100) = compute_jpegli_yc135_tables(JpegQuality::MAX);
     assert_eq!(y100, [1 as c_uint; 64]);
     assert_eq!(c100, [1 as c_uint; 64]);
 
-    let mut prev = compute_jpegli_yc135_tables(MIN_JPEG_QUALITY);
+    let mut prev = compute_jpegli_yc135_tables(JpegQuality::MIN);
     for (&yv, &cv) in prev.0.iter().zip(prev.1.iter()) {
         assert!((1..=255).contains(&yv));
         assert!((1..=255).contains(&cv));
         assert!(cv >= yv);
     }
-    for q in (MIN_JPEG_QUALITY + 1)..=MAX_JPEG_QUALITY {
-        let cur = compute_jpegli_yc135_tables(q);
+    for q in (JpegQuality::MIN.get() + 1)..=JpegQuality::MAX.get() {
+        let cur = compute_jpegli_yc135_tables(JpegQuality::new(q).unwrap());
         for k in 0..64 {
             assert!((1..=255).contains(&cur.0[k]), "q={q} k={k}");
             assert!((1..=255).contains(&cur.1[k]), "q={q} k={k}");
@@ -807,7 +807,7 @@ fn test_jpeg_abbreviated_headers_and_sof0_markers() {
                     w,
                     w * 4,
                     h,
-                    90,
+                    JpegQuality::DEFAULT,
                     subsamp,
                     optimize_coding,
                 )
@@ -936,7 +936,8 @@ fn test_jpeg_roundtrip_qualities_subsamp_odd_dims_and_strided() {
         ] {
             let mut prev_q90_jpeg = Vec::new();
             let mut prev_q70_jpeg = Vec::new();
-            for quality in [1u8, 50, 70, 85, 90, 95, 100] {
+            for raw_q in [1u8, 50, 70, 85, 90, 95, 100] {
+                let quality = JpegQuality::new(raw_q).unwrap();
                 // SAFETY: `src` owns `h * stride_px * 4` initialized bytes.
                 let jpeg = unsafe {
                     comp_state.compress_jpeg_strided_raw(
@@ -950,9 +951,9 @@ fn test_jpeg_roundtrip_qualities_subsamp_odd_dims_and_strided() {
                     )
                 }
                 .unwrap();
-                if quality == 70 {
+                if raw_q == 70 {
                     prev_q70_jpeg = jpeg.clone();
-                } else if quality == 90 {
+                } else if raw_q == 90 {
                     prev_q90_jpeg = jpeg.clone();
                 }
 
@@ -988,14 +989,14 @@ fn test_jpeg_roundtrip_qualities_subsamp_odd_dims_and_strided() {
                         "decode overwrote row padding"
                     );
                 }
-                if w >= 64 && subsamp == JpegSubsamp::Sub444 && quality >= 90 {
+                if w >= 64 && subsamp == JpegSubsamp::Sub444 && raw_q >= 90 {
                     let mse = sse as f64 / ((w * h * 3) as f64);
                     let psnr = if mse == 0.0 {
                         99.0
                     } else {
                         10.0 * ((255.0 * 255.0) / mse).log10()
                     };
-                    let min_psnr = if quality == 100 { 48.0 } else { 40.0 };
+                    let min_psnr = if raw_q == 100 { 48.0 } else { 40.0 };
                     assert!(
                         psnr >= min_psnr,
                         "{w}x{h} Q{quality} {subsamp:?}: PSNR {psnr:.2} < {min_psnr}"
@@ -1010,11 +1011,11 @@ fn test_jpeg_roundtrip_qualities_subsamp_odd_dims_and_strided() {
             }
             if w >= 64 {
                 decomp_state
-                    .decompress_jpeg_to_scratch(&prev_q70_jpeg, 70, w, h)
+                    .decompress_jpeg_to_scratch(&prev_q70_jpeg, JpegQuality::new(70).unwrap(), w, h)
                     .unwrap();
                 let decoded_q70 = decomp_state.jpeg_pixels[..w * h * 4].to_vec();
                 decomp_state
-                    .decompress_jpeg_to_scratch(&prev_q70_jpeg, 90, w, h)
+                    .decompress_jpeg_to_scratch(&prev_q70_jpeg, JpegQuality::DEFAULT, w, h)
                     .unwrap();
                 assert_ne!(
                     &decomp_state.jpeg_pixels[..w * h * 4],
@@ -1058,7 +1059,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
                 w,
                 w * 4,
                 h,
-                90,
+                JpegQuality::DEFAULT,
                 JpegSubsamp::Sub444,
                 false,
                 &mut tiny,
@@ -1071,27 +1072,9 @@ fn test_jpeg_error_recovery_and_invalid_args() {
         );
     }
 
-    // Invalid quality and geometry must fail cleanly without corrupting state.
+    // Invalid geometry must fail cleanly without corrupting state.
     let needed = turbojpeg::compressed_buf_len(w, h, turbojpeg::Subsamp::None).unwrap();
     let mut ok_buf = vec![0u8; needed];
-    for bad_q in [0u8, 101, 255] {
-        // SAFETY: `src` has `w * h * 4` initialized bytes.
-        assert!(
-            unsafe {
-                comp.compress_bgrx_into(
-                    src.as_ptr(),
-                    w,
-                    w * 4,
-                    h,
-                    bad_q,
-                    JpegSubsamp::Sub444,
-                    false,
-                    &mut ok_buf,
-                )
-            }
-            .is_err()
-        );
-    }
     // SAFETY: Geometry check rejects before reading `src`.
     assert!(
         unsafe {
@@ -1100,7 +1083,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
                 w,
                 w * 4 - 1,
                 h,
-                90,
+                JpegQuality::DEFAULT,
                 JpegSubsamp::Sub444,
                 false,
                 &mut ok_buf,
@@ -1118,7 +1101,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
             w,
             w * 4,
             h,
-            90,
+            JpegQuality::DEFAULT,
             JpegSubsamp::Sub444,
             false,
             &mut ok_buf,
@@ -1133,7 +1116,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
             w,
             w * 4,
             h,
-            90,
+            JpegQuality::DEFAULT,
             JpegSubsamp::Sub444,
             false,
             &mut ref_buf,
@@ -1143,7 +1126,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
     assert_eq!(&ok_buf[..written], &ref_buf[..ref_written]);
 
     decomp_state
-        .decompress_jpeg_to_scratch(&ok_buf[..written], 90, w, h)
+        .decompress_jpeg_to_scratch(&ok_buf[..written], JpegQuality::DEFAULT, w, h)
         .unwrap();
     let expected_pixels = decomp_state.jpeg_pixels[..w * h * 4].to_vec();
     assert!(
@@ -1155,22 +1138,15 @@ fn test_jpeg_error_recovery_and_invalid_args() {
     );
 
     // Decompressor error handling & recovery on the SAME worker handle:
-    // 1. Invalid quality / empty / invalid geometry / wrong dimensions.
-    for bad_q in [0u8, 101, 255] {
-        assert!(
-            decomp_state
-                .decompress_jpeg_to_scratch(&ok_buf[..written], bad_q, w, h)
-                .is_err()
-        );
-    }
+    // 1. Empty / invalid geometry / wrong dimensions.
     assert!(
         decomp_state
-            .decompress_jpeg_to_scratch(&[], 90, w, h)
+            .decompress_jpeg_to_scratch(&[], JpegQuality::DEFAULT, w, h)
             .is_err()
     );
     assert!(
         decomp_state
-            .decompress_jpeg_to_scratch(&[0x00, 0x01, 0x02, 0x03], 90, w, h)
+            .decompress_jpeg_to_scratch(&[0x00, 0x01, 0x02, 0x03], JpegQuality::DEFAULT, w, h)
             .is_err()
     );
     for (bad_w, bad_h) in [
@@ -1183,7 +1159,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
     ] {
         assert!(
             decomp_state
-                .decompress_jpeg_to_scratch(&ok_buf[..written], 90, bad_w, bad_h)
+                .decompress_jpeg_to_scratch(&ok_buf[..written], JpegQuality::DEFAULT, bad_w, bad_h)
                 .is_err(),
             "expected error for wrong dimensions {bad_w}x{bad_h}"
         );
@@ -1194,7 +1170,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
         unsafe {
             decomp_state.decompress_jpeg_into_raw(
                 &ok_buf[..written],
-                90,
+                JpegQuality::DEFAULT,
                 w,
                 h,
                 small_pitch_dst.as_mut_ptr(),
@@ -1209,7 +1185,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
     for trunc in [1usize, 2, 10, written / 2, written - 2, written - 1] {
         assert!(
             decomp_state
-                .decompress_jpeg_to_scratch(&ok_buf[..trunc], 90, w, h)
+                .decompress_jpeg_to_scratch(&ok_buf[..trunc], JpegQuality::DEFAULT, w, h)
                 .is_err(),
             "expected error for truncated stream len={trunc} (full={written})"
         );
@@ -1222,7 +1198,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
     corrupt_scan[mid + 1] = 0xD0; // unexpected RST0 marker
     assert!(
         decomp_state
-            .decompress_jpeg_to_scratch(&corrupt_scan, 90, w, h)
+            .decompress_jpeg_to_scratch(&corrupt_scan, JpegQuality::DEFAULT, w, h)
             .is_err(),
         "corrupt scan marker must fail loudly"
     );
@@ -1298,14 +1274,14 @@ fn test_jpeg_error_recovery_and_invalid_args() {
     let progressive_jpeg = make_tj_jpeg(true, false);
     assert!(
         decomp_state
-            .decompress_jpeg_to_scratch(&progressive_jpeg, 90, w, h)
+            .decompress_jpeg_to_scratch(&progressive_jpeg, JpegQuality::DEFAULT, w, h)
             .is_err(),
         "progressive JPEG must be rejected"
     );
     let grayscale_jpeg = make_tj_jpeg(false, true);
     assert!(
         decomp_state
-            .decompress_jpeg_to_scratch(&grayscale_jpeg, 90, w, h)
+            .decompress_jpeg_to_scratch(&grayscale_jpeg, JpegQuality::DEFAULT, w, h)
             .is_err(),
         "1-component grayscale JPEG must be rejected"
     );
@@ -1313,7 +1289,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
     // 5. After all errors, the reused decompressor handle must decode the valid
     //    abbreviated tile bit-for-bit identically to a fresh handle.
     decomp_state
-        .decompress_jpeg_to_scratch(&ok_buf[..written], 90, w, h)
+        .decompress_jpeg_to_scratch(&ok_buf[..written], JpegQuality::DEFAULT, w, h)
         .unwrap();
     assert_eq!(
         &decomp_state.jpeg_pixels[..w * h * 4],
@@ -1322,7 +1298,7 @@ fn test_jpeg_error_recovery_and_invalid_args() {
 
     let mut fresh_decomp = DecompressorWorkerState::new(1).unwrap();
     fresh_decomp
-        .decompress_jpeg_to_scratch(&ok_buf[..written], 90, w, h)
+        .decompress_jpeg_to_scratch(&ok_buf[..written], JpegQuality::DEFAULT, w, h)
         .unwrap();
     assert_eq!(
         &fresh_decomp.jpeg_pixels[..w * h * 4],
@@ -1348,11 +1324,12 @@ fn test_jpeg_optimize_coding_smaller_and_bit_exact_pixels() {
                 src[off + 3] = 0xFF;
             }
         }
-        for (quality, subsamp) in [
+        for (raw_q, subsamp) in [
             (90u8, JpegSubsamp::Sub444),
             (85, JpegSubsamp::Sub420),
             (70, JpegSubsamp::Sub420),
         ] {
+            let quality = JpegQuality::new(raw_q).unwrap();
             let cap = turbojpeg::compressed_buf_len(w, h, subsamp.into()).unwrap();
             let mut std_buf = vec![0u8; cap];
             let mut opt_buf = vec![0u8; cap];
@@ -1456,7 +1433,7 @@ fn test_jpeg_optimize_coding_smaller_and_bit_exact_pixels() {
     let cap = turbojpeg::compressed_buf_len(w, h, turbojpeg::Subsamp::None).unwrap();
     let mut reuse_buf = vec![0u8; cap];
     let mut fresh_buf = vec![0u8; cap];
-    for &(q, subsamp, opt) in &[
+    for &(raw_q, subsamp, opt) in &[
         (90u8, JpegSubsamp::Sub444, true),
         (70, JpegSubsamp::Sub420, false),
         (85, JpegSubsamp::Sub420, true),
@@ -1464,6 +1441,7 @@ fn test_jpeg_optimize_coding_smaller_and_bit_exact_pixels() {
         (70, JpegSubsamp::Sub420, true),
         (90, JpegSubsamp::Sub444, false),
     ] {
+        let q = JpegQuality::new(raw_q).unwrap();
         // SAFETY: `src` owns `w * h * 4` initialized bytes.
         let reuse_len = unsafe {
             comp.compress_bgrx_into(src.as_ptr(), w, w * 4, h, q, subsamp, opt, &mut reuse_buf)

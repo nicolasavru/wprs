@@ -713,7 +713,7 @@ impl Dispatch<ZwpTextInputV3, HostTextInputProxyData> for WprsClientState {
                     .object_bimap
                     .get_by_right(&surface_oid)
                     .copied()
-                    .map(|(client, surface)| (ClientSurface { client, surface }, surface_oid));
+                    .map(|cs| (cs, surface_oid));
                 let suppressed = state.transport_closed
                     || state.is_session_locked()
                     || remote_surface

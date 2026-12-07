@@ -74,6 +74,7 @@ use crate::serialization::framing::CacheHitRegion;
 use crate::serialization::framing::CachePut;
 use crate::serialization::framing::CompressionMode;
 use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_BYTES;
+use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::JpegSubsamp;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::MAX_TILE_CACHE_L1_BYTES;
@@ -463,7 +464,10 @@ pub(crate) enum TileQuality {
     /// Bit-exact decoded pixels (`Solid`, `Palette`, or `AosZstd`).
     Lossless,
     /// Lossy TurboJPEG decoded pixels at `(quality, subsamp)`.
-    Lossy { quality: u8, subsamp: JpegSubsamp },
+    Lossy {
+        quality: JpegQuality,
+        subsamp: JpegSubsamp,
+    },
 }
 
 impl TileQuality {
@@ -476,11 +480,16 @@ impl TileQuality {
     }
 
     #[inline(always)]
-    pub(crate) const fn satisfies_lossy(self, min_quality: u8, min_subsamp: JpegSubsamp) -> bool {
+    pub(crate) const fn satisfies_lossy(
+        self,
+        min_quality: JpegQuality,
+        min_subsamp: JpegSubsamp,
+    ) -> bool {
         match self {
             Self::Lossless => true,
             Self::Lossy { quality, subsamp } => {
-                quality >= min_quality && subsamp_rank(subsamp) >= subsamp_rank(min_subsamp)
+                quality.get() >= min_quality.get()
+                    && subsamp_rank(subsamp) >= subsamp_rank(min_subsamp)
             },
         }
     }
@@ -511,6 +520,15 @@ struct GhostKey {
     w: u32,
     h: u32,
     has_alpha: bool,
+}
+
+/// Content key for intra-frame miss deduplication inside `plan_frame_with_admission`
+/// (`has_alpha` and `mode` are fixed per frame).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+struct IntraFrameKey {
+    hash: TileHash,
+    w: u32,
+    h: u32,
 }
 
 const FLAG_OCCUPIED: u8 = 1 << 0;
@@ -655,9 +673,10 @@ fn hash_ghost_key(seed: u64, key: &GhostKey) -> u64 {
 }
 
 #[inline(always)]
-fn hash_frame_dedup_key(seed: u64, hash: TileHash, w: u32, h: u32) -> u64 {
-    let meta = u64::from(w.wrapping_sub(1) as u16) | (u64::from(h.wrapping_sub(1) as u16) << 16);
-    hash_tile_meta(seed, hash, meta)
+fn hash_frame_dedup_key(seed: u64, key: &IntraFrameKey) -> u64 {
+    let meta =
+        u64::from(key.w.wrapping_sub(1) as u16) | (u64::from(key.h.wrapping_sub(1) as u16) << 16);
+    hash_tile_meta(seed, key.hash, meta)
 }
 
 /// Compact 32-byte L2 slot descriptor owned by [`ServerTileCache`].
@@ -673,7 +692,7 @@ struct ServerSlot {
     sub_base: u32,
     w_minus_1: u16,
     h_minus_1: u16,
-    lossy_quality: u8,
+    lossy_quality: Option<JpegQuality>,
     freq: u8,
     meta_flags: u8,
     lossless_mask: u8,
@@ -688,7 +707,7 @@ impl ServerSlot {
         sub_base: NONE_SLOT,
         w_minus_1: 0,
         h_minus_1: 0,
-        lossy_quality: 0,
+        lossy_quality: None,
         freq: 0,
         meta_flags: 0,
         lossless_mask: 0,
@@ -709,10 +728,12 @@ impl ServerSlot {
         debug_assert!(w >= 1 && w <= TILE_PIXELS as u32 && h >= 1 && h <= TILE_PIXELS as u32);
         debug_assert!(sub_mask <= 0b1111);
         let (lossy_quality, subsamp_bits, lossless_mask) = match initial_quality {
-            TileQuality::Lossless => (0u8, 0u8, PROMOTE_ALL),
-            TileQuality::Lossy { quality, subsamp } => {
-                (quality, encode_subsamp(subsamp), promo_mask & PROMOTE_ALL)
-            },
+            TileQuality::Lossless => (None, 0u8, PROMOTE_ALL),
+            TileQuality::Lossy { quality, subsamp } => (
+                Some(quality),
+                encode_subsamp(subsamp),
+                promo_mask & PROMOTE_ALL,
+            ),
         };
         let meta_flags = FLAG_OCCUPIED
             | (u8::from(has_alpha) << 1)
@@ -762,7 +783,9 @@ impl ServerSlot {
             TileQuality::Lossless
         } else {
             TileQuality::Lossy {
-                quality: self.lossy_quality,
+                quality: self
+                    .lossy_quality
+                    .expect("lossy ServerSlot missing lossy_quality"),
                 subsamp: decode_subsamp((self.meta_flags & SUBSAMP_MASK) >> SUBSAMP_SHIFT),
             }
         }
@@ -826,9 +849,9 @@ fn packed_lossy_match(
     w: u32,
     h: u32,
     has_alpha: bool,
-    min_quality: u8,
+    min_quality: JpegQuality,
     min_subsamp: JpegSubsamp,
-) -> Option<(CacheHitRef, u8, u8)> {
+) -> Option<(CacheHitRef, JpegQuality, u8)> {
     let hit = unpack_hit_ref(packed);
     let slot = &slots[hit.slot_id as usize];
     assert!(
@@ -1271,9 +1294,13 @@ fn build_sub_quad_block(rect: TileRect, sub_quads: Option<ColdSubQuads>) -> ([Ti
 }
 
 #[inline(always)]
-fn planned_put_entry_key(pp: &PlannedPut, q_slot: usize) -> (TileHash, u32, u32) {
+fn planned_put_entry_key(pp: &PlannedPut, q_slot: usize) -> IntraFrameKey {
     if q_slot == 0 {
-        (pp.hash, pp.rect.w, pp.rect.h)
+        IntraFrameKey {
+            hash: pp.hash,
+            w: pp.rect.w,
+            h: pp.rect.h,
+        }
     } else {
         let q = q_slot - 1;
         let sq = pp
@@ -1282,7 +1309,11 @@ fn planned_put_entry_key(pp: &PlannedPut, q_slot: usize) -> (TileHash, u32, u32)
             .expect("sub-quad frame_dedup entry has sub_quads");
         let region = quad_index_to_region(pp.rect.w, q);
         let (qw, qh) = region_dims(pp.rect.w, pp.rect.h, region);
-        (sq.hashes[q], qw, qh)
+        IntraFrameKey {
+            hash: sq.hashes[q],
+            w: qw,
+            h: qh,
+        }
     }
 }
 
@@ -1914,14 +1945,14 @@ impl ServerTileCache {
         w: u32,
         h: u32,
         has_alpha: bool,
-        min_quality: u8,
+        min_quality: JpegQuality,
         min_subsamp: JpegSubsamp,
     ) -> Option<CacheHitRef> {
         if self.index.is_empty() {
             return None;
         }
         let h_val = hash_content_class(self.hash_seed, hash, w, h, has_alpha, true);
-        let mut best: Option<(CacheHitRef, u8, u8)> = None;
+        let mut best: Option<(CacheHitRef, JpegQuality, u8)> = None;
         let _ = self.index.find(h_val, |&p| {
             if let Some((hit, quality, rank)) = packed_lossy_match(
                 &self.slots,
@@ -2066,12 +2097,16 @@ impl ServerTileCache {
             return;
         }
         let seed = self.hash_seed;
-        let fh = hash_frame_dedup_key(seed, hash, rect.w, rect.h);
+        let key = IntraFrameKey {
+            hash,
+            w: rect.w,
+            h: rect.h,
+        };
+        let fh = hash_frame_dedup_key(seed, &key);
         if !self.frame_dedup.is_empty()
             && let Some(&packed) = self.frame_dedup.find(fh, |&p| {
-                let (ehash, ew, eh) =
-                    planned_put_entry_key(&plan.planned_puts[(p >> 3) as usize], (p & 7) as usize);
-                ehash == hash && ew == rect.w && eh == rect.h
+                planned_put_entry_key(&plan.planned_puts[(p >> 3) as usize], (p & 7) as usize)
+                    == key
             })
         {
             let put_idx = (packed >> 3) as usize;
@@ -2125,23 +2160,26 @@ impl ServerTileCache {
                     }
                     let region = quad_index_to_region(rect.w, q);
                     let (qw, qh) = region_dims(rect.w, rect.h, region);
-                    let qhash = sq.hashes[q];
-                    let qfh = hash_frame_dedup_key(seed, qhash, qw, qh);
+                    let qkey = IntraFrameKey {
+                        hash: sq.hashes[q],
+                        w: qw,
+                        h: qh,
+                    };
+                    let qfh = hash_frame_dedup_key(seed, &qkey);
                     if let TableEntry::Vacant(vac) = self.frame_dedup.entry(
                         qfh,
                         |&p| {
-                            let (ehash, ew, eh) = planned_put_entry_key(
+                            planned_put_entry_key(
                                 &planned_puts[(p >> 3) as usize],
                                 (p & 7) as usize,
-                            );
-                            ehash == qhash && ew == qw && eh == qh
+                            ) == qkey
                         },
                         |&p| {
-                            let (ehash, ew, eh) = planned_put_entry_key(
+                            let entry_key = planned_put_entry_key(
                                 &planned_puts[(p >> 3) as usize],
                                 (p & 7) as usize,
                             );
-                            hash_frame_dedup_key(seed, ehash, ew, eh)
+                            hash_frame_dedup_key(seed, &entry_key)
                         },
                     ) {
                         vac.insert((put_idx << 3) | ((q + 1) as u32));
@@ -2151,9 +2189,9 @@ impl ServerTileCache {
             // Primary key was confirmed absent above, and every sub-quadrant
             // has strictly smaller dimensions than a splittable parent.
             self.frame_dedup.insert_unique(fh, put_idx << 3, |&p| {
-                let (ehash, ew, eh) =
+                let entry_key =
                     planned_put_entry_key(&planned_puts[(p >> 3) as usize], (p & 7) as usize);
-                hash_frame_dedup_key(seed, ehash, ew, eh)
+                hash_frame_dedup_key(seed, &entry_key)
             });
 
             plan.tile_rects.push(rect);

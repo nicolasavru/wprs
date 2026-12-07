@@ -84,20 +84,19 @@ fn test_toplevel_tag_v1_pre_commit_live_dedup_clear_destroy_and_reconnect_wire()
     let sid_b = h.server_surface_id(&surface_b);
 
     let init_reqs = h.drain_requests();
-    let client_id = init_reqs
+    let cs_a = init_reqs
         .iter()
         .find_map(|req| match req {
             Request::Surface(SurfaceRequest {
-                client,
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-            }) if *surface == sid_a => {
+            }) if surface.surface == sid_a => {
                 let Some(Role::XdgToplevel(tl)) = &st.role else {
                     panic!("Expected XdgToplevel role on surface_a, got {:?}", st.role);
                 };
                 assert_eq!(tl.tag.as_deref(), Some("settings"));
                 assert_eq!(tl.description.as_deref(), Some("Application Settings"));
-                Some(*client)
+                Some(*surface)
             },
             _ => None,
         })
@@ -108,8 +107,7 @@ fn test_toplevel_tag_v1_pre_commit_live_dedup_clear_destroy_and_reconnect_wire()
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == sid_b
+            }) if surface.surface == sid_b
                 && matches!(
                     &st.role,
                     Some(Role::XdgToplevel(tl)) if tl.tag.is_none() && tl.description.is_none()
@@ -139,18 +137,15 @@ fn test_toplevel_tag_v1_pre_commit_live_dedup_clear_destroy_and_reconnect_wire()
         h.drain_requests(),
         vec![
             Request::Toplevel(ToplevelRequest {
-                client: client_id,
-                surface: sid_a,
+                surface: cs_a,
                 payload: ToplevelRequestPayload::SetTag(Some("e-mail composer".to_string())),
             }),
             Request::Toplevel(ToplevelRequest {
-                client: client_id,
-                surface: sid_a,
+                surface: cs_a,
                 payload: ToplevelRequestPayload::SetDescription(Some("Compose E-Mail".to_string())),
             }),
             Request::Toplevel(ToplevelRequest {
-                client: client_id,
-                surface: sid_a,
+                surface: cs_a,
                 payload: ToplevelRequestPayload::SetTag(None),
             }),
         ]
@@ -173,8 +168,7 @@ fn test_toplevel_tag_v1_pre_commit_live_dedup_clear_destroy_and_reconnect_wire()
     assert_eq!(
         h.drain_requests(),
         vec![Request::Toplevel(ToplevelRequest {
-            client: client_id,
-            surface: sid_a,
+            surface: cs_a,
             payload: ToplevelRequestPayload::SetTag(Some("locked-tag".to_string())),
         })]
     );
@@ -213,8 +207,7 @@ fn test_toplevel_tag_v1_pre_commit_live_dedup_clear_destroy_and_reconnect_wire()
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == sid_a
+            }) if surface.surface == sid_a
                 && matches!(
                     &st.role,
                     Some(Role::XdgToplevel(tl))
@@ -229,8 +222,7 @@ fn test_toplevel_tag_v1_pre_commit_live_dedup_clear_destroy_and_reconnect_wire()
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == sid_b
+            }) if surface.surface == sid_b
                 && matches!(
                     &st.role,
                     Some(Role::XdgToplevel(tl))
@@ -275,8 +267,7 @@ fn test_toplevel_tag_v1_pre_commit_live_dedup_clear_destroy_and_reconnect_wire()
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == sid_b
+            }) if surface.surface == sid_b
                 && matches!(
                     &st.role,
                     Some(Role::XdgToplevel(tl)) if tl.tag.is_none() && tl.description.is_none()

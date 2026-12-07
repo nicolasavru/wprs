@@ -211,8 +211,10 @@ fn test_wprsc_async_decode_calloop_responsiveness_during_slow_wan_frame() {
         let mut st = make_client_surface_state(client_id, surface, None);
         st.buffer = Some(BufferAssignment::New(meta));
         RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface,
+            surface: ClientSurface {
+                client: client_id,
+                surface,
+            },
             payload: SurfaceRequestPayload::Commit(st),
         }))
     };
@@ -785,8 +787,10 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
     commit1.buffer = Some(BufferAssignment::New(meta));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: parent_id,
+            surface: ClientSurface {
+                client: client_id,
+                surface: parent_id,
+            },
             payload: SurfaceRequestPayload::Commit(commit1),
         })));
     h.client
@@ -808,8 +812,10 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
     commit2.buffer = Some(BufferAssignment::New(meta));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: parent_id,
+            surface: ClientSurface {
+                client: client_id,
+                surface: parent_id,
+            },
             payload: SurfaceRequestPayload::Commit(commit2),
         })));
 
@@ -848,8 +854,10 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
     init_parent.z_ordered_children = vec![sp(parent_id, 0, 0), sp(child_id, 10, 20)];
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: parent_id,
+            surface: ClientSurface {
+                client: client_id,
+                surface: parent_id,
+            },
             payload: SurfaceRequestPayload::Commit(init_parent),
         })));
     h.sync();
@@ -895,8 +903,10 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
     child_commit.buffer = Some(BufferAssignment::New(meta));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: child_id,
+            surface: ClientSurface {
+                client: client_id,
+                surface: child_id,
+            },
             payload: SurfaceRequestPayload::Commit(child_commit),
         })));
     h.client
@@ -919,8 +929,10 @@ fn test_wprsc_async_decode_strict_ordering_subsurfaces_and_tile_cache_lockstep()
     parent_commit.buffer = Some(BufferAssignment::New(meta));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: parent_id,
+            surface: ClientSurface {
+                client: client_id,
+                surface: parent_id,
+            },
             payload: SurfaceRequestPayload::Commit(parent_commit),
         })));
 
@@ -1170,8 +1182,10 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
     missing_commit.buffer = Some(BufferAssignment::New(meta));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid_missing,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_missing,
+            },
             payload: SurfaceRequestPayload::Commit(missing_commit),
         })));
     h.client
@@ -1193,8 +1207,10 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
     ok_commit.buffer = Some(BufferAssignment::New(meta));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid_ok,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_ok,
+            },
             payload: SurfaceRequestPayload::Commit(ok_commit),
         })));
 
@@ -1313,8 +1329,10 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
         }));
     h.client
         .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
-            client: client_id,
-            surface: sid_ok,
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid_ok,
+            },
             payload: SurfaceRequestPayload::Destroyed,
         })));
     assert!(
@@ -1349,7 +1367,10 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
     assert!(
         h.client
             .object_bimap
-            .get_by_left(&(client_id, sid_ok))
+            .get_by_left(&ClientSurface {
+                client: client_id,
+                surface: sid_ok,
+            })
             .is_none()
     );
 
@@ -1391,7 +1412,7 @@ fn test_wprsc_async_decode_cursor_seq_error_resync_capabilities_and_teardown() {
         h.client
             .object_bimap
             .left_values()
-            .all(|(cid, _)| *cid != client_id)
+            .all(|cs| cs.client != client_id)
     );
 }
 

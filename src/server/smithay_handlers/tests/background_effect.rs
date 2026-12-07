@@ -35,8 +35,7 @@ fn last_committed_blur_region(reqs: &[Request], target: WlSurfaceId) -> Option<O
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(state),
-            ..
-        }) if *surface == target => Some(state.blur_region.clone()),
+        }) if surface.surface == target => Some(state.blur_region.clone()),
         _ => None,
     })
 }

@@ -284,7 +284,7 @@ use xdg_toplevel_drag::HostDndDragSlot;
 use xdg_toplevel_drag::HostXdgToplevelDrag;
 use xdg_toplevel_drag::HostXdgToplevelDragManager;
 
-type ObjectBimap = BiMap<(ClientId, WlSurfaceId), SctkObjectId>;
+type ObjectBimap = BiMap<ClientSurface, SctkObjectId>;
 
 pub struct ClientOptions {
     pub title_prefix: String,
@@ -926,7 +926,7 @@ impl HostPointer {
             .and_then(PointerData::latest_enter_serial)
     }
 
-    pub(crate) fn entered_surface(&self) -> Option<(ClientId, WlSurfaceId)> {
+    pub(crate) fn entered_surface(&self) -> Option<ClientSurface> {
         self.relative_motion_state.entered_surface()
     }
 
@@ -953,7 +953,7 @@ impl HostPointer {
 
     pub(crate) fn on_pointer_frame(
         &mut self,
-        focus_update: Option<Option<(ClientId, WlSurfaceId)>>,
+        focus_update: Option<Option<ClientSurface>>,
         suppressed: bool,
     ) -> Vec<PointerRelativeMotionEvent> {
         let latest_enter = self.latest_enter_serial();
@@ -980,7 +980,10 @@ impl HostPointer {
         surface_id: WlSurfaceId,
     ) {
         self.relative_motion_state
-            .set_entered_surface((client_id, surface_id));
+            .set_entered_surface(ClientSurface {
+                client: client_id,
+                surface: surface_id,
+            });
     }
 
     pub(crate) fn clear_relative_pointer_focus_for_surface(
@@ -1174,7 +1177,6 @@ impl InputState {
         surface: ClientSurface,
         serial: u32,
     ) -> Option<&WlPointer> {
-        let target = (surface.client, surface.surface);
         let live_pointers = || {
             self.seat_objects
                 .iter()
@@ -1182,11 +1184,11 @@ impl InputState {
                 .filter(|hp| hp.pointer().is_alive())
         };
         live_pointers()
-            .find(|hp| hp.entered_surface() == Some(target))
+            .find(|hp| hp.entered_surface() == Some(surface))
             .or_else(|| {
                 live_pointers().find(|hp| {
                     hp.entered_surface()
-                        .is_some_and(|(cid, _)| cid == surface.client)
+                        .is_some_and(|cs| cs.client == surface.client)
                 })
             })
             .or_else(|| live_pointers().find(|hp| hp.latest_enter_serial() == Some(serial)))
@@ -1650,7 +1652,10 @@ fn teardown_non_preserved_surfaces_ordered(
         popups.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
         for (_, popup_id) in popups {
             subsurface::destroy_surface(popup_id, &mut client.surfaces);
-            object_bimap.remove_by_left(&(client_id, popup_id));
+            object_bimap.remove_by_left(&ClientSurface {
+                client: client_id,
+                surface: popup_id,
+            });
         }
 
         // Destroy remaining non-preserved surfaces (cursors, unconfigured
@@ -1669,7 +1674,10 @@ fn teardown_non_preserved_surfaces_ordered(
         remaining.sort_unstable_by_key(|id| id.0);
         for surface_id in remaining {
             subsurface::destroy_surface(surface_id, &mut client.surfaces);
-            object_bimap.remove_by_left(&(client_id, surface_id));
+            object_bimap.remove_by_left(&ClientSurface {
+                client: client_id,
+                surface: surface_id,
+            });
         }
     }
 
@@ -1808,7 +1816,6 @@ impl WprsClientState {
         lh: LoopHandle<'static, Self>,
         options: ClientOptions,
     ) -> Result<Self> {
-        options.compression_mode.validate().location(loc!())?;
         options.tile_cache_l2.validate().location(loc!())?;
         let host_registry_teardown = HostRegistryTeardown::new(globals, conn.clone());
         let globals =
@@ -3037,9 +3044,8 @@ impl WprsClientState {
         let object_bimap = &self.object_bimap;
         for seat_obj in &mut self.input.seat_objects {
             if let Some(host_ti) = seat_obj.text_input.as_mut()
-                && let Some(enter) = host_ti.on_session_unlocked(|surface| {
-                    object_bimap.contains_left(&(surface.client, surface.surface))
-                })
+                && let Some(enter) =
+                    host_ti.on_session_unlocked(|surface| object_bimap.contains_left(&surface))
             {
                 enters.push(enter);
             }
@@ -3911,7 +3917,7 @@ impl WprsClientState {
     pub(crate) fn release_active_app_session_holder(
         &mut self,
         app_key: &str,
-        skip_target: Option<(ClientId, WlSurfaceId)>,
+        skip_target: Option<ClientSurface>,
     ) {
         if !is_app_session_key(app_key)
             || !self
@@ -3923,7 +3929,12 @@ impl WprsClientState {
         }
         for (&cid, client) in &mut self.remote_display.clients {
             for (&sid, surface) in &mut client.surfaces {
-                if skip_target == Some((cid, sid)) {
+                if skip_target
+                    == Some(ClientSurface {
+                        client: cid,
+                        surface: sid,
+                    })
+                {
                     continue;
                 }
                 if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
@@ -4014,7 +4025,13 @@ impl WprsClientState {
                 warn!(key = %binding.key, "Ignoring invalid toplevel session binding key.");
                 return;
             }
-            self.release_active_app_session_holder(&binding.key, Some((client_id, surface_id)));
+            self.release_active_app_session_holder(
+                &binding.key,
+                Some(ClientSurface {
+                    client: client_id,
+                    surface: surface_id,
+                }),
+            );
         }
         let Some(session) = self.host_session.as_mut() else {
             return;
@@ -5306,7 +5323,13 @@ impl RemoteSurface {
     ) -> Result<Self> {
         let local_surface = Surface::new(compositor_state, qh).location(loc!())?;
         let wl_surface = local_surface.wl_surface();
-        object_bimap.insert((client_id, id), wl_surface.id());
+        object_bimap.insert(
+            ClientSurface {
+                client: client_id,
+                surface: id,
+            },
+            wl_surface.id(),
+        );
         let fractional_scale_obj = wp_fractional_scale_manager.map(|manager| {
             manager.get_fractional_scale(
                 wl_surface,

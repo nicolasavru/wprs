@@ -86,8 +86,7 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == surface_id
+        }) if surface.surface == surface_id
             && matches!(
                 &st.role,
                 Some(Role::XdgToplevel(tl))
@@ -108,16 +107,14 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
         Request::Toplevel(ToplevelRequest {
             surface,
             payload: ToplevelRequestPayload::SetMaximized,
-            ..
-        }) if *surface == surface_id
+        }) if surface.surface == surface_id
     )));
     assert!(post_reqs.iter().any(|r| matches!(
         r,
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == surface_id
+        }) if surface.surface == surface_id
             && matches!(
                 &st.role,
                 Some(Role::XdgToplevel(tl))
@@ -162,8 +159,7 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == surface_id && st.buffer == Some(BufferAssignment::Removed)
+        }) if surface.surface == surface_id && st.buffer == Some(BufferAssignment::Removed)
     )));
 
     // Remap commit (bufferless, identical metadata) must still be sent.
@@ -176,8 +172,7 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == surface_id && st.buffer.is_none()
+            }) if surface.surface == surface_id && st.buffer.is_none()
         )),
         "expected bufferless remap Commit after attach(NULL), got {remap_reqs:?}"
     );
@@ -196,8 +191,7 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
         Request::Toplevel(ToplevelRequest {
             surface,
             payload: ToplevelRequestPayload::Destroyed,
-            ..
-        }) if *surface == surface_id
+        }) if surface.surface == surface_id
     )));
 
     let xdg_surf2 = xdg_wm_base.get_xdg_surface(&surface, &h.qh, ());
@@ -218,8 +212,7 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == surface_id
+            }) if surface.surface == surface_id
                 && matches!(&st.role, Some(Role::XdgToplevel(tl)) if tl.maximized == Some(false))
         )),
         "reused wl_surface initial bufferless commit was dropped: {show_reqs:?}"
@@ -241,12 +234,11 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(_),
-            ..
-        }) if *surface == surface_id
+        }) if surface.surface == surface_id
     )));
     assert!(!sync_reqs.iter().any(|r| matches!(
         r,
-        Request::Surface(SurfaceRequest { surface, .. }) if *surface == uncommitted_id
+        Request::Surface(SurfaceRequest { surface, .. }) if surface.surface == uncommitted_id
     )));
 
     uncommitted_tl.destroy();
@@ -256,7 +248,7 @@ fn test_pre_commit_toplevel_requests_and_reuse_commits_wire() {
     assert!(
         !destroy_uncommitted_reqs.iter().any(|r| matches!(
             r,
-            Request::Toplevel(ToplevelRequest { surface, .. }) if *surface == uncommitted_id
+            Request::Toplevel(ToplevelRequest { surface, .. }) if surface.surface == uncommitted_id
         )),
         "destroying uncommitted toplevel sent premature Destroyed: {destroy_uncommitted_reqs:?}"
     );
@@ -555,8 +547,7 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(state),
-                ..
-            }) if *surface == popup_sid => state.xdg_popup().ok().copied(),
+            }) if surface.surface == popup_sid => state.xdg_popup().ok().copied(),
             _ => None,
         })
         .expect("popup commit must be forwarded to wprsc");
@@ -613,8 +604,7 @@ fn test_connected_popup_defers_configure_and_forwards_reposition_and_done_wire()
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(state),
-                ..
-            }) if *surface == popup_sid => state.xdg_popup().ok().copied(),
+            }) if surface.surface == popup_sid => state.xdg_popup().ok().copied(),
             _ => None,
         })
         .expect("reposition must forward updated XdgPopupState");
@@ -797,8 +787,7 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(state),
-                ..
-            }) if *surface == popup1_sid => state.xdg_popup().ok().copied(),
+            }) if surface.surface == popup1_sid => state.xdg_popup().ok().copied(),
             _ => None,
         })
         .expect("popup1 commit must be forwarded");
@@ -822,8 +811,7 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(state),
-                ..
-            }) if *surface == popup2_sid => state.xdg_popup().ok().copied(),
+            }) if surface.surface == popup2_sid => state.xdg_popup().ok().copied(),
             _ => None,
         })
         .expect("popup2 commit must be forwarded");
@@ -846,8 +834,7 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(state),
-                ..
-            }) if *surface == popup3_sid => state.xdg_popup().ok().copied(),
+            }) if surface.surface == popup3_sid => state.xdg_popup().ok().copied(),
             _ => None,
         })
         .expect("popup3 commit must be forwarded");
@@ -864,8 +851,7 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
                 Request::Surface(SurfaceRequest {
                     surface,
                     payload: SurfaceRequestPayload::Commit(state),
-                    ..
-                }) if *surface == sid => state.xdg_popup().ok().copied(),
+                }) if surface.surface == sid => state.xdg_popup().ok().copied(),
                 _ => None,
             })
             .expect("existing popup must be synced on reconnect");
@@ -888,8 +874,7 @@ fn test_popup_grab_forwards_mapped_serial_and_skips_unmapped_or_stale_wire() {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(state),
-                ..
-            }) if *surface == popup4_sid => state.xdg_popup().ok().copied(),
+            }) if surface.surface == popup4_sid => state.xdg_popup().ok().copied(),
             _ => None,
         })
         .expect("popup4 commit must be forwarded");
@@ -975,8 +960,7 @@ fn test_toplevel_show_window_menu_forwards_mapped_serial_and_skips_unmapped_wire
                     serial: 777,
                     location,
                 },
-                ..
-            }) if *surface == sid && *location == (120, 45).into()
+            }) if surface.surface == sid && *location == (120, 45).into()
         )),
         "expected ShowWindowMenu with serial 777 and location (120, 45), got {reqs:?}"
     );
@@ -1052,8 +1036,7 @@ fn test_toplevel_move_and_resize_preserve_serial_map_wire() {
             Request::Toplevel(ToplevelRequest {
                 surface,
                 payload: ToplevelRequestPayload::Move(Move { serial: 5150 }),
-                ..
-            }) if *surface == sid
+            }) if surface.surface == sid
         )),
         "expected Move with serial 5150, got {reqs:?}"
     );
@@ -1081,8 +1064,7 @@ fn test_toplevel_move_and_resize_preserve_serial_map_wire() {
                     serial: 5150,
                     edge: got_edge,
                 }),
-                ..
-            }) if *surface == sid && *got_edge == edge as u32
+            }) if surface.surface == sid && *got_edge == edge as u32
         )),
         "expected Resize with serial 5150 and edge BottomRight, got {reqs:?}"
     );
@@ -1105,8 +1087,7 @@ fn test_toplevel_move_and_resize_preserve_serial_map_wire() {
             Request::Toplevel(ToplevelRequest {
                 surface,
                 payload: ToplevelRequestPayload::Move(Move { serial: 5150 }),
-                ..
-            }) if *surface == sid
+            }) if surface.surface == sid
         )),
         "expected second Move with serial 5150, got {reqs:?}"
     );
@@ -1202,8 +1183,7 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == sid
+        }) if surface.surface == sid
             && matches!(
                 &st.role,
                 Some(Role::XdgToplevel(tl)) if tl.fullscreen == Some(FullscreenState::Set(Some(20)))
@@ -1219,8 +1199,7 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
         Request::Toplevel(ToplevelRequest {
             surface,
             payload: ToplevelRequestPayload::SetFullscreen(Some(10)),
-            ..
-        }) if *surface == sid
+        }) if surface.surface == sid
     )));
 
     // 3. Host fullscreen configure populates `state.fullscreen_output` on Smithay's
@@ -1287,8 +1266,7 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == sid
+        }) if surface.surface == sid
             && matches!(
                 &st.role,
                 Some(Role::XdgToplevel(tl)) if tl.fullscreen == Some(FullscreenState::Set(None))
@@ -1305,16 +1283,14 @@ fn test_fullscreen_output_forwarding_and_configure_state_wire() {
         Request::Toplevel(ToplevelRequest {
             surface,
             payload: ToplevelRequestPayload::SetFullscreen(None),
-            ..
-        }) if *surface == sid
+        }) if surface.surface == sid
     )));
     assert!(reqs.iter().any(|r| matches!(
         r,
         Request::Toplevel(ToplevelRequest {
             surface,
             payload: ToplevelRequestPayload::UnsetFullscreen,
-            ..
-        }) if *surface == sid
+        }) if surface.surface == sid
     )));
 }
 
@@ -1359,8 +1335,7 @@ fn test_xdg_decoration_v2_destroy_commits_switch_to_csd_wire() {
                 Request::Surface(SurfaceRequest {
                     surface,
                     payload: SurfaceRequestPayload::Commit(_),
-                    ..
-                }) if *surface == surface_id
+                }) if surface.surface == surface_id
             )
         })
         .collect();
@@ -1579,8 +1554,7 @@ fn test_xdg_toplevel_icon_sizes_and_double_buffered_forwarding_wire() {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == surface_id
+            }) if surface.surface == surface_id
                 && matches!(
                     &st.role,
                     Some(Role::XdgToplevel(tl)) if tl.icon == ToplevelIconUpdate::Set(expected_icon.clone())
@@ -1610,8 +1584,7 @@ fn test_xdg_toplevel_icon_sizes_and_double_buffered_forwarding_wire() {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == surface_id
+            }) if surface.surface == surface_id
                 && matches!(
                     &st.role,
                     Some(Role::XdgToplevel(tl)) if tl.icon == ToplevelIconUpdate::Unchanged
@@ -1629,8 +1602,7 @@ fn test_xdg_toplevel_icon_sizes_and_double_buffered_forwarding_wire() {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == surface_id
+            }) if surface.surface == surface_id
                 && matches!(
                     &st.role,
                     Some(Role::XdgToplevel(tl)) if tl.icon == ToplevelIconUpdate::Set(expected_icon.clone())
@@ -1652,8 +1624,7 @@ fn test_xdg_toplevel_icon_sizes_and_double_buffered_forwarding_wire() {
             Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(st),
-                ..
-            }) if *surface == surface_id
+            }) if surface.surface == surface_id
                 && matches!(
                     &st.role,
                     Some(Role::XdgToplevel(tl)) if tl.icon == ToplevelIconUpdate::Clear
@@ -1675,8 +1646,7 @@ fn test_xdg_toplevel_icon_sizes_and_double_buffered_forwarding_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == surface_id
+        }) if surface.surface == surface_id
             && matches!(
                 &st.role,
                 Some(Role::XdgToplevel(tl))
@@ -1696,8 +1666,7 @@ fn test_xdg_toplevel_icon_sizes_and_double_buffered_forwarding_wire() {
         Request::Surface(SurfaceRequest {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
-            ..
-        }) if *surface == surface_id
+        }) if surface.surface == surface_id
             && matches!(
                 &st.role,
                 Some(Role::XdgToplevel(tl)) if tl.icon == ToplevelIconUpdate::Clear

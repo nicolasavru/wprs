@@ -38,7 +38,7 @@ use smithay_client_toolkit::shell::xdg::window::DecorationMode;
 use crate::prelude::*;
 use crate::xwayland_xdg_shell::WprsState;
 use crate::xwayland_xdg_shell::client::Role;
-use crate::xwayland_xdg_shell::client::WprsClientState;
+use crate::xwayland_xdg_shell::client::XwaylandClientState;
 use crate::xwayland_xdg_shell::compositor::popup_parent_origin;
 use crate::xwayland_xdg_shell::decoration::MotifDecorationPolicy;
 use crate::xwayland_xdg_shell::xsurface_from_x11_surface;
@@ -361,7 +361,7 @@ impl XwmHandler for WprsState {
     ) {
         let Some((seat, serial)) = self
             .client_state()
-            .and_then(WprsClientState::interactive_grab_seat_and_serial)
+            .and_then(XwaylandClientState::interactive_grab_seat_and_serial)
         else {
             if self.outer.is_some() {
                 warn!("Received resize request without an active seat/serial.");
@@ -384,7 +384,7 @@ impl XwmHandler for WprsState {
     fn move_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32) {
         let Some((seat, serial)) = self
             .client_state()
-            .and_then(WprsClientState::interactive_grab_seat_and_serial)
+            .and_then(XwaylandClientState::interactive_grab_seat_and_serial)
         else {
             if self.outer.is_some() {
                 warn!("Received move request without an active seat/serial.");

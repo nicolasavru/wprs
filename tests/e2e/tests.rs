@@ -68,7 +68,6 @@ use wprs::selection::DataControlProtocol;
 use wprs::serialization::ClientConnectOptions;
 use wprs::serialization::CompressionMode;
 use wprs::serialization::DisconnectReason;
-use wprs::serialization::JpegSubsamp;
 use wprs::serialization::ServerOptions;
 use wprs::serialization::TileCacheConfig;
 use wprs::serialization::TileCacheResumeToken;
@@ -477,10 +476,7 @@ fn e2e_surface_commits_lossless_incremental_scroll_and_tile_cache() {
 #[cfg_attr(miri, ignore)]
 fn e2e_surface_commits_hybrid_textsafe_incremental_scroll_and_tile_cache() {
     let options = ClientOptions {
-        compression_mode: CompressionMode::Hybrid {
-            quality: 90,
-            subsamp: JpegSubsamp::Sub444,
-        },
+        compression_mode: CompressionMode::hybrid_default(),
         tile_cache_l2: TileCacheConfig::DEFAULT,
         ..ClientOptions::default()
     };
@@ -4158,10 +4154,7 @@ fn rgb_psnr(a: &[u8], b: &[u8]) -> f64 {
 #[cfg_attr(miri, ignore)]
 fn e2e_subsurface_scoped_av1_video_mode_and_idle_lossless_refresh() {
     let options = ClientOptions {
-        compression_mode: CompressionMode::Hybrid {
-            quality: 90,
-            subsamp: JpegSubsamp::Sub444,
-        },
+        compression_mode: CompressionMode::hybrid_default(),
         tile_cache_l2: TileCacheConfig::DEFAULT,
         ..ClientOptions::default()
     };

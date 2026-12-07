@@ -47,13 +47,9 @@ fn last_committed_client_surface(reqs: &[Request]) -> ClientSurface {
         .rev()
         .find_map(|req| match req {
             Request::Surface(SurfaceRequest {
-                client,
                 surface,
                 payload: SurfaceRequestPayload::Commit(_),
-            }) => Some(ClientSurface {
-                client: *client,
-                surface: *surface,
-            }),
+            }) => Some(*surface),
             _ => None,
         })
         .expect("Expected SurfaceRequestPayload::Commit.")
@@ -501,8 +497,7 @@ fn test_text_input_lock_disconnect_destroy_and_surface_destroy_ordering_wire() {
                 Request::Surface(SurfaceRequest {
                     surface,
                     payload: SurfaceRequestPayload::Destroyed,
-                    ..
-                }) if *surface == cs.surface
+                }) if *surface == cs
             )
         })
         .expect("Surface destruction must emit SurfaceRequestPayload::Destroyed.");

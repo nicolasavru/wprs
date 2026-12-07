@@ -890,9 +890,8 @@ fn test_wprsd_async_encode_sync_subsurface_atomic_commit_order() {
             SendType::Object(Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(_),
-                ..
             })) => {
-                tags.push(("commit", surface));
+                tags.push(("commit", surface.surface));
             },
             _ => {},
         }
@@ -957,8 +956,7 @@ fn test_wprsd_async_encode_sync_subsurface_atomic_commit_order() {
             SendType::Object(Request::Surface(SurfaceRequest {
                 surface,
                 payload: SurfaceRequestPayload::Commit(_),
-                ..
-            })) => Some(("commit", surface)),
+            })) => Some(("commit", surface.surface)),
             _ => None,
         })
         .collect();

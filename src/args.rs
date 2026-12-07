@@ -16,6 +16,7 @@ use std::env;
 use std::fmt;
 use std::fmt::Debug;
 use std::fs;
+use std::io;
 use std::num::NonZeroU32;
 use std::os::fd::RawFd;
 use std::path::Path;
@@ -36,28 +37,97 @@ use tracing::Level;
 use tracing::metadata::ParseLevelError;
 
 use crate::prelude::*;
-use crate::serialization::framing::DEFAULT_JPEG_QUALITY;
 use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_MIB;
 use crate::serialization::framing::DEFAULT_TILE_CACHE_L2_MIB;
+pub use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::JpegSubsamp;
-use crate::serialization::framing::MAX_JPEG_QUALITY;
 use crate::serialization::framing::MAX_TILE_CACHE_L1_MIB;
 use crate::serialization::framing::MAX_TILE_CACHE_L2_MIB;
-use crate::serialization::framing::MIN_JPEG_QUALITY;
 use crate::systemd::SD_LISTEN_FDS_START;
+use crate::utils;
+
+pub static LOG_PRIV_DATA: AtomicBool = AtomicBool::new(false);
+
+pub fn set_log_priv_data(val: bool) {
+    LOG_PRIV_DATA.store(val, Ordering::Relaxed);
+}
+
+pub fn get_log_priv_data() -> bool {
+    LOG_PRIV_DATA.load(Ordering::Relaxed)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SerializableLevel(pub Level);
+
+impl FromStr for SerializableLevel {
+    type Err = ParseLevelError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(Level::from_str(s)?))
+    }
+}
+
+impl Serialize for SerializableLevel {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SerializableLevel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self(Level::from_str(&s).map_err(serde::de::Error::custom)?))
+    }
+}
+
+/// Shared logging settings common to all `wprs` binaries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoggingConfig {
+    pub log_file: Option<PathBuf>,
+    pub stderr_log_level: SerializableLevel,
+    pub file_log_level: SerializableLevel,
+    pub log_priv_data: bool,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            log_file: None,
+            stderr_log_level: SerializableLevel(Level::INFO),
+            file_log_level: SerializableLevel(Level::TRACE),
+            log_priv_data: false,
+        }
+    }
+}
+
+impl LoggingConfig {
+    /// Applies `log_priv_data` and initializes `tracing` for stderr and any
+    /// configured log file.
+    pub fn init(self) -> Result<()> {
+        set_log_priv_data(self.log_priv_data);
+        utils::configure_tracing(
+            self.stderr_log_level.0,
+            self.log_file,
+            self.file_log_level.0,
+        )
+        .location(loc!())
+    }
+}
 
 pub trait Config: Debug + Default + Serialize {
     fn config_file(&self) -> PathBuf;
+    fn logging_config(&self) -> LoggingConfig;
 
-    fn print_default_and_exit() {
-        println!(
-            "{}",
-            ron::ser::to_string_pretty::<Self>(
-                &Default::default(),
-                ron::ser::PrettyConfig::default()
-            )
-            .unwrap()
-        );
+    fn init_logging(&self) -> Result<()> {
+        self.logging_config().init().location(loc!())
+    }
+
+    fn print_default_and_exit() -> Result<()> {
+        let pretty = ron::ser::to_string_pretty::<Self>(
+            &Default::default(),
+            ron::ser::PrettyConfig::default(),
+        )
+        .context(loc!(), "Failed to serialize default config as RON.")?;
+        println!("{pretty}");
         process::exit(0);
     }
 }
@@ -69,48 +139,250 @@ pub trait OptionalConfig<Conf: Config>:
     fn print_default_config_and_exit(&self) -> Option<bool>;
     fn config_file(&self) -> Option<PathBuf>;
 
-    fn read_from_file(&self) -> Option<Self> {
+    fn read_from_file(&self) -> Result<Option<Self>> {
         let config_file = self
             .config_file()
             .unwrap_or_else(|| Conf::default().config_file());
-        if !config_file.exists() {
-            eprintln!("config file does not exist at {config_file:?}");
-            return None;
-        }
-
-        let config_str = fs::read_to_string(&config_file).unwrap_or_else(|_| {
-            panic!("config file at path {config_file:?} exists but there was an error reading it")
-        });
+        let config_str = match fs::read_to_string(&config_file) {
+            Ok(contents) => contents,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                eprintln!("Config file does not exist at {config_file:?}.");
+                return Ok(None);
+            },
+            Err(err) => {
+                return Err(err).with_context(loc!(), || {
+                    format!("Failed to read config file at {config_file:?}.")
+                });
+            },
+        };
         let config: Self = Options::default()
             .with_default_extension(Extensions::IMPLICIT_SOME)
             .from_str(&config_str)
-            .expect("error parsing config file");
-        eprintln!("config from file {config_file:?}: {config:#?}");
-        Some(config)
+            .with_context(loc!(), || {
+                format!("Failed to parse RON config file at {config_file:?}.")
+            })?;
+        eprintln!("Config from file {config_file:?}: {config:#?}");
+        Ok(Some(config))
     }
 }
 
-pub fn init_config<Conf: Config, OptConf: OptionalConfig<Conf>>() -> Conf {
+/// Resolves the final configuration by merging any RON file overrides on top of
+/// `Conf::default()`, followed by CLI overrides in `args`.
+pub fn resolve_config<Conf: Config, OptConf: OptionalConfig<Conf>>(args: OptConf) -> Result<Conf> {
     let mut config = Conf::default();
+    if let Some(config_from_file) = args.read_from_file().location(loc!())? {
+        config_from_file.apply_to(&mut config);
+    }
+    args.apply_to(&mut config);
+    Ok(config)
+}
+
+pub fn init_config<Conf: Config, OptConf: OptionalConfig<Conf>>() -> Result<Conf> {
     let args = OptConf::parse_args();
-    eprintln!("config from args: {args:#?}");
+    eprintln!("Config from args: {args:#?}");
 
     // Do this before parsing the config file so a broken config file doesn't
     // prevent printing a new one to replace it.
     if let Some(true) = args.print_default_config_and_exit() {
-        Conf::print_default_and_exit();
+        Conf::print_default_and_exit().location(loc!())?;
     }
 
-    if let Some(config_from_file) = args.read_from_file() {
-        config_from_file.apply_to(&mut config);
-    }
-    args.apply_to(&mut config);
-    eprintln!("running config: {config:#?}");
-    config
+    let config = resolve_config(args).location(loc!())?;
+    eprintln!("Running config: {config:#?}");
+    Ok(config)
 }
 
-pub fn default_print_default_config_and_exit() -> bool {
-    false
+/// Defines a binary's concrete and optional RON/CLI configuration structs along
+/// with the shared config-file, default-printing, and logging fields.
+///
+/// Generated structs keep all fields flat at the top level so RON struct syntax
+/// (`( field: value )`) and `Extensions::IMPLICIT_SOME` remain backwards
+/// compatible with existing config files.
+#[macro_export]
+macro_rules! define_bin_config {
+    (
+        bin_name = $bin_name:expr,
+        config = $config_vis:vis struct $config_name:ident,
+        optional = $opt_vis:vis struct $opt_name:ident,
+        common_vis = $common_vis:vis,
+        fields = {
+            $(
+                $(#[$field_meta:meta])*
+                $field_vis:vis $field_name:ident : $field_ty:ty = $field_default:expr => $field_parser:expr,
+            )*
+        }
+    ) => {
+        #[derive(Clone, Debug, Eq, PartialEq, ::serde_derive::Deserialize, ::serde_derive::Serialize)]
+        $config_vis struct $config_name {
+            // Skip serializing fields which aren't ever useful to put into a
+            // config file.
+            #[serde(skip_serializing)]
+            print_default_config_and_exit: bool,
+            #[serde(skip_serializing)]
+            config_file: ::std::path::PathBuf,
+            $common_vis log_file: ::std::option::Option<::std::path::PathBuf>,
+            $common_vis stderr_log_level: $crate::args::SerializableLevel,
+            $common_vis file_log_level: $crate::args::SerializableLevel,
+            $common_vis log_priv_data: bool,
+            $(
+                $(#[$field_meta])*
+                $field_vis $field_name: $field_ty,
+            )*
+        }
+
+        #[derive(Clone, Debug, Default, Eq, PartialEq, ::serde_derive::Deserialize, ::serde_derive::Serialize)]
+        $opt_vis struct $opt_name {
+            #[serde(skip_serializing)]
+            print_default_config_and_exit: ::std::option::Option<bool>,
+            #[serde(skip_serializing)]
+            config_file: ::std::option::Option<::std::path::PathBuf>,
+            $common_vis log_file: ::std::option::Option<::std::option::Option<::std::path::PathBuf>>,
+            $common_vis stderr_log_level: ::std::option::Option<$crate::args::SerializableLevel>,
+            $common_vis file_log_level: ::std::option::Option<$crate::args::SerializableLevel>,
+            $common_vis log_priv_data: ::std::option::Option<bool>,
+            $(
+                $(#[$field_meta])*
+                $field_vis $field_name: ::std::option::Option<$field_ty>,
+            )*
+        }
+
+        impl ::std::default::Default for $config_name {
+            fn default() -> Self {
+                let logging = $crate::args::LoggingConfig::default();
+                Self {
+                    print_default_config_and_exit: false,
+                    config_file: $crate::args::default_config_file($bin_name),
+                    log_file: logging.log_file,
+                    stderr_log_level: logging.stderr_log_level,
+                    file_log_level: logging.file_log_level,
+                    log_priv_data: logging.log_priv_data,
+                    $(
+                        $field_name: $field_default,
+                    )*
+                }
+            }
+        }
+
+        impl $crate::args::Config for $config_name {
+            fn config_file(&self) -> ::std::path::PathBuf {
+                self.config_file.clone()
+            }
+
+            fn logging_config(&self) -> $crate::args::LoggingConfig {
+                $crate::args::LoggingConfig {
+                    log_file: self.log_file.clone(),
+                    stderr_log_level: self.stderr_log_level.clone(),
+                    file_log_level: self.file_log_level.clone(),
+                    log_priv_data: self.log_priv_data,
+                }
+            }
+        }
+
+        impl ::optional_struct::Applicable for $opt_name {
+            type Base = $config_name;
+
+            fn apply_to(self, base: &mut Self::Base) {
+                if let ::std::option::Option::Some(val) = self.print_default_config_and_exit {
+                    base.print_default_config_and_exit = val;
+                }
+                if let ::std::option::Option::Some(val) = self.config_file {
+                    base.config_file = val;
+                }
+                if let ::std::option::Option::Some(val) = self.log_file {
+                    base.log_file = val;
+                }
+                if let ::std::option::Option::Some(val) = self.stderr_log_level {
+                    base.stderr_log_level = val;
+                }
+                if let ::std::option::Option::Some(val) = self.file_log_level {
+                    base.file_log_level = val;
+                }
+                if let ::std::option::Option::Some(val) = self.log_priv_data {
+                    base.log_priv_data = val;
+                }
+                $(
+                    if let ::std::option::Option::Some(val) = self.$field_name {
+                        base.$field_name = val;
+                    }
+                )*
+            }
+
+            fn apply_to_opt(self, other: &mut Self) {
+                if self.print_default_config_and_exit.is_some() {
+                    other.print_default_config_and_exit = self.print_default_config_and_exit;
+                }
+                if self.config_file.is_some() {
+                    other.config_file = self.config_file;
+                }
+                if self.log_file.is_some() {
+                    other.log_file = self.log_file;
+                }
+                if self.stderr_log_level.is_some() {
+                    other.stderr_log_level = self.stderr_log_level;
+                }
+                if self.file_log_level.is_some() {
+                    other.file_log_level = self.file_log_level;
+                }
+                if self.log_priv_data.is_some() {
+                    other.log_priv_data = self.log_priv_data;
+                }
+                $(
+                    if self.$field_name.is_some() {
+                        other.$field_name = self.$field_name;
+                    }
+                )*
+            }
+
+            fn can_convert(&self) -> bool {
+                self.print_default_config_and_exit.is_some()
+                    && self.config_file.is_some()
+                    && self.log_file.is_some()
+                    && self.stderr_log_level.is_some()
+                    && self.file_log_level.is_some()
+                    && self.log_priv_data.is_some()
+                    $(&& self.$field_name.is_some())*
+            }
+        }
+
+        impl $opt_name {
+            pub(crate) fn args_parser() -> impl ::bpaf::Parser<Self> {
+                let print_default_config_and_exit = $crate::args::print_default_config_and_exit();
+                let config_file = $crate::args::config_file();
+                let log_file = $crate::args::log_file();
+                let stderr_log_level = $crate::args::stderr_log_level();
+                let file_log_level = $crate::args::file_log_level();
+                let log_priv_data = $crate::args::log_priv_data();
+                $(
+                    let $field_name = $field_parser;
+                )*
+                ::bpaf::construct!(Self {
+                    print_default_config_and_exit,
+                    config_file,
+                    log_file,
+                    stderr_log_level,
+                    file_log_level,
+                    log_priv_data,
+                    $(
+                        $field_name,
+                    )*
+                })
+            }
+        }
+
+        impl $crate::args::OptionalConfig<$config_name> for $opt_name {
+            fn parse_args() -> Self {
+                ::bpaf::Parser::to_options(Self::args_parser()).run()
+            }
+
+            fn print_default_config_and_exit(&self) -> ::std::option::Option<bool> {
+                self.print_default_config_and_exit
+            }
+
+            fn config_file(&self) -> ::std::option::Option<::std::path::PathBuf> {
+                self.config_file.clone()
+            }
+        }
+    };
 }
 
 pub fn print_default_config_and_exit() -> impl Parser<Option<bool>> {
@@ -133,7 +405,7 @@ pub fn default_config_file_dir() -> PathBuf {
             .log(loc!())
             .ok()
             .map(Into::into)
-            .or(fallback_config_parent_dir().log(loc!()).ok())
+            .or_else(|| fallback_config_parent_dir().log(loc!()).ok())
             .unwrap_or_else(|| "/etc".into()),
         "wprs",
     )
@@ -213,29 +485,6 @@ pub fn control_socket() -> impl Parser<Option<PathBuf>> {
         .optional()
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SerializableLevel(pub Level);
-
-impl FromStr for SerializableLevel {
-    type Err = ParseLevelError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Self(Level::from_str(s)?))
-    }
-}
-
-impl Serialize for SerializableLevel {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.0.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for SerializableLevel {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Ok(Self(Level::from_str(&s).map_err(serde::de::Error::custom)?))
-    }
-}
-
 pub fn stderr_log_level() -> impl Parser<Option<SerializableLevel>> {
     bpaf::long("stderr-log-level")
         .argument::<String>("LEVEL")
@@ -244,7 +493,7 @@ pub fn stderr_log_level() -> impl Parser<Option<SerializableLevel>> {
 }
 
 pub fn file_log_level() -> impl Parser<Option<SerializableLevel>> {
-    bpaf::long("stderr-log-level")
+    bpaf::long("file-log-level")
         .argument::<String>("LEVEL")
         .parse(|s| FromStr::from_str(&s))
         .optional()
@@ -442,59 +691,6 @@ impl FromStr for CompressionKind {
             "hybrid" => Ok(Self::Hybrid),
             _ => bail!("invalid compression mode {s:?}: expected \"lossless\" or \"hybrid\""),
         }
-    }
-}
-
-/// Validated JPEG quality (`1..=100`, default `90`) serialized as a plain `u8`
-/// in RON config files so out-of-range values fail at both CLI and config parse time.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct JpegQuality(u8);
-
-impl JpegQuality {
-    pub fn new(value: u8) -> Result<Self> {
-        if !(MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY).contains(&value) {
-            bail!("invalid JPEG quality {value}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}");
-        }
-        Ok(Self(value))
-    }
-
-    pub const fn get(self) -> u8 {
-        self.0
-    }
-}
-
-impl Default for JpegQuality {
-    fn default() -> Self {
-        Self(DEFAULT_JPEG_QUALITY)
-    }
-}
-
-impl fmt::Display for JpegQuality {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl FromStr for JpegQuality {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        let value = u8::from_str(s)
-            .with_context(loc!(), || format!("invalid JPEG quality {s:?}: expected integer {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"))?;
-        Self::new(value)
-    }
-}
-
-impl Serialize for JpegQuality {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u8(self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for JpegQuality {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = u8::deserialize(deserializer)?;
-        Self::new(value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -1197,6 +1393,12 @@ pub fn xwayland() -> impl Parser<Option<XwaylandBackend>> {
         .optional()
 }
 
+pub fn xwayland_wayland_debug() -> impl Parser<Option<bool>> {
+    bpaf::long("xwayland-wayland-debug")
+        .argument::<bool>("BOOL")
+        .optional()
+}
+
 pub fn force() -> impl Parser<Option<bool>> {
     let force = bpaf::long("force")
         .help("Disconnect any already-connected wprsc client on wprsd (default).")
@@ -1227,16 +1429,6 @@ pub fn allow_force_disconnect() -> impl Parser<Option<bool>> {
         .help("Reject incoming wprsc connections while another client is already connected.")
         .req_flag(false);
     bpaf::construct!([allow, disallow]).optional()
-}
-
-pub static LOG_PRIV_DATA: AtomicBool = AtomicBool::new(false);
-
-pub fn set_log_priv_data(val: bool) {
-    LOG_PRIV_DATA.store(val, Ordering::Relaxed);
-}
-
-pub fn get_log_priv_data() -> bool {
-    LOG_PRIV_DATA.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
