@@ -15,6 +15,78 @@
 use super::*;
 
 #[test]
+fn capture_panic_backtrace_for_respects_opt_out() {
+    let disabled = capture_panic_backtrace_for(Some(OsStr::new("0")));
+    assert_eq!(disabled.status(), BacktraceStatus::Disabled);
+
+    for env_val in [
+        None,
+        Some(OsStr::new("1")),
+        Some(OsStr::new("full")),
+        Some(OsStr::new("")),
+    ] {
+        let backtrace = capture_panic_backtrace_for(env_val);
+        assert_eq!(
+            backtrace.status(),
+            BacktraceStatus::Captured,
+            "Expected captured backtrace for RUST_BACKTRACE={env_val:?}.",
+        );
+    }
+}
+
+#[test]
+fn format_panic_message_omits_missing_backtrace() {
+    assert_eq!(
+        format_panic_message(
+            Some("wprsd-encode"),
+            "panicked at src/foo.rs:10:5:\nboom",
+            None::<&str>,
+        ),
+        "panic!:\nthread 'wprsd-encode' panicked at src/foo.rs:10:5:\nboom",
+    );
+    assert_eq!(
+        format_panic_message(None, "panicked at src/foo.rs:10:5:\nboom", None::<&str>),
+        "panic!:\nthread '<unnamed>' panicked at src/foo.rs:10:5:\nboom",
+    );
+}
+
+#[test]
+fn format_panic_message_includes_captured_backtrace_and_trims_trailing_newlines() {
+    assert_eq!(
+        format_panic_message(
+            Some("worker"),
+            "panicked at src/foo.rs:10:5:\nboom",
+            Some("   0: frame_a\n   1: frame_b\n\n"),
+        ),
+        "panic!:\nthread 'worker' panicked at src/foo.rs:10:5:\nboom\nstack backtrace:\n   0: frame_a\n   1: frame_b",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // `<Backtrace as Display>::fmt` calls `getcwd` under Miri isolation.
+fn format_panic_message_with_live_backtrace() {
+    let backtrace = capture_panic_backtrace_for(None);
+    let captured = (backtrace.status() == BacktraceStatus::Captured).then_some(&backtrace);
+    let message = format_panic_message(
+        Some("worker"),
+        "panicked at src/foo.rs:10:5:\nboom",
+        captured,
+    );
+    assert!(!message.contains("disabled backtrace"));
+    assert!(!message.ends_with('\n'));
+    assert!(
+        message.starts_with(
+            "panic!:\nthread 'worker' panicked at src/foo.rs:10:5:\nboom\nstack backtrace:\n"
+        ),
+        "Unexpected formatted panic message:\n{message}",
+    );
+    assert!(
+        message.contains("format_panic_message_with_live_backtrace"),
+        "Expected test symbol in captured backtrace:\n{message}",
+    );
+}
+
+#[test]
 fn test_serial_map_get_is_nondestructive() {
     let mut map = SerialMap::new();
     let s1 = map.insert(42);

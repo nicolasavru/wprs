@@ -13,7 +13,11 @@
 // limitations under the License.
 
 use std::backtrace::Backtrace;
+use std::backtrace::BacktraceStatus;
 use std::collections::HashMap;
+use std::env;
+use std::ffi::OsStr;
+use std::fmt::Display;
 use std::fs;
 use std::fs::File;
 use std::io;
@@ -22,6 +26,7 @@ use std::panic;
 use std::path::Path;
 use std::process;
 use std::sync::Mutex;
+use std::thread;
 use std::thread::ScopedJoinHandle;
 
 use nix::sys::stat;
@@ -70,12 +75,43 @@ pub fn configure_tracing<P: AsRef<Path>>(
     Ok(())
 }
 
+fn capture_panic_backtrace_for(rust_backtrace: Option<&OsStr>) -> Backtrace {
+    if rust_backtrace == Some(OsStr::new("0")) {
+        Backtrace::disabled()
+    } else {
+        Backtrace::force_capture()
+    }
+}
+
+fn format_panic_message(
+    thread_name: Option<&str>,
+    panic_info: impl Display,
+    backtrace: Option<impl Display>,
+) -> String {
+    let thread_name = thread_name.unwrap_or("<unnamed>");
+    match backtrace {
+        Some(trace) => format!(
+            "panic!:\nthread '{thread_name}' {panic_info}\nstack backtrace:\n{}",
+            trace.to_string().trim_end_matches('\n'),
+        ),
+        None => format!("panic!:\nthread '{thread_name}' {panic_info}"),
+    }
+}
+
+/// Installs a panic hook that captures a backtrace by default (unless
+/// `RUST_BACKTRACE=0`), writes the panic report once via `tracing::error!` when
+/// a global subscriber is installed (or directly to `stderr` otherwise), and
+/// exits the process with code 1.
 pub fn exit_on_thread_panic() {
-    let orig_hook = panic::take_hook();
-    panic::set_hook(Box::new(move |panic_info| {
-        let backtrace = Backtrace::capture();
-        error!("panic!:\n{panic_info}\n{backtrace}");
-        orig_hook(panic_info);
+    panic::set_hook(Box::new(|panic_info| {
+        let backtrace = capture_panic_backtrace_for(env::var_os("RUST_BACKTRACE").as_deref());
+        let captured = (backtrace.status() == BacktraceStatus::Captured).then_some(&backtrace);
+        let message = format_panic_message(thread::current().name(), panic_info, captured);
+        if tracing::dispatcher::has_been_set() {
+            error!("{message}");
+        } else {
+            eprintln!("{message}");
+        }
         process::exit(1);
     }));
 }
