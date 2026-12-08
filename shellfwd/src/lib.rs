@@ -1,0 +1,37 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Standalone desktop shell forwarding bridge over Unix stream sockets.
+//!
+//! `shellfwdd` runs on a remote Linux host (standalone or under user systemd
+//! socket activation), claims `org.freedesktop.Notifications` on the remote
+//! session D-Bus, allocates non-zero notification IDs immediately without
+//! stalling remote applications on WAN RTT (or closes detached notifications
+//! immediately with reason `4`), and relays notifications and bidirectional
+//! `ActionInvoked` / `NotificationClosed` signals to a single active `shellfwd`
+//! client with clean client displacement and 0% idle CPU while detached.
+//!
+//! `shellfwd` runs on the local workstation, connects over a forwarded Unix
+//! socket (for example via SSH `-L`) with bounded exponential reconnect
+//! backoff, queries the local `org.freedesktop.Notifications` daemon's
+//! capabilities, translates remote notification IDs to local IDs, optionally
+//! prepends a configured host prefix, and relays `ActionInvoked` and
+//! `NotificationClosed` signals back to `shellfwdd`.
+
+pub mod client;
+pub mod dbus;
+pub mod notifications;
+pub mod protocol;
+pub mod server;
+pub mod systemd;
