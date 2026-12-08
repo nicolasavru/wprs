@@ -60,12 +60,14 @@ class _WprsTestCase(unittest.TestCase):
     self.addCleanup(wprs.clear_caches)
     self.runtime_dir = self.enter_context(tempfile.TemporaryDirectory())
     self.state_dir = self.enter_context(tempfile.TemporaryDirectory())
+    self.config_dir = self.enter_context(tempfile.TemporaryDirectory())
     self.enter_context(
         mock.patch.dict(
             os.environ,
             {
                 'XDG_RUNTIME_DIR': self.runtime_dir,
                 'XDG_STATE_HOME': self.state_dir,
+                'XDG_CONFIG_HOME': self.config_dir,
                 'XCURSOR_SIZE': '24',
             },
             clear=False,
@@ -2495,7 +2497,10 @@ class SystemdSupervisionTest(_WprsTestCase):
     )
     self.enter_context(
         mock.patch.object(
-            wprs, 'is_systemd_unit_active', autospec=True, return_value=True
+            wprs,
+            'is_systemd_unit_active',
+            autospec=True,
+            side_effect=lambda u: u == unit_name,
         )
     )
     mock_stop_unit = self.enter_context(
@@ -9060,6 +9065,1248 @@ class DirectTransportTest(_WprsTestCase):
     self.assertFalse(os.path.exists(fallback_sock))
     self.assertFalse(os.path.exists(ctrl_sock))
     self.assertFalse(os.path.exists(session_path))
+
+
+class FidofwdAndLauncherConfigTest(_WprsTestCase):
+
+  def _make_fake_fidofwd_bin(self, name: str = 'fidofwd') -> str:
+    bin_dir = self.enter_context(tempfile.TemporaryDirectory())
+    path = os.path.join(bin_dir, name)
+    with open(path, 'w', encoding='utf-8') as f:
+      f.write('#!/bin/sh\nexit 0\n')
+
+    os.chmod(path, 0o755)
+    return path
+
+  def _write_json(self, path: str, payload: object) -> str:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+      json.dump(payload, f)
+
+    return path
+
+  def test_fido_defaults_disabled_and_no_forwards_or_spawns(self) -> None:
+    args = self.parse_args(['myhost', 'attach'])
+    self.assertFalse(args.fido_forwarding)
+    self.assertEqual(args.fidofwd_path, 'fidofwd')
+    self.assertEqual(args.fidofwd_remote_socket, '/run/fidofwd/fidofwd.sock')
+    self.assertEqual(args.fidofwd_args, [])
+    self.assertIsNone(args.config_file)
+
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value='defhash123456',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'remote_socket_dir',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'pulse_socket', autospec=True, return_value='/run/pulse/native'
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(args=['ssh'], returncode=0),
+        )
+    )
+    mock_start_fido = self.enter_context(
+        mock.patch.object(wprs, 'maybe_start_fidofwd', autospec=True)
+    )
+
+    wprs.forward_sockets(args)
+    wprs.cancel_socket_forwards(args)
+    for call_item in mock_run.mock_calls:
+      cmd = call_item.args[0]
+      self.assertFalse(
+          any('fidofwd' in tok for tok in cmd), f'Unexpected fidofwd in {cmd!r}'
+      )
+
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'check_ssh_tunnel', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'prepare_remote_attach',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'maybe_start_wprsc',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=False),
+        )
+    )
+    wprs.attach(args)
+    self.assertEqual(mock_start_fido.mock_calls, [])
+
+  def test_launcher_config_default_explicit_and_cli_precedence(self) -> None:
+    self.assertEqual(
+        wprs.default_config_file_path(),
+        os.path.join(self.config_dir, 'wprs', 'wprs.json'),
+    )
+    # Relative XDG_CONFIG_HOME falls back to ~/.config/wprs/wprs.json.
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {'XDG_CONFIG_HOME': 'relative/cfg', 'HOME': '/home/alice'},
+        )
+    )
+    self.assertEqual(
+        wprs.default_config_file_path(), '/home/alice/.config/wprs/wprs.json'
+    )
+
+    # Restore absolute XDG_CONFIG_HOME and write default wprs.json.
+    self.enter_context(
+        mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': self.config_dir})
+    )
+    default_cfg = self._write_json(
+        wprs.default_config_file_path(),
+        {
+            'fido_forwarding': True,
+            'fidofwd_path': '/opt/bin/fidofwd',
+            'fidofwd_remote_socket': '/run/custom/fidofwd.sock',
+            'fidofwd_args': ['--no-prompt', '--log-level=debug'],
+            'transport': 'quic',
+            'print_stacktrace': False,
+            'title_prefix_hostname': True,
+            'wprsc_args': '--foo bar',
+            'wprsd_xwayland_display': ':105',
+        },
+    )
+    self.assertTrue(os.path.isfile(default_cfg))
+
+    parsed = self.parse_args(['myhost', 'attach'])
+    self.assertTrue(parsed.fido_forwarding)
+    self.assertEqual(parsed.fidofwd_path, '/opt/bin/fidofwd')
+    self.assertEqual(parsed.fidofwd_remote_socket, '/run/custom/fidofwd.sock')
+    self.assertEqual(parsed.fidofwd_args, ['--no-prompt', '--log-level=debug'])
+    self.assertEqual(parsed.transport, 'quic')
+    self.assertFalse(parsed.debug)
+    self.assertTrue(parsed.title_prefix_hostname)
+    self.assertEqual(parsed.title_prefix, '')
+    self.assertEqual(parsed.wprsc_args, ['--foo', 'bar'])
+    self.assertEqual(parsed.wprsd_xwayland_display, ':105')
+
+    # CLI flags override config-file values (including empty --fidofwd-args
+    # and mutually exclusive title prefix options).
+    overridden = self.parse_args([
+        '--fido-forwarding=false',
+        '--fidofwd-path=/usr/bin/fidofwd',
+        '--fidofwd-remote-socket=/tmp/override.sock',
+        '--fidofwd-args=',
+        '--transport=ssh',
+        '--print-stacktrace=true',
+        '--title-prefix=work',
+        'myhost',
+        'attach',
+    ])
+    self.assertFalse(overridden.fido_forwarding)
+    self.assertEqual(overridden.fidofwd_path, '/usr/bin/fidofwd')
+    self.assertEqual(overridden.fidofwd_remote_socket, '/tmp/override.sock')
+    self.assertEqual(overridden.fidofwd_args, [])
+    self.assertEqual(overridden.transport, 'ssh')
+    self.assertTrue(overridden.debug)
+    self.assertEqual(overridden.title_prefix, 'work')
+    self.assertFalse(overridden.title_prefix_hostname)
+    self.assertFalse(overridden.title_prefix_fqdn)
+
+    # Explicit --config-file overrides the default config path, and `--quic`
+    # overrides `"transport": "ssh"` in the explicit config.
+    explicit_path = self._write_json(
+        os.path.join(self.config_dir, 'custom.json'),
+        {
+            'fido_forwarding': False,
+            'fidofwd_args': '--prompt-delay-ms 250',
+            'transport': 'ssh',
+        },
+    )
+    parsed_explicit = self.parse_args([
+        '--config-file',
+        explicit_path,
+        '--quic',
+        'myhost',
+        'attach',
+    ])
+    self.assertEqual(parsed_explicit.config_file, explicit_path)
+    self.assertFalse(parsed_explicit.fido_forwarding)
+    self.assertEqual(parsed_explicit.fidofwd_path, 'fidofwd')
+    self.assertEqual(
+        parsed_explicit.fidofwd_args, ['--prompt-delay-ms', '250']
+    )
+    self.assertEqual(parsed_explicit.transport, 'quic')
+
+  def test_launcher_config_and_fidofwd_path_errors_fail_loudly(self) -> None:
+    missing_path = os.path.join(self.config_dir, 'does-not-exist.json')
+    self.assertEqual(
+        wprs.load_launcher_config(missing_path, required=False), {}
+    )
+    with self.assertRaisesRegex(
+        FileNotFoundError, re.escape(missing_path)
+    ):
+      wprs.load_launcher_config(missing_path, required=True)
+
+    err_missing = io.StringIO()
+    with contextlib.redirect_stderr(err_missing):
+      with self.assertRaises(SystemExit) as cm:
+        self.parse_args(['--config-file', missing_path, 'myhost', 'attach'])
+
+    self.assertEqual(cm.exception.code, 2)
+    self.assertIn(missing_path, err_missing.getvalue())
+
+    # Unreadable config (directory path) fails loudly with path in message.
+    dir_as_cfg = os.path.join(self.config_dir, 'is_a_dir')
+    os.mkdir(dir_as_cfg)
+    with self.assertRaisesRegex(OSError, re.escape(dir_as_cfg)):
+      wprs.load_launcher_config(dir_as_cfg, required=True)
+
+    if os.geteuid() != 0:
+      unreadable = self._write_json(
+          os.path.join(self.config_dir, 'unreadable.json'),
+          {'fido_forwarding': True},
+      )
+      os.chmod(unreadable, 0o000)
+      self.addCleanup(os.chmod, unreadable, 0o600)
+      err_unreadable = io.StringIO()
+      with contextlib.redirect_stderr(err_unreadable):
+        with self.assertRaises(SystemExit) as cm_unreadable:
+          self.parse_args(['--config-file', unreadable, 'myhost', 'attach'])
+
+      self.assertEqual(cm_unreadable.exception.code, 2)
+      self.assertIn(unreadable, err_unreadable.getvalue())
+
+    # Invalid UTF-8 bytes fail loudly with path.
+    bad_utf8 = os.path.join(self.config_dir, 'bad_utf8.json')
+    with open(bad_utf8, 'wb') as f:
+      f.write(b'\xff\xfe')
+
+    with self.assertRaisesRegex(ValueError, re.escape(bad_utf8)):
+      wprs.load_launcher_config(bad_utf8, required=True)
+
+    # Malformed JSON, non-object JSON, unknown key, wrong types, invalid values.
+    malformed = os.path.join(self.config_dir, 'malformed.json')
+    with open(malformed, 'w', encoding='utf-8') as f:
+      f.write('{not json')
+
+    with self.assertRaisesRegex(ValueError, re.escape(malformed)):
+      wprs.load_launcher_config(malformed, required=True)
+
+    bad_payloads: tuple[tuple[str, object], ...] = (
+        ('non_object', ['list']),
+        ('unknown_key', {'unknown_option': True}),
+        ('nested_config_file', {'config_file': '/tmp/x.json'}),
+        ('bool_as_str', {'fido_forwarding': 'true'}),
+        ('bool_as_int', {'fido_forwarding': 1}),
+        ('bool_as_null', {'fido_forwarding': None}),
+        ('path_as_int', {'fidofwd_path': 123}),
+        ('path_empty', {'fidofwd_path': '   '}),
+        ('path_newline', {'fidofwd_path': '/bin/fidofwd\n'}),
+        ('sock_nul', {'fidofwd_remote_socket': '/run/fido\0.sock'}),
+        ('args_bad_list', {'fidofwd_args': ['--ok', 5]}),
+        ('args_bad_quote', {'fidofwd_args': "'unclosed"}),
+        ('args_as_dict', {'fidofwd_args': {'a': 'b'}}),
+        ('bad_transport', {'transport': 'udp'}),
+        ('bad_opt_str', {'wprsd_xwayland_display': 100}),
+        (
+            'mutually_exclusive_title',
+            {'title_prefix': 'work', 'title_prefix_hostname': True},
+        ),
+    )
+    for name, payload in bad_payloads:
+      with self.subTest(case=name):
+        cfg_path = self._write_json(
+            os.path.join(self.config_dir, f'{name}.json'), payload
+        )
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+          with self.assertRaises(SystemExit) as cm_bad:
+            self.parse_args(['--config-file', cfg_path, 'myhost', 'attach'])
+
+        self.assertEqual(cm_bad.exception.code, 2)
+        self.assertIn(cfg_path, err_buf.getvalue())
+
+    # CLI validation for --fidofwd-path, --fidofwd-remote-socket, --config-file.
+    bad_cli_cases: tuple[list[str], ...] = (
+        ['--fidofwd-path=', 'myhost', 'attach'],
+        ['--fidofwd-path=   ', 'myhost', 'attach'],
+        ['--fidofwd-path=/bin/fido\n', 'myhost', 'attach'],
+        ['--fidofwd-path=/bin/fido\r', 'myhost', 'attach'],
+        ['--fidofwd-path=/bin/fido\0', 'myhost', 'attach'],
+        ['--fidofwd-remote-socket=', 'myhost', 'attach'],
+        ['--fidofwd-remote-socket=/run/fido\n.sock', 'myhost', 'attach'],
+        ['--fidofwd-remote-socket=/run/fido\0.sock', 'myhost', 'attach'],
+        ['--config-file=', 'myhost', 'attach'],
+        ['--config-file=/tmp/bad\n.json', 'myhost', 'attach'],
+    )
+    for argv in bad_cli_cases:
+      with self.subTest(argv=argv):
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+          with self.assertRaises(SystemExit) as cm_cli:
+            self.parse_args(argv)
+
+        self.assertEqual(cm_cli.exception.code, 2)
+
+  def test_fido_forwarding_rejected_for_local_and_direct_destinations(
+      self,
+  ) -> None:
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+    mock_popen = self.enter_context(
+        mock.patch.object(subprocess, 'Popen', autospec=True)
+    )
+
+    for local_dest in ('localhost', '127.0.0.1', '::1'):
+      args = self.parse_args(['--fido-forwarding=true', local_dest, 'attach'])
+      with self.assertRaisesRegex(
+          RuntimeError,
+          re.escape(
+              '--fido-forwarding is not supported for local destination'
+          ),
+      ):
+        wprs.attach(args)
+
+      run_args = self.parse_args(
+          ['--fido-forwarding=true', local_dest, 'run', 'foot']
+      )
+      with self.assertRaisesRegex(
+          RuntimeError,
+          re.escape('already access local security keys directly'),
+      ):
+        wprs.run(run_args)
+
+    for direct_dest in (
+        f'unix://{os.path.join(self.runtime_dir, "missing-direct.sock")}',
+        'tcp://127.0.0.1:4444',
+        'vsock://3:4444',
+        f'quic://{"a" * 64}@127.0.0.1:4443',
+    ):
+      args = self.parse_args([
+          '--fido-forwarding=true',
+          '--fidofwd-remote-socket=/run/fidofwd/fidofwd.sock',
+          direct_dest,
+          'attach',
+      ])
+      with self.assertRaisesRegex(
+          RuntimeError,
+          re.escape(
+              'direct non-SSH transports do not have an SSH tunnel to forward'
+              ' /run/fidofwd/fidofwd.sock'
+          ),
+      ):
+        wprs.attach(args)
+
+    self.assertEqual(mock_run.mock_calls, [])
+    self.assertEqual(mock_popen.mock_calls, [])
+
+    # Setting fido_forwarding in default config must not break `wprs list`.
+    self._write_json(wprs.default_config_file_path(), {'fido_forwarding': True})
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+      self.assertEqual(wprs.main(['list']), 0)
+
+    self.assertIn('No wprs sessions found.', out.getvalue())
+
+  def test_ssh_forward_cancel_retry_and_stop_tunnel_with_fidofwd(self) -> None:
+    dest_hash = 'f1d0abcd1234567890abcdef12345678'
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    mock_remote_dir = self.enter_context(
+        mock.patch.object(
+            wprs,
+            'remote_socket_dir',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'pulse_socket', autospec=True, return_value='/run/pulse/native'
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(args=['ssh'], returncode=0),
+        )
+    )
+
+    args = self.parse_args([
+        '--fido-forwarding=true',
+        '--fidofwd-remote-socket=/run/fidofwd/custom.sock',
+        'myhost',
+        'attach',
+    ])
+    wprs_sock = wprs.get_wprs_socket_path(args)
+    fido_sock = wprs.get_fidofwd_socket_path(args)
+    self.assertEqual(
+        fido_sock, os.path.join(self.runtime_dir, f'fidofwd_{dest_hash}.sock')
+    )
+
+    wprs.forward_sockets(args)
+    wprs.cancel_socket_forwards(args)
+    self.assertEqual(
+        mock_run.mock_calls,
+        [
+            mock.call(
+                wprs.ssh_common_args()
+                + [
+                    '-O',
+                    'forward',
+                    '-L',
+                    f'{wprs_sock}:/run/user/1000/wprs.sock',
+                    '-R',
+                    '/run/user/1000/wprs-pulse:/run/pulse/native',
+                    '-L',
+                    f'{fido_sock}:/run/fidofwd/custom.sock',
+                    'myhost',
+                ],
+                env=os.environ,
+                check=True,
+            ),
+            mock.call(
+                wprs.ssh_common_args()
+                + [
+                    '-O',
+                    'cancel',
+                    '-L',
+                    f'{wprs_sock}:/run/user/1000/wprs.sock',
+                    '-R',
+                    '/run/user/1000/wprs-pulse:/run/pulse/native',
+                    '-L',
+                    f'{fido_sock}:/run/fidofwd/custom.sock',
+                    'myhost',
+                ],
+                env=os.environ,
+            ),
+        ],
+    )
+
+    # With forward_wprs_socket=False and pulseaudio_forwarding=False,
+    # fidofwd-only forwarding does not need remote_socket_dir().
+    mock_run.reset_mock()
+    mock_remote_dir.reset_mock()
+    args_fido_only = self.parse_args([
+        '--fido-forwarding=true',
+        '--pulseaudio-forwarding=false',
+        'myhost',
+        'attach',
+    ])
+    wprs.forward_sockets(args_fido_only, forward_wprs_socket=False)
+    self.assertEqual(mock_remote_dir.mock_calls, [])
+    self.assertEqual(
+        mock_run.mock_calls,
+        [
+            mock.call(
+                wprs.ssh_common_args()
+                + [
+                    '-O',
+                    'forward',
+                    '-L',
+                    f'{fido_sock}:/run/fidofwd/fidofwd.sock',
+                    'myhost',
+                ],
+                env=os.environ,
+                check=True,
+            )
+        ],
+    )
+
+    # `_forward_sockets_with_retry` unlinks stale fidofwd socket before forward
+    # and on retry after canceling stale forwards.
+    with open(fido_sock, 'w', encoding='utf-8') as f:
+      f.write('')
+
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'check_ssh_tunnel', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(mock.patch.object(time, 'sleep', autospec=True))
+    events: list[str] = []
+
+    def fake_forward(
+        a: argparse.Namespace, *, forward_wprs_socket: bool = True
+    ) -> None:
+      del a
+      events.append(f'forward:{forward_wprs_socket}:{os.path.exists(fido_sock)}')
+      if len(events) == 1:
+        # Recreate stale file to verify retry also unlinks it after cancel.
+        with open(fido_sock, 'w', encoding='utf-8') as f:
+          f.write('')
+
+        raise subprocess.CalledProcessError(255, ['ssh'])
+
+    mock_cancel = self.enter_context(
+        mock.patch.object(wprs, 'cancel_socket_forwards', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'forward_sockets', autospec=True, side_effect=fake_forward
+        )
+    )
+    wprs._forward_sockets_with_retry(args_fido_only, forward_wprs_socket=False)
+    # First attempt preserves an existing socket on a healthy tunnel (so an
+    # already-registered OpenSSH `-L` forward is not broken); retry unlinks it
+    # after `cancel_socket_forwards`.
+    self.assertEqual(
+        events, ['forward:False:True', 'forward:False:False']
+    )
+    self.assertEqual(
+        mock_cancel.mock_calls,
+        [mock.call(args_fido_only, forward_wprs_socket=False)],
+    )
+
+    # `stop_ssh_tunnel` unlinks both wprs and fidofwd sockets, preserving ctrl.
+    ctrl_sock = wprs.get_wprs_control_socket_path(args)
+    for sock_path in (wprs_sock, fido_sock, ctrl_sock):
+      with open(sock_path, 'w', encoding='utf-8') as f:
+        f.write('')
+
+    mock_run.reset_mock()
+    wprs.stop_ssh_tunnel(self.parse_args(['myhost', 'detach']))
+    self.assertFalse(os.path.exists(wprs_sock))
+    self.assertFalse(os.path.exists(fido_sock))
+    self.assertTrue(os.path.exists(ctrl_sock))
+
+  def test_attach_quic_strict_forwards_fidofwd_and_supervises_after_wprsc(
+      self,
+  ) -> None:
+    client_id = '11' * 32
+    server_id = '22' * 32
+    dest_hash = 'quicfido1234567890abcdef'
+    fake_fidofwd = self._make_fake_fidofwd_bin()
+    ssh_cfg = wprs._ResolvedSshConfig(
+        destination_hash=dest_hash,
+        keepalive_args=(),
+        hostname='10.20.30.40',
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, '_resolve_ssh_config', autospec=True, return_value=ssh_cfg
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'check_ssh_tunnel', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_wprsc_quic_id',
+            autospec=True,
+            return_value=(client_id, None),
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_prepare_remote_attach_with_quic_bootstrap',
+            autospec=True,
+            return_value=(
+                '/run/user/1000',
+                {
+                    'endpoint_id': server_id,
+                    'direct_addrs': ['0.0.0.0:4443'],
+                    'relay_url': None,
+                    'mdns': False,
+                },
+                None,
+            ),
+        )
+    )
+    mock_forward = self.enter_context(
+        mock.patch.object(wprs, 'forward_sockets', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'has_systemd_user', autospec=True, return_value=False
+        )
+    )
+
+    fake_wprsc = mock.create_autospec(subprocess.Popen, instance=True)
+    fake_wprsc.pid = 7001
+    fake_fido_proc = mock.create_autospec(subprocess.Popen, instance=True)
+    fake_fido_proc.pid = 7002
+    mock_popen = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'Popen',
+            autospec=True,
+            side_effect=[fake_wprsc, fake_fido_proc],
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'query_capabilities',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=False),
+        )
+    )
+
+    args = self.parse_args([
+        '--quic',
+        '--quic-fallback=false',
+        '--pulseaudio-forwarding=false',
+        '--fido-forwarding=true',
+        f'--fidofwd-path={fake_fidofwd}',
+        '--fidofwd-args=--no-prompt --prompt-delay-ms 50',
+        'myhost',
+        'attach',
+    ])
+    wprs.attach(args)
+
+    # Even with --quic-fallback=false and --pulseaudio-forwarding=false,
+    # fidofwd socket forwarding runs with forward_wprs_socket=False.
+    self.assertEqual(
+        mock_forward.mock_calls, [mock.call(args, forward_wprs_socket=False)]
+    )
+    self.assertEqual(len(mock_popen.mock_calls), 2)
+    fidofwd_cmd = mock_popen.mock_calls[1].args[0]
+    expected_fido_sock = os.path.join(
+        self.runtime_dir, f'fidofwd_{dest_hash}.sock'
+    )
+    self.assertEqual(
+        fidofwd_cmd,
+        [
+            fake_fidofwd,
+            '--socket',
+            expected_fido_sock,
+            '--no-prompt',
+            '--prompt-delay-ms',
+            '50',
+        ],
+    )
+
+    session_entry = wprs.find_session_by_hash(dest_hash)
+    assert session_entry is not None
+    _, record = session_entry
+    self.assertEqual(record.transport, 'quic')
+    self.assertEqual(record.fidofwd_socket_path, expected_fido_sock)
+    self.assertIsNone(record.fidofwd_unit_name)
+    self.assertEqual(record.fidofwd_pid, 7002)
+    self.assertEqual(
+        record.fidofwd_log_file,
+        os.path.join(self.state_dir, 'wprs', f'fidofwd_{dest_hash[:12]}.log'),
+    )
+    assert record.fidofwd_log_file is not None
+    self.assertEqual(stat.S_IMODE(os.stat(record.fidofwd_log_file).st_mode), 0o600)
+
+  def test_fidofwd_systemd_supervision_reuse_and_detach_without_flag(
+      self,
+  ) -> None:
+    dest_hash = 'abcdef0123456789abcdef0123456789'
+    fake_fidofwd = self._make_fake_fidofwd_bin()
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'has_systemd_user', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'check_ssh_tunnel', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'prepare_remote_attach',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(wprs, 'forward_sockets', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'query_capabilities',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=False),
+        )
+    )
+    clean_env = {
+        'WAYLAND_DISPLAY': 'wayland-1',
+        'XDG_RUNTIME_DIR': self.runtime_dir,
+        'XDG_CONFIG_HOME': self.config_dir,
+        'XDG_CURRENT_DESKTOP': 'sway',
+        'PATH': '/usr/bin',
+        'HOME': '/home/alice',
+        'UNRELATED_SECRET': 'nope',
+    }
+    self.enter_context(mock.patch.dict(os.environ, clean_env, clear=True))
+
+    wprsc_unit = wprs.systemd_unit_name(dest_hash)
+    fido_unit = wprs.fidofwd_systemd_unit_name(dest_hash)
+    self.assertEqual(fido_unit, 'wprs-fidofwd-abcdef012345.service')
+
+    mock_unit_active = self.enter_context(
+        mock.patch.object(
+            wprs, 'is_systemd_unit_active', autospec=True, return_value=False
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            side_effect=[
+                # wprsc: reset-failed, systemd-run, show MainPID
+                subprocess.CompletedProcess(args=['systemctl'], returncode=0),
+                subprocess.CompletedProcess(args=['systemd-run'], returncode=0),
+                subprocess.CompletedProcess(
+                    args=['systemctl'], returncode=0, stdout='5001\n'
+                ),
+                # fidofwd: reset-failed, systemd-run, show MainPID
+                subprocess.CompletedProcess(args=['systemctl'], returncode=0),
+                subprocess.CompletedProcess(args=['systemd-run'], returncode=0),
+                subprocess.CompletedProcess(
+                    args=['systemctl'], returncode=0, stdout='5002\n'
+                ),
+            ],
+        )
+    )
+
+    args = self.parse_args([
+        '--fido-forwarding=true',
+        f'--fidofwd-path={fake_fidofwd}',
+        '--fidofwd-args=--prompt-delay-ms=100',
+        'myhost',
+        'attach',
+    ])
+    wprs.attach(args)
+
+    fido_sock = wprs.get_fidofwd_socket_path(args)
+    systemd_call_cmd = mock_run.mock_calls[4].args[0]
+    self.assertEqual(systemd_call_cmd[0:4], [
+        'systemd-run',
+        '--user',
+        f'--unit={fido_unit}',
+        '--description=fidofwd session for myhost',
+    ])
+    self.assertIn('--setenv=WAYLAND_DISPLAY=wayland-1', systemd_call_cmd)
+    self.assertIn(
+        f'--setenv=XDG_RUNTIME_DIR={self.runtime_dir}', systemd_call_cmd
+    )
+    self.assertIn('--setenv=RUST_BACKTRACE=1', systemd_call_cmd)
+    self.assertFalse(
+        any('UNRELATED_SECRET' in tok for tok in systemd_call_cmd)
+    )
+    sep_idx = systemd_call_cmd.index('--')
+    self.assertEqual(
+        systemd_call_cmd[sep_idx + 1 :],
+        [fake_fidofwd, '--socket', fido_sock, '--prompt-delay-ms=100'],
+    )
+
+    session_entry = wprs.find_session_by_hash(dest_hash)
+    assert session_entry is not None
+    _, record = session_entry
+    self.assertEqual(record.fidofwd_socket_path, fido_sock)
+    self.assertEqual(record.fidofwd_unit_name, fido_unit)
+    self.assertEqual(record.fidofwd_pid, 5002)
+    self.assertIsNone(record.fidofwd_log_file)
+
+    # Repeated attach preserves both live wprsc and live fidofwd without
+    # spawning a second unit.
+    mock_run.reset_mock()
+    mock_run.side_effect = None
+    mock_unit_active.return_value = True
+    wprs.attach(args)
+    self.assertEqual(mock_run.mock_calls, [])
+
+    # Detaching WITHOUT --fido-forwarding stops BOTH wprsc and fidofwd units
+    # and unlinks fidofwd_<hash>.sock.
+    with open(fido_sock, 'w', encoding='utf-8') as f:
+      f.write('')
+
+    mock_stop_unit = self.enter_context(
+        mock.patch.object(wprs, 'stop_systemd_unit', autospec=True)
+    )
+    mock_run.return_value = subprocess.CompletedProcess(
+        args=['ssh'], returncode=0
+    )
+    detach_args = self.parse_args(['myhost', 'detach'])
+    self.assertFalse(detach_args.fido_forwarding)
+    wprs.detach(detach_args)
+
+    self.assertEqual(
+        mock_stop_unit.mock_calls,
+        [mock.call(wprsc_unit), mock.call(fido_unit, label='fidofwd')],
+    )
+    self.assertFalse(os.path.exists(fido_sock))
+    self.assertIsNone(wprs.find_session_by_hash(dest_hash))
+
+  def test_fidofwd_not_started_if_wprsc_fails(self) -> None:
+    dest_hash = 'deadbeef1234567890abcdef12345678'
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'check_ssh_tunnel', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'prepare_remote_attach',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(wprs, 'forward_sockets', autospec=True)
+    )
+    mock_start_fido = self.enter_context(
+        mock.patch.object(wprs, 'maybe_start_fidofwd', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'maybe_start_wprsc',
+            autospec=True,
+            side_effect=RuntimeError('wprsc exited'),
+        )
+    )
+    args = self.parse_args(['--fido-forwarding=true', 'myhost', 'attach'])
+    with self.assertRaisesRegex(RuntimeError, 'wprsc exited'):
+      wprs.attach(args)
+
+    self.assertEqual(mock_start_fido.mock_calls, [])
+
+  def test_fidofwd_missing_binary_and_spawn_errors_are_actionable(
+      self,
+  ) -> None:
+    dest_hash = 'deadbeef1234567890abcdef12345678'
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    missing_bin = os.path.join(self.runtime_dir, 'no-such-fidofwd')
+    args_missing = self.parse_args([
+        '--fido-forwarding=true',
+        f'--fidofwd-path={missing_bin}',
+        'myhost',
+        'attach',
+    ])
+    with self.assertRaisesRegex(
+        FileNotFoundError,
+        f'{re.escape(missing_bin)}.*{re.escape("fidofwd/")}.*{re.escape("--fidofwd-path")}',
+    ):
+      wprs.maybe_start_fidofwd(args_missing)
+
+    # Non-executable file is also rejected clearly.
+    non_exec = os.path.join(self.runtime_dir, 'non-exec-fidofwd')
+    with open(non_exec, 'w', encoding='utf-8') as f:
+      f.write('not executable\n')
+
+    os.chmod(non_exec, 0o644)
+    args_non_exec = self.parse_args([
+        '--fido-forwarding=true',
+        f'--fidofwd-path={non_exec}',
+        'myhost',
+        'attach',
+    ])
+    with self.assertRaisesRegex(
+        FileNotFoundError,
+        f'{re.escape(non_exec)}.*{re.escape("--fidofwd-path")}',
+    ):
+      wprs.maybe_start_fidofwd(args_non_exec)
+
+    # systemd-run failure raises a clear RuntimeError naming unit and path.
+    fake_fidofwd = self._make_fake_fidofwd_bin()
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'has_systemd_user', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, '_reset_failed_systemd_unit', autospec=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            side_effect=subprocess.CalledProcessError(1, ['systemd-run']),
+        )
+    )
+    args_sysd = self.parse_args([
+        '--fido-forwarding=true',
+        f'--fidofwd-path={fake_fidofwd}',
+        'myhost',
+        'attach',
+    ])
+    with self.assertRaisesRegex(
+        RuntimeError,
+        f'{re.escape("wprs-fidofwd-deadbeef1234.service")}.*{re.escape("--fidofwd-path")}',
+    ):
+      wprs.maybe_start_fidofwd(args_sysd)
+
+  def test_wprsc_restart_stops_old_fidofwd_without_unlinking_forwarded_socket(
+      self,
+  ) -> None:
+    dest_hash = '5566778899aabbccddeeff0011223344'
+    fido_sock = os.path.join(self.runtime_dir, f'fidofwd_{dest_hash}.sock')
+    wprs_sock = os.path.join(self.runtime_dir, f'wprs_{dest_hash}.sock')
+    ctrl_sock = os.path.join(self.runtime_dir, f'wprsc-ctrl_{dest_hash}.sock')
+    for path in (fido_sock, wprs_sock, ctrl_sock):
+      with open(path, 'w', encoding='utf-8') as f:
+        f.write('')
+
+    wprs.save_session_record(
+        wprs.SessionRecord(
+            version=1,
+            destination='myhost',
+            destination_hash=dest_hash,
+            supervisor='detached',
+            unit_name=None,
+            pid=4010,
+            log_file=None,
+            socket_path=wprs_sock,
+            control_socket_path=ctrl_sock,
+            wprsc_cmd=['wprsc', '--old'],
+            wprsc_env={'WAYLAND_DEBUG': '0', 'RUST_BACKTRACE': '1'},
+            ssh_tunnel_args=[],
+            started_at='2026-12-08T00:00:00Z',
+            transport='ssh',
+            fidofwd_socket_path=fido_sock,
+            fidofwd_unit_name=None,
+            fidofwd_pid=4011,
+            fidofwd_log_file=None,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    mock_stop_pid = self.enter_context(
+        mock.patch.object(wprs, 'stop_detached_pid', autospec=True)
+    )
+
+    # stop_wprsc stops both wprsc and fidofwd, but preserves the SSH-owned
+    # forwarded fidofwd_<hash>.sock (unlinked by stop_ssh_tunnel/detach).
+    wprs.stop_wprsc(self.parse_args(['myhost', 'attach']))
+    self.assertEqual(
+        mock_stop_pid.mock_calls,
+        [
+            mock.call(4010),
+            mock.call(4011, label='fidofwd', kill_on_timeout=True),
+        ],
+    )
+    self.assertTrue(os.path.exists(fido_sock))
+    self.assertTrue(os.path.exists(wprs_sock))
+    self.assertFalse(os.path.exists(ctrl_sock))
+
+  def test_fidofwd_detached_reuse_sigkill_escalation_and_detach_all(
+      self,
+  ) -> None:
+    # Verify stop_detached_pid escalates SIGTERM -> SIGKILL when requested.
+    mock_killpg = self.enter_context(
+        mock.patch.object(os, 'killpg', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(wprs, 'is_pid_alive', autospec=True, return_value=True)
+    )
+    self.enter_context(mock.patch.object(time, 'sleep', autospec=True))
+    self.enter_context(
+        mock.patch.object(
+            time, 'monotonic', autospec=True, side_effect=[0.0, 0.05, 2.5]
+        )
+    )
+    wprs.stop_detached_pid(
+        8888,
+        timeout_s=2.0,
+        poll_interval_s=0.05,
+        label='fidofwd',
+        kill_on_timeout=True,
+    )
+    self.assertEqual(
+        mock_killpg.mock_calls,
+        [mock.call(8888, signal.SIGTERM), mock.call(8888, signal.SIGKILL)],
+    )
+
+    # Verify detached reuse on repeated attach and teardown via detach_all.
+    dest_hash = '1234abcd5678ef901234abcd5678ef90'
+    fido_sock = os.path.join(self.runtime_dir, f'fidofwd_{dest_hash}.sock')
+    wprs_sock = os.path.join(self.runtime_dir, f'wprs_{dest_hash}.sock')
+    ctrl_sock = os.path.join(self.runtime_dir, f'wprsc-ctrl_{dest_hash}.sock')
+    for path in (fido_sock, wprs_sock, ctrl_sock):
+      with open(path, 'w', encoding='utf-8') as f:
+        f.write('')
+
+    record = wprs.SessionRecord(
+        version=1,
+        destination='myhost',
+        destination_hash=dest_hash,
+        supervisor='detached',
+        unit_name=None,
+        pid=9001,
+        log_file=os.path.join(self.state_dir, 'wprs', 'wprsc.log'),
+        socket_path=wprs_sock,
+        control_socket_path=ctrl_sock,
+        wprsc_cmd=['wprsc'],
+        wprsc_env={'WAYLAND_DEBUG': '0', 'RUST_BACKTRACE': '1'},
+        ssh_tunnel_args=['-p', '2222'],
+        started_at='2026-12-08T00:00:00Z',
+        transport='ssh',
+        fidofwd_socket_path=fido_sock,
+        fidofwd_unit_name=None,
+        fidofwd_pid=9002,
+        fidofwd_log_file=os.path.join(self.state_dir, 'wprs', 'fidofwd.log'),
+    )
+    session_path = wprs.save_session_record(record)
+
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    mock_popen = self.enter_context(
+        mock.patch.object(subprocess, 'Popen', autospec=True)
+    )
+    args = self.parse_args(['--fido-forwarding=true', 'myhost', 'attach'])
+    # Live detached fidofwd for same socket is preserved without spawning.
+    wprs.maybe_start_fidofwd(args)
+    self.assertEqual(mock_popen.mock_calls, [])
+
+    mock_stop_detached = self.enter_context(
+        mock.patch.object(wprs, 'stop_detached_pid', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(args=['ssh'], returncode=0),
+        )
+    )
+    rc = wprs.detach_all()
+    self.assertEqual(rc, 0)
+    self.assertEqual(
+        mock_stop_detached.mock_calls,
+        [
+            mock.call(9001),
+            mock.call(9002, label='fidofwd', kill_on_timeout=True),
+        ],
+    )
+    for path in (fido_sock, wprs_sock, ctrl_sock, session_path):
+      self.assertFalse(os.path.exists(path))
+
+  def test_session_record_v1_compat_and_info_fidofwd_display(self) -> None:
+    # Existing v1 JSON without fidofwd_* fields loads cleanly with None values.
+    v1_dict = {
+        'version': 1,
+        'destination': 'legacy-host',
+        'destination_hash': 'aabbccdd11223344aabbccdd11223344',
+        'supervisor': 'detached',
+        'unit_name': None,
+        'pid': 1234,
+        'log_file': None,
+        'socket_path': '/tmp/wprs_legacy.sock',
+        'control_socket_path': '/tmp/wprsc-ctrl_legacy.sock',
+        'wprsc_cmd': ['wprsc'],
+        'wprsc_env': {},
+        'ssh_tunnel_args': [],
+        'started_at': '2026-12-08T00:00:00Z',
+        'transport': 'ssh',
+    }
+    legacy_rec = wprs.SessionRecord.from_dict(v1_dict)
+    self.assertIsNone(legacy_rec.fidofwd_socket_path)
+    self.assertIsNone(legacy_rec.fidofwd_unit_name)
+    self.assertIsNone(legacy_rec.fidofwd_pid)
+    self.assertIsNone(legacy_rec.fidofwd_log_file)
+
+    # Wrong types for optional fidofwd fields are rejected.
+    for bad_field, bad_val in (
+        ('fidofwd_socket_path', 123),
+        ('fidofwd_unit_name', True),
+        ('fidofwd_pid', True),
+        ('fidofwd_pid', 'not-an-int'),
+        ('fidofwd_log_file', ['x']),
+    ):
+      bad_dict = dict(v1_dict)
+      bad_dict[bad_field] = bad_val
+      with self.assertRaises(ValueError):
+        wprs.SessionRecord.from_dict(bad_dict)
+
+    # `wprs info` stays unchanged when fidofwd is disabled, and reports
+    # concise fidofwd status + socket when configured.
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_binary',
+            autospec=True,
+            return_value={
+                'path': '/usr/bin/wprsc',
+                'build_info': {
+                    'version': '0.1.0',
+                    'simd_tier': 'avx2',
+                    'schema_hash': 'same1234',
+                    'features': [],
+                },
+                'error': None,
+            },
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_resolve_local_wprsd_binary_path',
+            autospec=True,
+            return_value=None,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_check_ssh_control_master_silent',
+            autospec=True,
+            return_value=False,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_remote_doctor',
+            autospec=True,
+            return_value={'reachable': False, 'error': 'offline'},
+        )
+    )
+    self.enter_context(
+        mock.patch.object(wprs, 'is_pid_alive', autospec=True, return_value=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'is_systemd_unit_active', autospec=True, return_value=True
+        )
+    )
+
+    wprs.save_session_record(legacy_rec)
+    snap_plain, _ = wprs.collect_info_snapshot(
+        self.parse_args(['info', 'legacy-host'])
+    )
+    self.assertNotIn('fidofwd', snap_plain['local']['session'])
+    self.assertNotIn('fidofwd.sock', snap_plain['local']['sockets'])
+    human_plain = wprs.format_info_human(snap_plain)
+    self.assertNotIn('fidofwd', human_plain)
+
+    fido_sock = os.path.join(self.runtime_dir, 'fidofwd_fido1234.sock')
+    fido_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    fido_srv.bind(fido_sock)
+    self.addCleanup(fido_srv.close)
+
+    fido_rec = wprs.SessionRecord(
+        version=1,
+        destination='fido-host',
+        destination_hash='fido1234567890abcdef1234567890ab',
+        supervisor='systemd',
+        unit_name='wprs-wprsc-fido12345678.service',
+        pid=2222,
+        log_file=None,
+        socket_path=os.path.join(self.runtime_dir, 'wprs_fido1234.sock'),
+        control_socket_path=os.path.join(
+            self.runtime_dir, 'wprsc-ctrl_fido1234.sock'
+        ),
+        wprsc_cmd=['wprsc'],
+        wprsc_env={},
+        ssh_tunnel_args=[],
+        started_at='2026-12-08T00:00:00Z',
+        transport='ssh',
+        fidofwd_socket_path=fido_sock,
+        fidofwd_unit_name='wprs-fidofwd-fido12345678.service',
+        fidofwd_pid=3333,
+        fidofwd_log_file=None,
+    )
+    wprs.save_session_record(fido_rec)
+
+    snap_fido, _ = wprs.collect_info_snapshot(
+        self.parse_args(['info', 'fido-host'])
+    )
+    fido_summary = snap_fido['local']['session']['fidofwd']
+    self.assertEqual(
+        fido_summary,
+        {
+            'alive': True,
+            'supervisor': 'systemd',
+            'unit_name': 'wprs-fidofwd-fido12345678.service',
+            'pid': 3333,
+            'socket_path': fido_sock,
+            'log_file': None,
+        },
+    )
+    self.assertEqual(
+        snap_fido['local']['sockets']['fidofwd.sock']['kind'], 'socket'
+    )
+    human_fido = wprs.format_info_human(snap_fido)
+    self.assertIn(
+        '  fidofwd:   active  supervisor=systemd'
+        '  target=wprs-fidofwd-fido12345678.service',
+        human_fido,
+    )
+    self.assertIn('fidofwd.sock', human_fido)
+
+    # No-destination `wprs info` shows fidofwd suffix only for sessions with it.
+    snap_all, _ = wprs.collect_info_snapshot(self.parse_args(['info']))
+    human_all = wprs.format_info_human(snap_all)
+    self.assertIn('- fido-host (ssh, active, fidofwd=active)', human_all)
+    self.assertIn('- legacy-host (ssh, active)\n', human_all + '\n')
 
 
 if __name__ == '__main__':
