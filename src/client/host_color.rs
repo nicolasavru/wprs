@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Host-derived color palette and border color/width configuration types.
+//! Host-derived color palette and host color / border width configuration types.
 
 use std::fmt;
 use std::str::FromStr;
@@ -239,28 +239,28 @@ pub fn derive_host_color(
     HOST_COLOR_PALETTE[index]
 }
 
-/// Configuration for optional colored borders around remote `xdg_toplevel`
-/// windows in `wprsc`.
+/// Configuration for optional host-identifying colors (such as window borders
+/// and icon badges) in `wprsc`.
 ///
 /// Serializes and parses as `"off"`, `"auto"`, or a hex color string
 /// (`"#RGB"`, `"#RGBA"`, `"#RRGGBB"`, `"#RRGGBBAA"`).
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
-pub enum BorderColor {
+pub enum HostColor {
     #[default]
     Off,
     Auto,
     Fixed(Rgba8),
 }
 
-impl BorderColor {
-    /// Returns whether border rendering is enabled (`Auto` or `Fixed`).
+impl HostColor {
+    /// Returns whether host coloring is enabled (`Auto` or `Fixed`).
     #[inline]
     pub const fn is_enabled(self) -> bool {
         !matches!(self, Self::Off)
     }
 
-    /// Resolves the active border color for the current remote host, or `None`
-    /// when disabled (`Off`).
+    /// Resolves the active color for the current remote host, or `None` when
+    /// disabled (`Off`).
     pub fn resolve(
         self,
         remote_host_id: [u8; 16],
@@ -279,7 +279,7 @@ impl BorderColor {
     }
 }
 
-impl fmt::Display for BorderColor {
+impl fmt::Display for HostColor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Off => f.write_str("off"),
@@ -289,7 +289,7 @@ impl fmt::Display for BorderColor {
     }
 }
 
-impl FromStr for BorderColor {
+impl FromStr for HostColor {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self> {
@@ -303,18 +303,18 @@ impl FromStr for BorderColor {
             return Ok(Self::Fixed(Rgba8::from_str(s)?));
         }
         bail!(
-            "Invalid border color {s:?}: expected \"off\", \"auto\", or hex color #RGB/#RGBA/#RRGGBB/#RRGGBBAA."
+            "Invalid host color {s:?}: expected \"off\", \"auto\", or hex color #RGB/#RGBA/#RRGGBB/#RRGGBBAA."
         );
     }
 }
 
-impl Serialize for BorderColor {
+impl Serialize for HostColor {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.to_string())
     }
 }
 
-impl<'de> Deserialize<'de> for BorderColor {
+impl<'de> Deserialize<'de> for HostColor {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
         Self::from_str(&s).map_err(serde::de::Error::custom)

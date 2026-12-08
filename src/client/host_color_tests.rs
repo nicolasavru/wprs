@@ -197,52 +197,52 @@ fn test_host_color_palette_and_deterministic_derivation() {
 }
 
 #[test]
-fn test_border_color_and_width_parsing_and_ron() {
-    assert_eq!(BorderColor::default(), BorderColor::Off);
-    assert!(!BorderColor::Off.is_enabled());
-    assert!(BorderColor::Auto.is_enabled());
-    assert!(BorderColor::Fixed(Rgba8::rgb(1, 2, 3)).is_enabled());
+fn test_host_color_and_border_width_parsing_and_ron() {
+    assert_eq!(HostColor::default(), HostColor::Off);
+    assert!(!HostColor::Off.is_enabled());
+    assert!(HostColor::Auto.is_enabled());
+    assert!(HostColor::Fixed(Rgba8::rgb(1, 2, 3)).is_enabled());
 
-    assert_eq!(BorderColor::from_str("off").unwrap(), BorderColor::Off);
-    assert_eq!(BorderColor::from_str("OFF").unwrap(), BorderColor::Off);
-    assert_eq!(BorderColor::from_str("auto").unwrap(), BorderColor::Auto);
-    assert_eq!(BorderColor::from_str("Auto").unwrap(), BorderColor::Auto);
+    assert_eq!(HostColor::from_str("off").unwrap(), HostColor::Off);
+    assert_eq!(HostColor::from_str("OFF").unwrap(), HostColor::Off);
+    assert_eq!(HostColor::from_str("auto").unwrap(), HostColor::Auto);
+    assert_eq!(HostColor::from_str("Auto").unwrap(), HostColor::Auto);
     assert_eq!(
-        BorderColor::from_str("#3a7").unwrap(),
-        BorderColor::Fixed(Rgba8::rgb(0x33, 0xaa, 0x77))
+        HostColor::from_str("#3a7").unwrap(),
+        HostColor::Fixed(Rgba8::rgb(0x33, 0xaa, 0x77))
     );
     assert_eq!(
-        BorderColor::from_str("#12345680").unwrap(),
-        BorderColor::Fixed(Rgba8::new(0x12, 0x34, 0x56, 0x80))
+        HostColor::from_str("#12345680").unwrap(),
+        HostColor::Fixed(Rgba8::new(0x12, 0x34, 0x56, 0x80))
     );
 
     for bad in ["", "none", "true", "red", "ff0000", "#12345", "auto "] {
         assert!(
-            BorderColor::from_str(bad).is_err(),
+            HostColor::from_str(bad).is_err(),
             "expected error for {bad:?}"
         );
     }
 
     for color in [
-        BorderColor::Off,
-        BorderColor::Auto,
-        BorderColor::Fixed(Rgba8::rgb(0x12, 0x34, 0x56)),
-        BorderColor::Fixed(Rgba8::new(0x12, 0x34, 0x56, 0x80)),
+        HostColor::Off,
+        HostColor::Auto,
+        HostColor::Fixed(Rgba8::rgb(0x12, 0x34, 0x56)),
+        HostColor::Fixed(Rgba8::new(0x12, 0x34, 0x56, 0x80)),
     ] {
         let ron_str = ron::to_string(&color).unwrap();
-        assert_eq!(ron::from_str::<BorderColor>(&ron_str).unwrap(), color);
+        assert_eq!(ron::from_str::<HostColor>(&ron_str).unwrap(), color);
     }
-    assert!(ron::from_str::<BorderColor>("\"red\"").is_err());
-    assert!(ron::from_str::<BorderColor>("\"123456\"").is_err());
+    assert!(ron::from_str::<HostColor>("\"red\"").is_err());
+    assert!(ron::from_str::<HostColor>("\"123456\"").is_err());
 
-    assert_eq!(BorderColor::Off.resolve([1; 16], [2; 16], "[a] "), None);
+    assert_eq!(HostColor::Off.resolve([1; 16], [2; 16], "[a] "), None);
     assert_eq!(
-        BorderColor::Auto.resolve([1; 16], [2; 16], "[a] "),
+        HostColor::Auto.resolve([1; 16], [2; 16], "[a] "),
         Some(derive_host_color([1; 16], [2; 16], "[a] "))
     );
     let fixed = Rgba8::new(0xaa, 0xbb, 0xcc, 0xdd);
     assert_eq!(
-        BorderColor::Fixed(fixed).resolve([1; 16], [2; 16], "[a] "),
+        HostColor::Fixed(fixed).resolve([1; 16], [2; 16], "[a] "),
         Some(fixed)
     );
 
