@@ -81,6 +81,7 @@ use crate::args;
 use crate::args::DmabufMode;
 use crate::compositor_utils;
 use crate::constants;
+use crate::file_dnd;
 use crate::filtering;
 use crate::local_dmabuf::PlannedDmabufFeedbackTranche;
 use crate::local_dmabuf::plan_local_dmabuf_feedback_tranches;
@@ -2340,6 +2341,8 @@ impl WprsServerState {
             return;
         }
         self.pipe_pump.cancel_all(false);
+        self.outbound_file_drops.cancel_all();
+        self.file_drop_store.clear_all();
         self.clear_host_selections();
         self.data_device_state.selection.reset_peer_generations();
         self.reset_dnd_state();
@@ -4695,6 +4698,31 @@ impl WprsServerState {
                     );
                     return Ok(());
                 }
+                let file_mime_kind = self
+                    .session_ref()
+                    .file_dnd_enabled
+                    .then(|| file_dnd::file_dnd_mime_kind(&mime_type))
+                    .flatten();
+                if file_mime_kind.is_some()
+                    && !self
+                        .data_device_state
+                        .is_active_dnd_source_dropped(source_id)
+                {
+                    debug!(
+                        source_id,
+                        transfer_id = transfer_id.0,
+                        %mime_type,
+                        "Rejecting pre-drop file-DnD send request with immediate EOF."
+                    );
+                    writer.send_on_connection(
+                        conn_id,
+                        SendType::Object(Request::Data(DataRequest::TransferData(
+                            transfer_id,
+                            DataToTransfer::empty_eof(),
+                        ))),
+                    );
+                    return Ok(());
+                }
                 let (recv_fd, send_fd) = match pipe_pump::create_nonblocking_read_pipe() {
                     Ok(fds) => fds,
                     Err(err) => {
@@ -4722,22 +4750,88 @@ impl WprsServerState {
                     return Err(err);
                 }
                 _ = self.dh.flush_clients();
-                self.pipe_pump
-                    .start_read(transfer_id, recv_fd, move |chunk| {
-                        debug!(
-                            transfer_id = transfer_id.0,
-                            len = chunk.data.len(),
-                            eof = chunk.eof,
-                            "Streaming DnD chunk to client."
-                        );
-                        writer.send_on_connection(
-                            conn_id,
-                            SendType::Object(Request::Data(DataRequest::TransferData(
+                if let Some(mime_kind) = file_mime_kind {
+                    let allow_local_files = match self
+                        .data_device_state
+                        .active_dnd_source_client(source_id)
+                        .ok_or_else(|| anyhow!("active DnD source client missing"))
+                        .and_then(|client| {
+                            client
+                                .get_credentials(&self.dh)
+                                .map_err(|err| anyhow!("failed to read SO_PEERCRED: {err}"))
+                        })
+                        .and_then(|creds| {
+                            file_dnd::verify_peer_credentials_for_file_dnd(creds.uid, creds.pid)
+                        }) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            warn!(
+                                source_id,
+                                transfer_id = transfer_id.0,
+                                "Disabling local file DnD for untrusted or sandboxed client: {err}"
+                            );
+                            false
+                        },
+                    };
+                    let spawner = self.outbound_file_drops.spawner();
+                    self.pipe_pump.start_read_bounded(
+                        transfer_id,
+                        recv_fd,
+                        file_dnd::MAX_FILE_DND_URI_LIST_BYTES,
+                        move |outcome| {
+                            let stream_writer = writer.clone();
+                            file_dnd::dispatch_bounded_file_dnd_uri_list(
                                 transfer_id,
-                                chunk,
-                            ))),
-                        )
-                    });
+                                mime_kind,
+                                allow_local_files,
+                                outcome,
+                                &spawner,
+                                |chunk| {
+                                    writer.send_on_connection(
+                                        conn_id,
+                                        SendType::Object(Request::Data(DataRequest::TransferData(
+                                            transfer_id,
+                                            chunk,
+                                        ))),
+                                    );
+                                },
+                                move |msg, cancel| {
+                                    let is_abort =
+                                        matches!(msg, file_dnd::FileDropMessage::Abort { .. });
+                                    let wire_msg =
+                                        SendType::Object(Request::Data(DataRequest::FileDrop(msg)));
+                                    if is_abort {
+                                        stream_writer.send_on_connection(conn_id, wire_msg)
+                                    } else {
+                                        stream_writer.send_on_connection_bulk_paced(
+                                            conn_id,
+                                            wire_msg,
+                                            file_dnd::MAX_QUEUED_FILE_DROP_CHUNKS,
+                                            cancel,
+                                        )
+                                    }
+                                },
+                            );
+                        },
+                    );
+                } else {
+                    self.pipe_pump
+                        .start_read(transfer_id, recv_fd, move |chunk| {
+                            debug!(
+                                transfer_id = transfer_id.0,
+                                len = chunk.data.len(),
+                                eof = chunk.eof,
+                                "Streaming DnD chunk to client."
+                            );
+                            writer.send_on_connection(
+                                conn_id,
+                                SendType::Object(Request::Data(DataRequest::TransferData(
+                                    transfer_id,
+                                    chunk,
+                                ))),
+                            )
+                        });
+                }
             },
             DataEvent::SourceEvent(DataSourceEvent::DnDActionSelected { source_id, action }) => {
                 self.handle_dnd_source_action(source_id, action)
@@ -4836,6 +4930,16 @@ impl WprsServerState {
                     return Ok(());
                 }
                 self.pipe_pump.push_chunk(transfer_id, data);
+            },
+            DataEvent::FileDrop(msg) => {
+                if !self.session_ref().file_dnd_enabled || self.session_ref().session_locked {
+                    return Ok(());
+                }
+                file_dnd::handle_incoming_file_drop(
+                    msg,
+                    &mut self.file_drop_store,
+                    &mut self.pipe_pump,
+                );
             },
         }
 
@@ -5194,6 +5298,8 @@ impl WprsServerState {
             // drops `selection_focus`, so the currently focused client receives
             // `wl_data_device.selection(NULL)` before `wl_keyboard.leave`.
             self.pipe_pump.cancel_all(false);
+            self.outbound_file_drops.cancel_all();
+            self.file_drop_store.abort_all_in_progress();
             self.clear_host_selections();
             self.cancel_dnd_for_lock();
             let (
@@ -5400,6 +5506,10 @@ impl WprsServerState {
             },
             RecvType::Object(Event::SetTileCacheConfig(config)) => {
                 self.handle_set_tile_cache_config(config)
+            },
+            RecvType::Object(Event::SetFileDndEnabled(enabled)) => {
+                self.session_mut().file_dnd_enabled = enabled;
+                Ok(())
             },
             RecvType::Object(Event::OpenUrlResult(result)) => self.handle_open_url_result(result),
             RecvType::Object(Event::LoopbackOpen {

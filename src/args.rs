@@ -1764,6 +1764,13 @@ pub fn open_url_command() -> impl Parser<Option<Option<String>>> {
         .map(|cmd| cmd.map(Some))
 }
 
+pub fn allow_file_dnd() -> impl Parser<Option<bool>> {
+    bpaf::long("allow-file-dnd")
+        .argument::<bool>("BOOL")
+        .help("Allow opt-in bidirectional cross-machine file drag-and-drop (text/uri-list and x-special/gnome-copied-files) clamped to Copy-only (default false). Assumes all Wayland clients on wprsd share wprsd's filesystem trust level; outbound drags from clients in a different mount namespace or via symlinks are refused.")
+        .optional()
+}
+
 #[cfg(test)]
 #[path = "args_tests.rs"]
 mod tests;

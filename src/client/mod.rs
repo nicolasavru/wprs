@@ -115,6 +115,9 @@ use crate::client_utils::snapshot_rect_history;
 use crate::client_utils::subtract_rects_bounded;
 use crate::client_utils::tile_rects_in_bounds_and_disjoint;
 use crate::constants;
+use crate::file_dnd::FileDropStoreHost;
+use crate::file_dnd::ManagedDropStagingStore;
+use crate::file_dnd::OutboundFileDropTracker;
 use crate::filtering;
 use crate::filtering::SlotCopyRegion;
 use crate::local_dmabuf::DmabufV3SyncData;
@@ -343,6 +346,7 @@ use xdg_session::normalize_desktop_env;
 use xdg_session::unix_epoch_secs_now;
 use xdg_shell::RemoteXdgPopup;
 use xdg_shell::RemoteXdgToplevel;
+use xdg_toplevel_drag::ActiveHostDragMeta;
 use xdg_toplevel_drag::HostDndDragSlot;
 use xdg_toplevel_drag::HostXdgToplevelDrag;
 use xdg_toplevel_drag::HostXdgToplevelDragManager;
@@ -420,6 +424,7 @@ pub struct ClientOptions {
     pub allow_open_url: bool,
     pub allow_open_url_loopback: bool,
     pub open_url_command: Option<String>,
+    pub allow_file_dnd: bool,
 }
 
 impl Default for ClientOptions {
@@ -437,6 +442,7 @@ impl Default for ClientOptions {
             allow_open_url: false,
             allow_open_url_loopback: true,
             open_url_command: None,
+            allow_file_dnd: false,
         }
     }
 }
@@ -1566,14 +1572,19 @@ impl HostSelectionSource {
     }
 }
 
+pub(crate) struct TrackedDndOffer {
+    pub(crate) offer: DragOffer,
+    pub(crate) has_file_uri_mime: bool,
+}
+
 /// Clipboard, primary selection, and drag-and-drop state.
 pub(crate) struct SelectionState {
     pub(crate) coordinator: SelectionCoordinator<HostSelectionOffer, HostSelectionSource>,
     dnd_source: HostDndDragSlot<DragSource, HostXdgToplevelDrag>,
     pub(crate) next_dnd_offer_id: u64,
-    pub(crate) active_dnd_offer: Option<(u64, DragOffer)>,
+    pub(crate) active_dnd_offer: Option<(u64, TrackedDndOffer)>,
     pub(crate) active_internal_dnd_surface: Option<WlSurfaceId>,
-    pub(crate) dropped_dnd_offers: HashMap<u64, DragOffer>,
+    pub(crate) dropped_dnd_offers: HashMap<u64, TrackedDndOffer>,
 }
 
 impl SelectionState {
@@ -1602,9 +1613,15 @@ impl SelectionState {
         source: DragSource,
         toplevel_drag: Option<HostXdgToplevelDrag>,
         pending_attach: Option<ToplevelDragAttach>,
+        has_file_uri_mime: bool,
     ) {
-        self.dnd_source
-            .set(source_id, source, toplevel_drag, pending_attach);
+        self.dnd_source.set(
+            source_id,
+            source,
+            toplevel_drag,
+            pending_attach,
+            has_file_uri_mime,
+        );
     }
 
     pub(crate) fn cancel_dnd_source_by_id(&mut self, source_id: u64) -> bool {
@@ -1614,6 +1631,11 @@ impl SelectionState {
     pub(crate) fn dnd_source_id_for(&self, source: &WlDataSource) -> Option<u64> {
         self.dnd_source
             .source_id_if(|dnd_source| dnd_source.inner() == source)
+    }
+
+    pub(crate) fn dnd_source_meta_for(&self, source: &WlDataSource) -> Option<ActiveHostDragMeta> {
+        self.dnd_source
+            .meta_if(|dnd_source| dnd_source.inner() == source)
     }
 
     pub(crate) fn mark_dnd_source_dropped(&mut self, source: &WlDataSource) -> Option<u64> {
@@ -1635,9 +1657,9 @@ impl SelectionState {
     }
 
     pub(crate) fn destroy_dropped_dnd_offers(&mut self) {
-        for (_, offer) in self.dropped_dnd_offers.drain() {
-            if offer.inner().is_alive() {
-                offer.destroy();
+        for (_, tracked) in self.dropped_dnd_offers.drain() {
+            if tracked.offer.inner().is_alive() {
+                tracked.offer.destroy();
             }
         }
     }
@@ -1671,7 +1693,24 @@ impl SelectionState {
         self.dnd_source.clear_pending_for_client(client);
     }
 
-    pub(crate) fn dnd_offer_by_id(&self, offer_id: u64) -> Option<&DragOffer> {
+    pub(crate) fn set_active_dnd_offer(
+        &mut self,
+        offer: DragOffer,
+        has_file_uri_mime: bool,
+    ) -> u64 {
+        let offer_id = self.next_dnd_offer_id;
+        self.next_dnd_offer_id += 1;
+        self.active_dnd_offer = Some((
+            offer_id,
+            TrackedDndOffer {
+                offer,
+                has_file_uri_mime,
+            },
+        ));
+        offer_id
+    }
+
+    pub(crate) fn dnd_offer_by_id(&self, offer_id: u64) -> Option<&TrackedDndOffer> {
         if let Some((active_id, offer)) = &self.active_dnd_offer
             && *active_id == offer_id
         {
@@ -1680,22 +1719,26 @@ impl SelectionState {
         self.dropped_dnd_offers.get(&offer_id)
     }
 
-    pub(crate) fn take_dnd_offer_by_id(&mut self, offer_id: u64) -> Option<DragOffer> {
+    pub(crate) fn dropped_dnd_offer_by_id(&self, offer_id: u64) -> Option<&TrackedDndOffer> {
+        self.dropped_dnd_offers.get(&offer_id)
+    }
+
+    pub(crate) fn take_dnd_offer_by_id(&mut self, offer_id: u64) -> Option<TrackedDndOffer> {
         if let Some((_, offer)) = self.active_dnd_offer.take_if(|(id, _)| *id == offer_id) {
             return Some(offer);
         }
         self.dropped_dnd_offers.remove(&offer_id)
     }
 
-    pub(crate) fn dnd_offer_id_for(&self, offer: &DragOffer) -> Option<u64> {
+    pub(crate) fn dnd_offer_meta_for(&self, offer: &DragOffer) -> Option<(u64, bool)> {
         if let Some((active_id, active_offer)) = &self.active_dnd_offer
-            && active_offer.inner() == offer.inner()
+            && active_offer.offer.inner() == offer.inner()
         {
-            return Some(*active_id);
+            return Some((*active_id, active_offer.has_file_uri_mime));
         }
-        self.dropped_dnd_offers
-            .iter()
-            .find_map(|(&id, dropped)| (dropped.inner() == offer.inner()).then_some(id))
+        self.dropped_dnd_offers.iter().find_map(|(&id, dropped)| {
+            (dropped.offer.inner() == offer.inner()).then_some((id, dropped.has_file_uri_mime))
+        })
     }
 }
 
@@ -2094,6 +2137,8 @@ pub struct WprsClientState {
     selection: SelectionState,
     pub(crate) pipe_pump: PipePump<Self>,
     pub(crate) loopback_forwarder: ClientLoopbackForwarder<Self>,
+    pub(crate) file_drop_store: ManagedDropStagingStore<Self>,
+    pub(crate) outbound_file_drops: OutboundFileDropTracker,
 
     pub(crate) serializer: Serializer<Event, Request>,
     remote_display: RemoteDisplay,
@@ -2134,6 +2179,7 @@ pub struct WprsClientState {
     resolved_icon_badge_color: Option<Rgba8>,
     pub(crate) url_opener: UrlOpenService,
     pub(crate) allow_open_url_loopback: bool,
+    pub(crate) allow_file_dnd: bool,
     pub(crate) compression_mode: CompressionMode,
     pub(crate) tile_cache_l2: TileCacheConfig,
     pub(crate) tile_cache_session_id: [u8; 16],
@@ -2163,6 +2209,12 @@ pub struct WprsClientState {
 impl PipePumpHost for WprsClientState {
     fn pipe_pump_mut(&mut self) -> &mut PipePump<Self> {
         &mut self.pipe_pump
+    }
+}
+
+impl FileDropStoreHost for WprsClientState {
+    fn file_drop_store_mut(&mut self) -> &mut ManagedDropStagingStore<Self> {
+        &mut self.file_drop_store
     }
 }
 
@@ -2244,7 +2296,9 @@ impl WprsClientState {
             input: InputState::new(),
             selection: SelectionState::new(),
             pipe_pump: PipePump::new(lh.clone()),
-            loopback_forwarder: ClientLoopbackForwarder::new(lh),
+            loopback_forwarder: ClientLoopbackForwarder::new(lh.clone()),
+            file_drop_store: ManagedDropStagingStore::new(lh),
+            outbound_file_drops: OutboundFileDropTracker::new(),
             serializer,
             remote_display: RemoteDisplay::new(),
             object_bimap: BiMap::new(),
@@ -2284,6 +2338,7 @@ impl WprsClientState {
             resolved_icon_badge_color,
             url_opener: UrlOpenService::new(options.allow_open_url, options.open_url_command),
             allow_open_url_loopback: options.allow_open_url_loopback,
+            allow_file_dnd: options.allow_file_dnd,
             compression_mode: options.compression_mode,
             tile_cache_l2: options.tile_cache_l2,
             tile_cache_session_id: [0u8; 16],
@@ -2316,12 +2371,28 @@ impl WprsClientState {
                 .send(SendType::Object(Event::SetTileCacheConfig(
                     state.tile_cache_l2,
                 )));
+            if state.allow_file_dnd {
+                state
+                    .serializer
+                    .writer()
+                    .send(SendType::Object(Event::SetFileDndEnabled(true)));
+            }
             let _ = state.conn.display().sync(&state.qh, InitialOutputSyncData);
             let _ = state.conn.flush();
         }
         Ok(state)
     }
 
+    /// Overrides the staging base directory used for incoming cross-machine
+    /// file drops (primarily for isolated tests).
+    pub fn set_file_drop_staging_dir(&mut self, dir: PathBuf) {
+        self.file_drop_store.set_base_dir(dir);
+    }
+
+    /// Returns the number of completed staged file drops currently retained.
+    pub fn staged_file_drop_count(&self) -> usize {
+        self.file_drop_store.completed_drop_count()
+    }
     pub fn take_decode_result_channel(&mut self) -> Option<Channel<DecodeResult>> {
         self.decode_pipeline.take_result_channel()
     }
@@ -2603,6 +2674,8 @@ impl WprsClientState {
             self.deactivate_keyboard_shortcuts_inhibitors_for_lock();
             self.pending_activations.clear();
             self.pipe_pump.cancel_all(true);
+            self.outbound_file_drops.cancel_all();
+            self.file_drop_store.abort_all_in_progress();
             if let Some(source_id) = self.selection.take_undropped_dnd_source() {
                 self.serializer.writer().send(SendType::Object(Event::Data(
                     DataEvent::SourceEvent(DataSourceEvent::DnDCancelled { source_id }),
@@ -2715,6 +2788,8 @@ impl WprsClientState {
 
     pub fn on_transport_closed(&mut self) {
         self.transport_closed = true;
+        self.outbound_file_drops.cancel_all();
+        self.file_drop_store.clear_all();
         self.loopback_forwarder.clear_all();
     }
 
@@ -5618,6 +5693,9 @@ impl WprsClientState {
         writer.send(SendType::Object(Event::SetTileCacheConfig(
             self.tile_cache_l2,
         )));
+        if self.allow_file_dnd {
+            writer.send(SendType::Object(Event::SetFileDndEnabled(true)));
+        }
         if self.session_locked {
             writer.send(SendType::Object(Event::SessionLocked(true)));
         }
@@ -5729,6 +5807,8 @@ impl WprsClientState {
             .unwrap_or(fallback_reason);
         self.last_disconnect_reason = Some(reason.clone());
         self.serializer.disconnect_active_connection();
+        self.outbound_file_drops.cancel_all();
+        self.file_drop_store.clear_all();
         self.loopback_forwarder.clear_all();
         self.serializer = Serializer::new_disconnected_client();
         self.local_shm.clear();
@@ -5764,6 +5844,8 @@ impl WprsClientState {
         self.initial_output_sync_sent = false;
         self.last_sent_host_protocol_caps = None;
         self.pipe_pump.cancel_all(false);
+        self.outbound_file_drops.cancel_all();
+        self.file_drop_store.clear_all();
         self.loopback_forwarder.clear_all();
         self.capabilities.clear();
 
@@ -5796,9 +5878,9 @@ impl WprsClientState {
         // `dropped_dnd_offers` are owned by `wprsc` and destroyed explicitly.
         self.selection.active_dnd_offer = None;
         self.selection.active_internal_dnd_surface = None;
-        for (_, offer) in self.selection.dropped_dnd_offers.drain() {
-            if offer.inner().is_alive() {
-                offer.destroy();
+        for (_, tracked) in self.selection.dropped_dnd_offers.drain() {
+            if tracked.offer.inner().is_alive() {
+                tracked.offer.destroy();
             }
         }
         self.clear_host_selection_peer_sources_for_disconnect();
@@ -5878,6 +5960,8 @@ impl Drop for WprsClientState {
         // `"wprsc-decode"` so `read_loop` exits and closes any in-flight
         // `CompressedTileStream` tile channel instead of hanging shutdown.
         self.serializer.disconnect_active_connection();
+        self.outbound_file_drops.cancel_all();
+        self.file_drop_store.clear_all();
         self.loopback_forwarder.clear_all();
         // Destroy host pointer-constraint proxies before `globals` (manager),
         // `input` (`wl_pointer.release`), and `remote_display` (`wl_surface.destroy`)
