@@ -230,6 +230,12 @@ pub(super) enum WireTextInputEvent {
     Done(u32),
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) enum WirePointerFocusEvent {
+    Enter(u32),
+    Leave(u32),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum WireTouchEvent {
     Down {
@@ -372,6 +378,7 @@ pub(super) struct WireClientData {
     pub(super) touch_events: Vec<WireTouchEvent>,
     pub(super) last_pointer_enter_serial: Option<u32>,
     pub(super) last_button_serial: Option<u32>,
+    pub(super) pointer_focus_events: Vec<WirePointerFocusEvent>,
     pub(super) pointer_motions: Vec<(f64, f64)>,
     pub(super) key_events: Vec<(u32, bool)>,
     pub(super) xdg_wm_base: Option<XdgWmBase>,
@@ -1045,8 +1052,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WireClientData {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_pointer::Event::Enter { serial, .. } => {
+            wl_pointer::Event::Enter {
+                serial, surface, ..
+            } => {
                 state.last_pointer_enter_serial = Some(serial);
+                state
+                    .pointer_focus_events
+                    .push(WirePointerFocusEvent::Enter(surface.id().protocol_id()));
+            },
+            wl_pointer::Event::Leave { surface, .. } => {
+                state
+                    .pointer_focus_events
+                    .push(WirePointerFocusEvent::Leave(surface.id().protocol_id()));
             },
             wl_pointer::Event::Button { serial, .. } => {
                 state.last_button_serial = Some(serial);

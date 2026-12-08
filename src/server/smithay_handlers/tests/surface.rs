@@ -33,6 +33,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm;
 
 use super::WaylandTestHarness;
 use super::WireClientData;
+use super::WirePointerFocusEvent;
 use crate::constants;
 use crate::filtering;
 use crate::serialization::ClientId as WireClientId;
@@ -124,6 +125,9 @@ fn test_subsurface_reparent_and_detach_wire() {
     let child = compositor.create_surface(&h.qh, ());
 
     // Attach `child` to `p1` (desync, offset (10, 20)) and commit both.
+    // Because `wl_subsurface.set_position` is double-buffered on the parent's
+    // commit, `child.commit()` before `p1.commit()` still reports `(0, 0)`,
+    // while `p1.commit()` carries `(10, 20)` in `z_ordered_children`.
     let sub1 = subcompositor.get_subsurface(&child, &p1, &h.qh, ());
     sub1.set_desync();
     sub1.set_position(10, 20);
@@ -142,9 +146,20 @@ fn test_subsurface_reparent_and_detach_wire() {
         }) if surface.surface == child_id
             && st.role == Some(Role::SubSurface(SubSurfaceState {
                 parent: p1_id,
-                location: (10, 20).into(),
+                location: (0, 0).into(),
                 sync: false,
             }))
+    )));
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == p1_id
+            && st.z_ordered_children.contains(&SubsurfacePosition {
+                id: child_id,
+                position: (10, 20).into(),
+            })
     )));
 
     // Destroy `p1` BEFORE `sub1` (orphans `child`, leaving `child` desync
@@ -188,11 +203,14 @@ fn test_subsurface_reparent_and_detach_wire() {
             surface,
             payload: SurfaceRequestPayload::Commit(st),
         }) if surface.surface == child_id
-            && st.role == Some(Role::SubSurface(SubSurfaceState {
-                parent: p2_id,
-                location: (30, 40).into(),
-                sync: true,
-            }))
+            && matches!(
+                st.role,
+                Some(Role::SubSurface(SubSurfaceState {
+                    parent,
+                    sync: true,
+                    ..
+                })) if parent == p2_id
+            )
     )));
     assert!(reqs.iter().any(|r| matches!(
         r,
@@ -1680,4 +1698,319 @@ fn test_single_pixel_buffer_release_shadow_invalidation_pause_and_reconnect_wire
     spb1.destroy();
     spb2.destroy();
     viewport.destroy();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_subsurface_set_position_double_buffered_on_parent_commit_wire() {
+    let mut h = WaylandTestHarness::new(true);
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let subcompositor = h.client_data.subcompositor.clone().unwrap();
+
+    // 1. Desync child commit must not apply a pending `set_position` before the
+    //    parent commits.
+    let parent = compositor.create_surface(&h.qh, ());
+    let child = compositor.create_surface(&h.qh, ());
+    let sub = subcompositor.get_subsurface(&child, &parent, &h.qh, ());
+    sub.set_desync();
+    parent.commit();
+    h.roundtrip();
+    let parent_id = h.server_surface_id(&parent);
+    h.drain_requests();
+
+    sub.set_position(15, 25);
+    child.commit();
+    h.roundtrip();
+
+    let child_id = h.server_surface_id(&child);
+    let reqs = h.drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == child_id
+            && st.role == Some(Role::SubSurface(SubSurfaceState {
+                parent: parent_id,
+                location: (0, 0).into(),
+                sync: false,
+            }))
+    )));
+
+    // Committing `parent` latches `(15, 25)` into `parent`'s committed child
+    // positions and subsequent `child` commits report `(15, 25)`.
+    parent.commit();
+    h.roundtrip();
+    let reqs = h.drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == parent_id
+            && st.z_ordered_children.contains(&SubsurfacePosition {
+                id: child_id,
+                position: (15, 25).into(),
+            })
+    )));
+
+    // Trigger an observable state change on `child` so `child.commit()` isn't
+    // deduplicated away.
+    child.set_buffer_scale(2);
+    child.commit();
+    h.roundtrip();
+    let reqs = h.drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == child_id
+            && st.role == Some(Role::SubSurface(SubSurfaceState {
+                parent: parent_id,
+                location: (15, 25).into(),
+                sync: false,
+            }))
+    )));
+
+    // 2. Multilevel sync chain `gp -> mid -> leaf`: committing only `gp`
+    //    without committing `mid` must NOT apply `sub_leaf.set_position(40, 50)`.
+    let gp = compositor.create_surface(&h.qh, ());
+    let mid = compositor.create_surface(&h.qh, ());
+    let leaf = compositor.create_surface(&h.qh, ());
+    let _sub_mid = subcompositor.get_subsurface(&mid, &gp, &h.qh, ());
+    let sub_leaf = subcompositor.get_subsurface(&leaf, &mid, &h.qh, ());
+    leaf.commit();
+    mid.commit();
+    gp.commit();
+    h.roundtrip();
+    let mid_id = h.server_surface_id(&mid);
+    let leaf_id = h.server_surface_id(&leaf);
+    h.drain_requests();
+
+    sub_leaf.set_position(40, 50);
+    leaf.commit();
+    gp.commit();
+    h.roundtrip();
+    let reqs = h.drain_requests();
+    assert!(
+        !reqs.iter().any(|r| matches!(
+            r,
+            Request::Surface(SurfaceRequest {
+                payload: SurfaceRequestPayload::Commit(st),
+                ..
+            }) if st.z_ordered_children.contains(&SubsurfacePosition {
+                id: leaf_id,
+                position: (40, 50).into(),
+            })
+        )),
+        "grandparent commit without mid commit must not latch leaf position: {reqs:?}"
+    );
+
+    // Committing `mid` then `gp` applies `sub_leaf.set_position(40, 50)`.
+    mid.commit();
+    gp.commit();
+    h.roundtrip();
+    let reqs = h.drain_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Surface(SurfaceRequest {
+            surface,
+            payload: SurfaceRequestPayload::Commit(st),
+        }) if surface.surface == mid_id
+            && st.z_ordered_children.contains(&SubsurfacePosition {
+                id: leaf_id,
+                position: (40, 50).into(),
+            })
+    )));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wp_viewport_bad_size_and_bufferless_scale_out_of_buffer_wire() {
+    use std::io::Write;
+
+    use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport;
+
+    let make_shm_buffer = |h: &WaylandTestHarness, tag: &str, w: i32, hh: i32| {
+        let shm = h.client_data.shm.clone().unwrap();
+        let stride = w * 4;
+        let len = (stride * hh) as usize;
+        let path = std::env::temp_dir().join(format!(
+            "wprs_vp_test_{tag}_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&vec![0x33u8; len]).unwrap();
+        _ = std::fs::remove_file(&path);
+        let pool = shm.create_pool(file.as_fd(), len as i32, &h.qh, ());
+        let buf = pool.create_buffer(0, w, hh, stride, wl_shm::Format::Argb8888, &h.qh, ());
+        (pool, buf, file)
+    };
+
+    // 1. Fractional source size without destination after an initial buffer
+    //    commit must raise `wp_viewport::Error::BadSize` and must NOT forward
+    //    the invalid commit to `wprsc`.
+    {
+        let mut h = WaylandTestHarness::new(true);
+        let compositor = h.client_data.compositor.clone().unwrap();
+        let viewporter = h.client_data.viewporter.clone().unwrap();
+        let surface = compositor.create_surface(&h.qh, ());
+        let (_pool, buf, _file) = make_shm_buffer(&h, "bad_size", 4, 4);
+
+        surface.attach(Some(&buf), 0, 0);
+        surface.commit();
+        h.roundtrip();
+        h.drain_requests();
+
+        let vp = viewporter.get_viewport(&surface, &h.qh, ());
+        vp.set_source(0.0, 0.0, 2.5, 2.0);
+        surface.commit();
+        let err = h
+            .try_roundtrip()
+            .expect("fractional source without destination must trigger wp_viewport::BadSize");
+        assert_eq!(err.object_interface, "wp_viewport");
+        assert_eq!(err.code, wp_viewport::Error::BadSize as u32);
+        let reqs = h.drain_requests();
+        assert!(
+            !reqs.iter().any(|r| matches!(
+                r,
+                Request::Surface(SurfaceRequest {
+                    payload: SurfaceRequestPayload::Commit(_),
+                    ..
+                })
+            )),
+            "invalid BadSize commit must not be forwarded to wprsc: {reqs:?}"
+        );
+    }
+
+    // 2. Bufferless `set_buffer_scale(2)` shrinking logical buffer size below
+    //    the active viewport source rectangle must raise
+    //    `wp_viewport::Error::OutOfBuffer` and must NOT forward to `wprsc`.
+    {
+        let mut h = WaylandTestHarness::new(true);
+        let compositor = h.client_data.compositor.clone().unwrap();
+        let viewporter = h.client_data.viewporter.clone().unwrap();
+        let surface = compositor.create_surface(&h.qh, ());
+        let (_pool, buf, _file) = make_shm_buffer(&h, "oob_scale", 8, 4);
+
+        surface.attach(Some(&buf), 0, 0);
+        surface.commit();
+        h.roundtrip();
+
+        let vp = viewporter.get_viewport(&surface, &h.qh, ());
+        vp.set_source(2.0, 0.0, 4.0, 4.0);
+        vp.set_destination(4, 4);
+        surface.commit();
+        h.roundtrip();
+        h.drain_requests();
+
+        surface.set_buffer_scale(2);
+        surface.commit();
+        let err = h.try_roundtrip().expect(
+            "bufferless set_buffer_scale shrinking below viewport source must trigger OutOfBuffer",
+        );
+        assert_eq!(err.object_interface, "wp_viewport");
+        assert_eq!(err.code, wp_viewport::Error::OutOfBuffer as u32);
+        let reqs = h.drain_requests();
+        assert!(
+            !reqs.iter().any(|r| matches!(
+                r,
+                Request::Surface(SurfaceRequest {
+                    payload: SurfaceRequestPayload::Commit(_),
+                    ..
+                })
+            )),
+            "invalid OutOfBuffer commit must not be forwarded to wprsc: {reqs:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_pointer_leave_emitted_synchronously_when_focused_surface_destroyed_wire() {
+    use crate::serialization::Event;
+    use crate::serialization::RecvType;
+    use crate::serialization::wayland::PointerEvent;
+    use crate::serialization::wayland::PointerEventKind;
+
+    let mut h = WaylandTestHarness::new(true);
+    let conn_id = h.conn_id.unwrap();
+    let compositor = h.client_data.compositor.clone().unwrap();
+
+    let s1 = compositor.create_surface(&h.qh, ());
+    let s2 = compositor.create_surface(&h.qh, ());
+    s1.commit();
+    s2.commit();
+    h.roundtrip();
+
+    let sid1 = h.server_surface_id(&s1);
+    let sid2 = h.server_surface_id(&s2);
+    let s1_proto = s1.id().protocol_id();
+    let s2_proto = s2.id().protocol_id();
+
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: sid1,
+            position: (12.0, 18.0).into(),
+            kind: PointerEventKind::Enter { serial: 1 },
+        }])),
+    );
+    h.roundtrip();
+    assert_eq!(
+        h.client_data.pointer_focus_events,
+        vec![WirePointerFocusEvent::Enter(s1_proto)]
+    );
+    assert!(
+        h.state
+            .seat
+            .get_pointer()
+            .unwrap()
+            .current_focus()
+            .is_some()
+    );
+    h.client_data.pointer_focus_events.clear();
+
+    // Destroying the pointer-focused surface must synchronously emit
+    // `wl_pointer.leave` and clear Smithay's pointer focus.
+    s1.destroy();
+    h.roundtrip();
+    assert_eq!(
+        h.client_data.pointer_focus_events,
+        vec![WirePointerFocusEvent::Leave(s1_proto)]
+    );
+    assert!(
+        h.state
+            .seat
+            .get_pointer()
+            .unwrap()
+            .current_focus()
+            .is_none()
+    );
+    h.client_data.pointer_focus_events.clear();
+
+    // Subsequent enter on `s2` must emit only `Enter(s2)` with no stale leave.
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::PointerFrame(vec![PointerEvent {
+            surface_id: sid2,
+            position: (5.0, 5.0).into(),
+            kind: PointerEventKind::Enter { serial: 2 },
+        }])),
+    );
+    h.roundtrip();
+    assert_eq!(
+        h.client_data.pointer_focus_events,
+        vec![WirePointerFocusEvent::Enter(s2_proto)]
+    );
 }

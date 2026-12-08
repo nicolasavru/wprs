@@ -24,7 +24,6 @@ use std::time::Instant;
 use smithay::backend::input::ButtonState;
 use smithay::backend::input::InputTime;
 use smithay::backend::input::KeyState as SmithayKeyState;
-use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::input::keyboard::FilterResult;
 use smithay::input::keyboard::KeysymHandle;
 use smithay::input::keyboard::ModifiersState;
@@ -52,15 +51,11 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
-use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Rectangle;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
 use smithay::wayland::compositor;
-use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
-use smithay::wayland::compositor::SubsurfaceCachedState;
-use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::fractional_scale::FractionalScaleStateUserData;
@@ -84,6 +79,7 @@ use crate::serialization::SendType;
 use crate::serialization::TileCacheConfig;
 use crate::serialization::VideoCodec;
 use crate::serialization::decide_tile_cache_resume;
+use crate::serialization::geometry::Point;
 use crate::serialization::geometry::Rectangle as WprsRectangle;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
@@ -141,6 +137,7 @@ use crate::server::WprsServerState;
 use crate::server::fallback_fractional_scale;
 use crate::server::smithay_handlers::EncodeBufferOutcome;
 use crate::server::smithay_handlers::ScanDamage;
+use crate::server::smithay_handlers::committed_subsurface_location;
 use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::touch::ServerTouchState;
@@ -303,28 +300,6 @@ fn deferred_surface_priority(
     }
 }
 
-fn committed_wl_buffer(surface_data: &SurfaceData) -> Option<WlBuffer> {
-    if let Some(SmithayBufferAssignment::NewBuffer(buffer)) = &surface_data
-        .cached_state
-        .get::<SurfaceAttributes>()
-        .current()
-        .buffer
-    {
-        return Some(buffer.clone());
-    }
-
-    surface_data
-        .data_map
-        .get::<RendererSurfaceStateUserData>()
-        .and_then(|state| {
-            state
-                .lock()
-                .unwrap()
-                .buffer()
-                .map(|buffer| WlBuffer::clone(buffer))
-        })
-}
-
 fn apply_fallback_fractional_scale(
     surface_data: &SurfaceData,
     surface_id: WlSurfaceId,
@@ -351,6 +326,7 @@ impl WprsServerState {
         surface_data: &SurfaceData,
         parent_id: Option<WlSurfaceId>,
         sync: bool,
+        subsurface_location: Point<i32>,
         z_ordered_children: Vec<SubsurfacePosition>,
     ) {
         // Uncommitted child subsurfaces visited by `with_surface_tree_downward`
@@ -371,12 +347,7 @@ impl WprsServerState {
         );
         if let Some(Role::SubSurface(subsurface_state)) = &mut surface_state_to_send.role {
             subsurface_state.sync = sync;
-            subsurface_state.location = surface_data
-                .cached_state
-                .get::<SubsurfaceCachedState>()
-                .pending()
-                .location
-                .into();
+            subsurface_state.location = subsurface_location;
         }
         if let Some(Role::XdgPopup(popup_state)) = &mut surface_state_to_send.role {
             // Never replay an explicit grab serial from a prior connection on sync.
@@ -392,7 +363,7 @@ impl WprsServerState {
 
         let surface = surface_state_to_send.id;
         match surface_state_to_send.buffer {
-            Some(BufferAssignment::New(_)) => match committed_wl_buffer(surface_data) {
+            Some(BufferAssignment::New(_)) => match tracked.committed_wl_buffer.clone() {
                 Some(wl_buffer) => {
                     let is_paused = self.session_ref().is_surface_paused(surface);
                     if is_paused || !self.can_start_encode() {
@@ -479,13 +450,20 @@ impl WprsServerState {
             |_, _, _| true,
         );
         for surface in &surfaces {
-            let parent_id = compositor::get_parent(surface)
-                .as_ref()
-                .map(WlSurfaceId::new);
+            let parent = compositor::get_parent(surface);
+            let parent_id = parent.as_ref().map(WlSurfaceId::new);
             let sync = parent_id.is_some() && compositor::is_sync_subsurface(surface);
+            let subsurface_location =
+                committed_subsurface_location(WlSurfaceId::new(surface), parent.as_ref());
             let z_ordered_children = get_surface_z_order(surface);
             compositor::with_states(surface, |surface_data| {
-                self.sync_surface_data(surface_data, parent_id, sync, z_ordered_children);
+                self.sync_surface_data(
+                    surface_data,
+                    parent_id,
+                    sync,
+                    subsurface_location,
+                    z_ordered_children,
+                );
             });
         }
         let session = self.session_mut();
@@ -528,6 +506,7 @@ impl WprsServerState {
         let parent = compositor::get_parent(&surface);
         let sync = parent.is_some() && compositor::is_sync_subsurface(&surface);
         let parent_id = parent.as_ref().map(WlSurfaceId::new);
+        let subsurface_location = committed_subsurface_location(surface_id, parent.as_ref());
         let drained_dirty = if sync {
             DrainedDirtySync::empty()
         } else {
@@ -553,12 +532,7 @@ impl WprsServerState {
             );
             if let Some(Role::SubSurface(subsurface_state)) = &mut tracked.state.role {
                 subsurface_state.sync = sync;
-                subsurface_state.location = surface_data
-                    .cached_state
-                    .get::<SubsurfaceCachedState>()
-                    .pending()
-                    .location
-                    .into();
+                subsurface_state.location = subsurface_location;
             }
             tracked.state.z_ordered_children = surface_order;
 
@@ -572,7 +546,7 @@ impl WprsServerState {
 
             match tracked.state.buffer {
                 Some(BufferAssignment::New(_)) => {
-                    if let Some(wl_buffer) = committed_wl_buffer(surface_data) {
+                    if let Some(wl_buffer) = tracked.committed_wl_buffer.clone() {
                         let scan_damage = match &pending_damage_rects {
                             Some(rects) => ScanDamage::BufferRects(rects),
                             None => ScanDamage::Full,
@@ -805,6 +779,7 @@ impl WprsServerState {
         let parent = compositor::get_parent(&surface);
         let sync = parent.is_some() && compositor::is_sync_subsurface(&surface);
         let parent_id = parent.as_ref().map(WlSurfaceId::new);
+        let subsurface_location = committed_subsurface_location(surface_id, parent.as_ref());
 
         enum RefreshSurfaceCheck {
             Ready(SurfaceState),
@@ -833,12 +808,7 @@ impl WprsServerState {
             );
             if let Some(Role::SubSurface(subsurface_state)) = &mut surface_state.role {
                 subsurface_state.sync = sync;
-                subsurface_state.location = surface_data
-                    .cached_state
-                    .get::<SubsurfaceCachedState>()
-                    .pending()
-                    .location
-                    .into();
+                subsurface_state.location = subsurface_location;
             }
             if let Some(Role::XdgPopup(popup_state)) = &mut surface_state.role {
                 popup_state.grab_serial = None;
@@ -973,6 +943,7 @@ impl WprsServerState {
         let parent = compositor::get_parent(&surface);
         let sync = parent.is_some() && compositor::is_sync_subsurface(&surface);
         let parent_id = parent.as_ref().map(WlSurfaceId::new);
+        let subsurface_location = committed_subsurface_location(surface_id, parent.as_ref());
 
         enum RefreshSurfaceCheck {
             Ready(SurfaceState),
@@ -1001,12 +972,7 @@ impl WprsServerState {
             );
             if let Some(Role::SubSurface(subsurface_state)) = &mut surface_state.role {
                 subsurface_state.sync = sync;
-                subsurface_state.location = surface_data
-                    .cached_state
-                    .get::<SubsurfaceCachedState>()
-                    .pending()
-                    .location
-                    .into();
+                subsurface_state.location = subsurface_location;
             }
             if let Some(Role::XdgPopup(popup_state)) = &mut surface_state.role {
                 popup_state.grab_serial = None;

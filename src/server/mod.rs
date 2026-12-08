@@ -24,9 +24,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
+use smithay::backend::input::InputTime;
 use smithay::input::Seat;
 use smithay::input::SeatState;
 use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
+use smithay::input::pointer::MotionEvent;
 use smithay::output::Output;
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::channel as calloop_channel;
@@ -37,8 +39,10 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::background_effect::BackgroundEffectState;
 use smithay::wayland::compositor;
@@ -232,9 +236,21 @@ pub(crate) struct TrackedSurfaceState {
     /// Latest committed `xdg_toplevel_icon_v1` for reconnect resync without
     /// cloning pixel buffers on every per-frame `SurfaceState`.
     pub(crate) toplevel_icon: Option<ToplevelIcon>,
+    /// Latest committed `wl_shm` `WlBuffer` retained for reconnect sync and
+    /// deferred backpressure flushes, released when replaced, detached, or
+    /// destroyed.
+    pub(crate) committed_wl_buffer: Option<WlBuffer>,
 }
 
 impl TrackedSurfaceState {
+    pub(crate) fn set_committed_wl_buffer(&mut self, next: Option<WlBuffer>) {
+        if self.committed_wl_buffer.as_ref() == next.as_ref() {
+            return;
+        }
+        if let Some(prev) = mem::replace(&mut self.committed_wl_buffer, next) {
+            prev.release();
+        }
+    }
     pub(crate) fn pending_icon_update(
         &self,
         was_committed: bool,
@@ -1210,14 +1226,15 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
     // before emitting `SurfaceRequestPayload::Destroyed`.
     state.on_xdg_foreign_surface_destroyed(WlSurfaceId::new(surface));
     let (was_deferred, surface_id) = compositor::with_states(surface, |surface_data| {
-        let surface_state = &surface_data
+        let mut tracked = surface_data
             .data_map
             .get::<LockedSurfaceState>()
             .unwrap()
             .0
             .lock()
-            .unwrap()
-            .state;
+            .unwrap();
+        tracked.set_committed_wl_buffer(None);
+        let surface_state = &tracked.state;
 
         state.on_pointer_constraint_surface_destroyed(surface_state.id);
         state.on_text_input_surface_destroyed(surface, surface_state.id);
@@ -1253,6 +1270,22 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
     }
     state.maybe_emit_initial_sync_complete();
     state.cancel_active_pointer_gesture_for_surface(surface_id);
+    if let Some(pointer) = state.seat.get_pointer()
+        && pointer.current_focus().as_ref() == Some(surface)
+    {
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = InputTime::from_millis(state.start_time.elapsed().as_millis() as u32);
+        pointer.motion(
+            state,
+            None,
+            &MotionEvent {
+                location: pointer.current_location(),
+                serial,
+                time,
+            },
+        );
+        pointer.frame(state);
+    }
     state.on_touch_surface_destroyed(surface_id);
     state.on_tablet_surface_destroyed(surface, surface_id);
     state.on_dnd_surface_destroyed(surface);
@@ -2503,6 +2536,7 @@ impl WprsServerState {
                     pending_damage: PendingDamage::None,
                     pending_toplevel_icon: None,
                     toplevel_icon: None,
+                    committed_wl_buffer: None,
                 }))
             })
         });
