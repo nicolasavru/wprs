@@ -19,6 +19,7 @@ use std::time::Instant;
 
 use smithay_client_toolkit::shell::WaylandSurface;
 
+use crate::client::RemoteBuffer;
 use crate::client::RemoteSurface;
 use crate::client::RemoteXdgPopup;
 use crate::client::RemoteXdgToplevel;
@@ -531,7 +532,13 @@ impl WprsClientState {
         let mut toplevel_icon_updated = false;
         let mut registered_session_key = None;
         match &surface_state.role {
-            Some(wayland::Role::Cursor(_)) => {},
+            Some(wayland::Role::Cursor(_)) => {
+                if let Some(remote_surface) = surfaces.get_mut(&surface_id)
+                    && remote_surface.role.is_none()
+                {
+                    remote_surface.role = Some(Role::Cursor);
+                }
+            },
             Some(wayland::Role::SubSurface(subsurface_state)) => {
                 let parent_id = subsurface_state.parent;
                 RemoteSubSurface::apply(
@@ -608,12 +615,21 @@ impl WprsClientState {
                 _ => {},
             }
         }
+        if surfaces.get(&surface_id).is_some_and(|s| {
+            matches!(s.role, Some(Role::Cursor))
+                && s.buffer
+                    .as_ref()
+                    .is_some_and(RemoteBuffer::has_clean_pixels)
+        }) {
+            self.strip_debug_overlay_for_surface(target);
+        }
 
         let border_ctx = self.globals.border_sync_context(
             self.resolved_border_color,
             self.border_width.get(),
             &self.qh,
         );
+        let surfaces = &mut self.remote_display.client(&client_id).surfaces;
         if frame_callback_completed {
             subsurface::commit_sync_children(surface_id, surfaces).location(loc!())?;
             enum CommitAction {

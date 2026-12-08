@@ -17,6 +17,7 @@
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
 use smithay_client_toolkit::shell::WaylandSurface;
 
+use crate::client::RemoteBuffer;
 use crate::client::RemoteSurface;
 use crate::client::Role;
 use crate::client::WprsClientState;
@@ -44,6 +45,13 @@ impl WprsClientState {
             })
             .location(loc!())?;
         remote_surface.role = Some(Role::Cursor);
+        let needs_overlay_strip = remote_surface
+            .buffer
+            .as_ref()
+            .is_some_and(RemoteBuffer::has_clean_pixels);
+        if needs_overlay_strip {
+            self.strip_debug_overlay_for_surface(client_surface);
+        }
         Ok(())
     }
 

@@ -113,9 +113,11 @@ use crate::client_utils::tile_rects_in_bounds_and_disjoint;
 use crate::constants;
 use crate::control_server::BuildInfo;
 use crate::control_server::ControlReplySender;
+use crate::control_server::DebugOverlayAction;
 use crate::control_server::LogLevels;
 use crate::control_server::LogScope;
 use crate::control_server::MAX_SERVER_INFO_JSON_BYTES;
+use crate::control_server::SetDebugOverlayResponse;
 use crate::control_server::SetLogLevelResponse;
 use crate::control_server::SurfaceIdMapping;
 use crate::control_server::WprscControlRequest;
@@ -213,12 +215,14 @@ use crate::sharding_compression::default_worker_count;
 use crate::time::BootTime;
 use crate::utils;
 use crate::utils::LogReloader;
+use crate::vec4u8::Vec4u8;
 use crate::xdg_session_protocol::client::xdg_session_v1::XdgSessionV1;
 use crate::xdg_session_protocol::client::xdg_toplevel_session_v1::XdgToplevelSessionV1;
 
 mod alpha_modifier;
 mod background_effect;
 mod data_control;
+mod debug_overlay;
 mod decode_worker;
 pub mod host_color;
 mod icon_badge;
@@ -410,6 +414,7 @@ pub struct ClientOptions {
     pub allow_open_url_loopback: bool,
     pub open_url_command: Option<String>,
     pub allow_file_dnd: bool,
+    pub debug_overlay: bool,
 }
 
 impl Default for ClientOptions {
@@ -428,6 +433,7 @@ impl Default for ClientOptions {
             allow_open_url_loopback: true,
             open_url_command: None,
             allow_file_dnd: false,
+            debug_overlay: false,
         }
     }
 }
@@ -1920,6 +1926,10 @@ pub enum ClientControlCommand {
         scope: LogScope,
         reply_tx: ControlReplySender<SetLogLevelResponse>,
     },
+    SetDebugOverlay {
+        action: DebugOverlayAction,
+        reply_tx: ControlReplySender<SetDebugOverlayResponse>,
+    },
 }
 
 /// Parses a single JSON line from `wprsc`'s control socket and executes or
@@ -1971,6 +1981,15 @@ pub fn handle_wprsc_control_line(
             let response = reply_rx.recv_timeout(timeout)?;
             serde_json::to_string(&response)
                 .context(loc!(), "Failed to serialize log-level response.")
+        },
+        WprscControlRequest::SetDebugOverlay { action } => {
+            let (reply_tx, reply_rx) = control_reply_channel();
+            cmd_tx
+                .send(ClientControlCommand::SetDebugOverlay { action, reply_tx })
+                .map_err(|_| anyhow!("wprsc is shutting down."))?;
+            let response = reply_rx.recv_timeout(timeout)?;
+            serde_json::to_string(&response)
+                .context(loc!(), "Failed to serialize debug-overlay response.")
         },
     }
 }
@@ -2087,6 +2106,8 @@ pub struct WprsClientState {
     next_log_level_request_id: u64,
     pending_log_level: HashMap<u64, PendingLogLevel>,
     log_reloader: LogReloader,
+    debug_overlay: bool,
+    pub(crate) pending_debug_overlay_refresh: bool,
 
     // Declared LAST so `wl_fixes.destroy_registry`, `wl_fixes.destroy`, and
     // the final `Connection::flush` run strictly after every child proxy,
@@ -2142,7 +2163,8 @@ impl WprsClientState {
             options.tile_cache_l2,
         );
         let decode_pipeline =
-            DecodePipeline::new(pool, decompressor, tile_cache).location(loc!())?;
+            DecodePipeline::new(pool, decompressor, tile_cache, options.debug_overlay)
+                .location(loc!())?;
         let local_fd_channel = serializer.take_local_fd_channel().map(LocalFdChannel::new);
         let local_shm = LocalShmClientState::new();
         let local_dmabuf = LocalDmabufClientState::new();
@@ -2223,6 +2245,8 @@ impl WprsClientState {
             next_log_level_request_id: 1,
             pending_log_level: HashMap::new(),
             log_reloader: LogReloader::global(),
+            debug_overlay: options.debug_overlay,
+            pending_debug_overlay_refresh: false,
             _host_registry_teardown: host_registry_teardown,
         };
         let initial_seats: Vec<WlSeat> = state.globals.seat_state.seats().collect();
@@ -2274,6 +2298,11 @@ impl WprsClientState {
     /// is initialized.
     pub fn current_log_levels(&self) -> Option<LogLevels> {
         self.log_reloader.levels()
+    }
+
+    /// Returns whether the live per-tile codec debug overlay is enabled.
+    pub fn debug_overlay_enabled(&self) -> bool {
+        self.debug_overlay
     }
 
     /// Returns the number of completed staged file drops currently retained.
@@ -2346,6 +2375,7 @@ impl WprsClientState {
             server_info: None,
             server_info_error,
             log_levels: self.current_log_levels(),
+            debug_overlay: self.debug_overlay,
         }
     }
 
@@ -2558,7 +2588,162 @@ impl WprsClientState {
                     },
                 );
             },
+            ClientControlCommand::SetDebugOverlay { action, reply_tx } => {
+                let enabled = match action {
+                    DebugOverlayAction::On => true,
+                    DebugOverlayAction::Off => false,
+                    DebugOverlayAction::Toggle => !self.debug_overlay,
+                };
+                info!(enabled, ?action, "Control socket updated debug overlay.");
+                self.debug_overlay = enabled;
+                if let Err(err) = self.decode_pipeline.set_debug_overlay(enabled) {
+                    reply_tx.send(Err(err));
+                    return;
+                }
+                if !self.decode_pipeline.is_in_flight() {
+                    self.pending_debug_overlay_refresh = false;
+                    self.refresh_debug_overlay_surfaces();
+                } else {
+                    self.pending_debug_overlay_refresh = true;
+                }
+                reply_tx.send(Ok(SetDebugOverlayResponse { enabled }));
+            },
         }
+    }
+
+    fn apply_debug_overlay_refresh_batch(
+        &mut self,
+        batch: Vec<(ClientSurface, RemoteBuffer, bool)>,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        let results = match self.decode_pipeline.refresh_debug_overlay_buffers(batch) {
+            Ok(results) => results,
+            Err(err) => {
+                Err::<(), _>(err).log_and_ignore(loc!());
+                return;
+            },
+        };
+        let mut updated_by_client: HashMap<ClientId, Vec<WlSurfaceId>> = HashMap::new();
+        for (target, buffer, outcome) in results {
+            let refreshed = match outcome {
+                Ok(refreshed) => refreshed,
+                Err(err) => {
+                    Err::<(), _>(err).log_and_ignore(loc!());
+                    false
+                },
+            };
+            let Some(client) = self.remote_display.clients.get_mut(&target.client) else {
+                continue;
+            };
+            let Some(surface) = client.surfaces.get_mut(&target.surface) else {
+                continue;
+            };
+            surface.buffer = Some(buffer);
+            if !refreshed {
+                continue;
+            }
+            let state = surface
+                .buffer
+                .as_ref()
+                .expect("buffer restored above")
+                .state;
+            match state {
+                RemoteBufferState::Prepared => {
+                    surface.pending_decoded_damage = Some(DecodedDamage::full());
+                },
+                RemoteBufferState::Dirty => {
+                    surface.frame_damage = FrameDamage::Full;
+                },
+                RemoteBufferState::Clean => {
+                    if surface.can_commit_surface_extension_update() {
+                        let wl_surface = surface.wl_surface().clone();
+                        let buf = surface.buffer.as_mut().expect("buffer restored above");
+                        match buf.active_buffer.attach_to(&wl_surface) {
+                            Ok(()) => {
+                                wl_surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+                                updated_by_client
+                                    .entry(target.client)
+                                    .or_default()
+                                    .push(target.surface);
+                            },
+                            Err(err) => {
+                                warn!(
+                                    client = target.client.0,
+                                    surface = target.surface.0,
+                                    "Failed to attach refreshed debug-overlay buffer: {err:?}",
+                                );
+                                buf.state = RemoteBufferState::Dirty;
+                                surface.frame_damage = FrameDamage::Full;
+                            },
+                        }
+                    } else {
+                        surface
+                            .buffer
+                            .as_mut()
+                            .expect("buffer restored above")
+                            .state = RemoteBufferState::Dirty;
+                        surface.frame_damage = FrameDamage::Full;
+                    }
+                },
+            }
+        }
+        if !updated_by_client.is_empty() {
+            for (client_id, updated) in updated_by_client {
+                if let Some(client) = self.remote_display.clients.get_mut(&client_id) {
+                    Self::commit_updated_surfaces_bottom_up(client, updated);
+                }
+            }
+            let _ = self.conn.flush();
+        }
+    }
+
+    #[instrument(skip(self), fields(enabled = self.debug_overlay), level = "debug")]
+    pub(crate) fn refresh_debug_overlay_surfaces(&mut self) {
+        let mut batch = Vec::new();
+        for (&client_id, client) in &mut self.remote_display.clients {
+            for (&surface_id, surface) in &mut client.surfaces {
+                let target_enable =
+                    self.debug_overlay && !matches!(surface.role, Some(Role::Cursor));
+                if surface
+                    .buffer
+                    .as_ref()
+                    .is_some_and(|buf| buf.has_clean_pixels() != target_enable)
+                {
+                    let buf = surface.buffer.take().expect("checked is_some above");
+                    batch.push((
+                        ClientSurface {
+                            client: client_id,
+                            surface: surface_id,
+                        },
+                        buf,
+                        target_enable,
+                    ));
+                }
+            }
+        }
+        self.apply_debug_overlay_refresh_batch(batch);
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn strip_debug_overlay_for_surface(&mut self, target: ClientSurface) {
+        let Some(buf) = self
+            .remote_display
+            .clients
+            .get_mut(&target.client)
+            .and_then(|client| client.surfaces.get_mut(&target.surface))
+            .filter(|surface| {
+                surface
+                    .buffer
+                    .as_ref()
+                    .is_some_and(RemoteBuffer::has_clean_pixels)
+            })
+            .and_then(|surface| surface.buffer.take())
+        else {
+            return;
+        };
+        self.apply_debug_overlay_refresh_batch(vec![(target, buf, false)]);
     }
 
     pub(crate) fn handle_set_log_level_result(
@@ -5561,6 +5746,10 @@ impl WprsClientState {
             self.preserved_live_children.clear();
             let _ = self.conn.flush();
         }
+        if self.pending_debug_overlay_refresh && !self.decode_pipeline.is_in_flight() {
+            self.pending_debug_overlay_refresh = false;
+            self.refresh_debug_overlay_surfaces();
+        }
         reason
     }
 
@@ -6055,6 +6244,9 @@ pub struct RemoteBuffer {
     /// since this slot was last current (`None` requires a full copy from
     /// `active_buffer` on next incremental reuse).
     back_buffer: Option<(ShmBuffer, Option<Vec<TileRect>>)>,
+    /// Un-tinted clean backing canvas held only while the debug overlay is
+    /// enabled for this surface (`None` in normal operation for zero overhead).
+    pub(crate) clean_pixels: Option<Vec<Vec4u8>>,
     pub state: RemoteBufferState,
 }
 
@@ -6075,8 +6267,19 @@ impl RemoteBuffer {
             metadata,
             active_buffer,
             back_buffer: None,
+            clean_pixels: None,
             state: RemoteBufferState::Prepared,
         })
+    }
+
+    #[inline]
+    pub(crate) fn has_clean_pixels(&self) -> bool {
+        self.clean_pixels.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn clear_back_buffer(&mut self) {
+        self.back_buffer = None;
     }
 
     #[instrument(skip_all, level = "debug")]

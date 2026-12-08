@@ -5664,6 +5664,7 @@ def _sample_client_info(
           'stderr': 'info',
           'file': 'trace',
       },
+      'debug_overlay': False,
   }
 
 
@@ -5957,6 +5958,17 @@ class InfoCommandTest(_WprsTestCase):
     self.assertIn('1280x720', human)
     self.assertIn('  log=stderr=info; file=trace', human)
     self.assertIn('  log=stderr=info,wprs::server=debug', human)
+    self.assertIn('overlay=off', human)
+
+    snap_overlay_on = dict(snap1)
+    snap_overlay_on['client_info'] = dict(cli_info, debug_overlay=True)
+    self.assertIn('overlay=on', wprs.format_info_human(snap_overlay_on))
+
+    snap_overlay_absent = dict(snap1)
+    cli_no_overlay = dict(cli_info)
+    del cli_no_overlay['debug_overlay']
+    snap_overlay_absent['client_info'] = cli_no_overlay
+    self.assertNotIn('overlay=', wprs.format_info_human(snap_overlay_absent))
 
   def test_info_remote_stopped_recovers_remote_wprsd_and_handles_ssh_failure(
       self,
@@ -6449,6 +6461,121 @@ class CtlCommandTest(_WprsTestCase):
 
     self.assertEqual(rc4, 1)
     self.assertIn('wprsd-ctrl.sock', err4.getvalue())
+
+  def test_ctl_debug_overlay_cli_parsing_both_orders_and_validation(
+      self,
+  ) -> None:
+    p_default = self.parse_args(['myhost', 'ctl', 'debug-overlay'])
+    self.assertEqual(p_default.subcommands, 'ctl')
+    self.assertEqual(p_default.destination, 'myhost')
+    self.assertEqual(p_default.ctl_action, 'debug-overlay')
+    self.assertEqual(p_default.overlay_action, 'toggle')
+
+    p_on = self.parse_args(['ctl', 'myhost', 'debug-overlay', 'on'])
+    self.assertEqual(p_on.subcommands, 'ctl')
+    self.assertEqual(p_on.destination, 'myhost')
+    self.assertEqual(p_on.ctl_action, 'debug-overlay')
+    self.assertEqual(p_on.overlay_action, 'on')
+
+    p_off = self.parse_args(['myhost', 'ctl', 'debug-overlay', 'off'])
+    self.assertEqual(p_off.overlay_action, 'off')
+
+    p_toggle = self.parse_args(['ctl', 'myhost', 'debug-overlay', 'toggle'])
+    self.assertEqual(p_toggle.overlay_action, 'toggle')
+
+    for bad_argv in (
+        ['myhost', 'ctl', 'debug-overlay', 'maybe'],
+        ['ctl', 'myhost', 'debug-overlay', 'on', 'extra'],
+    ):
+      with self.subTest(argv=bad_argv):
+        with contextlib.redirect_stderr(io.StringIO()):
+          with self.assertRaises(SystemExit):
+            self.parse_args(bad_argv)
+
+  def test_ctl_debug_overlay_sends_requests_and_handles_errors(self) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value='ctloverlayhash123',
+        )
+    )
+    args = self.parse_args(['myhost', 'ctl', 'debug-overlay'])
+    ctrl_sock = wprs.get_wprs_control_socket_path(args)
+
+    received: list[dict[str, Any]] = []
+    replies = [
+        {'status': 'Ok', 'payload': json.dumps({'enabled': True})},
+        {'status': 'Ok', 'payload': json.dumps({'enabled': False})},
+        {'status': 'Ok', 'payload': json.dumps({'enabled': True})},
+        {'status': 'Ok', 'payload': json.dumps({'enabled': False})},
+        {'status': 'Err', 'payload': 'wprsc is shutting down.'},
+    ]
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(ctrl_sock)
+    srv.listen(len(replies))
+    self.addCleanup(srv.close)
+
+    def serve() -> None:
+      for reply in replies:
+        conn, _ = srv.accept()
+        with conn:
+          with conn.makefile('rw', encoding='utf-8') as fp:
+            received.append(json.loads(fp.readline()))
+            fp.write(json.dumps(reply) + '\n')
+            fp.flush()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    self.addCleanup(thread.join, 5.0)
+
+    out1 = io.StringIO()
+    with contextlib.redirect_stdout(out1):
+      rc1 = wprs.main(['myhost', 'ctl', 'debug-overlay', 'on'])
+
+    out2 = io.StringIO()
+    with contextlib.redirect_stdout(out2):
+      rc2 = wprs.main(['ctl', 'myhost', 'debug-overlay', 'off'])
+
+    out3 = io.StringIO()
+    with contextlib.redirect_stdout(out3):
+      rc3 = wprs.main(['myhost', 'ctl', 'debug-overlay'])
+
+    out4 = io.StringIO()
+    with contextlib.redirect_stdout(out4):
+      rc4 = wprs.main(['ctl', 'myhost', 'debug-overlay', 'toggle'])
+
+    err5 = io.StringIO()
+    with contextlib.redirect_stderr(err5):
+      rc5 = wprs.main(['myhost', 'ctl', 'debug-overlay', 'on'])
+
+    thread.join(timeout=5)
+    self.assertEqual((rc1, rc2, rc3, rc4, rc5), (0, 0, 0, 0, 1))
+    self.assertEqual(
+        received,
+        [
+            {'cmd': 'set_debug_overlay', 'action': 'on'},
+            {'cmd': 'set_debug_overlay', 'action': 'off'},
+            {'cmd': 'set_debug_overlay', 'action': 'toggle'},
+            {'cmd': 'set_debug_overlay', 'action': 'toggle'},
+            {'cmd': 'set_debug_overlay', 'action': 'on'},
+        ],
+    )
+    self.assertEqual(out1.getvalue().strip(), 'debug-overlay: on')
+    self.assertEqual(out2.getvalue().strip(), 'debug-overlay: off')
+    self.assertEqual(out3.getvalue().strip(), 'debug-overlay: on')
+    self.assertEqual(out4.getvalue().strip(), 'debug-overlay: off')
+    self.assertIn('shutting down', err5.getvalue())
+
+    # Missing control socket returns exit code 1 with an actionable attach hint.
+    os.unlink(ctrl_sock)
+    err_missing = io.StringIO()
+    with contextlib.redirect_stderr(err_missing):
+      rc_missing = wprs.main(['myhost', 'ctl', 'debug-overlay'])
+
+    self.assertEqual(rc_missing, 1)
+    self.assertIn('wprs attach myhost', err_missing.getvalue())
 
 
 if __name__ == '__main__':

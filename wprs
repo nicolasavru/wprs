@@ -2891,9 +2891,16 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
         f'  local_fd={client_info.get("local_fd_channel_active")}'
         f'  locked={client_info.get("session_locked")}'
     )
+    debug_overlay = client_info.get('debug_overlay')
+    overlay_suffix = (
+        f'  overlay={"on" if debug_overlay else "off"}'
+        if isinstance(debug_overlay, bool)
+        else ''
+    )
     lines.append(
         '  mode='
         f'{_format_compression_mode(client_info.get("compression_mode"))}'
+        f'{overlay_suffix}'
         f'  local_shm_pools={client_info.get("local_shm_pools", 0)}'
         f'  local_dmabuf_bufs={client_info.get("local_dmabuf_buffers", 0)}'
         f'  timelines={client_info.get("local_dmabuf_timelines", 0)}'
@@ -3270,6 +3277,44 @@ def run_ctl(args: argparse.Namespace) -> int:
 
       return 0
 
+  elif args.ctl_action == 'debug-overlay':
+    try:
+      raw_reply = _send_control_request(
+          ctrl_sock,
+          {'cmd': 'set_debug_overlay', 'action': args.overlay_action},
+          timeout_s=10.0,
+      )
+    except FileNotFoundError:
+      attach_cmd = f'wprs attach {shlex.quote(args.destination)}'
+      print(
+          f'No active wprsc control socket found at {ctrl_sock} for'
+          f' {args.destination!r}. Run `{attach_cmd}` first.',
+          file=sys.stderr,
+      )
+      return 1
+    except (OSError, RuntimeError, ValueError) as ex:
+      print(
+          f'Failed to update debug overlay on {ctrl_sock}: {ex}',
+          file=sys.stderr,
+      )
+      return 1
+    else:
+      try:
+        parsed_reply = json.loads(raw_reply)
+      except ValueError:
+        print(f'debug-overlay: {raw_reply}')
+        return 0
+
+      if isinstance(parsed_reply, Mapping) and isinstance(
+          parsed_reply.get('enabled'), bool
+      ):
+        state = 'on' if parsed_reply['enabled'] else 'off'
+        print(f'debug-overlay: {state}')
+      else:
+        print(f'debug-overlay: {parsed_reply}')
+
+      return 0
+
   else:
     print(f'Unsupported ctl action: {args.ctl_action!r}.', file=sys.stderr)
     return 1
@@ -3362,7 +3407,7 @@ class _WprsArgumentParser(argparse.ArgumentParser):
     elif subcmd == 'ctl':
       ctl_action = getattr(parsed, 'ctl_action', None)
       if ctl_action is None:
-        self.error('ctl requires an action (e.g. mode, log-level).')
+        self.error('ctl requires an action (e.g. mode, log-level, debug-overlay).')
 
       if (
           ctl_action == 'mode'
@@ -3390,6 +3435,8 @@ def build_parser() -> argparse.ArgumentParser:
           ' {lossless,hybrid} [--quality 1..100] [--subsamp {444,422,420}]\n'
           '       %(prog)s [options] ctl <destination> log-level <FILTER>'
           ' [--target {all,stderr,file}] [--daemon {both,client,server}]\n'
+          '       %(prog)s [options] ctl <destination> debug-overlay'
+          ' [on|off|toggle]\n'
           '       %(prog)s [options] logs [-f] [-n LINES] <destination>\n'
           '       %(prog)s [options] detach --all'
       ),
@@ -3651,6 +3698,17 @@ def build_parser() -> argparse.ArgumentParser:
       choices=('both', 'client', 'server'),
       default='both',
       help='Daemon(s) to reload (default: both).',
+  )
+  parser_ctl_debug_overlay = ctl_subparsers.add_parser(
+      'debug-overlay',
+      help='Toggle or set the live per-tile codec debug heatmap overlay on wprsc.',
+  )
+  parser_ctl_debug_overlay.add_argument(
+      'overlay_action',
+      nargs='?',
+      choices=('on', 'off', 'toggle'),
+      default='toggle',
+      help='Target debug overlay state (default: toggle).',
   )
 
   return parser

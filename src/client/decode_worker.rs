@@ -35,12 +35,17 @@ use smithay::reexports::calloop::channel::Channel;
 
 use crate::client::RemoteBuffer;
 use crate::client::RemoteBufferState;
+use crate::client::debug_overlay;
 use crate::client::proto_conv::IntoSctk;
 use crate::client::shm_pool::ShmBuffer;
 use crate::client::shm_pool::ShmSlotPool;
 use crate::client_utils::DecodedDamage;
 use crate::control_server::ClientTileCacheSummary;
 use crate::filtering;
+#[cfg(feature = "av1")]
+use crate::filtering::TileOverlayKind;
+#[cfg(feature = "av1")]
+use crate::filtering::TileOverlaySpan;
 use crate::filtering::ValidatedTileStream;
 use crate::prelude::*;
 use crate::serialization::ClientId;
@@ -50,12 +55,12 @@ use crate::serialization::VideoCodec;
 use crate::serialization::VideoFrame;
 use crate::serialization::framing::CompressedTileStream;
 use crate::serialization::wayland::BufferFormat;
-#[cfg(feature = "av1")]
 use crate::serialization::wayland::ClientSurface;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::sharding_compression::ShardingDecompressor;
 #[cfg(feature = "av1")]
 use crate::sharding_compression::default_worker_count;
+use crate::vec4u8::Vec4u8;
 #[cfg(feature = "av1")]
 use crate::video::rav1d_dec::Av1Decoder;
 
@@ -97,6 +102,7 @@ enum DecodeCommand {
         frame_seq: u64,
         buffer_stream: CompressedTileStream,
         prev_buffer: Option<RemoteBuffer>,
+        overlay_eligible: bool,
     },
     FillSinglePixel {
         bgra: [u8; 4],
@@ -111,6 +117,12 @@ enum DecodeCommand {
         frame_seq: u64,
         video_frame: VideoFrame,
         prev_buffer: Option<RemoteBuffer>,
+        overlay_eligible: bool,
+    },
+    SetDebugOverlay(bool),
+    RefreshDebugOverlay {
+        buffers: Vec<(ClientSurface, RemoteBuffer, bool)>,
+        reply_tx: Sender<Vec<(ClientSurface, RemoteBuffer, Result<bool>)>>,
     },
     DropVideoDecoder {
         client_id: ClientId,
@@ -127,6 +139,83 @@ enum DecodeCommand {
     Inspect(Box<dyn FnOnce(&mut ShmSlotPool, &mut filtering::ClientTileCache) + Send>),
 }
 
+fn snapshot_active_buffer_clean_pixels(
+    buffer: &RemoteBuffer,
+    pool: &mut ShmSlotPool,
+) -> Result<Vec<Vec4u8>> {
+    let stride = buffer.active_buffer.stride() as usize;
+    let stride_px = stride / 4;
+    let height = buffer.metadata.height as usize;
+    let byte_len = height * stride;
+    let raw = pool
+        .raw_data(&buffer.active_buffer)
+        .context(loc!(), "active shm buffer missing from pool")?;
+    if raw.len() < byte_len {
+        bail!(
+            "active shm buffer byte len {} < expected {byte_len}",
+            raw.len()
+        );
+    }
+    let mut clean = vec![Vec4u8(0, 0, 0, 0); height * stride_px];
+    bytemuck::cast_slice_mut::<Vec4u8, u8>(&mut clean).copy_from_slice(&raw[..byte_len]);
+    Ok(clean)
+}
+
+#[instrument(skip_all, fields(enable), level = "debug")]
+fn refresh_buffer_debug_overlay(
+    buffer: &mut RemoteBuffer,
+    enable: bool,
+    pool: &mut ShmSlotPool,
+    decompressor: &mut ShardingDecompressor,
+) -> Result<bool> {
+    if enable {
+        if buffer.clean_pixels.is_some() {
+            return Ok(false);
+        }
+        let stride = buffer.active_buffer.stride() as usize;
+        let stride_px = stride / 4;
+        let width = buffer.metadata.width as usize;
+        let height = buffer.metadata.height as usize;
+        let clean = snapshot_active_buffer_clean_pixels(buffer, pool).location(loc!())?;
+        let (canvas, canvas_stride) = buffer
+            .canvas(None, &[], pool, decompressor)
+            .location(loc!())?;
+        assert_eq!(canvas_stride, stride);
+        debug_overlay::render_debug_overlay(
+            &clean,
+            stride_px,
+            canvas,
+            canvas_stride,
+            width,
+            height,
+            buffer.metadata.format,
+            &[],
+            &[],
+        );
+        buffer.clean_pixels = Some(clean);
+        Ok(true)
+    } else {
+        if buffer.clean_pixels.is_none() {
+            return Ok(false);
+        }
+        let (canvas, canvas_stride) = buffer
+            .canvas(None, &[], pool, decompressor)
+            .location(loc!())?;
+        let clean = buffer
+            .clean_pixels
+            .take()
+            .expect("checked clean_pixels.is_some() above");
+        let clean_bytes: &[u8] = bytemuck::cast_slice(&clean);
+        let byte_len = (buffer.metadata.height as usize) * canvas_stride;
+        assert_eq!(clean_bytes.len(), byte_len);
+        canvas[..byte_len].copy_from_slice(clean_bytes);
+        // Drop any overlay-painted back buffer so future incremental frames can
+        // never reuse tinted swapchain pixels.
+        buffer.clear_back_buffer();
+        Ok(true)
+    }
+}
+
 #[instrument(
     skip_all,
     fields(
@@ -135,6 +224,7 @@ enum DecodeCommand {
         frame_seq = buffer_stream.header.frame_seq,
         tiles = buffer_stream.header.tile_rects.len(),
         incremental = buffer_stream.header.incremental,
+        overlay_enabled,
     ),
     level = "debug"
 )]
@@ -144,6 +234,7 @@ fn decode_frame(
     pool: &mut ShmSlotPool,
     decompressor: &mut ShardingDecompressor,
     tile_cache: &mut filtering::ClientTileCache,
+    overlay_enabled: bool,
 ) -> Result<DecodedFrame> {
     if let Some(cfg) = buffer_stream.header.reset_tile_cache {
         tile_cache.reset_in_band(cfg).location(loc!())?;
@@ -181,6 +272,127 @@ fn decode_frame(
             }
         },
     };
+
+    if overlay_enabled {
+        let stride = buffer.active_buffer.stride() as usize;
+        let stride_px = stride / 4;
+        let width = metadata.width as usize;
+        let height = metadata.height as usize;
+        let pixel_count = height * stride_px;
+        let is_incremental =
+            validated.incremental_tile_rects().is_some() || !validated.copy_rects().is_empty();
+
+        if buffer.clean_pixels.is_none() {
+            let clean = if is_incremental {
+                match snapshot_active_buffer_clean_pixels(&buffer, pool) {
+                    Ok(clean) => clean,
+                    Err(err) => {
+                        filtering::decompress_cache_puts_only(validated, decompressor, tile_cache)
+                            .log_and_ignore(loc!());
+                        return Err(err).location(loc!());
+                    },
+                }
+            } else {
+                vec![Vec4u8(0, 0, 0, 0); pixel_count]
+            };
+            buffer.clean_pixels = Some(clean);
+        }
+
+        let copy_rects = validated.copy_rects().to_vec();
+        let clean = buffer
+            .clean_pixels
+            .as_mut()
+            .expect("clean_pixels initialized above");
+        assert_eq!(
+            clean.len(),
+            pixel_count,
+            "clean_pixels length must match buffer stride * height",
+        );
+        let clean_bytes: &mut [u8] = bytemuck::cast_slice_mut(clean);
+        if !copy_rects.is_empty() {
+            filtering::apply_copy_rects_in_place_parallel(
+                clean_bytes,
+                stride,
+                &copy_rects,
+                decompressor,
+            );
+        }
+        let spans = filtering::decompress_and_unfilter_streaming_with_stride_and_overlay(
+            validated,
+            decompressor,
+            clean_bytes,
+            stride,
+            Some(tile_cache),
+        )
+        .location(loc!())?;
+
+        let (canvas, canvas_stride) = buffer
+            .canvas(None, &[], pool, decompressor)
+            .location(loc!())?;
+        assert_eq!(canvas_stride, stride);
+        debug_overlay::render_debug_overlay(
+            buffer
+                .clean_pixels
+                .as_deref()
+                .expect("clean_pixels initialized above"),
+            stride_px,
+            canvas,
+            canvas_stride,
+            width,
+            height,
+            metadata.format,
+            &spans,
+            &copy_rects,
+        );
+        return Ok(DecodedFrame {
+            buffer,
+            damage: DecodedDamage::full(),
+        });
+    }
+
+    if buffer.clean_pixels.is_some() {
+        let (canvas, canvas_stride) = match buffer.canvas(None, &[], pool, decompressor) {
+            Ok(canvas) => canvas,
+            Err(err) => {
+                filtering::decompress_cache_puts_only(validated, decompressor, tile_cache)
+                    .log_and_ignore(loc!());
+                return Err(err).location(loc!());
+            },
+        };
+        let clean = buffer
+            .clean_pixels
+            .take()
+            .expect("checked clean_pixels.is_some() above");
+        let is_incremental =
+            validated.incremental_tile_rects().is_some() || !validated.copy_rects().is_empty();
+        if is_incremental {
+            let clean_bytes: &[u8] = bytemuck::cast_slice(&clean);
+            let byte_len = (metadata.height as usize) * canvas_stride;
+            assert_eq!(clean_bytes.len(), byte_len);
+            canvas[..byte_len].copy_from_slice(clean_bytes);
+            if !validated.copy_rects().is_empty() {
+                filtering::apply_copy_rects_in_place_parallel(
+                    canvas,
+                    canvas_stride,
+                    validated.copy_rects(),
+                    decompressor,
+                );
+            }
+        }
+        filtering::decompress_and_unfilter_streaming_with_stride(
+            validated,
+            decompressor,
+            canvas,
+            canvas_stride,
+            Some(tile_cache),
+        )
+        .location(loc!())?;
+        buffer.clear_back_buffer();
+        return Ok(DecodedFrame {
+            buffer,
+            damage: DecodedDamage::full(),
+        });
+    }
 
     let (canvas, canvas_stride) = match buffer.canvas(
         validated.incremental_tile_rects(),
@@ -272,6 +484,7 @@ impl VideoDecoderMap {
         encoded_w = video_frame.encoded_width,
         encoded_h = video_frame.encoded_height,
         payload_len = video_frame.payload.len(),
+        overlay_enabled,
     ),
     level = "debug"
 )]
@@ -281,6 +494,7 @@ fn decode_video_frame(
     pool: &mut ShmSlotPool,
     decompressor: &mut ShardingDecompressor,
     video_decoders: &mut VideoDecoderMap,
+    overlay_enabled: bool,
 ) -> Result<DecodedFrame> {
     video_frame.validate().location(loc!())?;
     let key = ClientSurface {
@@ -288,6 +502,8 @@ fn decode_video_frame(
         surface: video_frame.surface,
     };
     let metadata = video_frame.metadata;
+    let display_w = metadata.width as u32;
+    let display_h = metadata.height as u32;
     let dst_rect = video_frame.dst_rect();
     let is_full = video_frame.is_full_surface();
 
@@ -357,6 +573,75 @@ fn decode_video_frame(
         Ok(())
     };
 
+    if overlay_enabled {
+        let stride = buffer.active_buffer.stride() as usize;
+        let stride_px = stride / 4;
+        let pixel_count = (display_h as usize) * stride_px;
+        if buffer.clean_pixels.is_none() {
+            let clean = if is_full {
+                vec![Vec4u8(0, 0, 0, 0); pixel_count]
+            } else {
+                snapshot_active_buffer_clean_pixels(&buffer, pool).location(loc!())?
+            };
+            buffer.clean_pixels = Some(clean);
+        }
+        let clean = buffer
+            .clean_pixels
+            .as_mut()
+            .expect("clean_pixels initialized above");
+        assert_eq!(
+            clean.len(),
+            pixel_count,
+            "clean_pixels length must match buffer stride * height",
+        );
+        decode_into(bytemuck::cast_slice_mut(clean), stride, video_decoders)?;
+
+        let (canvas, canvas_stride) = buffer
+            .canvas(None, &[], pool, decompressor)
+            .location(loc!())?;
+        assert_eq!(canvas_stride, stride);
+        let av1_span = [TileOverlaySpan {
+            rect: dst_rect,
+            kind: TileOverlayKind::Av1,
+        }];
+        debug_overlay::render_debug_overlay(
+            buffer
+                .clean_pixels
+                .as_deref()
+                .expect("clean_pixels initialized above"),
+            stride_px,
+            canvas,
+            canvas_stride,
+            display_w as usize,
+            display_h as usize,
+            metadata.format,
+            &av1_span,
+            &[],
+        );
+        return Ok(DecodedFrame {
+            buffer,
+            damage: DecodedDamage::full(),
+        });
+    }
+
+    if let Some(clean) = buffer.clean_pixels.take() {
+        let (canvas, canvas_stride) = buffer
+            .canvas(None, &[], pool, decompressor)
+            .location(loc!())?;
+        if !is_full {
+            let clean_bytes: &[u8] = bytemuck::cast_slice(&clean);
+            let byte_len = (display_h as usize) * canvas_stride;
+            assert_eq!(clean_bytes.len(), byte_len);
+            canvas[..byte_len].copy_from_slice(clean_bytes);
+        }
+        decode_into(canvas, canvas_stride, video_decoders)?;
+        buffer.clear_back_buffer();
+        return Ok(DecodedFrame {
+            buffer,
+            damage: DecodedDamage::full(),
+        });
+    }
+
     if is_full {
         let (canvas, canvas_stride) = buffer
             .canvas(None, &[], pool, decompressor)
@@ -398,6 +683,7 @@ fn decode_video_frame(
     _pool: &mut ShmSlotPool,
     _decompressor: &mut ShardingDecompressor,
     _video_decoders: &mut VideoDecoderMap,
+    _overlay_enabled: bool,
 ) -> Result<DecodedFrame> {
     video_frame.validate().location(loc!())?;
     match video_frame.codec {
@@ -460,6 +746,7 @@ fn decode_worker_loop(
     mut decompressor: ShardingDecompressor,
     mut tile_cache: filtering::ClientTileCache,
     tile_cache_snapshot: Arc<Mutex<ClientTileCacheSummary>>,
+    mut debug_overlay: bool,
 ) {
     let mut video_decoders = VideoDecoderMap::new();
     loop {
@@ -485,6 +772,7 @@ fn decode_worker_loop(
                 frame_seq,
                 buffer_stream,
                 prev_buffer,
+                overlay_eligible,
             } => {
                 // Switching back to `speshka` reclaims the per-surface AV1 decoder immediately.
                 video_decoders.remove(client_id, surface_id);
@@ -496,6 +784,7 @@ fn decode_worker_loop(
                     &mut pool,
                     &mut decompressor,
                     &mut tile_cache,
+                    debug_overlay && overlay_eligible,
                 );
                 *tile_cache_snapshot.lock().unwrap() = snapshot_client_tile_cache(&tile_cache);
                 let cache_outcome = match &outcome {
@@ -547,6 +836,7 @@ fn decode_worker_loop(
                 frame_seq,
                 video_frame,
                 prev_buffer,
+                overlay_eligible,
             } => {
                 let outcome = decode_video_frame(
                     video_frame,
@@ -554,6 +844,7 @@ fn decode_worker_loop(
                     &mut pool,
                     &mut decompressor,
                     &mut video_decoders,
+                    debug_overlay && overlay_eligible,
                 );
                 if result_tx
                     .send(DecodeResult {
@@ -568,6 +859,24 @@ fn decode_worker_loop(
                 {
                     break;
                 }
+            },
+            DecodeCommand::SetDebugOverlay(enabled) => {
+                debug_overlay = enabled;
+            },
+            DecodeCommand::RefreshDebugOverlay { buffers, reply_tx } => {
+                let results = buffers
+                    .into_iter()
+                    .map(|(surface, mut buffer, enable)| {
+                        let res = refresh_buffer_debug_overlay(
+                            &mut buffer,
+                            enable,
+                            &mut pool,
+                            &mut decompressor,
+                        );
+                        (surface, buffer, res)
+                    })
+                    .collect();
+                let _ = reply_tx.send(results);
             },
             DecodeCommand::DropVideoDecoder {
                 client_id,
@@ -614,6 +923,7 @@ impl DecodePipeline {
         mut pool: ShmSlotPool,
         decompressor: ShardingDecompressor,
         tile_cache: filtering::ClientTileCache,
+        debug_overlay: bool,
     ) -> Result<Self> {
         let tile_cache_snapshot = Arc::new(Mutex::new(snapshot_client_tile_cache(&tile_cache)));
         let worker_snapshot = Arc::clone(&tile_cache_snapshot);
@@ -637,6 +947,7 @@ impl DecodePipeline {
                     decompressor,
                     tile_cache,
                     worker_snapshot,
+                    debug_overlay,
                 );
             })
             .context(loc!(), "failed to spawn wprsc-decode worker thread")?;
@@ -728,6 +1039,7 @@ impl DecodePipeline {
         frame_seq: u64,
         buffer_stream: CompressedTileStream,
         prev_buffer: Option<RemoteBuffer>,
+        overlay_eligible: bool,
     ) -> Result<()> {
         assert!(
             !self.in_flight,
@@ -743,6 +1055,7 @@ impl DecodePipeline {
                 frame_seq,
                 buffer_stream,
                 prev_buffer,
+                overlay_eligible,
             })
             .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
             .location(loc!())?;
@@ -785,6 +1098,7 @@ impl DecodePipeline {
         frame_seq: u64,
         video_frame: VideoFrame,
         prev_buffer: Option<RemoteBuffer>,
+        overlay_eligible: bool,
     ) -> Result<()> {
         assert!(
             !self.in_flight,
@@ -800,6 +1114,7 @@ impl DecodePipeline {
                 frame_seq,
                 video_frame,
                 prev_buffer,
+                overlay_eligible,
             })
             .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
             .location(loc!())?;
@@ -807,6 +1122,35 @@ impl DecodePipeline {
         Ok(())
     }
 
+    pub(crate) fn set_debug_overlay(&self, enabled: bool) -> Result<()> {
+        self.cmd_tx
+            .as_ref()
+            .context(loc!(), "decode worker command channel closed")?
+            .send(DecodeCommand::SetDebugOverlay(enabled))
+            .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
+            .location(loc!())
+    }
+
+    pub(crate) fn refresh_debug_overlay_buffers(
+        &self,
+        buffers: Vec<(ClientSurface, RemoteBuffer, bool)>,
+    ) -> Result<Vec<(ClientSurface, RemoteBuffer, Result<bool>)>> {
+        assert!(
+            !self.in_flight,
+            "Cannot refresh debug overlay buffers while a decode is in flight.",
+        );
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.cmd_tx
+            .as_ref()
+            .context(loc!(), "decode worker command channel closed")?
+            .send(DecodeCommand::RefreshDebugOverlay { buffers, reply_tx })
+            .map_err(|_| anyhow!("wprsc-decode worker thread exited unexpectedly"))
+            .location(loc!())?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow!("wprsc-decode worker exited before replying"))
+            .location(loc!())
+    }
     pub(crate) fn drop_video_decoder(
         &self,
         client_id: ClientId,

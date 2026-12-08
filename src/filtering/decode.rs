@@ -1991,6 +1991,69 @@ impl ValidatedTileStream {
     }
 }
 
+/// Codec or cache source that produced a decoded tile or split sub-tile,
+/// recorded when `wprsc`'s opt-in debug overlay is enabled.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum TileOverlayKind {
+    Solid,
+    Palette,
+    AosZstd,
+    Jpeg,
+    Av1,
+    CacheHit,
+}
+
+/// Frame-space rectangle and codec classification for one decoded tile or
+/// split sub-tile, used by `wprsc`'s opt-in debug overlay.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct TileOverlaySpan {
+    pub rect: TileRect,
+    pub kind: TileOverlayKind,
+}
+
+#[inline]
+const fn leaf_overlay_kind(leaf: &LeafPayload) -> TileOverlayKind {
+    match leaf {
+        LeafPayload::Solid(_) => TileOverlayKind::Solid,
+        LeafPayload::Palette { .. } => TileOverlayKind::Palette,
+        LeafPayload::AosZstd { .. } => TileOverlayKind::AosZstd,
+        LeafPayload::Jpeg { .. } => TileOverlayKind::Jpeg,
+    }
+}
+
+fn record_tile_overlay_spans(
+    tile: &CompressedTile,
+    tile_rects: &[TileRect],
+    spans: &Mutex<Vec<TileOverlaySpan>>,
+) {
+    let Some(&rect) = tile_rects.get(tile.tile_idx as usize) else {
+        return;
+    };
+    let mut guard = spans.lock().unwrap();
+    match &tile.payload {
+        TilePayload::Leaf(leaf) => {
+            guard.push(TileOverlaySpan {
+                rect,
+                kind: leaf_overlay_kind(leaf),
+            });
+        },
+        TilePayload::Split(sub_tiles) => {
+            for sub in sub_tiles {
+                guard.push(TileOverlaySpan {
+                    rect: sub.rect,
+                    kind: leaf_overlay_kind(&sub.payload),
+                });
+            }
+        },
+        TilePayload::CacheHit(_) => {
+            guard.push(TileOverlaySpan {
+                rect,
+                kind: TileOverlayKind::CacheHit,
+            });
+        },
+    }
+}
+
 #[instrument(skip_all, level = "debug")]
 pub fn decompress_and_unfilter_streaming_with_stride(
     validated: ValidatedTileStream,
@@ -2014,6 +2077,43 @@ pub fn decompress_and_unfilter_streaming_with_stride(
             || tiles_rx.recv().ok().map(|r| r.map(Cow::Owned)),
         )
     }
+}
+
+/// Decodes a validated streaming frame while recording each tile or split
+/// sub-tile's frame-space rectangle and codec classification for `wprsc`'s
+/// opt-in debug overlay.
+#[instrument(skip_all, level = "debug")]
+pub fn decompress_and_unfilter_streaming_with_stride_and_overlay(
+    validated: ValidatedTileStream,
+    decompressor: &mut ShardingDecompressor,
+    output_buf: &mut [u8],
+    output_stride: usize,
+    tile_cache: Option<&mut ClientTileCache>,
+) -> Result<Vec<TileOverlaySpan>> {
+    let header = &validated.stream.header;
+    let tiles_rx = &validated.stream.tiles;
+    let spans = Mutex::new(Vec::with_capacity(header.tile_rects.len()));
+    // SAFETY: `ValidatedTileStream::new` validated `metadata` and
+    // `validate_tile_rects(tile_rects, width, height)`.
+    unsafe {
+        unfilter_tiles_parallel(
+            decompressor,
+            header.metadata,
+            output_stride,
+            header.reset_tile_cache,
+            &header.tile_rects,
+            Some(output_buf),
+            tile_cache,
+            || {
+                let item = tiles_rx.recv().ok()?;
+                if let Ok(tile) = &item {
+                    record_tile_overlay_spans(tile, &header.tile_rects, &spans);
+                }
+                Some(item.map(Cow::Owned))
+            },
+        )
+    }?;
+    Ok(spans.into_inner().unwrap())
 }
 
 #[instrument(skip_all, level = "debug")]

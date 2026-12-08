@@ -76,6 +76,7 @@ wprs::define_bin_config! {
         pub allow_open_url_loopback: bool = true => args::allow_open_url_loopback(),
         pub open_url_command: Option<String> = None => args::open_url_command(),
         pub allow_file_dnd: bool = false => args::allow_file_dnd(),
+        pub debug_overlay: bool = false => args::debug_overlay(),
     }
 }
 
@@ -172,6 +173,7 @@ fn main() -> Result<()> {
         allow_open_url_loopback: config.allow_open_url_loopback,
         open_url_command: config.open_url_command,
         allow_file_dnd: config.allow_file_dnd,
+        debug_overlay: config.debug_overlay,
     };
     let mut state = WprsClientState::new(
         event_queue.handle(),
