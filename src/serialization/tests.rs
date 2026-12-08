@@ -676,6 +676,62 @@ fn test_request_and_event_priority_classification() {
         .priority(),
         OutboundPriority::Normal
     );
+    assert_eq!(
+        Request::OpenUrl(OpenUrlRequest {
+            request_id: 1,
+            url: "https://example.com/".to_string(),
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::OpenUrlResult(OpenUrlResult {
+            request_id: 1,
+            error: None,
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+}
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag when out-of-line;
+// run under Tree Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_open_url_wire_roundtrip_and_non_coalescing() {
+    let req = Request::OpenUrl(OpenUrlRequest {
+        request_id: 7,
+        url: "https://example.com/path?x=1#frag".to_string(),
+    });
+    let req_bytes = rkyv::to_bytes::<RancorError>(&req).unwrap();
+    let decoded_req = rkyv::from_bytes::<Request, RancorError>(&req_bytes).unwrap();
+    assert_eq!(decoded_req, req);
+
+    for ev in [
+        Event::OpenUrlResult(OpenUrlResult {
+            request_id: 7,
+            error: None,
+        }),
+        Event::OpenUrlResult(OpenUrlResult {
+            request_id: 8,
+            error: Some("Opening remote URLs is disabled in wprsc.".to_string()),
+        }),
+    ] {
+        let ev_bytes = rkyv::to_bytes::<RancorError>(&ev).unwrap();
+        let decoded_ev = rkyv::from_bytes::<Event, RancorError>(&ev_bytes).unwrap();
+        assert_eq!(decoded_ev, ev);
+    }
+
+    let first = Event::OpenUrlResult(OpenUrlResult {
+        request_id: 1,
+        error: None,
+    });
+    let second = Event::OpenUrlResult(OpenUrlResult {
+        request_id: 2,
+        error: Some("failed".to_string()),
+    });
+    assert!(!first.can_coalesce_with(&second));
 }
 
 #[test]

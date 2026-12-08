@@ -70,6 +70,8 @@ wprs::define_bin_config! {
         pub tile_cache_l2_mib: TileCacheL2MiB = TileCacheL2MiB::default() => args::tile_cache_l2_mib(),
         pub force: bool = true => args::force(),
         pub auto_reconnect: bool = true => args::auto_reconnect(),
+        pub allow_open_url: bool = false => args::allow_open_url(),
+        pub open_url_command: Option<String> = None => args::open_url_command(),
     }
 }
 
@@ -103,6 +105,11 @@ fn format_connect_error(socket: &Path, force: bool, reason: DisconnectReason) ->
 }
 fn main() -> Result<()> {
     let config = args::init_config::<WprscConfig, OptionalWprscConfig>().location(loc!())?;
+    if let Some(cmd) = config.open_url_command.as_deref()
+        && (cmd.is_empty() || cmd.contains('\0'))
+    {
+        bail!("Invalid open_url_command: expected a non-empty executable path without NUL bytes.");
+    }
     let compression_mode = config.resolved_compression_mode();
     let tile_cache_l1_bytes = config.tile_cache_l1_mib.bytes();
     let tile_cache_l2 = config.resolved_tile_cache_l2();
@@ -157,6 +164,8 @@ fn main() -> Result<()> {
         tile_cache_l2,
         state_dir: state_dir::default_wprs_state_dir(),
         desktop_env: env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        allow_open_url: config.allow_open_url,
+        open_url_command: config.open_url_command,
     };
     let mut state = WprsClientState::new(
         event_queue.handle(),

@@ -89,6 +89,7 @@ use crate::serialization::Capabilities;
 use crate::serialization::ClientAttachInfo;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
+use crate::serialization::OpenUrlResult;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
@@ -169,6 +170,7 @@ use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::touch::ServerTouchState;
 use crate::systemd;
 use crate::time::BootTime;
+use crate::url_open;
 #[cfg(feature = "av1")]
 use crate::video::tracker::PendingVideoRefresh;
 
@@ -1704,7 +1706,7 @@ impl WprsServerState {
             tracked.pending_buffer_delta = None;
             tracked.pending_damage = PendingDamage::None;
         });
-        for (surface_id, surface_state) in session.surfaces {
+        for (surface_id, surface_state) in session.surfaces.drain() {
             if let Some(held) = surface_state.held_frame_callbacks {
                 self.schedule_or_fire_frame_callbacks(
                     held.surface,
@@ -3686,6 +3688,34 @@ impl WprsServerState {
         Ok(())
     }
 
+    #[instrument(skip(self, result), fields(request_id = result.request_id), level = "debug")]
+    fn handle_open_url_result(&mut self, result: OpenUrlResult) -> Result<()> {
+        let Some(pending) = self
+            .session_mut()
+            .pending_open_urls
+            .remove(&result.request_id)
+        else {
+            debug!(
+                request_id = result.request_id,
+                "Ignoring OpenUrlResult for unknown or timed-out request.",
+            );
+            return Ok(());
+        };
+        let outcome = match result.error {
+            None => Ok(()),
+            Some(msg) => {
+                let sanitized = url_open::sanitize_open_url_error(&msg);
+                if sanitized.is_empty() {
+                    Err(anyhow!("wprsc rejected or failed to open URL."))
+                } else {
+                    Err(anyhow!("{sanitized}"))
+                }
+            },
+        };
+        pending.reply_tx.send(outcome);
+        Ok(())
+    }
+
     #[instrument(skip_all, level = "debug")]
     fn handle_pointer_constraint(&mut self, event: PointerConstraintEvent) -> Result<()> {
         self.handle_pointer_constraint_event(event);
@@ -3859,6 +3889,7 @@ impl WprsServerState {
             RecvType::Object(Event::SetTileCacheConfig(config)) => {
                 self.handle_set_tile_cache_config(config)
             },
+            RecvType::Object(Event::OpenUrlResult(result)) => self.handle_open_url_result(result),
             RecvType::RawBuffer(_) | RecvType::VideoFrame(_) => unreachable!(),
         }
         .log_and_ignore(loc!());

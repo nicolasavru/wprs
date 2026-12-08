@@ -19,9 +19,12 @@
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
+use std::process::Command;
+use std::process::Output;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -72,10 +75,14 @@ use wprs::client::HeartbeatTickAction;
 use wprs::client::ReconnectConfig;
 use wprs::client::host_color::derive_host_color;
 use wprs::constants;
+use wprs::control_server;
 use wprs::selection::DataControlProtocol;
 use wprs::serialization::ClientConnectOptions;
 use wprs::serialization::CompressionMode;
 use wprs::serialization::DisconnectReason;
+use wprs::serialization::OpenUrlRequest;
+use wprs::serialization::Request;
+use wprs::serialization::SendType;
 use wprs::serialization::ServerOptions;
 use wprs::serialization::TileCacheConfig;
 use wprs::serialization::TileCacheResumeToken;
@@ -95,6 +102,7 @@ use wprs::serialization::wayland::TextInputContentType;
 use wprs::serialization::wayland::TextInputSurroundingText;
 use wprs::serialization::wayland::ToplevelIcon;
 use wprs::serialization::wayland::ToplevelIconBuffer;
+use wprs::server;
 use wprs::state_dir;
 use wprs::time::BootTime;
 #[cfg(feature = "av1")]
@@ -20197,4 +20205,278 @@ fn e2e_host_icon_badge() {
         |h| h.host.toplevel_count() == 0 && h.host.state.surfaces.is_empty(),
     );
     assert_eq!(h.host.state.toplevel_icon_buffer_destroyed_before_icon, 0);
+}
+
+fn run_wprs_open_while_pumping(
+    h: &mut E2eHarness,
+    args: &[&str],
+    env_ctrl_sock: Option<&Path>,
+) -> Output {
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let owned_env = env_ctrl_sock.map(Path::to_path_buf);
+    let handle = thread::spawn(move || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wprs-open"));
+        cmd.args(&owned_args);
+        match owned_env {
+            Some(path) => {
+                cmd.env("WPRS_CONTROL_SOCKET", path);
+            },
+            None => {
+                cmd.env_remove("WPRS_CONTROL_SOCKET");
+            },
+        }
+        cmd.output().expect("Failed to execute wprs-open binary.")
+    });
+    h.pump_until(DEFAULT_TIMEOUT, "wprs-open command completes", |_| {
+        handle.is_finished()
+    });
+    handle.join().expect("wprs-open helper thread panicked.")
+}
+
+fn wait_for_recorded_argv(records_dir: &Path, index: usize) -> Vec<String> {
+    let path = records_dir.join(format!("{index}.txt"));
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for opener script record at {}",
+            path.display(),
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::read_to_string(&path)
+        .expect("Failed to read opener script record.")
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn e2e_open_url_disabled_by_default_and_opt_in_forwarding() {
+    let mut h = E2eHarness::with_default_options("open-url");
+    let ctrl_sock = h.temp_dir_path().join("wprsd-ctrl.sock");
+    let _ctrl_guard = h.server.start_control_socket(&ctrl_sock);
+
+    let records_dir = h.temp_dir_path().join("opener-records");
+    fs::create_dir_all(&records_dir).expect("Failed to create opener records dir.");
+    let script_path = h.temp_dir_path().join("record-opener.sh");
+    let script = format!(
+        concat!(
+            "#!/bin/sh\n",
+            "dir='{dir}'\n",
+            "i=0\n",
+            "while [ -e \"$dir/$i.txt\" ]; do i=$((i + 1)); done\n",
+            "tmp=\"$dir/$i.tmp\"\n",
+            ": > \"$tmp\"\n",
+            "for arg in \"$@\"; do\n",
+            "    printf '%s\\n' \"$arg\" >> \"$tmp\"\n",
+            "done\n",
+            "mv \"$tmp\" \"$dir/$i.txt\"\n",
+        ),
+        dir = records_dir.display(),
+    );
+    fs::write(&script_path, script).expect("Failed to write opener recording script.");
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+        .expect("Failed to mark opener recording script executable.");
+
+    // 1. Disabled by default (`allow_open_url: false`), even when an opener command
+    //    is configured: wprs-open exits non-zero and the opener script never runs.
+    h.disconnect_client();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd observes disconnect", |h| {
+        !h.server.state().serializer.other_end_connected()
+    });
+    h.reconnect_client_on_same_host(ClientOptions {
+        allow_open_url: false,
+        open_url_command: Some(script_path.to_string_lossy().into_owned()),
+        ..ClientOptions::default()
+    });
+
+    let ctrl_str = ctrl_sock.to_str().unwrap();
+    let disabled_out = run_wprs_open_while_pumping(
+        &mut h,
+        &["--control-socket", ctrl_str, "https://example.com/disabled"],
+        None,
+    );
+    assert!(
+        !disabled_out.status.success(),
+        "wprs-open must fail when wprsc leaves URL opening disabled.",
+    );
+    let disabled_stderr = String::from_utf8_lossy(&disabled_out.stderr);
+    assert!(
+        disabled_stderr.contains("Opening remote URLs is disabled in wprsc"),
+        "unexpected stderr: {disabled_stderr}",
+    );
+    assert!(
+        !records_dir.join("0.txt").exists(),
+        "Disabled wprsc must never spawn the local opener.",
+    );
+
+    // 2. Opt-in enabled (`allow_open_url: true`) forwards validated URLs end-to-end
+    //    with `--` option separation.
+    h.disconnect_client();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd observes second disconnect", |h| {
+        !h.server.state().serializer.other_end_connected()
+    });
+    h.reconnect_client_on_same_host(ClientOptions {
+        allow_open_url: true,
+        open_url_command: Some(script_path.to_string_lossy().into_owned()),
+        ..ClientOptions::default()
+    });
+
+    let ok1 = run_wprs_open_while_pumping(
+        &mut h,
+        &[
+            "--control-socket",
+            ctrl_str,
+            "https://example.com/path?a=1#frag",
+        ],
+        None,
+    );
+    assert!(
+        ok1.status.success(),
+        "wprs-open must succeed when enabled; stderr: {}",
+        String::from_utf8_lossy(&ok1.stderr),
+    );
+    assert_eq!(
+        wait_for_recorded_argv(&records_dir, 0),
+        vec!["--", "https://example.com/path?a=1#frag"],
+    );
+
+    // WPRS_CONTROL_SOCKET env var + `--` CLI separator also work cleanly.
+    let ok2 = run_wprs_open_while_pumping(
+        &mut h,
+        &["--", "https://example.org:8443/hello"],
+        Some(&ctrl_sock),
+    );
+    assert!(
+        ok2.status.success(),
+        "wprs-open with WPRS_CONTROL_SOCKET must succeed; stderr: {}",
+        String::from_utf8_lossy(&ok2.stderr),
+    );
+    assert_eq!(
+        wait_for_recorded_argv(&records_dir, 1),
+        vec!["--", "https://example.org:8443/hello"],
+    );
+
+    // 3. Invalid `file:///etc/passwd` rejected at ALL THREE boundaries:
+    //    (a) wprs-open CLI
+    let bad_cli = run_wprs_open_while_pumping(
+        &mut h,
+        &["--control-socket", ctrl_str, "file:///etc/passwd"],
+        None,
+    );
+    assert!(!bad_cli.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_cli.stderr).contains("Unsupported URL scheme"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_cli.stderr),
+    );
+
+    //    (b) wprsd control socket
+    let ctrl_sock_clone = ctrl_sock.clone();
+    let bad_server_handle = thread::spawn(move || {
+        control_server::send_request(
+            &ctrl_sock_clone,
+            r#"{"cmd":"open_url","url":"file:///etc/passwd"}"#,
+            DEFAULT_TIMEOUT,
+        )
+    });
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd rejects invalid control URL", |_| {
+        bad_server_handle.is_finished()
+    });
+    let bad_server_err = bad_server_handle.join().unwrap().unwrap_err();
+    assert!(
+        bad_server_err
+            .to_string()
+            .contains("Unsupported URL scheme"),
+        "got: {bad_server_err}",
+    );
+
+    //    (c) wprsc wire boundary (inject raw Request::OpenUrl bypassing wprsd
+    //        validation; strict FIFO ordering guarantees it is processed before
+    //        the valid 3rd URL below without spawning or consuming rate-limit budget).
+    assert!(
+        h.server
+            .state()
+            .serializer
+            .writer()
+            .send(SendType::Object(Request::OpenUrl(OpenUrlRequest {
+                request_id: 99_001,
+                url: "file:///etc/passwd".to_string(),
+            })))
+    );
+
+    // 4. Fill the remaining 3 rate-limit slots (total 5 opens in window), then
+    //    verify the 6th request is rate-limited cleanly.
+    for (idx, url) in [
+        (2usize, "https://example.com/3"),
+        (3usize, "https://example.com/4"),
+        (4usize, "https://example.com/5"),
+    ] {
+        let out = run_wprs_open_while_pumping(&mut h, &["--control-socket", ctrl_str, url], None);
+        assert!(
+            out.status.success(),
+            "open #{idx} ({url}) should succeed; stderr: {}",
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(wait_for_recorded_argv(&records_dir, idx), vec!["--", url]);
+    }
+
+    let rate_limited = run_wprs_open_while_pumping(
+        &mut h,
+        &["--control-socket", ctrl_str, "https://example.com/6"],
+        None,
+    );
+    assert!(
+        !rate_limited.status.success(),
+        "6th URL within 10s window must be rate-limited.",
+    );
+    let rate_stderr = String::from_utf8_lossy(&rate_limited.stderr);
+    assert!(
+        rate_stderr.contains("Too many open-URL requests"),
+        "unexpected rate-limit stderr: {rate_stderr}",
+    );
+    assert!(
+        !records_dir.join("5.txt").exists(),
+        "Rate-limited request must not spawn the opener.",
+    );
+
+    // 5. Disconnecting wprsc fails in-flight open-URL requests immediately (no stall),
+    //    and subsequent requests while detached fail immediately.
+    let (reply_tx, reply_rx) = server::open_url_reply_channel();
+    h.server
+        .state_mut()
+        .handle_open_url_control_request("https://example.com/in-flight".to_string(), reply_tx);
+    assert_eq!(h.server.state().pending_open_url_count(), 1);
+    assert!(reply_rx.try_recv().is_none());
+
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd observes disconnect and fails pending open URL",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.server.state().pending_open_url_count() == 0
+        },
+    );
+    let disc_err = reply_rx
+        .try_recv()
+        .expect("Disconnect must immediately wake pending open-URL waiter.")
+        .unwrap_err();
+    assert!(
+        disc_err.to_string().contains("disconnected"),
+        "unexpected disconnect error: {disc_err}",
+    );
+
+    let detached_out = run_wprs_open_while_pumping(
+        &mut h,
+        &["--control-socket", ctrl_str, "https://example.com/detached"],
+        None,
+    );
+    assert!(!detached_out.status.success());
+    let detached_stderr = String::from_utf8_lossy(&detached_out.stderr);
+    assert!(
+        detached_stderr.contains("No wprsc client is currently connected."),
+        "unexpected detached stderr: {detached_stderr}",
+    );
 }

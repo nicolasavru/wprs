@@ -1615,6 +1615,27 @@ pub fn allow_force_disconnect() -> impl Parser<Option<bool>> {
     bpaf::construct!([allow, disallow]).optional()
 }
 
+pub fn allow_open_url() -> impl Parser<Option<bool>> {
+    bpaf::long("allow-open-url")
+        .argument::<bool>("BOOL")
+        .help("Allow remote applications (via wprs-open) to open http/https URLs in the local browser (default false).")
+        .optional()
+}
+
+pub fn open_url_command() -> impl Parser<Option<Option<String>>> {
+    bpaf::long("open-url-command")
+        .argument::<String>("PATH")
+        .help("Override the local command used to open forwarded URLs when --allow-open-url is enabled (default xdg-open on Linux, open on macOS).")
+        .parse(|s| {
+            if s.is_empty() || s.contains('\0') {
+                bail!("Invalid --open-url-command: expected a non-empty executable path without NUL bytes.");
+            }
+            Ok(s)
+        })
+        .optional()
+        .map(|cmd| cmd.map(Some))
+}
+
 #[cfg(test)]
 #[path = "args_tests.rs"]
 mod tests;

@@ -31,6 +31,7 @@ mod xdg_shell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::mem;
+use std::time::Instant;
 
 use crate::client::DecodeResult;
 use crate::client::RemoteSurface;
@@ -43,6 +44,8 @@ use crate::prelude::*;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
 use crate::serialization::Event;
+use crate::serialization::OpenUrlRequest;
+use crate::serialization::OpenUrlResult;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
 use crate::serialization::SendType;
@@ -56,6 +59,7 @@ use crate::serialization::wayland::SelectionMessage;
 use crate::serialization::wayland::SurfaceEvent;
 use crate::serialization::wayland::SurfaceEventPayload;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::url_open;
 
 fn subsurface_chain_depth(
     surfaces: &HashMap<WlSurfaceId, RemoteSurface>,
@@ -438,6 +442,27 @@ impl WprsClientState {
         Ok(())
     }
 
+    #[instrument(skip(self, req), fields(request_id = req.request_id), level = "debug")]
+    fn handle_open_url(&mut self, req: OpenUrlRequest) -> Result<()> {
+        let error = match self.url_opener.handle_open_url(&req.url, Instant::now()) {
+            Ok(()) => None,
+            Err(err) => {
+                debug!(
+                    request_id = req.request_id,
+                    "Rejected or failed OpenUrl request: {err}",
+                );
+                Some(url_open::sanitize_open_url_error(&err.to_string()))
+            },
+        };
+        self.serializer
+            .writer()
+            .send(SendType::Object(Event::OpenUrlResult(OpenUrlResult {
+                request_id: req.request_id,
+                error,
+            })));
+        Ok(())
+    }
+
     fn is_immediate_request(request: &RecvType<Request>) -> bool {
         matches!(
             request,
@@ -523,6 +548,7 @@ impl WprsClientState {
                 self.handle_local_dmabuf_destroy_timeline(timeline_id)
             },
             RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
+            RecvType::Object(Request::OpenUrl(open_url)) => self.handle_open_url(open_url),
             RecvType::RawBuffer(buffer) => self.dispatch_raw_buffer(buffer),
             RecvType::VideoFrame(frame) => self.dispatch_video_frame(frame),
         }
