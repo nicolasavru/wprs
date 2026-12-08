@@ -1,0 +1,5 @@
+# Virtual FIDO2/CTAPHID devices created by fidofwdd.
+# Remove logind uaccess ACL tagging so /dev/hidrawN stays strictly 0600 owned
+# by the connecting Unix-socket user (assigned via fchown/fchmod by fidofwdd),
+# while still tagging the device as a FIDO/security token for browsers and tools.
+SUBSYSTEM=="hidraw", ATTRS{uniq}=="fidofwd-*", TAG-="uaccess", MODE="0600", ENV{ID_FIDO_TOKEN}="1", ENV{ID_SECURITY_TOKEN}="1"
