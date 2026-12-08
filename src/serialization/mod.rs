@@ -322,6 +322,9 @@ pub enum Event {
     Data(wayland::DataEvent),
     Surface(wayland::SurfaceEvent),
     SetCompressionMode(CompressionMode),
+    /// Enables or disables adaptive hybrid quality step-down and idle lossless
+    /// refresh on `wprsd`.
+    SetAdaptiveHybrid(bool),
     SetTileCacheConfig(TileCacheConfig),
     /// Enables or disables opt-in cross-machine file drag-and-drop interception
     /// for this session (disabled by default on `wprsd`).
@@ -548,6 +551,7 @@ impl Serializable for Event {
             )
             | Self::Surface(_)
             | Self::SetCompressionMode(_)
+            | Self::SetAdaptiveHybrid(_)
             | Self::SetTileCacheConfig(_)
             | Self::SetFileDndEnabled(_)
             | Self::FrameAck { .. }

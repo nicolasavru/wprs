@@ -1920,6 +1920,7 @@ pub enum ClientControlCommand {
     },
     SetCompressionMode {
         mode: CompressionMode,
+        adaptive_hybrid: Option<bool>,
         reply_tx: ControlReplySender<CompressionMode>,
     },
     SetLogLevel {
@@ -1958,10 +1959,17 @@ pub fn handle_wprsc_control_line(
             let info = reply_rx.recv_timeout(timeout)?;
             serde_json::to_string(&info).context(loc!(), "Failed to serialize wprsc info.")
         },
-        WprscControlRequest::SetCompressionMode { mode } => {
+        WprscControlRequest::SetCompressionMode {
+            mode,
+            adaptive_hybrid,
+        } => {
             let (reply_tx, reply_rx) = control_reply_channel();
             cmd_tx
-                .send(ClientControlCommand::SetCompressionMode { mode, reply_tx })
+                .send(ClientControlCommand::SetCompressionMode {
+                    mode,
+                    adaptive_hybrid,
+                    reply_tx,
+                })
                 .map_err(|_| anyhow!("wprsc is shutting down."))?;
             let active = reply_rx.recv_timeout(timeout)?;
             serde_json::to_string(&active).context(loc!(), "Failed to serialize compression mode.")
@@ -2087,6 +2095,7 @@ pub struct WprsClientState {
     pub(crate) allow_open_url_loopback: bool,
     pub(crate) allow_file_dnd: bool,
     pub(crate) compression_mode: CompressionMode,
+    pub(crate) adaptive_hybrid_override: Option<bool>,
     pub(crate) tile_cache_l2: TileCacheConfig,
     pub(crate) tile_cache_session_id: [u8; 16],
     pub(crate) last_applied_cache_seq: u64,
@@ -2229,6 +2238,7 @@ impl WprsClientState {
             allow_open_url_loopback: options.allow_open_url_loopback,
             allow_file_dnd: options.allow_file_dnd,
             compression_mode: options.compression_mode,
+            adaptive_hybrid_override: None,
             tile_cache_l2: options.tile_cache_l2,
             tile_cache_session_id: [0u8; 16],
             last_applied_cache_seq: 0,
@@ -2431,6 +2441,7 @@ impl WprsClientState {
             server_info_error,
             log_levels: self.current_log_levels(),
             debug_overlay: self.debug_overlay,
+            adaptive_hybrid_override: self.adaptive_hybrid_override,
         }
     }
 
@@ -2556,13 +2567,26 @@ impl WprsClientState {
                     },
                 );
             },
-            ClientControlCommand::SetCompressionMode { mode, reply_tx } => {
-                info!("control socket set compression mode: {mode:?}");
+            ClientControlCommand::SetCompressionMode {
+                mode,
+                adaptive_hybrid,
+                reply_tx,
+            } => {
+                info!(
+                    ?mode,
+                    ?adaptive_hybrid,
+                    "control socket set compression mode"
+                );
                 self.compression_mode = mode;
+                if let Some(enabled) = adaptive_hybrid {
+                    self.adaptive_hybrid_override = Some(enabled);
+                }
                 if self.is_serializer_connected() {
-                    self.serializer
-                        .writer()
-                        .send(SendType::Object(Event::SetCompressionMode(mode)));
+                    let writer = self.serializer.writer();
+                    writer.send(SendType::Object(Event::SetCompressionMode(mode)));
+                    if let Some(enabled) = adaptive_hybrid {
+                        writer.send(SendType::Object(Event::SetAdaptiveHybrid(enabled)));
+                    }
                 }
                 reply_tx.send(Ok(mode));
             },
@@ -5494,6 +5518,9 @@ impl WprsClientState {
         writer.send(SendType::Object(Event::SetCompressionMode(
             self.compression_mode,
         )));
+        if let Some(enabled) = self.adaptive_hybrid_override {
+            writer.send(SendType::Object(Event::SetAdaptiveHybrid(enabled)));
+        }
         writer.send(SendType::Object(Event::SetTileCacheConfig(
             self.tile_cache_l2,
         )));

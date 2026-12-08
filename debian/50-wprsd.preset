@@ -1,2 +1,3 @@
+disable wprs-tray.service
 disable wprsd.service
 disable wprsd.socket

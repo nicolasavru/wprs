@@ -3629,6 +3629,13 @@ impl WprsServerState {
     }
 
     #[instrument(skip(self), level = "debug")]
+    fn handle_set_adaptive_hybrid(&mut self, enabled: bool) -> Result<()> {
+        info!(enabled, "client set adaptive hybrid");
+        self.apply_adaptive_hybrid_enabled(enabled);
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
     fn handle_query_server_info(&mut self, request_id: u64) -> Result<()> {
         let payload_json = serde_json::to_string(&self.collect_info())
             .context(loc!(), "Failed to serialize wprsd info snapshot.")?;
@@ -3906,6 +3913,9 @@ impl WprsServerState {
             },
             RecvType::Object(Event::SetCompressionMode(mode)) => {
                 self.handle_set_compression_mode(mode)
+            },
+            RecvType::Object(Event::SetAdaptiveHybrid(enabled)) => {
+                self.handle_set_adaptive_hybrid(enabled)
             },
             RecvType::Object(Event::SetTileCacheConfig(config)) => {
                 self.handle_set_tile_cache_config(config)

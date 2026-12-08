@@ -3168,10 +3168,17 @@ def run_ctl(args: argparse.Namespace) -> int:
 
   if args.ctl_action == 'mode':
     mode_payload = _build_compression_mode_payload(args)
+    request_payload: dict[str, Any] = {
+        'cmd': 'set_compression_mode',
+        'mode': mode_payload,
+    }
+    if args.adaptive is not None:
+      request_payload['adaptive_hybrid'] = args.adaptive
+
     try:
       raw_reply = _send_control_request(
           ctrl_sock,
-          {'cmd': 'set_compression_mode', 'mode': mode_payload},
+          request_payload,
           timeout_s=10.0,
       )
     except FileNotFoundError:
@@ -3196,7 +3203,15 @@ def run_ctl(args: argparse.Namespace) -> int:
       except ValueError:
         active_mode = raw_reply
 
-      print(f'Compression mode set to {_format_compression_mode(active_mode)}.')
+      adaptive_suffix = (
+          f' (adaptive={"on" if args.adaptive else "off"})'
+          if args.adaptive is not None
+          else ''
+      )
+      print(
+          f'Compression mode set to {_format_compression_mode(active_mode)}'
+          f'{adaptive_suffix}.'
+      )
       return 0
 
   elif args.ctl_action == 'log-level':
@@ -3415,9 +3430,13 @@ class _WprsArgumentParser(argparse.ArgumentParser):
           and (
               getattr(parsed, 'quality', None) is not None
               or getattr(parsed, 'subsamp', None) is not None
+              or getattr(parsed, 'adaptive', None) is not None
           )
       ):
-        self.error('--quality and --subsamp are only valid with hybrid mode.')
+        self.error(
+            '--quality, --subsamp, and --adaptive/--no-adaptive are only valid'
+            ' with hybrid mode.'
+        )
 
     return parsed
 
@@ -3432,7 +3451,8 @@ def build_parser() -> argparse.ArgumentParser:
           '       %(prog)s [options] info [destination] [--json]'
           ' [--watch [SECONDS]]\n'
           '       %(prog)s [options] ctl <destination> mode'
-          ' {lossless,hybrid} [--quality 1..100] [--subsamp {444,422,420}]\n'
+          ' {lossless,hybrid} [--quality 1..100] [--subsamp {444,422,420}]'
+          ' [--adaptive | --no-adaptive]\n'
           '       %(prog)s [options] ctl <destination> log-level <FILTER>'
           ' [--target {all,stderr,file}] [--daemon {both,client,server}]\n'
           '       %(prog)s [options] ctl <destination> debug-overlay'
@@ -3672,6 +3692,21 @@ def build_parser() -> argparse.ArgumentParser:
       choices=('444', '422', '420'),
       default=None,
       help='JPEG chroma subsampling (444, 422, or 420; default 444; valid only with hybrid).',
+  )
+  adaptive_group = parser_ctl_mode.add_mutually_exclusive_group()
+  adaptive_group.add_argument(
+      '--adaptive',
+      dest='adaptive',
+      action='store_true',
+      default=None,
+      help='Enable adaptive hybrid step-down and idle lossless refresh (valid only with hybrid).',
+  )
+  adaptive_group.add_argument(
+      '--no-adaptive',
+      dest='adaptive',
+      action='store_false',
+      default=None,
+      help='Disable adaptive hybrid step-down for fixed hybrid quality (valid only with hybrid).',
   )
   parser_ctl_log_level = ctl_subparsers.add_parser(
       'log-level',
