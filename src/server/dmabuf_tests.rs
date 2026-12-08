@@ -12,76 +12,71 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(feature = "dmabuf")]
+use std::fs;
 use std::fs::File;
-#[cfg(feature = "dmabuf")]
+use std::fs::OpenOptions;
 use std::io::Write;
-#[cfg(feature = "dmabuf")]
 use std::os::unix::net::UnixStream;
-#[cfg(feature = "dmabuf")]
 use std::path::PathBuf;
-#[cfg(feature = "dmabuf")]
 use std::sync::Arc;
-#[cfg(feature = "dmabuf")]
 use std::sync::atomic::AtomicUsize;
-#[cfg(feature = "dmabuf")]
 use std::sync::atomic::Ordering;
-#[cfg(feature = "dmabuf")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use nix::sys::socket;
+#[cfg(target_os = "linux")]
+use nix::sys::socket::AddressFamily;
+#[cfg(target_os = "linux")]
+use nix::sys::socket::SockFlag;
+#[cfg(target_os = "linux")]
+use nix::sys::socket::SockType;
+#[cfg(target_os = "linux")]
+use nix::sys::stat;
 #[cfg(feature = "dmabuf")]
 use nix::unistd::pipe;
-#[cfg(feature = "dmabuf")]
 use smithay::backend::allocator::Format;
-#[cfg(feature = "dmabuf")]
 use smithay::backend::allocator::Modifier;
 #[cfg(feature = "dmabuf")]
 use smithay::backend::egl::native::EGLSurfacelessDisplay;
 #[cfg(feature = "dmabuf")]
 use smithay::backend::renderer::ImportMem;
-#[cfg(feature = "dmabuf")]
 use smithay::reexports::calloop::EventLoop;
-#[cfg(feature = "dmabuf")]
 use smithay::reexports::wayland_server::Display;
-#[cfg(feature = "dmabuf")]
+use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
 use smithay_client_toolkit::reexports::client::Connection;
-#[cfg(feature = "dmabuf")]
 use smithay_client_toolkit::reexports::client::Dispatch;
-#[cfg(feature = "dmabuf")]
 use smithay_client_toolkit::reexports::client::QueueHandle;
-#[cfg(feature = "dmabuf")]
+use smithay_client_toolkit::reexports::client::backend::WaylandError;
+use smithay_client_toolkit::reexports::client::backend::protocol::ProtocolError;
 use smithay_client_toolkit::reexports::client::event_created_child;
-#[cfg(feature = "dmabuf")]
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer as ClientWlBuffer;
-#[cfg(feature = "dmabuf")]
 use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
-#[cfg(feature = "dmabuf")]
 use smithay_client_toolkit::reexports::client::protocol::wl_registry;
-#[cfg(feature = "dmabuf")]
+use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm::WlShm as ClientWlShm;
+use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::WlShmPool as ClientWlShmPool;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
-#[cfg(feature = "dmabuf")]
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1;
-#[cfg(feature = "dmabuf")]
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1;
-#[cfg(feature = "dmabuf")]
 use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_surface_v1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_timeline_v1;
 
 use super::*;
-#[cfg(feature = "dmabuf")]
+use crate::serialization::ClientAttachInfo;
 use crate::serialization::Event;
-#[cfg(feature = "dmabuf")]
 use crate::serialization::RecvType;
-#[cfg(feature = "dmabuf")]
 use crate::serialization::Request;
-#[cfg(feature = "dmabuf")]
 use crate::serialization::Serializer;
 #[cfg(feature = "dmabuf")]
 use crate::serialization::wayland::BufferAssignment;
+use crate::serialization::wayland::LocalDmabufFormat;
+use crate::serialization::wayland::LocalDmabufHostCaps;
 #[cfg(feature = "dmabuf")]
 use crate::serialization::wayland::SurfaceRequestPayload;
-#[cfg(feature = "dmabuf")]
 use crate::server::LockedSurfaceState;
-#[cfg(feature = "dmabuf")]
 use crate::server::smithay_handlers::ClientState;
 
 #[test]
@@ -458,18 +453,22 @@ fn test_export_dmabuf_read_sync_file_non_dmabuf_fallback() {
     );
 }
 
-#[cfg(feature = "dmabuf")]
 struct RegistryGlobals {
     interfaces: Vec<String>,
     compositor: Option<WlCompositor>,
+    shm: Option<ClientWlShm>,
     dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
+    dmabuf_global_name: Option<u32>,
+    dmabuf_version: Option<u32>,
+    syncobj: Option<wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1>,
+    syncobj_global_name: Option<u32>,
+    removed_globals: Vec<u32>,
     created_buffer: Option<ClientWlBuffer>,
     buffer_released_count: usize,
     import_failed: bool,
     feedback_done: bool,
 }
 
-#[cfg(feature = "dmabuf")]
 impl Dispatch<wl_registry::WlRegistry, ()> for RegistryGlobals {
     fn event(
         state: &mut Self,
@@ -479,30 +478,49 @@ impl Dispatch<wl_registry::WlRegistry, ()> for RegistryGlobals {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            if interface == "wl_compositor" {
-                let bound = registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ());
-                state.compositor = Some(bound);
-            } else if interface == "zwp_linux_dmabuf_v1" {
-                let bound = registry.bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(
-                    name,
-                    version.min(4),
-                    qh,
-                    (),
-                );
-                state.dmabuf = Some(bound);
-            }
-            state.interfaces.push(interface);
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => {
+                if interface == "wl_compositor" {
+                    let bound = registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ());
+                    state.compositor = Some(bound);
+                } else if interface == "wl_shm" {
+                    let bound = registry.bind::<ClientWlShm, _, _>(name, version.min(1), qh, ());
+                    state.shm = Some(bound);
+                } else if interface == "zwp_linux_dmabuf_v1" {
+                    let bound = registry.bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(
+                        name,
+                        version.min(4),
+                        qh,
+                        (),
+                    );
+                    state.dmabuf = Some(bound);
+                    state.dmabuf_global_name = Some(name);
+                    state.dmabuf_version = Some(version);
+                } else if interface == "wp_linux_drm_syncobj_manager_v1" {
+                    let bound = registry
+                        .bind::<wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        );
+                    state.syncobj = Some(bound);
+                    state.syncobj_global_name = Some(name);
+                }
+                state.interfaces.push(interface);
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                state.removed_globals.push(name);
+            },
+            _ => {},
         }
     }
 }
 
-#[cfg(feature = "dmabuf")]
 impl Dispatch<WlCompositor, ()> for RegistryGlobals {
     fn event(
         _state: &mut Self,
@@ -515,7 +533,30 @@ impl Dispatch<WlCompositor, ()> for RegistryGlobals {
     }
 }
 
-#[cfg(feature = "dmabuf")]
+impl Dispatch<ClientWlShm, ()> for RegistryGlobals {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientWlShm,
+        _event: wl_shm::Event,
+        (): &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ClientWlShmPool, ()> for RegistryGlobals {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientWlShmPool,
+        _event: smithay_client_toolkit::reexports::client::protocol::wl_shm_pool::Event,
+        (): &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl Dispatch<ClientWlSurface, ()> for RegistryGlobals {
     fn event(
         _state: &mut Self,
@@ -528,7 +569,6 @@ impl Dispatch<ClientWlSurface, ()> for RegistryGlobals {
     }
 }
 
-#[cfg(feature = "dmabuf")]
 impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for RegistryGlobals {
     fn event(
         _state: &mut Self,
@@ -541,7 +581,6 @@ impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for RegistryGlobals {
     }
 }
 
-#[cfg(feature = "dmabuf")]
 impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for RegistryGlobals {
     fn event(
         state: &mut Self,
@@ -557,7 +596,6 @@ impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for Re
     }
 }
 
-#[cfg(feature = "dmabuf")]
 impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, ()> for RegistryGlobals {
     fn event(
         state: &mut Self,
@@ -583,7 +621,44 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, ()> for Regist
     ]);
 }
 
-#[cfg(feature = "dmabuf")]
+impl Dispatch<wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1, ()> for RegistryGlobals {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1,
+        _event: wp_linux_drm_syncobj_manager_v1::Event,
+        (): &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1, ()> for RegistryGlobals {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
+        _event: wp_linux_drm_syncobj_surface_v1::Event,
+        (): &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1, ()>
+    for RegistryGlobals
+{
+    fn event(
+        _state: &mut Self,
+        _proxy: &wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1,
+        _event: wp_linux_drm_syncobj_timeline_v1::Event,
+        (): &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl Dispatch<ClientWlBuffer, ()> for RegistryGlobals {
     fn event(
         state: &mut Self,
@@ -602,7 +677,6 @@ impl Dispatch<ClientWlBuffer, ()> for RegistryGlobals {
     }
 }
 
-#[cfg(feature = "dmabuf")]
 fn collect_advertised_globals(
     display: &mut Display<WprsServerState>,
     server: &mut WprsServerState,
@@ -625,7 +699,13 @@ fn collect_advertised_globals(
     let mut client_state = RegistryGlobals {
         interfaces: Vec::new(),
         compositor: None,
+        shm: None,
         dmabuf: None,
+        dmabuf_global_name: None,
+        dmabuf_version: None,
+        syncobj: None,
+        syncobj_global_name: None,
+        removed_globals: Vec::new(),
         created_buffer: None,
         buffer_released_count: 0,
         import_failed: false,
@@ -1249,7 +1329,7 @@ fn test_dmabuf_readback_done_encodes_releases_buffer_and_handles_unmap() {
                     1,
                     InFlightDmabufReadback {
                         surface_id,
-                        _release: pending.release,
+                        _release: Some(pending.release),
                     },
                 );
                 let pixels_frame1: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(3)).collect();
@@ -1398,4 +1478,560 @@ fn test_dmabuf_readback_done_encodes_releases_buffer_and_handles_unmap() {
         let tracked = locked.0.lock().unwrap();
         assert!(tracked.dmabuf.cpu_backing.is_none());
     });
+}
+
+fn pump_wayland_client(
+    display: &mut Display<WprsServerState>,
+    server: &mut WprsServerState,
+    conn: &Connection,
+    queue: &mut smithay_client_toolkit::reexports::client::EventQueue<RegistryGlobals>,
+    client_state: &mut RegistryGlobals,
+) -> Option<ProtocolError> {
+    let _ = conn.flush();
+    for _ in 0..6 {
+        display.dispatch_clients(server).unwrap();
+        display.flush_clients().unwrap();
+        if let Err(smithay_client_toolkit::reexports::client::DispatchError::Backend(
+            WaylandError::Protocol(proto_err),
+        )) = queue.dispatch_pending(client_state)
+        {
+            return Some(proto_err);
+        }
+        if let Some(guard) = conn.prepare_read()
+            && let Err(WaylandError::Protocol(proto_err)) = guard.read()
+        {
+            return Some(proto_err);
+        }
+        if let Err(smithay_client_toolkit::reexports::client::DispatchError::Backend(
+            WaylandError::Protocol(proto_err),
+        )) = queue.dispatch_pending(client_state)
+        {
+            return Some(proto_err);
+        }
+        if let Some(proto_err) = conn.protocol_error() {
+            return Some(proto_err);
+        }
+        let _ = conn.flush();
+    }
+    conn.protocol_error()
+}
+
+fn make_temp_backing_file(tag: &str, bytes: &[u8]) -> File {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "wprs_dmabuf_unit_{}_{}_{}.bin",
+        tag,
+        std::process::id(),
+        seq
+    ));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    let _ = fs::remove_file(&path);
+    file
+}
+
+fn create_test_dmabuf_buffer(
+    display: &mut Display<WprsServerState>,
+    server: &mut WprsServerState,
+    conn: &Connection,
+    queue: &mut smithay_client_toolkit::reexports::client::EventQueue<RegistryGlobals>,
+    client_state: &mut RegistryGlobals,
+    file: &File,
+) -> ClientWlBuffer {
+    let qh = queue.handle();
+    let dmabuf = client_state.dmabuf.clone().unwrap();
+    let params = dmabuf.create_params(&qh, ());
+    params.add(file.as_fd(), 0, 0, 16, 0, 0);
+    params.create(
+        4,
+        4,
+        Fourcc::Argb8888 as u32,
+        zwp_linux_buffer_params_v1::Flags::empty(),
+    );
+    client_state.created_buffer = None;
+    let err = pump_wayland_client(display, server, conn, queue, client_state);
+    assert!(err.is_none(), "unexpected protocol error: {err:?}");
+    client_state
+        .created_buffer
+        .take()
+        .expect("dmabuf params.create must emit Created")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprs_syncobj_protocol_errors_and_lifecycle() {
+    let event_loop: EventLoop<'static, WprsServerState> = EventLoop::try_new().unwrap();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let mut server = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        None,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let format = Format {
+        code: Fourcc::Argb8888,
+        modifier: Modifier::Linear,
+    };
+    let format_set = FormatSet::from_iter([format]);
+    let feedback = DmabufFeedbackBuilder::new(1, format_set.clone())
+        .build()
+        .unwrap();
+    let _dmabuf_global = server
+        .dmabuf_state
+        .create_global_with_default_feedback::<WprsServerState>(&display.handle(), &feedback);
+    server.dmabuf_supported_formats = format_set;
+    server.local_passthrough_syncobj_state = Some(WprsSyncobjState::new_passthrough_only::<
+        WprsServerState,
+    >(&display.handle()));
+
+    let backing = make_temp_backing_file("syncobj_buf", &[0x55u8; 64]);
+
+    // 1. `SurfaceExists` on duplicate `get_surface`.
+    {
+        let (conn, mut queue, mut st) = collect_advertised_globals(&mut display, &mut server);
+        let qh = queue.handle();
+        let surface = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let mgr = st.syncobj.as_ref().unwrap().clone();
+        let _s1 = mgr.get_surface(&surface, &qh, ());
+        let _s2 = mgr.get_surface(&surface, &qh, ());
+        let err = pump_wayland_client(&mut display, &mut server, &conn, &mut queue, &mut st)
+            .expect("duplicate get_surface must raise SurfaceExists");
+        assert_eq!(
+            err.code,
+            wp_linux_drm_syncobj_manager_v1::Error::SurfaceExists as u32
+        );
+    }
+
+    // 2. Destroy + recreate `wp_linux_drm_syncobj_surface_v1` succeeds, and
+    //    valid dmabuf commit with acquire < release preserves timeline_fd.
+    {
+        let (conn, mut queue, mut st) = collect_advertised_globals(&mut display, &mut server);
+        let qh = queue.handle();
+        let surface = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let mgr = st.syncobj.as_ref().unwrap().clone();
+        let s1 = mgr.get_surface(&surface, &qh, ());
+        s1.destroy();
+        let s2 = mgr.get_surface(&surface, &qh, ());
+        let tl_file = make_temp_backing_file("syncobj_tl_ok", b"TL-OK");
+        let expected_ino = stat::fstat(&tl_file).unwrap().st_ino;
+        let timeline = mgr.import_timeline(tl_file.as_fd(), &qh, ());
+        let dmabuf_buf = create_test_dmabuf_buffer(
+            &mut display,
+            &mut server,
+            &conn,
+            &mut queue,
+            &mut st,
+            &backing,
+        );
+        surface.attach(Some(&dmabuf_buf), 0, 0);
+        s2.set_acquire_point(&timeline, 0, 10);
+        s2.set_release_point(&timeline, 0, 20);
+        surface.commit();
+        let err = pump_wayland_client(&mut display, &mut server, &conn, &mut queue, &mut st);
+        assert!(
+            err.is_none(),
+            "valid explicit sync commit must succeed: {err:?}"
+        );
+        // Find the committed server surface and verify `commit_dmabuf_buffer` moved
+        // the committed `WprsSyncobjPoint`s into `tracked.dmabuf.pending_dmabuf`
+        // while preserving the exact imported `timeline_fd` inode.
+        let mut found_timeline_inos = None;
+        for sid in server.object_map.keys() {
+            if let Ok((_, _, srv_surface)) = server.object_client_surface_from_id(sid) {
+                compositor::with_states(&srv_surface, |states| {
+                    let locked = states.data_map.get::<LockedSurfaceState>().unwrap();
+                    let tracked = locked.0.lock().unwrap();
+                    if let Some(pending) = tracked.dmabuf.pending_dmabuf.as_ref()
+                        && let Some(acq) = pending.acquire_point.as_ref()
+                        && let Some(rel) = pending.release.release_point.as_ref()
+                    {
+                        assert_eq!(acq.point, 10);
+                        assert_eq!(rel.point, 20);
+                        found_timeline_inos = Some((
+                            stat::fstat(acq.timeline.as_fd()).unwrap().st_ino,
+                            stat::fstat(rel.timeline.as_fd()).unwrap().st_ino,
+                        ));
+                    }
+                });
+            }
+        }
+        assert_eq!(
+            found_timeline_inos,
+            Some((expected_ino, expected_ino)),
+            "committed WprsSyncobjPoint must retain the original timeline fd"
+        );
+    }
+
+    // 3. `NoBuffer`: sync point set without attaching a buffer.
+    {
+        let (conn, mut queue, mut st) = collect_advertised_globals(&mut display, &mut server);
+        let qh = queue.handle();
+        let surface = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let mgr = st.syncobj.as_ref().unwrap().clone();
+        let sync_surf = mgr.get_surface(&surface, &qh, ());
+        let tl_file = make_temp_backing_file("syncobj_tl_nobuf", b"TL");
+        let timeline = mgr.import_timeline(tl_file.as_fd(), &qh, ());
+        sync_surf.set_acquire_point(&timeline, 0, 1);
+        sync_surf.set_release_point(&timeline, 0, 2);
+        surface.commit();
+        let err = pump_wayland_client(&mut display, &mut server, &conn, &mut queue, &mut st)
+            .expect("sync points without buffer must raise NoBuffer");
+        assert_eq!(
+            err.code,
+            wp_linux_drm_syncobj_surface_v1::Error::NoBuffer as u32
+        );
+    }
+
+    // 4. `NoAcquirePoint`: dmabuf attached with only release point set.
+    {
+        let (conn, mut queue, mut st) = collect_advertised_globals(&mut display, &mut server);
+        let qh = queue.handle();
+        let surface = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let mgr = st.syncobj.as_ref().unwrap().clone();
+        let sync_surf = mgr.get_surface(&surface, &qh, ());
+        let tl_file = make_temp_backing_file("syncobj_tl_noacq", b"TL");
+        let timeline = mgr.import_timeline(tl_file.as_fd(), &qh, ());
+        let dmabuf_buf = create_test_dmabuf_buffer(
+            &mut display,
+            &mut server,
+            &conn,
+            &mut queue,
+            &mut st,
+            &backing,
+        );
+        surface.attach(Some(&dmabuf_buf), 0, 0);
+        sync_surf.set_release_point(&timeline, 0, 2);
+        surface.commit();
+        let err = pump_wayland_client(&mut display, &mut server, &conn, &mut queue, &mut st)
+            .expect("missing acquire point must raise NoAcquirePoint");
+        assert_eq!(
+            err.code,
+            wp_linux_drm_syncobj_surface_v1::Error::NoAcquirePoint as u32
+        );
+    }
+
+    // 5. `NoReleasePoint`: dmabuf attached with only acquire point set.
+    {
+        let (conn, mut queue, mut st) = collect_advertised_globals(&mut display, &mut server);
+        let qh = queue.handle();
+        let surface = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let mgr = st.syncobj.as_ref().unwrap().clone();
+        let sync_surf = mgr.get_surface(&surface, &qh, ());
+        let tl_file = make_temp_backing_file("syncobj_tl_norel", b"TL");
+        let timeline = mgr.import_timeline(tl_file.as_fd(), &qh, ());
+        let dmabuf_buf = create_test_dmabuf_buffer(
+            &mut display,
+            &mut server,
+            &conn,
+            &mut queue,
+            &mut st,
+            &backing,
+        );
+        surface.attach(Some(&dmabuf_buf), 0, 0);
+        sync_surf.set_acquire_point(&timeline, 0, 1);
+        surface.commit();
+        let err = pump_wayland_client(&mut display, &mut server, &conn, &mut queue, &mut st)
+            .expect("missing release point must raise NoReleasePoint");
+        assert_eq!(
+            err.code,
+            wp_linux_drm_syncobj_surface_v1::Error::NoReleasePoint as u32
+        );
+    }
+
+    // 6. `ConflictingPoints`: same timeline with release <= acquire.
+    {
+        let (conn, mut queue, mut st) = collect_advertised_globals(&mut display, &mut server);
+        let qh = queue.handle();
+        let surface = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let mgr = st.syncobj.as_ref().unwrap().clone();
+        let sync_surf = mgr.get_surface(&surface, &qh, ());
+        let tl_file = make_temp_backing_file("syncobj_tl_conflict", b"TL");
+        let timeline = mgr.import_timeline(tl_file.as_fd(), &qh, ());
+        let dmabuf_buf = create_test_dmabuf_buffer(
+            &mut display,
+            &mut server,
+            &conn,
+            &mut queue,
+            &mut st,
+            &backing,
+        );
+        surface.attach(Some(&dmabuf_buf), 0, 0);
+        sync_surf.set_acquire_point(&timeline, 0, 5);
+        sync_surf.set_release_point(&timeline, 0, 5);
+        surface.commit();
+        let err = pump_wayland_client(&mut display, &mut server, &conn, &mut queue, &mut st)
+            .expect("release <= acquire on same timeline must raise ConflictingPoints");
+        assert_eq!(
+            err.code,
+            wp_linux_drm_syncobj_surface_v1::Error::ConflictingPoints as u32
+        );
+    }
+
+    // 7. `UnsupportedBuffer`: wl_shm buffer attached on syncobj surface.
+    {
+        let (conn, mut queue, mut st) = collect_advertised_globals(&mut display, &mut server);
+        let qh = queue.handle();
+        let surface = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let mgr = st.syncobj.as_ref().unwrap().clone();
+        let sync_surf = mgr.get_surface(&surface, &qh, ());
+        let tl_file = make_temp_backing_file("syncobj_tl_shm", b"TL");
+        let timeline = mgr.import_timeline(tl_file.as_fd(), &qh, ());
+        let pool = st
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(backing.as_fd(), 64, &qh, ());
+        let shm_buf = pool.create_buffer(0, 4, 4, 16, wl_shm::Format::Argb8888, &qh, ());
+        surface.attach(Some(&shm_buf), 0, 0);
+        sync_surf.set_acquire_point(&timeline, 0, 1);
+        sync_surf.set_release_point(&timeline, 0, 2);
+        surface.commit();
+        let err = pump_wayland_client(&mut display, &mut server, &conn, &mut queue, &mut st)
+            .expect("wl_shm buffer with explicit sync must raise UnsupportedBuffer");
+        assert_eq!(
+            err.code,
+            wp_linux_drm_syncobj_surface_v1::Error::UnsupportedBuffer as u32
+        );
+    }
+
+    // 8. `NoSurface`: calling `set_acquire_point` after `wl_surface.destroy()`.
+    {
+        let (conn, mut queue, mut st) = collect_advertised_globals(&mut display, &mut server);
+        let qh = queue.handle();
+        let surface = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let mgr = st.syncobj.as_ref().unwrap().clone();
+        let sync_surf = mgr.get_surface(&surface, &qh, ());
+        let tl_file = make_temp_backing_file("syncobj_tl_nosurf", b"TL");
+        let timeline = mgr.import_timeline(tl_file.as_fd(), &qh, ());
+        surface.destroy();
+        sync_surf.set_acquire_point(&timeline, 0, 1);
+        let err = pump_wayland_client(&mut display, &mut server, &conn, &mut queue, &mut st)
+            .expect("set_acquire_point after surface destroy must raise NoSurface");
+        assert_eq!(
+            err.code,
+            wp_linux_drm_syncobj_surface_v1::Error::NoSurface as u32
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_local_dmabuf_host_caps_session_globals_update_and_teardown() {
+    let make_caps = |main_device: Option<u64>, supports_explicit_sync: bool| LocalDmabufHostCaps {
+        main_device,
+        formats: vec![
+            LocalDmabufFormat {
+                fourcc: Fourcc::Argb8888 as u32,
+                modifier: u64::from(Modifier::Linear),
+            },
+            LocalDmabufFormat {
+                fourcc: Fourcc::Xrgb8888 as u32,
+                modifier: u64::from(Modifier::Linear),
+            },
+        ],
+        supports_explicit_sync,
+    };
+
+    // 1. `DmabufMode::Off` ignores `Event::LocalDmabufHostCaps` even over a local channel.
+    {
+        let event_loop: EventLoop<'static, WprsServerState> = EventLoop::try_new().unwrap();
+        let display: Display<WprsServerState> = Display::new().unwrap();
+        let mut serializer: Serializer<Request, Event> = Serializer::new_test_server();
+        let (conn1, _rx1) = serializer.connect_test_client();
+        let mut server = WprsServerState::new_with_dmabuf(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            None,
+            Duration::from_millis(16),
+            false,
+            None,
+            DmabufConfig::off(),
+        )
+        .unwrap();
+        let (srv_fd, _cli_fd) = socket::socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        )
+        .unwrap();
+        server.handle_event(
+            conn1,
+            RecvType::Connected(ClientAttachInfo {
+                local_fd_channel: Some(srv_fd),
+                ..ClientAttachInfo::default()
+            }),
+        );
+        server.handle_event(
+            conn1,
+            RecvType::Object(Event::LocalDmabufHostCaps(make_caps(Some(1), true))),
+        );
+        assert!(!server.local_dmabuf_stats().active);
+        assert!(server.local_passthrough_dmabuf_global.is_none());
+        assert!(server.local_passthrough_syncobj_state.is_none());
+    }
+
+    // 2. `DmabufMode::Auto` (without hardware backend): remote attach (no local fd
+    //    channel) ignores `LocalDmabufHostCaps`; local attach advertises v4 feedback
+    //    + syncobj, updates in place, and tears down cleanly on disconnect.
+    {
+        let event_loop: EventLoop<'static, WprsServerState> = EventLoop::try_new().unwrap();
+        let mut display: Display<WprsServerState> = Display::new().unwrap();
+        let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+        let mut server = WprsServerState::new_with_dmabuf(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            None,
+            Duration::from_millis(16),
+            false,
+            None,
+            DmabufConfig {
+                mode: DmabufMode::Auto,
+                drm_render_node: Some(PathBuf::from("/dev/dri/wprs_nonexistent_renderD998")),
+            },
+        )
+        .unwrap();
+
+        // Remote attach (no local fd channel): ignored.
+        let (conn1, _rx1) = server.serializer.connect_test_client();
+        server.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+        server.handle_event(
+            conn1,
+            RecvType::Object(Event::LocalDmabufHostCaps(make_caps(Some(1), true))),
+        );
+        assert!(!server.local_dmabuf_stats().active);
+        assert!(server.local_passthrough_dmabuf_global.is_none());
+        server.serializer.disconnect_test_client(conn1);
+        server.handle_event(conn1, RecvType::Disconnected);
+
+        // Local attach with v4 feedback + explicit sync.
+        let (conn, mut queue, mut client_state) =
+            collect_advertised_globals(&mut display, &mut server);
+        assert!(client_state.dmabuf.is_none());
+        assert!(client_state.syncobj.is_none());
+
+        let (srv_fd, _cli_fd) = socket::socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        )
+        .unwrap();
+        let (conn2, _rx2) = server.serializer.connect_test_client();
+        server.handle_event(
+            conn2,
+            RecvType::Connected(ClientAttachInfo {
+                local_fd_channel: Some(srv_fd),
+                ..ClientAttachInfo::default()
+            }),
+        );
+        server.handle_event(
+            conn2,
+            RecvType::Object(Event::LocalDmabufHostCaps(make_caps(Some(1), true))),
+        );
+        assert!(server.local_dmabuf_stats().active);
+        assert!(server.local_passthrough_dmabuf_global.is_some());
+        assert!(server.local_passthrough_syncobj_state.is_some());
+
+        let err = pump_wayland_client(
+            &mut display,
+            &mut server,
+            &conn,
+            &mut queue,
+            &mut client_state,
+        );
+        assert!(err.is_none());
+        let dmabuf_name = client_state
+            .dmabuf_global_name
+            .expect("zwp_linux_dmabuf_v1 must be advertised on local attach");
+        assert!(client_state.dmabuf_version.unwrap() >= 4);
+        let syncobj_name = client_state
+            .syncobj_global_name
+            .expect("wp_linux_drm_syncobj_manager_v1 must be advertised on local attach");
+
+        // Update caps in place (disabling explicit sync): global name stays the same,
+        // syncobj global is removed.
+        server.handle_event(
+            conn2,
+            RecvType::Object(Event::LocalDmabufHostCaps(make_caps(Some(1), false))),
+        );
+        assert!(server.local_dmabuf_stats().active);
+        assert!(server.local_passthrough_syncobj_state.is_none());
+        let err = pump_wayland_client(
+            &mut display,
+            &mut server,
+            &conn,
+            &mut queue,
+            &mut client_state,
+        );
+        assert!(err.is_none());
+        assert_eq!(client_state.dmabuf_global_name, Some(dmabuf_name));
+        assert!(client_state.removed_globals.contains(&syncobj_name));
+
+        // Disconnect removes session-scoped dmabuf global immediately.
+        server.serializer.disconnect_test_client(conn2);
+        server.handle_event(conn2, RecvType::Disconnected);
+        assert!(!server.local_dmabuf_stats().active);
+        assert!(server.local_passthrough_dmabuf_global.is_none());
+        let err = pump_wayland_client(
+            &mut display,
+            &mut server,
+            &conn,
+            &mut queue,
+            &mut client_state,
+        );
+        assert!(err.is_none());
+        assert!(client_state.removed_globals.contains(&dmabuf_name));
+
+        // Reconnect with v3-only host caps (`main_device: None`): advertises v3 global cleanly.
+        let (srv_fd3, _cli_fd3) = socket::socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        )
+        .unwrap();
+        let (conn3, _rx3) = server.serializer.connect_test_client();
+        server.handle_event(
+            conn3,
+            RecvType::Connected(ClientAttachInfo {
+                local_fd_channel: Some(srv_fd3),
+                ..ClientAttachInfo::default()
+            }),
+        );
+        server.handle_event(
+            conn3,
+            RecvType::Object(Event::LocalDmabufHostCaps(make_caps(None, false))),
+        );
+        assert!(server.local_dmabuf_stats().active);
+        let err = pump_wayland_client(
+            &mut display,
+            &mut server,
+            &conn,
+            &mut queue,
+            &mut client_state,
+        );
+        assert!(err.is_none());
+        assert_eq!(client_state.dmabuf_version, Some(3));
+        server.serializer.disconnect_test_client(conn3);
+        server.handle_event(conn3, RecvType::Disconnected);
+        assert!(server.local_passthrough_dmabuf_global.is_none());
+    }
 }

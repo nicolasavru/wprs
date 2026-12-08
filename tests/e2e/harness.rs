@@ -44,6 +44,7 @@ use smithay::reexports::wayland_server::Display;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
+use wprs::args::DmabufConfig;
 use wprs::client::ClientOptions;
 use wprs::client::ReconnectConfig;
 use wprs::client::WprsClientState;
@@ -133,6 +134,20 @@ impl WprsdNode {
         server_options: ServerOptions,
         state_dir: Option<PathBuf>,
     ) -> Self {
+        Self::new_with_options_state_dir_and_dmabuf(
+            socket_path,
+            server_options,
+            state_dir,
+            DmabufConfig::off(),
+        )
+    }
+
+    pub fn new_with_options_state_dir_and_dmabuf(
+        socket_path: &Path,
+        server_options: ServerOptions,
+        state_dir: Option<PathBuf>,
+        dmabuf_config: DmabufConfig,
+    ) -> Self {
         let mut serializer: Serializer<Request, Event> = {
             let _guard = UMASK_LOCK.lock().unwrap();
             Serializer::new_server_with_options(socket_path, server_options)
@@ -147,7 +162,7 @@ impl WprsdNode {
         let display: Display<WprsServerState> =
             Display::new().expect("Failed to create wprsd Wayland Display.");
 
-        let state = WprsServerState::new(
+        let state = WprsServerState::new_with_dmabuf(
             display.handle(),
             event_loop.handle(),
             serializer,
@@ -155,6 +170,7 @@ impl WprsdNode {
             Duration::from_millis(16),
             false,
             state_dir,
+            dmabuf_config,
         )
         .expect("Failed to create WprsServerState.");
 
@@ -516,6 +532,7 @@ impl WprscNode {
 pub struct E2eConfig {
     pub allow_local_shm: bool,
     pub supported_video_codecs: Vec<VideoCodec>,
+    pub dmabuf_config: DmabufConfig,
 }
 
 impl Default for E2eConfig {
@@ -523,6 +540,7 @@ impl Default for E2eConfig {
         Self {
             allow_local_shm: false,
             supported_video_codecs: video::supported_video_codecs(),
+            dmabuf_config: DmabufConfig::off(),
         }
     }
 }
@@ -677,6 +695,7 @@ pub struct E2eHarness {
 }
 
 impl E2eHarness {
+    #[allow(clippy::too_many_arguments)]
     fn with_mock_host_focus(
         tag: &str,
         options: ClientOptions,
@@ -687,16 +706,18 @@ impl E2eHarness {
         allow_local_shm: bool,
         use_raw_byte_proxy: bool,
         supported_video_codecs: Vec<VideoCodec>,
+        dmabuf_config: DmabufConfig,
     ) -> Self {
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
 
         let temp_dir = TempSocketDir::new(tag);
         let socket_path = temp_dir.path().join("wprs.sock");
-        let server = WprsdNode::new_with_options_and_state_dir(
+        let server = WprsdNode::new_with_options_state_dir_and_dmabuf(
             &socket_path,
             server_options,
             server_state_dir,
+            dmabuf_config,
         );
 
         let (server_app_sock, client_app_sock) =
@@ -754,23 +775,40 @@ impl E2eHarness {
             config.allow_local_shm,
             false,
             config.supported_video_codecs,
+            config.dmabuf_config,
         )
     }
 
     pub fn with_raw_byte_proxy(tag: &str, options: ClientOptions, allow_local_shm: bool) -> Self {
+        Self::with_raw_byte_proxy_config(
+            tag,
+            options,
+            E2eConfig {
+                allow_local_shm,
+                ..E2eConfig::default()
+            },
+        )
+    }
+
+    pub fn with_raw_byte_proxy_config(
+        tag: &str,
+        options: ClientOptions,
+        config: E2eConfig,
+    ) -> Self {
         Self::with_mock_host_focus(
             tag,
             options,
             ServerOptions {
-                allow_local_shm,
+                allow_local_shm: config.allow_local_shm,
                 ..ServerOptions::default()
             },
             None,
             MockHost::new(),
             true,
-            allow_local_shm,
+            config.allow_local_shm,
             true,
-            video::supported_video_codecs(),
+            config.supported_video_codecs,
+            config.dmabuf_config,
         )
     }
 
@@ -785,6 +823,7 @@ impl E2eHarness {
             false,
             false,
             video::supported_video_codecs(),
+            DmabufConfig::off(),
         )
     }
 
@@ -804,6 +843,7 @@ impl E2eHarness {
             false,
             false,
             video::supported_video_codecs(),
+            DmabufConfig::off(),
         )
     }
 
@@ -818,6 +858,7 @@ impl E2eHarness {
             false,
             false,
             video::supported_video_codecs(),
+            DmabufConfig::off(),
         )
     }
 
@@ -836,6 +877,7 @@ impl E2eHarness {
             false,
             false,
             video::supported_video_codecs(),
+            DmabufConfig::off(),
         )
     }
 

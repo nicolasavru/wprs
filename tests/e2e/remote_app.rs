@@ -21,13 +21,20 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::io::Write;
 use std::os::fd::AsFd;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+
+use nix::sys::memfd;
+use nix::sys::memfd::MFdFlags;
+use nix::sys::stat;
+use nix::unistd;
 
 use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1;
 use smithay::reexports::wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::ExtDataControlDeviceV1;
@@ -110,6 +117,16 @@ use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client:
 use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1;
 use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_surface_v1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_timeline_v1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1;
@@ -734,6 +751,12 @@ pub struct AppClientState {
     fixes_global: Option<(u32, u32)>,
     fixes: Option<WlFixes>,
     pub registry_events: Vec<AppRegistryEvent>,
+    pub dmabuf_global: Option<(u32, u32)>,
+    dmabuf: Option<ZwpLinuxDmabufV1>,
+    pub dmabuf_removed: bool,
+    pub syncobj_global: Option<(u32, u32)>,
+    syncobj_manager: Option<WpLinuxDrmSyncobjManagerV1>,
+    pub syncobj_removed: bool,
     single_pixel_buffer_manager: Option<WpSinglePixelBufferManagerV1>,
     viewporter: Option<WpViewporter>,
     outputs: Vec<WlOutput>,
@@ -1036,6 +1059,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                     state.single_pixel_buffer_manager =
                         Some(registry.bind(name, version.min(1), qh, ()));
                 },
+                "zwp_linux_dmabuf_v1" => {
+                    state.dmabuf_global = Some((name, version));
+                    state.dmabuf = Some(registry.bind(name, version.min(4), qh, ()));
+                    state.dmabuf_removed = false;
+                },
+                "wp_linux_drm_syncobj_manager_v1" => {
+                    state.syncobj_global = Some((name, version));
+                    state.syncobj_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                    state.syncobj_removed = false;
+                },
                 "wp_viewporter" => {
                     state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
                 },
@@ -1047,6 +1080,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppClientState {
                 _ => {},
             }
         } else if let wl_registry::Event::GlobalRemove { name } = event {
+            if state.dmabuf_global.is_some_and(|(n, _)| n == name) {
+                state.dmabuf_global = None;
+                state.dmabuf = None;
+                state.dmabuf_removed = true;
+            }
+            if state.syncobj_global.is_some_and(|(n, _)| n == name) {
+                state.syncobj_global = None;
+                state.syncobj_manager = None;
+                state.syncobj_removed = true;
+            }
             state
                 .registry_events
                 .push(AppRegistryEvent::GlobalRemove { name });
@@ -1196,6 +1239,81 @@ impl Dispatch<WlBuffer, Arc<AtomicBool>> for AppClientState {
         if matches!(event, WlBufferEvent::Release) {
             released.store(true, Ordering::Release);
         }
+    }
+}
+
+impl Dispatch<WlBuffer, Arc<AtomicUsize>> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlBuffer,
+        event: WlBufferEvent,
+        release_count: &Arc<AtomicUsize>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, WlBufferEvent::Release) {
+            release_count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpLinuxDmabufV1,
+        _event: zwp_linux_dmabuf_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpLinuxBufferParamsV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpLinuxBufferParamsV1,
+        _event: zwp_linux_buffer_params_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpLinuxDrmSyncobjManagerV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpLinuxDrmSyncobjManagerV1,
+        _event: wp_linux_drm_syncobj_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpLinuxDrmSyncobjSurfaceV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpLinuxDrmSyncobjSurfaceV1,
+        _event: wp_linux_drm_syncobj_surface_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpLinuxDrmSyncobjTimelineV1, ()> for AppClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpLinuxDrmSyncobjTimelineV1,
+        _event: wp_linux_drm_syncobj_timeline_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
     }
 }
 
@@ -5146,6 +5264,120 @@ impl RemoteApp {
                 .flush()
                 .expect("Failed to flush DnD offer finish.");
         }
+    }
+
+    pub fn has_dmabuf(&self) -> bool {
+        self.state.dmabuf.is_some()
+    }
+
+    pub fn has_syncobj(&self) -> bool {
+        self.state.syncobj_manager.is_some()
+    }
+
+    pub fn create_dmabuf_buffer(
+        &self,
+        width: i32,
+        height: i32,
+        fourcc: u32,
+        modifier: u64,
+        payload: &[u8],
+    ) -> (WlBuffer, OwnedFd, Arc<AtomicUsize>) {
+        let dmabuf = self
+            .state
+            .dmabuf
+            .as_ref()
+            .expect("Remote app has not bound zwp_linux_dmabuf_v1.");
+        let fd = memfd::memfd_create(c"wprs-e2e-dmabuf", MFdFlags::MFD_CLOEXEC)
+            .expect("memfd_create for e2e dmabuf failed.");
+        let expected_len = (width as usize) * (height as usize) * 4;
+        let mut backing = vec![0u8; expected_len];
+        let copy_len = payload.len().min(expected_len);
+        backing[..copy_len].copy_from_slice(&payload[..copy_len]);
+        let written = unistd::write(&fd, &backing).expect("write to e2e dmabuf memfd failed.");
+        assert_eq!(written, backing.len());
+
+        let params = dmabuf.create_params(&self.qh, ());
+        let stride = (width as u32) * 4;
+        let mod_hi = (modifier >> 32) as u32;
+        let mod_lo = modifier as u32;
+        params.add(fd.as_fd(), 0, 0, stride, mod_hi, mod_lo);
+        let release_count = Arc::new(AtomicUsize::new(0));
+        let buffer = params.create_immed(
+            width,
+            height,
+            fourcc,
+            zwp_linux_buffer_params_v1::Flags::empty(),
+            &self.qh,
+            Arc::clone(&release_count),
+        );
+        params.destroy();
+        self.conn
+            .flush()
+            .expect("Failed to flush dmabuf create_immed.");
+        (buffer, fd, release_count)
+    }
+
+    pub fn import_syncobj_timeline(
+        &self,
+        payload: &[u8],
+    ) -> (WpLinuxDrmSyncobjTimelineV1, OwnedFd, u64) {
+        let mgr = self
+            .state
+            .syncobj_manager
+            .as_ref()
+            .expect("Remote app has not bound wp_linux_drm_syncobj_manager_v1.");
+        let fd = memfd::memfd_create(c"wprs-e2e-syncobj", MFdFlags::MFD_CLOEXEC)
+            .expect("memfd_create for e2e syncobj failed.");
+        let written = unistd::write(&fd, payload).expect("write to e2e syncobj memfd failed.");
+        assert_eq!(written, payload.len());
+        let ino = stat::fstat(&fd)
+            .expect("fstat on syncobj memfd failed.")
+            .st_ino;
+        let timeline = mgr.import_timeline(fd.as_fd(), &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush syncobj import_timeline.");
+        (timeline, fd, ino)
+    }
+
+    pub fn get_syncobj_surface(&self, surface: &WlSurface) -> WpLinuxDrmSyncobjSurfaceV1 {
+        let mgr = self
+            .state
+            .syncobj_manager
+            .as_ref()
+            .expect("Remote app has not bound wp_linux_drm_syncobj_manager_v1.");
+        let sync_surf = mgr.get_surface(surface, &self.qh, ());
+        self.conn
+            .flush()
+            .expect("Failed to flush syncobj get_surface.");
+        sync_surf
+    }
+
+    pub fn commit_dmabuf(
+        &self,
+        surface: &WlSurface,
+        buffer: &WlBuffer,
+        sync: Option<(
+            &WpLinuxDrmSyncobjSurfaceV1,
+            &WpLinuxDrmSyncobjTimelineV1,
+            u64,
+            &WpLinuxDrmSyncobjTimelineV1,
+            u64,
+        )>,
+        damage: Option<(i32, i32, i32, i32)>,
+    ) {
+        surface.attach(Some(buffer), 0, 0);
+        if let Some((x, y, w, h)) = damage {
+            surface.damage_buffer(x, y, w, h);
+        }
+        if let Some((sync_surf, acq_tl, acq_pt, rel_tl, rel_pt)) = sync {
+            sync_surf.set_acquire_point(acq_tl, (acq_pt >> 32) as u32, acq_pt as u32);
+            sync_surf.set_release_point(rel_tl, (rel_pt >> 32) as u32, rel_pt as u32);
+        }
+        surface.commit();
+        self.conn
+            .flush()
+            .expect("Failed to flush dmabuf surface commit.");
     }
 
     pub fn flush(&self) {

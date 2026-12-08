@@ -26,6 +26,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use nix::sys::stat;
+use nix::sys::uio;
+use smithay::backend::allocator::Buffer;
+use smithay::backend::allocator::Format;
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::Modifier;
+use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::input::Axis;
 use smithay::backend::input::AxisSource;
 use smithay::backend::input::ButtonState;
@@ -78,6 +85,12 @@ use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::
 use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibitor_v1;
 use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_surface_v1;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_timeline_v1;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
 use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_locked_pointer_v1;
@@ -199,6 +212,12 @@ use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::content_type::ContentTypeSurfaceCachedState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
+use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
+use smithay::wayland::dmabuf::DmabufGlobal;
+use smithay::wayland::dmabuf::DmabufHandler;
+use smithay::wayland::dmabuf::DmabufState;
+use smithay::wayland::dmabuf::ImportNotifier;
+use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::fixes::FixesState;
 use smithay::wayland::fractional_scale;
 use smithay::wayland::fractional_scale::FractionalScaleHandler;
@@ -291,6 +310,22 @@ pub struct HostSinglePixelSnapshot {
     pub buffer_damage: Vec<Rectangle<i32, BufferCoords>>,
 }
 
+/// Snapshot of the latest committed `zwp_linux_dmabuf_v1` buffer on a mock host surface.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostDmabufSnapshot {
+    pub width: i32,
+    pub height: i32,
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub plane0_bytes: Vec<u8>,
+    pub acquire_point: Option<u64>,
+    pub release_point: Option<u64>,
+    pub acquire_timeline_ino: Option<u64>,
+    pub release_timeline_ino: Option<u64>,
+    pub commit_count: usize,
+    pub buffer_damage: Vec<Rectangle<i32, BufferCoords>>,
+}
+
 /// Cursor update observed by the mock host compositor via `wl_pointer.set_cursor`
 /// or `wp_cursor_shape_device_v1.set_shape`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -308,6 +343,9 @@ pub enum HostCursorEvent {
 pub struct HostSurfaceRecord {
     pub buffer: Option<HostBufferSnapshot>,
     pub single_pixel_buffer: Option<HostSinglePixelSnapshot>,
+    pub dmabuf_buffer: Option<HostDmabufSnapshot>,
+    pending_syncobj_acquire: Option<(u64, u64)>,
+    pending_syncobj_release: Option<(u64, u64)>,
     active_buffer: Option<WlBuffer>,
     pub commit_count: usize,
     pub total_commit_count: usize,
@@ -739,6 +777,9 @@ pub struct MockHostState {
     start_time: Instant,
     compositor_state: CompositorState,
     shm_state: ShmState,
+    dmabuf_state: DmabufState,
+    _dmabuf_global: Option<DmabufGlobal>,
+    _syncobj_global: Option<GlobalId>,
     xdg_shell_state: XdgShellState,
     _xdg_decoration_state: XdgDecorationState,
     seat_state: SeatState<Self>,
@@ -782,6 +823,15 @@ pub struct MockHostState {
     pub created_surfaces: usize,
     pub fractional_scale_created_count: usize,
     pub single_pixel_buffers_destroyed: usize,
+    pub dmabuf_buffers_imported: usize,
+    pub dmabuf_buffers_destroyed: usize,
+    pub syncobj_timelines_imported: usize,
+    pub syncobj_timelines_destroyed: usize,
+    pub syncobj_surfaces_created: usize,
+    pub syncobj_surfaces_destroyed: usize,
+    pub syncobj_surface_destroyed_after_surface: usize,
+    pub syncobj_protocol_violations: usize,
+    active_syncobj_surfaces: HashSet<ObjectId>,
     pub toplevel_icon_created: usize,
     pub toplevel_icon_destroyed: usize,
     pub toplevel_icon_manager_destroyed: usize,
@@ -1049,18 +1099,65 @@ impl MockHostState {
                                 Damage::Surface(_) => None,
                             })
                             .collect();
+                        let pending_acq = record.pending_syncobj_acquire.take();
+                        let pending_rel = record.pending_syncobj_release.take();
                         if let Ok(spb) = single_pixel_buffer::get_single_pixel_buffer(&new_buf) {
+                            if self.active_syncobj_surfaces.contains(&surface.id()) {
+                                self.syncobj_protocol_violations += 1;
+                            }
                             record.single_pixel_buffer = Some(HostSinglePixelSnapshot {
                                 color: SinglePixelBuffer::from(spb),
                                 commit_count: record.commit_count,
                                 buffer_damage,
                             });
                             record.buffer = None;
+                            record.dmabuf_buffer = None;
+                        } else if let Ok(dmabuf) = get_dmabuf(&new_buf) {
+                            let has_sync_surf =
+                                self.active_syncobj_surfaces.contains(&surface.id());
+                            if has_sync_surf && (pending_acq.is_none() || pending_rel.is_none()) {
+                                self.syncobj_protocol_violations += 1;
+                            }
+                            let size = dmabuf.size();
+                            let fmt = dmabuf.format();
+                            let read_cap = (size.w.max(0) as usize)
+                                .saturating_mul(size.h.max(0) as usize)
+                                .saturating_mul(4)
+                                .min(64 * 1024);
+                            let mut plane0_bytes = vec![0u8; read_cap];
+                            if let (Some(fd), Some(offset)) =
+                                (dmabuf.handles().next(), dmabuf.offsets().next())
+                            {
+                                let n = uio::pread(fd, &mut plane0_bytes, i64::from(offset))
+                                    .unwrap_or(0);
+                                plane0_bytes.truncate(n);
+                            } else {
+                                plane0_bytes.clear();
+                            }
+                            record.dmabuf_buffer = Some(HostDmabufSnapshot {
+                                width: size.w,
+                                height: size.h,
+                                fourcc: fmt.code as u32,
+                                modifier: u64::from(fmt.modifier),
+                                plane0_bytes,
+                                acquire_point: pending_acq.map(|(_, p)| p),
+                                release_point: pending_rel.map(|(_, p)| p),
+                                acquire_timeline_ino: pending_acq.map(|(ino, _)| ino),
+                                release_timeline_ino: pending_rel.map(|(ino, _)| ino),
+                                commit_count: record.commit_count,
+                                buffer_damage,
+                            });
+                            record.buffer = None;
+                            record.single_pixel_buffer = None;
                         } else {
+                            if self.active_syncobj_surfaces.contains(&surface.id()) {
+                                self.syncobj_protocol_violations += 1;
+                            }
                             let snap =
                                 snapshot_shm_buffer(&new_buf, record.commit_count, buffer_damage);
                             record.buffer = Some(snap);
                             record.single_pixel_buffer = None;
+                            record.dmabuf_buffer = None;
                         }
                         if let Some(prev) = record.active_buffer.replace(new_buf)
                             && Some(&prev) != record.active_buffer.as_ref()
@@ -1075,6 +1172,9 @@ impl MockHostState {
                         }
                         record.buffer = None;
                         record.single_pixel_buffer = None;
+                        record.dmabuf_buffer = None;
+                        record.pending_syncobj_acquire = None;
+                        record.pending_syncobj_release = None;
                         for entry in self.xdg_toplevel_drags.values_mut() {
                             if entry.attached_surface.as_ref() == Some(&surface.id()) {
                                 entry.attached_surface = None;
@@ -1365,6 +1465,9 @@ impl CompositorHandler for MockHostState {
         if self.ksi_inhibitors.remove(&surface.id()).is_some() {
             self.ksi_destroyed_after_surface += 1;
         }
+        if self.active_syncobj_surfaces.remove(&surface.id()) {
+            self.syncobj_surface_destroyed_after_surface += 1;
+        }
         if let Some(record) = self.surfaces.remove(&surface.id())
             && let Some(prev) = record.active_buffer
             && prev.is_alive()
@@ -1380,6 +1483,9 @@ impl BufferHandler for MockHostState {
     fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
         if single_pixel_buffer::get_single_pixel_buffer(buffer).is_ok() {
             self.single_pixel_buffers_destroyed += 1;
+        }
+        if get_dmabuf(buffer).is_ok() {
+            self.dmabuf_buffers_destroyed += 1;
         }
         if self
             .active_icon_buffers
@@ -1413,6 +1519,142 @@ impl FractionalScaleHandler for MockHostState {
 impl ShmHandler for MockHostState {
     fn shm_state(&self) -> &ShmState {
         &self.shm_state
+    }
+}
+
+impl DmabufHandler for MockHostState {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        _dmabuf: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        self.dmabuf_buffers_imported += 1;
+        let _ = notifier.successful::<Self>();
+    }
+}
+
+struct MockSyncobjTimelineData {
+    _fd: OwnedFd,
+    ino: u64,
+}
+
+struct MockSyncobjSurfaceData {
+    surface_id: ObjectId,
+}
+
+impl GlobalDispatch<WpLinuxDrmSyncobjManagerV1, ()> for MockHostState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<WpLinuxDrmSyncobjManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<WpLinuxDrmSyncobjManagerV1, ()> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &WpLinuxDrmSyncobjManagerV1,
+        request: wp_linux_drm_syncobj_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            wp_linux_drm_syncobj_manager_v1::Request::GetSurface { id, surface } => {
+                state.active_syncobj_surfaces.insert(surface.id());
+                state.syncobj_surfaces_created += 1;
+                data_init.init(
+                    id,
+                    MockSyncobjSurfaceData {
+                        surface_id: surface.id(),
+                    },
+                );
+            },
+            wp_linux_drm_syncobj_manager_v1::Request::ImportTimeline { id, fd } => {
+                let ino = stat::fstat(&fd).map_or(0, |st| st.st_ino);
+                state.syncobj_timelines_imported += 1;
+                data_init.init(id, MockSyncobjTimelineData { _fd: fd, ino });
+            },
+            wp_linux_drm_syncobj_manager_v1::Request::Destroy => {},
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WpLinuxDrmSyncobjSurfaceV1, MockSyncobjSurfaceData> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &WpLinuxDrmSyncobjSurfaceV1,
+        request: wp_linux_drm_syncobj_surface_v1::Request,
+        data: &MockSyncobjSurfaceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            wp_linux_drm_syncobj_surface_v1::Request::SetAcquirePoint {
+                timeline,
+                point_hi,
+                point_lo,
+            } => {
+                let ino = timeline
+                    .data::<MockSyncobjTimelineData>()
+                    .map_or(0, |d| d.ino);
+                let point = (u64::from(point_hi) << 32) | u64::from(point_lo);
+                state
+                    .surfaces
+                    .entry(data.surface_id.clone())
+                    .or_default()
+                    .pending_syncobj_acquire = Some((ino, point));
+            },
+            wp_linux_drm_syncobj_surface_v1::Request::SetReleasePoint {
+                timeline,
+                point_hi,
+                point_lo,
+            } => {
+                let ino = timeline
+                    .data::<MockSyncobjTimelineData>()
+                    .map_or(0, |d| d.ino);
+                let point = (u64::from(point_hi) << 32) | u64::from(point_lo);
+                state
+                    .surfaces
+                    .entry(data.surface_id.clone())
+                    .or_default()
+                    .pending_syncobj_release = Some((ino, point));
+            },
+            wp_linux_drm_syncobj_surface_v1::Request::Destroy => {
+                state.active_syncobj_surfaces.remove(&data.surface_id);
+                state.syncobj_surfaces_destroyed += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
+impl Dispatch<WpLinuxDrmSyncobjTimelineV1, MockSyncobjTimelineData> for MockHostState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &WpLinuxDrmSyncobjTimelineV1,
+        request: wp_linux_drm_syncobj_timeline_v1::Request,
+        _data: &MockSyncobjTimelineData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, wp_linux_drm_syncobj_timeline_v1::Request::Destroy) {
+            state.syncobj_timelines_destroyed += 1;
+        }
     }
 }
 
@@ -4457,11 +4699,33 @@ impl MockHost {
             ),
         };
 
+        let mut dmabuf_state = DmabufState::new();
+        let dmabuf_formats = [
+            Format {
+                code: Fourcc::Argb8888,
+                modifier: Modifier::Linear,
+            },
+            Format {
+                code: Fourcc::Xrgb8888,
+                modifier: Modifier::Linear,
+            },
+        ];
+        let dmabuf_feedback = DmabufFeedbackBuilder::new(1, dmabuf_formats)
+            .build()
+            .expect("MockHost DmabufFeedbackBuilder should succeed.");
+        let dmabuf_global = dmabuf_state
+            .create_global_with_default_feedback::<MockHostState>(&dh, &dmabuf_feedback);
+        let syncobj_global =
+            dh.create_global::<MockHostState, WpLinuxDrmSyncobjManagerV1, _>(1, ());
+
         let state = MockHostState {
             dh: dh.clone(),
             start_time: Instant::now(),
             compositor_state: CompositorState::new::<MockHostState>(&dh),
             shm_state: ShmState::new::<MockHostState>(&dh, Vec::new()),
+            dmabuf_state,
+            _dmabuf_global: Some(dmabuf_global),
+            _syncobj_global: Some(syncobj_global),
             xdg_shell_state: XdgShellState::new::<MockHostState>(&dh),
             _xdg_decoration_state: XdgDecorationState::new::<MockHostState>(&dh),
             seat_state,
@@ -4532,6 +4796,15 @@ impl MockHost {
             created_surfaces: 0,
             fractional_scale_created_count: 0,
             single_pixel_buffers_destroyed: 0,
+            dmabuf_buffers_imported: 0,
+            dmabuf_buffers_destroyed: 0,
+            syncobj_timelines_imported: 0,
+            syncobj_timelines_destroyed: 0,
+            syncobj_surfaces_created: 0,
+            syncobj_surfaces_destroyed: 0,
+            syncobj_surface_destroyed_after_surface: 0,
+            syncobj_protocol_violations: 0,
+            active_syncobj_surfaces: HashSet::new(),
             toplevel_icon_created: 0,
             toplevel_icon_destroyed: 0,
             toplevel_icon_manager_destroyed: 0,
@@ -6194,6 +6467,33 @@ impl MockHost {
 
     pub fn surface_record(&self, id: &ObjectId) -> Option<&HostSurfaceRecord> {
         self.state.surfaces.get(id)
+    }
+
+    pub fn toplevel_dmabuf(&self, idx: usize) -> Option<&HostDmabufSnapshot> {
+        let id = self.state.toplevels.get(idx)?.wl_surface().id();
+        self.state.surfaces.get(&id)?.dmabuf_buffer.as_ref()
+    }
+
+    pub fn release_toplevel_active_buffer(&mut self, idx: usize) -> bool {
+        let Some(toplevel) = self.state.toplevels.get(idx) else {
+            return false;
+        };
+        let id = toplevel.wl_surface().id();
+        let Some(buf) = self
+            .state
+            .surfaces
+            .get_mut(&id)
+            .and_then(|record| record.active_buffer.take())
+        else {
+            return false;
+        };
+        if buf.is_alive() {
+            buf.release();
+        }
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+        true
     }
 
     pub fn send_toplevel_configure(

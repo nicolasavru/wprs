@@ -21,6 +21,8 @@ use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::time::Instant;
 
+use nix::libc;
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::input::ButtonState;
 use smithay::backend::input::InputTime;
 use smithay::backend::input::KeyState as SmithayKeyState;
@@ -44,6 +46,8 @@ use smithay::output::Output;
 use smithay::output::PhysicalProperties;
 use smithay::reexports::calloop::timer::TimeoutAction;
 use smithay::reexports::calloop::timer::Timer;
+#[cfg(feature = "dmabuf")]
+use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_popup;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Client;
@@ -58,16 +62,23 @@ use smithay::utils::Serial;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
+use smithay::wayland::dmabuf::DmabufFeedback;
+use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
+use smithay::wayland::dmabuf::SurfaceDmabufFeedbackState;
 use smithay::wayland::fractional_scale::FractionalScaleStateUserData;
 use smithay::wayland::shell::xdg::PopupCachedState;
 use smithay::wayland::shell::xdg::ToplevelStateSet;
 use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
 
 use crate::args;
+use crate::args::DmabufMode;
 use crate::compositor_utils;
 use crate::constants;
 use crate::file_dnd;
 use crate::filtering;
+#[cfg(feature = "dmabuf")]
+use crate::local_dmabuf::plan_local_dmabuf_feedback_tranches;
+use crate::local_dmabuf::sanitize_local_dmabuf_host_caps;
 use crate::pipe_pump;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
@@ -98,6 +109,7 @@ use crate::serialization::wayland::KeyInner;
 use crate::serialization::wayland::KeyState;
 use crate::serialization::wayland::KeyboardEvent;
 use crate::serialization::wayland::KeyboardShortcutsInhibitEvent;
+use crate::serialization::wayland::LocalDmabufHostCaps;
 use crate::serialization::wayland::OutputEvent;
 use crate::serialization::wayland::PointerConstraintEvent;
 use crate::serialization::wayland::PointerEvent;
@@ -136,6 +148,11 @@ use crate::server::LockedSurfaceState;
 use crate::server::PendingDamage;
 use crate::server::TrackedSurfaceState;
 use crate::server::WprsServerState;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf::DmabufReadRect;
+use crate::server::dmabuf::LocalDmabufServerState;
+use crate::server::dmabuf::LocalPassthroughDmabufGlobal;
+use crate::server::dmabuf::WprsSyncobjState;
 #[cfg(feature = "dmabuf")]
 use crate::server::dmabuf::plan_dmabuf_read_rect;
 use crate::server::fallback_fractional_scale;
@@ -369,11 +386,11 @@ impl WprsServerState {
         let surface = surface_state_to_send.id;
         match surface_state_to_send.buffer {
             Some(BufferAssignment::New(_)) => {
-                #[cfg(feature = "dmabuf")]
                 if tracked.committed_wl_buffer.is_none()
                     && (tracked.dmabuf.pending_dmabuf.is_some()
                         || tracked.dmabuf.readback_in_flight.is_some()
-                        || tracked.dmabuf.cpu_backing.is_some())
+                        || tracked.dmabuf.cpu_backing.is_some()
+                        || tracked.dmabuf.last_local_dmabuf.is_some())
                 {
                     let is_paused = self.session_ref().is_surface_paused(surface);
                     if tracked.dmabuf.readback_in_flight.is_some() {
@@ -383,45 +400,6 @@ impl WprsServerState {
                         return;
                     }
                     if tracked.dmabuf.pending_dmabuf.is_some() {
-                        if is_paused {
-                            tracked.pending_damage.mark_full();
-                            tracked.dirty = true;
-                            self.session_mut().record_initial_sync_deferred(surface);
-                            return;
-                        }
-                        let pending = tracked
-                            .dmabuf
-                            .pending_dmabuf
-                            .take()
-                            .expect("checked pending_dmabuf.is_some()");
-                        let readback_damage = tracked.dmabuf.readback_damage.take_rects();
-                        let read_rect = plan_dmabuf_read_rect(
-                            pending.metadata.width,
-                            pending.metadata.height,
-                            readback_damage.as_deref(),
-                            tracked.dmabuf.has_matching_backing(pending.metadata),
-                        );
-                        match self.dispatch_dmabuf_readback(
-                            surface,
-                            tracked.dmabuf.generation,
-                            pending.dmabuf,
-                            pending.metadata,
-                            read_rect,
-                            pending.release,
-                        ) {
-                            Ok(job_id) => {
-                                tracked.dmabuf.readback_in_flight = Some(job_id);
-                                tracked.pending_damage.mark_full();
-                                tracked.dirty = true;
-                                self.session_mut().record_initial_sync_deferred(surface);
-                                return;
-                            },
-                            Err(err) => {
-                                warn!("skipping unreadable dmabuf during surface sync: {err:?}");
-                                surface_state_to_send.buffer = None;
-                            },
-                        }
-                    } else if let Some(backing) = tracked.dmabuf.cpu_backing.as_ref() {
                         if is_paused || !self.can_start_encode() {
                             tracked.pending_damage.mark_full();
                             tracked.dirty = true;
@@ -432,29 +410,159 @@ impl WprsServerState {
                             self.session_mut().record_initial_sync_deferred(surface);
                             return;
                         }
-                        match self.encode_and_send_cpu_buffer(
-                            backing.as_buffer_pointer(),
-                            backing.metadata(),
-                            &mut surface_state_to_send,
-                            ScanDamage::Full,
+                        let pending = tracked
+                            .dmabuf
+                            .pending_dmabuf
+                            .take()
+                            .expect("checked pending_dmabuf.is_some()");
+                        match self.try_send_local_dmabuf_commit(
+                            surface,
+                            &pending.dmabuf,
+                            pending.metadata,
+                            pending.release,
+                            pending.acquire_point,
+                            &mut tracked,
                         ) {
-                            EncodeBufferOutcome::Sent { metadata, .. } => {
+                            Ok(commit) => {
                                 surface_state_to_send.buffer =
-                                    Some(BufferAssignment::New(metadata));
+                                    Some(BufferAssignment::LocalDmabuf(commit));
                             },
-                            EncodeBufferOutcome::SentLocalShm { local_ref, .. } => {
-                                surface_state_to_send.buffer =
-                                    Some(BufferAssignment::LocalShm(local_ref));
+                            Err(release) => {
+                                #[cfg(feature = "dmabuf")]
+                                if self.dmabuf_backend.is_some() {
+                                    let readback_damage =
+                                        tracked.dmabuf.readback_damage.take_rects();
+                                    let read_rect = plan_dmabuf_read_rect(
+                                        pending.metadata.width,
+                                        pending.metadata.height,
+                                        readback_damage.as_deref(),
+                                        tracked.dmabuf.has_matching_backing(pending.metadata),
+                                    );
+                                    match self.dispatch_dmabuf_readback(
+                                        surface,
+                                        tracked.dmabuf.generation,
+                                        pending.dmabuf,
+                                        pending.metadata,
+                                        read_rect,
+                                        Some(release),
+                                    ) {
+                                        Ok(job_id) => {
+                                            tracked.dmabuf.readback_in_flight = Some(job_id);
+                                            tracked.pending_damage.mark_full();
+                                            tracked.dirty = true;
+                                            self.session_mut()
+                                                .record_initial_sync_deferred(surface);
+                                            return;
+                                        },
+                                        Err(err) => {
+                                            warn!(
+                                                "skipping unreadable dmabuf during surface sync: {err:?}"
+                                            );
+                                            surface_state_to_send.buffer = None;
+                                        },
+                                    }
+                                } else {
+                                    release.release_now();
+                                    surface_state_to_send.buffer = None;
+                                }
+                                #[cfg(not(feature = "dmabuf"))]
+                                {
+                                    release.release_now();
+                                    surface_state_to_send.buffer = None;
+                                }
                             },
-                            EncodeBufferOutcome::Unchanged => {
-                                surface_state_to_send.buffer = None;
-                            },
-                            EncodeBufferOutcome::Failed(err) => {
-                                warn!(
-                                    "skipping unreadable dmabuf backing during surface sync: {err:?}"
-                                );
-                                surface_state_to_send.buffer = None;
-                            },
+                        }
+                    } else if let Some(backing) = tracked.dmabuf.cpu_backing.as_ref() {
+                        #[cfg(feature = "dmabuf")]
+                        {
+                            if is_paused || !self.can_start_encode() {
+                                tracked.pending_damage.mark_full();
+                                tracked.dirty = true;
+                                if !is_paused {
+                                    self.session_mut().frame_backpressure.defer(surface);
+                                    self.notify_backpressure_defer(Instant::now());
+                                }
+                                self.session_mut().record_initial_sync_deferred(surface);
+                                return;
+                            }
+                            match self.encode_and_send_cpu_buffer(
+                                backing.as_buffer_pointer(),
+                                backing.metadata(),
+                                &mut surface_state_to_send,
+                                ScanDamage::Full,
+                            ) {
+                                EncodeBufferOutcome::Sent { metadata, .. } => {
+                                    surface_state_to_send.buffer =
+                                        Some(BufferAssignment::New(metadata));
+                                },
+                                EncodeBufferOutcome::SentLocalShm { local_ref, .. } => {
+                                    surface_state_to_send.buffer =
+                                        Some(BufferAssignment::LocalShm(local_ref));
+                                },
+                                EncodeBufferOutcome::Unchanged => {
+                                    surface_state_to_send.buffer = None;
+                                },
+                                EncodeBufferOutcome::Failed(err) => {
+                                    warn!(
+                                        "skipping unreadable dmabuf backing during surface sync: {err:?}"
+                                    );
+                                    surface_state_to_send.buffer = None;
+                                },
+                            }
+                        }
+                        #[cfg(not(feature = "dmabuf"))]
+                        {
+                            let _ = backing;
+                            surface_state_to_send.buffer = None;
+                        }
+                    } else if let Some((weak_dmabuf, meta)) =
+                        tracked.dmabuf.last_local_dmabuf.clone()
+                    {
+                        // Seamless detach -> remote SSH attach fallback: if the
+                        // app's last local-passthrough dmabuf is still alive
+                        // and a hardware GLES backend is active, read it back
+                        // once into `cpu_backing` without touching the already-
+                        // released `WlBuffer`.
+                        #[cfg(feature = "dmabuf")]
+                        if self.dmabuf_backend.is_some()
+                            && let Some(dmabuf) = weak_dmabuf.upgrade()
+                        {
+                            if is_paused {
+                                tracked.pending_damage.mark_full();
+                                tracked.dirty = true;
+                                self.session_mut().record_initial_sync_deferred(surface);
+                                return;
+                            }
+                            let read_rect = DmabufReadRect::full(meta.width, meta.height);
+                            match self.dispatch_dmabuf_readback(
+                                surface,
+                                tracked.dmabuf.generation,
+                                dmabuf,
+                                meta,
+                                read_rect,
+                                None,
+                            ) {
+                                Ok(job_id) => {
+                                    tracked.dmabuf.readback_in_flight = Some(job_id);
+                                    tracked.pending_damage.mark_full();
+                                    tracked.dirty = true;
+                                    self.session_mut().record_initial_sync_deferred(surface);
+                                    return;
+                                },
+                                Err(err) => {
+                                    warn!(
+                                        "skipping remote fallback dmabuf readback during surface sync: {err:?}"
+                                    );
+                                    surface_state_to_send.buffer = None;
+                                },
+                            }
+                        } else {
+                            surface_state_to_send.buffer = None;
+                        }
+                        #[cfg(not(feature = "dmabuf"))]
+                        {
+                            let _ = (weak_dmabuf, meta);
+                            surface_state_to_send.buffer = None;
                         }
                     }
                 } else {
@@ -504,55 +612,12 @@ impl WprsServerState {
                         },
                     }
                 }
-                #[cfg(not(feature = "dmabuf"))]
-                match tracked.committed_wl_buffer.clone() {
-                    Some(wl_buffer) => {
-                        let is_paused = self.session_ref().is_surface_paused(surface);
-                        if is_paused || !self.can_start_encode() {
-                            tracked.pending_damage.mark_full();
-                            tracked.dirty = true;
-                            if !is_paused {
-                                self.session_mut().frame_backpressure.defer(surface);
-                                self.notify_backpressure_defer(Instant::now());
-                            }
-                            self.session_mut().record_initial_sync_deferred(surface);
-                            return;
-                        }
-                        match self.encode_and_send_buffer(
-                            &wl_buffer,
-                            &mut surface_state_to_send,
-                            ScanDamage::Full,
-                        ) {
-                            EncodeBufferOutcome::Sent { metadata, .. } => {
-                                surface_state_to_send.buffer =
-                                    Some(BufferAssignment::New(metadata));
-                            },
-                            EncodeBufferOutcome::SentLocalShm { local_ref, .. } => {
-                                surface_state_to_send.buffer =
-                                    Some(BufferAssignment::LocalShm(local_ref));
-                            },
-                            EncodeBufferOutcome::Unchanged => {
-                                surface_state_to_send.buffer = None;
-                            },
-                            EncodeBufferOutcome::Failed(err) => {
-                                warn!(
-                                    "skipping unreadable shm buffer during surface sync: {err:?}"
-                                );
-                                surface_state_to_send.buffer = None;
-                            },
-                        }
-                    },
-                    None => {
-                        warn!(
-                            "surface {:?} had BufferAssignment::New without committed WlBuffer; clearing buffer for sync",
-                            surface_state_to_send.id
-                        );
-                        surface_state_to_send.buffer = None;
-                    },
-                }
             },
             Some(BufferAssignment::LocalShm(_)) => {
                 unreachable!("tracked.state.buffer on wprsd never stores LocalShm")
+            },
+            Some(BufferAssignment::LocalDmabuf(_)) => {
+                unreachable!("tracked.state.buffer on wprsd never stores LocalDmabuf")
             },
             Some(BufferAssignment::SinglePixel(_)) => {
                 if self.session_ref().is_surface_paused(surface) {
@@ -627,6 +692,7 @@ impl WprsServerState {
         if let Some(session) = self.active_session()
             && !session.has_synced_buffer(surface_id)
             && !session.has_synced_local_shm(surface_id)
+            && !session.has_synced_local_dmabuf(surface_id)
             && !encoding_live
             && !session.frame_backpressure.is_deferred(surface_id)
             && !self.has_dmabuf_readback_in_flight(surface_id)
@@ -670,8 +736,9 @@ impl WprsServerState {
             ReadbackInFlight,
         }
 
-        let res =
-            compositor::with_states(&surface, |surface_data| -> Result<DeferredFlushOutcome> {
+        let res = compositor::with_states(
+            &surface,
+            |surface_data| -> Result<DeferredFlushOutcome> {
                 let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
                     return Ok(DeferredFlushOutcome::Skipped);
                 };
@@ -692,31 +759,54 @@ impl WprsServerState {
                 }
                 tracked.state.z_ordered_children = surface_order;
 
-                #[cfg(feature = "dmabuf")]
+                let mut local_dmabuf_commit_to_send = None;
                 if matches!(tracked.state.buffer, Some(BufferAssignment::New(_)))
                     && tracked.committed_wl_buffer.is_none()
                 {
                     if tracked.dmabuf.readback_in_flight.is_some() {
+                        #[cfg(feature = "dmabuf")]
                         return Ok(DeferredFlushOutcome::ReadbackInFlight);
                     }
                     if let Some(pending) = tracked.dmabuf.pending_dmabuf.take() {
-                        let readback_damage = tracked.dmabuf.readback_damage.take_rects();
-                        let read_rect = plan_dmabuf_read_rect(
-                            pending.metadata.width,
-                            pending.metadata.height,
-                            readback_damage.as_deref(),
-                            tracked.dmabuf.has_matching_backing(pending.metadata),
-                        );
-                        let job_id = self.dispatch_dmabuf_readback(
+                        match self.try_send_local_dmabuf_commit(
                             surface_id,
-                            tracked.dmabuf.generation,
-                            pending.dmabuf,
+                            &pending.dmabuf,
                             pending.metadata,
-                            read_rect,
                             pending.release,
-                        )?;
-                        tracked.dmabuf.readback_in_flight = Some(job_id);
-                        return Ok(DeferredFlushOutcome::ReadbackInFlight);
+                            pending.acquire_point,
+                            tracked,
+                        ) {
+                            Ok(commit) => {
+                                local_dmabuf_commit_to_send = Some(commit);
+                            },
+                            Err(release) => {
+                                #[cfg(feature = "dmabuf")]
+                                if self.dmabuf_backend.is_some() {
+                                    let readback_damage =
+                                        tracked.dmabuf.readback_damage.take_rects();
+                                    let read_rect = plan_dmabuf_read_rect(
+                                        pending.metadata.width,
+                                        pending.metadata.height,
+                                        readback_damage.as_deref(),
+                                        tracked.dmabuf.has_matching_backing(pending.metadata),
+                                    );
+                                    let job_id = self.dispatch_dmabuf_readback(
+                                        surface_id,
+                                        tracked.dmabuf.generation,
+                                        pending.dmabuf,
+                                        pending.metadata,
+                                        read_rect,
+                                        Some(release),
+                                    )?;
+                                    tracked.dmabuf.readback_in_flight = Some(job_id);
+                                    return Ok(DeferredFlushOutcome::ReadbackInFlight);
+                                } else {
+                                    release.release_now();
+                                }
+                                #[cfg(not(feature = "dmabuf"))]
+                                release.release_now();
+                            },
+                        }
                     }
                 }
 
@@ -728,64 +818,77 @@ impl WprsServerState {
                 let mut buffer_to_send = None;
                 let mut damage_to_send = None;
 
-                match tracked.state.buffer {
-                    Some(BufferAssignment::New(_)) => {
-                        let scan_damage = match &pending_damage_rects {
-                            Some(rects) => ScanDamage::BufferRects(rects),
-                            None => ScanDamage::Full,
-                        };
-                        #[cfg(feature = "dmabuf")]
-                        let encoded = if tracked.committed_wl_buffer.is_none()
-                            && let Some(backing) = tracked.dmabuf.cpu_backing.as_ref()
-                        {
-                            Some(self.encode_and_send_cpu_buffer(
-                                backing.as_buffer_pointer(),
-                                backing.metadata(),
-                                &mut tracked.state,
-                                scan_damage,
-                            ))
-                        } else {
-                            tracked.committed_wl_buffer.clone().map(|wl_buffer| {
+                if let Some(commit) = local_dmabuf_commit_to_send {
+                    buffer_to_send = Some(BufferAssignment::LocalDmabuf(commit));
+                    damage_to_send = pending_damage_rects;
+                } else {
+                    match tracked.state.buffer {
+                        Some(BufferAssignment::New(_)) => {
+                            let scan_damage = match &pending_damage_rects {
+                                Some(rects) => ScanDamage::BufferRects(rects),
+                                None => ScanDamage::Full,
+                            };
+                            #[cfg(feature = "dmabuf")]
+                            let encoded = if tracked.committed_wl_buffer.is_none()
+                                && let Some(backing) = tracked.dmabuf.cpu_backing.as_ref()
+                            {
+                                Some(self.encode_and_send_cpu_buffer(
+                                    backing.as_buffer_pointer(),
+                                    backing.metadata(),
+                                    &mut tracked.state,
+                                    scan_damage,
+                                ))
+                            } else {
+                                tracked.committed_wl_buffer.clone().map(|wl_buffer| {
+                                    self.encode_and_send_buffer(
+                                        &wl_buffer,
+                                        &mut tracked.state,
+                                        scan_damage,
+                                    )
+                                })
+                            };
+                            #[cfg(not(feature = "dmabuf"))]
+                            let encoded = tracked.committed_wl_buffer.clone().map(|wl_buffer| {
                                 self.encode_and_send_buffer(
                                     &wl_buffer,
                                     &mut tracked.state,
                                     scan_damage,
                                 )
-                            })
-                        };
-                        #[cfg(not(feature = "dmabuf"))]
-                        let encoded = tracked.committed_wl_buffer.clone().map(|wl_buffer| {
-                            self.encode_and_send_buffer(&wl_buffer, &mut tracked.state, scan_damage)
-                        });
-                        if let Some(outcome) = encoded {
-                            match outcome {
-                                EncodeBufferOutcome::Sent { metadata, damage } => {
-                                    buffer_to_send = Some(BufferAssignment::New(metadata));
-                                    damage_to_send = damage;
-                                },
-                                EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
-                                    buffer_to_send = Some(BufferAssignment::LocalShm(local_ref));
-                                    damage_to_send = damage;
-                                },
-                                EncodeBufferOutcome::Unchanged => {},
-                                EncodeBufferOutcome::Failed(err) => {
-                                    warn!(
-                                        "skipping unreadable buffer during deferred flush: {err:?}"
-                                    );
-                                    return Err(err);
-                                },
+                            });
+                            if let Some(outcome) = encoded {
+                                match outcome {
+                                    EncodeBufferOutcome::Sent { metadata, damage } => {
+                                        buffer_to_send = Some(BufferAssignment::New(metadata));
+                                        damage_to_send = damage;
+                                    },
+                                    EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
+                                        buffer_to_send =
+                                            Some(BufferAssignment::LocalShm(local_ref));
+                                        damage_to_send = damage;
+                                    },
+                                    EncodeBufferOutcome::Unchanged => {},
+                                    EncodeBufferOutcome::Failed(err) => {
+                                        warn!(
+                                            "skipping unreadable buffer during deferred flush: {err:?}"
+                                        );
+                                        return Err(err);
+                                    },
+                                }
+                            } else {
+                                tracked.state.buffer = None;
                             }
-                        } else {
-                            tracked.state.buffer = None;
-                        }
-                    },
-                    Some(BufferAssignment::LocalShm(_)) => {
-                        unreachable!("tracked.state.buffer on wprsd never stores LocalShm")
-                    },
-                    Some(BufferAssignment::SinglePixel(spb)) => {
-                        buffer_to_send = Some(BufferAssignment::SinglePixel(spb));
-                    },
-                    Some(BufferAssignment::Removed) | None => {},
+                        },
+                        Some(BufferAssignment::LocalShm(_)) => {
+                            unreachable!("tracked.state.buffer on wprsd never stores LocalShm")
+                        },
+                        Some(BufferAssignment::LocalDmabuf(_)) => {
+                            unreachable!("tracked.state.buffer on wprsd never stores LocalDmabuf")
+                        },
+                        Some(BufferAssignment::SinglePixel(spb)) => {
+                            buffer_to_send = Some(BufferAssignment::SinglePixel(spb));
+                        },
+                        Some(BufferAssignment::Removed) | None => {},
+                    }
                 }
 
                 if was_committed
@@ -835,7 +938,8 @@ impl WprsServerState {
                 }
                 tracked.dirty = unmapped_xdg_surface;
                 Ok(DeferredFlushOutcome::Sent)
-            });
+            },
+        );
 
         match res {
             Ok(DeferredFlushOutcome::Sent) => {
@@ -1538,6 +1642,235 @@ impl WprsServerState {
         );
     }
 
+    fn update_all_surface_dmabuf_feedback(&self, feedback: &DmabufFeedback) {
+        let surface_ids: Vec<_> = self.object_map.keys().copied().collect();
+        for surface_id in surface_ids {
+            let Ok((_, _, surface)) = self.object_client_surface_from_id(&surface_id) else {
+                continue;
+            };
+            compositor::with_states(&surface, |states| {
+                if let Some(surface_feedback) = SurfaceDmabufFeedbackState::from_states(states) {
+                    surface_feedback.set_feedback(feedback);
+                }
+            });
+        }
+    }
+
+    fn teardown_local_dmabuf_session_globals(&mut self) {
+        #[cfg(feature = "dmabuf")]
+        if let Some(backend) = self.dmabuf_backend.as_ref() {
+            let hardware_feedback = backend.hardware_default_feedback.clone();
+            self.dmabuf_state
+                .set_default_feedback(&backend.dmabuf_global, &hardware_feedback);
+            self.update_all_surface_dmabuf_feedback(&hardware_feedback);
+        }
+        if let Some(local_global) = self.local_passthrough_dmabuf_global.take() {
+            self.dmabuf_state
+                .disable_global::<Self>(&self.dh, &local_global.global);
+            self.dmabuf_state
+                .destroy_global::<Self>(&self.dh, local_global.global);
+        }
+        if let Some(local_syncobj) = self.local_passthrough_syncobj_state.take() {
+            let global_id = local_syncobj.into_global();
+            self.dh.disable_global::<Self>(global_id.clone());
+            self.dh.remove_global::<Self>(global_id);
+        }
+    }
+
+    fn handle_local_dmabuf_host_caps(&mut self, caps: LocalDmabufHostCaps) -> Result<()> {
+        if self.dmabuf_mode == DmabufMode::Off {
+            debug!("Ignoring LocalDmabufHostCaps because --dmabuf=off.");
+            return Ok(());
+        }
+        let Some(fd_channel) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.local_fd_channel.clone())
+        else {
+            debug!("Ignoring LocalDmabufHostCaps on non-local session without fd side-channel.");
+            return Ok(());
+        };
+
+        let sanitized = sanitize_local_dmabuf_host_caps(&caps);
+        if sanitized.formats.is_empty() {
+            if let Some(session) = self.session.as_mut() {
+                session.local_dmabuf = None;
+            }
+            self.teardown_local_dmabuf_session_globals();
+            let _ = self.dh.flush_clients();
+            return Ok(());
+        }
+
+        #[cfg(feature = "dmabuf")]
+        let has_hardware_backend = self.dmabuf_backend.is_some();
+        #[cfg(not(feature = "dmabuf"))]
+        let has_hardware_backend = false;
+
+        if has_hardware_backend {
+            #[cfg(feature = "dmabuf")]
+            if let Some(backend) = self.dmabuf_backend.as_ref() {
+                let hw_set: HashSet<_> = self.dmabuf_supported_formats.iter().copied().collect();
+                let (preferred, fallback) =
+                    plan_local_dmabuf_feedback_tranches(&sanitized.formats, &hw_set);
+                let pref_device = sanitized
+                    .main_device
+                    .map(|dev| dev as libc::dev_t)
+                    .unwrap_or(backend.main_device);
+                let mut builder = DmabufFeedbackBuilder::new(backend.main_device, fallback);
+                if !preferred.is_empty() {
+                    builder = builder.add_preference_tranche(
+                        pref_device,
+                        TrancheFlags::Sampling,
+                        preferred,
+                        3..=6,
+                    );
+                }
+                match builder.build() {
+                    Ok(local_feedback) => {
+                        self.dmabuf_state
+                            .set_default_feedback(&backend.dmabuf_global, &local_feedback);
+                        self.update_all_surface_dmabuf_feedback(&local_feedback);
+                    },
+                    Err(err) => {
+                        warn!(
+                            ?err,
+                            "Failed building local-passthrough dmabuf feedback; keeping hardware default feedback."
+                        );
+                    },
+                }
+            }
+        } else {
+            let new_fourccs: HashSet<Fourcc> = sanitized.formats.iter().map(|f| f.code).collect();
+            let can_update_in_place =
+                self.local_passthrough_dmabuf_global
+                    .as_ref()
+                    .is_some_and(|existing| {
+                        existing.has_feedback
+                            && sanitized.main_device.is_some()
+                            && new_fourccs.is_subset(&existing.advertised_fourccs)
+                    });
+            if can_update_in_place {
+                let dev = sanitized.main_device.expect("checked is_some") as libc::dev_t;
+                let global = self
+                    .local_passthrough_dmabuf_global
+                    .as_ref()
+                    .expect("checked is_some")
+                    .global;
+                match DmabufFeedbackBuilder::new(dev, sanitized.formats.clone()).build() {
+                    Ok(feedback) => {
+                        self.dmabuf_state.set_default_feedback(&global, &feedback);
+                        self.update_all_surface_dmabuf_feedback(&feedback);
+                    },
+                    Err(err) => {
+                        warn!(
+                            ?err,
+                            "Failed updating session local-passthrough dmabuf feedback."
+                        );
+                    },
+                }
+            } else {
+                if let Some(old) = self.local_passthrough_dmabuf_global.take() {
+                    self.dmabuf_state
+                        .disable_global::<Self>(&self.dh, &old.global);
+                    self.dmabuf_state
+                        .destroy_global::<Self>(&self.dh, old.global);
+                }
+                let created = if let Some(dev) = sanitized.main_device {
+                    match DmabufFeedbackBuilder::new(dev as libc::dev_t, sanitized.formats.clone())
+                        .build()
+                    {
+                        Ok(feedback) => {
+                            let global = self
+                                .dmabuf_state
+                                .create_global_with_default_feedback::<Self>(&self.dh, &feedback);
+                            Some(LocalPassthroughDmabufGlobal {
+                                global,
+                                has_feedback: true,
+                                advertised_fourccs: new_fourccs,
+                            })
+                        },
+                        Err(err) => {
+                            warn!(
+                                ?err,
+                                "Failed building v4 feedback for local-passthrough dmabuf global; falling back to v3."
+                            );
+                            let global = self
+                                .dmabuf_state
+                                .create_global::<Self>(&self.dh, sanitized.formats.clone());
+                            Some(LocalPassthroughDmabufGlobal {
+                                global,
+                                has_feedback: false,
+                                advertised_fourccs: new_fourccs,
+                            })
+                        },
+                    }
+                } else {
+                    let global = self
+                        .dmabuf_state
+                        .create_global::<Self>(&self.dh, sanitized.formats.clone());
+                    Some(LocalPassthroughDmabufGlobal {
+                        global,
+                        has_feedback: false,
+                        advertised_fourccs: new_fourccs,
+                    })
+                };
+                self.local_passthrough_dmabuf_global = created;
+            }
+
+            if sanitized.supports_explicit_sync {
+                if self.local_passthrough_syncobj_state.is_none() {
+                    self.local_passthrough_syncobj_state =
+                        Some(WprsSyncobjState::new_passthrough_only::<Self>(&self.dh));
+                }
+            } else if let Some(old_syncobj) = self.local_passthrough_syncobj_state.take() {
+                let global_id = old_syncobj.into_global();
+                self.dh.disable_global::<Self>(global_id.clone());
+                self.dh.remove_global::<Self>(global_id);
+            }
+        }
+
+        if let Some(session) = self.session.as_mut() {
+            if let Some(existing) = session.local_dmabuf.as_mut() {
+                existing.update_host_caps(sanitized.format_set, sanitized.supports_explicit_sync);
+            } else {
+                session.local_dmabuf = Some(LocalDmabufServerState::new(
+                    fd_channel,
+                    sanitized.format_set,
+                    sanitized.supports_explicit_sync,
+                ));
+            }
+        }
+        let _ = self.dh.flush_clients();
+        info!(
+            formats = sanitized.formats.len(),
+            explicit_sync = sanitized.supports_explicit_sync,
+            hardware_backend = has_hardware_backend,
+            "Activated same-kernel zero-copy dmabuf passthrough for local session."
+        );
+        Ok(())
+    }
+
+    fn handle_local_dmabuf_buffer_released(
+        &mut self,
+        local_buf_id: u64,
+        commit_seq: u64,
+    ) -> Result<()> {
+        let released = self
+            .session
+            .as_mut()
+            .and_then(|session| session.local_dmabuf.as_mut())
+            .is_some_and(|local_dmabuf| local_dmabuf.on_buffer_released(local_buf_id, commit_seq));
+        if released {
+            let _ = self.dh.flush_clients();
+        } else {
+            debug!(
+                local_buf_id,
+                commit_seq, "Ignoring LocalDmabufBufferReleased for unknown or inactive commit."
+            );
+        }
+        Ok(())
+    }
+
     fn end_session_inner(&mut self, notify_detached: bool) {
         self.idle_refresh_timer_deadline = None;
         self.idle_refresh_timer_gen = self.idle_refresh_timer_gen.wrapping_add(1);
@@ -1551,10 +1884,20 @@ impl WprsServerState {
         self.clear_text_input_focus();
         self.loopback_forwarder.clear_all();
         let Some(mut session) = self.session.take() else {
+            self.teardown_local_dmabuf_session_globals();
             return;
         };
         if notify_detached {
             self.notify_systemd_status(systemd::STATUS_DETACHED);
+        }
+        // Drop `session.local_dmabuf` immediately so every held `WlBuffer`
+        // receives `wl_buffer.release()` and every `wprsd`-held syncobj
+        // `release_point` signals right away before restoring hardware
+        // feedback / disabling session-scoped dmabuf & syncobj globals.
+        let had_local_dmabuf = session.local_dmabuf.take().is_some();
+        self.teardown_local_dmabuf_session_globals();
+        if had_local_dmabuf {
+            let _ = self.dh.flush_clients();
         }
         self.pipe_pump.cancel_all(false);
         self.outbound_file_drops.cancel_all();
@@ -3547,6 +3890,13 @@ impl WprsServerState {
             RecvType::Object(Event::LocalShmSlotReleased { pool_id, slot_id }) => {
                 self.handle_local_shm_slot_released(pool_id, slot_id)
             },
+            RecvType::Object(Event::LocalDmabufHostCaps(caps)) => {
+                self.handle_local_dmabuf_host_caps(caps)
+            },
+            RecvType::Object(Event::LocalDmabufBufferReleased {
+                local_buf_id,
+                commit_seq,
+            }) => self.handle_local_dmabuf_buffer_released(local_buf_id, commit_seq),
             RecvType::Object(Event::OpenUrlResult(result)) => self.handle_open_url_result(result),
             RecvType::Object(Event::LoopbackOpen {
                 conn_id,

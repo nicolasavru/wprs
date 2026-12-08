@@ -410,8 +410,20 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn handle_local_shm_pool_resize(&mut self, pool_id: u32, new_size: u32) -> Result<()> {
-        self.local_shm
-            .handle_pool_resize(pool_id, new_size, &self.globals.shm_state)
+        self.drain_local_fd_channel();
+        self.local_shm.handle_pool_resize(pool_id, new_size)
+    }
+
+    fn handle_local_dmabuf_destroy_buffer(&mut self, local_buf_id: u64) -> Result<()> {
+        self.drain_local_fd_channel();
+        self.local_dmabuf.destroy_buffer(local_buf_id);
+        Ok(())
+    }
+
+    fn handle_local_dmabuf_destroy_timeline(&mut self, timeline_id: u64) -> Result<()> {
+        self.drain_local_fd_channel();
+        self.local_dmabuf.destroy_timeline(timeline_id);
+        Ok(())
     }
 
     fn open_url_with_loopback(&mut self, raw_url: &str, now: Instant) -> Result<()> {
@@ -560,6 +572,12 @@ impl WprsClientState {
             RecvType::Object(Request::InitialSyncComplete) => self.handle_initial_sync_complete(),
             RecvType::Object(Request::LocalShmPoolResize { pool_id, new_size }) => {
                 self.handle_local_shm_pool_resize(pool_id, new_size)
+            },
+            RecvType::Object(Request::LocalDmabufDestroyBuffer { local_buf_id }) => {
+                self.handle_local_dmabuf_destroy_buffer(local_buf_id)
+            },
+            RecvType::Object(Request::LocalDmabufDestroyTimeline { timeline_id }) => {
+                self.handle_local_dmabuf_destroy_timeline(timeline_id)
             },
             RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
             RecvType::Object(Request::OpenUrl(open_url)) => self.handle_open_url(open_url),
