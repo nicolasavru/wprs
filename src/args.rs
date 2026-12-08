@@ -36,9 +36,9 @@ use serde::Serialize;
 use tracing::Level;
 use tracing::metadata::ParseLevelError;
 
-pub use crate::client::host_color::BorderColor;
 pub use crate::client::host_color::BorderWidth;
 pub use crate::client::host_color::DEFAULT_BORDER_WIDTH;
+pub use crate::client::host_color::HostColor;
 pub use crate::client::host_color::MAX_BORDER_WIDTH;
 pub use crate::client::host_color::MIN_BORDER_WIDTH;
 pub use crate::client::host_color::Rgba8;
@@ -670,11 +670,11 @@ pub fn title_prefix() -> impl Parser<Option<String>> {
         .optional()
 }
 
-pub fn border_color() -> impl Parser<Option<BorderColor>> {
+pub fn border_color() -> impl Parser<Option<HostColor>> {
     bpaf::long("border-color")
         .argument::<String>("COLOR")
         .help("Colored border around remote windows: off (default), auto (deterministic per-host color), or hex #RGB/#RGBA/#RRGGBB/#RRGGBBAA.")
-        .parse(|s| BorderColor::from_str(&s))
+        .parse(|s| HostColor::from_str(&s))
         .optional()
 }
 
@@ -683,6 +683,14 @@ pub fn border_width() -> impl Parser<Option<BorderWidth>> {
         .argument::<String>("PX")
         .help("Remote window border width in logical pixels (1..=64, default 2).")
         .parse(|s| BorderWidth::from_str(&s))
+        .optional()
+}
+
+pub fn icon_badge_color() -> impl Parser<Option<HostColor>> {
+    bpaf::long("icon-badge-color")
+        .argument::<String>("COLOR")
+        .help("Colored badge dot on remote window icons: off (default), auto (deterministic per-host color), or hex #RGB/#RGBA/#RRGGBB/#RRGGBBAA.")
+        .parse(|s| HostColor::from_str(&s))
         .optional()
 }
 

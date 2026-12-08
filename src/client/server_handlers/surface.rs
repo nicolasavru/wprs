@@ -559,6 +559,7 @@ impl WprsClientState {
                     &self.globals.xdg_shell_state,
                     &self.globals.output_state,
                     self.globals.toplevel_icon_manager(),
+                    self.resolved_icon_badge_color,
                     self.globals.toplevel_tag_manager(),
                     self.globals.xdg_dialog_manager(),
                     &self.globals.shm_state,

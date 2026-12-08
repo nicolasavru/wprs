@@ -16,6 +16,8 @@
 mod async_decode;
 #[path = "commit_diff_tests.rs"]
 mod commit_diff;
+#[path = "icon_badge_tests.rs"]
+mod icon_badge;
 #[path = "reconnect_tests.rs"]
 mod reconnect;
 #[path = "window_border_tests.rs"]
@@ -4244,6 +4246,42 @@ impl ClientDndHarness {
             advertise_touch,
             ClientOptions::default(),
         )
+    }
+
+    fn new_with_toplevel_icon_and_options(
+        sizes: Option<Vec<i32>>,
+        advertise_single_pixel: bool,
+        options: ClientOptions,
+    ) -> (Self, Option<Vec<u32>>) {
+        let (h, _, initial_sizes, _) = Self::new_with_full_config(
+            HostDataControlMode::None,
+            5,
+            None,
+            advertise_single_pixel,
+            true,
+            sizes,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            None,
+            7,
+            false,
+            options,
+        );
+        (h, initial_sizes)
     }
 
     fn new_with_border_options(

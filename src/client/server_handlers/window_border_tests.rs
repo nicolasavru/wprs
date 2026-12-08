@@ -25,8 +25,8 @@ use super::HostCommitStateReq;
 use super::HostXdgReq;
 use super::make_client_surface_state;
 use crate::client::ClientOptions;
-use crate::client::host_color::BorderColor;
 use crate::client::host_color::BorderWidth;
+use crate::client::host_color::HostColor;
 use crate::client::host_color::Rgba8;
 use crate::client::host_color::derive_host_color;
 use crate::serialization::Capabilities;
@@ -225,7 +225,7 @@ fn test_window_border_single_pixel_fast_path_csd_z_order_fullscreen_and_teardown
     };
 
     let options = ClientOptions {
-        border_color: BorderColor::Auto,
+        border_color: HostColor::Auto,
         border_width: BorderWidth::new(3).unwrap(),
         ..ClientOptions::default()
     };
@@ -630,7 +630,7 @@ fn test_window_border_shm_viewporter_and_pure_shm_fallbacks() {
         false,
         true,
         ClientOptions {
-            border_color: BorderColor::Fixed(translucent),
+            border_color: HostColor::Fixed(translucent),
             border_width: BorderWidth::new(2).unwrap(),
             ..ClientOptions::default()
         },
@@ -696,7 +696,7 @@ fn test_window_border_shm_viewporter_and_pure_shm_fallbacks() {
         false,
         false,
         ClientOptions {
-            border_color: BorderColor::Fixed(solid),
+            border_color: HostColor::Fixed(solid),
             border_width: BorderWidth::new(2).unwrap(),
             ..ClientOptions::default()
         },
@@ -798,7 +798,7 @@ fn test_window_border_capabilities_refresh_and_reconnect_preserve() {
         true,
         ClientOptions {
             title_prefix: prefix.to_owned(),
-            border_color: BorderColor::Auto,
+            border_color: HostColor::Auto,
             border_width: BorderWidth::new(2).unwrap(),
             ..ClientOptions::default()
         },

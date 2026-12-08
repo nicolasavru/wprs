@@ -60,11 +60,11 @@ use wayland_protocols_experimental::session_management::v1::client::xx_session_m
 use wayland_protocols_experimental::session_management::v1::client::xx_session_manager_v1::Reason as ClientXxSessionReason;
 use wayland_protocols_experimental::session_management::v1::client::xx_session_v1::Error as ClientXxSessionError;
 use wprs::args::AdaptiveHybridConfig;
-use wprs::args::BorderColor;
 use wprs::args::BorderWidth;
 use wprs::args::DmabufConfig;
 use wprs::args::DmabufMode;
 use wprs::args::FramerateSetting;
+use wprs::args::HostColor;
 use wprs::args::VideoModeConfig;
 use wprs::client::ClientOptions;
 use wprs::client::HOST_FRAME_WITHHELD_THRESHOLD;
@@ -19824,7 +19824,7 @@ fn e2e_local_dmabuf_remote_ssh_proxy_fallback() {
 #[cfg_attr(miri, ignore)]
 fn e2e_window_border_overlay() {
     let options = ClientOptions {
-        border_color: BorderColor::Auto,
+        border_color: HostColor::Auto,
         border_width: BorderWidth::new(4).unwrap(),
         ..ClientOptions::default()
     };
@@ -20012,4 +20012,189 @@ fn e2e_window_border_overlay() {
                 && h.host.state.single_pixel_buffers_destroyed > destroyed_before
         },
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_host_icon_badge() {
+    let options = ClientOptions {
+        border_color: HostColor::Auto,
+        border_width: BorderWidth::new(4).unwrap(),
+        icon_badge_color: HostColor::Auto,
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::with_mock_host(
+        "host-icon-badge",
+        options,
+        MockHost::with_toplevel_icon(Some(vec![24, 48])),
+    );
+
+    // Wait for `Capabilities` and derive the deterministic host color shared by
+    // both the window border strips and the composited icon badge dot.
+    h.pump_until(DEFAULT_TIMEOUT, "wprsc receives capabilities", |h| {
+        h.client
+            .as_ref()
+            .unwrap()
+            .state
+            .capabilities
+            .get(Duration::ZERO)
+            .is_some()
+    });
+    let caps = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .capabilities
+        .get(Duration::ZERO)
+        .expect("Capabilities must be populated.");
+    assert_ne!(caps.remote_host_id, [0u8; 16]);
+    let expected_rgba = derive_host_color(caps.remote_host_id, caps.server_instance_id, "");
+    let expected_bgra = expected_rgba.to_premultiplied_bgra8();
+    let [er, eg, eb, ea] = expected_rgba.to_single_pixel_rgba32();
+    let expected_spb = SinglePixelBuffer {
+        r: er,
+        g: eg,
+        b: eb,
+        a: ea,
+    };
+
+    h.app.bind_toplevel_icon_manager();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives host preferred toplevel icon sizes",
+        |h| h.app.state.toplevel_icon_sizes_done,
+    );
+
+    let frame = make_pattern_frame(160, 120, 42);
+    let (toplevel, _frame_buf) = map_initial_toplevel(
+        &mut h,
+        "Badged Window",
+        "org.wprs.e2e.icon_badge",
+        None,
+        160,
+        120,
+        &frame,
+    );
+
+    // Confirm all 4 border strips carry the deterministic per-host color.
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes 4 mapped border strips with deterministic host color",
+        |h| {
+            h.host.toplevel_child_surface_count(0) == 4
+                && (0..4).all(|i| {
+                    let id = h.host.toplevel_child_surface(0, i).id();
+                    h.host.surface_record(&id).is_some_and(|r| {
+                        r.single_pixel_buffer
+                            .as_ref()
+                            .is_some_and(|spb| spb.color == expected_spb)
+                    })
+                })
+        },
+    );
+
+    // 1. Set a buffer-bearing icon with `set_name` + 32x32 ARGB8888 (scale 1)
+    //    + 64x64 XRGB8888 (scale 2). `wprsc` composites the host-colored badge
+    //    dot in the bottom-right corner and omits `set_name`.
+    let fill_bgra = |size: usize, bgra: [u8; 4]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(size * size * 4);
+        for _ in 0..size * size {
+            out.extend_from_slice(&bgra);
+        }
+        out
+    };
+    let bg32 = [0x10, 0x20, 0x30, 0xc0];
+    let bg64 = [0x40, 0x50, 0x60, 0xff];
+    let icon_32 = fill_bgra(32, bg32);
+    let icon_64 = fill_bgra(64, bg64);
+    {
+        let buf32 = h
+            .app
+            .create_shm_buffer(32, 32, wl_shm::Format::Argb8888, &icon_32);
+        let buf64 = h
+            .app
+            .create_shm_buffer(64, 64, wl_shm::Format::Xrgb8888, &icon_64);
+        let icon = h.app.create_toplevel_icon();
+        icon.set_name("org.example.badged".to_string());
+        icon.add_buffer(&buf32.wl_buffer, 1);
+        icon.add_buffer(&buf64.wl_buffer, 2);
+        h.app.set_toplevel_icon(&toplevel, Some(&icon));
+        icon.destroy();
+    }
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives badged toplevel icon buffers",
+        |h| {
+            h.host
+                .toplevel_icon(0)
+                .is_some_and(|icon| icon.buffers.len() == 2)
+        },
+    );
+
+    let host_icon = h
+        .host
+        .toplevel_icon(0)
+        .expect("MockHost must have committed toplevel icon.");
+    assert_eq!(
+        host_icon.name, None,
+        "badged buffer-bearing icon must omit set_name so host uses badged pixels"
+    );
+    assert_eq!(host_icon.buffers[0].size, 32);
+    assert_eq!(host_icon.buffers[0].scale, 1);
+    assert_eq!(host_icon.buffers[0].format, BufferFormat::Argb8888);
+    assert_eq!(host_icon.buffers[1].size, 64);
+    assert_eq!(host_icon.buffers[1].scale, 2);
+    assert_eq!(host_icon.buffers[1].format, BufferFormat::Xrgb8888);
+
+    let pixel_at = |data: &[u8], size: usize, x: usize, y: usize| -> [u8; 4] {
+        let offset = (y * size + x) * 4;
+        data[offset..offset + 4].try_into().unwrap()
+    };
+    assert_eq!(pixel_at(&host_icon.buffers[0].data, 32, 0, 0), bg32);
+    assert_eq!(
+        pixel_at(&host_icon.buffers[0].data, 32, 24, 24),
+        expected_bgra,
+        "32x32 icon badge center must match exact deterministic border host color"
+    );
+    assert_eq!(pixel_at(&host_icon.buffers[1].data, 64, 0, 0), bg64);
+    assert_eq!(
+        pixel_at(&host_icon.buffers[1].data, 64, 48, 48),
+        expected_bgra,
+        "64x64 icon badge center must match exact deterministic border host color"
+    );
+    assert_eq!(h.host.state.toplevel_icon_buffer_destroyed_before_icon, 0);
+
+    // 2. Switching to a name-only icon preserves `set_name` untouched.
+    {
+        let icon = h.app.create_toplevel_icon();
+        icon.set_name("org.example.theme-only".to_string());
+        h.app.set_toplevel_icon(&toplevel, Some(&icon));
+        icon.destroy();
+    }
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost receives untouched name-only icon",
+        |h| {
+            h.host.toplevel_icon(0).is_some_and(|icon| {
+                icon.name.as_deref() == Some("org.example.theme-only") && icon.buffers.is_empty()
+            })
+        },
+    );
+    assert_eq!(h.host.state.toplevel_icon_buffer_destroyed_before_icon, 0);
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "MockHost tears down toplevel and borders cleanly",
+        |h| h.host.toplevel_count() == 0 && h.host.state.surfaces.is_empty(),
+    );
+    assert_eq!(h.host.state.toplevel_icon_buffer_destroyed_before_icon, 0);
 }

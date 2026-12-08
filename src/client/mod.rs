@@ -200,6 +200,7 @@ mod background_effect;
 mod data_control;
 mod decode_worker;
 pub mod host_color;
+mod icon_badge;
 mod idle_inhibit;
 mod idle_notify;
 mod keyboard_shortcuts_inhibit;
@@ -243,8 +244,8 @@ use data_control::HostDataControlOffer;
 use data_control::HostDataControlSource;
 use decode_worker::DecodePipeline;
 pub use decode_worker::DecodeResult;
-pub use host_color::BorderColor;
 pub use host_color::BorderWidth;
+pub use host_color::HostColor;
 pub use host_color::Rgba8;
 use idle_inhibit::ClientIdleInhibitState;
 use idle_inhibit::HostIdleInhibitManager;
@@ -373,8 +374,9 @@ impl SurfacePauseTracker {
 
 pub struct ClientOptions {
     pub title_prefix: String,
-    pub border_color: BorderColor,
+    pub border_color: HostColor,
     pub border_width: BorderWidth,
+    pub icon_badge_color: HostColor,
     pub compression_mode: CompressionMode,
     pub tile_cache_l1_bytes: usize,
     pub tile_cache_l2: TileCacheConfig,
@@ -386,8 +388,9 @@ impl Default for ClientOptions {
     fn default() -> Self {
         Self {
             title_prefix: String::new(),
-            border_color: BorderColor::default(),
+            border_color: HostColor::default(),
             border_width: BorderWidth::default(),
+            icon_badge_color: HostColor::default(),
             compression_mode: CompressionMode::default(),
             tile_cache_l1_bytes: DEFAULT_TILE_CACHE_L1_BYTES,
             tile_cache_l2: TileCacheConfig::DEFAULT,
@@ -1852,9 +1855,11 @@ pub struct WprsClientState {
     pub(crate) preserved_surfaces: HashSet<ClientSurface>,
     pub(crate) preserved_live_children: HashSet<ClientSurface>,
     initial_sync_completed_sessions: u64,
-    border_color: BorderColor,
+    border_color: HostColor,
     border_width: BorderWidth,
     resolved_border_color: Option<Rgba8>,
+    icon_badge_color: HostColor,
+    resolved_icon_badge_color: Option<Rgba8>,
     pub(crate) compression_mode: CompressionMode,
     pub(crate) tile_cache_l2: TileCacheConfig,
     pub(crate) tile_cache_session_id: [u8; 16],
@@ -1921,6 +1926,10 @@ impl WprsClientState {
             options
                 .border_color
                 .resolve([0u8; 16], [0u8; 16], &options.title_prefix);
+        let resolved_icon_badge_color =
+            options
+                .icon_badge_color
+                .resolve([0u8; 16], [0u8; 16], &options.title_prefix);
 
         let mut state = Self {
             qh,
@@ -1963,6 +1972,8 @@ impl WprsClientState {
             border_color: options.border_color,
             border_width: options.border_width,
             resolved_border_color,
+            icon_badge_color: options.icon_badge_color,
+            resolved_icon_badge_color,
             compression_mode: options.compression_mode,
             tile_cache_l2: options.tile_cache_l2,
             tile_cache_session_id: [0u8; 16],
@@ -2121,33 +2132,20 @@ impl WprsClientState {
         }
     }
 
-    pub(crate) fn update_border_color_for_capabilities(
-        &mut self,
-        remote_host_id: [u8; 16],
-        server_instance_id: [u8; 16],
-    ) {
-        let new_color =
-            self.border_color
-                .resolve(remote_host_id, server_instance_id, &self.title_prefix);
-        if self.resolved_border_color == new_color {
-            return;
-        }
-        self.resolved_border_color = new_color;
-        self.refresh_all_toplevel_borders();
-    }
-
-    fn refresh_all_toplevel_borders(&mut self) {
-        if self.resolved_border_color.is_none() {
-            return;
-        }
+    fn refresh_all_toplevel_host_colors(&mut self, border_changed: bool, icon_badge_changed: bool) {
         let border_ctx = self.globals.border_sync_context(
             self.resolved_border_color,
             self.border_width.get(),
             &self.qh,
         );
+        let icon_badge_color = self.resolved_icon_badge_color;
+        let icon_manager = self.globals.toplevel_icon_manager();
+        let shm_state = &self.globals.shm_state;
+        let qh = &self.qh;
+
         let mut client_ids: Vec<ClientId> = self.remote_display.clients.keys().copied().collect();
         client_ids.sort_unstable_by_key(|id| id.0);
-        let mut any_committed = false;
+        let mut any_sent = false;
         for client_id in client_ids {
             let Some(client) = self.remote_display.clients.get_mut(&client_id) else {
                 continue;
@@ -2160,14 +2158,73 @@ impl WprsClientState {
                 .collect();
             toplevel_ids.sort_unstable_by_key(|id| id.0);
             for surface_id in toplevel_ids {
-                if sync_and_commit_toplevel_border_if_changed(client, surface_id, &border_ctx) {
-                    any_committed = true;
+                let icon_updated = if icon_badge_changed
+                    && let Some(Role::XdgToplevel(toplevel)) = client
+                        .surfaces
+                        .get_mut(&surface_id)
+                        .and_then(|s| s.role.as_mut())
+                {
+                    toplevel
+                        .refresh_icon_badge(icon_badge_color, icon_manager, shm_state, qh)
+                        .warn(loc!())
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if icon_updated {
+                    any_sent = true;
+                }
+                let can_commit_icon = icon_updated
+                    && client
+                        .surfaces
+                        .get(&surface_id)
+                        .is_some_and(RemoteSurface::can_commit_constraint_update);
+                let can_commit_border = border_changed
+                    && self.resolved_border_color.is_some()
+                    && client
+                        .surfaces
+                        .get(&surface_id)
+                        .is_some_and(RemoteSurface::can_commit_surface_extension_update);
+                if can_commit_icon || can_commit_border {
+                    let border_updated = sync_toplevel_border_before_commit(
+                        &mut client.surfaces,
+                        surface_id,
+                        &border_ctx,
+                    );
+                    if (can_commit_icon || border_updated)
+                        && let Some(surface) = client.surfaces.get_mut(&surface_id)
+                    {
+                        surface.flush_pending_window_geometry();
+                        surface.commit();
+                        any_sent = true;
+                    }
                 }
             }
         }
-        if any_committed {
+        if any_sent {
             let _ = self.conn.flush();
         }
+    }
+
+    pub(crate) fn update_host_colors_for_capabilities(
+        &mut self,
+        remote_host_id: [u8; 16],
+        server_instance_id: [u8; 16],
+    ) {
+        let new_border_color =
+            self.border_color
+                .resolve(remote_host_id, server_instance_id, &self.title_prefix);
+        let new_icon_badge_color =
+            self.icon_badge_color
+                .resolve(remote_host_id, server_instance_id, &self.title_prefix);
+        let border_changed = self.resolved_border_color != new_border_color;
+        let icon_badge_changed = self.resolved_icon_badge_color != new_icon_badge_color;
+        if !border_changed && !icon_badge_changed {
+            return;
+        }
+        self.resolved_border_color = new_border_color;
+        self.resolved_icon_badge_color = new_icon_badge_color;
+        self.refresh_all_toplevel_host_colors(border_changed, icon_badge_changed);
     }
 
     /// Returns the 24-byte tile-cache resume token advertising `wprsc`'s
