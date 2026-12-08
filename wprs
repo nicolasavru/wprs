@@ -141,13 +141,27 @@ class _DestinationCacheKey:
   ssh_command_args: tuple[str, ...] = ()
 
 
-_hashed_destination_cache: dict[_DestinationCacheKey, str] = {}
+@dataclasses.dataclass(frozen=True)
+class _TitlePrefixCacheKey:
+  destination: _DestinationCacheKey
+  hostname_flag: str
+
+
+@dataclasses.dataclass(frozen=True)
+class _ResolvedSshConfig:
+  destination_hash: str
+  keepalive_args: tuple[str, ...]
+
+
+_ssh_config_cache: dict[_DestinationCacheKey, _ResolvedSshConfig] = {}
 _remote_socket_dir_cache: dict[_DestinationCacheKey, str] = {}
+_remote_title_prefix_cache: dict[_TitlePrefixCacheKey, str] = {}
 
 
 def clear_caches() -> None:
-  _hashed_destination_cache.clear()
+  _ssh_config_cache.clear()
   _remote_socket_dir_cache.clear()
+  _remote_title_prefix_cache.clear()
 
 
 _LOOPBACK_ADDRESSES = frozenset(('127.0.0.1', '::1', '[::1]'))
@@ -188,24 +202,28 @@ def is_local_destination(args: argparse.Namespace) -> bool:
     return False
 
 
-def get_hashed_destination_params(args: argparse.Namespace) -> str:
-  """Returns a stable hash identifying the destination parameters.
+def _keepalive_args_from_ssh_config(
+    ssh_config: Mapping[str, str],
+) -> tuple[str, ...]:
+  keepalive_args = []
+  if ssh_config.get('serveraliveinterval', '0') == '0':
+    keepalive_args.extend(['-o', 'ServerAliveInterval=15'])
+    if ssh_config.get('serveralivecountmax', '3') == '3':
+      keepalive_args.extend(['-o', 'ServerAliveCountMax=3'])
 
-  Local destinations hash the local hostname and wprsd socket directory so
-  aliases (localhost, 127.0.0.1, ::1, hostname, FQDN) share one wprsc session
-  without calling SSH. Remote destinations hash the resolved `ssh -G`
-  parameters, inspired by OpenSSH's %C token (see ControlPath and TOKENS in
-  `man ssh_config`).
-  """
-  if is_local_destination(args):
-    local_params = f'local:{socket.gethostname()}:{local_wprsd_socket_dir()}'
-    return hashlib.sha256(local_params.encode()).hexdigest()
+  tcp_keepalive = ssh_config.get('tcpkeepalive', '').lower()
+  if tcp_keepalive not in ('no', 'false', 'all'):
+    keepalive_args.extend(['-o', 'TCPKeepAlive=yes'])
 
+  return tuple(keepalive_args)
+
+
+def _resolve_ssh_config(args: argparse.Namespace) -> _ResolvedSshConfig:
   key = _DestinationCacheKey(
       args.destination,
       tuple(args.additional_ssh_tunnel_args),
   )
-  cached = _hashed_destination_cache.get(key)
+  cached = _ssh_config_cache.get(key)
   if cached is not None:
     return cached
 
@@ -234,7 +252,7 @@ def get_hashed_destination_params(args: argparse.Namespace) -> str:
     except ValueError:
       config_key, config_value = line.strip(), ''
 
-    ssh_config_dict[config_key] = config_value
+    ssh_config_dict[config_key.lower()] = config_value
 
   local_hostname = socket.gethostname()
   ssh_connection_params = (
@@ -244,9 +262,43 @@ def get_hashed_destination_params(args: argparse.Namespace) -> str:
       f'{ssh_config_dict["user"]}'
       f'{ssh_config_dict.get("proxyjump", "")}'
   )
-  digest = hashlib.sha256(ssh_connection_params.encode()).hexdigest()
-  _hashed_destination_cache[key] = digest
-  return digest
+  resolved = _ResolvedSshConfig(
+      destination_hash=hashlib.sha256(
+          ssh_connection_params.encode()
+      ).hexdigest(),
+      keepalive_args=_keepalive_args_from_ssh_config(ssh_config_dict),
+  )
+  _ssh_config_cache[key] = resolved
+  return resolved
+
+
+def get_hashed_destination_params(args: argparse.Namespace) -> str:
+  """Returns a stable hash identifying the destination parameters.
+
+  Local destinations hash the local hostname and wprsd socket directory so
+  aliases (localhost, 127.0.0.1, ::1, hostname, FQDN) share one wprsc session
+  without calling SSH. Remote destinations hash the resolved `ssh -G`
+  parameters, inspired by OpenSSH's %C token (see ControlPath and TOKENS in
+  `man ssh_config`).
+  """
+  if is_local_destination(args):
+    local_params = f'local:{socket.gethostname()}:{local_wprsd_socket_dir()}'
+    return hashlib.sha256(local_params.encode()).hexdigest()
+  else:
+    return _resolve_ssh_config(args).destination_hash
+
+
+def ssh_keepalive_args(args: argparse.Namespace) -> tuple[str, ...]:
+  """Returns default SSH keepalive options not overridden by user SSH config."""
+  return _resolve_ssh_config(args).keepalive_args
+
+
+def _ssh_command_prefix(args: argparse.Namespace) -> list[str]:
+  return (
+      ssh_common_args()
+      + list(args.additional_ssh_command_args)
+      + list(ssh_keepalive_args(args))
+  )
 
 
 def get_wprs_socket_path(args: argparse.Namespace) -> str:
@@ -495,6 +547,7 @@ def start_ssh_tunnel(args: argparse.Namespace) -> None:
       ssh_common_args()
       + ['-f', '-N', '-T']
       + list(args.additional_ssh_tunnel_args)
+      + list(ssh_keepalive_args(args))
       + [args.destination]
   )
   print(f'Starting SSH tunnel: {cmd!r}')
@@ -552,29 +605,36 @@ def wait_for_ssh_tunnel(
     time.sleep(min(poll_interval_s, remaining))
 
 
-_REMOTE_SOCKET_DIR_PROBE = (
-    'if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then'
-    ' printf "%s\\n" "$XDG_RUNTIME_DIR";'
-    ' elif [ -d "/run/user/$(id -u)" ] && [ -w "/run/user/$(id -u)" ]; then'
-    ' printf "/run/user/%s\\n" "$(id -u)";'
-    ' elif [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then'
-    ' printf "%s\\n" "$TMPDIR";'
-    ' else printf "/tmp\\n"; fi'
-)
+def _remote_cache_key(args: argparse.Namespace) -> _DestinationCacheKey:
+  return _DestinationCacheKey(
+      args.destination,
+      tuple(args.additional_ssh_tunnel_args),
+      tuple(args.additional_ssh_command_args),
+  )
 
 
-def run_remote_command_with_stdout(
+def _title_prefix_hostname_flag(args: argparse.Namespace) -> str | None:
+  if args.title_prefix:
+    return None
+  elif args.title_prefix_hostname:
+    return '-s'
+  elif args.title_prefix_fqdn:
+    return '-f'
+  else:
+    return None
+
+
+def _run_remote_stdout(
     args: argparse.Namespace, remote_cmd: Sequence[str]
 ) -> str:
   if is_local_destination(args):
     cmd = list(remote_cmd)
     print(f'Running local command with stdout: {cmd!r}')
   else:
-    cmd = (
-        ssh_common_args()
-        + list(args.additional_ssh_command_args)
-        + [args.destination, shlex.join(remote_cmd)]
-    )
+    cmd = _ssh_command_prefix(args) + [
+        args.destination,
+        shlex.join(remote_cmd),
+    ]
     print(f'Running remote command with stdout: {remote_cmd!r}')
 
   return subprocess.run(
@@ -583,18 +643,46 @@ def run_remote_command_with_stdout(
       check=True,
       stdout=subprocess.PIPE,
       text=True,
-  ).stdout.strip()
+  ).stdout
+
+
+def run_remote_command_with_stdout(
+    args: argparse.Namespace, remote_cmd: Sequence[str]
+) -> str:
+  return _run_remote_stdout(args, remote_cmd).strip()
+
+
+_REMOTE_DIR_RESOLVE = (
+    'if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then'
+    ' dir=$XDG_RUNTIME_DIR;'
+    ' elif uid=$(id -u) && [ -n "$uid" ] && [ -d "/run/user/$uid" ]'
+    ' && [ -w "/run/user/$uid" ]; then'
+    ' dir="/run/user/$uid";'
+    ' elif [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then'
+    ' dir=$TMPDIR;'
+    ' else dir=/tmp; fi'
+)
+_REMOTE_SOCKET_DIR_PROBE = f'{_REMOTE_DIR_RESOLVE}; printf "%s\\n" "$dir"'
+_REMOTE_ATTACH_PREPARE = (
+    'set -e; '
+    f'{_REMOTE_DIR_RESOLVE}; '
+    'if [ -n "${SSH_AUTH_SOCK:-}" ]'
+    ' && [ "$SSH_AUTH_SOCK" != "$dir/wprs-ssh-auth.sock" ]; then'
+    ' ln -sf "$SSH_AUTH_SOCK" "$dir/wprs-ssh-auth.sock"; fi; '
+    'if [ "$1" = 1 ]; then rm -f "$dir/wprs-pulse"; fi; '
+    'printf "DIR=%s\\n" "$dir"; '
+    'if [ -n "${2:-}" ]; then'
+    ' host=$(hostname "$2");'
+    ' [ -n "$host" ] || exit 1;'
+    ' printf "HOST=%s\\n" "$host"; fi'
+)
 
 
 def remote_socket_dir(args: argparse.Namespace) -> str:
   if is_local_destination(args):
     return local_wprsd_socket_dir()
 
-  key = _DestinationCacheKey(
-      args.destination,
-      tuple(args.additional_ssh_tunnel_args),
-      tuple(args.additional_ssh_command_args),
-  )
+  key = _remote_cache_key(args)
   cached = _remote_socket_dir_cache.get(key)
   if cached is not None:
     return cached
@@ -608,6 +696,67 @@ def remote_socket_dir(args: argparse.Namespace) -> str:
     remote_dir = '/tmp'
 
   _remote_socket_dir_cache[key] = remote_dir
+  return remote_dir
+
+
+def _parse_remote_attach_output(
+    output: str, *, expect_host: bool
+) -> tuple[str, str | None]:
+  lines = output.splitlines()
+  expected_lines = 2 if expect_host else 1
+  if len(lines) != expected_lines or not lines[0].startswith('DIR='):
+    raise RuntimeError(f'Unexpected remote attach output: {output!r}.')
+
+  raw_dir = lines[0].removeprefix('DIR=')
+  if not raw_dir.startswith('/'):
+    raise RuntimeError(f'Invalid remote runtime directory: {raw_dir!r}.')
+
+  remote_dir = raw_dir.rstrip('/') or '/'
+  if not expect_host:
+    return remote_dir, None
+
+  if not lines[1].startswith('HOST='):
+    raise RuntimeError(f'Unexpected remote attach output: {output!r}.')
+
+  host = lines[1].removeprefix('HOST=').strip()
+  if not host:
+    raise RuntimeError(f'Empty remote hostname in attach output: {output!r}.')
+  else:
+    return remote_dir, host
+
+
+def prepare_remote_attach(args: argparse.Namespace) -> str:
+  """Probes remote runtime dir, updates SSH agent symlink, and primes caches.
+
+  Runs one remote POSIX shell invocation to resolve the remote runtime
+  directory, refresh `<remote_dir>/wprs-ssh-auth.sock` when `SSH_AUTH_SOCK` is
+  set, remove a stale `<remote_dir>/wprs-pulse` when PulseAudio forwarding is
+  enabled, and optionally query `hostname -s` or `hostname -f` for window title
+  prefixes.
+
+  Returns:
+    The resolved remote runtime socket directory path.
+  """
+  if is_local_destination(args):
+    return local_wprsd_socket_dir()
+
+  hostname_flag = _title_prefix_hostname_flag(args)
+  pulse_flag = '1' if args.pulseaudio_forwarding else '0'
+  remote_cmd = ['sh', '-c', _REMOTE_ATTACH_PREPARE, '_', pulse_flag]
+  if hostname_flag is not None:
+    remote_cmd.append(hostname_flag)
+
+  output = _run_remote_stdout(args, remote_cmd)
+  remote_dir, host = _parse_remote_attach_output(
+      output, expect_host=hostname_flag is not None
+  )
+  cache_key = _remote_cache_key(args)
+  _remote_socket_dir_cache[cache_key] = remote_dir
+  if hostname_flag is not None and host is not None:
+    _remote_title_prefix_cache[
+        _TitlePrefixCacheKey(cache_key, hostname_flag)
+    ] = host
+
   return remote_dir
 
 
@@ -664,31 +813,12 @@ def run_remote_command(
     return subprocess.run(local_cmd, env=local_env).returncode
 
   remote_argv = _build_remote_env_argv(args, cmd, env)
-  ssh_cmd = (
-      ssh_common_args()
-      + list(args.additional_ssh_command_args)
-      + [args.destination, shlex.join(remote_argv)]
-  )
+  ssh_cmd = _ssh_command_prefix(args) + [
+      args.destination,
+      shlex.join(remote_argv),
+  ]
   print(f'Executing remote command: {ssh_cmd!r}')
   return subprocess.run(ssh_cmd, env=os.environ).returncode
-
-
-def _wprs_socket_forward_args(args: argparse.Namespace) -> list[str]:
-  remote_dir = remote_socket_dir(args)
-  return [
-      '-L', f'{get_wprs_socket_path(args)}:{remote_dir}/wprs.sock',
-  ]
-
-
-def forward_wprs_sock(args: argparse.Namespace) -> None:
-  cmd = (
-      ssh_common_args()
-      + ['-O', 'forward']
-      + _wprs_socket_forward_args(args)
-      + [args.destination]
-  )
-  print(f'Forwarding wprs socket: {cmd!r}')
-  subprocess.run(cmd, env=os.environ, check=True)
 
 
 def pulse_socket() -> str:
@@ -708,38 +838,34 @@ def pulse_socket() -> str:
     return f'{xrd}/pulse/native'
 
 
-def forward_pulse_sock(args: argparse.Namespace) -> None:
-  remote_pulse = f'{remote_socket_dir(args)}/wprs-pulse'
-  run_remote_command(args, ['rm', '-fv', remote_pulse], {})
-  cmd = (
-      ssh_common_args()
-      + [
-          '-O', 'forward',
-          '-R', f'{remote_pulse}:{pulse_socket()}',
-          args.destination,
-      ]
-  )
-  print(f'Forwarding pulseaudio socket: {cmd!r}')
+def forward_sockets(args: argparse.Namespace) -> None:
+  remote_dir = remote_socket_dir(args)
+  forward_args = [
+      '-L', f'{get_wprs_socket_path(args)}:{remote_dir}/wprs.sock',
+  ]
+  if args.pulseaudio_forwarding:
+    forward_args.extend(
+        ['-R', f'{remote_dir}/wprs-pulse:{pulse_socket()}']
+    )
+
+  cmd = ssh_common_args() + ['-O', 'forward'] + forward_args + [args.destination]
+  print(f'Forwarding sockets: {cmd!r}')
   subprocess.run(cmd, env=os.environ, check=True)
 
 
-def forward_sockets(args: argparse.Namespace) -> None:
-  forward_wprs_sock(args)
-  if args.pulseaudio_forwarding:
-    forward_pulse_sock(args)
-
-
 def cancel_socket_forwards(args: argparse.Namespace) -> None:
-  forward_args = _wprs_socket_forward_args(args)
+  remote_dir = remote_socket_dir(args)
+  forward_args = [
+      '-L', f'{get_wprs_socket_path(args)}:{remote_dir}/wprs.sock',
+  ]
   if args.pulseaudio_forwarding:
     try:
       local_pulse = pulse_socket()
     except RuntimeError:
-      local_pulse = None
-
-    if local_pulse is not None:
+      pass
+    else:
       forward_args.extend(
-          ['-R', f'{remote_socket_dir(args)}/wprs-pulse:{local_pulse}']
+          ['-R', f'{remote_dir}/wprs-pulse:{local_pulse}']
       )
 
   cmd = (
@@ -749,18 +875,11 @@ def cancel_socket_forwards(args: argparse.Namespace) -> None:
   subprocess.run(cmd, env=os.environ)
 
 
-def create_ssh_auth_sock_symlink(args: argparse.Namespace) -> None:
-  symlink_path = f'{remote_socket_dir(args)}/wprs-ssh-auth.sock'
-  remote_cmd = [
-      'sh',
-      '-c',
-      'if [ -n "${SSH_AUTH_SOCK:-}" ]; then ln -sf "$SSH_AUTH_SOCK" "$1"; fi',
-      '_',
-      symlink_path,
-  ]
-  cmd = ssh_common_args() + [args.destination, shlex.join(remote_cmd)]
-  print(f'Creating SSH_AUTH_SOCK symlink: {cmd!r}')
-  subprocess.run(cmd, env=os.environ, check=True)
+def _remove_remote_pulse_socket(args: argparse.Namespace) -> None:
+  remote_cmd = ['rm', '-f', f'{remote_socket_dir(args)}/wprs-pulse']
+  cmd = _ssh_command_prefix(args) + [args.destination, shlex.join(remote_cmd)]
+  print(f'Removing stale remote pulseaudio socket: {cmd!r}')
+  subprocess.run(cmd, env=os.environ)
 
 
 def wprsc_env(wayland_debug: bool) -> dict[str, str]:
@@ -1194,14 +1313,23 @@ def get_title_prefix(args: argparse.Namespace) -> list[str]:
   param = '--title-prefix='
   if args.title_prefix:
     return [f'{param}{args.title_prefix}: ']
-  elif args.title_prefix_hostname:
-    hostname = run_remote_command_with_stdout(args, ['hostname', '-s'])
-    return [f'{param}{hostname}: ']
-  elif args.title_prefix_fqdn:
-    fqdn = run_remote_command_with_stdout(args, ['hostname', '-f'])
-    return [f'{param}{fqdn}: ']
-  else:
+
+  hostname_flag = _title_prefix_hostname_flag(args)
+  if hostname_flag is None:
     return []
+
+  if is_local_destination(args):
+    hostname = run_remote_command_with_stdout(args, ['hostname', hostname_flag])
+    return [f'{param}{hostname}: ']
+
+  cache_key = _TitlePrefixCacheKey(_remote_cache_key(args), hostname_flag)
+  cached = _remote_title_prefix_cache.get(cache_key)
+  if cached is not None:
+    return [f'{param}{cached}: ']
+
+  hostname = run_remote_command_with_stdout(args, ['hostname', hostname_flag])
+  _remote_title_prefix_cache[cache_key] = hostname
+  return [f'{param}{hostname}: ']
 
 
 def maybe_start_wprsc(args: argparse.Namespace) -> Capabilities | None:
@@ -1319,11 +1447,7 @@ def _signal_remote_pid(
       f' [ -n "$pid" ] && kill -{signal_name} "$pid" 2>/dev/null; fi'
   )
   remote_cmd = ['sh', '-c', script, '_', pidfile]
-  cmd = (
-      ssh_common_args()
-      + list(args.additional_ssh_command_args)
-      + [args.destination, shlex.join(remote_cmd)]
-  )
+  cmd = _ssh_command_prefix(args) + [args.destination, shlex.join(remote_cmd)]
   try:
     subprocess.run(cmd, env=os.environ, timeout=5)
   except (subprocess.TimeoutExpired, OSError):
@@ -1470,11 +1594,10 @@ def start_remote_command(
           args, [args.remote_command] + list(args.argument), env
       )
   )
-  ssh_cmd = (
-      ssh_common_args()
-      + list(args.additional_ssh_command_args)
-      + [args.destination, shlex.join(remote_argv)]
-  )
+  ssh_cmd = _ssh_command_prefix(args) + [
+      args.destination,
+      shlex.join(remote_argv),
+  ]
   print(f'Executing remote command: {ssh_cmd!r}')
   proc = subprocess.Popen(ssh_cmd, env=os.environ)
   try:
@@ -1567,15 +1690,24 @@ def attach(args: argparse.Namespace) -> Capabilities | None:
     start_ssh_tunnel(args)
     wait_for_ssh_tunnel(args)
 
+  prepared = False
   try:
+    prepare_remote_attach(args)
+    prepared = True
     forward_sockets(args)
   except subprocess.CalledProcessError:
     retried = False
     if check_ssh_tunnel(args):
+      if not prepared:
+        raise
+
       time.sleep(0.25)
       try:
         cancel_socket_forwards(args)
         unlink_if_exists(get_wprs_socket_path(args))
+        if args.pulseaudio_forwarding:
+          _remove_remote_pulse_socket(args)
+
         forward_sockets(args)
         retried = True
       except subprocess.CalledProcessError:
@@ -1585,9 +1717,8 @@ def attach(args: argparse.Namespace) -> Capabilities | None:
       detach(args)
       start_ssh_tunnel(args)
       wait_for_ssh_tunnel(args)
+      prepare_remote_attach(args)
       forward_sockets(args)
-
-  create_ssh_auth_sock_symlink(args)
 
   return maybe_start_wprsc(args)
 
