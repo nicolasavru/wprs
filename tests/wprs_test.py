@@ -6778,5 +6778,1334 @@ class CtlCommandTest(_WprsTestCase):
     self.assertIn('wprs attach myhost', err_missing.getvalue())
 
 
+class ExportAppsTest(_WprsTestCase):
+
+  def setUp(self) -> None:
+    super().setUp()
+    self._real_run = subprocess.run
+    self.data_home = self.enter_context(tempfile.TemporaryDirectory())
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {'XDG_DATA_HOME': self.data_home},
+            clear=False,
+        )
+    )
+
+  def _available_shells(self) -> list[tuple[str, str]]:
+    shells = [('/bin/sh', '/bin/sh')]
+    for name in ('dash', 'bash'):
+      resolved = shutil.which(name)
+      if resolved is not None:
+        shells.append((name, resolved))
+
+    return shells
+
+  def _write_text(self, path: str, content: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+      f.write(content)
+
+  def _write_bytes(self, path: str, payload: bytes) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'wb') as f:
+      f.write(payload)
+
+  def _read_text(self, path: str) -> str:
+    with open(path, 'r', encoding='utf-8') as f:
+      return f.read()
+
+  def _make_remote_tree(self) -> dict[str, str]:
+    root = self.enter_context(tempfile.TemporaryDirectory())
+    tree = {
+        'root': root,
+        'sys_apps': os.path.join(root, 'sys_apps'),
+        'user_data': os.path.join(root, 'user_data'),
+        'user_apps': os.path.join(root, 'user_data', 'applications'),
+        'user_icons': os.path.join(root, 'user_data', 'icons'),
+        'sys_icons': os.path.join(root, 'sys_icons'),
+        'sys_pixmaps': os.path.join(root, 'sys_pixmaps'),
+    }
+    for key in (
+        'sys_apps',
+        'user_apps',
+        'user_icons',
+        'sys_icons',
+        'sys_pixmaps',
+    ):
+      os.makedirs(tree[key], exist_ok=True)
+
+    return tree
+
+  def _patch_remote_ssh(
+      self,
+      remote_tree: dict[str, str],
+      *,
+      shell_path: str = '/bin/sh',
+  ) -> tuple[mock.MagicMock, list[list[str]]]:
+    real_run = self._real_run
+    captured_ssh_cmds: list[list[str]] = []
+
+    def fake_run(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[Any]:
+      if cmd and cmd[0] == 'ssh':
+        captured_ssh_cmds.append(list(cmd))
+        remote_argv = shlex.split(cmd[-1])
+        self.assertEqual(remote_argv[:2], ['sh', '-c'])
+        script = remote_argv[2]
+        env = {
+            'PATH': os.environ['PATH'],
+            'HOME': remote_tree['root'],
+            'XDG_DATA_HOME': remote_tree['user_data'],
+        }
+        if script == wprs._REMOTE_DISCOVER_DESKTOP_SCRIPT:
+          local_cmd = [
+              shell_path,
+              '-c',
+              script,
+              '_',
+              remote_tree['sys_apps'],
+              remote_tree['user_apps'],
+          ]
+        elif script == wprs._REMOTE_FETCH_ICONS_SCRIPT:
+          icon_args = remote_argv[6:]
+          local_cmd = [
+              shell_path,
+              '-c',
+              script,
+              '_',
+              remote_tree['sys_icons'],
+              remote_tree['sys_pixmaps'],
+              *icon_args,
+          ]
+        else:
+          raise AssertionError(f'Unexpected remote shell command: {cmd!r}')
+
+        return real_run(
+            local_cmd,
+            env=env,
+            check=bool(kwargs.get('check', False)),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+      return subprocess.CompletedProcess(
+          args=cmd, returncode=0, stdout=b'', stderr=b''
+      )
+
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess, 'run', autospec=True, side_effect=fake_run
+        )
+    )
+    return mock_run, captured_ssh_cmds
+
+  def test_cli_parsing_both_orders_flags_and_mutual_exclusion(self) -> None:
+    p1 = self.parse_args(['export-apps', 'myhost', '--list'])
+    self.assertEqual(p1.subcommands, 'export-apps')
+    self.assertEqual(p1.destination, 'myhost')
+    self.assertTrue(p1.list)
+    self.assertIsNone(p1.apps)
+    self.assertFalse(p1.all)
+    self.assertFalse(p1.remove_all)
+    self.assertFalse(p1.include_hidden)
+    self.assertFalse(p1.no_icons)
+    self.assertIsNone(p1.wprs_path)
+
+    p2 = self.parse_args([
+        '--additional-ssh-command-args=-p 2222',
+        'myhost',
+        'export-apps',
+        '--apps',
+        'firefox,org.kde.konsole',
+        '--apps',
+        'gimp',
+        '--include-hidden',
+        '--no-icons',
+        '--wprs-path',
+        '/opt/bin/wprs',
+    ])
+    self.assertEqual(p2.subcommands, 'export-apps')
+    self.assertEqual(p2.destination, 'myhost')
+    self.assertEqual(p2.additional_ssh_command_args, ['-p', '2222'])
+    self.assertEqual(p2.apps, ['firefox,org.kde.konsole', 'gimp'])
+    self.assertEqual(
+        wprs._parse_apps_flag(p2.apps),
+        ['firefox', 'org.kde.konsole', 'gimp'],
+    )
+    self.assertTrue(p2.include_hidden)
+    self.assertTrue(p2.no_icons)
+    self.assertEqual(p2.wprs_path, '/opt/bin/wprs')
+
+    p3 = self.parse_args(['myhost', 'export-apps', '--all'])
+    self.assertEqual(p3.subcommands, 'export-apps')
+    self.assertEqual(p3.destination, 'myhost')
+    self.assertTrue(p3.all)
+
+    p4 = self.parse_args(['export-apps', 'myhost', '--remove-all'])
+    self.assertTrue(p4.remove_all)
+
+    bad_invocations = (
+        ['export-apps'],
+        ['export-apps', 'myhost', '--list', '--all'],
+        ['export-apps', 'myhost', '--list', '--apps', 'firefox'],
+        ['export-apps', 'myhost', '--list', '--remove-all'],
+        ['export-apps', 'myhost', '--apps', 'firefox', '--all'],
+        ['export-apps', 'myhost', '--apps', 'firefox', '--remove-all'],
+        ['export-apps', 'myhost', '--all', '--remove-all'],
+        ['export-apps', 'myhost', '--apps', ''],
+        ['export-apps', 'myhost', '--apps', ' , '],
+        ['export-apps', 'myhost', '--wprs-path', ''],
+        ['export-apps', 'myhost', '--wprs-path', '/bin/wprs\nExec=evil'],
+        ['export-apps', 'bad\nhost', '--list'],
+    )
+    for bad_argv in bad_invocations:
+      with self.subTest(argv=bad_argv):
+        with contextlib.redirect_stderr(io.StringIO()):
+          with self.assertRaises(SystemExit):
+            self.parse_args(bad_argv)
+
+  def test_parse_and_format_desktop_exec_quoting_escapes_and_field_codes(
+      self,
+  ) -> None:
+    self.assertEqual(
+        wprs.parse_desktop_exec('/usr/bin/firefox %u'),
+        ['/usr/bin/firefox'],
+    )
+    self.assertEqual(
+        wprs.parse_desktop_exec(
+            '"/opt/My App/bin/app" "--msg=hi \\"there\\" \\$HOME \\`id\\` \\\\bs"'
+            ' --file=%f --pct=100%% %%f %F %u %U %d %D %n %N %i %c %k %v %m'
+        ),
+        [
+            '/opt/My App/bin/app',
+            '--msg=hi "there" $HOME `id` \\bs',
+            '--file=',
+            '--pct=100%',
+            '%f',
+        ],
+    )
+    self.assertEqual(
+        wprs.parse_desktop_exec('app "%U" "" --flag="%f"'),
+        ['app', '', '--flag='],
+    )
+    self.assertEqual(wprs.parse_desktop_exec('%f %U %i %c %k'), [])
+
+    for bad_exec in ('"/unterminated', 'app trailing\\', 'app "bad\\'):
+      with self.subTest(bad_exec=bad_exec):
+        with self.assertRaises(ValueError):
+          wprs.parse_desktop_exec(bad_exec)
+
+    nasty_argv = [
+        '/opt/My Bin/wprs',
+        'dev-host',
+        'run',
+        '--',
+        '/opt/App Dir/launch',
+        '--arg=hi "there" $HOME `id` \\path',
+        "it's",
+        '100%',
+        '%u',
+        '%%f',
+        '',
+        '; rm -rf /',
+        '$(whoami)',
+    ]
+    formatted = wprs.format_desktop_exec(nasty_argv)
+    self.assertEqual(wprs.parse_desktop_exec(formatted), nasty_argv)
+
+    # Full desktop-file string escaping layer roundtrips back to exact argv.
+    desktop_escaped = wprs._escape_desktop_string(formatted)
+    desktop_unescaped = wprs._unescape_desktop_string(desktop_escaped)
+    self.assertEqual(wprs.parse_desktop_exec(desktop_unescaped), nasty_argv)
+
+    with self.assertRaises(ValueError):
+      wprs.format_desktop_exec([])
+
+    for bad_arg in ('foo\nbar', 'foo\rbar', 'foo\x00bar'):
+      with self.subTest(bad_arg=bad_arg):
+        with self.assertRaises(ValueError):
+          wprs.format_desktop_exec(['app', bad_arg])
+
+  def test_desktop_entry_parsing_precedence_actions_hidden_and_sanitization(
+      self,
+  ) -> None:
+    records = [
+        (
+            'system',
+            'firefox.desktop',
+            (
+                '\ufeff# Header comment\n'
+                '[Desktop Entry]\n'
+                'Type=Application\n'
+                'Name=Firefox\n'
+                'Name[fr]=Renard\n'
+                'GenericName=Web Browser\n'
+                'Comment=Browse the web\n'
+                'Exec=/usr/bin/firefox %u\n'
+                'Icon=firefox\n'
+                'Categories=Network;WebBrowser;\n'
+                'Keywords=web;browser;\n'
+                'StartupWMClass=firefox\n'
+                'Terminal=false\n'
+                '\n'
+                '[Desktop Action new-window]\n'
+                'Name=New Window\n'
+                'Exec=/usr/bin/firefox --new-window\n'
+                'Terminal=true\n'
+            ),
+        ),
+        (
+            'system',
+            'masked.desktop',
+            (
+                '[Desktop Entry]\n'
+                'Type=Application\n'
+                'Name=Masked App\n'
+                'Exec=/usr/bin/masked\n'
+            ),
+        ),
+        (
+            'user',
+            'masked.desktop',
+            '[Desktop Entry]\nHidden=true\n',
+        ),
+        (
+            'system',
+            'overridden.desktop',
+            (
+                '[Desktop Entry]\n'
+                'Type=Application\n'
+                'Name=System Name\n'
+                'Exec=/usr/bin/old\n'
+            ),
+        ),
+        (
+            'user',
+            'overridden.desktop',
+            (
+                '[Desktop Entry]\n'
+                'Type=Application\n'
+                'Name=alpha override\n'
+                'Exec=/usr/local/bin/new --flag %F\n'
+                'Terminal=true\n'
+            ),
+        ),
+        (
+            'system',
+            'nodisplay.desktop',
+            (
+                '[Desktop Entry]\n'
+                'Type=Application\n'
+                'Name=Background Helper\n'
+                'Exec=/usr/bin/helper\n'
+                'NoDisplay=true\n'
+            ),
+        ),
+        (
+            'system',
+            'kde4/kate.desktop',
+            (
+                '[Desktop Entry]\n'
+                'Type=Application\n'
+                'Name=Kate\n'
+                'Exec=/usr/bin/kate -b %U\n'
+            ),
+        ),
+        (
+            'system',
+            'link.desktop',
+            (
+                '[Desktop Entry]\n'
+                'Type=Link\n'
+                'Name=Docs\n'
+                'URL=https://example.com\n'
+            ),
+        ),
+        (
+            'system',
+            'empty-exec.desktop',
+            (
+                '[Desktop Entry]\n'
+                'Type=Application\n'
+                'Name=Empty Exec\n'
+                'Exec=%u %F\n'
+            ),
+        ),
+        (
+            'user',
+            'wprs-old-exported.desktop',
+            (
+                '[Desktop Entry]\n'
+                'Type=Application\n'
+                'Name=Already Exported\n'
+                'Exec=/usr/bin/wprs other run -- foo\n'
+                'X-Wprs-Exported=true\n'
+            ),
+        ),
+        (
+            'system',
+            'inject.desktop',
+            (
+                '[Desktop Entry]\n'
+                'Type=Application\n'
+                'Name=Safe\\nExec=pwned\\r\n'
+                'GenericName=Gen\\nBad=1\n'
+                'Comment=Hello\\r\\nWorld\n'
+                'Categories=Utility;\\nHidden=true\n'
+                'Keywords=key;\\r\\nEvil=1\n'
+                'StartupWMClass=wm\\nclass\n'
+                'Exec=/usr/bin/safe\n'
+                'Icon=safe\\nicon\n'
+            ),
+        ),
+    ]
+
+    visible = wprs.parse_discovered_desktop_records(records, include_hidden=False)
+    self.assertEqual(
+        [app.app_id for app in visible],
+        ['overridden', 'firefox', 'kde4-kate', 'inject'],
+    )
+    by_id = {app.app_id: app for app in visible}
+    self.assertEqual(by_id['firefox'].name, 'Firefox')
+    self.assertEqual(by_id['firefox'].exec_argv, ('/usr/bin/firefox',))
+    self.assertFalse(by_id['firefox'].terminal)
+    self.assertEqual(by_id['overridden'].name, 'alpha override')
+    self.assertEqual(
+        by_id['overridden'].exec_argv, ('/usr/local/bin/new', '--flag')
+    )
+    self.assertTrue(by_id['overridden'].terminal)
+    self.assertEqual(by_id['kde4-kate'].exec_argv, ('/usr/bin/kate', '-b'))
+
+    # Rendered .desktop must never allow newline/NUL key injection.
+    rendered = wprs.render_exported_desktop_entry(
+        by_id['inject'],
+        destination='devbox',
+        wprs_path='/usr/bin/wprs',
+        icon_path=None,
+    )
+    parsed_back = wprs._parse_desktop_entry_group(rendered)
+    self.assertIsNotNone(parsed_back)
+    assert parsed_back is not None
+    self.assertNotIn('Bad', parsed_back)
+    self.assertNotIn('Evil', parsed_back)
+    self.assertNotIn('Hidden', parsed_back)
+    self.assertEqual(
+        parsed_back['Exec'],
+        '/usr/bin/wprs devbox run -- /usr/bin/safe',
+    )
+    self.assertEqual(parsed_back['Name'], 'SafeExec=pwned (devbox)')
+
+    with_hidden = wprs.parse_discovered_desktop_records(
+        records, include_hidden=True
+    )
+    self.assertIn('nodisplay', {app.app_id for app in with_hidden})
+    self.assertNotIn('masked', {app.app_id for app in with_hidden})
+
+  def test_rendered_desktop_entry_passes_desktop_file_validate(self) -> None:
+    validator = shutil.which('desktop-file-validate')
+    if validator is None:
+      self.skipTest('desktop-file-validate is not installed on this host.')
+
+    app = wprs.RemoteDesktopApp(
+        app_id='org.example.editor',
+        name='Code Editor',
+        exec_argv=(
+            '/usr/bin/env',
+            'FOO=bar baz',
+            '/opt/My App/editor',
+            '--msg=hi "there" $HOME \\bs',
+            '100%',
+        ),
+        generic_name='Text Editor',
+        comment='Edit files remotely',
+        categories='Development;TextEditor;',
+        keywords='code;text;',
+        startup_wm_class='code-editor',
+        terminal=False,
+    )
+    icon_file = os.path.join(
+        self.data_home,
+        'icons',
+        'wprs',
+        'devbox',
+        'wprs-devbox-org.example.editor.svg',
+    )
+    rendered = wprs.render_exported_desktop_entry(
+        app,
+        destination='devbox',
+        wprs_path='/usr/bin/env',
+        icon_path=icon_file,
+    )
+    out_path = os.path.join(
+        self.data_home, 'applications', 'wprs-devbox-org.example.editor.desktop'
+    )
+    self._write_text(out_path, rendered)
+    proc = self._real_run(
+        [validator, out_path],
+        env=os.environ,
+        capture_output=True,
+        text=True,
+    )
+    self.assertEqual(
+        proc.returncode,
+        0,
+        msg=f'desktop-file-validate failed: {proc.stdout}\n{proc.stderr}',
+    )
+
+  def test_posix_shells_desktop_discovery_script(self) -> None:
+    remote_tree = self._make_remote_tree()
+    sys_apps = remote_tree['sys_apps']
+    user_apps = remote_tree['user_apps']
+
+    # Normal entry, space-containing nested path, sibling after subdir, no
+    # trailing newline, literal framing header inside Comment=, UTF-8 content,
+    # symlink to regular file, symlink dir loop, broken symlink, oversized file.
+    self._write_text(
+        os.path.join(sys_apps, 'a_first.desktop'),
+        '[Desktop Entry]\nType=Application\nName=First\nExec=/usr/bin/first\n'
+        'Comment=Contains WPRS_DESKTOP_ENTRY system 1 1 marker\n',
+    )
+    self._write_text(
+        os.path.join(sys_apps, 'sub dir', 'my app.desktop'),
+        '[Desktop Entry]\nType=Application\nName=Ümlaut App\n'
+        'Exec="/opt/My App/run" %U',  # intentionally no trailing newline
+    )
+    self._write_text(
+        os.path.join(sys_apps, 'z_after_sub.desktop'),
+        '[Desktop Entry]\nType=Application\nName=After Subdir\n'
+        'Exec=/usr/bin/after\n',
+    )
+    self._write_text(
+        os.path.join(sys_apps, 'not_a_desktop.txt'),
+        'ignored\n',
+    )
+    target_outside = os.path.join(remote_tree['root'], 'linked.desktop')
+    self._write_text(
+        target_outside,
+        '[Desktop Entry]\nType=Application\nName=Linked\nExec=/usr/bin/linked\n',
+    )
+    os.symlink(target_outside, os.path.join(sys_apps, 'linked.desktop'))
+    os.symlink(
+        os.path.join(remote_tree['root'], 'does_not_exist.desktop'),
+        os.path.join(sys_apps, 'broken.desktop'),
+    )
+    os.symlink(sys_apps, os.path.join(sys_apps, 'loop_dir'))
+    self._write_bytes(
+        os.path.join(sys_apps, 'oversized.desktop'),
+        b'[Desktop Entry]\nType=Application\nName=Huge\nExec=/bin/true\n#'
+        + (b'A' * (wprs._MAX_DESKTOP_FILE_BYTES + 128))
+        + b'\n',
+    )
+    self._write_text(
+        os.path.join(user_apps, 'a_first.desktop'),
+        '[Desktop Entry]\nType=Application\nName=First User Override\n'
+        'Exec=/usr/local/bin/first\n',
+    )
+
+    for shell_name, shell_path in self._available_shells():
+      with self.subTest(shell=shell_name):
+        proc = self._real_run(
+            [
+                shell_path,
+                '-c',
+                wprs._REMOTE_DISCOVER_DESKTOP_SCRIPT,
+                '_',
+                sys_apps,
+            ],
+            env={
+                'PATH': os.environ['PATH'],
+                'HOME': remote_tree['root'],
+                'XDG_DATA_HOME': remote_tree['user_data'],
+            },
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        records = wprs.parse_desktop_stream(proc.stdout)
+        apps = wprs.parse_discovered_desktop_records(records)
+        by_id = {app.app_id: app for app in apps}
+        self.assertEqual(
+            set(by_id),
+            {'a_first', 'sub dir-my app', 'z_after_sub', 'linked'},
+        )
+        self.assertEqual(by_id['a_first'].name, 'First User Override')
+        self.assertEqual(
+            by_id['a_first'].exec_argv, ('/usr/local/bin/first',)
+        )
+        self.assertEqual(by_id['sub dir-my app'].name, 'Ümlaut App')
+        self.assertEqual(
+            by_id['sub dir-my app'].exec_argv, ('/opt/My App/run',)
+        )
+        self.assertNotIn('oversized', by_id)
+
+    # Also verify unset/relative XDG_DATA_HOME falls back to $HOME/.local/share.
+    home_override_dir = os.path.join(
+        remote_tree['root'], '.local', 'share', 'applications'
+    )
+    self._write_text(
+        os.path.join(home_override_dir, 'home_only.desktop'),
+        '[Desktop Entry]\nType=Application\nName=Home Only\nExec=/bin/home\n',
+    )
+    for shell_name, shell_path in self._available_shells():
+      with self.subTest(shell=shell_name, xdg_data_home='relative'):
+        proc = self._real_run(
+            [
+                shell_path,
+                '-c',
+                wprs._REMOTE_DISCOVER_DESKTOP_SCRIPT,
+                '_',
+                sys_apps,
+            ],
+            env={
+                'PATH': os.environ['PATH'],
+                'HOME': remote_tree['root'],
+                'XDG_DATA_HOME': 'relative/not-abs',
+            },
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        apps = wprs.parse_discovered_desktop_records(
+            wprs.parse_desktop_stream(proc.stdout)
+        )
+        self.assertIn('home_only', {app.app_id for app in apps})
+
+  def test_posix_shells_icon_resolution_script(self) -> None:
+    remote_tree = self._make_remote_tree()
+    sys_icons = remote_tree['sys_icons']
+    sys_pixmaps = remote_tree['sys_pixmaps']
+    user_icons = remote_tree['user_icons']
+
+    # 1. Scalable SVG beats 48x48 PNG.
+    self._write_bytes(
+        os.path.join(sys_icons, 'hicolor', '48x48', 'apps', 'prio.png'),
+        b'SMALL_PNG',
+    )
+    self._write_bytes(
+        os.path.join(sys_icons, 'hicolor', 'scalable', 'apps', 'prio.svg'),
+        b'<svg>SCALABLE</svg>',
+    )
+    # 2. 256x256 PNG beats 48x48 PNG, and binary content with NUL/newlines/
+    # header text streams intact.
+    binary_png = b'\x89PNG\r\n\x1a\n\x00WPRS_ICON_ENTRY 0 png 1\nDATA'
+    self._write_bytes(
+        os.path.join(sys_icons, 'Adwaita', '48x48', 'apps', 'org.kde.konsole.png'),
+        b'SMALLER',
+    )
+    self._write_bytes(
+        os.path.join(sys_icons, 'breeze', '256x256', 'apps', 'org.kde.konsole.png'),
+        binary_png,
+    )
+    # 3. Pixmaps fallback (including xpm) and user icon override.
+    self._write_bytes(os.path.join(sys_pixmaps, 'legacy.xpm'), b'XPM_DATA')
+    self._write_bytes(
+        os.path.join(sys_icons, 'hicolor', 'scalable', 'apps', 'userwin.svg'),
+        b'<svg>SYS</svg>',
+    )
+    self._write_bytes(
+        os.path.join(user_icons, 'hicolor', 'scalable', 'apps', 'userwin.svg'),
+        b'<svg>USER</svg>',
+    )
+    # 4. Absolute path with space, symlink icon, disallowed ext, oversized icon.
+    abs_icon = os.path.join(remote_tree['root'], 'my app', 'app icon.png')
+    self._write_bytes(abs_icon, b'ABS_PNG')
+    symlink_target = os.path.join(remote_tree['root'], 'real_sym.svg')
+    self._write_bytes(symlink_target, b'<svg>SYM</svg>')
+    sym_dir = os.path.join(sys_icons, 'hicolor', 'scalable', 'apps')
+    os.makedirs(sym_dir, exist_ok=True)
+    os.symlink(symlink_target, os.path.join(sym_dir, 'symapp.svg'))
+
+    bad_ext_path = os.path.join(remote_tree['root'], 'secret.txt')
+    self._write_bytes(bad_ext_path, b'SECRET')
+
+    huge_abs = os.path.join(remote_tree['root'], 'huge.png')
+    self._write_bytes(huge_abs, b'X' * (wprs._MAX_ICON_FILE_BYTES + 1))
+
+    # Oversized scalable falls back to valid 48x48 PNG.
+    self._write_bytes(
+        os.path.join(sys_icons, 'hicolor', 'scalable', 'apps', 'fallback.svg'),
+        b'Y' * (wprs._MAX_ICON_FILE_BYTES + 1),
+    )
+    self._write_bytes(
+        os.path.join(sys_icons, 'hicolor', '48x48', 'apps', 'fallback.png'),
+        b'FALLBACK_PNG',
+    )
+
+    icon_queries = [
+        'prio',
+        'org.kde.konsole',
+        'legacy',
+        'userwin',
+        abs_icon,
+        'symapp',
+        'fallback',
+        'missing_icon',
+        bad_ext_path,
+        huge_abs,
+        '../traversal',
+    ]
+
+    for shell_name, shell_path in self._available_shells():
+      with self.subTest(shell=shell_name):
+        proc = self._real_run(
+            [
+                shell_path,
+                '-c',
+                wprs._REMOTE_FETCH_ICONS_SCRIPT,
+                '_',
+                sys_icons,
+                sys_pixmaps,
+                *icon_queries,
+            ],
+            env={
+                'PATH': os.environ['PATH'],
+                'HOME': remote_tree['root'],
+                'XDG_DATA_HOME': remote_tree['user_data'],
+            },
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        parsed = wprs.parse_icon_stream(proc.stdout, len(icon_queries))
+        self.assertEqual(
+            parsed,
+            {
+                0: ('svg', b'<svg>SCALABLE</svg>'),
+                1: ('png', binary_png),
+                2: ('xpm', b'XPM_DATA'),
+                3: ('svg', b'<svg>USER</svg>'),
+                4: ('png', b'ABS_PNG'),
+                5: ('svg', b'<svg>SYM</svg>'),
+                6: ('png', b'FALLBACK_PNG'),
+            },
+        )
+
+  def test_end_to_end_export_reexport_unselect_remove_all_and_isolation(
+      self,
+  ) -> None:
+    remote_tree = self._make_remote_tree()
+    sys_apps = remote_tree['sys_apps']
+    sys_icons = remote_tree['sys_icons']
+
+    self._write_text(
+        os.path.join(sys_apps, 'firefox.desktop'),
+        '[Desktop Entry]\nType=Application\nName=Firefox\n'
+        'Comment=Web Browser\nExec=/usr/bin/firefox %u\nIcon=firefox\n'
+        'Categories=Network;\nTerminal=false\n',
+    )
+    self._write_text(
+        os.path.join(sys_apps, 'org.kde.konsole.desktop'),
+        '[Desktop Entry]\nType=Application\nName=Konsole\n'
+        'Exec=/usr/bin/konsole --workdir %f\nIcon=konsole\nTerminal=true\n',
+    )
+    self._write_text(
+        os.path.join(sys_apps, 'removed-later.desktop'),
+        '[Desktop Entry]\nType=Application\nName=Ephemeral\n'
+        'Exec=/usr/bin/ephemeral\nIcon=ephemeral\n',
+    )
+    self._write_bytes(
+        os.path.join(sys_icons, 'hicolor', '48x48', 'apps', 'firefox.png'),
+        b'FIREFOX_PNG',
+    )
+    self._write_bytes(
+        os.path.join(sys_icons, 'hicolor', 'scalable', 'apps', 'konsole.svg'),
+        b'<svg>KONSOLE</svg>',
+    )
+    self._write_bytes(
+        os.path.join(sys_icons, 'hicolor', '48x48', 'apps', 'ephemeral.png'),
+        b'EPHEMERAL_PNG',
+    )
+
+    # Pre-create an unrelated user .desktop file and a launcher for another host.
+    apps_dir = os.path.join(self.data_home, 'applications')
+    unrelated_path = os.path.join(apps_dir, 'my-custom.desktop')
+    self._write_text(
+        unrelated_path,
+        '[Desktop Entry]\nType=Application\nName=Custom\nExec=/bin/true\n',
+    )
+    other_host_path = os.path.join(apps_dir, 'wprs-otherhost-firefox.desktop')
+    self._write_text(
+        other_host_path,
+        '[Desktop Entry]\nType=Application\nName=Firefox (otherhost)\n'
+        'Exec=/usr/bin/wprs otherhost run -- /usr/bin/firefox\n'
+        'X-Wprs-Exported=true\nX-Wprs-Destination=otherhost\n'
+        'X-Wprs-App-Id=firefox\n',
+    )
+
+    _, ssh_cmds = self._patch_remote_ssh(remote_tree)
+    self.enter_context(
+        mock.patch.object(
+            shutil,
+            'which',
+            autospec=True,
+            side_effect=lambda name: (
+                '/usr/bin/update-desktop-database'
+                if name == 'update-desktop-database'
+                else ('/usr/local/bin/wprs' if name == 'wprs' else None)
+            ),
+        )
+    )
+
+    # 1. --list discovers via 1 SSH call and modifies zero files.
+    out_list = io.StringIO()
+    with contextlib.redirect_stdout(out_list):
+      rc = wprs.main(['devbox', 'export-apps', '--list'])
+
+    self.assertEqual(rc, 0)
+    self.assertEqual(len(ssh_cmds), 1)
+    self.assertEqual(
+        out_list.getvalue().splitlines(),
+        [
+            '[ ] Ephemeral (removed-later)',
+            '[ ] Firefox (firefox)',
+            '[ ] Konsole (org.kde.konsole)',
+        ],
+    )
+    self.assertEqual(
+        sorted(os.listdir(apps_dir)),
+        ['my-custom.desktop', 'wprs-otherhost-firefox.desktop'],
+    )
+
+    # 2. --apps with unknown app ID errors loudly and modifies zero files.
+    ssh_cmds.clear()
+    err_unknown = io.StringIO()
+    with contextlib.redirect_stderr(err_unknown):
+      rc_bad = wprs.main(
+          ['export-apps', 'devbox', '--apps', 'firefox,does-not-exist']
+      )
+
+    self.assertEqual(rc_bad, 1)
+    self.assertIn('does-not-exist', err_unknown.getvalue())
+    self.assertEqual(
+        sorted(os.listdir(apps_dir)),
+        ['my-custom.desktop', 'wprs-otherhost-firefox.desktop'],
+    )
+
+    # 3. --all exports all 3 apps with icons in 2 SSH calls (discover + icons).
+    ssh_cmds.clear()
+    out_all = io.StringIO()
+    with contextlib.redirect_stdout(out_all):
+      rc_all = wprs.main(['export-apps', 'devbox', '--all'])
+
+    self.assertEqual(rc_all, 0)
+    self.assertEqual(len(ssh_cmds), 2)
+
+    ff_desktop = os.path.join(apps_dir, 'wprs-devbox-firefox.desktop')
+    konsole_desktop = os.path.join(
+        apps_dir, 'wprs-devbox-org.kde.konsole.desktop'
+    )
+    eph_desktop = os.path.join(apps_dir, 'wprs-devbox-removed-later.desktop')
+    icons_dir = os.path.join(self.data_home, 'icons', 'wprs', 'devbox')
+    ff_png = os.path.join(icons_dir, 'wprs-devbox-firefox.png')
+    konsole_svg = os.path.join(icons_dir, 'wprs-devbox-org.kde.konsole.svg')
+    eph_png = os.path.join(icons_dir, 'wprs-devbox-removed-later.png')
+
+    for path in (
+        ff_desktop,
+        konsole_desktop,
+        eph_desktop,
+        ff_png,
+        konsole_svg,
+        eph_png,
+    ):
+      self.assertTrue(os.path.isfile(path), msg=f'Missing {path}')
+      self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o644)
+
+    ff_parsed = wprs._parse_desktop_entry_group(self._read_text(ff_desktop))
+    assert ff_parsed is not None
+    self.assertEqual(ff_parsed['Name'], 'Firefox (devbox)')
+    self.assertEqual(
+        ff_parsed['Exec'],
+        '/usr/local/bin/wprs devbox run -- /usr/bin/firefox',
+    )
+    self.assertEqual(ff_parsed['Icon'], ff_png)
+    self.assertEqual(ff_parsed['X-Wprs-Exported'], 'true')
+    self.assertEqual(ff_parsed['X-Wprs-Destination'], 'devbox')
+    self.assertEqual(ff_parsed['X-Wprs-App-Id'], 'firefox')
+    self.assertEqual(ff_parsed['X-Wprs-Icon-File'], ff_png)
+    self.assertEqual(ff_parsed['StartupNotify'], 'false')
+    self.assertEqual(ff_parsed['Terminal'], 'false')
+
+    # 4. --list now marks all 3 exported apps as [x].
+    out_list2 = io.StringIO()
+    with contextlib.redirect_stdout(out_list2):
+      self.assertEqual(wprs.main(['export-apps', 'devbox', '--list']), 0)
+
+    self.assertEqual(
+        out_list2.getvalue().splitlines(),
+        [
+            '[x] Ephemeral (removed-later)',
+            '[x] Firefox (firefox)',
+            '[x] Konsole (org.kde.konsole)',
+        ],
+    )
+
+    # 5. Uninstall `removed-later` on remote, upgrade firefox icon from PNG to
+    # SVG, and re-export only `firefox`: konsole + uninstalled removed-later
+    # launchers AND their icons AND stale firefox.png must all be cleaned up.
+    os.unlink(os.path.join(sys_apps, 'removed-later.desktop'))
+    self._write_bytes(
+        os.path.join(sys_icons, 'hicolor', 'scalable', 'apps', 'firefox.svg'),
+        b'<svg>FIREFOX_NEW</svg>',
+    )
+    out_sub = io.StringIO()
+    with contextlib.redirect_stdout(out_sub):
+      self.assertEqual(
+          wprs.main(['devbox', 'export-apps', '--apps', 'firefox']),
+          0,
+      )
+
+    ff_svg = os.path.join(icons_dir, 'wprs-devbox-firefox.svg')
+    self.assertTrue(os.path.isfile(ff_desktop))
+    self.assertTrue(os.path.isfile(ff_svg))
+    self.assertFalse(os.path.exists(ff_png))
+    self.assertFalse(os.path.exists(konsole_desktop))
+    self.assertFalse(os.path.exists(konsole_svg))
+    self.assertFalse(os.path.exists(eph_desktop))
+    self.assertFalse(os.path.exists(eph_png))
+
+    # 6. Re-export with --no-icons uses only 1 SSH call and removes old icon.
+    ssh_cmds.clear()
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(
+          wprs.main(
+              ['devbox', 'export-apps', '--apps', 'firefox', '--no-icons']
+          ),
+          0,
+      )
+
+    self.assertEqual(len(ssh_cmds), 1)
+    self.assertFalse(os.path.exists(ff_svg))
+    ff_no_icon = wprs._parse_desktop_entry_group(self._read_text(ff_desktop))
+    assert ff_no_icon is not None
+    self.assertNotIn('Icon', ff_no_icon)
+    self.assertNotIn('X-Wprs-Icon-File', ff_no_icon)
+
+    # 7. --remove-all deletes remaining devbox launcher with ZERO SSH calls and
+    # leaves unrelated and otherhost launchers intact.
+    ssh_cmds.clear()
+    out_rm = io.StringIO()
+    with contextlib.redirect_stdout(out_rm):
+      self.assertEqual(wprs.main(['devbox', 'export-apps', '--remove-all']), 0)
+
+    self.assertEqual(ssh_cmds, [])
+    self.assertFalse(os.path.exists(ff_desktop))
+    self.assertFalse(os.path.exists(icons_dir))
+    self.assertTrue(os.path.isfile(unrelated_path))
+    self.assertTrue(os.path.isfile(other_host_path))
+
+  def test_slug_collisions_and_icon_path_safety(self) -> None:
+    remote_tree = self._make_remote_tree()
+    sys_apps = remote_tree['sys_apps']
+    sys_icons = remote_tree['sys_icons']
+    # Two distinct app IDs that sanitize to the same slug `foo_bar`.
+    self._write_text(
+        os.path.join(sys_apps, 'foo+bar.desktop'),
+        '[Desktop Entry]\nType=Application\nName=Foo Plus\n'
+        'Exec=/usr/bin/foo-plus\nIcon=foo\n',
+    )
+    self._write_text(
+        os.path.join(sys_apps, 'foo_bar.desktop'),
+        '[Desktop Entry]\nType=Application\nName=Foo Under\n'
+        'Exec=/usr/bin/foo-under\nIcon=foo\n',
+    )
+    self._write_bytes(
+        os.path.join(sys_icons, 'hicolor', 'scalable', 'apps', 'foo.svg'),
+        b'<svg>FOO</svg>',
+    )
+    self._patch_remote_ssh(remote_tree)
+
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(
+          wprs.main([
+              'alice@dev',
+              'export-apps',
+              '--all',
+              '--wprs-path',
+              '/usr/bin/wprs',
+          ]),
+          0,
+      )
+
+    # Second host sanitizing to the same host_slug (`alice_dev`) must not
+    # clobber `alice@dev`'s launchers or icons.
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(
+          wprs.main([
+              'alice_dev',
+              'export-apps',
+              '--all',
+              '--wprs-path',
+              '/usr/bin/wprs',
+          ]),
+          0,
+      )
+
+    launchers_at = wprs.scan_exported_launchers('alice@dev')
+    launchers_under = wprs.scan_exported_launchers('alice_dev')
+    self.assertEqual(
+        {rec.app_id for rec in launchers_at}, {'foo+bar', 'foo_bar'}
+    )
+    self.assertEqual(
+        {rec.app_id for rec in launchers_under}, {'foo+bar', 'foo_bar'}
+    )
+    self.assertTrue(
+        {rec.desktop_path for rec in launchers_at}.isdisjoint(
+            {rec.desktop_path for rec in launchers_under}
+        )
+    )
+    self.assertTrue(
+        {rec.icon_path for rec in launchers_at}.isdisjoint(
+            {rec.icon_path for rec in launchers_under}
+        )
+    )
+
+    # Removing `alice_dev` leaves `alice@dev` launchers and icons intact.
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(
+          wprs.main(['alice_dev', 'export-apps', '--remove-all']), 0
+      )
+
+    self.assertEqual(wprs.scan_exported_launchers('alice_dev'), [])
+    for rec in launchers_at:
+      self.assertTrue(os.path.isfile(rec.desktop_path))
+      assert rec.icon_path is not None
+      self.assertTrue(os.path.isfile(rec.icon_path))
+
+    # Tampered X-Wprs-Icon-File outside $XDG_DATA_HOME/icons/wprs is never
+    # unlinked on --remove-all.
+    outside_file = os.path.join(self.runtime_dir, 'keep-me.png')
+    self._write_bytes(outside_file, b'KEEP')
+    tampered_desktop = os.path.join(
+        self.data_home, 'applications', 'wprs-tamper-app.desktop'
+    )
+    self._write_text(
+        tampered_desktop,
+        '[Desktop Entry]\nType=Application\nName=Tamper (tamper)\n'
+        'Exec=/usr/bin/wprs tamper run -- /bin/true\n'
+        'X-Wprs-Exported=true\nX-Wprs-Destination=tamper\n'
+        f'X-Wprs-App-Id=app\nX-Wprs-Icon-File={outside_file}\n',
+    )
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(wprs.main(['tamper', 'export-apps', '--remove-all']), 0)
+
+    self.assertFalse(os.path.exists(tampered_desktop))
+    self.assertTrue(os.path.isfile(outside_file))
+
+  def test_local_destination_discovers_and_copies_without_ssh(self) -> None:
+    local_sys_apps = self.enter_context(tempfile.TemporaryDirectory())
+    local_sys_icons = self.enter_context(tempfile.TemporaryDirectory())
+    local_sys_pixmaps = self.enter_context(tempfile.TemporaryDirectory())
+    self.enter_context(
+        mock.patch.object(wprs, '_SYSTEM_APPLICATIONS_DIR', local_sys_apps)
+    )
+    self.enter_context(
+        mock.patch.object(wprs, '_SYSTEM_ICONS_ROOT', local_sys_icons)
+    )
+    self.enter_context(
+        mock.patch.object(wprs, '_SYSTEM_PIXMAPS_DIR', local_sys_pixmaps)
+    )
+    self._write_text(
+        os.path.join(local_sys_apps, 'localapp.desktop'),
+        '[Desktop Entry]\nType=Application\nName=Local App\n'
+        'Exec=/usr/bin/localapp %U\nIcon=localicon\n',
+    )
+    self._write_bytes(
+        os.path.join(
+            local_sys_icons, 'hicolor', 'scalable', 'apps', 'localicon.svg'
+        ),
+        b'<svg>LOCAL</svg>',
+    )
+    # Existing exported launcher in local XDG_DATA_HOME/applications must be
+    # skipped during local discovery.
+    self._write_text(
+        os.path.join(
+            self.data_home, 'applications', 'wprs-localhost-localapp.desktop'
+        ),
+        '[Desktop Entry]\nType=Application\nName=Local App (localhost)\n'
+        'Exec=/usr/bin/wprs localhost run -- /usr/bin/localapp\n'
+        'X-Wprs-Exported=true\nX-Wprs-Destination=localhost\n'
+        'X-Wprs-App-Id=localapp\n',
+    )
+
+    self.enter_context(
+        mock.patch.object(
+            shutil,
+            'which',
+            autospec=True,
+            side_effect=lambda name: (
+                '/usr/bin/wprs' if name == 'wprs' else None
+            ),
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+      rc = wprs.main(['localhost', 'export-apps', '--all'])
+
+    self.assertEqual(rc, 0)
+    self.assertEqual(mock_run.mock_calls, [])
+    launchers = wprs.scan_exported_launchers('localhost')
+    self.assertEqual([rec.app_id for rec in launchers], ['localapp'])
+    assert launchers[0].icon_path is not None
+    self.assertTrue(os.path.isfile(launchers[0].icon_path))
+
+  def test_text_interactive_selector_toggles_ranges_filter_and_cancel(
+      self,
+  ) -> None:
+    apps = [
+        wprs.RemoteDesktopApp(
+            app_id='calc', name='Calculator', exec_argv=('/usr/bin/calc',)
+        ),
+        wprs.RemoteDesktopApp(
+            app_id='firefox',
+            name='Firefox',
+            exec_argv=('/usr/bin/firefox',),
+            comment='Web Browser',
+        ),
+        wprs.RemoteDesktopApp(
+            app_id='gimp', name='GIMP', exec_argv=('/usr/bin/gimp',)
+        ),
+        wprs.RemoteDesktopApp(
+            app_id='konsole', name='Konsole', exec_argv=('/usr/bin/konsole',)
+        ),
+    ]
+
+    # Toggle individual + range + invalid input recovery + blank Enter confirm.
+    out1 = io.StringIO()
+    selected1 = wprs.prompt_interactive_app_selection(
+        apps,
+        initial_selected={'firefox'},
+        stdin=io.StringIO('99\n1,3-4\n2\n\n'),
+        stdout=out1,
+    )
+    self.assertEqual(selected1, {'calc', 'gimp', 'konsole'})
+    self.assertIn('[x] Firefox (firefox)', out1.getvalue())
+    self.assertIn("Invalid selection: '99'.", out1.getvalue())
+
+    # Filter with `s <query>`, `all` adds only visible, `none` removes only
+    # visible while preserving hidden selections, and `done` confirms.
+    out2 = io.StringIO()
+    selected2 = wprs.prompt_interactive_app_selection(
+        apps,
+        initial_selected={'calc'},
+        stdin=io.StringIO('s browser\nall\ndone\n'),
+        stdout=out2,
+    )
+    self.assertEqual(selected2, {'calc', 'firefox'})
+
+    selected3 = wprs.prompt_interactive_app_selection(
+        apps,
+        initial_selected={'calc', 'firefox'},
+        stdin=io.StringIO('s browser\nnone\ns\ndone\n'),
+        stdout=io.StringIO(),
+    )
+    self.assertEqual(selected3, {'calc'})
+
+    # Explicit cancel (`q`, `cancel`) and EOF return None.
+    for cancel_input in ('q\n', 'cancel\n', ''):
+      with self.subTest(cancel_input=cancel_input):
+        result = wprs.prompt_interactive_app_selection(
+            apps,
+            initial_selected={'firefox'},
+            stdin=io.StringIO(cancel_input),
+            stdout=io.StringIO(),
+        )
+        self.assertIsNone(result)
+
+  def test_curses_selector_keybindings_and_fallback(self) -> None:
+    apps = [
+        wprs.RemoteDesktopApp(
+            app_id='calc', name='Calculator', exec_argv=('/usr/bin/calc',)
+        ),
+        wprs.RemoteDesktopApp(
+            app_id='firefox',
+            name='Firefox',
+            exec_argv=('/usr/bin/firefox',),
+            comment='Web Browser',
+        ),
+        wprs.RemoteDesktopApp(
+            app_id='konsole', name='Konsole', exec_argv=('/usr/bin/konsole',)
+        ),
+    ]
+
+    class _FakeScreen:
+
+      def __init__(self, keys: Sequence[int]) -> None:
+        self._keys = list(keys)
+
+      def keypad(self, _flag: bool) -> None:
+        pass
+
+      def getmaxyx(self) -> tuple[int, int]:
+        return (24, 80)
+
+      def erase(self) -> None:
+        pass
+
+      def addstr(
+          self, _y: int, _x: int, _text: str, _attr: int = 0
+      ) -> None:
+        pass
+
+      def refresh(self) -> None:
+        pass
+
+      def getch(self) -> int:
+        return self._keys.pop(0)
+
+    self.enter_context(
+        mock.patch.object(
+            wprs.curses, 'curs_set', autospec=True, return_value=0
+        )
+    )
+
+    # Move down with `j`, toggle Firefox off, search `/kon`, select all visible
+    # with `a`, confirm with Enter -> {'konsole'}.
+    keys_apply = [
+        ord('j'),
+        ord(' '),
+        ord('/'),
+        ord('k'),
+        ord('o'),
+        ord('x'),
+        127,
+        ord('n'),
+        10,
+        ord('a'),
+        10,
+    ]
+    chosen = wprs._run_curses_app_selector(
+        _FakeScreen(keys_apply), apps, {'firefox'}, 'devbox'
+    )
+    self.assertEqual(chosen, {'konsole'})
+
+    # Pressing `q` cancels and returns None.
+    cancelled = wprs._run_curses_app_selector(
+        _FakeScreen([ord('q')]), apps, {'firefox'}, 'devbox'
+    )
+    self.assertIsNone(cancelled)
+
+  def test_stream_parsers_reject_malformed_input_and_wprs_path_fallback(
+      self,
+  ) -> None:
+    for bad_desktop in (
+        b'WPRS_DESKTOP_ENTRY system 3 4',  # missing trailing newline
+        b'BOGUS HEADER\n',
+        b'WPRS_DESKTOP_ENTRY badscope 3 4\nabc\n1234\n',
+        b'WPRS_DESKTOP_ENTRY system x 4\nabc\n1234\n',
+        b'WPRS_DESKTOP_ENTRY system 3 0\nabc\n\n',
+        b'WPRS_DESKTOP_ENTRY system 3 10\nabc\nshort\n',
+        b'WPRS_DESKTOP_ENTRY system 3 4\nabcX1234\n',
+    ):
+      with self.subTest(bad_desktop=bad_desktop):
+        with self.assertRaises(ValueError):
+          wprs.parse_desktop_stream(bad_desktop)
+
+    for bad_icon in (
+        b'WPRS_ICON_ENTRY 0 png 3',  # missing newline
+        b'WRONG 0 png 3\nabc\n',
+        b'WPRS_ICON_ENTRY 5 png 3\nabc\n',  # out-of-range idx
+        b'WPRS_ICON_ENTRY 0 exe 3\nabc\n',  # disallowed ext
+        b'WPRS_ICON_ENTRY 0 png 0\n\n',
+        b'WPRS_ICON_ENTRY 0 png 10\nabc\n',  # truncated
+    ):
+      with self.subTest(bad_icon=bad_icon):
+        with self.assertRaises(ValueError):
+          wprs.parse_icon_stream(bad_icon, 2)
+
+    # _resolve_export_wprs_path prefers explicit, then PATH, then sys.argv[0].
+    self.assertEqual(
+        wprs._resolve_export_wprs_path('/custom/wprs'), '/custom/wprs'
+    )
+    self.enter_context(
+        mock.patch.object(shutil, 'which', autospec=True, return_value=None)
+    )
+    self.enter_context(mock.patch.object(sys, 'argv', ['./wprs']))
+    self.assertEqual(
+        wprs._resolve_export_wprs_path(None), os.path.abspath('./wprs')
+    )
+
+    # SSH failure during discovery exits 1 with stderr detail.
+    self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            side_effect=subprocess.CalledProcessError(
+                255, ['ssh'], stderr=b'Connection refused\n'
+            ),
+        )
+    )
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+      rc = wprs.main(['badhost', 'export-apps', '--list'])
+
+    self.assertEqual(rc, 1)
+    self.assertIn('Connection refused', err.getvalue())
+
+  def test_interactive_export_apps_preselects_cancels_and_applies_delta(
+      self,
+  ) -> None:
+    remote_tree = self._make_remote_tree()
+    sys_apps = remote_tree['sys_apps']
+    self._write_text(
+        os.path.join(sys_apps, 'alpha.desktop'),
+        '[Desktop Entry]\nType=Application\nName=Alpha\nExec=/usr/bin/alpha\n',
+    )
+    self._write_text(
+        os.path.join(sys_apps, 'beta.desktop'),
+        '[Desktop Entry]\nType=Application\nName=Beta\nExec=/usr/bin/beta\n',
+    )
+    self._patch_remote_ssh(remote_tree)
+    self.enter_context(
+        mock.patch.object(
+            shutil,
+            'which',
+            autospec=True,
+            side_effect=lambda name: (
+                '/usr/bin/wprs' if name == 'wprs' else None
+            ),
+        )
+    )
+
+    # Seed `alpha` as already exported.
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(
+          wprs.main(['devbox', 'export-apps', '--apps', 'alpha']), 0
+      )
+
+    # Interactive cancel leaves `alpha` untouched.
+    self.enter_context(mock.patch.object(sys, 'stdin', io.StringIO('q\n')))
+    out_cancel = io.StringIO()
+    with contextlib.redirect_stdout(out_cancel):
+      self.assertEqual(wprs.main(['devbox', 'export-apps']), 0)
+
+    self.assertIn('[x] Alpha (alpha)', out_cancel.getvalue())
+    self.assertIn('Cancelled', out_cancel.getvalue())
+    self.assertEqual(
+        [rec.app_id for rec in wprs.scan_exported_launchers('devbox')],
+        ['alpha'],
+    )
+
+    # Interactive toggle `1,2` unselects `alpha` and selects `beta`, then `done`.
+    self.enter_context(
+        mock.patch.object(sys, 'stdin', io.StringIO('1,2\ndone\n'))
+    )
+    out_apply = io.StringIO()
+    with contextlib.redirect_stdout(out_apply):
+      self.assertEqual(wprs.main(['devbox', 'export-apps']), 0)
+
+    self.assertEqual(
+        [rec.app_id for rec in wprs.scan_exported_launchers('devbox')],
+        ['beta'],
+    )
+
+
 if __name__ == '__main__':
   unittest.main()

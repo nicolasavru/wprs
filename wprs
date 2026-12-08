@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 import argparse
 import collections
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set
+import curses
 import dataclasses
 import datetime
 import getpass
@@ -21,7 +22,7 @@ import sys
 import tempfile
 import time
 from types import TracebackType
-from typing import Any, TypeVar, overload
+from typing import Any, TextIO, TypeVar, overload
 
 
 original_excepthook = sys.excepthook
@@ -3425,9 +3426,1707 @@ def run_ctl(args: argparse.Namespace) -> int:
     return 1
 
 
-_DEST_SUBCOMMANDS = frozenset(
-    ('attach', 'detach', 'run', 'restart-wprsd', 'logs', 'info', 'ctl')
+_DOT_RUN_RE = re.compile(r'\.{2,}')
+_MAX_EXPORT_SLUG_LEN = 64
+
+
+def xdg_data_home() -> str:
+  xdg_data = os.getenv('XDG_DATA_HOME')
+  if xdg_data and os.path.isabs(xdg_data):
+    return xdg_data
+  else:
+    return os.path.join(os.path.expanduser('~'), '.local', 'share')
+
+
+def _sanitize_export_slug(value: str, fallback: str) -> str:
+  cleaned = _DOT_RUN_RE.sub('_', _SAFE_SLUG_RE.sub('_', value))
+  cleaned = cleaned.strip('._-')[:_MAX_EXPORT_SLUG_LEN].rstrip('._-')
+  if not cleaned or cleaned in ('.', '..'):
+    return fallback
+  else:
+    return cleaned
+
+
+def _short_export_hash(value: str) -> str:
+  return hashlib.sha256(value.encode()).hexdigest()[:8]
+
+
+def _is_under_wprs_icons_dir(icon_path: str) -> bool:
+  if not icon_path or not os.path.isabs(icon_path):
+    return False
+
+  icons_root = os.path.realpath(os.path.join(xdg_data_home(), 'icons', 'wprs'))
+  parent_real = os.path.realpath(os.path.dirname(icon_path))
+  try:
+    return os.path.commonpath([icons_root, parent_real]) == icons_root
+  except ValueError:
+    return False
+
+
+def _write_file_atomic(path: str, data: bytes, mode: int = 0o644) -> None:
+  parent_dir = os.path.dirname(path)
+  os.makedirs(parent_dir, exist_ok=True)
+  fd, tmp_path = tempfile.mkstemp(
+      prefix='.wprs-tmp-', suffix='.tmp', dir=parent_dir
+  )
+  try:
+    with os.fdopen(fd, 'wb') as f:
+      f.write(data)
+
+    os.chmod(tmp_path, mode)
+    os.replace(tmp_path, path)
+  except OSError:
+    unlink_if_exists(tmp_path)
+    raise
+
+
+def _refresh_desktop_database(applications_dir: str) -> None:
+  updater = shutil.which('update-desktop-database')
+  if updater is None:
+    return
+
+  try:
+    subprocess.run(
+        [updater, applications_dir],
+        env=os.environ,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+    )
+  except (OSError, subprocess.SubprocessError):
+    pass
+
+
+def _sanitize_desktop_value(value: str) -> str:
+  return value.replace('\r', '').replace('\n', '').replace('\0', '')
+
+
+def _unescape_desktop_string(value: str) -> str:
+  if '\\' not in value:
+    return value
+
+  out: list[str] = []
+  idx = 0
+  length = len(value)
+  while idx < length:
+    ch = value[idx]
+    if ch == '\\' and idx + 1 < length:
+      nxt = value[idx + 1]
+      if nxt == 's':
+        out.append(' ')
+      elif nxt == 'n':
+        out.append('\n')
+      elif nxt == 't':
+        out.append('\t')
+      elif nxt == 'r':
+        out.append('\r')
+      elif nxt == '\\':
+        out.append('\\')
+      else:
+        # Preserve unknown escape pairs (e.g. non-compliant `\"` in Exec=) for
+        # downstream Exec parsing.
+        out.append('\\')
+        out.append(nxt)
+
+      idx += 2
+    else:
+      out.append(ch)
+      idx += 1
+
+  return ''.join(out)
+
+
+def _escape_desktop_string(value: str) -> str:
+  sanitized = _sanitize_desktop_value(value)
+  escaped = sanitized.replace('\\', '\\\\')
+  if escaped.startswith(' '):
+    escaped = '\\s' + escaped[1:]
+
+  return escaped
+
+
+_DESKTOP_EXEC_FIELD_CODES = frozenset('fFuUdDnNickvm')
+_DESKTOP_EXEC_DOUBLE_QUOTE_ESCAPES = frozenset('"`$\\')
+_DESKTOP_EXEC_RESERVED_CHARS = frozenset(' \t\n"\'\\><~|&;$*?()#`')
+
+
+def parse_desktop_exec(exec_line: str) -> list[str]:
+  """Tokenizes a freedesktop.org Desktop Entry `Exec=` string value.
+
+  Handles XDG double-quoting and escapes (`\\"`, `\\\\`, `\\$`, `` \\` ``),
+  unescapes `%%` to `%`, and strips XDG field codes (`%f`, `%F`, `%u`, `%U`,
+  `%d`, `%D`, `%n`, `%N`, `%i`, `%c`, `%k`, `%v`, `%m`), dropping tokens that
+  consist solely of stripped field codes.
+
+  Args:
+    exec_line: The `Exec=` value string to parse.
+
+  Returns:
+    The parsed argument list.
+
+  Raises:
+    ValueError: If `exec_line` has an unterminated quote or trailing backslash.
+  """
+  argv: list[str] = []
+  buf: list[str] = []
+  in_token = False
+  in_quotes = False
+  had_literal = False
+  had_field_code = False
+  had_quote = False
+
+  idx = 0
+  length = len(exec_line)
+  while idx < length:
+    ch = exec_line[idx]
+    if in_quotes:
+      if ch == '"':
+        in_quotes = False
+        idx += 1
+        continue
+
+      if ch == '\\':
+        if idx + 1 >= length:
+          raise ValueError('Unterminated escape in Exec value.')
+
+        nxt = exec_line[idx + 1]
+        if nxt in _DESKTOP_EXEC_DOUBLE_QUOTE_ESCAPES:
+          buf.append(nxt)
+        else:
+          buf.append('\\')
+          buf.append(nxt)
+
+        had_literal = True
+        idx += 2
+        continue
+
+      if ch == '%' and idx + 1 < length:
+        nxt = exec_line[idx + 1]
+        if nxt == '%':
+          buf.append('%')
+          had_literal = True
+          idx += 2
+          continue
+        elif nxt in _DESKTOP_EXEC_FIELD_CODES:
+          had_field_code = True
+          idx += 2
+          continue
+
+      buf.append(ch)
+      had_literal = True
+      idx += 1
+      continue
+
+    if ch in (' ', '\t', '\r', '\n'):
+      if in_token:
+        if had_literal or (had_quote and not had_field_code):
+          argv.append(''.join(buf))
+
+        buf = []
+        in_token = False
+        had_literal = False
+        had_field_code = False
+        had_quote = False
+
+      idx += 1
+      continue
+
+    in_token = True
+    if ch == '"':
+      in_quotes = True
+      had_quote = True
+      idx += 1
+      continue
+
+    if ch == '\\':
+      if idx + 1 >= length:
+        raise ValueError('Trailing backslash in Exec value.')
+
+      buf.append(exec_line[idx + 1])
+      had_literal = True
+      idx += 2
+      continue
+
+    if ch == '%' and idx + 1 < length:
+      nxt = exec_line[idx + 1]
+      if nxt == '%':
+        buf.append('%')
+        had_literal = True
+        idx += 2
+        continue
+      elif nxt in _DESKTOP_EXEC_FIELD_CODES:
+        had_field_code = True
+        idx += 2
+        continue
+
+    buf.append(ch)
+    had_literal = True
+    idx += 1
+
+  if in_quotes:
+    raise ValueError('Unterminated double quote in Exec value.')
+
+  if in_token and (had_literal or (had_quote and not had_field_code)):
+    argv.append(''.join(buf))
+
+  return argv
+
+
+def format_desktop_exec(argv: Sequence[str]) -> str:
+  """Serializes an argv sequence into an XDG Desktop Entry `Exec=` value.
+
+  Args:
+    argv: Non-empty command argument sequence without CR, LF, or NUL.
+
+  Returns:
+    Escaped `Exec=` string value.
+
+  Raises:
+    ValueError: If `argv` is empty or any element contains CR, LF, or NUL.
+  """
+  if not argv:
+    raise ValueError('Exec argument vector must not be empty.')
+
+  formatted: list[str] = []
+  for arg in argv:
+    if '\r' in arg or '\n' in arg or '\0' in arg:
+      raise ValueError(
+          'Exec arguments must not contain CR, LF, or NUL characters.'
+      )
+
+    escaped_pct = arg.replace('%', '%%')
+    needs_quotes = not escaped_pct or any(
+        ch in _DESKTOP_EXEC_RESERVED_CHARS for ch in escaped_pct
+    )
+    if needs_quotes:
+      quoted = ''.join(
+          f'\\{ch}' if ch in _DESKTOP_EXEC_DOUBLE_QUOTE_ESCAPES else ch
+          for ch in escaped_pct
+      )
+      formatted.append(f'"{quoted}"')
+    else:
+      formatted.append(escaped_pct)
+
+  return ' '.join(formatted)
+
+
+@dataclasses.dataclass(frozen=True)
+class RemoteDesktopApp:
+  app_id: str
+  name: str
+  exec_argv: tuple[str, ...]
+  generic_name: str = ''
+  comment: str = ''
+  icon: str = ''
+  categories: str = ''
+  keywords: str = ''
+  startup_wm_class: str = ''
+  terminal: bool = False
+  no_display: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class ExportedDesktopLauncher:
+  desktop_path: str
+  destination: str
+  app_id: str
+  icon_path: str | None
+
+
+def _desktop_app_id(rel_path: str) -> str | None:
+  cleaned = _sanitize_desktop_value(rel_path).lstrip('/')
+  while cleaned.startswith('./'):
+    cleaned = cleaned[2:]
+
+  if not cleaned.endswith('.desktop'):
+    return None
+
+  stem = cleaned[: -len('.desktop')].replace('/', '-').strip()
+  return stem or None
+
+
+def _parse_desktop_entry_group(content: str) -> dict[str, str] | None:
+  """Parses keys strictly within `[Desktop Entry]` until the next section."""
+  in_desktop_entry = False
+  found_desktop_entry = False
+  entries: dict[str, str] = {}
+
+  for raw_line in content.lstrip('\ufeff').splitlines():
+    stripped = raw_line.strip()
+    if not stripped or stripped.startswith('#'):
+      continue
+
+    if stripped.startswith('[') and stripped.endswith(']'):
+      if in_desktop_entry:
+        break
+
+      if stripped == '[Desktop Entry]':
+        in_desktop_entry = True
+        found_desktop_entry = True
+
+      continue
+
+    if not in_desktop_entry:
+      continue
+
+    key, sep, raw_value = raw_line.partition('=')
+    if not sep:
+      continue
+
+    key = key.strip()
+    if not key or '[' in key:
+      continue
+
+    entries[key] = _unescape_desktop_string(raw_value.strip())
+
+  return entries if found_desktop_entry else None
+
+
+def _build_remote_desktop_app(
+    app_id: str,
+    entry: Mapping[str, str],
+    *,
+    include_hidden: bool,
+) -> RemoteDesktopApp | None:
+  if entry.get('Hidden', '').strip().lower() == 'true':
+    return None
+
+  no_display = entry.get('NoDisplay', '').strip().lower() == 'true'
+  if no_display and not include_hidden:
+    return None
+
+  if entry.get('Type', '').strip() != 'Application':
+    return None
+
+  name = _sanitize_desktop_value(entry.get('Name', '')).strip()
+  raw_exec = entry.get('Exec', '').strip()
+  if not name or not raw_exec:
+    return None
+
+  try:
+    argv = parse_desktop_exec(raw_exec)
+  except ValueError:
+    return None
+
+  if not argv or not argv[0]:
+    return None
+
+  if any('\r' in arg or '\n' in arg or '\0' in arg for arg in argv):
+    return None
+
+  return RemoteDesktopApp(
+      app_id=app_id,
+      name=name,
+      exec_argv=tuple(argv),
+      generic_name=_sanitize_desktop_value(
+          entry.get('GenericName', '')
+      ).strip(),
+      comment=_sanitize_desktop_value(entry.get('Comment', '')).strip(),
+      icon=_sanitize_desktop_value(entry.get('Icon', '')).strip(),
+      categories=_sanitize_desktop_value(entry.get('Categories', '')).strip(),
+      keywords=_sanitize_desktop_value(entry.get('Keywords', '')).strip(),
+      startup_wm_class=_sanitize_desktop_value(
+          entry.get('StartupWMClass', '')
+      ).strip(),
+      terminal=entry.get('Terminal', '').strip().lower() == 'true',
+      no_display=no_display,
+  )
+
+
+_SYSTEM_APPLICATIONS_DIR = '/usr/share/applications'
+_MAX_DESKTOP_FILE_BYTES = 64 * 1024
+_MAX_DESKTOP_TOTAL_BYTES = 8 * 1024 * 1024
+_REMOTE_DISCOVER_DESKTOP_SCRIPT = (
+    'LC_ALL=C; export LC_ALL\n'
+    f'max_file={_MAX_DESKTOP_FILE_BYTES}\n'
+    f'max_total={_MAX_DESKTOP_TOTAL_BYTES}\n'
+    'total=0\n'
+    'sys_dir=${1:-/usr/share/applications}\n'
+    'if [ -n "${2:-}" ]; then\n'
+    '  user_dir=$2\n'
+    'else\n'
+    '  case "${XDG_DATA_HOME:-}" in\n'
+    '    /*) user_dir="$XDG_DATA_HOME/applications" ;;\n'
+    '    *) user_dir="$HOME/.local/share/applications" ;;\n'
+    '  esac\n'
+    'fi\n'
+    'emit_desktop() {\n'
+    '  [ -r "$1" ] || return 0\n'
+    '  size=$(wc -c < "$1" 2>/dev/null) || return 0\n'
+    '  [ -n "$size" ] || return 0\n'
+    '  size=$((size + 0))\n'
+    '  [ "$size" -gt 0 ] && [ "$size" -le "$max_file" ] || return 0\n'
+    '  rel=${1#"$base_prefix"}\n'
+    '  rel_len=${#rel}\n'
+    '  need=$((total + rel_len + size + 64))\n'
+    '  [ "$need" -le "$max_total" ] || return 0\n'
+    '  total=$need\n'
+    '  printf \'WPRS_DESKTOP_ENTRY %s %s %s\\n\' "$scope" "$rel_len" "$size"\n'
+    '  printf \'%s\\n\' "$rel"\n'
+    '  cat -- "$1"\n'
+    '  printf \'\\n\'\n'
+    '}\n'
+    'scan_list() {\n'
+    '  while [ "$#" -gt 0 ]; do\n'
+    '    entry=$1\n'
+    '    shift\n'
+    '    [ -e "$entry" ] || continue\n'
+    '    if [ -d "$entry" ]; then\n'
+    '      [ -L "$entry" ] && continue\n'
+    '      scan_list "$entry"/*\n'
+    '    elif [ -f "$entry" ]; then\n'
+    '      case "$entry" in\n'
+    '        *.desktop) emit_desktop "$entry" ;;\n'
+    '      esac\n'
+    '    fi\n'
+    '  done\n'
+    '}\n'
+    'scan_root() {\n'
+    '  scope=$1\n'
+    '  root=${2%/}\n'
+    '  [ -n "$root" ] && [ -d "$root" ] || return 0\n'
+    '  base_prefix="$root/"\n'
+    '  scan_list "$root"/*\n'
+    '}\n'
+    'scan_root user "$user_dir"\n'
+    'scan_root system "$sys_dir"\n'
 )
+
+
+def parse_desktop_stream(data: bytes) -> list[tuple[str, str, str]]:
+  """Parses length-framed `.desktop` records produced by discovery script."""
+  records: list[tuple[str, str, str]] = []
+  pos = 0
+  total_len = len(data)
+
+  while pos < total_len:
+    nl = data.find(b'\n', pos)
+    if nl == -1:
+      raise ValueError('Truncated desktop discovery stream header.')
+
+    header = data[pos:nl]
+    pos = nl + 1
+    if not header:
+      continue
+
+    parts = header.split(b' ')
+    if len(parts) != 4 or parts[0] != b'WPRS_DESKTOP_ENTRY':
+      raise ValueError(f'Malformed desktop discovery header: {header!r}.')
+
+    scope = parts[1].decode(errors='replace')
+    if scope not in ('system', 'user'):
+      raise ValueError(f'Invalid desktop discovery scope: {scope!r}.')
+
+    try:
+      rel_len = int(parts[2])
+      content_len = int(parts[3])
+    except ValueError as ex:
+      raise ValueError(
+          f'Invalid byte length in desktop discovery header: {header!r}.'
+      ) from ex
+
+    if (
+        rel_len <= 0
+        or content_len <= 0
+        or content_len > _MAX_DESKTOP_FILE_BYTES
+    ):
+      raise ValueError(
+          f'Out-of-range byte length in desktop discovery header: {header!r}.'
+      )
+
+    if pos + rel_len + 1 + content_len + 1 > total_len:
+      raise ValueError('Truncated desktop discovery entry payload.')
+
+    rel_bytes = data[pos : pos + rel_len]
+    pos += rel_len
+    if data[pos : pos + 1] != b'\n':
+      raise ValueError('Missing newline after desktop relative path.')
+
+    pos += 1
+    content_bytes = data[pos : pos + content_len]
+    pos += content_len
+    if data[pos : pos + 1] != b'\n':
+      raise ValueError('Missing newline after desktop payload.')
+
+    pos += 1
+    records.append((
+        scope,
+        rel_bytes.decode(errors='replace'),
+        content_bytes.decode(errors='replace'),
+    ))
+
+  return records
+
+
+def _discover_local_desktop_entries() -> list[tuple[str, str, str]]:
+  records: list[tuple[str, str, str]] = []
+  total_bytes = 0
+  roots = (
+      ('user', os.path.join(xdg_data_home(), 'applications')),
+      ('system', _SYSTEM_APPLICATIONS_DIR),
+  )
+
+  for scope, root in roots:
+    if not os.path.isdir(root):
+      continue
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+      # Skip symlinked subdirectories to avoid cycles.
+      dirnames[:] = sorted(
+          d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
+      )
+      for filename in sorted(filenames):
+        if not filename.endswith('.desktop') or filename.startswith('.'):
+          continue
+
+        full_path = os.path.join(dirpath, filename)
+        try:
+          st = os.stat(full_path)
+        except OSError:
+          continue
+
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_size <= 0
+            or st.st_size > _MAX_DESKTOP_FILE_BYTES
+        ):
+          continue
+
+        if total_bytes + st.st_size > _MAX_DESKTOP_TOTAL_BYTES:
+          continue
+
+        try:
+          with open(full_path, 'rb') as f:
+            raw_bytes = f.read(_MAX_DESKTOP_FILE_BYTES + 1)
+
+        except OSError:
+          continue
+
+        if not raw_bytes or len(raw_bytes) > _MAX_DESKTOP_FILE_BYTES:
+          continue
+
+        total_bytes += len(raw_bytes)
+        rel_path = os.path.relpath(full_path, root).replace(os.sep, '/')
+        records.append((scope, rel_path, raw_bytes.decode(errors='replace')))
+
+  return records
+
+
+def _discover_remote_desktop_entries(
+    args: argparse.Namespace,
+) -> list[tuple[str, str, str]]:
+  remote_cmd = ['sh', '-c', _REMOTE_DISCOVER_DESKTOP_SCRIPT]
+  ssh_cmd = (
+      ssh_common_args()
+      + list(args.additional_ssh_command_args)
+      + [args.destination, shlex.join(remote_cmd)]
+  )
+  proc = subprocess.run(
+      ssh_cmd,
+      env=os.environ,
+      check=True,
+      stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE,
+  )
+  return parse_desktop_stream(proc.stdout)
+
+
+def parse_discovered_desktop_records(
+    records: Sequence[tuple[str, str, str]],
+    *,
+    include_hidden: bool = False,
+) -> list[RemoteDesktopApp]:
+  """Merges system/user `.desktop` records and returns sorted valid apps."""
+  system_entries: dict[str, dict[str, str]] = {}
+  user_entries: dict[str, dict[str, str]] = {}
+
+  for scope, rel_path, content in records:
+    app_id = _desktop_app_id(rel_path)
+    if app_id is None:
+      continue
+
+    group = _parse_desktop_entry_group(content)
+    if group is None:
+      continue
+
+    if group.get('X-Wprs-Exported', '').strip().lower() == 'true':
+      continue
+
+    if scope == 'user':
+      user_entries[app_id] = group
+    elif scope == 'system':
+      system_entries[app_id] = group
+
+  merged = dict(system_entries)
+  merged.update(user_entries)
+
+  apps: list[RemoteDesktopApp] = []
+  for app_id, entry in merged.items():
+    app = _build_remote_desktop_app(
+        app_id, entry, include_hidden=include_hidden
+    )
+    if app is not None:
+      apps.append(app)
+
+  apps.sort(key=lambda item: (item.name.casefold(), item.app_id))
+  return apps
+
+
+def discover_desktop_apps(
+    args: argparse.Namespace,
+    *,
+    include_hidden: bool = False,
+) -> list[RemoteDesktopApp]:
+  records = (
+      _discover_local_desktop_entries()
+      if is_local_destination(args)
+      else _discover_remote_desktop_entries(args)
+  )
+  return parse_discovered_desktop_records(
+      records, include_hidden=include_hidden
+  )
+
+
+def _is_valid_icon_name(icon: str) -> bool:
+  if not icon or '\r' in icon or '\n' in icon or '\0' in icon:
+    return False
+
+  if icon.startswith('/'):
+    return True
+  elif '/' in icon or icon in ('.', '..'):
+    return False
+  else:
+    return True
+
+
+_ALLOWED_ICON_EXTENSIONS = frozenset(('svg', 'svgz', 'png', 'xpm', 'ico'))
+
+
+def _icon_extension(path: str) -> str | None:
+  _, ext = os.path.splitext(path)
+  ext_lower = ext.lstrip('.').lower()
+  return ext_lower if ext_lower in _ALLOWED_ICON_EXTENSIONS else None
+
+
+_SYSTEM_ICONS_ROOT = '/usr/share/icons'
+_SYSTEM_PIXMAPS_DIR = '/usr/share/pixmaps'
+_MAX_ICON_FILE_BYTES = 2 * 1024 * 1024
+_MAX_ICON_TOTAL_BYTES = 32 * 1024 * 1024
+_ICON_PNG_SIZES = ('256x256', '128x128', '96x96', '64x64', '48x48', '32x32')
+_ICON_THEME_NAMES = ('hicolor', 'Adwaita', 'breeze')
+_REMOTE_FETCH_ICONS_SCRIPT = (
+    'LC_ALL=C; export LC_ALL\n'
+    f'max_icon={_MAX_ICON_FILE_BYTES}\n'
+    f'max_total={_MAX_ICON_TOTAL_BYTES}\n'
+    'total=0\n'
+    'sys_icons=${1:-/usr/share/icons}\n'
+    'sys_pixmaps=${2:-/usr/share/pixmaps}\n'
+    '[ "$#" -ge 2 ] && shift 2 || shift "$#"\n'
+    'case "${XDG_DATA_HOME:-}" in\n'
+    '  /*) data_home=$XDG_DATA_HOME ;;\n'
+    '  *) data_home="$HOME/.local/share" ;;\n'
+    'esac\n'
+    'user_icons="$data_home/icons"\n'
+    'user_pixmaps="$data_home/pixmaps"\n'
+    'ext_of() {\n'
+    '  case "$1" in\n'
+    '    *.svg|*.SVG) printf \'svg\' ;;\n'
+    '    *.svgz|*.SVGZ) printf \'svgz\' ;;\n'
+    '    *.png|*.PNG) printf \'png\' ;;\n'
+    '    *.xpm|*.XPM) printf \'xpm\' ;;\n'
+    '    *.ico|*.ICO) printf \'ico\' ;;\n'
+    '    *) return 1 ;;\n'
+    '  esac\n'
+    '}\n'
+    'try_emit() {\n'
+    '  [ -f "$2" ] && [ -r "$2" ] || return 1\n'
+    '  size=$(wc -c < "$2" 2>/dev/null) || return 1\n'
+    '  [ -n "$size" ] || return 1\n'
+    '  size=$((size + 0))\n'
+    '  [ "$size" -gt 0 ] && [ "$size" -le "$max_icon" ] || return 1\n'
+    '  need=$((total + size + 64))\n'
+    '  [ "$need" -le "$max_total" ] || return 1\n'
+    '  total=$need\n'
+    '  printf \'WPRS_ICON_ENTRY %s %s %s\\n\' "$1" "$3" "$size"\n'
+    '  cat -- "$2"\n'
+    '  printf \'\\n\'\n'
+    '  return 0\n'
+    '}\n'
+    'resolve_icon() {\n'
+    '  idx=$1\n'
+    '  name=$2\n'
+    '  case "$name" in\n'
+    '    /*)\n'
+    '      ext=$(ext_of "$name") || return 1\n'
+    '      try_emit "$idx" "$name" "$ext"\n'
+    '      return $?\n'
+    '      ;;\n'
+    '    */*|.|..|\'\')\n'
+    '      return 1\n'
+    '      ;;\n'
+    '  esac\n'
+    '  base=$name\n'
+    '  exact_ext=\'\'\n'
+    '  if exact_ext=$(ext_of "$name"); then\n'
+    '    base=${name%.*}\n'
+    '  fi\n'
+    '  for ext in svg svgz; do\n'
+    '    for root in "$user_icons/hicolor" "$user_icons"'
+    ' "$sys_icons/hicolor" "$sys_icons/Adwaita" "$sys_icons/breeze"; do\n'
+    '      try_emit "$idx" "$root/scalable/apps/$base.$ext" "$ext"'
+    ' && return 0\n'
+    '    done\n'
+    '  done\n'
+    '  for sz in 256x256 128x128 96x96 64x64 48x48 32x32; do\n'
+    '    for root in "$user_icons/hicolor" "$user_icons"'
+    ' "$sys_icons/hicolor" "$sys_icons/Adwaita" "$sys_icons/breeze"; do\n'
+    '      try_emit "$idx" "$root/$sz/apps/$base.png" png && return 0\n'
+    '    done\n'
+    '  done\n'
+    '  if [ -n "$exact_ext" ]; then\n'
+    '    for pdir in "$user_pixmaps" "$sys_pixmaps" "$user_icons"; do\n'
+    '      try_emit "$idx" "$pdir/$name" "$exact_ext" && return 0\n'
+    '    done\n'
+    '  fi\n'
+    '  for pdir in "$user_pixmaps" "$sys_pixmaps"; do\n'
+    '    for ext in svg svgz png xpm ico; do\n'
+    '      try_emit "$idx" "$pdir/$base.$ext" "$ext" && return 0\n'
+    '    done\n'
+    '  done\n'
+    '  return 1\n'
+    '}\n'
+    'i=0\n'
+    'for icon in "$@"; do\n'
+    '  resolve_icon "$i" "$icon" || true\n'
+    '  i=$((i + 1))\n'
+    'done\n'
+)
+
+
+def parse_icon_stream(
+    data: bytes, icon_count: int
+) -> dict[int, tuple[str, bytes]]:
+  """Parses length-framed icon payloads produced by the icon fetch script."""
+  results: dict[int, tuple[str, bytes]] = {}
+  pos = 0
+  total_len = len(data)
+
+  while pos < total_len:
+    nl = data.find(b'\n', pos)
+    if nl == -1:
+      raise ValueError('Truncated icon stream header.')
+
+    header = data[pos:nl]
+    pos = nl + 1
+    if not header:
+      continue
+
+    parts = header.split(b' ')
+    if len(parts) != 4 or parts[0] != b'WPRS_ICON_ENTRY':
+      raise ValueError(f'Malformed icon stream header: {header!r}.')
+
+    try:
+      idx = int(parts[1])
+      byte_len = int(parts[3])
+    except ValueError as ex:
+      raise ValueError(
+          f'Invalid integer in icon stream header: {header!r}.'
+      ) from ex
+
+    ext = parts[2].decode(errors='replace').lower()
+    if (
+        not 0 <= idx < icon_count
+        or ext not in _ALLOWED_ICON_EXTENSIONS
+        or byte_len <= 0
+        or byte_len > _MAX_ICON_FILE_BYTES
+    ):
+      raise ValueError(f'Invalid icon stream header fields: {header!r}.')
+
+    if pos + byte_len + 1 > total_len:
+      raise ValueError('Truncated icon payload.')
+
+    payload = data[pos : pos + byte_len]
+    pos += byte_len
+    if data[pos : pos + 1] != b'\n':
+      raise ValueError('Missing newline after icon payload.')
+
+    pos += 1
+    results[idx] = (ext, payload)
+
+  return results
+
+
+def _read_local_icon_candidate(path: str, ext: str) -> tuple[str, bytes] | None:
+  try:
+    st = os.stat(path)
+  except OSError:
+    return None
+
+  if (
+      not stat.S_ISREG(st.st_mode)
+      or st.st_size <= 0
+      or st.st_size > _MAX_ICON_FILE_BYTES
+  ):
+    return None
+
+  try:
+    with open(path, 'rb') as f:
+      raw = f.read(_MAX_ICON_FILE_BYTES + 1)
+
+  except OSError:
+    return None
+
+  if not raw or len(raw) > _MAX_ICON_FILE_BYTES:
+    return None
+  else:
+    return (ext, raw)
+
+
+def _resolve_local_icon(icon_name: str) -> tuple[str, bytes] | None:
+  if not _is_valid_icon_name(icon_name):
+    return None
+
+  if icon_name.startswith('/'):
+    ext = _icon_extension(icon_name)
+    if ext is None:
+      return None
+    else:
+      return _read_local_icon_candidate(icon_name, ext)
+
+  data_home = xdg_data_home()
+  user_icons = os.path.join(data_home, 'icons')
+  user_pixmaps = os.path.join(data_home, 'pixmaps')
+  theme_roots = (
+      os.path.join(user_icons, 'hicolor'),
+      user_icons,
+      *(os.path.join(_SYSTEM_ICONS_ROOT, theme) for theme in _ICON_THEME_NAMES),
+  )
+
+  exact_ext = _icon_extension(icon_name)
+  base = os.path.splitext(icon_name)[0] if exact_ext is not None else icon_name
+
+  for ext in ('svg', 'svgz'):
+    for root in theme_roots:
+      found = _read_local_icon_candidate(
+          os.path.join(root, 'scalable', 'apps', f'{base}.{ext}'), ext
+      )
+      if found is not None:
+        return found
+
+  for size in _ICON_PNG_SIZES:
+    for root in theme_roots:
+      found = _read_local_icon_candidate(
+          os.path.join(root, size, 'apps', f'{base}.png'), 'png'
+      )
+      if found is not None:
+        return found
+
+  if exact_ext is not None:
+    for pdir in (user_pixmaps, _SYSTEM_PIXMAPS_DIR, user_icons):
+      found = _read_local_icon_candidate(
+          os.path.join(pdir, icon_name), exact_ext
+      )
+      if found is not None:
+        return found
+
+  for pdir in (user_pixmaps, _SYSTEM_PIXMAPS_DIR):
+    for ext in ('svg', 'svgz', 'png', 'xpm', 'ico'):
+      found = _read_local_icon_candidate(
+          os.path.join(pdir, f'{base}.{ext}'), ext
+      )
+      if found is not None:
+        return found
+
+  return None
+
+
+def _fetch_local_icons(
+    icon_names: Sequence[str],
+) -> dict[str, tuple[str, bytes]]:
+  resolved: dict[str, tuple[str, bytes]] = {}
+  total_bytes = 0
+  for name in icon_names:
+    found = _resolve_local_icon(name)
+    if found is None:
+      continue
+
+    if total_bytes + len(found[1]) > _MAX_ICON_TOTAL_BYTES:
+      continue
+
+    total_bytes += len(found[1])
+    resolved[name] = found
+
+  return resolved
+
+
+def _fetch_remote_icons(
+    args: argparse.Namespace,
+    icon_names: Sequence[str],
+) -> dict[str, tuple[str, bytes]]:
+  if not icon_names:
+    return {}
+
+  remote_cmd = [
+      'sh',
+      '-c',
+      _REMOTE_FETCH_ICONS_SCRIPT,
+      '_',
+      _SYSTEM_ICONS_ROOT,
+      _SYSTEM_PIXMAPS_DIR,
+      *icon_names,
+  ]
+  ssh_cmd = (
+      ssh_common_args()
+      + list(args.additional_ssh_command_args)
+      + [args.destination, shlex.join(remote_cmd)]
+  )
+  proc = subprocess.run(
+      ssh_cmd,
+      env=os.environ,
+      check=True,
+      stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE,
+  )
+  indexed = parse_icon_stream(proc.stdout, len(icon_names))
+  return {icon_names[idx]: payload for idx, payload in indexed.items()}
+
+
+def fetch_app_icons(
+    args: argparse.Namespace,
+    apps: Sequence[RemoteDesktopApp],
+) -> dict[str, tuple[str, bytes]]:
+  unique_icons = list(
+      dict.fromkeys(
+          app.icon for app in apps if _is_valid_icon_name(app.icon)
+      )
+  )
+  if not unique_icons:
+    return {}
+
+  if is_local_destination(args):
+    return _fetch_local_icons(unique_icons)
+  else:
+    return _fetch_remote_icons(args, unique_icons)
+
+
+def scan_exported_launchers(
+    destination: str,
+) -> list[ExportedDesktopLauncher]:
+  """Scans local `$XDG_DATA_HOME/applications/wprs-*.desktop` for destination."""
+  apps_dir = os.path.join(xdg_data_home(), 'applications')
+  try:
+    names = sorted(os.listdir(apps_dir))
+  except FileNotFoundError:
+    return []
+
+  launchers: list[ExportedDesktopLauncher] = []
+  for name in names:
+    if not name.startswith('wprs-') or not name.endswith('.desktop'):
+      continue
+
+    full_path = os.path.join(apps_dir, name)
+    if not os.path.isfile(full_path):
+      continue
+
+    try:
+      with open(full_path, 'r', encoding='utf-8', errors='replace') as f:
+        content = f.read(_MAX_DESKTOP_FILE_BYTES)
+
+    except OSError:
+      continue
+
+    group = _parse_desktop_entry_group(content)
+    if group is None:
+      continue
+
+    if group.get('X-Wprs-Exported', '').strip().lower() != 'true':
+      continue
+
+    if group.get('X-Wprs-Destination', '') != destination:
+      continue
+
+    app_id = group.get('X-Wprs-App-Id', '').strip()
+    icon_file = group.get('X-Wprs-Icon-File', '').strip() or None
+    launchers.append(
+        ExportedDesktopLauncher(
+            desktop_path=full_path,
+            destination=destination,
+            app_id=app_id,
+            icon_path=icon_file,
+        )
+    )
+
+  return launchers
+
+
+def render_exported_desktop_entry(
+    app: RemoteDesktopApp,
+    *,
+    destination: str,
+    wprs_path: str,
+    icon_path: str | None = None,
+) -> str:
+  """Renders a sanitized local `.desktop` file invoking `wprs <dest> run --`."""
+  clean_dest = _sanitize_desktop_value(destination)
+  clean_wprs = _sanitize_desktop_value(wprs_path)
+  clean_name = _sanitize_desktop_value(app.name)
+  clean_app_id = _sanitize_desktop_value(app.app_id)
+  exec_argv = [clean_wprs, clean_dest, 'run', '--', *app.exec_argv]
+  exec_value = _escape_desktop_string(format_desktop_exec(exec_argv))
+
+  lines = [
+      '[Desktop Entry]',
+      'Type=Application',
+      'Version=1.0',
+      f'Name={_escape_desktop_string(f"{clean_name} ({clean_dest})")}',
+  ]
+  optional_fields = (
+      ('GenericName', app.generic_name),
+      ('Comment', app.comment),
+      ('Categories', app.categories),
+      ('Keywords', app.keywords),
+      ('StartupWMClass', app.startup_wm_class),
+  )
+  for key, raw_value in optional_fields:
+    cleaned = _sanitize_desktop_value(raw_value).strip()
+    if cleaned:
+      lines.append(f'{key}={_escape_desktop_string(cleaned)}')
+
+  lines.append(f'Exec={exec_value}')
+  clean_icon = (
+      _sanitize_desktop_value(icon_path).strip() if icon_path else ''
+  )
+  if clean_icon:
+    lines.append(f'Icon={_escape_desktop_string(clean_icon)}')
+
+  lines.extend([
+      f'Terminal={"true" if app.terminal else "false"}',
+      'StartupNotify=false',
+      'X-Wprs-Exported=true',
+      f'X-Wprs-Destination={_escape_desktop_string(clean_dest)}',
+      f'X-Wprs-App-Id={_escape_desktop_string(clean_app_id)}',
+  ])
+  if clean_icon:
+    lines.append(f'X-Wprs-Icon-File={_escape_desktop_string(clean_icon)}')
+
+  return '\n'.join(lines) + '\n'
+
+
+def _plan_export_stems(
+    destination: str,
+    selected_apps: Sequence[RemoteDesktopApp],
+    existing_by_app_id: Mapping[str, Sequence[ExportedDesktopLauncher]],
+    apps_dir: str,
+) -> dict[str, str]:
+  host_slug = _sanitize_export_slug(destination, 'host')
+  base_slugs = {
+      app.app_id: _sanitize_export_slug(app.app_id, 'app')
+      for app in selected_apps
+  }
+  slug_counts = collections.Counter(base_slugs.values())
+
+  planned: dict[str, str] = {}
+  used_paths: set[str] = set()
+  for app in selected_apps:
+    app_slug = base_slugs[app.app_id]
+    if slug_counts[app_slug] > 1:
+      app_slug = f'{app_slug}-{_short_export_hash(app.app_id)}'
+
+    owned_paths = {
+        rec.desktop_path for rec in existing_by_app_id.get(app.app_id, ())
+    }
+    stem = f'wprs-{host_slug}-{app_slug}'
+    candidate_path = os.path.join(apps_dir, f'{stem}.desktop')
+    if (
+        candidate_path in used_paths
+        or (os.path.lexists(candidate_path) and candidate_path not in owned_paths)
+    ):
+      disambig = _short_export_hash(f'{destination}\0{app.app_id}')
+      stem = f'wprs-{host_slug}-{app_slug}-{disambig}'
+      candidate_path = os.path.join(apps_dir, f'{stem}.desktop')
+      counter = 1
+      while (
+          candidate_path in used_paths
+          or (
+              os.path.lexists(candidate_path)
+              and candidate_path not in owned_paths
+          )
+      ):
+        stem = f'wprs-{host_slug}-{app_slug}-{disambig}-{counter}'
+        candidate_path = os.path.join(apps_dir, f'{stem}.desktop')
+        counter += 1
+
+    used_paths.add(candidate_path)
+    planned[app.app_id] = stem
+
+  return planned
+
+
+def _cleanup_empty_host_icon_dir(destination: str) -> None:
+  host_slug = _sanitize_export_slug(destination, 'host')
+  icons_host_dir = os.path.join(xdg_data_home(), 'icons', 'wprs', host_slug)
+  try:
+    os.rmdir(icons_host_dir)
+  except OSError:
+    pass
+
+
+def _remove_exported_launchers(
+    launchers: Sequence[ExportedDesktopLauncher],
+    *,
+    destination: str,
+) -> int:
+  removed = 0
+  for launcher in launchers:
+    unlink_if_exists(launcher.desktop_path)
+    if launcher.icon_path and _is_under_wprs_icons_dir(launcher.icon_path):
+      unlink_if_exists(launcher.icon_path)
+
+    removed += 1
+
+  _cleanup_empty_host_icon_dir(destination)
+  return removed
+
+
+def _sync_exported_apps(
+    args: argparse.Namespace,
+    discovered_apps: Sequence[RemoteDesktopApp],
+    selected_ids: Set[str],
+    existing_launchers: Sequence[ExportedDesktopLauncher],
+    *,
+    wprs_path: str,
+    copy_icons: bool,
+) -> tuple[int, int, int]:
+  """Writes selected launchers/icons and removes unselected ones."""
+  destination = args.destination
+  apps_dir = os.path.join(xdg_data_home(), 'applications')
+  host_slug = _sanitize_export_slug(destination, 'host')
+  icons_host_dir = os.path.join(xdg_data_home(), 'icons', 'wprs', host_slug)
+
+  selected_apps = [
+      app for app in discovered_apps if app.app_id in selected_ids
+  ]
+  existing_by_id: dict[str, list[ExportedDesktopLauncher]] = {}
+  for rec in existing_launchers:
+    existing_by_id.setdefault(rec.app_id, []).append(rec)
+
+  fetched_icons: dict[str, tuple[str, bytes]] = {}
+  if copy_icons and selected_apps:
+    try:
+      fetched_icons = fetch_app_icons(args, selected_apps)
+    except (subprocess.CalledProcessError, OSError, ValueError) as ex:
+      print(
+          f'Warning: Failed to fetch icons from {destination!r}: {ex}',
+          file=sys.stderr,
+      )
+
+  planned_stems = _plan_export_stems(
+      destination, selected_apps, existing_by_id, apps_dir
+  )
+  exported_count = 0
+  icons_copied = 0
+
+  for app in selected_apps:
+    stem = planned_stems[app.app_id]
+    desktop_path = os.path.join(apps_dir, f'{stem}.desktop')
+    local_icon_path: str | None = None
+    icon_entry = fetched_icons.get(app.icon) if copy_icons else None
+    if icon_entry is not None:
+      ext, icon_bytes = icon_entry
+      local_icon_path = os.path.join(icons_host_dir, f'{stem}.{ext}')
+      _write_file_atomic(local_icon_path, icon_bytes, mode=0o644)
+      icons_copied += 1
+
+    desktop_text = render_exported_desktop_entry(
+        app,
+        destination=destination,
+        wprs_path=wprs_path,
+        icon_path=local_icon_path,
+    )
+    _write_file_atomic(desktop_path, desktop_text.encode(), mode=0o644)
+    exported_count += 1
+
+    for old in existing_by_id.get(app.app_id, ()):
+      if old.desktop_path != desktop_path:
+        unlink_if_exists(old.desktop_path)
+
+      if (
+          old.icon_path
+          and old.icon_path != local_icon_path
+          and _is_under_wprs_icons_dir(old.icon_path)
+      ):
+        unlink_if_exists(old.icon_path)
+
+  to_remove = [
+      rec for rec in existing_launchers if rec.app_id not in selected_ids
+  ]
+  removed_count = _remove_exported_launchers(to_remove, destination=destination)
+  if exported_count > 0 or removed_count > 0:
+    _refresh_desktop_database(apps_dir)
+
+  return exported_count, removed_count, icons_copied
+
+
+def _filter_desktop_apps(
+    apps: Sequence[RemoteDesktopApp], query: str
+) -> list[RemoteDesktopApp]:
+  needle = query.strip().casefold()
+  if not needle:
+    return list(apps)
+  else:
+    return [
+        app
+        for app in apps
+        if needle in app.name.casefold()
+        or needle in app.app_id.casefold()
+        or needle in app.comment.casefold()
+    ]
+
+
+def _parse_selection_indices(spec: str, max_index: int) -> list[int] | None:
+  tokens = [tok for chunk in spec.split(',') for tok in chunk.split() if tok]
+  if not tokens:
+    return None
+
+  indices: list[int] = []
+  seen: set[int] = set()
+  for token in tokens:
+    if '-' in token:
+      start_s, sep, end_s = token.partition('-')
+      if not sep or '-' in end_s:
+        return None
+
+      try:
+        start = int(start_s)
+        end = int(end_s)
+      except ValueError:
+        return None
+
+      if start < 1 or end < start or end > max_index:
+        return None
+
+      for idx in range(start, end + 1):
+        if idx not in seen:
+          seen.add(idx)
+          indices.append(idx)
+
+    else:
+      try:
+        idx = int(token)
+      except ValueError:
+        return None
+
+      if not 1 <= idx <= max_index:
+        return None
+
+      if idx not in seen:
+        seen.add(idx)
+        indices.append(idx)
+
+  return indices
+
+
+def prompt_interactive_app_selection(
+    apps: Sequence[RemoteDesktopApp],
+    initial_selected: Set[str],
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+) -> set[str] | None:
+  """Text-mode interactive app selector returning selected IDs or None on cancel."""
+  in_stream = sys.stdin if stdin is None else stdin
+  out_stream = sys.stdout if stdout is None else stdout
+  selected = {app.app_id for app in apps if app.app_id in initial_selected}
+  query = ''
+
+  while True:
+    visible = _filter_desktop_apps(apps, query)
+    filter_note = f' [filter: {query!r}]' if query else ''
+    out_stream.write(
+        f'\nRemote applications ({len(selected)}/{len(apps)} selected)'
+        f'{filter_note}:\n'
+    )
+    if visible:
+      for idx, app in enumerate(visible, start=1):
+        mark = 'x' if app.app_id in selected else ' '
+        out_stream.write(f'  {idx:>3}. [{mark}] {app.name} ({app.app_id})\n')
+
+    else:
+      out_stream.write('  (no matching applications)\n')
+
+    out_stream.write(
+        "Toggle numbers/ranges (e.g. 1,3-5), 'all', 'none', 's <query>',"
+        " 'done'/Enter to apply, 'q' to cancel: "
+    )
+    out_stream.flush()
+    try:
+      line = in_stream.readline()
+    except KeyboardInterrupt:
+      return None
+
+    if line == '':
+      return None
+
+    cmd = line.strip()
+    lowered = cmd.lower()
+    if not cmd or lowered in ('done', 'apply'):
+      return selected
+    elif lowered in ('q', 'quit', 'cancel'):
+      return None
+    elif lowered == 'all':
+      selected.update(app.app_id for app in visible)
+    elif lowered == 'none':
+      selected.difference_update(app.app_id for app in visible)
+    elif lowered == 's' or lowered.startswith('s '):
+      query = cmd[2:].strip() if len(cmd) > 1 else ''
+    elif cmd.startswith('/'):
+      query = cmd[1:].strip()
+    else:
+      indices = _parse_selection_indices(cmd, len(visible))
+      if indices is None:
+        out_stream.write(f'Invalid selection: {cmd!r}.\n')
+      else:
+        for idx in indices:
+          app_id = visible[idx - 1].app_id
+          if app_id in selected:
+            selected.remove(app_id)
+          else:
+            selected.add(app_id)
+
+
+def _safe_curses_addstr(
+    stdscr: curses.window, y: int, x: int, text: str, attr: int = 0
+) -> None:
+  try:
+    stdscr.addstr(y, x, text, attr)
+  except curses.error:
+    pass
+
+
+def _run_curses_app_selector(
+    stdscr: curses.window,
+    apps: Sequence[RemoteDesktopApp],
+    initial_selected: Set[str],
+    destination: str,
+) -> set[str] | None:
+  try:
+    curses.curs_set(0)
+  except curses.error:
+    pass
+
+  stdscr.keypad(True)
+  selected = {app.app_id for app in apps if app.app_id in initial_selected}
+  query = ''
+  search_mode = False
+  cursor = 0
+  scroll = 0
+
+  while True:
+    visible = _filter_desktop_apps(apps, query)
+    if visible:
+      cursor = max(0, min(cursor, len(visible) - 1))
+    else:
+      cursor = 0
+
+    height, width = stdscr.getmaxyx()
+    list_top = 2
+    list_rows = max(1, height - 4)
+    if cursor < scroll:
+      scroll = cursor
+    elif cursor >= scroll + list_rows:
+      scroll = cursor - list_rows + 1
+
+    stdscr.erase()
+    header = (
+        f'wprs export-apps: {destination}'
+        f' ({len(selected)}/{len(apps)} selected)'
+    )
+    if query:
+      header += f'  filter: /{query}'
+
+    _safe_curses_addstr(
+        stdscr, 0, 0, header[: max(0, width - 1)], curses.A_BOLD
+    )
+    if search_mode:
+      _safe_curses_addstr(
+          stdscr,
+          1,
+          0,
+          f'Search: {query}_'[: max(0, width - 1)],
+          curses.A_UNDERLINE,
+      )
+    else:
+      _safe_curses_addstr(
+          stdscr,
+          1,
+          0,
+          '-' * max(0, width - 1),
+      )
+
+    if visible:
+      for row in range(list_rows):
+        item_idx = scroll + row
+        if item_idx >= len(visible):
+          break
+
+        app = visible[item_idx]
+        mark = 'x' if app.app_id in selected else ' '
+        line = f' [{mark}] {app.name} ({app.app_id})'
+        if app.comment:
+          line += f' - {app.comment}'
+
+        attr = curses.A_REVERSE if item_idx == cursor else 0
+        _safe_curses_addstr(
+            stdscr, list_top + row, 0, line[: max(0, width - 1)], attr
+        )
+
+    else:
+      _safe_curses_addstr(
+          stdscr,
+          list_top,
+          0,
+          ' (no matching applications)'[: max(0, width - 1)],
+      )
+
+    footer = (
+        'Search mode: type to filter, Enter keep, Esc clear'
+        if search_mode
+        else (
+            'Up/Down/j/k move | Space toggle | / search | a all | n none |'
+            ' Enter apply | q/Esc cancel'
+        )
+    )
+    if height >= 2:
+      _safe_curses_addstr(
+          stdscr, height - 1, 0, footer[: max(0, width - 1)], curses.A_DIM
+      )
+
+    stdscr.refresh()
+    try:
+      key = stdscr.getch()
+    except KeyboardInterrupt:
+      return None
+
+    if search_mode:
+      if key in (10, 13, curses.KEY_ENTER):
+        search_mode = False
+      elif key == 27:
+        query = ''
+        search_mode = False
+        cursor = 0
+        scroll = 0
+      elif key in (curses.KEY_BACKSPACE, 127, 8):
+        query = query[:-1]
+        cursor = 0
+        scroll = 0
+      elif 32 <= key <= 126:
+        query += chr(key)
+        cursor = 0
+        scroll = 0
+
+      continue
+
+    if key in (ord('q'), 27):
+      return None
+    elif key in (10, 13, curses.KEY_ENTER):
+      return selected
+    elif key in (curses.KEY_UP, ord('k')):
+      cursor = max(0, cursor - 1)
+    elif key in (curses.KEY_DOWN, ord('j')):
+      if visible:
+        cursor = min(len(visible) - 1, cursor + 1)
+
+    elif key == curses.KEY_PPAGE:
+      cursor = max(0, cursor - list_rows)
+    elif key == curses.KEY_NPAGE:
+      if visible:
+        cursor = min(len(visible) - 1, cursor + list_rows)
+
+    elif key == curses.KEY_HOME:
+      cursor = 0
+    elif key == curses.KEY_END:
+      if visible:
+        cursor = len(visible) - 1
+
+    elif key == ord(' '):
+      if visible:
+        app_id = visible[cursor].app_id
+        if app_id in selected:
+          selected.remove(app_id)
+        else:
+          selected.add(app_id)
+
+    elif key == ord('a'):
+      selected.update(app.app_id for app in visible)
+    elif key == ord('n'):
+      selected.difference_update(app.app_id for app in visible)
+    elif key == ord('/'):
+      search_mode = True
+
+
+def select_apps_interactively(
+    apps: Sequence[RemoteDesktopApp],
+    initial_selected: Set[str],
+    *,
+    destination: str,
+) -> set[str] | None:
+  use_curses = (
+      sys.stdin.isatty()
+      and sys.stdout.isatty()
+      and os.environ.get('TERM', '') not in ('', 'dumb')
+  )
+  if use_curses:
+    try:
+      return curses.wrapper(
+          _run_curses_app_selector, apps, initial_selected, destination
+      )
+    except (curses.error, OSError):
+      pass
+
+  return prompt_interactive_app_selection(
+      apps, initial_selected, sys.stdin, sys.stdout
+  )
+
+
+def _parse_apps_flag(raw_values: Sequence[str]) -> list[str]:
+  app_ids: list[str] = []
+  seen: set[str] = set()
+  for raw in raw_values:
+    for part in raw.split(','):
+      cleaned = part.strip()
+      if cleaned and cleaned not in seen:
+        seen.add(cleaned)
+        app_ids.append(cleaned)
+
+  return app_ids
+
+
+def _resolve_export_wprs_path(explicit_path: str | None) -> str:
+  if explicit_path is not None:
+    return explicit_path
+
+  found = shutil.which('wprs')
+  if found:
+    return found
+  elif sys.argv and sys.argv[0]:
+    return os.path.abspath(sys.argv[0])
+  else:
+    return 'wprs'
+
+
+def export_apps(args: argparse.Namespace) -> int:
+  """Discovers remote applications and generates local `.desktop` launchers."""
+  destination: str = args.destination
+  existing_launchers = scan_exported_launchers(destination)
+
+  if args.remove_all:
+    if not existing_launchers:
+      print(f'No exported app launchers found for {destination}.')
+      return 0
+
+    removed = _remove_exported_launchers(
+        existing_launchers, destination=destination
+    )
+    _refresh_desktop_database(os.path.join(xdg_data_home(), 'applications'))
+    print(f'Removed {removed} exported app launcher(s) for {destination}.')
+    return 0
+
+  try:
+    discovered_apps = discover_desktop_apps(
+        args, include_hidden=bool(args.include_hidden)
+    )
+  except subprocess.CalledProcessError as ex:
+    detail = (ex.stderr or b'').decode(errors='replace').strip()
+    suffix = f': {detail}' if detail else ''
+    print(
+        f'Failed to discover applications on {destination!r}'
+        f' (exit status {ex.returncode}){suffix}.',
+        file=sys.stderr,
+    )
+    return 1
+  except (OSError, ValueError) as ex:
+    print(
+        f'Failed to discover applications on {destination!r}: {ex}',
+        file=sys.stderr,
+    )
+    return 1
+
+  existing_ids = {rec.app_id for rec in existing_launchers}
+
+  if args.list:
+    if not discovered_apps:
+      print(f'No applications found on {destination}.')
+      return 0
+
+    for app in discovered_apps:
+      mark = 'x' if app.app_id in existing_ids else ' '
+      print(f'[{mark}] {app.name} ({app.app_id})')
+
+    return 0
+
+  if args.apps is not None:
+    requested_ids = _parse_apps_flag(args.apps)
+    available_ids = {app.app_id for app in discovered_apps}
+    missing = [app_id for app_id in requested_ids if app_id not in available_ids]
+    if missing:
+      missing_str = ', '.join(missing)
+      print(
+          f'Unknown application ID(s) on {destination!r}: {missing_str}.'
+          ' Run with --list (or --include-hidden) to inspect available IDs.',
+          file=sys.stderr,
+      )
+      return 1
+
+    selected_ids = set(requested_ids)
+  elif args.all:
+    selected_ids = {app.app_id for app in discovered_apps}
+  else:
+    if not discovered_apps:
+      if existing_launchers:
+        print(
+            f'No applications found on {destination}. Use --remove-all to'
+            f' remove {len(existing_launchers)} previously exported'
+            ' launcher(s).'
+        )
+      else:
+        print(f'No applications found on {destination}.')
+
+      return 0
+
+    chosen = select_apps_interactively(
+        discovered_apps, existing_ids, destination=destination
+    )
+    if chosen is None:
+      print('Cancelled; no launchers modified.')
+      return 0
+
+    selected_ids = chosen
+
+  wprs_path = _resolve_export_wprs_path(args.wprs_path)
+  exported, removed, icons_copied = _sync_exported_apps(
+      args,
+      discovered_apps,
+      selected_ids,
+      existing_launchers,
+      wprs_path=wprs_path,
+      copy_icons=not args.no_icons,
+  )
+  print(
+      f'Exported {exported} app launcher(s) ({icons_copied} icon(s) copied),'
+      f' removed {removed} for {destination}.'
+  )
+  return 0
+
+
+_DEST_SUBCOMMANDS = frozenset((
+    'attach',
+    'detach',
+    'run',
+    'restart-wprsd',
+    'logs',
+    'info',
+    'ctl',
+    'export-apps',
+))
 
 
 def _normalize_cli_argv(
@@ -3546,6 +5245,35 @@ class _WprsArgumentParser(argparse.ArgumentParser):
                 ' bytes.'
             )
 
+    elif subcmd == 'export-apps':
+      dest = getattr(parsed, 'destination', '')
+      if (
+          not isinstance(dest, str)
+          or not dest.strip()
+          or any(ch in dest for ch in ('\r', '\n', '\0'))
+      ):
+        self.error(
+            'export-apps requires a non-empty destination without control'
+            ' characters.'
+        )
+
+      raw_apps = getattr(parsed, 'apps', None)
+      if raw_apps is not None and not _parse_apps_flag(raw_apps):
+        self.error(
+            '--apps requires at least one app ID (use --remove-all to remove'
+            ' all exported apps).'
+        )
+
+      wprs_path = getattr(parsed, 'wprs_path', None)
+      if wprs_path is not None and (
+          not isinstance(wprs_path, str)
+          or not wprs_path.strip()
+          or any(ch in wprs_path for ch in ('\r', '\n', '\0'))
+      ):
+        self.error(
+            '--wprs-path requires a non-empty path without control characters.'
+        )
+
     return parsed
 
 
@@ -3554,7 +5282,7 @@ def build_parser() -> argparse.ArgumentParser:
       prog='wprs',
       usage=(
           '%(prog)s [options] <destination>'
-          ' {attach,detach,run,restart-wprsd,logs,info,ctl} ...\n'
+          ' {attach,detach,run,restart-wprsd,logs,info,ctl,export-apps} ...\n'
           '       %(prog)s [options] list\n'
           '       %(prog)s [options] info [destination] [--json]'
           ' [--watch [SECONDS]]\n'
@@ -3567,6 +5295,9 @@ def build_parser() -> argparse.ArgumentParser:
           ' [on|off|toggle]\n'
           '       %(prog)s [options] ctl <destination> record-wire'
           ' {start <PATH>,stop,status}\n'
+          '       %(prog)s [options] export-apps <destination>'
+          ' [--list | --apps APP_ID[,...] | --all | --remove-all]'
+          ' [--include-hidden] [--no-icons] [--wprs-path PATH]\n'
           '       %(prog)s [options] logs [-f] [-n LINES] <destination>\n'
           '       %(prog)s [options] detach --all'
       ),
@@ -3882,6 +5613,71 @@ def build_parser() -> argparse.ArgumentParser:
       help='Query current wire-recording status from wprsc.',
   )
 
+  parser_export_apps = subparsers.add_parser(
+      'export-apps',
+      help=(
+          'Discover remote .desktop applications and generate local app'
+          ' launchers invoking `wprs <destination> run`.'
+      ),
+  )
+  parser_export_apps.add_argument('destination')
+  export_mode_group = parser_export_apps.add_mutually_exclusive_group()
+  export_mode_group.add_argument(
+      '--list',
+      action='store_true',
+      default=False,
+      help=(
+          'List discovered remote applications and mark currently exported'
+          ' launchers without modifying files.'
+      ),
+  )
+  export_mode_group.add_argument(
+      '--apps',
+      action='append',
+      default=None,
+      metavar='APP_ID[,APP_ID...]',
+      help=(
+          'Non-interactively export exact remote desktop IDs (repeatable or'
+          ' comma-separated), unselecting previously exported apps not in the'
+          ' list.'
+      ),
+  )
+  export_mode_group.add_argument(
+      '--all',
+      action='store_true',
+      default=False,
+      help='Non-interactively export all discovered remote applications.',
+  )
+  export_mode_group.add_argument(
+      '--remove-all',
+      action='store_true',
+      default=False,
+      help=(
+          'Remove all previously exported local launchers and copied icons for'
+          ' the destination without connecting over SSH.'
+      ),
+  )
+  parser_export_apps.add_argument(
+      '--include-hidden',
+      action='store_true',
+      default=False,
+      help='Include remote applications marked NoDisplay=true.',
+  )
+  parser_export_apps.add_argument(
+      '--no-icons',
+      action='store_true',
+      default=False,
+      help='Skip copying remote icon files locally.',
+  )
+  parser_export_apps.add_argument(
+      '--wprs-path',
+      default=None,
+      help=(
+          'Explicit path to the wprs binary written into generated Exec= lines'
+          ' (defaults to wprs on PATH or the current script path).'
+      ),
+  )
+
   return parser
 
 
@@ -3899,6 +5695,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     return show_info(parsed_args)
   elif parsed_args.subcommands == 'ctl':
     return run_ctl(parsed_args)
+  elif parsed_args.subcommands == 'export-apps':
+    return export_apps(parsed_args)
 
   print(f'Args: {parsed_args}')
   if parsed_args.subcommands == 'attach':
