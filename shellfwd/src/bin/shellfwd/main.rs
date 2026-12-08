@@ -32,6 +32,7 @@ use shellfwd::client::run_client;
 use shellfwd::dbus::ZbusLocalNotifications;
 use shellfwd::notifications::validate_prefix;
 use shellfwd::systemd::default_socket_path;
+use shellfwd::theme_dbus::ZbusLocalTheme;
 use shellfwd::tray_dbus::ZbusLocalTray;
 use tracing_subscriber::EnvFilter;
 
@@ -47,7 +48,7 @@ fn parse_prefix(raw: &str) -> Result<String, String> {
 #[command(
     name = "shellfwd",
     version,
-    about = "Forward remote shellfwdd notifications and optional StatusNotifierItem tray icons to the local desktop"
+    about = "Forward remote shellfwdd notifications, optional StatusNotifierItem tray icons, and desktop theme settings"
 )]
 struct Args {
     /// Unix socket path connected (locally or via SSH `-L`) to `shellfwdd`
@@ -77,6 +78,18 @@ struct Args {
         action = ArgAction::Set,
     )]
     tray: bool,
+
+    /// Sync local desktop appearance (`org.freedesktop.portal.Settings`
+    /// `color-scheme` and `contrast`) to `shellfwdd` (`true` by default).
+    #[arg(
+        long,
+        env = "SHELLFWD_THEME",
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set,
+    )]
+    theme: bool,
 
     /// Automatically reconnect with bounded backoff (`200ms..5s`) on disconnect.
     #[arg(
@@ -125,13 +138,26 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let mut theme = if args.theme {
+        Some(ZbusLocalTheme::connect(args.dbus_address.as_deref())?)
+    } else {
+        None
+    };
 
     let config = ClientConfig {
         prefix: args.prefix,
         reconnect: args.reconnect,
         tray: args.tray,
+        theme: args.theme,
         ..ClientConfig::default()
     };
 
-    run_client(&socket_path, config, &mut bus, &mut tray, signal_fd.as_fd())
+    run_client(
+        &socket_path,
+        config,
+        &mut bus,
+        &mut tray,
+        &mut theme,
+        signal_fd.as_fd(),
+    )
 }

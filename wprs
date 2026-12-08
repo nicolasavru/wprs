@@ -617,6 +617,7 @@ class SessionRecord:
   shellfwd_pid: int | None = None
   shellfwd_log_file: str | None = None
   shellfwd_tray: bool | None = None
+  shellfwd_theme: bool | None = None
 
   def __post_init__(self) -> None:
     if self.transport not in _VALID_TRANSPORTS:
@@ -674,6 +675,7 @@ class SessionRecord:
         shellfwd_pid=_require_optional_int(data, 'shellfwd_pid'),
         shellfwd_log_file=_require_optional_str(data, 'shellfwd_log_file'),
         shellfwd_tray=_require_optional_bool(data, 'shellfwd_tray'),
+        shellfwd_theme=_require_optional_bool(data, 'shellfwd_theme'),
     )
 
 
@@ -1671,6 +1673,9 @@ def _build_shellfwd_cmd(
   if getattr(args, 'shell_tray', False):
     cmd.append('--tray')
 
+  if not getattr(args, 'shell_theme', True):
+    cmd.append('--theme=false')
+
   cmd.extend(args.shellfwd_args)
   return cmd
 
@@ -1680,6 +1685,7 @@ def maybe_start_shellfwd(args: argparse.Namespace) -> None:
     return
 
   shell_tray = bool(getattr(args, 'shell_tray', False))
+  shell_theme = bool(getattr(args, 'shell_theme', True))
   dest_hash = get_hashed_destination_params(args)
   shellfwd_socket = get_shellfwd_socket_path(args)
   session_entry = find_session_by_hash(dest_hash)
@@ -1688,6 +1694,7 @@ def maybe_start_shellfwd(args: argparse.Namespace) -> None:
       record is not None
       and record.shellfwd_socket_path == shellfwd_socket
       and bool(record.shellfwd_tray) == shell_tray
+      and (record.shellfwd_theme is not False) == shell_theme
       and is_shellfwd_alive(record)
   ):
     return
@@ -1717,6 +1724,7 @@ def maybe_start_shellfwd(args: argparse.Namespace) -> None:
     record.shellfwd_pid = shellfwd_pid
     record.shellfwd_log_file = shellfwd_log_file
     record.shellfwd_tray = shell_tray
+    record.shellfwd_theme = shell_theme
     save_session_record(record)
 
 
@@ -3755,6 +3763,9 @@ def _session_record_summary(record: SessionRecord) -> dict[str, Any]:
     if record.shellfwd_tray is not None:
       shellfwd_summary['tray'] = record.shellfwd_tray
 
+    if record.shellfwd_theme is not None:
+      shellfwd_summary['theme'] = record.shellfwd_theme
+
     summary['shellfwd'] = shellfwd_summary
 
   return summary
@@ -4229,10 +4240,20 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
           feature_suffix = (
               f'  mic={"enabled" if helper["mic_forwarding"] else "disabled"}'
           )
-        elif helper_name == 'shellfwd' and isinstance(helper.get('tray'), bool):
-          feature_suffix = (
-              f'  tray={"enabled" if helper["tray"] else "disabled"}'
-          )
+        elif helper_name == 'shellfwd':
+          shell_features: list[str] = []
+          if isinstance(helper.get('tray'), bool):
+            shell_features.append(
+                f'tray={"enabled" if helper["tray"] else "disabled"}'
+            )
+
+          if isinstance(helper.get('theme'), bool):
+            shell_features.append(
+                f'theme={"enabled" if helper["theme"] else "disabled"}'
+            )
+
+          if shell_features:
+            feature_suffix = '  ' + '  '.join(shell_features)
 
         lines.append(
             f'  {helper_name + ":":<10} {helper_status}'
@@ -4271,8 +4292,12 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
             helper_st = 'active' if helper.get('alive') else 'stopped'
             if name == 'audiofwd' and helper.get('mic_forwarding') is True:
               helper_st = f'{helper_st}+mic'
-            elif name == 'shellfwd' and helper.get('tray') is True:
-              helper_st = f'{helper_st}+tray'
+            elif name == 'shellfwd':
+              if helper.get('tray') is True:
+                helper_st = f'{helper_st}+tray'
+
+              if helper.get('theme') is True:
+                helper_st = f'{helper_st}+theme'
 
             helper_parts.append(f'{name}={helper_st}')
 
@@ -6617,6 +6642,7 @@ _LAUNCHER_CONFIG_SPECS: Mapping[str, _LauncherOptionSpec] = {
     ),
     'shellfwd_args': _LauncherOptionSpec('shellfwd_args', 'args_list', ()),
     'shell_tray': _LauncherOptionSpec('shell_tray', 'bool', False),
+    'shell_theme': _LauncherOptionSpec('shell_theme', 'bool', True),
     'wprsc_path': _LauncherOptionSpec('wprsc_path', 'non_empty_str', 'wprsc'),
     'wprsc_wayland_debug': _LauncherOptionSpec(
         'wprsc_wayland_debug', 'bool', False
@@ -7293,6 +7319,17 @@ def build_parser() -> argparse.ArgumentParser:
           'Opt in to org.kde.StatusNotifierItem / com.canonical.dbusmenu'
           ' system-tray proxying over the shellfwd tunnel (default False;'
           ' requires --shell-forwarding=True).'
+      ),
+  )
+  parser.add_argument(
+      '--shell-theme',
+      type=boolean,
+      choices=[True, False],
+      default=argparse.SUPPRESS,
+      help=(
+          'Sync local desktop light/dark/high-contrast appearance'
+          ' (org.freedesktop.portal.Settings) over the shellfwd tunnel when'
+          ' --shell-forwarding=True (default True).'
       ),
   )
   parser.add_argument(

@@ -21,6 +21,7 @@ use nix::sys::eventfd::EfdFlags;
 use nix::sys::eventfd::EventFd;
 
 use super::*;
+use crate::protocol::AppearanceSettings;
 use crate::protocol::NotificationHints;
 use crate::protocol::NotifyRequest;
 use crate::protocol::TrayActionKind;
@@ -32,6 +33,7 @@ use crate::protocol::read_frame;
 use crate::protocol::read_header;
 use crate::protocol::write_frame;
 use crate::protocol::write_header;
+use crate::theme_dbus::NoopLocalThemeBus;
 use crate::tray_dbus::NoopLocalTrayBus;
 
 #[test]
@@ -270,6 +272,65 @@ fn client_tray_frame_and_event_transitions_respect_capability_negotiation() {
 }
 
 #[derive(Default)]
+struct PureMockLocalTheme {
+    current: Option<AppearanceSettings>,
+    pending_updates: Vec<AppearanceSettings>,
+}
+
+impl LocalThemeBus for PureMockLocalTheme {
+    fn wakeup_fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+
+    fn query_current(&mut self) -> Result<Option<AppearanceSettings>> {
+        Ok(self.current)
+    }
+
+    fn drain_updates(&mut self) -> Vec<AppearanceSettings> {
+        std::mem::take(&mut self.pending_updates)
+    }
+}
+
+#[test]
+fn client_theme_updates_respect_capability_negotiation() {
+    let mut theme = PureMockLocalTheme::default();
+    let mut write_queue = WriteQueue::default();
+    let dark = AppearanceSettings {
+        color_scheme: 1,
+        contrast: 1,
+    };
+
+    // Without CAP_THEME negotiated, queued theme updates are drained and ignored.
+    theme.pending_updates.push(dark);
+    assert!(handle_local_theme_updates(
+        &mut theme,
+        CAP_NOTIFICATIONS,
+        &mut write_queue,
+    ));
+    assert!(theme.pending_updates.is_empty());
+    assert!(write_queue.is_empty());
+
+    // With CAP_THEME negotiated, queued theme updates enqueue Frame::ThemeUpdate.
+    theme.pending_updates.push(dark);
+    assert!(handle_local_theme_updates(
+        &mut theme,
+        CAP_NOTIFICATIONS | CAP_THEME,
+        &mut write_queue,
+    ));
+    assert!(!write_queue.is_empty());
+
+    let mut wire = Vec::new();
+    write_queue.flush_to(&mut wire).unwrap();
+    let mut decoder = FrameDecoder::new();
+    decoder.push_bytes(&wire);
+    assert_eq!(
+        decoder.next_frame().unwrap(),
+        Some(Frame::ThemeUpdate(dark)),
+    );
+    assert_eq!(decoder.next_frame().unwrap(), None);
+}
+
+#[derive(Default)]
 struct MockLocalState {
     next_local_id: u32,
     received: Vec<(u32, String, String)>,
@@ -372,22 +433,24 @@ fn client_translates_ids_applies_prefix_and_relays_signals() {
     let client_shutdown = Arc::clone(&shutdown);
     let client_thread = thread::spawn(move || {
         let mut tray = NoopLocalTrayBus;
+        let mut theme = NoopLocalThemeBus;
         run_client_on_stream(
             client_stream,
             &cfg,
             &mut bus,
             &mut tray,
+            &mut theme,
             client_shutdown.as_fd(),
         )
         .unwrap()
     });
 
-    // Server side of handshake.
+    // Server side of handshake (ClientConfig::default() requests CAP_THEME too).
     read_header(&mut peer).unwrap();
     assert_eq!(
         read_frame(&mut peer).unwrap(),
         Frame::ClientHello {
-            capabilities: CAP_NOTIFICATIONS,
+            capabilities: CAP_NOTIFICATIONS | CAP_THEME,
         },
     );
     write_header(&mut peer).unwrap();

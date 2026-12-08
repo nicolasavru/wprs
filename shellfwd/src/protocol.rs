@@ -50,6 +50,11 @@ pub const CAP_NOTIFICATIONS: u32 = 0x0001;
 /// `com.canonical.dbusmenu` system-tray proxying.
 pub const CAP_TRAY: u32 = 0x0002;
 
+/// Capability bit negotiated in [`Frame::ClientHello`] and
+/// [`Frame::ServerHello`] for `org.freedesktop.portal.Settings` desktop
+/// appearance (`color-scheme` and `contrast`) sync.
+pub const CAP_THEME: u32 = 0x0004;
+
 /// Maximum width or height in pixels for [`TrayPixmap`].
 pub const MAX_TRAY_PIXMAP_DIM: i32 = 256;
 
@@ -584,6 +589,31 @@ pub struct TrayMenuEvent {
     pub timestamp: u32,
 }
 
+/// Desktop appearance settings synced via `org.freedesktop.portal.Settings`
+/// (`org.freedesktop.appearance` `color-scheme` and `contrast`).
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AppearanceSettings {
+    /// `org.freedesktop.appearance` `color-scheme`: `0` = no preference,
+    /// `1` = prefer dark, `2` = prefer light.
+    pub color_scheme: u32,
+    /// `org.freedesktop.appearance` `contrast`: `0` = normal, `1` = high.
+    pub contrast: u32,
+}
+
+impl AppearanceSettings {
+    /// Validates that `color_scheme` is in `0..=2` and `contrast` is in
+    /// `0..=1`.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.color_scheme > 2 {
+            return Err("AppearanceSettings color_scheme must be 0, 1, or 2");
+        }
+        if self.contrast > 1 {
+            return Err("AppearanceSettings contrast must be 0 or 1");
+        }
+        Ok(())
+    }
+}
+
 /// One framed CBOR message on a `shellfwd` Unix stream connection.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Frame {
@@ -616,6 +646,8 @@ pub enum Frame {
     },
     /// Local user triggered a `com.canonical.dbusmenu.Event` on a menu item.
     TrayMenuEvent(TrayMenuEvent),
+    /// Local desktop appearance (`color-scheme` and `contrast`) update.
+    ThemeUpdate(AppearanceSettings),
     /// Liveness ping.
     Ping,
     /// Liveness pong.
@@ -931,6 +963,7 @@ pub fn validate_frame(frame: &Frame) -> Result<(), &'static str> {
             }
             Ok(())
         },
+        Frame::ThemeUpdate(settings) => settings.validate(),
         Frame::Error(msg) => {
             if msg.len() > MAX_ERROR_MESSAGE_LEN {
                 return Err("Error message exceeds 256 bytes");

@@ -48,6 +48,7 @@ use crate::notifications::NotificationIdMap;
 use crate::notifications::format_summary_with_prefix;
 use crate::notifications::validate_prefix;
 use crate::protocol::CAP_NOTIFICATIONS;
+use crate::protocol::CAP_THEME;
 use crate::protocol::CAP_TRAY;
 use crate::protocol::Frame;
 use crate::protocol::FrameDecoder;
@@ -55,6 +56,7 @@ use crate::protocol::MAGIC_HEADER;
 use crate::protocol::ProtocolError;
 use crate::protocol::WriteQueue;
 use crate::protocol::encode_frame_vec;
+use crate::theme_dbus::LocalThemeBus;
 use crate::tray_dbus::LocalTrayBus;
 use crate::tray_dbus::LocalTrayEvent;
 
@@ -94,6 +96,9 @@ pub struct ClientConfig {
     /// Opt in to `org.kde.StatusNotifierItem` / `com.canonical.dbusmenu`
     /// system-tray proxying (`false` by default).
     pub tray: bool,
+    /// Sync local desktop appearance (`org.freedesktop.portal.Settings`
+    /// `color-scheme` and `contrast`) to `shellfwdd` (`true` by default).
+    pub theme: bool,
 }
 
 impl Default for ClientConfig {
@@ -107,6 +112,7 @@ impl Default for ClientConfig {
             keepalive_timeout: DEFAULT_KEEPALIVE_TIMEOUT,
             max_tracked_notifications: MAX_TRACKED_NOTIFICATIONS,
             tray: false,
+            theme: true,
         }
     }
 }
@@ -388,6 +394,30 @@ fn handle_local_tray_events<T: LocalTrayBus>(
     true
 }
 
+fn handle_local_theme_updates<H: LocalThemeBus>(
+    theme: &mut H,
+    negotiated_caps: u32,
+    write_queue: &mut WriteQueue,
+) -> bool {
+    let updates = theme.drain_updates();
+    if negotiated_caps & CAP_THEME == 0 {
+        return true;
+    }
+    for settings in updates {
+        match write_queue.enqueue_frame(&Frame::ThemeUpdate(settings)) {
+            Ok(true) => {},
+            Ok(false) => {
+                warn!("Outbound queue full while forwarding ThemeUpdate; disconnecting.");
+                return false;
+            },
+            Err(err) => {
+                warn!("Failed encoding local ThemeUpdate frame: {err}");
+            },
+        }
+    }
+    true
+}
+
 fn handle_server_frame<B: LocalNotificationBus, T: LocalTrayBus>(
     frame: Frame,
     config: &ClientConfig,
@@ -505,22 +535,25 @@ fn handle_server_frame<B: LocalNotificationBus, T: LocalTrayBus>(
     }
 }
 
-fn run_client_session_body<B: LocalNotificationBus, T: LocalTrayBus>(
+fn run_client_session_body<B: LocalNotificationBus, T: LocalTrayBus, H: LocalThemeBus>(
     mut stream: UnixStream,
     config: &ClientConfig,
     bus: &mut B,
     tray: &mut T,
+    theme: &mut H,
     shutdown_fd: BorrowedFd<'_>,
 ) -> Result<SessionOutcome> {
     stream
         .set_nonblocking(true)
         .context("Failed to set client socket non-blocking.")?;
 
-    let requested_caps = if config.tray {
-        CAP_NOTIFICATIONS | CAP_TRAY
-    } else {
-        CAP_NOTIFICATIONS
-    };
+    let mut requested_caps = CAP_NOTIFICATIONS;
+    if config.tray {
+        requested_caps |= CAP_TRAY;
+    }
+    if config.theme {
+        requested_caps |= CAP_THEME;
+    }
 
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut write_queue = WriteQueue::default();
@@ -555,10 +588,16 @@ fn run_client_session_body<B: LocalNotificationBus, T: LocalTrayBus>(
             "System-tray proxying was requested (--tray), but shellfwdd did not negotiate CAP_TRAY."
         );
     }
+    if config.theme && negotiated_caps & CAP_THEME == 0 {
+        info!(
+            "Desktop theme sync was requested (--theme), but shellfwdd did not negotiate CAP_THEME."
+        );
+    }
 
     // Discard stale local signals accumulated while disconnected.
     let _ = bus.drain_signals();
     let _ = tray.drain_events();
+    let _ = theme.drain_updates();
 
     if negotiated_caps & CAP_NOTIFICATIONS != 0 {
         match bus.get_capabilities() {
@@ -575,6 +614,29 @@ fn run_client_session_body<B: LocalNotificationBus, T: LocalTrayBus>(
             },
             Err(err) => {
                 warn!("Failed querying local org.freedesktop.Notifications capabilities: {err:#}");
+            },
+        }
+    }
+
+    if negotiated_caps & CAP_THEME != 0 {
+        match theme.query_current() {
+            Ok(Some(settings)) => {
+                debug!(
+                    color_scheme = settings.color_scheme,
+                    contrast = settings.contrast,
+                    "Queried local desktop appearance settings.",
+                );
+                if let Err(err) = write_queue.enqueue_frame(&Frame::ThemeUpdate(settings)) {
+                    warn!("Failed encoding initial ThemeUpdate: {err}");
+                }
+            },
+            Ok(None) => {
+                debug!(
+                    "Local org.freedesktop.portal.Settings unavailable; waiting for portal signals."
+                );
+            },
+            Err(err) => {
+                warn!("Failed querying local org.freedesktop.portal.Settings: {err:#}");
             },
         }
     }
@@ -636,21 +698,30 @@ fn run_client_session_body<B: LocalNotificationBus, T: LocalTrayBus>(
         if !write_queue.is_empty() {
             sock_events |= PollFlags::POLLOUT;
         }
-        let mut fds = Vec::with_capacity(4);
+        let mut fds = Vec::with_capacity(5);
         fds.push(PollFd::new(stream.as_fd(), sock_events));
         fds.push(PollFd::new(bus.wakeup_fd(), PollFlags::POLLIN));
         fds.push(PollFd::new(shutdown_fd, PollFlags::POLLIN));
-        if let Some(tray_fd) = tray.wakeup_fd() {
+        let tray_idx = tray.wakeup_fd().map(|tray_fd| {
+            let idx = fds.len();
             fds.push(PollFd::new(tray_fd, PollFlags::POLLIN));
-        }
+            idx
+        });
+        let theme_idx = theme.wakeup_fd().map(|theme_fd| {
+            let idx = fds.len();
+            fds.push(PollFd::new(theme_fd, PollFlags::POLLIN));
+            idx
+        });
         poll_interruptible(&mut fds, timeout)?;
 
         let sock_revents = fds[0].revents().unwrap_or_else(PollFlags::empty);
         let bus_revents = fds[1].revents().unwrap_or_else(PollFlags::empty);
         let shutdown_revents = fds[2].revents().unwrap_or_else(PollFlags::empty);
-        let tray_revents = fds
-            .get(3)
-            .and_then(PollFd::revents)
+        let tray_revents = tray_idx
+            .and_then(|idx| fds[idx].revents())
+            .unwrap_or_else(PollFlags::empty);
+        let theme_revents = theme_idx
+            .and_then(|idx| fds[idx].revents())
             .unwrap_or_else(PollFlags::empty);
 
         if shutdown_revents.intersects(PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLNVAL)
@@ -676,6 +747,16 @@ fn run_client_session_body<B: LocalNotificationBus, T: LocalTrayBus>(
         if !disconnect && tray_revents.contains(PollFlags::POLLIN) {
             let prev_bytes = write_queue.queued_bytes();
             if !handle_local_tray_events(tray, negotiated_caps, &mut write_queue) {
+                disconnect = true;
+            }
+            if write_queue.queued_bytes() > prev_bytes {
+                enqueued_output = true;
+            }
+        }
+
+        if !disconnect && theme_revents.contains(PollFlags::POLLIN) {
+            let prev_bytes = write_queue.queued_bytes();
+            if !handle_local_theme_updates(theme, negotiated_caps, &mut write_queue) {
                 disconnect = true;
             }
             if write_queue.queued_bytes() > prev_bytes {
@@ -787,15 +868,16 @@ fn run_client_session_body<B: LocalNotificationBus, T: LocalTrayBus>(
 /// Runs a single connected `shellfwd` session over `stream` until `shutdown_fd`
 /// fires or the peer disconnects, always unexporting any proxied local tray
 /// objects before returning.
-pub fn run_client_on_stream<B: LocalNotificationBus, T: LocalTrayBus>(
+pub fn run_client_on_stream<B: LocalNotificationBus, T: LocalTrayBus, H: LocalThemeBus>(
     stream: UnixStream,
     config: &ClientConfig,
     bus: &mut B,
     tray: &mut T,
+    theme: &mut H,
     shutdown_fd: BorrowedFd<'_>,
 ) -> Result<SessionOutcome> {
     validate_client_config(config)?;
-    let outcome = run_client_session_body(stream, config, bus, tray, shutdown_fd);
+    let outcome = run_client_session_body(stream, config, bus, tray, theme, shutdown_fd);
     tray.clear_all();
     outcome
 }
@@ -803,11 +885,12 @@ pub fn run_client_on_stream<B: LocalNotificationBus, T: LocalTrayBus>(
 /// Connects to `socket_path` and runs [`run_client_on_stream`], automatically
 /// reconnecting with bounded exponential backoff (`200 ms..=5 s` by default)
 /// when `config.reconnect` is `true`.
-pub fn run_client<B: LocalNotificationBus, T: LocalTrayBus>(
+pub fn run_client<B: LocalNotificationBus, T: LocalTrayBus, H: LocalThemeBus>(
     socket_path: &Path,
     config: ClientConfig,
     bus: &mut B,
     tray: &mut T,
+    theme: &mut H,
     shutdown_fd: BorrowedFd<'_>,
 ) -> Result<()> {
     validate_client_config(&config)?;
@@ -819,31 +902,33 @@ pub fn run_client<B: LocalNotificationBus, T: LocalTrayBus>(
         }
 
         match UnixStream::connect(socket_path) {
-            Ok(stream) => match run_client_on_stream(stream, &config, bus, tray, shutdown_fd) {
-                Ok(SessionOutcome::Shutdown) => break,
-                Ok(SessionOutcome::Disconnected {
-                    handshake_completed,
-                }) => {
-                    if !config.reconnect {
-                        break;
-                    }
-                    if handshake_completed {
-                        backoff = config.reconnect_initial_backoff;
-                    }
-                    info!(
-                        retry_ms = backoff.as_millis(),
-                        "Disconnected from shellfwdd; will reconnect.",
-                    );
-                },
-                Err(err) => {
-                    if !config.reconnect {
-                        return Err(err);
-                    }
-                    warn!(
-                        retry_ms = backoff.as_millis(),
-                        "shellfwd session error ({err:#}); will reconnect.",
-                    );
-                },
+            Ok(stream) => {
+                match run_client_on_stream(stream, &config, bus, tray, theme, shutdown_fd) {
+                    Ok(SessionOutcome::Shutdown) => break,
+                    Ok(SessionOutcome::Disconnected {
+                        handshake_completed,
+                    }) => {
+                        if !config.reconnect {
+                            break;
+                        }
+                        if handshake_completed {
+                            backoff = config.reconnect_initial_backoff;
+                        }
+                        info!(
+                            retry_ms = backoff.as_millis(),
+                            "Disconnected from shellfwdd; will reconnect.",
+                        );
+                    },
+                    Err(err) => {
+                        if !config.reconnect {
+                            return Err(err);
+                        }
+                        warn!(
+                            retry_ms = backoff.as_millis(),
+                            "shellfwd session error ({err:#}); will reconnect.",
+                        );
+                    },
+                }
             },
             Err(err) => {
                 if !config.reconnect {
