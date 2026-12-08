@@ -20601,7 +20601,10 @@ fn e2e_open_url_disabled_by_default_and_opt_in_forwarding() {
     h.pump_until(
         DEFAULT_TIMEOUT,
         "wprsd observes disconnect and fails pending open URL",
-        |h| !h.server.state().serializer.other_end_connected(),
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.server.state().pending_open_url_count() == 0
+        },
     );
     let disc_err = reply_rx
         .try_recv()
@@ -20852,6 +20855,7 @@ fn e2e_open_url_loopback_forwarding() {
     h.disconnect_client();
     h.pump_until(DEFAULT_TIMEOUT, "wprsd observes final disconnect", |h| {
         !h.server.state().serializer.other_end_connected()
+            && h.server.state().authorized_loopback_port_count() == 0
     });
     assert_eq!(h.server.state().authorized_loopback_port_count(), 0);
     let rebound = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, disc_port)).unwrap();
@@ -21717,7 +21721,10 @@ fn e2e_cross_machine_file_dnd_bidirectional_and_safety() {
     h.pump_until(
         DEFAULT_TIMEOUT,
         "wprsd observes disconnect and clears staged file drops",
-        |h| !h.server.state().serializer.other_end_connected(),
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.server.state().staged_file_drop_count() == 0
+        },
     );
     assert!(
         !server_drop_dir.exists(),
