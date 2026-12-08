@@ -14,7 +14,8 @@
 
 //! Local `audiofwd` playback client with `poll(2)` + 20 ms playout ticker,
 //! adaptive jitter buffer, Opus FEC/PLC fade-out, extended-DTX playback idle
-//! pause, and bounded-backoff auto-reconnect.
+//! pause, bounded-backoff auto-reconnect, and optional (disabled by default)
+//! reverse mono Opus microphone capture.
 
 #![forbid(unsafe_code)]
 
@@ -40,23 +41,42 @@ use tracing::info;
 use tracing::warn;
 
 use crate::codec::AudioDecoder;
-use crate::codec::apply_plc_fade_out;
+use crate::codec::AudioEncoder;
+use crate::codec::AudioEncoderFactory;
+use crate::codec::ChannelLayout;
+use crate::codec::OpusAudioEncoder;
+use crate::codec::OpusAudioEncoderFactory;
+use crate::dtx::DtxConfig;
+pub use crate::jitter::DEFAULT_IDLE_PAUSE_FRAMES;
 use crate::jitter::JitterBuffer;
 use crate::jitter::JitterConfig;
-use crate::jitter::PlayoutDecision;
+use crate::jitter::PlayoutDriver;
+use crate::protocol::DEFAULT_MIC_BITRATE_KBPS;
 use crate::protocol::FRAME_DURATION_MS;
-use crate::protocol::FRAME_SAMPLES_INTERLEAVED;
 use crate::protocol::FRAME_SAMPLES_PER_CH;
 use crate::protocol::Frame;
 use crate::protocol::FrameDecoder;
+use crate::protocol::HELLO_FLAG_MIC_ENABLED;
 use crate::protocol::MAGIC_HEADER;
+use crate::protocol::MONO_FRAME_SAMPLES;
 use crate::protocol::ProtocolError;
 use crate::protocol::SAMPLE_RATE;
 use crate::protocol::STEREO_CHANNELS;
+use crate::protocol::STREAM_MIC;
 use crate::protocol::STREAM_PLAYBACK;
 use crate::protocol::WriteQueue;
 use crate::protocol::encode_frame_vec;
+use crate::protocol::is_valid_bitrate_kbps;
+use crate::pulse::AudioCapture;
+use crate::pulse::AudioCaptureFactory;
 use crate::pulse::AudioPlayback;
+use crate::pulse::CaptureRead;
+use crate::pulse::PulseCliCapture;
+use crate::pulse::PulseCliCaptureFactory;
+use crate::server::CaptureSender;
+use crate::server::DEFAULT_CAPTURE_SUSPEND_KEEPALIVE;
+use crate::server::DEFAULT_CAPTURE_SUSPEND_TIMEOUT;
+use crate::server::DEFAULT_MAX_QUEUED_AUDIO_FRAMES;
 
 #[cfg(test)]
 #[path = "client_tests.rs"]
@@ -68,18 +88,115 @@ pub const DEFAULT_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(20
 /// Default maximum reconnect backoff (`5 s`).
 pub const DEFAULT_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
-/// Default consecutive silence frames (`25 * 20 ms = 500 ms`) before pausing
-/// the local playback stream so local audio hardware can suspend.
-pub const DEFAULT_IDLE_PAUSE_FRAMES: u32 = 25;
+/// Default cooldown between local microphone reopen attempts after device
+/// unplug/EOF (`2 s`).
+pub const DEFAULT_MIC_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const FRAME_INTERVAL: Duration = Duration::from_millis(FRAME_DURATION_MS as u64);
 const READ_CHUNK_SIZE: usize = 8192;
-const MAX_TICKS_PER_WAKE: usize = 4;
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Configuration for the local `audiofwd` playback client.
+/// Factory opening a local mono microphone capture stream and Opus encoder
+/// only when the user explicitly opted into `--mic` AND `audiofwdd` confirmed
+/// [`HELLO_FLAG_MIC_ENABLED`].
+pub trait MicInputFactory: Send + Sync {
+    /// Concrete local mono capture stream.
+    type Capture: AudioCapture;
+    /// Concrete mono VoIP encoder.
+    type Encoder: AudioEncoder;
+
+    /// Opens a fresh local mono microphone capture stream.
+    fn open_capture(&self) -> Result<Self::Capture>;
+
+    /// Creates a mono microphone encoder for `bitrate_kbps` and `dtx_enabled`.
+    fn create_encoder(&self, bitrate_kbps: u16, dtx_enabled: bool) -> Result<Self::Encoder>;
+}
+
+/// Uninhabited pure-Rust placeholder audio device for [`NoMicInput`].
+#[derive(Debug)]
+pub enum DisabledMicInput {}
+
+impl AudioCapture for DisabledMicInput {
+    fn layout(&self) -> ChannelLayout {
+        match *self {}
+    }
+
+    fn poll_fd(&self) -> BorrowedFd<'_> {
+        match *self {}
+    }
+
+    fn try_read_frame(&mut self, _out: &mut [i16]) -> io::Result<CaptureRead> {
+        match *self {}
+    }
+}
+
+impl AudioEncoder for DisabledMicInput {
+    fn layout(&self) -> ChannelLayout {
+        match *self {}
+    }
+
+    fn encode_frame(&mut self, _pcm: &[i16]) -> Result<Vec<u8>> {
+        match *self {}
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        match *self {}
+    }
+}
+
+/// Stateless [`MicInputFactory`] placeholder for playback-only clients.
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NoMicInput;
+
+impl MicInputFactory for NoMicInput {
+    type Capture = DisabledMicInput;
+    type Encoder = DisabledMicInput;
+
+    fn open_capture(&self) -> Result<Self::Capture> {
+        bail!("Local microphone capture is disabled.")
+    }
+
+    fn create_encoder(&self, _bitrate_kbps: u16, _dtx_enabled: bool) -> Result<Self::Encoder> {
+        bail!("Local microphone capture is disabled.")
+    }
+}
+
+/// Production [`MicInputFactory`] spawning 1-channel `parec` and mono VoIP
+/// [`OpusAudioEncoder`] instances.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct PulseCliMicInputFactory {
+    capture: PulseCliCaptureFactory,
+    encoder: OpusAudioEncoderFactory,
+}
+
+impl PulseCliMicInputFactory {
+    /// Validates optional `device` and creates a lazy mono microphone factory
+    /// without opening any local capture stream yet.
+    pub fn try_new(device: Option<String>) -> Result<Self> {
+        let capture = PulseCliCaptureFactory::try_new_source(device, ChannelLayout::Mono)?;
+        Ok(Self {
+            capture,
+            encoder: OpusAudioEncoderFactory::new(ChannelLayout::Mono),
+        })
+    }
+}
+
+impl MicInputFactory for PulseCliMicInputFactory {
+    type Capture = PulseCliCapture;
+    type Encoder = OpusAudioEncoder;
+
+    fn open_capture(&self) -> Result<Self::Capture> {
+        self.capture.open_capture()
+    }
+
+    fn create_encoder(&self, bitrate_kbps: u16, dtx_enabled: bool) -> Result<Self::Encoder> {
+        self.encoder.create_encoder(bitrate_kbps, dtx_enabled)
+    }
+}
+
+/// Configuration for the local `audiofwd` playback (and optional reverse mic)
+/// client.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct ClientConfig {
     /// Optional target Opus bitrate override requested in `ClientHello`.
@@ -100,6 +217,25 @@ pub struct ClientConfig {
     pub keepalive_interval: Duration,
     /// Maximum wait for `Frame::Pong` after sending a keepalive `Frame::Ping`.
     pub keepalive_timeout: Duration,
+    /// Opt-in reverse mono microphone forwarding (`false` by default).
+    pub mic_enabled: bool,
+    /// Target Opus bitrate in kbps for reverse mono VoIP mic (`16..=510`,
+    /// default `30`).
+    pub mic_bitrate_kbps: u16,
+    /// Enable DTX silence suppression on reverse mic (`true` by default).
+    pub mic_dtx: bool,
+    /// PCM DTX silence detector parameters for reverse mic (`enabled` is
+    /// overridden by `mic_dtx`).
+    pub mic_dtx_config: DtxConfig,
+    /// Maximum unsent outbound `STREAM_MIC` frames queued before shedding.
+    pub max_queued_mic_frames: usize,
+    /// Cooldown between local mic reopen attempts after device unplug/EOF.
+    pub mic_retry_interval: Duration,
+    /// Capture inactivity duration before emitting a `STREAM_MIC` silence
+    /// marker.
+    pub mic_suspend_timeout: Duration,
+    /// Keepalive interval for `STREAM_MIC` silence markers while suspended.
+    pub mic_suspend_keepalive: Duration,
 }
 
 impl Default for ClientConfig {
@@ -114,6 +250,14 @@ impl Default for ClientConfig {
             reconnect_max_backoff: DEFAULT_RECONNECT_MAX_BACKOFF,
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             keepalive_timeout: DEFAULT_KEEPALIVE_TIMEOUT,
+            mic_enabled: false,
+            mic_bitrate_kbps: DEFAULT_MIC_BITRATE_KBPS,
+            mic_dtx: true,
+            mic_dtx_config: DtxConfig::default(),
+            max_queued_mic_frames: DEFAULT_MAX_QUEUED_AUDIO_FRAMES,
+            mic_retry_interval: DEFAULT_MIC_RETRY_INTERVAL,
+            mic_suspend_timeout: DEFAULT_CAPTURE_SUSPEND_TIMEOUT,
+            mic_suspend_keepalive: DEFAULT_CAPTURE_SUSPEND_KEEPALIVE,
         }
     }
 }
@@ -181,7 +325,11 @@ fn timeout_until(deadline: Instant) -> Option<PollTimeout> {
 }
 
 enum ServerHandshakeResult {
-    Ready { bitrate_bps: u32, dtx_enabled: bool },
+    Ready {
+        bitrate_bps: u32,
+        dtx_enabled: bool,
+        flags: u16,
+    },
     Shutdown,
 }
 
@@ -233,7 +381,7 @@ fn read_server_handshake(
                     frame_samples,
                     bitrate_bps,
                     dtx_enabled,
-                    flags: _,
+                    flags,
                 } => {
                     if sample_rate != SAMPLE_RATE
                         || channels != STEREO_CHANNELS
@@ -246,6 +394,7 @@ fn read_server_handshake(
                     Ok(ServerHandshakeResult::Ready {
                         bitrate_bps,
                         dtx_enabled,
+                        flags,
                     })
                 },
                 Frame::Error(msg) => bail!("audiofwdd rejected session: {msg}"),
@@ -279,104 +428,115 @@ fn read_server_handshake(
     }
 }
 
-struct PlayoutDriver<D: AudioDecoder, P: AudioPlayback> {
-    jitter: JitterBuffer,
-    decoder: D,
-    playback: P,
-    idle_pause_frames: u32,
-    consecutive_silence_frames: u32,
-    pcm_buf: [i16; FRAME_SAMPLES_INTERLEAVED],
+struct ActiveMic<C: AudioCapture, E: AudioEncoder> {
+    capture: Option<C>,
+    sender: CaptureSender<E>,
+    retry_at: Option<Instant>,
 }
 
-impl<D: AudioDecoder, P: AudioPlayback> PlayoutDriver<D, P> {
-    fn new(jitter: JitterBuffer, decoder: D, playback: P, idle_pause_frames: u32) -> Self {
-        Self {
-            jitter,
-            decoder,
-            playback,
-            idle_pause_frames,
-            consecutive_silence_frames: 0,
-            pcm_buf: [0i16; FRAME_SAMPLES_INTERLEAVED],
+impl<C: AudioCapture, E: AudioEncoder> ActiveMic<C, E> {
+    fn next_deadline(&self, config: &ClientConfig) -> Instant {
+        match (&self.capture, self.retry_at) {
+            (Some(_), _) => self
+                .sender
+                .next_suspend_deadline(config.mic_suspend_timeout, config.mic_suspend_keepalive),
+            (None, Some(at)) => at,
+            (None, None) => Instant::now() + config.mic_retry_interval,
         }
     }
+}
 
-    fn is_parked_idle(&self) -> bool {
-        self.jitter.is_in_dtx_silence() && !self.playback.is_active()
+fn init_active_mic<M: MicInputFactory>(
+    config: &ClientConfig,
+    mic_factory: &M,
+) -> Option<ActiveMic<M::Capture, M::Encoder>> {
+    let encoder = match mic_factory.create_encoder(config.mic_bitrate_kbps, config.mic_dtx) {
+        Ok(enc) => enc,
+        Err(err) => {
+            warn!(
+                "Failed to initialize local microphone Opus encoder ({err:#}); continuing with playback only.",
+            );
+            return None;
+        },
+    };
+    if encoder.layout() != ChannelLayout::Mono {
+        warn!(
+            layout = ?encoder.layout(),
+            "Local microphone encoder must use mono layout; continuing with playback only.",
+        );
+        return None;
     }
 
-    fn handle_silence_tick(&mut self) {
-        if !self.playback.is_active() {
-            return;
-        }
-        self.consecutive_silence_frames = self.consecutive_silence_frames.saturating_add(1);
-        if self.consecutive_silence_frames >= self.idle_pause_frames {
-            if let Err(err) = self.playback.pause_idle() {
-                warn!("Failed pausing idle local playback stream: {err:#}");
-            }
-            if let Err(err) = self.decoder.reset() {
-                debug!("Decoder reset on extended silence returned error: {err:#}");
-            }
-        } else {
-            self.pcm_buf.fill(0);
-            if let Err(err) = self.playback.write_frame(&self.pcm_buf) {
-                warn!("Local playback silence frame write failed: {err:#}");
-            }
-        }
-    }
+    let now = Instant::now();
+    let mut dtx_cfg = config.mic_dtx_config;
+    dtx_cfg.enabled = config.mic_dtx;
+    let sender = CaptureSender::new(STREAM_MIC, encoder, dtx_cfg, now);
 
-    fn tick_once(&mut self) {
-        let max_plc = self.jitter.config().max_plc_frames;
-        match self.jitter.tick_playout() {
-            PlayoutDecision::DecodePacket(opus_data) => {
-                self.consecutive_silence_frames = 0;
-                if let Err(err) = self.decoder.decode_packet(&opus_data, &mut self.pcm_buf) {
-                    warn!("Opus packet decode failed ({err:#}); falling back to PLC.");
-                    if let Err(plc_err) = self.decoder.decode_plc(&mut self.pcm_buf) {
-                        warn!("Fallback PLC decode failed: {plc_err:#}");
-                        self.pcm_buf.fill(0);
-                    }
-                }
-                if let Err(err) = self.playback.write_frame(&self.pcm_buf) {
-                    warn!("Local playback write failed: {err:#}");
-                }
-            },
-            PlayoutDecision::DecodeFec(next_packet) => {
-                self.consecutive_silence_frames = 0;
-                if let Err(err) = self.decoder.decode_fec(&next_packet, &mut self.pcm_buf) {
-                    debug!("Opus FEC decode failed ({err:#}); falling back to PLC.");
-                    if let Err(plc_err) = self.decoder.decode_plc(&mut self.pcm_buf) {
-                        warn!("Fallback PLC decode failed: {plc_err:#}");
-                        self.pcm_buf.fill(0);
-                    }
-                }
-                if let Err(err) = self.playback.write_frame(&self.pcm_buf) {
-                    warn!("Local playback write failed: {err:#}");
-                }
-            },
-            PlayoutDecision::ConcealLoss { consecutive_plc } => {
-                if consecutive_plc <= max_plc.saturating_add(1) {
-                    self.consecutive_silence_frames = 0;
-                    if let Err(err) = self.decoder.decode_plc(&mut self.pcm_buf) {
-                        warn!("Opus PLC decode failed: {err:#}");
-                        self.pcm_buf.fill(0);
-                    }
-                    apply_plc_fade_out(&mut self.pcm_buf, consecutive_plc, max_plc);
-                    if let Err(err) = self.playback.write_frame(&self.pcm_buf) {
-                        warn!("Local playback PLC write failed: {err:#}");
-                    }
-                } else {
-                    self.handle_silence_tick();
-                }
-            },
-            PlayoutDecision::Silence => {
-                self.handle_silence_tick();
-            },
-        }
+    match mic_factory.open_capture() {
+        Ok(cap) if cap.layout() == ChannelLayout::Mono => {
+            info!(
+                bitrate_kbps = config.mic_bitrate_kbps,
+                dtx = config.mic_dtx,
+                "Reverse mono Opus microphone capture active.",
+            );
+            Some(ActiveMic {
+                capture: Some(cap),
+                sender,
+                retry_at: None,
+            })
+        },
+        Ok(cap) => {
+            warn!(
+                layout = ?cap.layout(),
+                "Local microphone capture must use mono layout; continuing with playback only.",
+            );
+            None
+        },
+        Err(err) => {
+            warn!(
+                retry_ms = config.mic_retry_interval.as_millis(),
+                "Failed to open local microphone capture ({err:#}); keeping playback alive and retrying.",
+            );
+            Some(ActiveMic {
+                capture: None,
+                sender,
+                retry_at: Some(now + config.mic_retry_interval),
+            })
+        },
     }
+}
 
-    fn into_parts(self) -> (D, P) {
-        (self.decoder, self.playback)
+fn validate_client_config<D: AudioDecoder, P: AudioPlayback, M: MicInputFactory>(
+    config: &ClientConfig,
+    decoder: &D,
+    playback: &P,
+    mic_factory: Option<&M>,
+) -> Result<()> {
+    if decoder.layout() != ChannelLayout::Stereo {
+        bail!(
+            "Playback decoder must use stereo layout, got {:?}.",
+            decoder.layout(),
+        );
     }
+    if playback.layout() != ChannelLayout::Stereo {
+        bail!(
+            "Playback sink must use stereo layout, got {:?}.",
+            playback.layout(),
+        );
+    }
+    if !is_valid_bitrate_kbps(config.mic_bitrate_kbps) {
+        bail!(
+            "Invalid mic_bitrate_kbps {}: expected 16..=510.",
+            config.mic_bitrate_kbps,
+        );
+    }
+    if config.max_queued_mic_frames == 0 {
+        bail!("max_queued_mic_frames must be greater than zero.");
+    }
+    if config.mic_enabled && mic_factory.is_none() {
+        bail!("mic_enabled is true but no MicInputFactory was provided.");
+    }
+    Ok(())
 }
 
 fn handle_server_frame(
@@ -428,21 +588,31 @@ fn handle_server_frame(
     }
 }
 
-/// Runs a single `audiofwd` playback session over an already-connected
-/// `UnixStream` until server EOF, fatal error, or `shutdown_fd` readability.
+/// Runs a single `audiofwd` playback (and optional reverse mic) session over
+/// an already-connected `UnixStream` until server EOF, fatal error, or
+/// `shutdown_fd` readability.
 ///
-/// Always pauses `playback` cleanly before returning.
-pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback>(
+/// Always drops local mic capture immediately and pauses `playback` cleanly
+/// before returning.
+pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback, M: MicInputFactory>(
     mut stream: UnixStream,
     config: ClientConfig,
     decoder: &mut D,
     playback: &mut P,
+    mic_factory: Option<&M>,
     shutdown_fd: BorrowedFd<'_>,
 ) -> Result<SessionOutcome> {
+    validate_client_config(&config, decoder, playback, mic_factory)?;
+
+    let client_flags = if config.mic_enabled {
+        HELLO_FLAG_MIC_ENABLED
+    } else {
+        0
+    };
     let client_hello = Frame::ClientHello {
         requested_bitrate_kbps: config.requested_bitrate_kbps,
         requested_dtx: config.requested_dtx,
-        flags: 0,
+        flags: client_flags,
     };
     let mut hello_wire = Vec::from(MAGIC_HEADER.as_slice());
     hello_wire.extend_from_slice(&encode_frame_vec(&client_hello)?);
@@ -455,20 +625,37 @@ pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback>(
 
     let mut frame_decoder = FrameDecoder::new();
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let (bitrate_bps, dtx_enabled) =
+    let (bitrate_bps, dtx_enabled, server_flags) =
         match read_server_handshake(&mut stream, &mut frame_decoder, shutdown_fd, deadline)? {
             ServerHandshakeResult::Shutdown => return Ok(SessionOutcome::Shutdown),
             ServerHandshakeResult::Ready {
                 bitrate_bps,
                 dtx_enabled,
-            } => (bitrate_bps, dtx_enabled),
+                flags,
+            } => (bitrate_bps, dtx_enabled, flags),
         };
+
+    let mut mic: Option<ActiveMic<M::Capture, M::Encoder>> = if config.mic_enabled {
+        if server_flags & HELLO_FLAG_MIC_ENABLED != 0 {
+            let factory = mic_factory.expect("validated mic_factory present when mic_enabled");
+            init_active_mic(&config, factory)
+        } else {
+            warn!(
+                "Requested microphone forwarding, but audiofwdd declined it (mic disabled or virtual mic unavailable); continuing with playback only.",
+            );
+            None
+        }
+    } else {
+        None
+    };
+
     info!(
         bitrate_kbps = bitrate_bps / 1000,
         dtx = dtx_enabled,
+        mic = mic.is_some(),
         min_jitter_ms = config.jitter.min_frames * FRAME_DURATION_MS as usize,
         max_jitter_ms = config.jitter.max_frames * FRAME_DURATION_MS as usize,
-        "Connected to audiofwdd; playback stream ready.",
+        "Connected to audiofwdd; audio session ready.",
     );
 
     let session_start = Instant::now();
@@ -481,6 +668,7 @@ pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback>(
         decoder,
         playback,
         config.idle_pause_frames,
+        "local-playback",
     );
 
     // Drain any frames pipelined immediately behind ServerHello.
@@ -510,31 +698,61 @@ pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback>(
         Some(Instant::now())
     };
     let mut read_buf = [0u8; READ_CHUNK_SIZE];
+    let mut mic_pcm_buf = [0i16; MONO_FRAME_SAMPLES];
     let mut shutdown = false;
 
     while running {
         let now = Instant::now();
-        if let Some(tick_due) = next_tick {
-            if now >= tick_due {
-                let mut due = tick_due;
-                let mut ran = 0usize;
-                while now >= due && ran < MAX_TICKS_PER_WAKE && !driver.is_parked_idle() {
-                    driver.tick_once();
-                    due += FRAME_INTERVAL;
-                    ran += 1;
+        driver.advance_ticks(&mut next_tick, now);
+
+        // Drive local mic reopen cooldown or suspend-silence markers.
+        if let Some(active_mic) = mic.as_mut() {
+            if active_mic.capture.is_none() {
+                if active_mic.retry_at.is_some_and(|at| now >= at)
+                    && let Some(factory) = mic_factory
+                {
+                    match factory.open_capture() {
+                        Ok(cap) if cap.layout() == ChannelLayout::Mono => {
+                            active_mic.sender.on_capture_reopened(Instant::now());
+                            active_mic.capture = Some(cap);
+                            active_mic.retry_at = None;
+                            info!("Reopened local microphone capture stream.");
+                        },
+                        Ok(cap) => {
+                            warn!(
+                                layout = ?cap.layout(),
+                                "Reopened local microphone capture returned non-mono layout; retrying later.",
+                            );
+                            active_mic.retry_at = Some(Instant::now() + config.mic_retry_interval);
+                        },
+                        Err(err) => {
+                            warn!(
+                                retry_ms = config.mic_retry_interval.as_millis(),
+                                "Failed to reopen local microphone capture ({err:#}); will retry.",
+                            );
+                            active_mic.retry_at = Some(Instant::now() + config.mic_retry_interval);
+                        },
+                    }
                 }
-                if driver.is_parked_idle() {
-                    next_tick = None;
-                } else if now.saturating_duration_since(due) > FRAME_INTERVAL * 4 {
-                    // Resync after system suspend or severe host stall.
-                    next_tick = Some(Instant::now() + FRAME_INTERVAL);
-                } else {
-                    next_tick = Some(due);
+            } else {
+                match active_mic.sender.maybe_emit_suspend_silence(
+                    &mut write_queue,
+                    config.mic_suspend_timeout,
+                    config.mic_suspend_keepalive,
+                    config.max_queued_mic_frames,
+                ) {
+                    Ok(true) => {
+                        if let Err(err) = write_queue.flush_to(&mut stream) {
+                            debug!("Client socket write error during mic silence flush: {err}");
+                            break;
+                        }
+                    },
+                    Ok(false) => {},
+                    Err(err) => {
+                        warn!("Failed encoding local mic suspend silence marker: {err:#}");
+                    },
                 }
             }
-        } else if !driver.is_parked_idle() {
-            next_tick = Some(now);
-            continue;
         }
 
         // Liveness keepalive ping/timeout check.
@@ -559,10 +777,13 @@ pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback>(
             Some(sent_at) => sent_at + config.keepalive_timeout,
             None => last_rx + config.keepalive_interval,
         };
-        let wake_deadline = match next_tick {
+        let mut wake_deadline = match next_tick {
             Some(tick_due) => tick_due.min(keepalive_deadline),
             None => keepalive_deadline,
         };
+        if let Some(active_mic) = mic.as_ref() {
+            wake_deadline = wake_deadline.min(active_mic.next_deadline(&config));
+        }
         let remaining = wake_deadline.saturating_duration_since(Instant::now());
         let poll_timeout = if remaining.is_zero() {
             PollTimeout::ZERO
@@ -575,14 +796,20 @@ pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback>(
         if !write_queue.is_empty() {
             sock_events |= PollFlags::POLLOUT;
         }
-        let mut fds = [
-            PollFd::new(stream.as_fd(), sock_events),
-            PollFd::new(shutdown_fd, PollFlags::POLLIN),
-        ];
+        let mut fds = Vec::with_capacity(3);
+        fds.push(PollFd::new(stream.as_fd(), sock_events));
+        fds.push(PollFd::new(shutdown_fd, PollFlags::POLLIN));
+        if let Some(cap) = mic.as_ref().and_then(|m| m.capture.as_ref()) {
+            fds.push(PollFd::new(cap.poll_fd(), PollFlags::POLLIN));
+        }
         poll_interruptible(&mut fds, poll_timeout)?;
 
         let sock_revents = fds[0].revents().unwrap_or_else(PollFlags::empty);
         let shut_revents = fds[1].revents().unwrap_or_else(PollFlags::empty);
+        let mic_revents = fds
+            .get(2)
+            .and_then(PollFd::revents)
+            .unwrap_or_else(PollFlags::empty);
 
         if shut_revents.intersects(PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLNVAL) {
             debug!("Client received shutdown signal.");
@@ -590,8 +817,10 @@ pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback>(
             break;
         }
 
+        let mut eof = false;
+        let mut enqueued_output = false;
+
         if sock_revents.intersects(PollFlags::POLLIN | PollFlags::POLLHUP) {
-            let mut eof = false;
             loop {
                 match stream.read(&mut read_buf) {
                     Ok(0) => {
@@ -611,6 +840,7 @@ pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback>(
 
             let arrival = session_start.elapsed();
             let was_parked = driver.is_parked_idle();
+            let queued_before = write_queue.queued_bytes();
             while running {
                 match frame_decoder.next_frame() {
                     Ok(Some(frame)) => {
@@ -630,34 +860,84 @@ pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback>(
                     },
                 }
             }
+            if write_queue.queued_bytes() > queued_before {
+                enqueued_output = true;
+            }
             if was_parked && !driver.is_parked_idle() && next_tick.is_none() {
                 next_tick = Some(Instant::now());
             }
+        }
 
-            if !write_queue.is_empty()
-                && let Err(err) = write_queue.flush_to(&mut stream)
-            {
-                debug!("Client socket write error: {err}");
-                break;
+        if running
+            && !eof
+            && mic_revents.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
+            && let Some(active_mic) = mic.as_mut()
+        {
+            let mut drop_capture_reason: Option<String> = None;
+            if let Some(cap) = active_mic.capture.as_mut() {
+                loop {
+                    match cap.try_read_frame(&mut mic_pcm_buf) {
+                        Ok(CaptureRead::Frame) => {
+                            match active_mic.sender.handle_captured_pcm(
+                                &mic_pcm_buf,
+                                &mut write_queue,
+                                config.max_queued_mic_frames,
+                            ) {
+                                Ok(enqueued) => enqueued_output |= enqueued,
+                                Err(err) => {
+                                    drop_capture_reason =
+                                        Some(format!("Opus mic encode failed ({err:#})"));
+                                    break;
+                                },
+                            }
+                        },
+                        Ok(CaptureRead::WouldBlock) => break,
+                        Ok(CaptureRead::Eof) => {
+                            drop_capture_reason = Some("stream reached EOF".to_string());
+                            break;
+                        },
+                        Err(err) => {
+                            drop_capture_reason = Some(format!("read error ({err})"));
+                            break;
+                        },
+                    }
+                }
             }
-            if eof {
-                break;
+            if let Some(reason) = drop_capture_reason {
+                warn!(
+                    retry_ms = config.mic_retry_interval.as_millis(),
+                    "Local microphone capture {reason}; closing mic while keeping playback alive and retrying.",
+                );
+                active_mic.capture = None;
+                active_mic.retry_at = Some(Instant::now() + config.mic_retry_interval);
+                match active_mic
+                    .sender
+                    .on_capture_lost(&mut write_queue, config.max_queued_mic_frames)
+                {
+                    Ok(emitted) => enqueued_output |= emitted,
+                    Err(err) => {
+                        warn!("Failed encoding local mic loss silence marker: {err:#}");
+                    },
+                }
             }
         }
 
         if !write_queue.is_empty()
-            && sock_revents.contains(PollFlags::POLLOUT)
+            && (sock_revents.contains(PollFlags::POLLOUT) || enqueued_output)
             && let Err(err) = write_queue.flush_to(&mut stream)
         {
             debug!("Client socket write error: {err}");
             break;
         }
 
-        if sock_revents.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL) {
+        if eof || sock_revents.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL) {
             break;
         }
     }
 
+    // Drop local mic capture immediately so the local microphone indicator
+    // turns off right away on disconnect or shutdown.
+    drop(mic);
     let (_dec, playback) = driver.into_parts();
     if let Err(err) = playback.pause_idle() {
         debug!("Playback pause on session exit returned error: {err:#}");
@@ -674,13 +954,15 @@ pub fn run_client_on_stream<D: AudioDecoder, P: AudioPlayback>(
 /// Connects to `socket_path` and runs [`run_client_on_stream`], automatically
 /// reconnecting with bounded exponential backoff (`200 ms..=5 s` by default)
 /// when `config.reconnect` is `true`.
-pub fn run_client<D: AudioDecoder, P: AudioPlayback>(
+pub fn run_client<D: AudioDecoder, P: AudioPlayback, M: MicInputFactory>(
     socket_path: &Path,
     config: ClientConfig,
     mut decoder: D,
     mut playback: P,
+    mic_factory: Option<&M>,
     shutdown_fd: BorrowedFd<'_>,
 ) -> Result<()> {
+    validate_client_config(&config, &decoder, &playback, mic_factory)?;
     let mut backoff = config.reconnect_initial_backoff;
 
     loop {
@@ -693,8 +975,14 @@ pub fn run_client<D: AudioDecoder, P: AudioPlayback>(
                 if let Err(err) = decoder.reset() {
                     debug!("Decoder reset before session returned error: {err:#}");
                 }
-                match run_client_on_stream(stream, config, &mut decoder, &mut playback, shutdown_fd)
-                {
+                match run_client_on_stream(
+                    stream,
+                    config,
+                    &mut decoder,
+                    &mut playback,
+                    mic_factory,
+                    shutdown_fd,
+                ) {
                     Ok(SessionOutcome::Shutdown) => break,
                     Ok(SessionOutcome::Disconnected {
                         handshake_completed,
@@ -712,7 +1000,9 @@ pub fn run_client<D: AudioDecoder, P: AudioPlayback>(
                     },
                     Err(err) => {
                         if !config.reconnect {
-                            let _ = playback.pause_idle();
+                            if let Err(pause_err) = playback.pause_idle() {
+                                debug!("Playback pause on fatal error returned: {pause_err:#}");
+                            }
                             return Err(err);
                         }
                         warn!(
@@ -752,44 +1042,4 @@ pub fn run_client<D: AudioDecoder, P: AudioPlayback>(
         debug!("Playback pause on client exit returned error: {err:#}");
     }
     Ok(())
-}
-
-impl<D: AudioDecoder> AudioDecoder for &mut D {
-    fn decode_packet(
-        &mut self,
-        packet: &[u8],
-        out: &mut [i16; FRAME_SAMPLES_INTERLEAVED],
-    ) -> Result<()> {
-        (**self).decode_packet(packet, out)
-    }
-
-    fn decode_fec(
-        &mut self,
-        next_packet: &[u8],
-        out: &mut [i16; FRAME_SAMPLES_INTERLEAVED],
-    ) -> Result<()> {
-        (**self).decode_fec(next_packet, out)
-    }
-
-    fn decode_plc(&mut self, out: &mut [i16; FRAME_SAMPLES_INTERLEAVED]) -> Result<()> {
-        (**self).decode_plc(out)
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        (**self).reset()
-    }
-}
-
-impl<P: AudioPlayback> AudioPlayback for &mut P {
-    fn write_frame(&mut self, pcm: &[i16; FRAME_SAMPLES_INTERLEAVED]) -> Result<()> {
-        (**self).write_frame(pcm)
-    }
-
-    fn pause_idle(&mut self) -> Result<()> {
-        (**self).pause_idle()
-    }
-
-    fn is_active(&self) -> bool {
-        (**self).is_active()
-    }
 }

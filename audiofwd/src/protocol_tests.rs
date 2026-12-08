@@ -85,7 +85,7 @@ fn all_frame_variants_roundtrip_via_incremental_decoder() {
         Frame::ClientHello {
             requested_bitrate_kbps: Some(192),
             requested_dtx: Some(true),
-            flags: 0x0003,
+            flags: HELLO_FLAG_MIC_ENABLED | 0x0002,
         },
         Frame::ClientHello {
             requested_bitrate_kbps: Some(MIN_BITRATE_KBPS),
@@ -98,7 +98,7 @@ fn all_frame_variants_roundtrip_via_incremental_decoder() {
             frame_samples: FRAME_SAMPLES_PER_CH as u16,
             bitrate_bps: 128_000,
             dtx_enabled: true,
-            flags: 0x0001,
+            flags: HELLO_FLAG_MIC_ENABLED,
         },
         Frame::AudioPacket {
             stream_id: STREAM_PLAYBACK,
@@ -107,7 +107,7 @@ fn all_frame_variants_roundtrip_via_incremental_decoder() {
             opus_data: vec![0xFC, 0xAA, 0xBB, 0xCC],
         },
         Frame::AudioPacket {
-            stream_id: 1,
+            stream_id: STREAM_MIC,
             seq: u32::MAX,
             timestamp_samples: u64::MAX - 959,
             opus_data: vec![0x55; MAX_OPUS_PACKET_LEN],
@@ -116,6 +116,11 @@ fn all_frame_variants_roundtrip_via_incremental_decoder() {
             stream_id: STREAM_PLAYBACK,
             seq: 43,
             timestamp_samples: 43 * FRAME_SAMPLES_PER_CH as u64,
+        },
+        Frame::Silence {
+            stream_id: STREAM_MIC,
+            seq: 44,
+            timestamp_samples: 44 * FRAME_SAMPLES_PER_CH as u64,
         },
         Frame::Ping,
         Frame::Pong,
@@ -360,4 +365,64 @@ fn write_queue_preserves_control_frames_when_dropping_audio() {
         Some(Frame::AudioPacket { seq: 11, .. })
     ));
     assert_eq!(decoder.next_frame().unwrap(), None);
+}
+
+#[test]
+fn write_queue_sheds_mic_audio_and_silence_and_makes_room_for_control_frames() {
+    // Tight byte cap holds two mic frames, then a Ping control frame reclaims
+    // space by shedding the oldest unsent droppable frame instead of failing.
+    let mic1 = Frame::AudioPacket {
+        stream_id: STREAM_MIC,
+        seq: 1,
+        timestamp_samples: 0,
+        opus_data: vec![0xA1; 32],
+    };
+    let mic_silence = Frame::Silence {
+        stream_id: STREAM_MIC,
+        seq: 2,
+        timestamp_samples: 960,
+    };
+    let mic3 = Frame::AudioPacket {
+        stream_id: STREAM_MIC,
+        seq: 3,
+        timestamp_samples: 1920,
+        opus_data: vec![0xA3; 32],
+    };
+    assert!(mic1.is_droppable_audio());
+    assert!(mic_silence.is_droppable_audio());
+    assert!(!Frame::Ping.is_droppable_audio());
+    assert!(!Frame::Pong.is_droppable_audio());
+
+    let pkt_len = encode_frame_vec(&mic1).unwrap().len();
+    let silence_len = encode_frame_vec(&mic_silence).unwrap().len();
+    let mut q = WriteQueue::new(pkt_len + silence_len);
+
+    assert_eq!(q.enqueue_audio_frame_bounded(&mic1, 4).unwrap(), 0);
+    assert_eq!(q.enqueue_audio_frame_bounded(&mic_silence, 4).unwrap(), 0);
+    assert_eq!(q.queued_audio_frames(), 2);
+
+    // Enqueueing a non-droppable Ping when at max_bytes sheds mic1 so Ping fits.
+    assert!(q.enqueue_frame(&Frame::Ping).unwrap());
+    assert_eq!(q.queued_audio_frames(), 1);
+
+    // Adding mic3 under max_audio_frames=1 drops the unsent Silence marker,
+    // preserving Ping.
+    assert_eq!(q.enqueue_audio_frame_bounded(&mic3, 1).unwrap(), 1);
+    assert_eq!(q.queued_audio_frames(), 1);
+
+    let mut writer = ShortWriter::new(1024, None);
+    q.flush_to(&mut writer).unwrap();
+
+    let mut decoder = FrameDecoder::new();
+    decoder.push_bytes(&writer.written);
+    assert_eq!(decoder.next_frame().unwrap(), Some(Frame::Ping));
+    assert_eq!(decoder.next_frame().unwrap(), Some(mic3));
+    assert_eq!(decoder.next_frame().unwrap(), None);
+}
+
+#[test]
+#[should_panic(expected = "non-droppable control frame")]
+fn write_queue_enqueue_audio_frame_bounded_rejects_control_frame() {
+    let mut q = WriteQueue::new(1024);
+    let _ = q.enqueue_audio_frame_bounded(&Frame::Ping, 4);
 }

@@ -13,19 +13,26 @@
 // limitations under the License.
 
 //! Pure-Rust adaptive jitter buffer and FEC/PLC/DTX playout state machine for
-//! 20 ms stereo Opus frames.
+//! 20 ms stereo and mono Opus frames.
 
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Result;
 use anyhow::bail;
+use tracing::debug;
+use tracing::warn;
 
+use crate::codec::AudioDecoder;
+use crate::codec::ChannelLayout;
 use crate::codec::MAX_PLC_FRAMES;
+use crate::codec::apply_plc_fade_out;
 use crate::protocol::FRAME_DURATION_MS;
+use crate::pulse::AudioPlayback;
 
 #[cfg(test)]
 #[path = "jitter_tests.rs"]
@@ -43,9 +50,15 @@ pub const DEFAULT_INITIAL_JITTER_FRAMES: usize = 3;
 /// Hard upper cap on configurable maximum jitter depth (`64 * 20 ms = 1280 ms`).
 pub const HARD_MAX_JITTER_FRAMES: usize = 64;
 
+/// Default consecutive silence frames (`25 * 20 ms = 500 ms`) before pausing
+/// an active playback stream so audio hardware or virtual sinks can suspend.
+pub const DEFAULT_IDLE_PAUSE_FRAMES: u32 = 25;
+
 const CATCHUP_SLACK_FRAMES: usize = 2;
 const DECAY_HOLD_FRAMES: u32 = 50; // 1000 ms of clean playback per 1-frame decay step
 const MAX_JITTER_ESTIMATE_SEQ_STEP: i32 = 64;
+const FRAME_INTERVAL: Duration = Duration::from_millis(FRAME_DURATION_MS as u64);
+const MAX_TICKS_PER_WAKE: usize = 4;
 
 /// Configuration parameters for [`JitterBuffer`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -572,5 +585,182 @@ impl JitterBuffer {
                 }
             },
         }
+    }
+}
+
+/// Shared 20 ms playout driver combining [`JitterBuffer`], [`AudioDecoder`],
+/// PLC fade-out, and [`AudioPlayback`] idle-pause for both local stereo
+/// playback (`audiofwd`) and remote mono virtual-mic playout (`audiofwdd`).
+pub(crate) struct PlayoutDriver<D: AudioDecoder, P: AudioPlayback> {
+    pub(crate) jitter: JitterBuffer,
+    pub(crate) decoder: D,
+    pub(crate) playback: P,
+    layout: ChannelLayout,
+    idle_pause_frames: u32,
+    consecutive_silence_frames: u32,
+    pcm_buf: Vec<i16>,
+    label: &'static str,
+}
+
+impl<D: AudioDecoder, P: AudioPlayback> PlayoutDriver<D, P> {
+    pub(crate) fn new(
+        jitter: JitterBuffer,
+        decoder: D,
+        playback: P,
+        idle_pause_frames: u32,
+        label: &'static str,
+    ) -> Self {
+        let layout = decoder.layout();
+        assert_eq!(
+            layout,
+            playback.layout(),
+            "PlayoutDriver decoder layout ({layout:?}) must match playback layout ({:?}).",
+            playback.layout(),
+        );
+        Self {
+            jitter,
+            decoder,
+            playback,
+            layout,
+            idle_pause_frames,
+            consecutive_silence_frames: 0,
+            pcm_buf: vec![0i16; layout.frame_samples()],
+            label,
+        }
+    }
+
+    pub(crate) fn is_parked_idle(&self) -> bool {
+        self.jitter.is_in_dtx_silence() && !self.playback.is_active()
+    }
+
+    pub(crate) fn pause_idle(&mut self) {
+        if let Err(err) = self.playback.pause_idle() {
+            debug!(
+                stream = self.label,
+                "Playback pause returned error: {err:#}"
+            );
+        }
+    }
+
+    fn handle_silence_tick(&mut self) {
+        if !self.playback.is_active() {
+            return;
+        }
+        self.consecutive_silence_frames = self.consecutive_silence_frames.saturating_add(1);
+        if self.consecutive_silence_frames >= self.idle_pause_frames {
+            if let Err(err) = self.playback.pause_idle() {
+                warn!(
+                    stream = self.label,
+                    "Failed pausing idle playback stream: {err:#}"
+                );
+            }
+            if let Err(err) = self.decoder.reset() {
+                debug!(
+                    stream = self.label,
+                    "Decoder reset on extended silence returned error: {err:#}",
+                );
+            }
+        } else {
+            self.pcm_buf.fill(0);
+            if let Err(err) = self.playback.write_frame(&self.pcm_buf) {
+                warn!(
+                    stream = self.label,
+                    "Playback silence frame write failed: {err:#}"
+                );
+            }
+        }
+    }
+
+    pub(crate) fn tick_once(&mut self) {
+        let max_plc = self.jitter.config().max_plc_frames;
+        match self.jitter.tick_playout() {
+            PlayoutDecision::DecodePacket(opus_data) => {
+                self.consecutive_silence_frames = 0;
+                if let Err(err) = self.decoder.decode_packet(&opus_data, &mut self.pcm_buf) {
+                    warn!(
+                        stream = self.label,
+                        "Opus packet decode failed ({err:#}); falling back to PLC.",
+                    );
+                    if let Err(plc_err) = self.decoder.decode_plc(&mut self.pcm_buf) {
+                        warn!(
+                            stream = self.label,
+                            "Fallback PLC decode failed: {plc_err:#}"
+                        );
+                        self.pcm_buf.fill(0);
+                    }
+                }
+                if let Err(err) = self.playback.write_frame(&self.pcm_buf) {
+                    warn!(stream = self.label, "Playback write failed: {err:#}");
+                }
+            },
+            PlayoutDecision::DecodeFec(next_packet) => {
+                self.consecutive_silence_frames = 0;
+                if let Err(err) = self.decoder.decode_fec(&next_packet, &mut self.pcm_buf) {
+                    debug!(
+                        stream = self.label,
+                        "Opus FEC decode failed ({err:#}); falling back to PLC.",
+                    );
+                    if let Err(plc_err) = self.decoder.decode_plc(&mut self.pcm_buf) {
+                        warn!(
+                            stream = self.label,
+                            "Fallback PLC decode failed: {plc_err:#}"
+                        );
+                        self.pcm_buf.fill(0);
+                    }
+                }
+                if let Err(err) = self.playback.write_frame(&self.pcm_buf) {
+                    warn!(stream = self.label, "Playback write failed: {err:#}");
+                }
+            },
+            PlayoutDecision::ConcealLoss { consecutive_plc } => {
+                if consecutive_plc <= max_plc.saturating_add(1) {
+                    self.consecutive_silence_frames = 0;
+                    if let Err(err) = self.decoder.decode_plc(&mut self.pcm_buf) {
+                        warn!(stream = self.label, "Opus PLC decode failed: {err:#}");
+                        self.pcm_buf.fill(0);
+                    }
+                    apply_plc_fade_out(&mut self.pcm_buf, self.layout, consecutive_plc, max_plc);
+                    if let Err(err) = self.playback.write_frame(&self.pcm_buf) {
+                        warn!(stream = self.label, "Playback PLC write failed: {err:#}");
+                    }
+                } else {
+                    self.handle_silence_tick();
+                }
+            },
+            PlayoutDecision::Silence => {
+                self.handle_silence_tick();
+            },
+        }
+    }
+
+    pub(crate) fn advance_ticks(&mut self, next_tick: &mut Option<Instant>, now: Instant) {
+        if let Some(tick_due) = *next_tick {
+            if now >= tick_due {
+                let mut due = tick_due;
+                let mut ran = 0usize;
+                while now >= due && ran < MAX_TICKS_PER_WAKE && !self.is_parked_idle() {
+                    self.tick_once();
+                    due += FRAME_INTERVAL;
+                    ran += 1;
+                }
+                if self.is_parked_idle() {
+                    *next_tick = None;
+                } else if now.saturating_duration_since(due) > FRAME_INTERVAL * 4 {
+                    // Resync after system suspend or severe host stall.
+                    *next_tick = Some(Instant::now() + FRAME_INTERVAL);
+                } else {
+                    *next_tick = Some(due);
+                }
+            }
+        } else if !self.is_parked_idle() {
+            self.tick_once();
+            if !self.is_parked_idle() {
+                *next_tick = Some(now + FRAME_INTERVAL);
+            }
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (D, P) {
+        (self.decoder, self.playback)
     }
 }

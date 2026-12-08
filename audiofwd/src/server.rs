@@ -14,7 +14,8 @@
 
 //! Single-active-client `audiofwdd` server with clean client displacement,
 //! lazy audio capture (0% idle CPU while detached), DTX silence suppression,
-//! and latency-bounded outbound congestion dropping.
+//! latency-bounded outbound congestion dropping, and optional lazy-then-persistent
+//! reverse mono microphone forwarding.
 
 #![forbid(unsafe_code)]
 
@@ -39,40 +40,402 @@ use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
+use crate::codec::AudioDecoder;
 use crate::codec::AudioEncoder;
 use crate::codec::AudioEncoderFactory;
+use crate::codec::ChannelLayout;
+use crate::codec::OpusAudioDecoder;
 use crate::dtx::DtxAction;
 use crate::dtx::DtxConfig;
 use crate::dtx::SilenceDetector;
+use crate::jitter::DEFAULT_IDLE_PAUSE_FRAMES;
+use crate::jitter::JitterBuffer;
+use crate::jitter::JitterConfig;
+use crate::jitter::PlayoutDriver;
 use crate::protocol::DEFAULT_BITRATE_KBPS;
 use crate::protocol::FRAME_SAMPLES_INTERLEAVED;
 use crate::protocol::FRAME_SAMPLES_PER_CH;
 use crate::protocol::Frame;
 use crate::protocol::FrameDecoder;
+use crate::protocol::HELLO_FLAG_MIC_ENABLED;
 use crate::protocol::MAGIC_HEADER;
 use crate::protocol::ProtocolError;
 use crate::protocol::SAMPLE_RATE;
 use crate::protocol::STEREO_CHANNELS;
+use crate::protocol::STREAM_MIC;
 use crate::protocol::STREAM_PLAYBACK;
 use crate::protocol::WriteQueue;
 use crate::protocol::encode_frame_vec;
 use crate::protocol::is_valid_bitrate_kbps;
 use crate::pulse::AudioCapture;
 use crate::pulse::AudioCaptureFactory;
+use crate::pulse::AudioPlayback;
 use crate::pulse::CaptureRead;
+use crate::pulse::PulseCliPlayback;
+use crate::pulse::ensure_persistent_virtual_mic;
+use crate::pulse::mic_backing_sink_name;
+use crate::pulse::validate_pulse_description;
+use crate::pulse::validate_pulse_identifier;
 
 #[cfg(test)]
 #[path = "server_tests.rs"]
 mod tests;
 
-/// Default maximum queued unsent audio frames (`6 * 20 ms = 120 ms`) on the
-/// server socket before dropping stale frames under WAN congestion.
+/// Default maximum queued unsent audio frames (`6 * 20 ms = 120 ms`) on a
+/// socket before dropping stale frames under WAN congestion.
 pub const DEFAULT_MAX_QUEUED_AUDIO_FRAMES: usize = 6;
+
+/// Default capture inactivity duration (e.g. suspended PulseAudio sink or
+/// source) before emitting a `Frame::Silence` marker.
+pub const DEFAULT_CAPTURE_SUSPEND_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Default keepalive interval for `Frame::Silence` while capture stays
+/// suspended.
+pub const DEFAULT_CAPTURE_SUSPEND_KEEPALIVE: Duration = Duration::from_secs(1);
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_CHUNK_SIZE: usize = 4096;
-const DEFAULT_CAPTURE_SUSPEND_TIMEOUT: Duration = Duration::from_millis(200);
-const DEFAULT_CAPTURE_SUSPEND_KEEPALIVE: Duration = Duration::from_secs(1);
+
+/// Factory ensuring the remote persistent virtual microphone source exists and
+/// opening a mono decoder + playback sink targeting its backing null sink when
+/// a client negotiates [`HELLO_FLAG_MIC_ENABLED`].
+pub trait MicOutputFactory: Send + Sync {
+    /// Concrete mono decoder for incoming [`STREAM_MIC`] packets.
+    type Decoder: AudioDecoder;
+    /// Concrete mono playback sink feeding the virtual mic's backing sink.
+    type Playback: AudioPlayback;
+
+    /// Lazily ensures the virtual mic source exists (reusing it across
+    /// reconnects) and returns a fresh mono decoder and playback sink.
+    fn open_mic_output(&self) -> Result<(Self::Decoder, Self::Playback)>;
+}
+
+/// Uninhabited pure-Rust placeholder audio device for [`NoMicOutput`].
+#[derive(Debug)]
+pub enum DisabledMicOutput {}
+
+impl AudioDecoder for DisabledMicOutput {
+    fn layout(&self) -> ChannelLayout {
+        match *self {}
+    }
+
+    fn decode_packet(&mut self, _packet: &[u8], _out: &mut [i16]) -> Result<()> {
+        match *self {}
+    }
+
+    fn decode_fec(&mut self, _next_packet: &[u8], _out: &mut [i16]) -> Result<()> {
+        match *self {}
+    }
+
+    fn decode_plc(&mut self, _out: &mut [i16]) -> Result<()> {
+        match *self {}
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        match *self {}
+    }
+}
+
+impl AudioPlayback for DisabledMicOutput {
+    fn layout(&self) -> ChannelLayout {
+        match *self {}
+    }
+
+    fn write_frame(&mut self, _pcm: &[i16]) -> Result<()> {
+        match *self {}
+    }
+
+    fn pause_idle(&mut self) -> Result<()> {
+        match *self {}
+    }
+
+    fn is_active(&self) -> bool {
+        match *self {}
+    }
+}
+
+/// Stateless [`MicOutputFactory`] placeholder used when reverse microphone
+/// forwarding is disabled or not configured.
+#[derive(Debug, Default, Copy, Clone)]
+pub struct NoMicOutput;
+
+impl MicOutputFactory for NoMicOutput {
+    type Decoder = DisabledMicOutput;
+    type Playback = DisabledMicOutput;
+
+    fn open_mic_output(&self) -> Result<(Self::Decoder, Self::Playback)> {
+        bail!("Reverse microphone output is not configured.")
+    }
+}
+
+/// Production [`MicOutputFactory`] that lazily ensures a persistent
+/// PulseAudio/PipeWire virtual microphone (`module-null-sink` +
+/// `module-remap-source`) and writes decoded mono PCM into its backing sink.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct PulseCliMicOutputFactory {
+    source_name: String,
+    description: String,
+    backing_sink_name: String,
+    set_default_source: bool,
+    create_source: bool,
+    preferred_default_sink: Option<String>,
+}
+
+impl PulseCliMicOutputFactory {
+    /// Validates PulseAudio/PipeWire identifiers and creates a lazy virtual mic
+    /// output factory without touching the audio daemon yet.
+    pub fn try_new(
+        source_name: impl Into<String>,
+        description: impl Into<String>,
+        set_default_source: bool,
+        create_source: bool,
+        preferred_default_sink: Option<String>,
+    ) -> Result<Self> {
+        let source_name = source_name.into();
+        let description = description.into();
+        let backing_sink_name = mic_backing_sink_name(&source_name)?;
+        validate_pulse_description(&description)?;
+        if let Some(pref) = &preferred_default_sink {
+            validate_pulse_identifier(pref, "preferred_default_sink")?;
+            if pref == &backing_sink_name {
+                bail!(
+                    "Preferred default sink {pref:?} collides with virtual mic backing sink {backing_sink_name:?}.",
+                );
+            }
+        }
+        Ok(Self {
+            source_name,
+            description,
+            backing_sink_name,
+            set_default_source,
+            create_source,
+            preferred_default_sink,
+        })
+    }
+
+    /// Returns the backing mono null sink name (`<source_name>_sink`).
+    pub fn backing_sink_name(&self) -> &str {
+        &self.backing_sink_name
+    }
+}
+
+impl MicOutputFactory for PulseCliMicOutputFactory {
+    type Decoder = OpusAudioDecoder;
+    type Playback = PulseCliPlayback;
+
+    fn open_mic_output(&self) -> Result<(Self::Decoder, Self::Playback)> {
+        if self.create_source {
+            ensure_persistent_virtual_mic(
+                &self.source_name,
+                &self.description,
+                &self.backing_sink_name,
+                self.set_default_source,
+                self.preferred_default_sink.as_deref(),
+            )?;
+        }
+        let decoder = OpusAudioDecoder::try_new(ChannelLayout::Mono)?;
+        let playback =
+            PulseCliPlayback::try_new(Some(self.backing_sink_name.clone()), ChannelLayout::Mono)?;
+        Ok((decoder, playback))
+    }
+}
+
+/// Shared outbound capture-to-wire sender pipeline (`SilenceDetector` +
+/// `AudioEncoder` + suspend-silence keepalive + bounded `WriteQueue` shedding)
+/// reused by both `audiofwdd` playback capture and `audiofwd` reverse mic
+/// capture.
+pub(crate) struct CaptureSender<E: AudioEncoder> {
+    stream_id: u8,
+    encoder: E,
+    dtx: SilenceDetector,
+    next_seq: u32,
+    next_timestamp_samples: u64,
+    last_capture_at: Instant,
+    suspend_silence_sent: bool,
+    last_suspend_marker_at: Instant,
+    dropped_audio_frames: u64,
+}
+
+impl<E: AudioEncoder> CaptureSender<E> {
+    pub(crate) fn new(stream_id: u8, encoder: E, dtx_config: DtxConfig, now: Instant) -> Self {
+        Self {
+            stream_id,
+            encoder,
+            dtx: SilenceDetector::new(dtx_config),
+            next_seq: 0,
+            next_timestamp_samples: 0,
+            last_capture_at: now,
+            suspend_silence_sent: false,
+            last_suspend_marker_at: now,
+            dropped_audio_frames: 0,
+        }
+    }
+
+    pub(crate) fn emit_silence_frame(
+        &mut self,
+        write_queue: &mut WriteQueue,
+        max_queued_audio_frames: usize,
+    ) -> Result<()> {
+        let seq = self.next_seq;
+        let timestamp_samples = self.next_timestamp_samples;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_timestamp_samples = self
+            .next_timestamp_samples
+            .wrapping_add(FRAME_SAMPLES_PER_CH as u64);
+
+        // Clear stale queued audio frames behind an explicit silence transition
+        // so the receiver stops playback promptly.
+        let cleared = write_queue.clear_unsent_audio();
+        self.dropped_audio_frames += cleared as u64;
+
+        let dropped = write_queue.enqueue_audio_frame_bounded(
+            &Frame::Silence {
+                stream_id: self.stream_id,
+                seq,
+                timestamp_samples,
+            },
+            max_queued_audio_frames,
+        )?;
+        self.dropped_audio_frames += dropped as u64;
+        Ok(())
+    }
+
+    pub(crate) fn handle_captured_pcm(
+        &mut self,
+        pcm: &[i16],
+        write_queue: &mut WriteQueue,
+        max_queued_audio_frames: usize,
+    ) -> Result<bool> {
+        self.last_capture_at = Instant::now();
+        self.suspend_silence_sent = false;
+
+        match self.dtx.classify(pcm) {
+            DtxAction::TransmitAudio => {
+                let seq = self.next_seq;
+                let timestamp_samples = self.next_timestamp_samples;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.next_timestamp_samples = self
+                    .next_timestamp_samples
+                    .wrapping_add(FRAME_SAMPLES_PER_CH as u64);
+
+                let opus_data = self.encoder.encode_frame(pcm)?;
+                let dropped = write_queue.enqueue_audio_frame_bounded(
+                    &Frame::AudioPacket {
+                        stream_id: self.stream_id,
+                        seq,
+                        timestamp_samples,
+                        opus_data,
+                    },
+                    max_queued_audio_frames,
+                )?;
+                if dropped > 0 {
+                    self.dropped_audio_frames += dropped as u64;
+                    debug!(
+                        stream_id = self.stream_id,
+                        dropped,
+                        total_dropped = self.dropped_audio_frames,
+                        "Dropped stale outbound audio frame(s) under link congestion.",
+                    );
+                }
+                Ok(true)
+            },
+            DtxAction::EmitSilenceMarker => {
+                if let Err(err) = self.encoder.reset() {
+                    debug!(
+                        stream_id = self.stream_id,
+                        "Encoder reset on DTX silence returned error: {err:#}",
+                    );
+                }
+                self.emit_silence_frame(write_queue, max_queued_audio_frames)?;
+                Ok(true)
+            },
+            DtxAction::Suppress => {
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.next_timestamp_samples = self
+                    .next_timestamp_samples
+                    .wrapping_add(FRAME_SAMPLES_PER_CH as u64);
+                Ok(false)
+            },
+        }
+    }
+
+    pub(crate) fn next_suspend_deadline(
+        &self,
+        suspend_timeout: Duration,
+        suspend_keepalive: Duration,
+    ) -> Instant {
+        if self.suspend_silence_sent {
+            self.last_suspend_marker_at + suspend_keepalive
+        } else {
+            self.last_capture_at + suspend_timeout
+        }
+    }
+
+    pub(crate) fn maybe_emit_suspend_silence(
+        &mut self,
+        write_queue: &mut WriteQueue,
+        suspend_timeout: Duration,
+        suspend_keepalive: Duration,
+        max_queued_audio_frames: usize,
+    ) -> Result<bool> {
+        if !self.suspend_silence_sent {
+            if self.last_capture_at.elapsed() >= suspend_timeout {
+                self.suspend_silence_sent = true;
+                self.last_suspend_marker_at = Instant::now();
+                if !self.dtx.is_in_silence() {
+                    if let Err(err) = self.encoder.reset() {
+                        debug!(
+                            stream_id = self.stream_id,
+                            "Encoder reset on capture suspend returned error: {err:#}",
+                        );
+                    }
+                    self.dtx.reset();
+                    self.emit_silence_frame(write_queue, max_queued_audio_frames)?;
+                    return Ok(true);
+                }
+            }
+        } else if self.last_suspend_marker_at.elapsed() >= suspend_keepalive {
+            self.last_suspend_marker_at = Instant::now();
+            self.emit_silence_frame(write_queue, max_queued_audio_frames)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn on_capture_lost(
+        &mut self,
+        write_queue: &mut WriteQueue,
+        max_queued_audio_frames: usize,
+    ) -> Result<bool> {
+        if let Err(err) = self.encoder.reset() {
+            debug!(
+                stream_id = self.stream_id,
+                "Encoder reset on capture loss returned error: {err:#}",
+            );
+        }
+        self.dtx.reset();
+        if !self.suspend_silence_sent {
+            self.suspend_silence_sent = true;
+            self.last_suspend_marker_at = Instant::now();
+            self.emit_silence_frame(write_queue, max_queued_audio_frames)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn on_capture_reopened(&mut self, now: Instant) {
+        if let Err(err) = self.encoder.reset() {
+            debug!(
+                stream_id = self.stream_id,
+                "Encoder reset on capture reopen returned error: {err:#}",
+            );
+        }
+        self.dtx.reset();
+        self.last_capture_at = now;
+        self.suspend_silence_sent = false;
+        self.last_suspend_marker_at = now;
+    }
+}
 
 /// Configuration for [`run_server`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -90,6 +453,15 @@ pub struct ServerConfig {
     pub capture_suspend_timeout: Duration,
     /// Keepalive interval for `Frame::Silence` while capture stays suspended.
     pub capture_suspend_keepalive: Duration,
+    /// Whether clients are allowed to negotiate reverse mono microphone
+    /// forwarding (`true` by default; clients must still explicitly opt in).
+    pub allow_mic: bool,
+    /// Adaptive jitter buffer and PLC settings for incoming reverse microphone
+    /// audio on [`STREAM_MIC`].
+    pub mic_jitter: JitterConfig,
+    /// Consecutive silence frames before pausing the remote virtual mic
+    /// playback stream so idle CPU stays at 0%.
+    pub mic_idle_pause_frames: u32,
 }
 
 impl Default for ServerConfig {
@@ -101,6 +473,9 @@ impl Default for ServerConfig {
             dtx_config: DtxConfig::default(),
             capture_suspend_timeout: DEFAULT_CAPTURE_SUSPEND_TIMEOUT,
             capture_suspend_keepalive: DEFAULT_CAPTURE_SUSPEND_KEEPALIVE,
+            allow_mic: true,
+            mic_jitter: JitterConfig::default(),
+            mic_idle_pause_frames: DEFAULT_IDLE_PAUSE_FRAMES,
         }
     }
 }
@@ -168,6 +543,7 @@ enum HandshakeRead {
     Hello {
         requested_bitrate_kbps: Option<u16>,
         requested_dtx: Option<bool>,
+        flags: u16,
     },
     Shutdown,
 }
@@ -217,10 +593,11 @@ fn read_client_handshake(
                 Frame::ClientHello {
                     requested_bitrate_kbps,
                     requested_dtx,
-                    flags: _,
+                    flags,
                 } => Ok(HandshakeRead::Hello {
                     requested_bitrate_kbps,
                     requested_dtx,
+                    flags,
                 }),
                 other => bail!("Expected initial ClientHello frame, got {other:?}."),
             };
@@ -252,98 +629,60 @@ fn read_client_handshake(
     }
 }
 
-struct ActiveSession<C: AudioCapture, E: AudioEncoder> {
+struct ActiveSession<C: AudioCapture, E: AudioEncoder, MD: AudioDecoder, MP: AudioPlayback> {
     stream: UnixStream,
     decoder: FrameDecoder,
     write_queue: WriteQueue,
     capture: C,
-    encoder: E,
-    dtx: SilenceDetector,
-    next_seq: u32,
-    next_timestamp_samples: u64,
-    last_capture_at: Instant,
-    suspend_silence_sent: bool,
-    last_suspend_marker_at: Instant,
-    dropped_audio_frames: u64,
+    sender: CaptureSender<E>,
+    session_start: Instant,
+    mic_playout: Option<PlayoutDriver<MD, MP>>,
+    mic_next_tick: Option<Instant>,
 }
 
-impl<C: AudioCapture, E: AudioEncoder> ActiveSession<C, E> {
-    fn emit_silence_frame(&mut self) -> Result<bool> {
-        let seq = self.next_seq;
-        let timestamp_samples = self.next_timestamp_samples;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.next_timestamp_samples = self
-            .next_timestamp_samples
-            .wrapping_add(FRAME_SAMPLES_PER_CH as u64);
-
-        // Clear any stale queued audio frames behind an explicit silence
-        // transition so the client stops playback promptly.
-        let cleared = self.write_queue.clear_unsent_audio();
-        self.dropped_audio_frames += cleared as u64;
-
-        let ok = self.write_queue.enqueue_frame(&Frame::Silence {
-            stream_id: STREAM_PLAYBACK,
-            seq,
-            timestamp_samples,
-        })?;
-        Ok(ok)
+impl<C: AudioCapture, E: AudioEncoder, MD: AudioDecoder, MP: AudioPlayback>
+    ActiveSession<C, E, MD, MP>
+{
+    fn pause_mic(&mut self) {
+        if let Some(mic) = self.mic_playout.as_mut() {
+            mic.pause_idle();
+        }
+        self.mic_next_tick = None;
     }
 
-    fn handle_captured_pcm(
-        &mut self,
-        pcm: &[i16; FRAME_SAMPLES_INTERLEAVED],
-        max_queued_audio_frames: usize,
-    ) -> Result<bool> {
-        self.last_capture_at = Instant::now();
-        self.suspend_silence_sent = false;
-
-        match self.dtx.classify(pcm) {
-            DtxAction::TransmitAudio => {
-                let seq = self.next_seq;
-                let timestamp_samples = self.next_timestamp_samples;
-                self.next_seq = self.next_seq.wrapping_add(1);
-                self.next_timestamp_samples = self
-                    .next_timestamp_samples
-                    .wrapping_add(FRAME_SAMPLES_PER_CH as u64);
-
-                let opus_data = self.encoder.encode_frame(pcm)?;
-                let wire = encode_frame_vec(&Frame::AudioPacket {
-                    stream_id: STREAM_PLAYBACK,
-                    seq,
-                    timestamp_samples,
-                    opus_data,
-                })?;
-                let dropped = self
-                    .write_queue
-                    .enqueue_audio_bounded(wire, max_queued_audio_frames);
-                if dropped > 0 {
-                    self.dropped_audio_frames += dropped as u64;
+    fn handle_client_frame(&mut self, frame: Frame, arrival: Duration) -> Result<bool> {
+        match frame {
+            Frame::AudioPacket {
+                stream_id: STREAM_MIC,
+                seq,
+                timestamp_samples: _,
+                opus_data,
+            } => {
+                if let Some(mic) = self.mic_playout.as_mut() {
+                    let was_parked = mic.is_parked_idle();
+                    mic.jitter.push_audio(seq, opus_data, arrival);
+                    if was_parked && !mic.is_parked_idle() && self.mic_next_tick.is_none() {
+                        self.mic_next_tick = Some(Instant::now());
+                    }
+                } else {
+                    debug!("Ignoring STREAM_MIC packet because mic forwarding is not negotiated.");
+                }
+                Ok(true)
+            },
+            Frame::Silence {
+                stream_id: STREAM_MIC,
+                seq,
+                timestamp_samples: _,
+            } => {
+                if let Some(mic) = self.mic_playout.as_mut() {
+                    mic.jitter.push_silence(seq, arrival);
+                } else {
                     debug!(
-                        dropped,
-                        total_dropped = self.dropped_audio_frames,
-                        "Dropped stale outbound audio frame(s) under link congestion.",
+                        "Ignoring STREAM_MIC silence marker because mic forwarding is not negotiated.",
                     );
                 }
                 Ok(true)
             },
-            DtxAction::EmitSilenceMarker => {
-                if let Err(err) = self.encoder.reset() {
-                    debug!("Encoder reset on DTX silence returned error: {err:#}");
-                }
-                self.emit_silence_frame()
-            },
-            DtxAction::Suppress => {
-                self.next_seq = self.next_seq.wrapping_add(1);
-                self.next_timestamp_samples = self
-                    .next_timestamp_samples
-                    .wrapping_add(FRAME_SAMPLES_PER_CH as u64);
-                Ok(true)
-            },
-        }
-    }
-
-    fn handle_client_frame(&mut self, frame: Frame) -> Result<bool> {
-        match frame {
             Frame::Ping => Ok(self.write_queue.enqueue_frame(&Frame::Pong)?),
             Frame::Pong => Ok(true),
             Frame::Error(msg) => {
@@ -358,50 +697,38 @@ impl<C: AudioCapture, E: AudioEncoder> ActiveSession<C, E> {
     }
 
     fn next_poll_timeout(&self, config: &ServerConfig) -> PollTimeout {
-        let deadline = if self.suspend_silence_sent {
-            self.last_suspend_marker_at + config.capture_suspend_keepalive
-        } else {
-            self.last_capture_at + config.capture_suspend_timeout
+        let suspend_deadline = self.sender.next_suspend_deadline(
+            config.capture_suspend_timeout,
+            config.capture_suspend_keepalive,
+        );
+        let wake_deadline = match self.mic_next_tick {
+            Some(mic_due) => suspend_deadline.min(mic_due),
+            None => suspend_deadline,
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let ms = remaining.as_millis().min(u128::from(u16::MAX)) as u16;
-        PollTimeout::from(ms.max(1))
-    }
-
-    fn maybe_emit_suspend_silence(&mut self, config: &ServerConfig) -> Result<bool> {
-        if !self.suspend_silence_sent {
-            if self.last_capture_at.elapsed() >= config.capture_suspend_timeout {
-                self.suspend_silence_sent = true;
-                self.last_suspend_marker_at = Instant::now();
-                if !self.dtx.is_in_silence() {
-                    if let Err(err) = self.encoder.reset() {
-                        debug!("Encoder reset on capture suspend returned error: {err:#}");
-                    }
-                    self.dtx.reset();
-                    return self.emit_silence_frame();
-                }
-            }
-        } else if self.last_suspend_marker_at.elapsed() >= config.capture_suspend_keepalive {
-            self.last_suspend_marker_at = Instant::now();
-            return self.emit_silence_frame();
+        let remaining = wake_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            PollTimeout::ZERO
+        } else {
+            let ms = remaining.as_millis().min(u128::from(u16::MAX)) as u16;
+            PollTimeout::from(ms.max(1))
         }
-        Ok(true)
     }
 }
 
-enum AttachOutcome<C: AudioCapture, E: AudioEncoder> {
-    Attached(ActiveSession<C, E>),
+enum AttachOutcome<C: AudioCapture, E: AudioEncoder, MD: AudioDecoder, MP: AudioPlayback> {
+    Attached(ActiveSession<C, E, MD, MP>),
     Rejected,
     Shutdown,
 }
 
-fn attach_client<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
+fn attach_client<CF: AudioCaptureFactory, EF: AudioEncoderFactory, MF: MicOutputFactory>(
     mut stream: UnixStream,
     config: &ServerConfig,
     capture_factory: &CF,
     encoder_factory: &EF,
+    mic_output_factory: Option<&MF>,
     shutdown_fd: BorrowedFd<'_>,
-) -> AttachOutcome<CF::Capture, EF::Encoder> {
+) -> AttachOutcome<CF::Capture, EF::Encoder, MF::Decoder, MF::Playback> {
     if let Err(err) = stream.set_nonblocking(true) {
         warn!("Failed to set accepted client socket non-blocking: {err}");
         return AttachOutcome::Rejected;
@@ -409,13 +736,14 @@ fn attach_client<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
 
     let mut decoder = FrameDecoder::new();
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let (requested_bitrate_kbps, requested_dtx) =
+    let (requested_bitrate_kbps, requested_dtx, client_flags) =
         match read_client_handshake(&mut stream, &mut decoder, shutdown_fd, deadline) {
             Ok(HandshakeRead::Shutdown) => return AttachOutcome::Shutdown,
             Ok(HandshakeRead::Hello {
                 requested_bitrate_kbps,
                 requested_dtx,
-            }) => (requested_bitrate_kbps, requested_dtx),
+                flags,
+            }) => (requested_bitrate_kbps, requested_dtx, flags),
             Err(err) => {
                 warn!("Client handshake failed: {err:#}");
                 send_handshake_error(&mut stream, &format!("Handshake failed: {err}"));
@@ -441,6 +769,14 @@ fn attach_client<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
                 return AttachOutcome::Rejected;
             },
         };
+    if encoder.layout() != ChannelLayout::Stereo {
+        warn!(
+            layout = ?encoder.layout(),
+            "Playback encoder factory produced non-stereo encoder.",
+        );
+        send_handshake_error(&mut stream, "Playback encoder must use stereo layout.");
+        return AttachOutcome::Rejected;
+    }
 
     let capture = match capture_factory.open_capture() {
         Ok(cap) => cap,
@@ -450,6 +786,57 @@ fn attach_client<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
             return AttachOutcome::Rejected;
         },
     };
+    if capture.layout() != ChannelLayout::Stereo {
+        warn!(
+            layout = ?capture.layout(),
+            "Playback capture factory produced non-stereo capture stream.",
+        );
+        send_handshake_error(&mut stream, "Playback capture must use stereo layout.");
+        return AttachOutcome::Rejected;
+    }
+
+    let mut server_flags = 0u16;
+    let mut mic_playout = None;
+    let client_wants_mic = (client_flags & HELLO_FLAG_MIC_ENABLED) != 0;
+    if client_wants_mic {
+        if !config.allow_mic {
+            info!(
+                "Client requested microphone forwarding, but server has --allow-mic=false; continuing with playback only.",
+            );
+        } else if let Some(factory) = mic_output_factory {
+            match factory.open_mic_output() {
+                Ok((mic_decoder, mic_playback)) => {
+                    if mic_decoder.layout() != ChannelLayout::Mono
+                        || mic_playback.layout() != ChannelLayout::Mono
+                    {
+                        warn!(
+                            decoder_layout = ?mic_decoder.layout(),
+                            playback_layout = ?mic_playback.layout(),
+                            "Virtual mic factory returned non-mono layout; declining mic forwarding.",
+                        );
+                    } else {
+                        mic_playout = Some(PlayoutDriver::new(
+                            JitterBuffer::new(config.mic_jitter),
+                            mic_decoder,
+                            mic_playback,
+                            config.mic_idle_pause_frames,
+                            "remote-mic",
+                        ));
+                        server_flags |= HELLO_FLAG_MIC_ENABLED;
+                    }
+                },
+                Err(err) => {
+                    warn!(
+                        "Failed to set up remote virtual microphone ({err:#}); declining mic forwarding and continuing with playback only.",
+                    );
+                },
+            }
+        } else {
+            info!(
+                "Client requested microphone forwarding, but no virtual microphone backend is configured; continuing with playback only.",
+            );
+        }
+    }
 
     let mut write_queue = WriteQueue::default();
     let mut hello_wire = Vec::from(MAGIC_HEADER.as_slice());
@@ -459,7 +846,7 @@ fn attach_client<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
         frame_samples: FRAME_SAMPLES_PER_CH as u16,
         bitrate_bps: u32::from(negotiated.bitrate_kbps) * 1000,
         dtx_enabled: negotiated.dtx_enabled,
-        flags: 0,
+        flags: server_flags,
     };
     let encoded_hello =
         encode_frame_vec(&server_hello).expect("validated ServerHello always encodes");
@@ -477,30 +864,34 @@ fn attach_client<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
         decoder,
         write_queue,
         capture,
-        encoder,
-        dtx: SilenceDetector::new(dtx_cfg),
-        next_seq: 0,
-        next_timestamp_samples: 0,
-        last_capture_at: now,
-        suspend_silence_sent: false,
-        last_suspend_marker_at: now,
-        dropped_audio_frames: 0,
+        sender: CaptureSender::new(STREAM_PLAYBACK, encoder, dtx_cfg, now),
+        session_start: now,
+        mic_playout,
+        mic_next_tick: None,
     };
 
     // Process any frames pipelined right after ClientHello.
     loop {
         match session.decoder.next_frame() {
-            Ok(Some(frame)) => match session.handle_client_frame(frame) {
-                Ok(true) => {},
-                Ok(false) => return AttachOutcome::Rejected,
-                Err(err) => {
-                    warn!("Failed handling pipelined client frame: {err:#}");
-                    return AttachOutcome::Rejected;
-                },
+            Ok(Some(frame)) => {
+                let arrival = session.session_start.elapsed();
+                match session.handle_client_frame(frame, arrival) {
+                    Ok(true) => {},
+                    Ok(false) => {
+                        session.pause_mic();
+                        return AttachOutcome::Rejected;
+                    },
+                    Err(err) => {
+                        warn!("Failed handling pipelined client frame: {err:#}");
+                        session.pause_mic();
+                        return AttachOutcome::Rejected;
+                    },
+                }
             },
             Ok(None) => break,
             Err(err) => {
                 warn!("Invalid pipelined frame from client: {err}");
+                session.pause_mic();
                 return AttachOutcome::Rejected;
             },
         }
@@ -508,12 +899,14 @@ fn attach_client<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
 
     if let Err(err) = session.write_queue.flush_to(&mut session.stream) {
         debug!("Failed flushing ServerHello to client: {err}");
+        session.pause_mic();
         return AttachOutcome::Rejected;
     }
 
     info!(
         bitrate_kbps = negotiated.bitrate_kbps,
         dtx = negotiated.dtx_enabled,
+        mic = (server_flags & HELLO_FLAG_MIC_ENABLED) != 0,
         "Attached audiofwd client.",
     );
     AttachOutcome::Attached(session)
@@ -542,15 +935,16 @@ fn accept_latest_client(listener: &UnixListener) -> Option<UnixStream> {
 /// Runs the single-active-client `audiofwdd` server loop on `listener` until
 /// `shutdown_fd` becomes readable.
 ///
-/// While no client is connected, no `AudioCapture` instance exists and `poll(2)`
-/// sleeps indefinitely (0% idle CPU). When a new client connects while an old
-/// client is attached, the old client and its capture stream are torn down
-/// cleanly before attaching the new client.
-pub fn run_server<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
+/// While no client is connected, no `AudioCapture` or mic playback instance
+/// exists and `poll(2)` sleeps indefinitely (0% idle CPU). When a new client
+/// connects while an old client is attached, the old client and its capture /
+/// mic playback streams are torn down cleanly before attaching the new client.
+pub fn run_server<CF: AudioCaptureFactory, EF: AudioEncoderFactory, MF: MicOutputFactory>(
     listener: UnixListener,
     config: ServerConfig,
     capture_factory: &CF,
     encoder_factory: &EF,
+    mic_output_factory: Option<&MF>,
     shutdown_fd: BorrowedFd<'_>,
 ) -> Result<()> {
     if !is_valid_bitrate_kbps(config.default_bitrate_kbps) {
@@ -567,7 +961,8 @@ pub fn run_server<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
         .set_nonblocking(true)
         .context("Failed to set listening socket non-blocking.")?;
 
-    let mut active: Option<ActiveSession<CF::Capture, EF::Encoder>> = None;
+    let mut active: Option<ActiveSession<CF::Capture, EF::Encoder, MF::Decoder, MF::Playback>> =
+        None;
     let mut pcm_buf = [0i16; FRAME_SAMPLES_INTERLEAVED];
     let mut read_buf = [0u8; READ_CHUNK_SIZE];
 
@@ -596,6 +991,7 @@ pub fn run_server<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
                     &config,
                     capture_factory,
                     encoder_factory,
+                    mic_output_factory,
                     shutdown_fd,
                 ) {
                     AttachOutcome::Attached(new_session) => active = Some(new_session),
@@ -608,6 +1004,10 @@ pub fn run_server<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
             }
             continue;
         };
+
+        if let Some(mic) = session.mic_playout.as_mut() {
+            mic.advance_ticks(&mut session.mic_next_tick, Instant::now());
+        }
 
         let mut sock_events = PollFlags::POLLIN;
         if !session.write_queue.is_empty() {
@@ -637,14 +1037,17 @@ pub fn run_server<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
             && let Some(new_stream) = accept_latest_client(&listener)
         {
             info!("New client connected; displacing active audio session.");
-            // Drop old session (closing socket + stopping capture) before
-            // attaching the replacement client.
-            active = None;
+            // Pause mic playback and drop old session (closing socket +
+            // stopping capture) before attaching the replacement client.
+            if let Some(mut old) = active.take() {
+                old.pause_mic();
+            }
             match attach_client(
                 new_stream,
                 &config,
                 capture_factory,
                 encoder_factory,
+                mic_output_factory,
                 shutdown_fd,
             ) {
                 AttachOutcome::Attached(new_session) => active = Some(new_session),
@@ -658,19 +1061,18 @@ pub fn run_server<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
         }
 
         let mut disconnect = false;
+        let mut enqueued_output = false;
 
         if capture_revents.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR) {
             loop {
                 match session.capture.try_read_frame(&mut pcm_buf) {
                     Ok(CaptureRead::Frame) => {
-                        match session.handle_captured_pcm(&pcm_buf, config.max_queued_audio_frames)
-                        {
-                            Ok(true) => {},
-                            Ok(false) => {
-                                warn!("Client control write queue overflowed; disconnecting.");
-                                disconnect = true;
-                                break;
-                            },
+                        match session.sender.handle_captured_pcm(
+                            &pcm_buf,
+                            &mut session.write_queue,
+                            config.max_queued_audio_frames,
+                        ) {
+                            Ok(enqueued) => enqueued_output |= enqueued,
                             Err(err) => {
                                 warn!("Failed encoding captured audio frame: {err:#}");
                                 disconnect = true;
@@ -694,12 +1096,13 @@ pub fn run_server<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
         }
 
         if !disconnect {
-            match session.maybe_emit_suspend_silence(&config) {
-                Ok(true) => {},
-                Ok(false) => {
-                    warn!("Client write queue overflowed on silence marker; disconnecting.");
-                    disconnect = true;
-                },
+            match session.sender.maybe_emit_suspend_silence(
+                &mut session.write_queue,
+                config.capture_suspend_timeout,
+                config.capture_suspend_keepalive,
+                config.max_queued_audio_frames,
+            ) {
+                Ok(emitted) => enqueued_output |= emitted,
                 Err(err) => {
                     warn!("Failed encoding suspend silence marker: {err:#}");
                     disconnect = true;
@@ -726,13 +1129,15 @@ pub fn run_server<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
                 }
             }
 
+            let arrival = session.session_start.elapsed();
+            let queued_before = session.write_queue.queued_bytes();
             while !disconnect {
                 match session.decoder.next_frame() {
-                    Ok(Some(frame)) => match session.handle_client_frame(frame) {
+                    Ok(Some(frame)) => match session.handle_client_frame(frame, arrival) {
                         Ok(true) => {},
                         Ok(false) => disconnect = true,
                         Err(err) => {
-                            warn!("Client control frame handling failed: {err:#}");
+                            warn!("Client frame handling failed: {err:#}");
                             disconnect = true;
                         },
                     },
@@ -743,6 +1148,9 @@ pub fn run_server<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
                     },
                 }
             }
+            if session.write_queue.queued_bytes() > queued_before {
+                enqueued_output = true;
+            }
 
             if eof {
                 disconnect = true;
@@ -751,10 +1159,7 @@ pub fn run_server<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
 
         if !disconnect
             && !session.write_queue.is_empty()
-            && (sock_revents.contains(PollFlags::POLLOUT)
-                || capture_revents.intersects(PollFlags::POLLIN)
-                || sock_revents.intersects(PollFlags::POLLIN)
-                || session.suspend_silence_sent)
+            && (sock_revents.contains(PollFlags::POLLOUT) || enqueued_output)
             && let Err(err) = session.write_queue.flush_to(&mut session.stream)
         {
             debug!("Client socket write error: {err}");
@@ -767,9 +1172,14 @@ pub fn run_server<CF: AudioCaptureFactory, EF: AudioEncoderFactory>(
 
         if disconnect {
             info!("Detached audiofwd client; stopping capture until next attach.");
-            active = None;
+            if let Some(mut old) = active.take() {
+                old.pause_mic();
+            }
         }
     }
 
+    if let Some(mut old) = active.take() {
+        old.pause_mic();
+    }
     Ok(())
 }

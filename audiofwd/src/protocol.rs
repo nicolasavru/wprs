@@ -44,6 +44,9 @@ pub const SAMPLE_RATE: u32 = 48_000;
 /// Channel count for stereo playback forwarding.
 pub const STEREO_CHANNELS: u8 = 2;
 
+/// Channel count for mono microphone forwarding.
+pub const MONO_CHANNELS: u8 = 1;
+
 /// Opus frame duration in milliseconds.
 pub const FRAME_DURATION_MS: u32 = 20;
 
@@ -56,8 +59,17 @@ pub const FRAME_SAMPLES_INTERLEAVED: usize = FRAME_SAMPLES_PER_CH * STEREO_CHANN
 /// Byte length of one 20 ms stereo `s16le` PCM frame (`1920 * 2`).
 pub const FRAME_PCM_BYTES: usize = FRAME_SAMPLES_INTERLEAVED * 2;
 
-/// Default Opus target bitrate in kbps.
+/// `i16` PCM samples in one 20 ms mono frame (`960`).
+pub const MONO_FRAME_SAMPLES: usize = FRAME_SAMPLES_PER_CH;
+
+/// Byte length of one 20 ms mono `s16le` PCM frame (`960 * 2`).
+pub const MONO_FRAME_PCM_BYTES: usize = MONO_FRAME_SAMPLES * 2;
+
+/// Default Opus target bitrate in kbps for stereo playback forwarding.
 pub const DEFAULT_BITRATE_KBPS: u16 = 128;
+
+/// Default Opus target bitrate in kbps for mono VoIP microphone forwarding.
+pub const DEFAULT_MIC_BITRATE_KBPS: u16 = 30;
 
 /// Minimum allowed Opus target bitrate in kbps.
 pub const MIN_BITRATE_KBPS: u16 = 16;
@@ -67,6 +79,14 @@ pub const MAX_BITRATE_KBPS: u16 = 510;
 
 /// Stream identifier for remote-to-local playback audio.
 pub const STREAM_PLAYBACK: u8 = 0;
+
+/// Stream identifier for local-to-remote microphone audio.
+pub const STREAM_MIC: u8 = 1;
+
+/// Handshake flag bit in [`Frame::ClientHello::flags`] and
+/// [`Frame::ServerHello::flags`] negotiating optional reverse mono microphone
+/// forwarding on [`STREAM_MIC`].
+pub const HELLO_FLAG_MIC_ENABLED: u16 = 0x0001;
 
 /// Fixed payload header bytes for [`Frame::AudioPacket`] and [`Frame::Silence`]:
 /// `stream_id(1) + seq(4) + timestamp_samples(8)`.
@@ -200,6 +220,14 @@ pub enum Frame {
     Pong,
     /// Fatal protocol or setup error message sent before closing.
     Error(String),
+}
+
+impl Frame {
+    /// Returns `true` for media frames (`AudioPacket` and `Silence`) that may
+    /// be shed under link congestion to preserve bounded latency.
+    pub const fn is_droppable_audio(&self) -> bool {
+        matches!(self, Self::AudioPacket { .. } | Self::Silence { .. })
+    }
 }
 
 /// Validates that `bitrate_kbps` falls within [`MIN_BITRATE_KBPS`]..=[`MAX_BITRATE_KBPS`].
@@ -698,30 +726,6 @@ impl WriteQueue {
         self.queued_audio_frames
     }
 
-    /// Enqueues non-droppable control `bytes` if within `max_bytes`; returns
-    /// `false` on overflow.
-    pub fn enqueue(&mut self, bytes: Vec<u8>) -> bool {
-        if bytes.is_empty() {
-            return true;
-        }
-        if self.queued_bytes.saturating_add(bytes.len()) > self.max_bytes {
-            return false;
-        }
-        self.queued_bytes += bytes.len();
-        self.chunks.push_back(QueuedChunk {
-            bytes,
-            droppable_audio: false,
-        });
-        true
-    }
-
-    /// Encodes and enqueues a non-droppable control `frame`; returns `false` if
-    /// the queue is full.
-    pub fn enqueue_frame(&mut self, frame: &Frame) -> Result<bool, ProtocolError> {
-        let encoded = encode_frame_vec(frame)?;
-        Ok(self.enqueue(encoded))
-    }
-
     fn drop_oldest_unsent_audio(&mut self) -> bool {
         let start_idx = usize::from(self.front_offset > 0);
         let Some(rel_idx) = self
@@ -742,13 +746,44 @@ impl WriteQueue {
         true
     }
 
-    /// Enqueues an encoded audio frame while enforcing both `max_audio_frames`
-    /// and `max_bytes`, dropping the oldest unsent audio frames first so a
-    /// congested link cannot build up seconds of stale audio latency.
+    /// Enqueues non-droppable control `bytes` if within `max_bytes`, shedding
+    /// unsent droppable audio frames if needed to make room; returns `false` on
+    /// overflow when control/in-flight bytes already fill `max_bytes`.
+    pub fn enqueue(&mut self, bytes: Vec<u8>) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        if bytes.len() > self.max_bytes {
+            return false;
+        }
+        while self.queued_bytes.saturating_add(bytes.len()) > self.max_bytes {
+            if !self.drop_oldest_unsent_audio() {
+                return false;
+            }
+        }
+        self.queued_bytes += bytes.len();
+        self.chunks.push_back(QueuedChunk {
+            bytes,
+            droppable_audio: false,
+        });
+        true
+    }
+
+    /// Encodes and enqueues a non-droppable control `frame`; returns `false` if
+    /// the queue is full of non-droppable or in-flight bytes.
+    pub fn enqueue_frame(&mut self, frame: &Frame) -> Result<bool, ProtocolError> {
+        let encoded = encode_frame_vec(frame)?;
+        Ok(self.enqueue(encoded))
+    }
+
+    /// Enqueues an encoded audio or silence frame while enforcing both
+    /// `max_audio_frames` and `max_bytes`, dropping the oldest unsent droppable
+    /// frames first so a congested link cannot build up seconds of stale audio
+    /// latency.
     ///
     /// Never drops a partially written front frame, preserving wire framing.
-    /// Returns the number of audio frames dropped (including the incoming frame
-    /// if the queue is still full with non-droppable or in-flight bytes).
+    /// Returns the number of droppable frames dropped (including the incoming
+    /// frame if the queue is still full with non-droppable or in-flight bytes).
     pub fn enqueue_audio_bounded(&mut self, bytes: Vec<u8>, max_audio_frames: usize) -> usize {
         if bytes.is_empty() {
             return 0;
@@ -772,6 +807,24 @@ impl WriteQueue {
             droppable_audio: true,
         });
         dropped
+    }
+
+    /// Encodes and enqueues a droppable media frame (`AudioPacket` or `Silence`
+    /// for either [`STREAM_PLAYBACK`] or [`STREAM_MIC`]) under
+    /// `max_audio_frames` and `max_bytes`.
+    ///
+    /// Panics if `frame` is a non-droppable control frame.
+    pub fn enqueue_audio_frame_bounded(
+        &mut self,
+        frame: &Frame,
+        max_audio_frames: usize,
+    ) -> Result<usize, ProtocolError> {
+        assert!(
+            frame.is_droppable_audio(),
+            "enqueue_audio_frame_bounded called with non-droppable control frame: {frame:?}",
+        );
+        let encoded = encode_frame_vec(frame)?;
+        Ok(self.enqueue_audio_bounded(encoded, max_audio_frames))
     }
 
     /// Drops any unsent droppable audio frames still queued (never touching a
