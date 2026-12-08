@@ -455,3 +455,54 @@ fn test_wprsc_config_open_url_ron_and_cli() {
             .is_err()
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_config_allow_file_dnd_ron_and_cli() {
+    let default_cfg = WprscConfig::default();
+    assert!(!default_cfg.allow_file_dnd);
+
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    assert!(printed.contains("allow_file_dnd: false"));
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let parsed_default: OptionalWprscConfig = opts.from_str(&printed).unwrap();
+    let mut applied = WprscConfig::default();
+    parsed_default.apply_to(&mut applied);
+    assert_eq!(applied, default_cfg);
+
+    // RON `allow_file_dnd: true` applies and survives omitted CLI flags.
+    let ron_on: OptionalWprscConfig = opts.from_str("(allow_file_dnd: true)").unwrap();
+    let mut cfg = WprscConfig::default();
+    ron_on.apply_to(&mut cfg);
+    let empty: &[&str] = &[];
+    let empty_cli = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(empty)
+        .unwrap();
+    assert_eq!(empty_cli.allow_file_dnd, None);
+    empty_cli.apply_to(&mut cfg);
+    assert!(cfg.allow_file_dnd);
+
+    // CLI overrides RON values; invalid bool fails loudly.
+    let cli_off = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--allow-file-dnd", "false"][..])
+        .unwrap();
+    cli_off.apply_to(&mut cfg);
+    assert!(!cfg.allow_file_dnd);
+
+    let cli_on = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--allow-file-dnd", "true"][..])
+        .unwrap();
+    cli_on.apply_to(&mut cfg);
+    assert!(cfg.allow_file_dnd);
+
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--allow-file-dnd", "maybe"][..])
+            .is_err()
+    );
+}

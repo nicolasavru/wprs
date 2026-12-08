@@ -233,6 +233,8 @@ version = ""
             "wayland.rs::ClientSurface",
             "wayland.rs::RegionRect",
             "wayland.rs::SurfaceState",
+            "wayland.rs::FileDropMimeKind",
+            "wayland.rs::FileDropMessage",
             "tablet.rs::TabletEvent",
             "tablet.rs::TabletRequest",
             "xdg_shell.rs::XdgToplevelState",

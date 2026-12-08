@@ -687,3 +687,108 @@ fn test_pipe_pump_max_concurrent_transfers_cap() {
     drop(zero_host);
     drop(zero_loop);
 }
+
+#[test]
+fn test_bounded_reader_state_exact_cap_and_overflow() {
+    let mut exact = BoundedReaderState::default();
+    let mut exact_src = ScriptedReader {
+        steps: VecDeque::from([
+            Ok(b"file:///a\r\n".to_vec()),
+            Err(io::Error::new(ErrorKind::WouldBlock, "eagain")),
+            Ok(b"file:///b".to_vec()),
+        ]),
+    };
+    let exact_len = b"file:///a\r\nfile:///b".len();
+    assert_eq!(
+        exact.step(&mut exact_src, exact_len, 1024),
+        BoundedReadStep::Continue {
+            made_progress: true
+        }
+    );
+    assert_eq!(
+        exact.step(&mut exact_src, exact_len, 1024),
+        BoundedReadStep::Complete
+    );
+    assert_eq!(exact.into_bytes(), b"file:///a\r\nfile:///b");
+
+    let mut over = BoundedReaderState::default();
+    let mut over_src = ScriptedReader {
+        steps: VecDeque::from([Ok(b"12345".to_vec()), Ok(b"6".to_vec())]),
+    };
+    assert_eq!(
+        over.step(&mut over_src, 5, 1024),
+        BoundedReadStep::CapExceeded
+    );
+    assert!(over.into_bytes().is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_pipe_pump_start_read_bounded_and_touch_write() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use smithay::reexports::calloop::EventLoop;
+
+    let mut event_loop: EventLoop<TestPumpHost> = EventLoop::try_new().unwrap();
+    let mut host = TestPumpHost {
+        pump: PipePump::with_config(
+            event_loop.handle(),
+            PipePumpConfig {
+                idle_timeout: Duration::from_millis(150),
+                ..PipePumpConfig::default()
+            },
+        ),
+    };
+
+    // Exact cap succeeds.
+    let (r1, w1) = create_nonblocking_read_pipe().unwrap();
+    File::from(w1).write_all(b"abcdef").unwrap();
+    let out1: Rc<RefCell<Option<BoundedReadOutcome>>> = Rc::new(RefCell::new(None));
+    let out1_cb = Rc::clone(&out1);
+    host.pump
+        .start_read_bounded(TransferId(1), r1, 6, move |outcome| {
+            *out1_cb.borrow_mut() = Some(outcome);
+        });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while out1.borrow().is_none() {
+        assert!(Instant::now() < deadline, "bounded read 1 timed out");
+        event_loop
+            .dispatch(Some(Duration::from_millis(5)), &mut host)
+            .unwrap();
+    }
+    assert_eq!(
+        *out1.borrow(),
+        Some(BoundedReadOutcome::Complete(b"abcdef".to_vec()))
+    );
+
+    // Cap + 1 reports CapExceeded.
+    let (r2, w2) = create_nonblocking_read_pipe().unwrap();
+    File::from(w2).write_all(b"abcdefg").unwrap();
+    let out2: Rc<RefCell<Option<BoundedReadOutcome>>> = Rc::new(RefCell::new(None));
+    let out2_cb = Rc::clone(&out2);
+    host.pump
+        .start_read_bounded(TransferId(2), r2, 6, move |outcome| {
+            *out2_cb.borrow_mut() = Some(outcome);
+        });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while out2.borrow().is_none() {
+        assert!(Instant::now() < deadline, "bounded read 2 timed out");
+        event_loop
+            .dispatch(Some(Duration::from_millis(5)), &mut host)
+            .unwrap();
+    }
+    assert_eq!(*out2.borrow(), Some(BoundedReadOutcome::CapExceeded));
+
+    // `touch_write` returns false for unknown transfer IDs and true for active ones.
+    assert!(!host.pump.touch_write(TransferId(99)));
+    let (dst_r, dst_w) = create_nonblocking_read_pipe().unwrap();
+    assert!(host.pump.start_write(TransferId(99), dst_w));
+    assert!(host.pump.touch_write(TransferId(99)));
+    host.pump
+        .push_payload_eof(TransferId(99), b"rewritten\r\n".to_vec());
+    assert!(!host.pump.touch_write(TransferId(99)));
+    let mut got = Vec::new();
+    File::from(dst_r).read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"rewritten\r\n");
+}

@@ -2740,6 +2740,126 @@ pub enum DataDestinationEvent {
     DnDDrop { offer_id: u64 },
 }
 
+/// File-URI MIME format intercepted for cross-machine drag-and-drop.
+#[derive(Debug, Copy, Clone, Hash, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum FileDropMimeKind {
+    /// RFC 2483 `text/uri-list` (`\r\n`-separated `file://` URIs).
+    UriList,
+    /// `x-special/gnome-copied-files` (`copy\n` followed by `\n`-separated `file://` URIs).
+    GnomeCopiedFiles,
+}
+
+/// Chunked cross-machine file drag-and-drop transfer protocol carried at
+/// `OutboundPriority::Bulk` for a specific Wayland DnD `transfer_id`.
+#[derive(Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub enum FileDropMessage {
+    /// Starts a new file-drop staging transfer for `transfer_id`.
+    Begin {
+        transfer_id: TransferId,
+        mime_kind: FileDropMimeKind,
+        file_count: u32,
+        total_bytes: u64,
+    },
+    /// Opens the next regular file (`file_index` in `0..file_count`) in the
+    /// staging directory with a sanitized filename and declared byte length.
+    FileStart {
+        transfer_id: TransferId,
+        file_index: u32,
+        filename: String,
+        size: u64,
+    },
+    /// Appends a `<= 64 KiB` payload chunk to `file_index`.
+    FileChunk {
+        transfer_id: TransferId,
+        file_index: u32,
+        data: Vec<u8>,
+    },
+    /// Finalizes the drop once all `file_count` files and `total_bytes` have
+    /// been written; receiver rewrites the URI list and feeds `transfer_id`'s
+    /// destination pipe.
+    Complete { transfer_id: TransferId },
+    /// Aborts an in-progress transfer, deletes any partially staged files, and
+    /// closes `transfer_id`'s destination pipe with empty EOF.
+    Abort { transfer_id: TransferId },
+}
+
+impl FileDropMessage {
+    #[inline]
+    pub const fn transfer_id(&self) -> TransferId {
+        match *self {
+            Self::Begin { transfer_id, .. }
+            | Self::FileStart { transfer_id, .. }
+            | Self::FileChunk { transfer_id, .. }
+            | Self::Complete { transfer_id }
+            | Self::Abort { transfer_id } => transfer_id,
+        }
+    }
+}
+
+impl fmt::Debug for FileDropMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Begin {
+                transfer_id,
+                mime_kind,
+                file_count,
+                total_bytes,
+            } => f
+                .debug_struct("Begin")
+                .field("transfer_id", transfer_id)
+                .field("mime_kind", mime_kind)
+                .field("file_count", file_count)
+                .field("total_bytes", total_bytes)
+                .finish(),
+            Self::FileStart {
+                transfer_id,
+                file_index,
+                filename,
+                size,
+            } => f
+                .debug_struct("FileStart")
+                .field("transfer_id", transfer_id)
+                .field("file_index", file_index)
+                .field(
+                    "filename",
+                    if args::get_log_priv_data() {
+                        filename as &dyn fmt::Debug
+                    } else {
+                        &"<redacted>"
+                    },
+                )
+                .field("size", size)
+                .finish(),
+            Self::FileChunk {
+                transfer_id,
+                file_index,
+                data,
+            } => f
+                .debug_struct("FileChunk")
+                .field("transfer_id", transfer_id)
+                .field("file_index", file_index)
+                .field(
+                    "data",
+                    if args::get_log_priv_data() {
+                        data as &dyn fmt::Debug
+                    } else {
+                        &"<redacted>"
+                    },
+                )
+                .field("len", &data.len())
+                .finish(),
+            Self::Complete { transfer_id } => f
+                .debug_struct("Complete")
+                .field("transfer_id", transfer_id)
+                .finish(),
+            Self::Abort { transfer_id } => f
+                .debug_struct("Abort")
+                .field("transfer_id", transfer_id)
+                .finish(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum DataRequest {
     // Drag-and-drop requests from remote source application to host compositor.
@@ -2747,6 +2867,7 @@ pub enum DataRequest {
     // Drag-and-drop requests from remote destination application to host compositor.
     DestinationRequest(DataDestinationRequest),
     TransferData(TransferId, DataToTransfer),
+    FileDrop(FileDropMessage),
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -2756,6 +2877,7 @@ pub enum DataEvent {
     // Drag-and-drop events from host compositor for remote data destination.
     DestinationEvent(DataDestinationEvent),
     TransferData(TransferId, DataToTransfer),
+    FileDrop(FileDropMessage),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Deserialize, Serialize)]

@@ -22,6 +22,7 @@ pub mod constants;
 pub mod control_server;
 pub mod error_utils;
 pub mod fallible_entry;
+pub mod file_dnd;
 pub mod filtering;
 pub mod local_shm;
 pub mod loopback_forward;

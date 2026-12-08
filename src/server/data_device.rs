@@ -108,6 +108,7 @@ use smithay::wayland::compositor;
 use smithay::wayland::selection::data_device::DND_ICON_ROLE;
 use smithay::wayland::selection::data_device::default_action_chooser;
 
+use crate::file_dnd;
 use crate::prelude::*;
 use crate::selection::ApplyPeerOutcome;
 use crate::selection::ClearOutcome;
@@ -542,6 +543,7 @@ struct ActiveDndSource {
     source: WlDataSource,
     /// Set once `DnDDropPerformed` arrives and the pointer drag grab has ended.
     dropped: bool,
+    has_file_uri_mime: bool,
 }
 
 #[derive(Debug)]
@@ -649,12 +651,29 @@ impl ObjectData<WprsServerState> for DndOfferObjectData {
                 }
             },
             wl_data_offer::Request::Receive { mime_type, fd } => {
-                let offer_id = {
+                let (offer_id, dropped) = {
                     let offer_state = self.offer_state.lock().unwrap();
-                    (offer_state.active && offer_state.mime_types.contains(&mime_type))
-                        .then_some(offer_state.offer_id)
+                    if offer_state.active && offer_state.mime_types.contains(&mime_type) {
+                        (Some(offer_state.offer_id), offer_state.dropped)
+                    } else {
+                        (None, false)
+                    }
                 };
                 if let Some(offer_id) = offer_id {
+                    if state
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.file_dnd_enabled)
+                        && file_dnd::is_file_dnd_mime(&mime_type)
+                        && !dropped
+                    {
+                        debug!(
+                            offer_id,
+                            %mime_type,
+                            "Rejecting pre-drop hover peek of file-URI MIME from remote destination."
+                        );
+                        return None;
+                    }
                     state.request_host_dnd_transfer(offer_id, mime_type, fd);
                 }
             },
@@ -1458,6 +1477,12 @@ impl WprsDataDeviceState {
         }
     }
 
+    pub fn is_active_dnd_source_dropped(&self, source_id: u64) -> bool {
+        self.active_dnd_source
+            .as_ref()
+            .is_some_and(|active| active.id == source_id && active.dropped)
+    }
+
     pub fn request_client_dnd_send(
         &self,
         source_id: u64,
@@ -1821,7 +1846,16 @@ impl WprsServerState {
             Some(client_surface)
         });
 
-        let metadata = source_metadata(&source);
+        let mut metadata = source_metadata(&source);
+        let has_file_uri_mime = file_dnd::mime_list_has_file_dnd(&metadata.mime_types);
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.file_dnd_enabled)
+            && has_file_uri_mime
+        {
+            metadata.dnd_actions = file_dnd::clamp_file_dnd_actions(metadata.dnd_actions);
+        }
         if let Some(old) = self.data_device_state.active_dnd_source.take() {
             self.on_xdg_toplevel_drag_ended_by_source_id(old.id);
             if old.source != source && source_is_alive(&old.source) {
@@ -1840,6 +1874,7 @@ impl WprsServerState {
             id: source_id,
             source,
             dropped: false,
+            has_file_uri_mime,
         });
 
         let start_data = pointer_grab_start.unwrap_or_else(|| GrabStartData {
@@ -2097,6 +2132,17 @@ impl WprsServerState {
             && source_is_alive(&active.source)
             && active.source.version() >= wl_data_source::EVT_ACTION_SINCE
         {
+            let action = if self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.file_dnd_enabled)
+                && active.has_file_uri_mime
+            {
+                DndAction::try_from(file_dnd::clamp_file_dnd_actions(action.into()))
+                    .expect("clamped DndAction bitmask is valid")
+            } else {
+                action
+            };
             active.source.action(action);
         }
         Ok(())
