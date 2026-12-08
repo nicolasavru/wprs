@@ -90,6 +90,32 @@ Useful options on `fidofwd`:
 - `--log-level <LEVEL>`: set log verbosity (`error`, `warn`, `info`, `debug`,
   `trace`).
 
+## Launcher Integration (`wprs`)
+
+FIDO forwarding is opt-in (disabled by default) in the `wprs` launcher for
+SSH-tunneled sessions:
+
+```sh
+wprs --fido-forwarding=true user@remote-host attach
+```
+
+Optional overrides: `--fidofwd-path`, `--fidofwd-remote-socket` (default
+`/run/fidofwd/fidofwd.sock`), `--fidofwd-args`, or a launcher JSON config file
+at `$XDG_CONFIG_HOME/wprs/wprs.json` (default `~/.config/wprs/wprs.json`, or
+explicit `--config-file <PATH>`):
+
+```json
+{
+  "fido_forwarding": true,
+  "fidofwd_path": "/usr/local/bin/fidofwd",
+  "fidofwd_args": ["--prompt-delay-ms=100"]
+}
+```
+
+`wprs` forwards the socket via SSH `-L`, supervises local `fidofwd` alongside
+`wprsc` (via `systemd-run --user` or detached fallback), and tears both down on
+`wprs detach` / `wprs detach --all`.
+
 ## Security Model
 
 - **Hardcoded FIDO-only descriptor**: `fidofwdd` never accepts a HID report
