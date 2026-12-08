@@ -114,6 +114,18 @@ use smithay_client_toolkit::shm::Shm;
 use crate::buffer_pointer::BufferPointer;
 use crate::client::proto_conv::IntoSctk;
 use crate::client::shm_pool::ActivateBufferError;
+use crate::local_dmabuf::FD_MSG_KIND_LOCAL_DMABUF_BUFFER;
+use crate::local_dmabuf::FD_MSG_KIND_LOCAL_DMABUF_TIMELINE;
+use crate::local_dmabuf::FD_MSG_LOCAL_DMABUF_BUFFER_HEADER_LEN;
+use crate::local_dmabuf::FD_MSG_LOCAL_DMABUF_TIMELINE_HEADER_LEN;
+use crate::local_dmabuf::LocalDmabufBufferHeader;
+use crate::local_dmabuf::MAX_LOCAL_DMABUF_PLANES;
+use crate::local_dmabuf::decode_local_dmabuf_buffer_header;
+use crate::local_dmabuf::decode_local_dmabuf_timeline_header;
+#[cfg(target_os = "linux")]
+use crate::local_dmabuf::encode_local_dmabuf_buffer_header;
+#[cfg(target_os = "linux")]
+use crate::local_dmabuf::encode_local_dmabuf_timeline_header;
 use crate::prelude::*;
 use crate::serialization::Event;
 use crate::serialization::SendType;
@@ -152,6 +164,67 @@ pub const LOCAL_SHM_PROBE_NONCE_LEN: usize = 16;
 
 const BYTES_PER_PIXEL: usize = 4;
 
+/// Maximum binary header length across all `SOCK_SEQPACKET` descriptor
+/// side-channel datagram kinds.
+const FD_CHANNEL_MAX_HEADER_LEN: usize = FD_MSG_LOCAL_DMABUF_BUFFER_HEADER_LEN;
+
+/// Shared handle to the per-session non-blocking `SOCK_SEQPACKET` `SCM_RIGHTS`
+/// descriptor side-channel established during handshake.
+///
+/// Shared between `LocalShmServerPool` and same-kernel `dmabuf` passthrough
+/// on `wprsd`, and owned centrally on `wprsc` so a single FIFO `recvmsg` drain
+/// dispatches both `wl_shm` pools and `dmabuf`/syncobj descriptors.
+#[derive(Clone, Debug)]
+pub struct LocalFdChannel {
+    fd: Arc<OwnedFd>,
+}
+
+impl LocalFdChannel {
+    /// Wraps the handshake-established non-blocking `SOCK_SEQPACKET` fd.
+    pub fn new(fd: OwnedFd) -> Self {
+        Self { fd: Arc::new(fd) }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn send_local_shm_pool(
+        &self,
+        pool_id: u32,
+        initial_size: u32,
+        pool_fd: BorrowedFd<'_>,
+    ) -> io::Result<()> {
+        send_local_shm_pool_fd(self.fd.as_fd(), pool_id, initial_size, pool_fd)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn send_local_dmabuf_buffer(
+        &self,
+        header: &LocalDmabufBufferHeader,
+        plane_fds: &[BorrowedFd<'_>],
+    ) -> io::Result<()> {
+        send_local_dmabuf_buffer_fd(self.fd.as_fd(), header, plane_fds)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn send_local_dmabuf_timeline(
+        &self,
+        timeline_id: u64,
+        timeline_fd: BorrowedFd<'_>,
+    ) -> io::Result<()> {
+        send_local_dmabuf_timeline_fd(self.fd.as_fd(), timeline_id, timeline_fd)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_recv(&self) -> io::Result<Option<FdChannelMsg>> {
+        try_recv_fd_msg(self.fd.as_fd())
+    }
+}
+
 /// Decoded datagram received over the dedicated `SOCK_SEQPACKET` descriptor
 /// side-channel.
 #[derive(Debug)]
@@ -159,6 +232,14 @@ pub enum FdChannelMsg {
     LocalShmPool {
         pool_id: u32,
         initial_size: u32,
+        fd: OwnedFd,
+    },
+    LocalDmabufBuffer {
+        header: LocalDmabufBufferHeader,
+        plane_fds: Vec<OwnedFd>,
+    },
+    LocalDmabufTimeline {
+        timeline_id: u64,
         fd: OwnedFd,
     },
 }
@@ -284,25 +365,19 @@ fn collect_scm_rights_fds(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn send_local_shm_pool_fd(
-    channel: BorrowedFd<'_>,
-    pool_id: u32,
-    initial_size: u32,
-    pool_fd: BorrowedFd<'_>,
-) -> io::Result<()> {
-    let header = encode_fd_msg_header(FD_MSG_KIND_LOCAL_SHM_POOL, pool_id, initial_size);
-    let iov = [IoSlice::new(&header)];
-    let fds = [pool_fd.as_raw_fd()];
-    let cmsgs = [ControlMessage::ScmRights(&fds)];
+fn send_fd_msg(channel: BorrowedFd<'_>, header: &[u8], raw_fds: &[RawFd]) -> io::Result<()> {
+    let iov = [IoSlice::new(header)];
+    let cmsgs = [ControlMessage::ScmRights(raw_fds)];
     let flags = MsgFlags::MSG_NOSIGNAL | MsgFlags::MSG_DONTWAIT;
     loop {
         match socket::sendmsg::<()>(channel.as_raw_fd(), &iov, &cmsgs, flags, None) {
-            Ok(sent) if sent == FD_CHANNEL_HEADER_LEN => return Ok(()),
+            Ok(sent) if sent == header.len() => return Ok(()),
             Ok(sent) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     format!(
-                        "Short SOCK_SEQPACKET send on fd side-channel: sent {sent}, expected {FD_CHANNEL_HEADER_LEN}."
+                        "Short SOCK_SEQPACKET send on fd side-channel: sent {sent}, expected {}.",
+                        header.len()
                     ),
                 ));
             },
@@ -313,61 +388,201 @@ pub(crate) fn send_local_shm_pool_fd(
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn send_local_shm_pool_fd(
+    channel: BorrowedFd<'_>,
+    pool_id: u32,
+    initial_size: u32,
+    pool_fd: BorrowedFd<'_>,
+) -> io::Result<()> {
+    let header = encode_fd_msg_header(FD_MSG_KIND_LOCAL_SHM_POOL, pool_id, initial_size);
+    let fds = [pool_fd.as_raw_fd()];
+    send_fd_msg(channel, &header, &fds)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn send_local_dmabuf_buffer_fd(
+    channel: BorrowedFd<'_>,
+    header: &LocalDmabufBufferHeader,
+    plane_fds: &[BorrowedFd<'_>],
+) -> io::Result<()> {
+    header
+        .validate()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, format!("{err:#}")))?;
+    let expected_planes = header.num_planes as usize;
+    if plane_fds.len() != expected_planes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "LocalDmabuf plane fd count {} does not match num_planes {}.",
+                plane_fds.len(),
+                expected_planes,
+            ),
+        ));
+    }
+    let encoded = encode_local_dmabuf_buffer_header(header);
+    let mut raw_fds = [0 as RawFd; MAX_LOCAL_DMABUF_PLANES];
+    for (dst, fd) in raw_fds[..expected_planes].iter_mut().zip(plane_fds) {
+        *dst = fd.as_raw_fd();
+    }
+    send_fd_msg(channel, &encoded, &raw_fds[..expected_planes])
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn send_local_dmabuf_timeline_fd(
+    channel: BorrowedFd<'_>,
+    timeline_id: u64,
+    timeline_fd: BorrowedFd<'_>,
+) -> io::Result<()> {
+    if timeline_id == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid local dmabuf timeline_id 0.",
+        ));
+    }
+    let encoded = encode_local_dmabuf_timeline_header(timeline_id);
+    let fds = [timeline_fd.as_raw_fd()];
+    send_fd_msg(channel, &encoded, &fds)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn try_recv_fd_msg(channel: BorrowedFd<'_>) -> io::Result<Option<FdChannelMsg>> {
-    let mut header = [0u8; FD_CHANNEL_HEADER_LEN];
-    let mut cmsg_space = nix::cmsg_space!([RawFd; 4]);
+    let mut buf = [0u8; FD_CHANNEL_MAX_HEADER_LEN];
+    let mut cmsg_space = nix::cmsg_space!([RawFd; MAX_LOCAL_DMABUF_PLANES]);
     let flags = MsgFlags::MSG_CMSG_CLOEXEC | MsgFlags::MSG_DONTWAIT;
     loop {
-        let mut iov = [IoSliceMut::new(&mut header)];
-        match socket::recvmsg::<()>(channel.as_raw_fd(), &mut iov, Some(&mut cmsg_space), flags) {
-            Ok(msg) => {
-                let mut fds = Vec::new();
-                if let Ok(cmsgs) = msg.cmsgs() {
-                    collect_scm_rights_fds(cmsgs, &mut fds);
-                }
-                if msg.bytes == 0 {
+        let recv_result = {
+            let mut iov = [IoSliceMut::new(&mut buf)];
+            match socket::recvmsg::<()>(channel.as_raw_fd(), &mut iov, Some(&mut cmsg_space), flags)
+            {
+                Ok(msg) => {
+                    let mut fds = Vec::new();
+                    if let Ok(cmsgs) = msg.cmsgs() {
+                        collect_scm_rights_fds(cmsgs, &mut fds);
+                    }
+                    Ok((msg.bytes, msg.flags, fds))
+                },
+                Err(err) => Err(err),
+            }
+        };
+        match recv_result {
+            Ok((bytes, msg_flags, mut fds)) => {
+                if bytes == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "Local descriptor side-channel closed by peer.",
                     ));
                 }
-                if msg
-                    .flags
-                    .intersects(MsgFlags::MSG_TRUNC | MsgFlags::MSG_CTRUNC)
-                {
+                if msg_flags.intersects(MsgFlags::MSG_TRUNC | MsgFlags::MSG_CTRUNC) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "Truncated datagram or ancillary data on local descriptor side-channel.",
                     ));
                 }
-                if msg.bytes != FD_CHANNEL_HEADER_LEN {
+                if bytes < 4 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!(
-                            "Unexpected descriptor side-channel datagram length: {}.",
-                            msg.bytes
-                        ),
+                        format!("Truncated descriptor side-channel header length: {bytes}."),
                     ));
                 }
-                if fds.len() != 1 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "Expected 1 file descriptor on side-channel datagram, received {}.",
-                            fds.len()
-                        ),
-                    ));
+                let kind = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+                match kind {
+                    FD_MSG_KIND_LOCAL_SHM_POOL => {
+                        if bytes != FD_CHANNEL_HEADER_LEN {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "Unexpected local SHM side-channel datagram length: {bytes}."
+                                ),
+                            ));
+                        }
+                        if fds.len() != 1 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "Expected 1 file descriptor on local SHM datagram, received {}.",
+                                    fds.len()
+                                ),
+                            ));
+                        }
+                        let header: &[u8; FD_CHANNEL_HEADER_LEN] =
+                            buf[..FD_CHANNEL_HEADER_LEN].try_into().unwrap();
+                        let (_kind, pool_id, initial_size) =
+                            decode_fd_msg_header(header).map_err(|err| {
+                                io::Error::new(io::ErrorKind::InvalidData, format!("{err:#}"))
+                            })?;
+                        let fd = fds.pop().expect("fds.len() == 1 verified above");
+                        return Ok(Some(FdChannelMsg::LocalShmPool {
+                            pool_id,
+                            initial_size,
+                            fd,
+                        }));
+                    },
+                    FD_MSG_KIND_LOCAL_DMABUF_BUFFER => {
+                        if bytes != FD_MSG_LOCAL_DMABUF_BUFFER_HEADER_LEN {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("Unexpected local dmabuf buffer datagram length: {bytes}."),
+                            ));
+                        }
+                        let header_bytes: &[u8; FD_MSG_LOCAL_DMABUF_BUFFER_HEADER_LEN] = buf
+                            [..FD_MSG_LOCAL_DMABUF_BUFFER_HEADER_LEN]
+                            .try_into()
+                            .unwrap();
+                        let header =
+                            decode_local_dmabuf_buffer_header(header_bytes).map_err(|err| {
+                                io::Error::new(io::ErrorKind::InvalidData, format!("{err:#}"))
+                            })?;
+                        let expected_fds = header.num_planes as usize;
+                        if fds.len() != expected_fds {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "Expected {expected_fds} plane fds on local dmabuf datagram, received {}.",
+                                    fds.len()
+                                ),
+                            ));
+                        }
+                        return Ok(Some(FdChannelMsg::LocalDmabufBuffer {
+                            header,
+                            plane_fds: fds,
+                        }));
+                    },
+                    FD_MSG_KIND_LOCAL_DMABUF_TIMELINE => {
+                        if bytes != FD_MSG_LOCAL_DMABUF_TIMELINE_HEADER_LEN {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "Unexpected local dmabuf timeline datagram length: {bytes}."
+                                ),
+                            ));
+                        }
+                        if fds.len() != 1 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "Expected 1 file descriptor on local dmabuf timeline datagram, received {}.",
+                                    fds.len()
+                                ),
+                            ));
+                        }
+                        let header_bytes: &[u8; FD_MSG_LOCAL_DMABUF_TIMELINE_HEADER_LEN] = buf
+                            [..FD_MSG_LOCAL_DMABUF_TIMELINE_HEADER_LEN]
+                            .try_into()
+                            .unwrap();
+                        let timeline_id = decode_local_dmabuf_timeline_header(header_bytes)
+                            .map_err(|err| {
+                                io::Error::new(io::ErrorKind::InvalidData, format!("{err:#}"))
+                            })?;
+                        let fd = fds.pop().expect("fds.len() == 1 verified above");
+                        return Ok(Some(FdChannelMsg::LocalDmabufTimeline { timeline_id, fd }));
+                    },
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Unknown descriptor side-channel message kind: {kind}."),
+                        ));
+                    },
                 }
-                let (_kind, pool_id, initial_size) =
-                    decode_fd_msg_header(&header).map_err(|err| {
-                        io::Error::new(io::ErrorKind::InvalidData, format!("{err:#}"))
-                    })?;
-                let fd = fds.pop().expect("fds.len() == 1 verified above");
-                return Ok(Some(FdChannelMsg::LocalShmPool {
-                    pool_id,
-                    initial_size,
-                    fd,
-                }));
             },
             Err(Errno::EINTR) => continue,
             Err(Errno::EAGAIN) => return Ok(None),
@@ -1755,7 +1970,7 @@ pub(crate) enum PrepareLocalShmOutcome {
 #[derive(Debug)]
 pub(crate) struct LocalShmServerPool {
     #[cfg(target_os = "linux")]
-    fd_channel: OwnedFd,
+    fd_channel: LocalFdChannel,
     #[cfg(target_os = "linux")]
     map: Option<SharedMemfdMap>,
     planner: LocalShmSlotPlanner,
@@ -1763,7 +1978,7 @@ pub(crate) struct LocalShmServerPool {
 
 impl LocalShmServerPool {
     #[cfg(target_os = "linux")]
-    pub(crate) fn new(fd_channel: OwnedFd) -> Self {
+    pub(crate) fn new(fd_channel: LocalFdChannel) -> Self {
         Self {
             fd_channel,
             map: None,
@@ -1772,7 +1987,7 @@ impl LocalShmServerPool {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn new(_fd_channel: OwnedFd) -> Self {
+    pub(crate) fn new(_fd_channel: LocalFdChannel) -> Self {
         Self {
             planner: LocalShmSlotPlanner::new(1),
         }
@@ -1846,8 +2061,7 @@ impl LocalShmServerPool {
                     };
                     let initial_u32 = u32::try_from(initial_size)
                         .expect("initial_size <= MAX_LOCAL_SHM_POOL_BYTES");
-                    if let Err(err) = send_local_shm_pool_fd(
-                        self.fd_channel.as_fd(),
+                    if let Err(err) = self.fd_channel.send_local_shm_pool(
                         self.planner.pool_id(),
                         initial_u32,
                         map.fd(),
@@ -2212,30 +2426,26 @@ struct ImportedLocalShmPool {
 /// into host `wl_shm_pool` objects on `wprsc` without mapping pixel memory.
 #[derive(Debug, Default)]
 pub(crate) struct LocalShmClientState {
-    fd_channel: Option<OwnedFd>,
     pools: HashMap<u32, ImportedLocalShmPool>,
 }
 
 impl LocalShmClientState {
-    pub(crate) fn new(fd_channel: Option<OwnedFd>) -> Self {
-        Self {
-            fd_channel,
-            pools: HashMap::new(),
-        }
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
     pub(crate) fn clear(&mut self) {
-        self.fd_channel = None;
-        self.pools.clear();
-    }
-
-    pub(crate) fn reset_with_channel(&mut self, fd_channel: Option<OwnedFd>) {
-        self.fd_channel = fd_channel;
         self.pools.clear();
     }
 
     #[cfg(target_os = "linux")]
-    fn import_pool(&mut self, pool_id: u32, initial_size: u32, fd: OwnedFd, shm_state: &Shm) {
+    pub(crate) fn import_pool(
+        &mut self,
+        pool_id: u32,
+        initial_size: u32,
+        fd: OwnedFd,
+        shm_state: &Shm,
+    ) {
         if self.pools.len() >= MAX_CLIENT_LOCAL_POOLS {
             warn!(
                 pool_id,
@@ -2304,40 +2514,17 @@ impl LocalShmClientState {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn drain_fd_channel(&mut self, shm_state: &Shm) {
-        loop {
-            let Some(chan) = self.fd_channel.as_ref() else {
-                return;
-            };
-            match try_recv_fd_msg(chan.as_fd()) {
-                Ok(None) => return,
-                Ok(Some(FdChannelMsg::LocalShmPool {
-                    pool_id,
-                    initial_size,
-                    fd,
-                })) => {
-                    self.import_pool(pool_id, initial_size, fd, shm_state);
-                },
-                Err(err) => {
-                    warn!("Closing local descriptor side-channel after recv error: {err}");
-                    self.fd_channel = None;
-                    return;
-                },
-            }
-        }
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn import_pool(
+        &mut self,
+        _pool_id: u32,
+        _initial_size: u32,
+        _fd: OwnedFd,
+        _shm_state: &Shm,
+    ) {
     }
 
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn drain_fd_channel(&mut self, _shm_state: &Shm) {}
-
-    pub(crate) fn handle_pool_resize(
-        &mut self,
-        pool_id: u32,
-        new_size: u32,
-        shm_state: &Shm,
-    ) -> Result<()> {
-        self.drain_fd_channel(shm_state);
+    pub(crate) fn handle_pool_resize(&mut self, pool_id: u32, new_size: u32) -> Result<()> {
         let Some(pool) = self.pools.get_mut(&pool_id) else {
             bail!("LocalShmPoolResize referenced unknown pool_id {pool_id}.");
         };
@@ -2355,10 +2542,8 @@ impl LocalShmClientState {
     pub(crate) fn create_buffer(
         &mut self,
         buf_ref: LocalShmBufferRef,
-        shm_state: &Shm,
         writer: SerializerWriter<Event>,
     ) -> Result<LocalShmBuffer> {
-        self.drain_fd_channel(shm_state);
         let Some(pool) = self.pools.get(&buf_ref.pool_id) else {
             bail!(
                 "LocalShm commit referenced unknown pool_id {}.",

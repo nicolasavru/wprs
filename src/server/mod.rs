@@ -26,7 +26,6 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(feature = "dmabuf")]
 use smithay::backend::allocator::format::FormatSet;
 use smithay::input::Seat;
 use smithay::input::SeatState;
@@ -49,7 +48,6 @@ use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
-#[cfg(feature = "dmabuf")]
 use smithay::wayland::dmabuf::DmabufState;
 use smithay::wayland::fixes::FixesState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
@@ -70,12 +68,14 @@ use smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager;
 
 use crate::args::AdaptiveHybridConfig;
 use crate::args::DmabufConfig;
+use crate::args::DmabufMode;
 use crate::args::FramerateSetting;
 use crate::args::VideoModeConfig;
 use crate::compositor_utils;
 use crate::constants;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;
+use crate::local_dmabuf::LocalFdChannel;
 use crate::local_shm::LocalShmServerPool;
 use crate::local_shm::LocalShmServerStats;
 use crate::pipe_pump::PipePump;
@@ -132,7 +132,11 @@ use data_device::WprsDataDeviceState;
 use dmabuf::DmabufBackend;
 #[cfg(feature = "dmabuf")]
 use dmabuf::InFlightDmabufReadback;
+use dmabuf::LocalDmabufServerState;
+use dmabuf::LocalDmabufServerStats;
+use dmabuf::LocalPassthroughDmabufGlobal;
 use dmabuf::SurfaceDmabufState;
+use dmabuf::WprsSyncobjState;
 use encode_worker::EncodeJobDone;
 use encode_worker::EncodeJobOutcome;
 use encode_worker::EncodePipeline;
@@ -261,6 +265,7 @@ impl TrackedSurfaceState {
             Some(BufferAssignment::LocalShm(buf_ref)) => {
                 Some((buf_ref.metadata.width, buf_ref.metadata.height))
             },
+            Some(BufferAssignment::LocalDmabuf(commit)) => Some((commit.width, commit.height)),
             Some(BufferAssignment::SinglePixel(_)) => Some((1, 1)),
             Some(BufferAssignment::Removed) | None => None,
         };
@@ -823,7 +828,9 @@ pub(crate) struct ClientSession {
     /// [`Event::SetCompressionMode`]; resets to [`CompressionMode::Lossless`]
     /// on every new client session.
     pub(crate) compression_mode: CompressionMode,
+    pub(crate) local_fd_channel: Option<LocalFdChannel>,
     pub(crate) local_shm: Option<LocalShmServerPool>,
+    pub(crate) local_dmabuf: Option<LocalDmabufServerState>,
 }
 
 impl ClientSession {
@@ -838,6 +845,8 @@ impl ClientSession {
         peer_supports_av1: bool,
         local_fd_channel: Option<OwnedFd>,
     ) -> Self {
+        let shared_fd_channel = local_fd_channel.map(LocalFdChannel::new);
+        let local_shm = shared_fd_channel.clone().map(LocalShmServerPool::new);
         Self {
             conn_id,
             surfaces: HashMap::new(),
@@ -866,7 +875,9 @@ impl ClientSession {
             session_locked: false,
             peer_supports_av1,
             compression_mode: base_mode,
-            local_shm: local_fd_channel.map(LocalShmServerPool::new),
+            local_fd_channel: shared_fd_channel,
+            local_shm,
+            local_dmabuf: None,
         }
     }
 
@@ -1005,6 +1016,7 @@ impl ClientSession {
         }
         false
     }
+
     pub(crate) fn take_buffer_encode_inputs(
         &mut self,
         surface_id: WlSurfaceId,
@@ -1050,6 +1062,13 @@ impl ClientSession {
         self.local_shm
             .as_ref()
             .is_some_and(|pool| pool.has_synced_surface(surface_id))
+    }
+
+    #[inline]
+    pub(crate) fn has_synced_local_dmabuf(&self, surface_id: WlSurfaceId) -> bool {
+        self.local_dmabuf
+            .as_ref()
+            .is_some_and(|local_dmabuf| local_dmabuf.has_synced_surface(surface_id))
     }
 
     pub(crate) fn synced_buffer_count(&self) -> usize {
@@ -1365,15 +1384,17 @@ pub struct WprsServerState {
     // move to GTK4.
     pub kde_decoration_state: KdeDecorationState,
     pub shm_state: ShmState,
-    #[cfg(feature = "dmabuf")]
+    pub(crate) dmabuf_mode: DmabufMode,
     pub dmabuf_state: DmabufState,
-    #[cfg(feature = "dmabuf")]
     pub(crate) dmabuf_supported_formats: FormatSet,
+    pub(crate) local_passthrough_dmabuf_global: Option<LocalPassthroughDmabufGlobal>,
+    pub(crate) local_passthrough_syncobj_state: Option<WprsSyncobjState>,
+    pub(crate) gles_readbacks_dispatched: u64,
     /// Active hardware DMA-BUF backend + `"wprsd-gl-readback"` worker thread.
     ///
     /// Drop-order invariant: declared BEFORE `in_flight_dmabuf_readbacks` so
     /// shutdown joins `"wprsd-gl-readback"` before releasing any in-flight
-    /// `WlBuffer` or signaling its `DrmSyncPoint`.
+    /// `WlBuffer` or signaling its `WprsSyncobjPoint`.
     #[cfg(feature = "dmabuf")]
     pub(crate) dmabuf_backend: Option<DmabufBackend>,
     #[cfg(feature = "dmabuf")]
@@ -1511,18 +1532,23 @@ impl WprsServerState {
         state_dir: Option<PathBuf>,
         dmabuf_config: DmabufConfig,
     ) -> Result<Self> {
+        let dmabuf_mode = dmabuf_config.mode;
+        #[cfg_attr(not(feature = "dmabuf"), allow(unused_mut))]
+        let mut dmabuf_state = DmabufState::new();
         #[cfg(feature = "dmabuf")]
-        let (dmabuf_state, dmabuf_supported_formats, dmabuf_backend) = {
-            let mut dmabuf_state = DmabufState::new();
+        let (dmabuf_supported_formats, dmabuf_backend) = {
             let backend = DmabufBackend::init(&dmabuf_config, &dh, &lh, &mut dmabuf_state)?;
             let formats = backend
                 .as_ref()
                 .map(|b| b.supported_formats.clone())
                 .unwrap_or_default();
-            (dmabuf_state, formats, backend)
+            (formats, backend)
         };
         #[cfg(not(feature = "dmabuf"))]
-        dmabuf::init_dmabuf_disabled(&dmabuf_config)?;
+        let dmabuf_supported_formats = {
+            dmabuf::init_dmabuf_disabled(&dmabuf_config)?;
+            FormatSet::default()
+        };
 
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "wprs");
@@ -1602,10 +1628,12 @@ impl WprsServerState {
             xdg_decoration_state: XdgDecorationState::new::<Self>(&dh),
             kde_decoration_state: KdeDecorationState::new::<Self>(&dh, kde_default_decoration_mode),
             shm_state: ShmState::new::<Self>(&dh, Vec::new()),
-            #[cfg(feature = "dmabuf")]
+            dmabuf_mode,
             dmabuf_state,
-            #[cfg(feature = "dmabuf")]
             dmabuf_supported_formats,
+            local_passthrough_dmabuf_global: None,
+            local_passthrough_syncobj_state: None,
+            gles_readbacks_dispatched: 0,
             #[cfg(feature = "dmabuf")]
             dmabuf_backend,
             #[cfg(feature = "dmabuf")]
@@ -2117,15 +2145,32 @@ impl WprsServerState {
             .unwrap_or_default()
     }
 
+    /// Returns diagnostics for the active session's zero-copy same-kernel
+    /// `dmabuf` passthrough path (with `active: false` when inactive or
+    /// disconnected).
+    pub fn local_dmabuf_stats(&self) -> LocalDmabufServerStats {
+        self.session
+            .as_ref()
+            .and_then(|session| session.local_dmabuf.as_ref())
+            .map(|local_dmabuf| local_dmabuf.stats(self.gles_readbacks_dispatched))
+            .unwrap_or(LocalDmabufServerStats {
+                gles_readbacks_dispatched: self.gles_readbacks_dispatched,
+                ..LocalDmabufServerStats::default()
+            })
+    }
+
     /// Removes `surface_id`'s cached shadow buffer, video encoder state, and
-    /// local SHM slot cache entries, and marks any active in-flight encode for
-    /// `surface_id` to discard its returned shadow and encoder.
+    /// local SHM/dmabuf cache entries, and marks any active in-flight encode
+    /// for `surface_id` to discard its returned shadow and encoder.
     pub(crate) fn invalidate_surface_shadow(&mut self, surface_id: WlSurfaceId) {
         if let Some(session) = self.session.as_mut() {
             session.clear_synced_buffer(surface_id);
             session.clear_surface_video_state(surface_id);
             if let Some(pool) = session.local_shm.as_mut() {
                 pool.invalidate_surface(surface_id);
+            }
+            if let Some(local_dmabuf) = session.local_dmabuf.as_mut() {
+                local_dmabuf.invalidate_surface(surface_id);
             }
         }
         self.discard_in_flight_shadow_for(surface_id);

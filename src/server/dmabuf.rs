@@ -16,7 +16,8 @@
 //! (`wp_linux_drm_syncobj_manager_v1`), async GPU fence blockers, and
 //! damage-cropped worker-thread `GlesRenderer` readback for `wprsd`.
 
-#[cfg(feature = "dmabuf")]
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::HashSet;
 #[cfg(feature = "dmabuf")]
 use std::ffi::CStr;
@@ -24,19 +25,15 @@ use std::ffi::CStr;
 use std::fs;
 #[cfg(feature = "dmabuf")]
 use std::fs::OpenOptions;
-#[cfg(feature = "dmabuf")]
 use std::io;
 #[cfg(feature = "dmabuf")]
 use std::mem::size_of;
-#[cfg(feature = "dmabuf")]
 use std::os::fd::AsFd;
 #[cfg(feature = "dmabuf")]
 use std::os::fd::AsRawFd;
-#[cfg(feature = "dmabuf")]
 use std::os::fd::BorrowedFd;
 #[cfg(feature = "dmabuf")]
 use std::os::fd::FromRawFd;
-#[cfg(feature = "dmabuf")]
 use std::os::fd::OwnedFd;
 #[cfg(feature = "dmabuf")]
 use std::os::unix::fs::OpenOptionsExt;
@@ -44,13 +41,14 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 #[cfg(feature = "dmabuf")]
 use std::path::PathBuf;
-#[cfg(feature = "dmabuf")]
 use std::sync::Arc;
 #[cfg(feature = "dmabuf")]
 use std::sync::Mutex;
 #[cfg(feature = "dmabuf")]
-use std::sync::atomic::AtomicBool;
+use std::sync::Weak;
 #[cfg(feature = "dmabuf")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 #[cfg(feature = "dmabuf")]
 use std::sync::mpsc;
@@ -69,12 +67,11 @@ use nix::poll::PollFlags;
 use nix::poll::PollTimeout;
 #[cfg(feature = "dmabuf")]
 use nix::poll::poll;
-#[cfg(feature = "dmabuf")]
 use smithay::backend::allocator::Buffer;
+use smithay::backend::allocator::Format;
 use smithay::backend::allocator::Fourcc;
-#[cfg(feature = "dmabuf")]
 use smithay::backend::allocator::dmabuf::Dmabuf;
-#[cfg(feature = "dmabuf")]
+use smithay::backend::allocator::dmabuf::WeakDmabuf;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::format::has_alpha;
 #[cfg(feature = "dmabuf")]
@@ -83,6 +80,8 @@ use smithay::backend::drm::DrmDeviceFd;
 use smithay::backend::drm::DrmNode;
 #[cfg(feature = "dmabuf")]
 use smithay::backend::drm::NodeType;
+#[cfg(feature = "dmabuf")]
+use smithay::backend::drm::WeakDrmDeviceFd;
 #[cfg(feature = "dmabuf")]
 use smithay::backend::egl::EGLContext;
 #[cfg(feature = "dmabuf")]
@@ -112,12 +111,9 @@ use smithay::backend::renderer::gles::GlesRenderer;
 #[cfg(feature = "dmabuf")]
 use smithay::backend::renderer::gles::GlesTexture;
 #[cfg(feature = "dmabuf")]
-use smithay::backend::renderer::sync::Fence;
-#[cfg(feature = "dmabuf")]
 use smithay::reexports::calloop;
 #[cfg(feature = "dmabuf")]
 use smithay::reexports::calloop::EventSource;
-#[cfg(feature = "dmabuf")]
 use smithay::reexports::calloop::Interest;
 #[cfg(feature = "dmabuf")]
 use smithay::reexports::calloop::LoopHandle;
@@ -138,12 +134,28 @@ use smithay::reexports::calloop::channel as calloop_channel;
 #[cfg(feature = "dmabuf")]
 use smithay::reexports::calloop::generic::Generic;
 #[cfg(feature = "dmabuf")]
+use smithay::reexports::drm::control::Device as DrmControlDevice;
+#[cfg(feature = "dmabuf")]
+use smithay::reexports::drm::control::syncobj::Handle as DrmSyncobjHandle;
+#[cfg(feature = "dmabuf")]
+use smithay::reexports::rustix;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_surface_v1;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_timeline_v1;
+use smithay::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1;
+use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::DataInit;
+use smithay::reexports::wayland_server::Dispatch;
 use smithay::reexports::wayland_server::DisplayHandle;
-#[cfg(feature = "dmabuf")]
+use smithay::reexports::wayland_server::GlobalDispatch;
+use smithay::reexports::wayland_server::New;
 use smithay::reexports::wayland_server::Resource;
-#[cfg(feature = "dmabuf")]
+use smithay::reexports::wayland_server::Weak as WlWeak;
+use smithay::reexports::wayland_server::backend::ClientId as WaylandClientId;
+use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
-#[cfg(feature = "dmabuf")]
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 #[cfg(feature = "dmabuf")]
 use smithay::utils::Buffer as BufferCoord;
@@ -157,48 +169,46 @@ use smithay::utils::Rectangle as SmithayRectangle;
 use smithay::utils::Size as SmithaySize;
 #[cfg(feature = "dmabuf")]
 use smithay::utils::Transform as SmithayTransform;
-#[cfg(feature = "dmabuf")]
 use smithay::wayland::compositor;
 #[cfg(feature = "dmabuf")]
 use smithay::wayland::compositor::Blocker;
 #[cfg(feature = "dmabuf")]
 use smithay::wayland::compositor::BlockerState;
-#[cfg(feature = "dmabuf")]
 use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
-#[cfg(feature = "dmabuf")]
+use smithay::wayland::compositor::Cacheable;
 use smithay::wayland::compositor::CompositorHandler;
-#[cfg(feature = "dmabuf")]
+use smithay::wayland::compositor::HookId;
 use smithay::wayland::compositor::SurfaceAttributes;
-#[cfg(feature = "dmabuf")]
 use smithay::wayland::compositor::SurfaceData;
 #[cfg(feature = "dmabuf")]
-use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
+use smithay::wayland::dmabuf::DmabufFeedback;
 #[cfg(feature = "dmabuf")]
+use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
 use smithay::wayland::dmabuf::DmabufGlobal;
 #[cfg(feature = "dmabuf")]
 use smithay::wayland::dmabuf::DmabufState;
-#[cfg(feature = "dmabuf")]
 use smithay::wayland::dmabuf::get_dmabuf;
-#[cfg(feature = "dmabuf")]
-use smithay::wayland::drm_syncobj::DrmSyncPoint;
-#[cfg(feature = "dmabuf")]
-use smithay::wayland::drm_syncobj::DrmSyncobjCachedState;
-#[cfg(feature = "dmabuf")]
-use smithay::wayland::drm_syncobj::DrmSyncobjState;
 #[cfg(feature = "dmabuf")]
 use smithay::wayland::drm_syncobj::supports_syncobj_eventfd;
 
 use crate::args::DmabufConfig;
 use crate::args::DmabufMode;
 use crate::buffer_pointer::BufferPointer;
+use crate::local_dmabuf::LocalDmabufBufferHeader;
+use crate::local_dmabuf::LocalDmabufIdCache;
+use crate::local_dmabuf::LocalFdChannel;
+use crate::local_dmabuf::MAX_LOCAL_DMABUF_BUFFERS;
+use crate::local_dmabuf::MAX_LOCAL_DMABUF_PLANES;
+use crate::local_dmabuf::MAX_LOCAL_DMABUF_TIMELINES;
 use crate::prelude::*;
+use crate::serialization::Request;
 use crate::serialization::geometry::Rectangle;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
-#[cfg(feature = "dmabuf")]
+use crate::serialization::wayland::LocalDmabufCommit;
+use crate::serialization::wayland::LocalDmabufSyncPoint;
 use crate::serialization::wayland::WlSurfaceId;
 use crate::server::PendingDamage;
-#[cfg(feature = "dmabuf")]
 use crate::server::WprsServerState;
 
 /// Pixel rectangle in buffer coordinates selected for GLES readback.
@@ -347,7 +357,6 @@ pub fn validate_dmabuf_import_params(
 /// Derives validated tightly packed 32-bit BGRA/BGRX [`BufferMetadata`] for an
 /// imported [`Dmabuf`] (positive dimensions, non-empty planes, non-overflowing
 /// RGBA byte size).
-#[cfg(feature = "dmabuf")]
 pub(crate) fn dmabuf_buffer_metadata(dmabuf: &Dmabuf) -> Result<BufferMetadata> {
     let target_format = target_buffer_format_for_fourcc(dmabuf.format().code);
     let size = dmabuf.size();
@@ -357,7 +366,6 @@ pub(crate) fn dmabuf_buffer_metadata(dmabuf: &Dmabuf) -> Result<BufferMetadata> 
 /// Validates a client-submitted [`Dmabuf`] during
 /// `DmabufHandler::dmabuf_imported` against advertised `supported_formats` and
 /// [`BufferMetadata::validate`] bounds.
-#[cfg(feature = "dmabuf")]
 pub(crate) fn validate_dmabuf_import(
     dmabuf: &Dmabuf,
     supported_formats: &FormatSet,
@@ -577,25 +585,762 @@ impl DmabufCpuBacking {
     }
 }
 
-/// RAII holder that guarantees every dmabuf `WlBuffer` and optional explicit
-/// `DrmSyncPoint` release fence are signaled/released on every lifecycle exit
-/// (readback completion, superseded commit, unmap, surface destruction,
-/// rejection, or server teardown).
+// ---------------------------------------------------------------------------
+// `wp_linux_drm_syncobj_v1` handler retaining `timeline_fd` for same-kernel
+// `SCM_RIGHTS` forwarding alongside optional hardware `DrmDeviceFd` sync
+// ---------------------------------------------------------------------------
+
+// TODO: Switch back to `smithay::wayland::drm_syncobj::DrmSyncobjState` once
+// `smithay::wayland::drm_syncobj::DrmTimeline` implements `AsFd` (and supports
+// local-passthrough-only timelines without a local `DrmDeviceFd`).
+
+static NEXT_SYNCOBJ_TIMELINE_SERVER_ID: AtomicU64 = AtomicU64::new(1);
+
 #[cfg(feature = "dmabuf")]
-pub(crate) struct HeldBufferRelease {
-    wl_buffer: Option<WlBuffer>,
-    release_point: Option<DrmSyncPoint>,
+#[derive(Debug)]
+struct HardwareSyncobjHandle {
+    device: WeakDrmDeviceFd,
+    syncobj: DrmSyncobjHandle,
+    event_fds: Vec<(u64, Weak<OwnedFd>)>,
 }
 
 #[cfg(feature = "dmabuf")]
+impl HardwareSyncobjHandle {
+    fn import(fd: BorrowedFd<'_>, device: &DrmDeviceFd) -> io::Result<Self> {
+        let syncobj = device.fd_to_syncobj(fd, false)?;
+        Ok(Self {
+            device: device.downgrade(),
+            syncobj,
+            event_fds: Vec::new(),
+        })
+    }
+
+    fn invalidate(&mut self) {
+        if let Some(device) = self.device.upgrade() {
+            let _ = device.destroy_syncobj(self.syncobj);
+        }
+        self.device = WeakDrmDeviceFd::new();
+        for eventfd in self
+            .event_fds
+            .drain(..)
+            .filter_map(|(_, x)| Weak::upgrade(&x))
+        {
+            let _ = rustix::io::write(&eventfd, &[1]);
+        }
+    }
+}
+
+#[cfg(feature = "dmabuf")]
+impl Drop for HardwareSyncobjHandle {
+    fn drop(&mut self) {
+        if let Some(device) = self.device.upgrade() {
+            let _ = device.destroy_syncobj(self.syncobj);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WprsSyncobjTimelineInner {
+    id: u64,
+    fd: Arc<OwnedFd>,
+    #[cfg(feature = "dmabuf")]
+    hardware: Option<Mutex<HardwareSyncobjHandle>>,
+}
+
+/// Imported `wp_linux_drm_syncobj_timeline_v1` retaining its raw `OwnedFd` for
+/// same-kernel `SCM_RIGHTS` passthrough alongside an optional hardware DRM
+/// syncobj handle for local readback / non-syncobj-host fallback.
+#[derive(Clone, Debug)]
+pub(crate) struct WprsSyncobjTimeline {
+    inner: Arc<WprsSyncobjTimelineInner>,
+}
+
+impl PartialEq for WprsSyncobjTimeline {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.inner.id == other.inner.id
+    }
+}
+
+impl Eq for WprsSyncobjTimeline {}
+
+impl WprsSyncobjTimeline {
+    #[cfg(feature = "dmabuf")]
+    fn new_hardware(device: &DrmDeviceFd, fd: OwnedFd) -> io::Result<Self> {
+        let handle = HardwareSyncobjHandle::import(fd.as_fd(), device)?;
+        let id = NEXT_SYNCOBJ_TIMELINE_SERVER_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            inner: Arc::new(WprsSyncobjTimelineInner {
+                id,
+                fd: Arc::new(fd),
+                hardware: Some(Mutex::new(handle)),
+            }),
+        })
+    }
+
+    fn new_passthrough_only(fd: OwnedFd) -> Self {
+        let id = NEXT_SYNCOBJ_TIMELINE_SERVER_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            inner: Arc::new(WprsSyncobjTimelineInner {
+                id,
+                fd: Arc::new(fd),
+                #[cfg(feature = "dmabuf")]
+                hardware: None,
+            }),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn server_id(&self) -> u64 {
+        self.inner.id
+    }
+
+    #[inline]
+    pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inner.fd.as_fd()
+    }
+
+    #[cfg(feature = "dmabuf")]
+    fn query_signalled_point(&self) -> io::Result<Option<u64>> {
+        let Some(hardware) = self.inner.hardware.as_ref() else {
+            return Ok(None);
+        };
+        let ctx = hardware.lock().unwrap();
+        let device = ctx
+            .device
+            .upgrade()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mut points = [0u64];
+        device.syncobj_timeline_query(&[ctx.syncobj], &mut points, false)?;
+        Ok(Some(points[0]))
+    }
+}
+
+/// Blocker released when a hardware `wp_linux_drm_syncobj_v1` acquire point
+/// signals via `drmSyncobjEventfd`.
+#[cfg(feature = "dmabuf")]
+#[derive(Debug)]
+pub(crate) struct WprsSyncobjBlocker {
+    signal: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "dmabuf")]
+impl Blocker for WprsSyncobjBlocker {
+    fn state(&self) -> BlockerState {
+        if self.signal.load(Ordering::SeqCst) {
+            BlockerState::Released
+        } else {
+            BlockerState::Pending
+        }
+    }
+}
+
+/// `calloop` event source for a hardware `wp_linux_drm_syncobj_v1` acquire
+/// point.
+#[cfg(feature = "dmabuf")]
+#[derive(Debug)]
+pub(crate) struct WprsSyncobjSource {
+    source: Generic<Arc<OwnedFd>>,
+    signal: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "dmabuf")]
+impl EventSource for WprsSyncobjSource {
+    type Event = ();
+    type Metadata = ();
+    type Ret = Result<(), io::Error>;
+    type Error = io::Error;
+
+    fn process_events<C>(
+        &mut self,
+        readiness: Readiness,
+        token: Token,
+        mut callback: C,
+    ) -> Result<PostAction, Self::Error>
+    where
+        C: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        self.signal.store(true, Ordering::SeqCst);
+        self.source
+            .process_events(readiness, token, |_, _| Ok(PostAction::Remove))?;
+        callback((), &mut ())?;
+        Ok(PostAction::Remove)
+    }
+
+    fn register(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.source.register(poll, token_factory)?;
+        Ok(())
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.source.reregister(poll, token_factory)?;
+        Ok(())
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.source.unregister(poll)?;
+        Ok(())
+    }
+}
+
+/// Explicit DRM syncobj `(timeline, point)` pair attached to a surface commit.
+#[derive(Clone, Debug)]
+pub(crate) struct WprsSyncobjPoint {
+    pub(crate) timeline: WprsSyncobjTimeline,
+    pub(crate) point: u64,
+}
+
+impl WprsSyncobjPoint {
+    /// Signals this timeline point on the local DRM device if backed by a
+    /// hardware `DrmDeviceFd` (no-op in local-passthrough-only mode without
+    /// `/dev/dri`).
+    pub(crate) fn signal(&self) -> io::Result<()> {
+        #[cfg(feature = "dmabuf")]
+        if let Some(hardware) = self.timeline.inner.hardware.as_ref() {
+            let ctx = hardware.lock().unwrap();
+            let device = ctx
+                .device
+                .upgrade()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            return device.syncobj_timeline_signal(&[ctx.syncobj], &[self.point]);
+        }
+        Ok(())
+    }
+
+    /// Returns whether this sync point is already signaled on the hardware
+    /// device (or `true` when operating in passthrough-only mode with no local
+    /// DRM device).
+    #[cfg(feature = "dmabuf")]
+    pub(crate) fn is_signaled(&self) -> bool {
+        match self.timeline.query_signalled_point() {
+            Ok(Some(point)) => point >= self.point,
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Creates a `calloop` blocker for waiting on this acquire point on a
+    /// hardware DRM device, or returns `Ok(None)` when operating in
+    /// passthrough-only mode.
+    #[cfg(feature = "dmabuf")]
+    pub(crate) fn generate_blocker(
+        &self,
+    ) -> io::Result<Option<(WprsSyncobjBlocker, WprsSyncobjSource)>> {
+        let Some(hardware) = self.timeline.inner.hardware.as_ref() else {
+            return Ok(None);
+        };
+        let fd = rustix::event::eventfd(
+            0,
+            rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
+        )?;
+        let mut ctx = hardware.lock().unwrap();
+        let device = ctx
+            .device
+            .upgrade()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        device.syncobj_eventfd(ctx.syncobj, self.point, fd.as_fd(), false)?;
+
+        let fd = Arc::new(fd);
+        ctx.event_fds
+            .retain(|(_, existing)| existing.upgrade().is_some());
+        ctx.event_fds.push((self.point, Arc::downgrade(&fd)));
+        drop(ctx);
+
+        let signal = Arc::new(AtomicBool::new(false));
+        let blocker = WprsSyncobjBlocker {
+            signal: Arc::clone(&signal),
+        };
+        let source = WprsSyncobjSource {
+            source: Generic::new(fd, Interest::READ, Mode::Level),
+            signal,
+        };
+        Ok(Some((blocker, source)))
+    }
+}
+
+/// Double-buffered `wp_linux_drm_syncobj_surface_v1` acquire/release points.
+#[derive(Debug, Default)]
+pub(crate) struct WprsSyncobjCachedState {
+    pub(crate) acquire_point: Option<WprsSyncobjPoint>,
+    pub(crate) release_point: Option<WprsSyncobjPoint>,
+}
+
+impl Cacheable for WprsSyncobjCachedState {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        Self {
+            acquire_point: self.acquire_point.take(),
+            release_point: self.release_point.take(),
+        }
+    }
+
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        if self.acquire_point.is_some() && self.release_point.is_some() {
+            if let Some(release_point) = &into.release_point
+                && let Err(err) = release_point.signal()
+            {
+                warn!(?err, "Failed to signal superseded syncobj release point.");
+            }
+            into.acquire_point = self.acquire_point;
+            into.release_point = self.release_point;
+        }
+    }
+}
+
+/// Handler trait for `wprsd`'s `wp_linux_drm_syncobj_manager_v1` state.
+pub(crate) trait WprsSyncobjHandler {
+    fn wprs_syncobj_state(&mut self) -> Option<&mut WprsSyncobjState>;
+    fn on_syncobj_timeline_destroyed(&mut self, _server_timeline_id: u64) {}
+}
+
+/// Global user data for `wp_linux_drm_syncobj_manager_v1`.
+#[derive(Debug, Default)]
+pub(crate) struct WprsSyncobjGlobalData;
+
+/// Resource user data for `wp_linux_drm_syncobj_manager_v1`.
+#[derive(Debug, Default)]
+pub(crate) struct WprsSyncobjManagerData;
+
+/// Resource user data for `wp_linux_drm_syncobj_surface_v1`.
+#[derive(Debug)]
+pub(crate) struct WprsSyncobjSurfaceData {
+    surface: WlWeak<WlSurface>,
+    commit_hook_id: HookId,
+    destruction_hook_id: HookId,
+}
+
+/// Resource user data for `wp_linux_drm_syncobj_timeline_v1`.
+#[derive(Debug)]
+pub(crate) struct WprsSyncobjTimelineData {
+    timeline: WprsSyncobjTimeline,
+}
+
+/// Delegate state owning a `wp_linux_drm_syncobj_manager_v1` global.
+#[derive(Debug)]
+pub(crate) struct WprsSyncobjState {
+    global: GlobalId,
+    #[cfg(feature = "dmabuf")]
+    import_device: Option<DrmDeviceFd>,
+    allow_passthrough_without_device: bool,
+    #[cfg(feature = "dmabuf")]
+    known_timelines: Vec<Weak<WprsSyncobjTimelineInner>>,
+}
+
+impl WprsSyncobjState {
+    #[cfg(feature = "dmabuf")]
+    pub(crate) fn new_hardware<D>(dh: &DisplayHandle, import_device: DrmDeviceFd) -> Self
+    where
+        D: GlobalDispatch<WpLinuxDrmSyncobjManagerV1, WprsSyncobjGlobalData> + 'static,
+    {
+        let global = dh.create_global::<D, WpLinuxDrmSyncobjManagerV1, WprsSyncobjGlobalData>(
+            1,
+            WprsSyncobjGlobalData,
+        );
+        Self {
+            global,
+            import_device: Some(import_device),
+            allow_passthrough_without_device: false,
+            known_timelines: Vec::new(),
+        }
+    }
+
+    pub(crate) fn new_passthrough_only<D>(dh: &DisplayHandle) -> Self
+    where
+        D: GlobalDispatch<WpLinuxDrmSyncobjManagerV1, WprsSyncobjGlobalData> + 'static,
+    {
+        let global = dh.create_global::<D, WpLinuxDrmSyncobjManagerV1, WprsSyncobjGlobalData>(
+            1,
+            WprsSyncobjGlobalData,
+        );
+        Self {
+            global,
+            #[cfg(feature = "dmabuf")]
+            import_device: None,
+            allow_passthrough_without_device: true,
+            #[cfg(feature = "dmabuf")]
+            known_timelines: Vec::new(),
+        }
+    }
+
+    pub(crate) fn into_global(self) -> GlobalId {
+        #[cfg(feature = "dmabuf")]
+        for timeline in self.known_timelines.iter().filter_map(Weak::upgrade) {
+            if let Some(hardware) = timeline.hardware.as_ref() {
+                hardware.lock().unwrap().invalidate();
+            }
+        }
+        self.global
+    }
+}
+
+fn syncobj_pre_commit_hook<D: WprsSyncobjHandler>(
+    _data: &mut D,
+    _dh: &DisplayHandle,
+    surface: &WlSurface,
+) {
+    compositor::with_states(surface, |states| {
+        let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+        let new_buffer = attrs
+            .pending()
+            .buffer
+            .as_ref()
+            .and_then(|buffer| match buffer {
+                SmithayBufferAssignment::NewBuffer(buffer) => Some(buffer),
+                SmithayBufferAssignment::Removed => None,
+            });
+        let Some(slot) = states
+            .data_map
+            .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
+        else {
+            return;
+        };
+        let slot_guard = slot.borrow();
+        let Some(syncobj_surface) = slot_guard.as_ref() else {
+            return;
+        };
+        let mut cached = states.cached_state.get::<WprsSyncobjCachedState>();
+        let pending = cached.pending();
+        if new_buffer.is_none() {
+            if pending.acquire_point.is_some() || pending.release_point.is_some() {
+                syncobj_surface.post_error(
+                    wp_linux_drm_syncobj_surface_v1::Error::NoBuffer,
+                    "sync point set without attached buffer",
+                );
+            }
+            return;
+        }
+        let buffer = new_buffer.expect("checked is_some above");
+        if get_dmabuf(buffer).is_err() {
+            syncobj_surface.post_error(
+                wp_linux_drm_syncobj_surface_v1::Error::UnsupportedBuffer,
+                "sync points with non-dmabuf buffer",
+            );
+            return;
+        }
+        let Some(acquire) = pending.acquire_point.as_ref() else {
+            syncobj_surface.post_error(
+                wp_linux_drm_syncobj_surface_v1::Error::NoAcquirePoint,
+                "buffer attached without acquire point",
+            );
+            return;
+        };
+        let Some(release) = pending.release_point.as_ref() else {
+            syncobj_surface.post_error(
+                wp_linux_drm_syncobj_surface_v1::Error::NoReleasePoint,
+                "acquire point without release point",
+            );
+            return;
+        };
+        if acquire.timeline == release.timeline && release.point <= acquire.point {
+            syncobj_surface.post_error(
+                wp_linux_drm_syncobj_surface_v1::Error::ConflictingPoints,
+                format!(
+                    "release point {} is not greater than acquire point {}",
+                    release.point, acquire.point
+                ),
+            );
+        }
+    });
+}
+
+fn syncobj_destruction_hook<D: WprsSyncobjHandler>(_data: &mut D, surface: &WlSurface) {
+    compositor::with_states(surface, |states| {
+        if !states.cached_state.has::<WprsSyncobjCachedState>() {
+            return;
+        }
+        let mut cached = states.cached_state.get::<WprsSyncobjCachedState>();
+        if let Some(release_point) = cached.pending().release_point.take()
+            && let Err(err) = release_point.signal()
+        {
+            warn!(
+                ?err,
+                "Failed to signal pending syncobj release point on surface destruction."
+            );
+        }
+        if let Some(release_point) = cached.current().release_point.take()
+            && let Err(err) = release_point.signal()
+        {
+            warn!(
+                ?err,
+                "Failed to signal current syncobj release point on surface destruction."
+            );
+        }
+    });
+}
+
+impl GlobalDispatch<WpLinuxDrmSyncobjManagerV1, WprsSyncobjGlobalData> for WprsServerState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<WpLinuxDrmSyncobjManagerV1>,
+        _global_data: &WprsSyncobjGlobalData,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, WprsSyncobjManagerData);
+    }
+}
+
+impl Dispatch<WpLinuxDrmSyncobjManagerV1, WprsSyncobjManagerData> for WprsServerState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &WpLinuxDrmSyncobjManagerV1,
+        request: wp_linux_drm_syncobj_manager_v1::Request,
+        _data: &WprsSyncobjManagerData,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            wp_linux_drm_syncobj_manager_v1::Request::GetSurface { id, surface } => {
+                let already_exists = compositor::with_states(&surface, |states| {
+                    states
+                        .data_map
+                        .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
+                        .is_some_and(|v| v.borrow().is_some())
+                });
+                if already_exists {
+                    resource.post_error(
+                        wp_linux_drm_syncobj_manager_v1::Error::SurfaceExists,
+                        "the surface already has a syncobj_surface object associated",
+                    );
+                    return;
+                }
+                let commit_hook_id =
+                    compositor::add_pre_commit_hook::<Self, _>(&surface, syncobj_pre_commit_hook);
+                let destruction_hook_id =
+                    compositor::add_destruction_hook::<Self, _>(&surface, syncobj_destruction_hook);
+                let syncobj_surface = data_init.init(
+                    id,
+                    WprsSyncobjSurfaceData {
+                        surface: surface.downgrade(),
+                        commit_hook_id,
+                        destruction_hook_id,
+                    },
+                );
+                compositor::with_states(&surface, |states| {
+                    states
+                        .data_map
+                        .insert_if_missing(|| RefCell::new(None::<WpLinuxDrmSyncobjSurfaceV1>));
+                    if let Some(cell) = states
+                        .data_map
+                        .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
+                    {
+                        *cell.borrow_mut() = Some(syncobj_surface);
+                    }
+                });
+            },
+            wp_linux_drm_syncobj_manager_v1::Request::ImportTimeline { id, fd } => {
+                let Some(syncobj_state) = state.wprs_syncobj_state() else {
+                    resource.post_error(
+                        wp_linux_drm_syncobj_manager_v1::Error::InvalidTimeline,
+                        "global orphaned",
+                    );
+                    return;
+                };
+                #[cfg(feature = "dmabuf")]
+                if let Some(dev) = syncobj_state.import_device.as_ref() {
+                    match WprsSyncobjTimeline::new_hardware(dev, fd) {
+                        Ok(timeline) => {
+                            syncobj_state
+                                .known_timelines
+                                .push(Arc::downgrade(&timeline.inner));
+                            data_init.init(id, WprsSyncobjTimelineData { timeline });
+                        },
+                        Err(err) => {
+                            resource.post_error(
+                                wp_linux_drm_syncobj_manager_v1::Error::InvalidTimeline,
+                                format!("failed to import syncobj timeline: {err}"),
+                            );
+                        },
+                    }
+                    return;
+                }
+                if syncobj_state.allow_passthrough_without_device {
+                    let timeline = WprsSyncobjTimeline::new_passthrough_only(fd);
+                    data_init.init(id, WprsSyncobjTimelineData { timeline });
+                } else {
+                    resource.post_error(
+                        wp_linux_drm_syncobj_manager_v1::Error::InvalidTimeline,
+                        "failed to import syncobj timeline: no device",
+                    );
+                }
+            },
+            wp_linux_drm_syncobj_manager_v1::Request::Destroy => {},
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Dispatch<WpLinuxDrmSyncobjSurfaceV1, WprsSyncobjSurfaceData> for WprsServerState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        resource: &WpLinuxDrmSyncobjSurfaceV1,
+        request: wp_linux_drm_syncobj_surface_v1::Request,
+        data: &WprsSyncobjSurfaceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            wp_linux_drm_syncobj_surface_v1::Request::Destroy => {
+                if let Ok(surface) = data.surface.upgrade() {
+                    compositor::remove_pre_commit_hook(&surface, &data.commit_hook_id);
+                    compositor::remove_destruction_hook(&surface, &data.destruction_hook_id);
+                    compositor::with_states(&surface, |states| {
+                        if let Some(cell) = states
+                            .data_map
+                            .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
+                        {
+                            *cell.borrow_mut() = None;
+                        }
+                        if states.cached_state.has::<WprsSyncobjCachedState>() {
+                            let mut cached = states.cached_state.get::<WprsSyncobjCachedState>();
+                            cached.pending().acquire_point = None;
+                            if let Some(release_point) = cached.pending().release_point.take()
+                                && let Err(err) = release_point.signal()
+                            {
+                                warn!(
+                                    ?err,
+                                    "Failed to signal pending syncobj release point on destroy."
+                                );
+                            }
+                        }
+                    });
+                }
+            },
+            wp_linux_drm_syncobj_surface_v1::Request::SetAcquirePoint {
+                timeline,
+                point_hi,
+                point_lo,
+            } => {
+                let Ok(surface) = data.surface.upgrade() else {
+                    resource.post_error(
+                        wp_linux_drm_syncobj_surface_v1::Error::NoSurface,
+                        "Set acquire point for destroyed surface.",
+                    );
+                    return;
+                };
+                let sync_point = WprsSyncobjPoint {
+                    timeline: timeline
+                        .data::<WprsSyncobjTimelineData>()
+                        .expect("WpLinuxDrmSyncobjTimelineV1 must carry WprsSyncobjTimelineData")
+                        .timeline
+                        .clone(),
+                    point: (u64::from(point_hi) << 32) | u64::from(point_lo),
+                };
+                compositor::with_states(&surface, |states| {
+                    let mut cached = states.cached_state.get::<WprsSyncobjCachedState>();
+                    cached.pending().acquire_point = Some(sync_point);
+                });
+            },
+            wp_linux_drm_syncobj_surface_v1::Request::SetReleasePoint {
+                timeline,
+                point_hi,
+                point_lo,
+            } => {
+                let Ok(surface) = data.surface.upgrade() else {
+                    resource.post_error(
+                        wp_linux_drm_syncobj_surface_v1::Error::NoSurface,
+                        "Set release point for destroyed surface.",
+                    );
+                    return;
+                };
+                let sync_point = WprsSyncobjPoint {
+                    timeline: timeline
+                        .data::<WprsSyncobjTimelineData>()
+                        .expect("WpLinuxDrmSyncobjTimelineV1 must carry WprsSyncobjTimelineData")
+                        .timeline
+                        .clone(),
+                    point: (u64::from(point_hi) << 32) | u64::from(point_lo),
+                };
+                compositor::with_states(&surface, |states| {
+                    let mut cached = states.cached_state.get::<WprsSyncobjCachedState>();
+                    cached.pending().release_point = Some(sync_point);
+                });
+            },
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Dispatch<WpLinuxDrmSyncobjTimelineV1, WprsSyncobjTimelineData> for WprsServerState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &WpLinuxDrmSyncobjTimelineV1,
+        request: wp_linux_drm_syncobj_timeline_v1::Request,
+        _data: &WprsSyncobjTimelineData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            wp_linux_drm_syncobj_timeline_v1::Request::Destroy => {},
+            _ => unreachable!(),
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: WaylandClientId,
+        _resource: &WpLinuxDrmSyncobjTimelineV1,
+        data: &WprsSyncobjTimelineData,
+    ) {
+        #[cfg(feature = "dmabuf")]
+        if let Some(syncobj_state) = state.wprs_syncobj_state() {
+            syncobj_state.known_timelines.retain(|t| {
+                t.upgrade()
+                    .is_some_and(|t| !Arc::ptr_eq(&t, &data.timeline.inner))
+            });
+        }
+        state.on_syncobj_timeline_destroyed(data.timeline.server_id());
+    }
+}
+
+/// RAII holder that guarantees every dmabuf `WlBuffer` and optional explicit
+/// [`WprsSyncobjPoint`] release fence are signaled/released on every lifecycle
+/// exit (host release, readback completion, superseded commit, unmap, surface
+/// destruction, rejection, disconnect, or server teardown).
+pub(crate) struct HeldBufferRelease {
+    wl_buffer: Option<WlBuffer>,
+    release_point: Option<WprsSyncobjPoint>,
+}
+
 impl HeldBufferRelease {
-    pub(crate) fn new(wl_buffer: WlBuffer, release_point: Option<DrmSyncPoint>) -> Self {
+    pub(crate) fn new(wl_buffer: WlBuffer, release_point: Option<WprsSyncobjPoint>) -> Self {
         Self {
             wl_buffer: Some(wl_buffer),
             release_point,
         }
     }
 
+    pub(crate) fn new_empty_with_sync(release_point: Option<WprsSyncobjPoint>) -> Self {
+        Self {
+            wl_buffer: None,
+            release_point,
+        }
+    }
+
+    /// Disarms `wl_buffer.release()` while keeping any explicit `release_point`
+    /// armed to signal on drop (used when a rejected commit attached the same
+    /// `WlBuffer` that remains committed on the surface, or when the client
+    /// already destroyed the `WlBuffer`).
+    pub(crate) fn disarm_wl_buffer(&mut self) {
+        self.wl_buffer = None;
+    }
+
+    /// Splits the held `WlBuffer` and optional `release_point` back out without
+    /// triggering drop side effects.
+    pub(crate) fn into_parts(mut self) -> (Option<WlBuffer>, Option<WprsSyncobjPoint>) {
+        (self.wl_buffer.take(), self.release_point.take())
+    }
     /// Signals any explicit `release_point` and sends `wl_buffer.release()`
     /// immediately.
     pub(crate) fn release_now(self) {
@@ -603,7 +1348,6 @@ impl HeldBufferRelease {
     }
 }
 
-#[cfg(feature = "dmabuf")]
 impl Drop for HeldBufferRelease {
     fn drop(&mut self) {
         if let Some(release_point) = self.release_point.take()
@@ -617,17 +1361,19 @@ impl Drop for HeldBufferRelease {
     }
 }
 
-/// Unread dmabuf commit waiting for GLES readback (while disconnected, paused,
-/// backpressured, or queued behind an active readback on the same surface).
-#[cfg(feature = "dmabuf")]
+/// Unread dmabuf commit waiting for local passthrough or GLES readback (while
+/// disconnected, paused, backpressured, or queued behind an active readback on
+/// the same surface).
 pub(crate) struct PendingDmabufCommit {
     pub(crate) dmabuf: Dmabuf,
     pub(crate) metadata: BufferMetadata,
     pub(crate) release: HeldBufferRelease,
+    pub(crate) acquire_point: Option<WprsSyncobjPoint>,
 }
 
-/// Per-surface dmabuf CPU backing, generation counter, and pending readback
-/// state stored inside [`crate::server::TrackedSurfaceState`].
+/// Per-surface dmabuf CPU backing, generation counter, local-passthrough
+/// weak-resync handle, and pending readback state stored inside
+/// [`crate::server::TrackedSurfaceState`].
 #[derive(Default)]
 pub(crate) struct SurfaceDmabufState {
     /// Incremented whenever the surface detaches, switches to a non-dmabuf
@@ -638,9 +1384,13 @@ pub(crate) struct SurfaceDmabufState {
     pub(crate) cpu_backing: Option<DmabufCpuBacking>,
     /// Active `"wprsd-gl-readback"` job ID for this surface, if any.
     pub(crate) readback_in_flight: Option<u64>,
-    /// Latest unread dmabuf commit awaiting GLES readback.
-    #[cfg(feature = "dmabuf")]
+    /// Latest unread dmabuf commit awaiting local passthrough or GLES readback.
     pub(crate) pending_dmabuf: Option<PendingDmabufCommit>,
+    /// Weak reference to the latest dmabuf forwarded via zero-copy local
+    /// passthrough so a subsequent remote SSH attach can read it back with
+    /// `GlesRenderer` without pinning released swapchain buffers across
+    /// disconnect.
+    pub(crate) last_local_dmabuf: Option<(WeakDmabuf, BufferMetadata)>,
     /// Buffer-space damage accumulated relative to `cpu_backing` for the next
     /// GLES readback.
     pub(crate) readback_damage: PendingDamage,
@@ -650,16 +1400,25 @@ impl SurfaceDmabufState {
     /// Resets dmabuf backing and cancels any pending/in-flight dmabuf updates
     /// (called on unmap, switch to `wl_shm` / `SinglePixelBuffer`, or surface
     /// destruction). Any superseded `pending_dmabuf` immediately releases its
-    /// `WlBuffer` and signals its `DrmSyncPoint` via RAII drop.
+    /// `WlBuffer` and signals its `WprsSyncobjPoint` via RAII drop.
     pub(crate) fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.cpu_backing = None;
         self.readback_in_flight = None;
-        #[cfg(feature = "dmabuf")]
-        {
-            self.pending_dmabuf = None;
-        }
+        self.pending_dmabuf = None;
+        self.last_local_dmabuf = None;
         self.readback_damage = PendingDamage::None;
+    }
+
+    /// Clears stale GLES readback state when transitioning to zero-copy local
+    /// passthrough while recording `weak` for future remote-attach fallback.
+    pub(crate) fn on_local_passthrough_sent(&mut self, weak: WeakDmabuf, metadata: BufferMetadata) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cpu_backing = None;
+        self.readback_in_flight = None;
+        self.pending_dmabuf = None;
+        self.readback_damage = PendingDamage::None;
+        self.last_local_dmabuf = Some((weak, metadata));
     }
 
     /// Returns whether `cpu_backing` exists and matches `metadata`.
@@ -716,6 +1475,371 @@ impl SurfaceDmabufState {
         self.cpu_backing = None;
         self.readback_damage.mark_full();
         true
+    }
+}
+
+/// Observable diagnostics for the active session's zero-copy same-kernel
+/// `dmabuf` passthrough path.
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+pub struct LocalDmabufServerStats {
+    pub active: bool,
+    pub supports_explicit_sync: bool,
+    pub host_format_count: usize,
+    pub cached_buffers: usize,
+    pub cached_timelines: usize,
+    pub held_commits: usize,
+    pub frames_sent: u64,
+    pub buffers_imported: u64,
+    pub timelines_imported: u64,
+    pub buffers_released: u64,
+    pub gles_readbacks_dispatched: u64,
+}
+
+/// Session-scoped `zwp_linux_dmabuf_v1` global created dynamically when no
+/// hardware EGL/DRM backend is active and a local `wprsc` advertises host
+/// `dmabuf` formats.
+pub(crate) struct LocalPassthroughDmabufGlobal {
+    pub(crate) global: DmabufGlobal,
+    pub(crate) has_feedback: bool,
+    pub(crate) advertised_fourccs: HashSet<Fourcc>,
+}
+
+const MAX_HELD_LOCAL_DMABUF_COMMITS: usize = 2048;
+
+/// Error returned by [`LocalDmabufServerState::prepare_commit`] when
+/// `SOCK_SEQPACKET` fd transfer fails, returning ownership of the app's
+/// `WlBuffer` and optional `release_point` so the caller can fall back or
+/// release them without leaking.
+pub(crate) struct LocalDmabufSendFailure {
+    pub(crate) error: io::Error,
+    pub(crate) wl_buffer: WlBuffer,
+    pub(crate) release_point: Option<WprsSyncobjPoint>,
+    pub(crate) evictions: Vec<Request>,
+}
+
+/// Per-session server state for zero-copy same-kernel `dmabuf` passthrough.
+///
+/// Dropping this state on disconnect (`end_session_inner`) immediately drops
+/// every [`HeldBufferRelease`] in `held_commits`, firing `wl_buffer.release()`
+/// and signaling any `wprsd`-held `WprsSyncobjPoint` so remote apps never hang.
+pub(crate) struct LocalDmabufServerState {
+    #[cfg(target_os = "linux")]
+    fd_channel: LocalFdChannel,
+    host_formats: HashSet<Format>,
+    supports_explicit_sync: bool,
+    cached_buffers: LocalDmabufIdCache<WeakDmabuf>,
+    cached_timelines: LocalDmabufIdCache<u64>,
+    next_commit_seq: u64,
+    held_commits: HashMap<(u64, u64), HeldBufferRelease>,
+    synced_surfaces: HashSet<WlSurfaceId>,
+    frames_sent: u64,
+    buffers_imported: u64,
+    timelines_imported: u64,
+    buffers_released: u64,
+}
+
+impl LocalDmabufServerState {
+    pub(crate) fn new(
+        fd_channel: LocalFdChannel,
+        host_formats: HashSet<Format>,
+        supports_explicit_sync: bool,
+    ) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = fd_channel;
+        Self {
+            #[cfg(target_os = "linux")]
+            fd_channel,
+            host_formats,
+            supports_explicit_sync,
+            cached_buffers: LocalDmabufIdCache::new(MAX_LOCAL_DMABUF_BUFFERS),
+            cached_timelines: LocalDmabufIdCache::new(MAX_LOCAL_DMABUF_TIMELINES),
+            next_commit_seq: 1,
+            held_commits: HashMap::new(),
+            synced_surfaces: HashSet::new(),
+            frames_sent: 0,
+            buffers_imported: 0,
+            timelines_imported: 0,
+            buffers_released: 0,
+        }
+    }
+
+    pub(crate) fn update_host_caps(
+        &mut self,
+        host_formats: HashSet<Format>,
+        supports_explicit_sync: bool,
+    ) {
+        self.host_formats = host_formats;
+        self.supports_explicit_sync = supports_explicit_sync;
+    }
+
+    #[inline]
+    pub(crate) fn supports_dmabuf(&self, dmabuf: &Dmabuf) -> bool {
+        self.host_formats.contains(&dmabuf.format())
+    }
+
+    #[inline]
+    pub(crate) fn supports_explicit_sync(&self) -> bool {
+        self.supports_explicit_sync
+    }
+
+    #[inline]
+    pub(crate) fn has_synced_surface(&self, surface_id: WlSurfaceId) -> bool {
+        self.synced_surfaces.contains(&surface_id)
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_surface(&mut self, surface_id: WlSurfaceId) {
+        self.synced_surfaces.remove(&surface_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_buffer_sent(
+        &mut self,
+        dmabuf: &Dmabuf,
+        evictions: &mut Vec<Request>,
+    ) -> io::Result<u64> {
+        let weak = dmabuf.weak();
+        if let Some(id) = self.cached_buffers.lookup_and_touch(&weak) {
+            return Ok(id);
+        }
+        let num_planes = dmabuf.num_planes();
+        if num_planes == 0 || num_planes > MAX_LOCAL_DMABUF_PLANES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Unsupported dmabuf plane count {num_planes}."),
+            ));
+        }
+        let size = dmabuf.size();
+        let format = dmabuf.format();
+        let mut offsets = [0u32; MAX_LOCAL_DMABUF_PLANES];
+        let mut strides = [0u32; MAX_LOCAL_DMABUF_PLANES];
+        for (dst, off) in offsets.iter_mut().zip(dmabuf.offsets()) {
+            *dst = off;
+        }
+        for (dst, st) in strides.iter_mut().zip(dmabuf.strides()) {
+            *dst = st;
+        }
+        let local_buf_id = self.cached_buffers.allocate_id();
+        let header = LocalDmabufBufferHeader {
+            local_buf_id,
+            width: size.w,
+            height: size.h,
+            fourcc: format.code as u32,
+            modifier: u64::from(format.modifier),
+            flags: dmabuf.flags().bits(),
+            num_planes: num_planes as u32,
+            offsets,
+            strides,
+        };
+        let plane_fds: Vec<BorrowedFd<'_>> = dmabuf.handles().collect();
+        self.fd_channel
+            .send_local_dmabuf_buffer(&header, &plane_fds)?;
+        self.buffers_imported += 1;
+        if let Some(evicted_id) = self.cached_buffers.insert_with_id(weak, local_buf_id, None) {
+            evictions.push(Request::LocalDmabufDestroyBuffer {
+                local_buf_id: evicted_id,
+            });
+        }
+        Ok(local_buf_id)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_timeline_sent(
+        &mut self,
+        timeline: &WprsSyncobjTimeline,
+        protected_server_id: Option<u64>,
+        evictions: &mut Vec<Request>,
+    ) -> io::Result<u64> {
+        let server_id = timeline.server_id();
+        if let Some(local_id) = self.cached_timelines.lookup_and_touch(&server_id) {
+            return Ok(local_id);
+        }
+        let local_id = self.cached_timelines.allocate_id();
+        self.fd_channel
+            .send_local_dmabuf_timeline(local_id, timeline.as_fd())?;
+        self.timelines_imported += 1;
+        if let Some(evicted_id) =
+            self.cached_timelines
+                .insert_with_id(server_id, local_id, protected_server_id.as_ref())
+        {
+            evictions.push(Request::LocalDmabufDestroyTimeline {
+                timeline_id: evicted_id,
+            });
+        }
+        Ok(local_id)
+    }
+
+    /// Prepares a zero-copy local `dmabuf` commit, transferring any uncached
+    /// plane/timeline fds once over the shared `SOCK_SEQPACKET` side-channel.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_commit(
+        &mut self,
+        surface_id: WlSurfaceId,
+        dmabuf: &Dmabuf,
+        width: i32,
+        height: i32,
+        frame_seq: u64,
+        wl_buffer: WlBuffer,
+        acquire_point: Option<WprsSyncobjPoint>,
+        release_point: Option<WprsSyncobjPoint>,
+    ) -> std::result::Result<(LocalDmabufCommit, Vec<Request>), LocalDmabufSendFailure> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (surface_id, dmabuf, width, height, frame_seq, acquire_point);
+            return Err(LocalDmabufSendFailure {
+                error: io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Local dmabuf SCM_RIGHTS passthrough requires Linux.",
+                ),
+                wl_buffer,
+                release_point,
+                evictions: Vec::new(),
+            });
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut evictions = Vec::new();
+            let local_buf_id = match self.ensure_buffer_sent(dmabuf, &mut evictions) {
+                Ok(id) => id,
+                Err(error) => {
+                    return Err(LocalDmabufSendFailure {
+                        error,
+                        wl_buffer,
+                        release_point,
+                        evictions,
+                    });
+                },
+            };
+
+            let (acquire_sync, release_sync, held_release_point) = if self.supports_explicit_sync
+                && let (Some(acq), Some(rel)) = (acquire_point, release_point.as_ref())
+            {
+                let acq_server_id = acq.timeline.server_id();
+                let acq_id = match self.ensure_timeline_sent(&acq.timeline, None, &mut evictions) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        return Err(LocalDmabufSendFailure {
+                            error,
+                            wl_buffer,
+                            release_point,
+                            evictions,
+                        });
+                    },
+                };
+                let rel_id = match self.ensure_timeline_sent(
+                    &rel.timeline,
+                    Some(acq_server_id),
+                    &mut evictions,
+                ) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        return Err(LocalDmabufSendFailure {
+                            error,
+                            wl_buffer,
+                            release_point,
+                            evictions,
+                        });
+                    },
+                };
+                // Host compositor now owns signaling `release_point` via the
+                // forwarded DRM syncobj timeline fd; do NOT hold or signal it
+                // from `wprsd`.
+                (
+                    Some(LocalDmabufSyncPoint {
+                        timeline_id: acq_id,
+                        point: acq.point,
+                    }),
+                    Some(LocalDmabufSyncPoint {
+                        timeline_id: rel_id,
+                        point: rel.point,
+                    }),
+                    None,
+                )
+            } else {
+                (None, None, release_point)
+            };
+
+            let commit_seq = self.next_commit_seq;
+            self.next_commit_seq = self
+                .next_commit_seq
+                .checked_add(1)
+                .expect("LocalDmabuf commit_seq counter overflowed u64");
+
+            // Keep `held_commits` strictly bounded even if a host compositor
+            // omits `wl_buffer.release` under explicit sync.
+            if self.held_commits.len() >= MAX_HELD_LOCAL_DMABUF_COMMITS
+                && let Some(&oldest_key) = self.held_commits.keys().min_by_key(|&&(_, seq)| seq)
+            {
+                self.held_commits.remove(&oldest_key);
+            }
+            self.held_commits.insert(
+                (local_buf_id, commit_seq),
+                HeldBufferRelease::new(wl_buffer, held_release_point),
+            );
+            self.synced_surfaces.insert(surface_id);
+            self.frames_sent += 1;
+
+            Ok((
+                LocalDmabufCommit {
+                    local_buf_id,
+                    width,
+                    height,
+                    frame_seq,
+                    commit_seq,
+                    acquire_sync,
+                    release_sync,
+                },
+                evictions,
+            ))
+        }
+    }
+
+    pub(crate) fn on_buffer_released(&mut self, local_buf_id: u64, commit_seq: u64) -> bool {
+        if let Some(release) = self.held_commits.remove(&(local_buf_id, commit_seq)) {
+            release.release_now();
+            self.buffers_released += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn on_buffer_destroyed(&mut self, weak: &WeakDmabuf) -> Option<u64> {
+        let local_buf_id = self.cached_buffers.remove(weak)?;
+        let stale_keys: Vec<(u64, u64)> = self
+            .held_commits
+            .keys()
+            .copied()
+            .filter(|&(buf_id, _)| buf_id == local_buf_id)
+            .collect();
+        for key in stale_keys {
+            if let Some(mut release) = self.held_commits.remove(&key) {
+                release.disarm_wl_buffer();
+                release.release_now();
+            }
+        }
+        Some(local_buf_id)
+    }
+
+    pub(crate) fn on_timeline_destroyed(&mut self, server_timeline_id: u64) -> Option<u64> {
+        self.cached_timelines.remove(&server_timeline_id)
+    }
+
+    pub(crate) fn stats(&self, gles_readbacks_dispatched: u64) -> LocalDmabufServerStats {
+        LocalDmabufServerStats {
+            active: true,
+            supports_explicit_sync: self.supports_explicit_sync,
+            host_format_count: self.host_formats.len(),
+            cached_buffers: self.cached_buffers.len(),
+            cached_timelines: self.cached_timelines.len(),
+            held_commits: self.held_commits.len(),
+            frames_sent: self.frames_sent,
+            buffers_imported: self.buffers_imported,
+            timelines_imported: self.timelines_imported,
+            buffers_released: self.buffers_released,
+            gles_readbacks_dispatched,
+        }
     }
 }
 
@@ -989,55 +2113,57 @@ impl EventSource for SyncFileSource {
     }
 }
 
-/// Extracts and removes any explicit `wp_linux_drm_syncobj_v1` release point
-/// from `surface_data`'s committed state without allocating empty cached state
-/// for surfaces that never used `linux-drm-syncobj-v1`.
-#[cfg(feature = "dmabuf")]
-pub(crate) fn take_committed_release_point(surface_data: &SurfaceData) -> Option<DrmSyncPoint> {
-    if !surface_data.cached_state.has::<DrmSyncobjCachedState>() {
-        return None;
+/// Extracts and removes any explicit `wp_linux_drm_syncobj_v1` acquire and
+/// release points from `surface_data`'s committed state without allocating
+/// empty cached state for surfaces that never used `linux-drm-syncobj-v1`.
+pub(crate) fn take_committed_syncobj_points(
+    surface_data: &SurfaceData,
+) -> (Option<WprsSyncobjPoint>, Option<WprsSyncobjPoint>) {
+    if !surface_data.cached_state.has::<WprsSyncobjCachedState>() {
+        return (None, None);
     }
-    surface_data
-        .cached_state
-        .get::<DrmSyncobjCachedState>()
-        .current()
-        .release_point
-        .take()
+    let mut cached = surface_data.cached_state.get::<WprsSyncobjCachedState>();
+    let current = cached.current();
+    (current.acquire_point.take(), current.release_point.take())
 }
 
-/// `pre_commit_hook` installed on surfaces when `dmabuf` is active: blocks
-/// transaction application asynchronously on explicit `DrmSyncPoint` acquire
-/// fences (preferred) or implicit `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` read fences
-/// (with `Dmabuf::generate_blocker(Interest::READ)` fallback on kernels < 5.20).
-#[cfg(feature = "dmabuf")]
+/// `pre_commit_hook` installed on surfaces when `dmabuf_mode != Off`: blocks
+/// transaction application asynchronously on explicit `WprsSyncobjPoint`
+/// acquire fences (preferred) or implicit `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`
+/// read fences (with `Dmabuf::generate_blocker(Interest::READ)` fallback).
+///
+/// When the commit is eligible for same-kernel local zero-copy `dmabuf`
+/// passthrough, skips `wprsd`'s CPU fence wait completely so the host
+/// compositor handles GPU synchronization directly (for explicit sync, only
+/// skips `wprsd`'s wait when the host also advertises
+/// `wp_linux_drm_syncobj_manager_v1`).
 pub(crate) fn attach_dmabuf_fence_blocker(
     state: &mut WprsServerState,
     _dh: &DisplayHandle,
     surface: &WlSurface,
 ) {
-    let (acquire_point, maybe_dmabuf) = compositor::with_states(surface, |surface_data| {
-        let acquire_point = if surface_data.cached_state.has::<DrmSyncobjCachedState>() {
-            surface_data
+    let (acquire_point, release_point, maybe_dmabuf) =
+        compositor::with_states(surface, |surface_data| {
+            let (acquire_point, release_point) =
+                if surface_data.cached_state.has::<WprsSyncobjCachedState>() {
+                    let mut cached = surface_data.cached_state.get::<WprsSyncobjCachedState>();
+                    let pending = cached.pending();
+                    (pending.acquire_point.clone(), pending.release_point.clone())
+                } else {
+                    (None, None)
+                };
+            let dmabuf = surface_data
                 .cached_state
-                .get::<DrmSyncobjCachedState>()
+                .get::<SurfaceAttributes>()
                 .pending()
-                .acquire_point
-                .clone()
-        } else {
-            None
-        };
-        let dmabuf = surface_data
-            .cached_state
-            .get::<SurfaceAttributes>()
-            .pending()
-            .buffer
-            .as_ref()
-            .and_then(|assignment| match assignment {
-                SmithayBufferAssignment::NewBuffer(buffer) => get_dmabuf(buffer).cloned().ok(),
-                SmithayBufferAssignment::Removed => None,
-            });
-        (acquire_point, dmabuf)
-    });
+                .buffer
+                .as_ref()
+                .and_then(|assignment| match assignment {
+                    SmithayBufferAssignment::NewBuffer(buffer) => get_dmabuf(buffer).cloned().ok(),
+                    SmithayBufferAssignment::Removed => None,
+                });
+            (acquire_point, release_point, dmabuf)
+        });
 
     let Some(dmabuf) = maybe_dmabuf else {
         return;
@@ -1046,74 +2172,106 @@ pub(crate) fn attach_dmabuf_fence_blocker(
         return;
     };
 
-    // 1. Explicit synchronization (`wp_linux_drm_syncobj_v1`).
-    if let Some(acquire_point) = acquire_point {
-        if acquire_point.is_signaled() {
+    // Never block an invalid explicit-sync commit that `syncobj_pre_commit_hook`
+    // is about to kill with a protocol error.
+    if let Some(acq) = acquire_point.as_ref() {
+        let Some(rel) = release_point.as_ref() else {
+            return;
+        };
+        if acq.timeline == rel.timeline && rel.point <= acq.point {
             return;
         }
-        match acquire_point.generate_blocker() {
-            Ok((blocker, source)) => {
+    }
+
+    let local_dmabuf = state
+        .active_session()
+        .and_then(|session| session.local_dmabuf.as_ref());
+    let local_passthrough_eligible = local_dmabuf.is_some_and(|ld| ld.supports_dmabuf(&dmabuf));
+    let host_supports_explicit_sync =
+        local_dmabuf.is_some_and(LocalDmabufServerState::supports_explicit_sync);
+
+    if local_passthrough_eligible && (acquire_point.is_none() || host_supports_explicit_sync) {
+        return;
+    }
+
+    // 1. Explicit synchronization (`wp_linux_drm_syncobj_v1`).
+    if let Some(acquire_point) = acquire_point {
+        #[cfg(feature = "dmabuf")]
+        {
+            if acquire_point.is_signaled() {
+                return;
+            }
+            match acquire_point.generate_blocker() {
+                Ok(Some((blocker, source))) => {
+                    if let Err(err) = state.lh.insert_source(source, move |_, _, data| {
+                        let dh = data.dh.clone();
+                        data.client_compositor_state(&client)
+                            .blocker_cleared(data, &dh);
+                        Ok(())
+                    }) {
+                        warn!(?err, "Failed to register explicit DRM syncobj blocker.");
+                        return;
+                    }
+                    compositor::add_blocker(surface, blocker);
+                },
+                Ok(None) => {},
+                Err(err) => {
+                    warn!(
+                        ?err,
+                        "Failed to create explicit DRM syncobj acquire blocker."
+                    );
+                },
+            }
+        }
+        #[cfg(not(feature = "dmabuf"))]
+        let _ = acquire_point;
+        return;
+    }
+
+    // 2. Implicit synchronization via Linux 5.20+ `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`.
+    #[cfg(feature = "dmabuf")]
+    {
+        let mut seen_raw_fds = HashSet::new();
+        let mut exported_sync_fds = Vec::new();
+        let mut fallback_to_dmabuf_poll = false;
+        for handle in dmabuf.handles() {
+            if !seen_raw_fds.insert(handle.as_raw_fd()) {
+                continue;
+            }
+            match export_dmabuf_read_sync_file(handle) {
+                Ok(sync_fd) => exported_sync_fds.push(sync_fd),
+                Err(err) => {
+                    if !is_export_sync_file_unsupported_error(&err) {
+                        debug!(
+                            ?err,
+                            "DMA_BUF_IOCTL_EXPORT_SYNC_FILE failed; falling back to dmabuf poll."
+                        );
+                    }
+                    fallback_to_dmabuf_poll = true;
+                    break;
+                },
+            }
+        }
+
+        if !fallback_to_dmabuf_poll {
+            if let Some((blocker, source)) = SyncFileSource::from_unsignaled(exported_sync_fds) {
                 if let Err(err) = state.lh.insert_source(source, move |_, _, data| {
                     let dh = data.dh.clone();
                     data.client_compositor_state(&client)
                         .blocker_cleared(data, &dh);
                     Ok(())
                 }) {
-                    warn!(?err, "Failed to register explicit DRM syncobj blocker.");
+                    warn!(?err, "Failed to register implicit sync_file blocker.");
                     return;
                 }
                 compositor::add_blocker(surface, blocker);
-            },
-            Err(err) => {
-                warn!(
-                    ?err,
-                    "Failed to create explicit DRM syncobj acquire blocker."
-                );
-            },
-        }
-        return;
-    }
-
-    // 2. Implicit synchronization via Linux 5.20+ `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`.
-    let mut seen_raw_fds = HashSet::new();
-    let mut exported_sync_fds = Vec::new();
-    let mut fallback_to_dmabuf_poll = false;
-    for handle in dmabuf.handles() {
-        if !seen_raw_fds.insert(handle.as_raw_fd()) {
-            continue;
-        }
-        match export_dmabuf_read_sync_file(handle) {
-            Ok(sync_fd) => exported_sync_fds.push(sync_fd),
-            Err(err) => {
-                if !is_export_sync_file_unsupported_error(&err) {
-                    debug!(
-                        ?err,
-                        "DMA_BUF_IOCTL_EXPORT_SYNC_FILE failed; falling back to dmabuf poll."
-                    );
-                }
-                fallback_to_dmabuf_poll = true;
-                break;
-            },
-        }
-    }
-
-    if !fallback_to_dmabuf_poll {
-        if let Some((blocker, source)) = SyncFileSource::from_unsignaled(exported_sync_fds) {
-            if let Err(err) = state.lh.insert_source(source, move |_, _, data| {
-                let dh = data.dh.clone();
-                data.client_compositor_state(&client)
-                    .blocker_cleared(data, &dh);
-                Ok(())
-            }) {
-                warn!(?err, "Failed to register implicit sync_file blocker.");
-                return;
             }
-            compositor::add_blocker(surface, blocker);
+            return;
         }
-        return;
     }
 
-    // 3. Fallback for kernels < 5.20 or non-sync_file-exporting fds.
+    // 3. Fallback for kernels < 5.20, non-sync_file-exporting fds, or
+    //    `--no-default-features` builds.
     if let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) {
         if let Err(err) = state.lh.insert_source(source, move |_, _, data| {
             let dh = data.dh.clone();
@@ -1434,7 +2592,7 @@ pub(crate) struct DmabufReadbackDone {
 #[cfg(feature = "dmabuf")]
 pub(crate) struct InFlightDmabufReadback {
     pub(crate) surface_id: WlSurfaceId,
-    pub(crate) _release: HeldBufferRelease,
+    pub(crate) _release: Option<HeldBufferRelease>,
 }
 
 #[cfg(feature = "dmabuf")]
@@ -1849,9 +3007,11 @@ fn select_hardware_render_node(explicit_path: Option<&Path>) -> Result<SelectedR
 #[cfg(feature = "dmabuf")]
 pub(crate) struct DmabufBackend {
     pub(crate) render_node_path: PathBuf,
-    pub(crate) _dmabuf_global: DmabufGlobal,
+    pub(crate) main_device: libc::dev_t,
+    pub(crate) dmabuf_global: DmabufGlobal,
+    pub(crate) hardware_default_feedback: DmabufFeedback,
     pub(crate) supported_formats: FormatSet,
-    pub(crate) drm_syncobj_state: Option<DrmSyncobjState>,
+    pub(crate) drm_syncobj_state: Option<WprsSyncobjState>,
     worker: DmabufReadbackWorker,
 }
 
@@ -1868,15 +3028,16 @@ impl DmabufBackend {
         let (worker, supported_formats) =
             DmabufReadbackWorker::spawn(selected.egl_device, done_tx)?;
 
-        let default_feedback =
-            DmabufFeedbackBuilder::new(selected.drm_node.dev_id(), supported_formats.clone())
+        let main_device = selected.drm_node.dev_id();
+        let hardware_default_feedback =
+            DmabufFeedbackBuilder::new(main_device, supported_formats.clone())
                 .build()
                 .context(loc!(), "Failed to build default zwp_linux_dmabuf feedback.")?;
         let dmabuf_global = dmabuf_state
-            .create_global_with_default_feedback::<WprsServerState>(dh, &default_feedback);
+            .create_global_with_default_feedback::<WprsServerState>(dh, &hardware_default_feedback);
 
         let drm_syncobj_state = if supports_syncobj_eventfd(&selected.drm_device_fd) {
-            Some(DrmSyncobjState::new::<WprsServerState>(
+            Some(WprsSyncobjState::new_hardware::<WprsServerState>(
                 dh,
                 selected.drm_device_fd,
             ))
@@ -1904,7 +3065,9 @@ impl DmabufBackend {
 
         Ok(Self {
             render_node_path: selected.path,
-            _dmabuf_global: dmabuf_global,
+            main_device,
+            dmabuf_global,
+            hardware_default_feedback,
             supported_formats,
             drm_syncobj_state,
             worker,

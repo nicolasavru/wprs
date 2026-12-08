@@ -29,6 +29,7 @@ use crate::client::subsurface;
 use crate::client::subsurface::RemoteSubSurface;
 use crate::client::xdg_session::HostXdgToplevelSession;
 use crate::fallible_entry::FallibleEntryExt;
+use crate::local_dmabuf::LocalDmabufSurfaceBuffer;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::Event;
@@ -203,6 +204,10 @@ impl WprsClientState {
             Some(BufferAssignment::LocalShm(buf_ref)) => Some(buf_ref),
             _ => None,
         };
+        let local_dmabuf_commit = match buffer_assignment {
+            Some(BufferAssignment::LocalDmabuf(commit)) => Some(commit),
+            _ => None,
+        };
         let had_new_buffer = buffer_assignment
             .as_ref()
             .is_some_and(BufferAssignment::is_pixel_buffer);
@@ -223,6 +228,107 @@ impl WprsClientState {
         {
             return Ok(());
         }
+
+        if local_shm_ref.is_some() || local_dmabuf_commit.is_some() {
+            self.drain_local_fd_channel();
+        }
+
+        let local_shm_buffer = if let Some(buf_ref) = local_shm_ref {
+            match self
+                .local_shm
+                .create_buffer(buf_ref, self.serializer.writer())
+            {
+                Ok(buf) => Some(buf),
+                Err(err) => {
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Event::LocalShmSlotReleased {
+                            pool_id: buf_ref.pool_id,
+                            slot_id: buf_ref.slot_id,
+                        }));
+                    self.request_buffer_resync(client_id, surface_id);
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Event::FrameAck {
+                            seq: buf_ref.frame_seq,
+                        }));
+                    return Err(err).location(loc!());
+                },
+            }
+        } else {
+            None
+        };
+
+        let local_dmabuf_buffer = if let Some(commit) = local_dmabuf_commit {
+            let Some((buffer, buffer_data)) = self.local_dmabuf.get_buffer(commit.local_buf_id)
+            else {
+                warn!(
+                    surface = surface_id.0,
+                    local_buf_id = commit.local_buf_id,
+                    commit_seq = commit.commit_seq,
+                    "LocalDmabuf commit referenced unknown or rejected host wl_buffer; releasing and acking frame."
+                );
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::LocalDmabufBufferReleased {
+                        local_buf_id: commit.local_buf_id,
+                        commit_seq: commit.commit_seq,
+                    }));
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::FrameAck {
+                        seq: commit.frame_seq,
+                    }));
+                return Ok(());
+            };
+            let (acquire_sync, release_sync) = if let (Some(acq), Some(rel)) =
+                (commit.acquire_sync, commit.release_sync)
+                && self.globals.syncobj_manager.is_some()
+            {
+                match (
+                    self.local_dmabuf.get_timeline(acq.timeline_id),
+                    self.local_dmabuf.get_timeline(rel.timeline_id),
+                ) {
+                    (Some(acq_tl), Some(rel_tl)) => {
+                        (Some((acq_tl, acq.point)), Some((rel_tl, rel.point)))
+                    },
+                    _ => {
+                        warn!(
+                            surface = surface_id.0,
+                            local_buf_id = commit.local_buf_id,
+                            acquire_timeline = acq.timeline_id,
+                            release_timeline = rel.timeline_id,
+                            "LocalDmabuf commit referenced unknown host syncobj timeline; releasing and acking frame."
+                        );
+                        self.serializer.writer().send(SendType::Object(
+                            Event::LocalDmabufBufferReleased {
+                                local_buf_id: commit.local_buf_id,
+                                commit_seq: commit.commit_seq,
+                            },
+                        ));
+                        self.serializer
+                            .writer()
+                            .send(SendType::Object(Event::FrameAck {
+                                seq: commit.frame_seq,
+                            }));
+                        return Ok(());
+                    },
+                }
+            } else {
+                (None, None)
+            };
+            Some(LocalDmabufSurfaceBuffer {
+                buffer,
+                buffer_data,
+                commit_seq: commit.commit_seq,
+                acquire_sync,
+                release_sync,
+                dirty: true,
+            })
+        } else {
+            None
+        };
+
         let target = ClientSurface {
             client: client_id,
             surface: surface_id,
@@ -261,32 +367,6 @@ impl WprsClientState {
                 }
             }
         }
-        let local_shm_buffer = if let Some(buf_ref) = local_shm_ref {
-            match self.local_shm.create_buffer(
-                buf_ref,
-                &self.globals.shm_state,
-                self.serializer.writer(),
-            ) {
-                Ok(buf) => Some(buf),
-                Err(err) => {
-                    self.serializer
-                        .writer()
-                        .send(SendType::Object(Event::LocalShmSlotReleased {
-                            pool_id: buf_ref.pool_id,
-                            slot_id: buf_ref.slot_id,
-                        }));
-                    self.request_buffer_resync(client_id, surface_id);
-                    self.serializer
-                        .writer()
-                        .send(SendType::Object(Event::FrameAck {
-                            seq: buf_ref.frame_seq,
-                        }));
-                    return Err(err).location(loc!());
-                },
-            }
-        } else {
-            None
-        };
 
         let frame_callback_completed = {
             let client = self.remote_display.client(&client_id);
@@ -309,7 +389,9 @@ impl WprsClientState {
                         .apply_buffer(
                             buffer_assignment.clone(),
                             local_shm_buffer,
+                            local_dmabuf_buffer,
                             self.globals.single_pixel_buffer_manager(),
+                            self.globals.syncobj_manager.as_ref(),
                             &self.qh,
                             &self.decode_pipeline,
                         )
@@ -326,6 +408,13 @@ impl WprsClientState {
                                 seq: buf_ref.frame_seq,
                             }));
                     }
+                    if let Some(commit) = local_dmabuf_commit {
+                        self.serializer
+                            .writer()
+                            .send(SendType::Object(Event::FrameAck {
+                                seq: commit.frame_seq,
+                            }));
+                    }
                     return Err(err).location(loc!());
                 },
             };
@@ -334,6 +423,13 @@ impl WprsClientState {
                     .writer()
                     .send(SendType::Object(Event::FrameAck {
                         seq: buf_ref.frame_seq,
+                    }));
+            }
+            if let Some(commit) = local_dmabuf_commit {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Event::FrameAck {
+                        seq: commit.frame_seq,
                     }));
             }
             if let Some(paused) = pause_transition {

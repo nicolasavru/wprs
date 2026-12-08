@@ -712,7 +712,10 @@ fn test_fd_channel_seqpacket_send_recv_and_eof() {
         pool_id,
         initial_size,
         fd,
-    } = msg;
+    } = msg
+    else {
+        panic!("expected LocalShmPool, got {msg:?}");
+    };
     assert_eq!(pool_id, 1);
     assert_eq!(initial_size, 8192);
     let mut read_back = [0u8; 16];

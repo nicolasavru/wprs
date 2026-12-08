@@ -42,7 +42,7 @@ pub use idle_notify::IdleNotifyManagerState;
 pub use keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitManagerState;
 pub use pointer_constraints::PointerConstraintsManagerState;
 pub use session_management::SessionManagementState;
-#[cfg(feature = "dmabuf")]
+use smithay::backend::allocator::Buffer;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::reexports::wayland_server::backend::ClientData;
 use smithay::reexports::wayland_server::backend::ClientId as BackendClientId;
@@ -50,18 +50,11 @@ use smithay::reexports::wayland_server::backend::DisconnectReason;
 use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::CompositorClientState;
-#[cfg(feature = "dmabuf")]
 use smithay::wayland::dmabuf::DmabufGlobal;
-#[cfg(feature = "dmabuf")]
 use smithay::wayland::dmabuf::DmabufHandler;
-#[cfg(feature = "dmabuf")]
 use smithay::wayland::dmabuf::DmabufState;
-#[cfg(feature = "dmabuf")]
 use smithay::wayland::dmabuf::ImportNotifier;
-#[cfg(feature = "dmabuf")]
-use smithay::wayland::drm_syncobj::DrmSyncobjHandler;
-#[cfg(feature = "dmabuf")]
-use smithay::wayland::drm_syncobj::DrmSyncobjState;
+use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 use smithay::wayland::shm::ShmHandler;
@@ -94,8 +87,9 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::SerializerWriter;
 use crate::server::WprsServerState;
-#[cfg(feature = "dmabuf")]
 use crate::server::dmabuf;
+use crate::server::dmabuf::WprsSyncobjHandler;
+use crate::server::dmabuf::WprsSyncobjState;
 
 pub struct ClientState {
     id: serialization::ClientId,
@@ -132,6 +126,19 @@ impl BufferHandler for WprsServerState {
     #[instrument(skip(self), level = "debug")]
     fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
         self.toplevel_icon_manager_state.on_buffer_destroyed(buffer);
+        if let Ok(dmabuf) = get_dmabuf(buffer)
+            && let Some(local_buf_id) = self
+                .session
+                .as_mut()
+                .and_then(|session| session.local_dmabuf.as_mut())
+                .and_then(|local_dmabuf| local_dmabuf.on_buffer_destroyed(&dmabuf.weak()))
+        {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::LocalDmabufDestroyBuffer {
+                    local_buf_id,
+                }));
+        }
     }
 }
 
@@ -143,7 +150,6 @@ impl ShmHandler for WprsServerState {
 
 impl PointerConstraintsHandler for WprsServerState {}
 
-#[cfg(feature = "dmabuf")]
 impl DmabufHandler for WprsServerState {
     fn dmabuf_state(&mut self) -> &mut DmabufState {
         &mut self.dmabuf_state
@@ -156,29 +162,58 @@ impl DmabufHandler for WprsServerState {
         dmabuf: Dmabuf,
         notifier: ImportNotifier,
     ) {
-        match dmabuf::validate_dmabuf_import(&dmabuf, &self.dmabuf_supported_formats) {
-            Ok(_) => {
-                if let Err(err) = notifier.successful::<Self>() {
-                    debug!(
-                        ?err,
-                        "Client disconnected before dmabuf import notification completed."
-                    );
-                }
-            },
-            Err(err) => {
-                debug!(?err, "Rejected zwp_linux_dmabuf_v1 buffer import.");
-                notifier.failed();
-            },
+        let local_passthrough_ok = self
+            .session
+            .as_ref()
+            .and_then(|session| session.local_dmabuf.as_ref())
+            .is_some_and(|local_dmabuf| local_dmabuf.supports_dmabuf(&dmabuf))
+            && dmabuf::dmabuf_buffer_metadata(&dmabuf).is_ok();
+        let import_ok = local_passthrough_ok
+            || dmabuf::validate_dmabuf_import(&dmabuf, &self.dmabuf_supported_formats).is_ok();
+        if import_ok {
+            if let Err(err) = notifier.successful::<Self>() {
+                debug!(
+                    ?err,
+                    "Client disconnected before dmabuf import notification completed."
+                );
+            }
+        } else {
+            debug!(
+                format = ?dmabuf.format(),
+                size = ?dmabuf.size(),
+                "Rejected zwp_linux_dmabuf_v1 buffer import."
+            );
+            notifier.failed();
         }
     }
 }
 
-#[cfg(feature = "dmabuf")]
-impl DrmSyncobjHandler for WprsServerState {
-    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
-        self.dmabuf_backend
+impl WprsSyncobjHandler for WprsServerState {
+    fn wprs_syncobj_state(&mut self) -> Option<&mut WprsSyncobjState> {
+        #[cfg(feature = "dmabuf")]
+        if let Some(syncobj) = self
+            .dmabuf_backend
             .as_mut()
             .and_then(|backend| backend.drm_syncobj_state.as_mut())
+        {
+            return Some(syncobj);
+        }
+        self.local_passthrough_syncobj_state.as_mut()
+    }
+
+    fn on_syncobj_timeline_destroyed(&mut self, server_timeline_id: u64) {
+        if let Some(timeline_id) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.local_dmabuf.as_mut())
+            .and_then(|local_dmabuf| local_dmabuf.on_timeline_destroyed(server_timeline_id))
+        {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::LocalDmabufDestroyTimeline {
+                    timeline_id,
+                }));
+        }
     }
 }
 

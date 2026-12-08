@@ -248,6 +248,8 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
             pool_id: 1,
             new_size: 8 * 1024 * 1024,
         },
+        Request::LocalDmabufDestroyBuffer { local_buf_id: 42 },
+        Request::LocalDmabufDestroyTimeline { timeline_id: 7 },
         Request::InitialSyncComplete,
     ];
     for req in &requests {
@@ -255,6 +257,15 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
         let decoded = rkyv::from_bytes::<Request, RancorError>(&req_bytes).unwrap();
         assert_eq!(&decoded, req);
     }
+
+    assert_eq!(
+        Request::LocalDmabufDestroyBuffer { local_buf_id: 42 }.priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Request::LocalDmabufDestroyTimeline { timeline_id: 7 }.priority(),
+        OutboundPriority::Normal
+    );
 
     let events = [
         Event::SetTileCacheConfig(TileCacheConfig::DEFAULT),
@@ -268,12 +279,47 @@ fn test_frame_ack_and_heartbeat_wire_roundtrip() {
             pool_id: 1,
             slot_id: 7,
         },
+        Event::LocalDmabufBufferReleased {
+            local_buf_id: 42,
+            commit_seq: 99,
+        },
     ];
     for ev in &events {
         let ev_bytes = rkyv::to_bytes::<RancorError>(ev).unwrap();
         let decoded = rkyv::from_bytes::<Event, RancorError>(&ev_bytes).unwrap();
         assert_eq!(&decoded, ev);
     }
+    assert_eq!(
+        Event::LocalDmabufBufferReleased {
+            local_buf_id: 42,
+            commit_seq: 99,
+        }
+        .priority(),
+        OutboundPriority::Normal
+    );
+}
+
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_local_dmabuf_host_caps_wire_roundtrip() {
+    let ev = Event::LocalDmabufHostCaps(wayland::LocalDmabufHostCaps {
+        main_device: Some(0x0000_00E2_0000_0080),
+        formats: vec![
+            wayland::LocalDmabufFormat {
+                fourcc: 0x3432_5241,
+                modifier: 0,
+            },
+            wayland::LocalDmabufFormat {
+                fourcc: 0x3432_5258,
+                modifier: 0x00FF_FFFF_FFFF_FFFF,
+            },
+        ],
+        supports_explicit_sync: true,
+    });
+    assert_eq!(ev.priority(), OutboundPriority::Normal);
+    let bytes = rkyv::to_bytes::<RancorError>(&ev).unwrap();
+    let decoded = rkyv::from_bytes::<Event, RancorError>(&bytes).unwrap();
+    assert_eq!(decoded, ev);
 }
 
 #[test]

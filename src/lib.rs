@@ -22,6 +22,7 @@ pub mod control_server;
 pub mod error_utils;
 pub mod fallible_entry;
 pub mod filtering;
+pub mod local_dmabuf;
 pub mod local_shm;
 pub mod pipe_pump;
 pub mod prelude;

@@ -330,6 +330,10 @@ pub enum ToplevelIconUpdate {
     Set(ToplevelIcon),
 }
 
+/// Maximum number of `(fourcc, modifier)` pairs accepted in a single
+/// [`LocalDmabufHostCaps`] message.
+pub const MAX_LOCAL_DMABUF_FORMATS: usize = 4096;
+
 /// Reference to a pixel buffer slot inside a same-kernel shared `memfd` pool
 /// transferred out-of-band over the local `SCM_RIGHTS` descriptor side-channel.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -341,22 +345,64 @@ pub struct LocalShmBufferRef {
     pub frame_seq: u64,
 }
 
+/// DRM `(fourcc, modifier)` pair advertised by the host compositor for
+/// same-kernel zero-copy `dmabuf` passthrough.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub struct LocalDmabufFormat {
+    pub fourcc: u32,
+    pub modifier: u64,
+}
+
+/// Host compositor `zwp_linux_dmabuf_v1` and `wp_linux_drm_syncobj_manager_v1`
+/// capabilities reported by `wprsc` over a local same-kernel connection.
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct LocalDmabufHostCaps {
+    pub main_device: Option<u64>,
+    pub formats: Vec<LocalDmabufFormat>,
+    pub supports_explicit_sync: bool,
+}
+
+/// Explicit DRM syncobj timeline point forwarded alongside a
+/// [`LocalDmabufCommit`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Archive, Deserialize, Serialize)]
+pub struct LocalDmabufSyncPoint {
+    pub timeline_id: u64,
+    pub point: u64,
+}
+
+/// Steady-state commit referencing a cached same-kernel `dmabuf` imported once
+/// over the `SOCK_SEQPACKET` `SCM_RIGHTS` descriptor side-channel.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct LocalDmabufCommit {
+    pub local_buf_id: u64,
+    pub width: i32,
+    pub height: i32,
+    pub frame_seq: u64,
+    pub commit_seq: u64,
+    pub acquire_sync: Option<LocalDmabufSyncPoint>,
+    pub release_sync: Option<LocalDmabufSyncPoint>,
+}
+
 // TODO: consider splitting SurfaceState, this only really makes sense for the
 // surface state we're sending, not the one we're storing.
 #[derive(Debug, Clone, Eq, PartialEq, EnumAsInner, Archive, Deserialize, Serialize)]
 pub enum BufferAssignment {
     New(BufferMetadata),
     LocalShm(LocalShmBufferRef),
+    LocalDmabuf(LocalDmabufCommit),
     SinglePixel(SinglePixelBuffer),
     Removed,
 }
 
 impl BufferAssignment {
-    /// Returns `true` for pixel buffer assignments (`New` or `LocalShm`) that
-    /// carry surface-buffer damage semantics.
+    /// Returns `true` for pixel buffer assignments (`New`, `LocalShm`, or
+    /// `LocalDmabuf`) that carry surface-buffer damage semantics.
     #[inline]
     pub const fn is_pixel_buffer(&self) -> bool {
-        matches!(self, Self::New(_) | Self::LocalShm(_))
+        matches!(
+            self,
+            Self::New(_) | Self::LocalShm(_) | Self::LocalDmabuf(_)
+        )
     }
 }
 

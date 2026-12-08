@@ -122,6 +122,7 @@ impl DragResizePacer {
             Some(
                 BufferAssignment::New(_)
                 | BufferAssignment::LocalShm(_)
+                | BufferAssignment::LocalDmabuf(_)
                 | BufferAssignment::SinglePixel(_),
             ) => match self.pending.take() {
                 Some(next) => {

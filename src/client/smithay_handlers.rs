@@ -28,6 +28,9 @@ use smithay_client_toolkit::data_device_manager::data_offer::DataOfferHandler;
 use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
 use smithay_client_toolkit::data_device_manager::data_source::DataSourceHandler;
 use smithay_client_toolkit::data_device_manager::WritePipe;
+use smithay_client_toolkit::dmabuf::DmabufFeedback;
+use smithay_client_toolkit::dmabuf::DmabufHandler;
+use smithay_client_toolkit::dmabuf::DmabufState;
 use smithay_client_toolkit::output::OutputData;
 use smithay_client_toolkit::output::OutputHandler;
 use smithay_client_toolkit::output::OutputState;
@@ -35,6 +38,8 @@ use smithay_client_toolkit::primary_selection::device::PrimarySelectionDeviceHan
 use smithay_client_toolkit::primary_selection::selection::PrimarySelectionSourceHandler;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
+use smithay_client_toolkit::reexports::client::protocol::wl_callback;
+use smithay_client_toolkit::reexports::client::protocol::wl_callback::WlCallback;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device::WlDataDevice;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_source::WlDataSource;
@@ -69,6 +74,14 @@ use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::clie
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1;
+use smithay_client_toolkit::reexports::protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use smithay_client_toolkit::reexports::protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
@@ -147,6 +160,12 @@ use crate::client::proto_conv::PointerEventExt;
 use crate::client::proto_conv::PopupConfigureExt;
 use crate::client::proto_conv::ToplevelConfigureExt;
 use crate::client::subsurface;
+use crate::local_dmabuf::DmabufV3SyncData;
+use crate::local_dmabuf::HostDmabufParamsData;
+use crate::local_dmabuf::HostDmabufParamsFactoryData;
+use crate::local_dmabuf::HostSyncobjManager;
+use crate::local_dmabuf::host_caps_from_dmabuf_feedback;
+use crate::local_dmabuf::host_caps_from_v3_modifiers;
 use crate::prelude::*;
 use crate::selection;
 use crate::selection::HostSelectionBackend;
@@ -1524,6 +1543,116 @@ smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgAc
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: XdgSystemBellV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ExtDataControlManagerV1);
 smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: ZwlrDataControlManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpLinuxDrmSyncobjManagerV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpLinuxDrmSyncobjSurfaceV1);
+smithay_client_toolkit::reexports::client::delegate_noop!(WprsClientState: WpLinuxDrmSyncobjTimelineV1);
+
+impl DmabufHandler for WprsClientState {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.globals.dmabuf_state
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn dmabuf_feedback(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        proxy: &ZwpLinuxDmabufFeedbackV1,
+        feedback: DmabufFeedback,
+    ) {
+        if self
+            .globals
+            .dmabuf_default_feedback
+            .as_ref()
+            .is_some_and(|fb| fb.proxy() != proxy)
+        {
+            return;
+        }
+        let supports_explicit_sync = self.globals.syncobj_manager.is_some();
+        let caps = host_caps_from_dmabuf_feedback(&feedback, supports_explicit_sync);
+        self.update_host_dmabuf_caps(caps);
+    }
+
+    fn created(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _params: &ZwpLinuxBufferParamsV1,
+        buffer: WlBuffer,
+    ) {
+        // `wprsc` creates local-passthrough buffers via `create_immed` with
+        // custom lock-free `LocalDmabufBufferData`; destroy any unexpected
+        // SCTK-created buffer so it never leaks.
+        buffer.destroy();
+    }
+
+    fn failed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _params: &ZwpLinuxBufferParamsV1,
+    ) {
+        warn!("Host compositor rejected zwp_linux_buffer_params_v1 dmabuf import.");
+    }
+
+    fn released(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _buffer: &WlBuffer) {}
+}
+
+impl Dispatch<ZwpLinuxDmabufV1, HostDmabufParamsFactoryData> for WprsClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpLinuxDmabufV1,
+        _event: zwp_linux_dmabuf_v1::Event,
+        _data: &HostDmabufParamsFactoryData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // Format/modifier discovery is handled by `DmabufState` / `DmabufHandler`.
+    }
+}
+
+impl Dispatch<ZwpLinuxBufferParamsV1, HostDmabufParamsData> for WprsClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpLinuxBufferParamsV1,
+        event: zwp_linux_buffer_params_v1::Event,
+        data: &HostDmabufParamsData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, zwp_linux_buffer_params_v1::Event::Failed) {
+            warn!(
+                local_buf_id = data.local_buf_id,
+                "Host compositor reported zwp_linux_buffer_params_v1.failed for local dmabuf import.",
+            );
+            state.local_dmabuf.destroy_buffer(data.local_buf_id);
+        }
+    }
+}
+
+impl Dispatch<WlCallback, DmabufV3SyncData> for WprsClientState {
+    #[instrument(skip_all, level = "debug")]
+    fn event(
+        state: &mut Self,
+        _proxy: &WlCallback,
+        event: wl_callback::Event,
+        _data: &DmabufV3SyncData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if !matches!(event, wl_callback::Event::Done { .. }) {
+            return;
+        }
+        let supports_explicit_sync = state.globals.syncobj_manager.is_some();
+        let caps = host_caps_from_v3_modifiers(
+            state.globals.dmabuf_state.modifiers(),
+            supports_explicit_sync,
+        );
+        if !caps.formats.is_empty() {
+            state.update_host_dmabuf_caps(caps);
+        }
+    }
+}
 
 impl ProvidesRegistryState for WprsClientState {
     fn registry(&mut self) -> &mut RegistryState {
@@ -1534,6 +1663,7 @@ impl ProvidesRegistryState for WprsClientState {
         SeatState,
         HostAlphaModifierManager,
         HostBackgroundEffectManager,
+        HostSyncobjManager,
         HostPointerGesturesManager,
         HostRelativePointerManager,
         HostPointerConstraintsManager,
