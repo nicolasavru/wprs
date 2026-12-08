@@ -1,0 +1,11 @@
+[Unit]
+Description=shellfwdd desktop shell forwarding socket
+Documentation=https://github.com/wayland-transpositor/wprs
+
+[Socket]
+ListenStream=%t/shellfwd.sock
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

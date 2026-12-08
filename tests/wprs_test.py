@@ -11882,5 +11882,659 @@ class AudiofwdIntegrationTest(_WprsTestCase):
     _ = mock_pid_alive
 
 
+class ShellfwdIntegrationTest(_WprsTestCase):
+
+  def _make_fake_shellfwd_bin(self, name: str = 'shellfwd') -> str:
+    bin_dir = self.enter_context(tempfile.TemporaryDirectory())
+    path = os.path.join(bin_dir, name)
+    with open(path, 'w', encoding='utf-8') as f:
+      f.write('#!/bin/sh\nexit 0\n')
+
+    os.chmod(path, 0o755)
+    return path
+
+  def _write_json(self, path: str, payload: object) -> str:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+      json.dump(payload, f)
+
+    return path
+
+  def test_shell_defaults_disabled_and_no_forwards_or_spawns(self) -> None:
+    args = self.parse_args(['myhost', 'attach'])
+    self.assertFalse(args.shell_forwarding)
+    self.assertEqual(args.shellfwd_path, 'shellfwd')
+    self.assertIsNone(args.shellfwd_remote_socket)
+    self.assertEqual(args.shellfwd_args, [])
+
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value='shhash123456',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'remote_socket_dir',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(args=['ssh'], returncode=0),
+        )
+    )
+    mock_start_shell = self.enter_context(
+        mock.patch.object(wprs, 'maybe_start_shellfwd', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(wprs, 'maybe_start_audiofwd', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'check_ssh_tunnel', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'prepare_remote_attach',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'maybe_start_wprsc',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=False),
+        )
+    )
+
+    wprs.attach(args)
+    self.assertEqual(mock_start_shell.mock_calls, [])
+    for call_item in mock_run.mock_calls:
+      cmd = call_item.args[0]
+      self.assertFalse(
+          any('shellfwd' in tok for tok in cmd),
+          f'Unexpected shellfwd in {cmd!r}',
+      )
+
+  def test_shell_config_cli_precedence_and_validation(self) -> None:
+    self._write_json(
+        wprs.default_config_file_path(),
+        {
+            'shell_forwarding': True,
+            'shellfwd_path': '/opt/bin/shellfwd',
+            'shellfwd_remote_socket': '/run/custom/shellfwd.sock',
+            'shellfwd_args': ['--prefix=[dev] ', '--log-level=debug'],
+        },
+    )
+    parsed = self.parse_args(['myhost', 'attach'])
+    self.assertTrue(parsed.shell_forwarding)
+    self.assertEqual(parsed.shellfwd_path, '/opt/bin/shellfwd')
+    self.assertEqual(
+        parsed.shellfwd_remote_socket, '/run/custom/shellfwd.sock'
+    )
+    self.assertEqual(
+        parsed.shellfwd_args, ['--prefix=[dev] ', '--log-level=debug']
+    )
+
+    overridden = self.parse_args([
+        '--shell-forwarding=false',
+        '--shellfwd-path=/usr/bin/shellfwd',
+        '--shellfwd-remote-socket=/tmp/override-shell.sock',
+        '--shellfwd-args=',
+        'myhost',
+        'attach',
+    ])
+    self.assertFalse(overridden.shell_forwarding)
+    self.assertEqual(overridden.shellfwd_path, '/usr/bin/shellfwd')
+    self.assertEqual(
+        overridden.shellfwd_remote_socket, '/tmp/override-shell.sock'
+    )
+    self.assertEqual(overridden.shellfwd_args, [])
+
+    bad_payloads: tuple[tuple[str, object], ...] = (
+        ('shell_bool_str', {'shell_forwarding': 'true'}),
+        ('shell_bool_int', {'shell_forwarding': 1}),
+        ('shell_bool_null', {'shell_forwarding': None}),
+        ('shell_path_empty', {'shellfwd_path': '   '}),
+        ('shell_path_nl', {'shellfwd_path': '/bin/shellfwd\n'}),
+        ('shell_sock_empty', {'shellfwd_remote_socket': ''}),
+        ('shell_sock_nul', {'shellfwd_remote_socket': '/run/shell\0.sock'}),
+        ('shell_args_bad', {'shellfwd_args': [123]}),
+        ('shell_args_quote', {'shellfwd_args': "'unclosed"}),
+    )
+    for name, payload in bad_payloads:
+      with self.subTest(case=name):
+        cfg_path = self._write_json(
+            os.path.join(self.config_dir, f'{name}.json'), payload
+        )
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+          with self.assertRaises(SystemExit) as cm:
+            self.parse_args(['--config-file', cfg_path, 'myhost', 'attach'])
+
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn(cfg_path, err_buf.getvalue())
+
+    bad_cli_cases: tuple[list[str], ...] = (
+        ['--shellfwd-path=', 'myhost', 'attach'],
+        ['--shellfwd-path=/bin/shellfwd\n', 'myhost', 'attach'],
+        ['--shellfwd-remote-socket=', 'myhost', 'attach'],
+        ['--shellfwd-remote-socket=/run/shell\0.sock', 'myhost', 'attach'],
+    )
+    for argv in bad_cli_cases:
+      with self.subTest(argv=argv):
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+          with self.assertRaises(SystemExit) as cm_cli:
+            self.parse_args(argv)
+
+        self.assertEqual(cm_cli.exception.code, 2)
+
+  def test_shell_forwarding_rejected_for_local_and_direct_destinations(
+      self,
+  ) -> None:
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+    mock_popen = self.enter_context(
+        mock.patch.object(subprocess, 'Popen', autospec=True)
+    )
+
+    for local_dest in ('localhost', '127.0.0.1', '::1'):
+      args = self.parse_args(['--shell-forwarding=true', local_dest, 'attach'])
+      with self.assertRaisesRegex(
+          RuntimeError,
+          re.escape(
+              '--shell-forwarding is not supported for local destination'
+          ),
+      ):
+        wprs.attach(args)
+
+    for direct_dest in (
+        f'unix://{os.path.join(self.runtime_dir, "missing-direct.sock")}',
+        'tcp://127.0.0.1:4444',
+        'vsock://3:4444',
+        f'quic://{"a" * 64}@127.0.0.1:4443',
+    ):
+      args = self.parse_args([
+          '--shell-forwarding=true',
+          '--shellfwd-remote-socket=/run/user/1000/shellfwd.sock',
+          direct_dest,
+          'attach',
+      ])
+      with self.assertRaisesRegex(
+          RuntimeError,
+          re.escape(
+              'direct non-SSH transports do not have an SSH tunnel to forward'
+              ' /run/user/1000/shellfwd.sock'
+          ),
+      ):
+        wprs.attach(args)
+
+    self.assertEqual(mock_run.mock_calls, [])
+    self.assertEqual(mock_popen.mock_calls, [])
+
+  def test_ssh_and_quic_forwarding_retry_and_socket_cleanup(self) -> None:
+    dest_hash = '54e11abcd1234567890abcdef1234567'
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    mock_remote_dir = self.enter_context(
+        mock.patch.object(
+            wprs,
+            'remote_socket_dir',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(args=['ssh'], returncode=0),
+        )
+    )
+
+    args = self.parse_args([
+        '--audio-forwarding=false',
+        '--shell-forwarding=true',
+        'myhost',
+        'attach',
+    ])
+    wprs_sock = wprs.get_wprs_socket_path(args)
+    shell_sock = wprs.get_shellfwd_socket_path(args)
+    self.assertEqual(
+        shell_sock, os.path.join(self.runtime_dir, f'shellfwd_{dest_hash}.sock')
+    )
+
+    wprs.forward_sockets(args)
+    wprs.cancel_socket_forwards(args)
+    self.assertEqual(
+        mock_run.mock_calls,
+        [
+            mock.call(
+                wprs.ssh_common_args()
+                + [
+                    '-O',
+                    'forward',
+                    '-L',
+                    f'{wprs_sock}:/run/user/1000/wprs.sock',
+                    '-L',
+                    f'{shell_sock}:/run/user/1000/shellfwd.sock',
+                    'myhost',
+                ],
+                env=os.environ,
+                check=True,
+            ),
+            mock.call(
+                wprs.ssh_common_args()
+                + [
+                    '-O',
+                    'cancel',
+                    '-L',
+                    f'{wprs_sock}:/run/user/1000/wprs.sock',
+                    '-L',
+                    f'{shell_sock}:/run/user/1000/shellfwd.sock',
+                    'myhost',
+                ],
+                env=os.environ,
+            ),
+        ],
+    )
+
+    # Explicit --shellfwd-remote-socket with forward_wprs_socket=False avoids
+    # remote_socket_dir() probe.
+    mock_run.reset_mock()
+    mock_remote_dir.reset_mock()
+    args_explicit = self.parse_args([
+        '--audio-forwarding=false',
+        '--shell-forwarding=true',
+        '--shellfwd-remote-socket=/run/custom/shellfwd.sock',
+        'myhost',
+        'attach',
+    ])
+    wprs.forward_sockets(args_explicit, forward_wprs_socket=False)
+    self.assertEqual(mock_remote_dir.mock_calls, [])
+    self.assertEqual(
+        mock_run.mock_calls,
+        [
+            mock.call(
+                wprs.ssh_common_args()
+                + [
+                    '-O',
+                    'forward',
+                    '-L',
+                    f'{shell_sock}:/run/custom/shellfwd.sock',
+                    'myhost',
+                ],
+                env=os.environ,
+                check=True,
+            )
+        ],
+    )
+
+    # QUIC with --quic-fallback=false still forwards shellfwd over SSH -L.
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_wprsc_quic_id',
+            autospec=True,
+            return_value=('b' * 64, None),
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'check_ssh_tunnel', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_prepare_remote_attach_with_quic_bootstrap',
+            autospec=True,
+            return_value=(
+                '/run/user/1000',
+                {'endpoint_id': 'c' * 64, 'direct_addrs': ['10.0.0.1:4443']},
+                None,
+            ),
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_resolve_ssh_config',
+            autospec=True,
+            return_value=wprs._ResolvedSshConfig(
+                destination_hash=dest_hash,
+                keepalive_args=(),
+                hostname='10.0.0.1',
+            ),
+        )
+    )
+    mock_fwd_retry = self.enter_context(
+        mock.patch.object(wprs, '_forward_sockets_with_retry', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'maybe_start_wprsc',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=False),
+        )
+    )
+    mock_start_shell = self.enter_context(
+        mock.patch.object(wprs, 'maybe_start_shellfwd', autospec=True)
+    )
+    quic_args = self.parse_args([
+        '--transport=quic',
+        '--quic-fallback=false',
+        '--audio-forwarding=false',
+        '--shell-forwarding=true',
+        'myhost',
+        'attach',
+    ])
+    wprs.attach(quic_args)
+    self.assertEqual(
+        mock_fwd_retry.mock_calls,
+        [mock.call(quic_args, forward_wprs_socket=False)],
+    )
+    self.assertEqual(mock_start_shell.mock_calls, [mock.call(quic_args)])
+
+    # `stop_ssh_tunnel` unlinks shellfwd socket while preserving control socket.
+    ctrl_sock = wprs.get_wprs_control_socket_path(args)
+    for sock_file in (wprs_sock, shell_sock, ctrl_sock):
+      with open(sock_file, 'w', encoding='utf-8') as f:
+        f.write('')
+
+    wprs.stop_ssh_tunnel(self.parse_args(['myhost', 'detach']))
+    self.assertFalse(os.path.exists(wprs_sock))
+    self.assertFalse(os.path.exists(shell_sock))
+    self.assertTrue(os.path.exists(ctrl_sock))
+
+  def test_supervision_dbus_env_reuse_info_and_teardown(self) -> None:
+    dest_hash = '54e11999999999999999999999999999'
+    fake_shellfwd = self._make_fake_shellfwd_bin()
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/1000/bus'},
+        )
+    )
+
+    # 1. Missing binary fails loudly with actionable message.
+    missing_args = self.parse_args([
+        '--shell-forwarding=true',
+        '--shellfwd-path=/nonexistent/shellfwd',
+        'shell-host',
+        'attach',
+    ])
+    with self.assertRaisesRegex(
+        FileNotFoundError, re.escape('/nonexistent/shellfwd')
+    ):
+      wprs.maybe_start_shellfwd(missing_args)
+
+    # Seed a live SessionRecord as if `maybe_start_wprsc` already ran.
+    wprs_sock = os.path.join(self.runtime_dir, f'wprs_{dest_hash}.sock')
+    ctrl_sock = os.path.join(self.runtime_dir, f'wprsc-ctrl_{dest_hash}.sock')
+    shell_sock = wprs._shellfwd_socket_path_for_hash(dest_hash)
+    with open(shell_sock, 'w', encoding='utf-8') as f:
+      f.write('')
+
+    base_record = wprs.SessionRecord(
+        version=wprs._SESSION_RECORD_VERSION,
+        destination='shell-host',
+        destination_hash=dest_hash,
+        supervisor='systemd',
+        unit_name=wprs.systemd_unit_name(dest_hash),
+        pid=5001,
+        log_file=None,
+        socket_path=wprs_sock,
+        control_socket_path=ctrl_sock,
+        wprsc_cmd=['wprsc'],
+        wprsc_env={'WAYLAND_DEBUG': '0', 'RUST_BACKTRACE': '1'},
+        ssh_tunnel_args=[],
+        started_at='2026-12-08T20:00:00Z',
+        transport='ssh',
+    )
+    wprs.save_session_record(base_record)
+
+    # 2. Systemd supervision forwards DBUS_SESSION_BUS_ADDRESS and updates record.
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'has_systemd_user', autospec=True, return_value=True
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(args=['systemd-run'], returncode=0),
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, '_reset_failed_systemd_unit', autospec=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, '_get_systemd_main_pid', autospec=True, return_value=5123
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'is_systemd_unit_active', autospec=True, return_value=True
+        )
+    )
+
+    args_on = self.parse_args([
+        '--shell-forwarding=true',
+        f'--shellfwd-path={fake_shellfwd}',
+        '--shellfwd-args=--prefix=[shell-host] ',
+        'shell-host',
+        'attach',
+    ])
+    wprs.maybe_start_shellfwd(args_on)
+    self.assertEqual(len(mock_run.mock_calls), 1)
+    systemd_cmd = mock_run.mock_calls[0].args[0]
+    self.assertEqual(systemd_cmd[0], 'systemd-run')
+    self.assertIn(
+        '--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus',
+        systemd_cmd,
+    )
+    self.assertIn(
+        f'--unit={wprs.shellfwd_systemd_unit_name(dest_hash)}', systemd_cmd
+    )
+    self.assertEqual(
+        systemd_cmd[systemd_cmd.index('--') + 1 :],
+        [fake_shellfwd, '--socket', shell_sock, '--prefix=[shell-host]'],
+    )
+
+    # Re-calling reuses live shellfwd without spawning again.
+    wprs.maybe_start_shellfwd(args_on)
+    self.assertEqual(len(mock_run.mock_calls), 1)
+
+    entry = wprs.find_session_by_hash(dest_hash)
+    assert entry is not None
+    rec = entry[1]
+    self.assertEqual(rec.shellfwd_socket_path, shell_sock)
+    self.assertEqual(
+        rec.shellfwd_unit_name, wprs.shellfwd_systemd_unit_name(dest_hash)
+    )
+    self.assertEqual(rec.shellfwd_pid, 5123)
+    self.assertIsNone(rec.shellfwd_log_file)
+
+    # 3. `wprs info` (human + JSON + multi-session) reports shellfwd & socket.
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_binary',
+            autospec=True,
+            return_value={
+                'path': '/usr/bin/wprsc',
+                'build_info': {
+                    'version': '0.1.0',
+                    'simd_tier': 'avx2',
+                    'schema_hash': 'same1234',
+                    'features': [],
+                },
+                'error': None,
+            },
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_resolve_local_wprsd_binary_path',
+            autospec=True,
+            return_value=None,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_check_ssh_control_master_silent',
+            autospec=True,
+            return_value=False,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_remote_doctor',
+            autospec=True,
+            return_value={'reachable': False, 'error': 'offline'},
+        )
+    )
+    snap, _ = wprs.collect_info_snapshot(
+        self.parse_args(['info', 'shell-host'])
+    )
+    self.assertEqual(
+        snap['local']['session']['shellfwd'],
+        {
+            'alive': True,
+            'supervisor': 'systemd',
+            'unit_name': wprs.shellfwd_systemd_unit_name(dest_hash),
+            'pid': 5123,
+            'socket_path': shell_sock,
+            'log_file': None,
+        },
+    )
+    self.assertIn('shellfwd.sock', snap['local']['sockets'])
+    human = wprs.format_info_human(snap)
+    self.assertIn(
+        f'  shellfwd:  active  supervisor=systemd'
+        f'  target={wprs.shellfwd_systemd_unit_name(dest_hash)}',
+        human,
+    )
+    snap_all, _ = wprs.collect_info_snapshot(self.parse_args(['info']))
+    self.assertIn(
+        '- shell-host (ssh, active, shellfwd=active)',
+        wprs.format_info_human(snap_all),
+    )
+
+    # 4. v1 backwards compatibility & validation on SessionRecord.from_dict.
+    legacy_dict = dataclasses.asdict(rec)
+    for k in (
+        'shellfwd_socket_path',
+        'shellfwd_unit_name',
+        'shellfwd_pid',
+        'shellfwd_log_file',
+    ):
+      del legacy_dict[k]
+
+    legacy_rec = wprs.SessionRecord.from_dict(legacy_dict)
+    self.assertIsNone(legacy_rec.shellfwd_socket_path)
+    self.assertIsNone(legacy_rec.shellfwd_unit_name)
+    self.assertIsNone(legacy_rec.shellfwd_pid)
+    self.assertIsNone(legacy_rec.shellfwd_log_file)
+
+    for bad_key, bad_val in (
+        ('shellfwd_socket_path', 123),
+        ('shellfwd_unit_name', 123),
+        ('shellfwd_pid', '5123'),
+        ('shellfwd_pid', True),
+        ('shellfwd_log_file', []),
+    ):
+      bad_dict = dataclasses.asdict(rec)
+      bad_dict[bad_key] = bad_val
+      with self.assertRaises(ValueError):
+        wprs.SessionRecord.from_dict(bad_dict)
+
+    # 5. `detach` stops shellfwd unit and unlinks shellfwd socket even without
+    #    --shell-forwarding=true.
+    mock_stop_unit = self.enter_context(
+        mock.patch.object(wprs, 'stop_systemd_unit', autospec=True)
+    )
+    wprs.detach(self.parse_args(['shell-host', 'detach']))
+    self.assertIn(
+        mock.call(wprs.shellfwd_systemd_unit_name(dest_hash), label='shellfwd'),
+        mock_stop_unit.mock_calls,
+    )
+    self.assertFalse(os.path.exists(shell_sock))
+
+    # 6. `detach_all` stops detached shellfwd PID and unlinks socket.
+    detached_rec = wprs.SessionRecord(
+        version=wprs._SESSION_RECORD_VERSION,
+        destination='shell-detached',
+        destination_hash=dest_hash,
+        supervisor='detached',
+        unit_name=None,
+        pid=6001,
+        log_file='/tmp/wprsc.log',
+        socket_path=wprs_sock,
+        control_socket_path=ctrl_sock,
+        wprsc_cmd=['wprsc'],
+        wprsc_env={},
+        ssh_tunnel_args=[],
+        started_at='2026-12-08T20:00:00Z',
+        transport='ssh',
+        shellfwd_socket_path=shell_sock,
+        shellfwd_unit_name=None,
+        shellfwd_pid=6002,
+        shellfwd_log_file='/tmp/shellfwd.log',
+    )
+    wprs.save_session_record(detached_rec)
+    with open(shell_sock, 'w', encoding='utf-8') as f:
+      f.write('')
+
+    mock_stop_pid = self.enter_context(
+        mock.patch.object(wprs, 'stop_detached_pid', autospec=True)
+    )
+    self.assertEqual(wprs.detach_all(), 0)
+    self.assertIn(
+        mock.call(6002, label='shellfwd', kill_on_timeout=True),
+        mock_stop_pid.mock_calls,
+    )
+    self.assertFalse(os.path.exists(shell_sock))
+
+
 if __name__ == '__main__':
   unittest.main()
