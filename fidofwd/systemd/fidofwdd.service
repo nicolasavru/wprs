@@ -1,0 +1,41 @@
+[Unit]
+Description=fidofwdd FIDO2/CTAPHID virtual security key daemon
+Documentation=https://github.com/wayland-transpositor/wprs
+Requires=fidofwdd.socket
+After=fidofwdd.socket
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/fidofwdd
+Environment="RUST_BACKTRACE=1"
+Restart=on-failure
+RestartSec=1
+
+# Hardening: only /dev/uhid, char-hidraw nodes, read-only /sys, AF_UNIX, and
+# ownership/permission assignment on newly created hidraw devices are needed.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+DevicePolicy=closed
+DeviceAllow=/dev/uhid rw
+DeviceAllow=char-hidraw r
+
+[Install]
+WantedBy=multi-user.target
