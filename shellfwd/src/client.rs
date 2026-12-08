@@ -48,12 +48,15 @@ use crate::notifications::NotificationIdMap;
 use crate::notifications::format_summary_with_prefix;
 use crate::notifications::validate_prefix;
 use crate::protocol::CAP_NOTIFICATIONS;
+use crate::protocol::CAP_TRAY;
 use crate::protocol::Frame;
 use crate::protocol::FrameDecoder;
 use crate::protocol::MAGIC_HEADER;
 use crate::protocol::ProtocolError;
 use crate::protocol::WriteQueue;
 use crate::protocol::encode_frame_vec;
+use crate::tray_dbus::LocalTrayBus;
+use crate::tray_dbus::LocalTrayEvent;
 
 #[cfg(test)]
 #[path = "client_tests.rs"]
@@ -88,6 +91,9 @@ pub struct ClientConfig {
     pub keepalive_timeout: Duration,
     /// Maximum tracked `(remote_id, local_id)` pairs.
     pub max_tracked_notifications: usize,
+    /// Opt in to `org.kde.StatusNotifierItem` / `com.canonical.dbusmenu`
+    /// system-tray proxying (`false` by default).
+    pub tray: bool,
 }
 
 impl Default for ClientConfig {
@@ -100,6 +106,7 @@ impl Default for ClientConfig {
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             keepalive_timeout: DEFAULT_KEEPALIVE_TIMEOUT,
             max_tracked_notifications: MAX_TRACKED_NOTIFICATIONS,
+            tray: false,
         }
     }
 }
@@ -348,10 +355,45 @@ fn handle_local_signals<B: LocalNotificationBus>(
     true
 }
 
-fn handle_server_frame<B: LocalNotificationBus>(
+fn handle_local_tray_events<T: LocalTrayBus>(
+    tray: &mut T,
+    negotiated_caps: u32,
+    write_queue: &mut WriteQueue,
+) -> bool {
+    let events = tray.drain_events();
+    if negotiated_caps & CAP_TRAY == 0 {
+        return true;
+    }
+    for event in events {
+        let frame = match event {
+            LocalTrayEvent::ItemAction { item_id, action } => {
+                Frame::TrayItemAction { item_id, action }
+            },
+            LocalTrayEvent::MenuEvent(menu_event) => Frame::TrayMenuEvent(menu_event),
+            LocalTrayEvent::MenuRefreshRequest { item_id, parent_id } => {
+                Frame::TrayMenuRefreshRequest { item_id, parent_id }
+            },
+        };
+        match write_queue.enqueue_frame(&frame) {
+            Ok(true) => {},
+            Ok(false) => {
+                warn!("Outbound queue full while forwarding local tray event; disconnecting.");
+                return false;
+            },
+            Err(err) => {
+                warn!("Failed encoding local tray event frame: {err}");
+            },
+        }
+    }
+    true
+}
+
+fn handle_server_frame<B: LocalNotificationBus, T: LocalTrayBus>(
     frame: Frame,
     config: &ClientConfig,
+    negotiated_caps: u32,
     bus: &mut B,
+    tray: &mut T,
     id_map: &mut NotificationIdMap,
     write_queue: &mut WriteQueue,
     ping_sent_at: &mut Option<Instant>,
@@ -413,6 +455,40 @@ fn handle_server_frame<B: LocalNotificationBus>(
             }
             true
         },
+        Frame::TrayItemUpsert(snapshot) => {
+            if negotiated_caps & CAP_TRAY == 0 {
+                debug!(
+                    item_id = snapshot.item_id,
+                    "Ignoring TrayItemUpsert because CAP_TRAY was not negotiated.",
+                );
+                return true;
+            }
+            let item_id = snapshot.item_id;
+            if let Err(err) = tray.upsert_item(snapshot, config.prefix.as_deref()) {
+                warn!(item_id, "Failed exporting local proxied tray item: {err:#}");
+            }
+            true
+        },
+        Frame::TrayItemRemoved { item_id } => {
+            if negotiated_caps & CAP_TRAY != 0 {
+                tray.remove_item(item_id);
+            }
+            true
+        },
+        Frame::TrayMenuUpdate(menu) => {
+            if negotiated_caps & CAP_TRAY == 0 {
+                debug!(
+                    item_id = menu.item_id,
+                    "Ignoring TrayMenuUpdate because CAP_TRAY was not negotiated.",
+                );
+                return true;
+            }
+            let item_id = menu.item_id;
+            if let Err(err) = tray.update_menu(menu) {
+                warn!(item_id, "Failed updating local proxied tray menu: {err:#}");
+            }
+            true
+        },
         Frame::Ping => matches!(write_queue.enqueue_frame(&Frame::Pong), Ok(true)),
         Frame::Pong => {
             *ping_sent_at = None;
@@ -429,24 +505,28 @@ fn handle_server_frame<B: LocalNotificationBus>(
     }
 }
 
-/// Runs a single connected `shellfwd` session over `stream` until `shutdown_fd`
-/// fires or the peer disconnects.
-pub fn run_client_on_stream<B: LocalNotificationBus>(
+fn run_client_session_body<B: LocalNotificationBus, T: LocalTrayBus>(
     mut stream: UnixStream,
     config: &ClientConfig,
     bus: &mut B,
+    tray: &mut T,
     shutdown_fd: BorrowedFd<'_>,
 ) -> Result<SessionOutcome> {
-    validate_client_config(config)?;
     stream
         .set_nonblocking(true)
         .context("Failed to set client socket non-blocking.")?;
+
+    let requested_caps = if config.tray {
+        CAP_NOTIFICATIONS | CAP_TRAY
+    } else {
+        CAP_NOTIFICATIONS
+    };
 
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut write_queue = WriteQueue::default();
     let mut hello_wire = Vec::from(MAGIC_HEADER.as_slice());
     let encoded_hello = encode_frame_vec(&Frame::ClientHello {
-        capabilities: CAP_NOTIFICATIONS,
+        capabilities: requested_caps,
     })
     .expect("ClientHello always encodes");
     hello_wire.extend_from_slice(&encoded_hello);
@@ -470,9 +550,15 @@ pub fn run_client_on_stream<B: LocalNotificationBus>(
         capabilities = format_args!("0x{negotiated_caps:04x}"),
         "Connected to shellfwdd.",
     );
+    if config.tray && negotiated_caps & CAP_TRAY == 0 {
+        info!(
+            "System-tray proxying was requested (--tray), but shellfwdd did not negotiate CAP_TRAY."
+        );
+    }
 
     // Discard stale local signals accumulated while disconnected.
     let _ = bus.drain_signals();
+    let _ = tray.drain_events();
 
     if negotiated_caps & CAP_NOTIFICATIONS != 0 {
         match bus.get_capabilities() {
@@ -499,7 +585,8 @@ pub fn run_client_on_stream<B: LocalNotificationBus>(
     let mut read_buf = [0u8; READ_CHUNK_SIZE];
     let mut shutdown = false;
 
-    // Handle any frames pipelined right after ServerHello.
+    // Handle any frames pipelined right after ServerHello (including initial
+    // tray item replays from shellfwdd).
     loop {
         match decoder.next_frame() {
             Ok(Some(frame)) => {
@@ -507,7 +594,9 @@ pub fn run_client_on_stream<B: LocalNotificationBus>(
                 if !handle_server_frame(
                     frame,
                     config,
+                    negotiated_caps,
                     bus,
+                    tray,
                     &mut id_map,
                     &mut write_queue,
                     &mut ping_sent_at,
@@ -547,16 +636,22 @@ pub fn run_client_on_stream<B: LocalNotificationBus>(
         if !write_queue.is_empty() {
             sock_events |= PollFlags::POLLOUT;
         }
-        let mut fds = [
-            PollFd::new(stream.as_fd(), sock_events),
-            PollFd::new(bus.wakeup_fd(), PollFlags::POLLIN),
-            PollFd::new(shutdown_fd, PollFlags::POLLIN),
-        ];
+        let mut fds = Vec::with_capacity(4);
+        fds.push(PollFd::new(stream.as_fd(), sock_events));
+        fds.push(PollFd::new(bus.wakeup_fd(), PollFlags::POLLIN));
+        fds.push(PollFd::new(shutdown_fd, PollFlags::POLLIN));
+        if let Some(tray_fd) = tray.wakeup_fd() {
+            fds.push(PollFd::new(tray_fd, PollFlags::POLLIN));
+        }
         poll_interruptible(&mut fds, timeout)?;
 
         let sock_revents = fds[0].revents().unwrap_or_else(PollFlags::empty);
         let bus_revents = fds[1].revents().unwrap_or_else(PollFlags::empty);
         let shutdown_revents = fds[2].revents().unwrap_or_else(PollFlags::empty);
+        let tray_revents = fds
+            .get(3)
+            .and_then(PollFd::revents)
+            .unwrap_or_else(PollFlags::empty);
 
         if shutdown_revents.intersects(PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLNVAL)
         {
@@ -571,6 +666,16 @@ pub fn run_client_on_stream<B: LocalNotificationBus>(
         if bus_revents.contains(PollFlags::POLLIN) {
             let prev_bytes = write_queue.queued_bytes();
             if !handle_local_signals(bus, &mut id_map, &mut write_queue) {
+                disconnect = true;
+            }
+            if write_queue.queued_bytes() > prev_bytes {
+                enqueued_output = true;
+            }
+        }
+
+        if !disconnect && tray_revents.contains(PollFlags::POLLIN) {
+            let prev_bytes = write_queue.queued_bytes();
+            if !handle_local_tray_events(tray, negotiated_caps, &mut write_queue) {
                 disconnect = true;
             }
             if write_queue.queued_bytes() > prev_bytes {
@@ -595,7 +700,9 @@ pub fn run_client_on_stream<B: LocalNotificationBus>(
                                     if !handle_server_frame(
                                         frame,
                                         config,
+                                        negotiated_caps,
                                         bus,
+                                        tray,
                                         &mut id_map,
                                         &mut write_queue,
                                         &mut ping_sent_at,
@@ -677,13 +784,30 @@ pub fn run_client_on_stream<B: LocalNotificationBus>(
     }
 }
 
+/// Runs a single connected `shellfwd` session over `stream` until `shutdown_fd`
+/// fires or the peer disconnects, always unexporting any proxied local tray
+/// objects before returning.
+pub fn run_client_on_stream<B: LocalNotificationBus, T: LocalTrayBus>(
+    stream: UnixStream,
+    config: &ClientConfig,
+    bus: &mut B,
+    tray: &mut T,
+    shutdown_fd: BorrowedFd<'_>,
+) -> Result<SessionOutcome> {
+    validate_client_config(config)?;
+    let outcome = run_client_session_body(stream, config, bus, tray, shutdown_fd);
+    tray.clear_all();
+    outcome
+}
+
 /// Connects to `socket_path` and runs [`run_client_on_stream`], automatically
 /// reconnecting with bounded exponential backoff (`200 ms..=5 s` by default)
 /// when `config.reconnect` is `true`.
-pub fn run_client<B: LocalNotificationBus>(
+pub fn run_client<B: LocalNotificationBus, T: LocalTrayBus>(
     socket_path: &Path,
     config: ClientConfig,
     bus: &mut B,
+    tray: &mut T,
     shutdown_fd: BorrowedFd<'_>,
 ) -> Result<()> {
     validate_client_config(&config)?;
@@ -695,7 +819,7 @@ pub fn run_client<B: LocalNotificationBus>(
         }
 
         match UnixStream::connect(socket_path) {
-            Ok(stream) => match run_client_on_stream(stream, &config, bus, shutdown_fd) {
+            Ok(stream) => match run_client_on_stream(stream, &config, bus, tray, shutdown_fd) {
                 Ok(SessionOutcome::Shutdown) => break,
                 Ok(SessionOutcome::Disconnected {
                     handshake_completed,
@@ -744,5 +868,6 @@ pub fn run_client<B: LocalNotificationBus>(
         backoff = next_reconnect_backoff(backoff, config.reconnect_max_backoff);
     }
 
+    tray.clear_all();
     Ok(())
 }

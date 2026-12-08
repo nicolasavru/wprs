@@ -50,16 +50,35 @@ use shellfwd::dbus::hints_from_dbus;
 use shellfwd::notifications::CLOSE_REASON_CLOSED;
 use shellfwd::notifications::CLOSE_REASON_DISMISSED;
 use shellfwd::notifications::CLOSE_REASON_UNDEFINED;
+use shellfwd::protocol::CAP_TRAY;
 use shellfwd::protocol::NotificationHints;
+use shellfwd::protocol::TrayMenuItem;
 use shellfwd::server::ServerConfig;
 use shellfwd::server::run_server;
+use shellfwd::tray_dbus::DbusIconPixmap;
+use shellfwd::tray_dbus::DbusMenuLayoutNode;
+use shellfwd::tray_dbus::DbusToolTip;
+use shellfwd::tray_dbus::MENU_INTERFACE;
+use shellfwd::tray_dbus::SNI_INTERFACE;
+use shellfwd::tray_dbus::WATCHER_BUS_NAME;
+use shellfwd::tray_dbus::WATCHER_INTERFACE;
+use shellfwd::tray_dbus::WATCHER_OBJECT_PATH;
+use shellfwd::tray_dbus::ZbusLocalTray;
+use shellfwd::tray_dbus::ZbusRemoteTray;
+use shellfwd::tray_dbus::parse_dbus_menu_layout;
+use shellfwd::tray_dbus::tray_menu_item_properties;
+use shellfwd::tray_dbus::tray_menu_item_to_dbus_tuple;
 use zbus::MatchRule;
 use zbus::blocking::Connection;
 use zbus::blocking::MessageIterator;
 use zbus::blocking::connection::Builder;
+use zbus::fdo;
 use zbus::interface;
+use zbus::message::Header;
 use zbus::message::Type as MessageType;
 use zbus::object_server::SignalEmitter;
+use zbus::zvariant::OwnedObjectPath;
+use zbus::zvariant::OwnedValue;
 use zbus::zvariant::Structure;
 use zbus::zvariant::Value;
 
@@ -382,9 +401,22 @@ struct RunningServer {
 
 impl RunningServer {
     fn start(sock_path: &Path, remote_bus_addr: &str) -> Self {
+        Self::start_with_tray(sock_path, remote_bus_addr, true)
+    }
+
+    fn start_with_tray(sock_path: &Path, remote_bus_addr: &str, enable_tray: bool) -> Self {
         let listener = UnixListener::bind(sock_path).expect("bind shellfwdd test socket");
         let mut bus = ZbusRemoteNotifications::connect(Some(remote_bus_addr))
             .expect("connect ZbusRemoteNotifications");
+        let mut tray = if enable_tray {
+            ZbusRemoteTray::try_connect(Some(remote_bus_addr))
+        } else {
+            None
+        };
+        let mut config = ServerConfig::default();
+        if tray.is_some() {
+            config.supported_capabilities |= CAP_TRAY;
+        }
         let shutdown = Arc::new(
             EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
                 .unwrap(),
@@ -393,8 +425,9 @@ impl RunningServer {
         let handle = thread::spawn(move || {
             run_server(
                 listener,
-                ServerConfig::default(),
+                config,
                 &mut bus,
+                &mut tray,
                 server_shutdown.as_fd(),
             )
             .expect("shellfwdd run_server exited with error");
@@ -428,6 +461,11 @@ impl RunningClient {
     fn start(sock_path: &Path, local_bus_addr: &str, config: ClientConfig) -> Self {
         let mut bus = ZbusLocalNotifications::connect(Some(local_bus_addr))
             .expect("connect ZbusLocalNotifications");
+        let mut tray = if config.tray {
+            Some(ZbusLocalTray::connect(Some(local_bus_addr)).expect("connect ZbusLocalTray"))
+        } else {
+            None
+        };
         let shutdown = Arc::new(
             EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
                 .unwrap(),
@@ -435,7 +473,7 @@ impl RunningClient {
         let client_shutdown = Arc::clone(&shutdown);
         let sock = sock_path.to_path_buf();
         let handle = thread::spawn(move || {
-            run_client(&sock, config, &mut bus, client_shutdown.as_fd())
+            run_client(&sock, config, &mut bus, &mut tray, client_shutdown.as_fd())
                 .expect("shellfwd run_client exited with error");
         });
         Self {
@@ -547,6 +585,528 @@ fn wait_for_local_count(
         );
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+// ---------------------------------------------------------------------------
+// System-Tray E2E Mock Remote Tray App & Mock Local StatusNotifierWatcher
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum RecordedRemoteTrayAction {
+    Activate(i32, i32),
+    SecondaryActivate(i32, i32),
+    ContextMenu(i32, i32),
+    Scroll(i32, String),
+    MenuEvent(i32, String, u32),
+    AboutToShow(i32),
+}
+
+struct MockRemoteTrayState {
+    id: String,
+    title: String,
+    status: String,
+    icon_name: String,
+    icon_pixmap: Vec<DbusIconPixmap>,
+    tooltip_title: String,
+    tooltip_desc: String,
+    menu_revision: u32,
+    menu_root: TrayMenuItem,
+    actions: Vec<RecordedRemoteTrayAction>,
+}
+
+struct MockRemoteSniIface {
+    state: Arc<Mutex<MockRemoteTrayState>>,
+    menu_path: String,
+}
+
+#[interface(name = "org.kde.StatusNotifierItem")]
+impl MockRemoteSniIface {
+    #[zbus(property)]
+    fn category(&self) -> &'static str {
+        "Communications"
+    }
+
+    #[zbus(property)]
+    fn id(&self) -> String {
+        self.state.lock().unwrap().id.clone()
+    }
+
+    #[zbus(property)]
+    fn title(&self) -> String {
+        self.state.lock().unwrap().title.clone()
+    }
+
+    #[zbus(property)]
+    fn status(&self) -> String {
+        self.state.lock().unwrap().status.clone()
+    }
+
+    #[zbus(property)]
+    fn window_id(&self) -> i32 {
+        0
+    }
+
+    #[zbus(property)]
+    fn icon_name(&self) -> String {
+        self.state.lock().unwrap().icon_name.clone()
+    }
+
+    #[zbus(property)]
+    fn icon_pixmap(&self) -> Vec<DbusIconPixmap> {
+        self.state.lock().unwrap().icon_pixmap.clone()
+    }
+
+    #[zbus(property)]
+    fn overlay_icon_name(&self) -> &'static str {
+        ""
+    }
+
+    #[zbus(property)]
+    fn overlay_icon_pixmap(&self) -> Vec<DbusIconPixmap> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn attention_icon_name(&self) -> &'static str {
+        ""
+    }
+
+    #[zbus(property)]
+    fn attention_icon_pixmap(&self) -> Vec<DbusIconPixmap> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn attention_movie_name(&self) -> &'static str {
+        ""
+    }
+
+    #[zbus(property, name = "ToolTip")]
+    fn tool_tip(&self) -> DbusToolTip {
+        let g = self.state.lock().unwrap();
+        (
+            "/remote/secret/tooltip-icon.png".to_string(),
+            Vec::new(),
+            g.tooltip_title.clone(),
+            g.tooltip_desc.clone(),
+        )
+    }
+
+    #[zbus(property)]
+    fn item_is_menu(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn menu(&self) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(self.menu_path.clone()).unwrap()
+    }
+
+    fn activate(&self, x: i32, y: i32) {
+        self.state
+            .lock()
+            .unwrap()
+            .actions
+            .push(RecordedRemoteTrayAction::Activate(x, y));
+    }
+
+    fn secondary_activate(&self, x: i32, y: i32) {
+        self.state
+            .lock()
+            .unwrap()
+            .actions
+            .push(RecordedRemoteTrayAction::SecondaryActivate(x, y));
+    }
+
+    fn context_menu(&self, x: i32, y: i32) {
+        self.state
+            .lock()
+            .unwrap()
+            .actions
+            .push(RecordedRemoteTrayAction::ContextMenu(x, y));
+    }
+
+    fn scroll(&self, delta: i32, orientation: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .actions
+            .push(RecordedRemoteTrayAction::Scroll(
+                delta,
+                orientation.to_string(),
+            ));
+    }
+
+    #[zbus(signal)]
+    async fn new_title(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn new_icon(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal, name = "NewToolTip")]
+    async fn new_tool_tip(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn new_status(emitter: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
+}
+
+struct MockRemoteMenuIface {
+    state: Arc<Mutex<MockRemoteTrayState>>,
+}
+
+#[interface(name = "com.canonical.dbusmenu")]
+impl MockRemoteMenuIface {
+    #[zbus(property)]
+    fn version(&self) -> u32 {
+        3
+    }
+
+    #[zbus(property)]
+    fn text_direction(&self) -> &'static str {
+        "ltr"
+    }
+
+    #[zbus(property)]
+    fn status(&self) -> &'static str {
+        "normal"
+    }
+
+    fn get_layout(
+        &self,
+        parent_id: i32,
+        recursion_depth: i32,
+        property_names: Vec<String>,
+    ) -> fdo::Result<(u32, DbusMenuLayoutNode)> {
+        let g = self.state.lock().unwrap();
+        let subtree = g
+            .menu_root
+            .find_subtree(parent_id, recursion_depth)
+            .ok_or_else(|| fdo::Error::InvalidArgs(format!("unknown parent {parent_id}")))?;
+        Ok((
+            g.menu_revision,
+            tray_menu_item_to_dbus_tuple(&subtree, &property_names),
+        ))
+    }
+
+    fn get_group_properties(
+        &self,
+        ids: Vec<i32>,
+        property_names: Vec<String>,
+    ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
+        let g = self.state.lock().unwrap();
+        ids.into_iter()
+            .filter_map(|id| {
+                g.menu_root
+                    .find_node(id)
+                    .map(|n| (id, tray_menu_item_properties(n, &property_names)))
+            })
+            .collect()
+    }
+
+    fn event(&self, id: i32, event_id: &str, data: Value<'_>, timestamp: u32) {
+        let _ = data;
+        self.state
+            .lock()
+            .unwrap()
+            .actions
+            .push(RecordedRemoteTrayAction::MenuEvent(
+                id,
+                event_id.to_string(),
+                timestamp,
+            ));
+    }
+
+    fn about_to_show(&self, id: i32) -> bool {
+        let mut g = self.state.lock().unwrap();
+        g.actions.push(RecordedRemoteTrayAction::AboutToShow(id));
+        g.menu_revision += 1;
+        let rev = g.menu_revision;
+        g.menu_root.children.push(TrayMenuItem {
+            id: 99,
+            label: format!("Dynamic rev {rev}"),
+            ..TrayMenuItem::default()
+        });
+        true
+    }
+
+    #[zbus(signal)]
+    async fn layout_updated(
+        emitter: &SignalEmitter<'_>,
+        revision: u32,
+        parent: i32,
+    ) -> zbus::Result<()>;
+}
+
+struct MockRemoteTrayApp {
+    conn: Option<Connection>,
+    state: Arc<Mutex<MockRemoteTrayState>>,
+    item_path: String,
+    menu_path: String,
+}
+
+impl MockRemoteTrayApp {
+    fn start(remote_bus_addr: &str, item_path: &str, menu_path: &str) -> Self {
+        let png_stub = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let state = Arc::new(Mutex::new(MockRemoteTrayState {
+            id: "remote-chat".to_string(),
+            title: "RemoteChat".to_string(),
+            status: "Active".to_string(),
+            icon_name: "/usr/share/icons/remote-secret.png".to_string(),
+            icon_pixmap: vec![(2, 2, [0xFF, 0x11, 0x22, 0x33].repeat(4))],
+            tooltip_title: "RemoteChat".to_string(),
+            tooltip_desc: "Online (0 unread)".to_string(),
+            menu_revision: 1,
+            menu_root: TrayMenuItem {
+                id: 0,
+                children_display: "submenu".to_string(),
+                children: vec![
+                    TrayMenuItem {
+                        id: 10,
+                        label: "Open Chat".to_string(),
+                        icon_name: "/remote/menu-icon.png".to_string(),
+                        icon_data: Some(png_stub),
+                        ..TrayMenuItem::default()
+                    },
+                    TrayMenuItem {
+                        id: 11,
+                        label: "Quit".to_string(),
+                        ..TrayMenuItem::default()
+                    },
+                ],
+                ..TrayMenuItem::default()
+            },
+            actions: Vec::new(),
+        }));
+        let conn = Builder::address(remote_bus_addr)
+            .unwrap()
+            .serve_at(
+                item_path,
+                MockRemoteSniIface {
+                    state: Arc::clone(&state),
+                    menu_path: menu_path.to_string(),
+                },
+            )
+            .unwrap()
+            .serve_at(
+                menu_path,
+                MockRemoteMenuIface {
+                    state: Arc::clone(&state),
+                },
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        conn.call_method(
+            Some(WATCHER_BUS_NAME),
+            WATCHER_OBJECT_PATH,
+            Some(WATCHER_INTERFACE),
+            "RegisterStatusNotifierItem",
+            &(item_path,),
+        )
+        .expect("register mock remote tray app with shellfwdd watcher");
+        Self {
+            conn: Some(conn),
+            state,
+            item_path: item_path.to_string(),
+            menu_path: menu_path.to_string(),
+        }
+    }
+
+    fn emit_new_title(&self) {
+        let emitter =
+            SignalEmitter::new(self.conn.as_ref().unwrap().inner(), self.item_path.as_str())
+                .unwrap();
+        zbus::block_on(MockRemoteSniIface::new_title(&emitter)).unwrap();
+    }
+
+    fn emit_new_icon(&self) {
+        let emitter =
+            SignalEmitter::new(self.conn.as_ref().unwrap().inner(), self.item_path.as_str())
+                .unwrap();
+        zbus::block_on(MockRemoteSniIface::new_icon(&emitter)).unwrap();
+    }
+
+    fn emit_layout_updated(&self, revision: u32) {
+        let emitter =
+            SignalEmitter::new(self.conn.as_ref().unwrap().inner(), self.menu_path.as_str())
+                .unwrap();
+        zbus::block_on(MockRemoteMenuIface::layout_updated(&emitter, revision, 0)).unwrap();
+    }
+
+    fn stop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let _ = conn.close();
+        }
+    }
+}
+
+impl Drop for MockRemoteTrayApp {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct MockLocalWatcherState {
+    items: Vec<(String, String)>,
+}
+
+struct MockLocalWatcherIface {
+    state: Arc<Mutex<MockLocalWatcherState>>,
+}
+
+#[interface(name = "org.kde.StatusNotifierWatcher")]
+impl MockLocalWatcherIface {
+    fn register_status_notifier_item(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        service: &str,
+    ) -> fdo::Result<()> {
+        let sender = header.sender().map_or("", |s| s.as_str()).to_string();
+        let entry = if service.starts_with('/') {
+            (sender, service.to_string())
+        } else {
+            (service.to_string(), "/StatusNotifierItem".to_string())
+        };
+        let mut g = self.state.lock().unwrap();
+        if !g.items.contains(&entry) {
+            g.items.push(entry);
+        }
+        Ok(())
+    }
+
+    #[zbus(property)]
+    fn registered_status_notifier_items(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .items
+            .iter()
+            .map(|(bus, path)| format!("{bus}{path}"))
+            .collect()
+    }
+
+    #[zbus(property)]
+    fn is_status_notifier_host_registered(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn protocol_version(&self) -> i32 {
+        0
+    }
+}
+
+struct MockLocalWatcher {
+    conn: Option<Connection>,
+    monitor_conn: Option<Connection>,
+    state: Arc<Mutex<MockLocalWatcherState>>,
+    monitor_thread: Option<JoinHandle<()>>,
+}
+
+impl MockLocalWatcher {
+    fn start(local_bus_addr: &str) -> Self {
+        let state = Arc::new(Mutex::new(MockLocalWatcherState { items: Vec::new() }));
+        let monitor_conn = Builder::address(local_bus_addr).unwrap().build().unwrap();
+        let rule = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .sender("org.freedesktop.DBus")
+            .unwrap()
+            .interface("org.freedesktop.DBus")
+            .unwrap()
+            .member("NameOwnerChanged")
+            .unwrap()
+            .build();
+        let iter = MessageIterator::for_match_rule(rule, &monitor_conn, Some(32)).unwrap();
+        let state_clone = Arc::clone(&state);
+        let monitor_thread = thread::spawn(move || {
+            for msg_res in iter {
+                let Ok(msg) = msg_res else { break };
+                let Ok((name, _old, new_owner)) =
+                    msg.body().deserialize::<(String, String, String)>()
+                else {
+                    continue;
+                };
+                if new_owner.is_empty() {
+                    state_clone
+                        .lock()
+                        .unwrap()
+                        .items
+                        .retain(|(bus, _)| bus != &name);
+                }
+            }
+        });
+        let conn = Builder::address(local_bus_addr)
+            .unwrap()
+            .serve_at(
+                WATCHER_OBJECT_PATH,
+                MockLocalWatcherIface {
+                    state: Arc::clone(&state),
+                },
+            )
+            .unwrap()
+            .name(WATCHER_BUS_NAME)
+            .unwrap()
+            .build()
+            .unwrap();
+        Self {
+            conn: Some(conn),
+            monitor_conn: Some(monitor_conn),
+            state,
+            monitor_thread: Some(monitor_thread),
+        }
+    }
+
+    fn wait_for_items(&self, expected: usize) -> Vec<(String, String)> {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let items = self.state.lock().unwrap().items.clone();
+            if items.len() == expected {
+                return items;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected} local tray items (have {:?})",
+                items,
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let _ = conn.close();
+        }
+        if let Some(mconn) = self.monitor_conn.take() {
+            let _ = mconn.close();
+        }
+        if let Some(handle) = self.monitor_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MockLocalWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn read_dbus_prop<T>(conn: &Connection, dest: &str, path: &str, iface: &str, prop: &str) -> T
+where
+    T: TryFrom<OwnedValue>,
+    T::Error: std::fmt::Debug,
+{
+    let reply = conn
+        .call_method(
+            Some(dest),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(iface, prop),
+        )
+        .unwrap();
+    let val: OwnedValue = reply.body().deserialize().unwrap();
+    T::try_from(val).unwrap()
 }
 
 #[cfg(test)]
@@ -917,6 +1477,532 @@ mod tests {
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for client2 delivery after server restart",
+            );
+        }
+    }
+
+    #[test]
+    fn two_bus_tray_proxying_actions_live_updates_vanish_reconnect_and_watcher_restart() {
+        let tmp = TempDir::new("shellfwd_e2e_tray");
+        let remote_bus = PrivateDbusDaemon::start(tmp.path(), "remote");
+        let local_bus = PrivateDbusDaemon::start(tmp.path(), "local");
+        let sock_path = tmp.path().join("shellfwd.sock");
+
+        let _local_notif = MockLocalDaemon::start(&local_bus.address, vec!["body".to_string()]);
+        let mut local_watcher = MockLocalWatcher::start(&local_bus.address);
+        let _server = RunningServer::start(&sock_path, &remote_bus.address);
+
+        // 1. Register a remote tray app BEFORE any client attaches; verify
+        //    shellfwdd watcher lists it and caches snapshot for attach replay.
+        let mut remote_app = MockRemoteTrayApp::start(
+            &remote_bus.address,
+            "/org/ayatana/NotificationItem/remote_chat",
+            "/MenuBar",
+        );
+
+        let remote_probe = Builder::address(remote_bus.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let items: Vec<String> = read_dbus_prop(
+                &remote_probe,
+                WATCHER_BUS_NAME,
+                WATCHER_OBJECT_PATH,
+                WATCHER_INTERFACE,
+                "RegisteredStatusNotifierItems",
+            );
+            if items.len() == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for remote watcher registration",
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Before any CAP_TRAY client connects, IsStatusNotifierHostRegistered is false.
+        let host_before: bool = read_dbus_prop(
+            &remote_probe,
+            WATCHER_BUS_NAME,
+            WATCHER_OBJECT_PATH,
+            WATCHER_INTERFACE,
+            "IsStatusNotifierHostRegistered",
+        );
+        assert!(!host_before);
+
+        // 2. Attach shellfwd with --tray and --prefix -> local watcher receives
+        //    replayed item with prefixed title/tooltip, preserved ARGB32
+        //    IconPixmap, stripped unsafe IconName, and full DBusMenu layout.
+        let mut client = RunningClient::start(
+            &sock_path,
+            &local_bus.address,
+            ClientConfig {
+                prefix: Some("[remote] ".to_string()),
+                tray: true,
+                reconnect: false,
+                ..ClientConfig::default()
+            },
+        );
+
+        let local_items = local_watcher.wait_for_items(1);
+        let (local_dest, local_item_path) = local_items[0].clone();
+        assert!(local_item_path.starts_with("/org/wprs/shellfwd/Item/"));
+
+        let host_connected: bool = read_dbus_prop(
+            &remote_probe,
+            WATCHER_BUS_NAME,
+            WATCHER_OBJECT_PATH,
+            WATCHER_INTERFACE,
+            "IsStatusNotifierHostRegistered",
+        );
+        assert!(host_connected);
+
+        let local_panel = Builder::address(local_bus.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let title: String = read_dbus_prop(
+            &local_panel,
+            &local_dest,
+            &local_item_path,
+            SNI_INTERFACE,
+            "Title",
+        );
+        assert_eq!(title, "[remote] RemoteChat");
+
+        let icon_name: String = read_dbus_prop(
+            &local_panel,
+            &local_dest,
+            &local_item_path,
+            SNI_INTERFACE,
+            "IconName",
+        );
+        assert_eq!(
+            icon_name, "",
+            "unsafe remote filesystem IconName must be stripped"
+        );
+
+        let pixmaps: Vec<DbusIconPixmap> = read_dbus_prop(
+            &local_panel,
+            &local_dest,
+            &local_item_path,
+            SNI_INTERFACE,
+            "IconPixmap",
+        );
+        assert_eq!(pixmaps.len(), 1);
+        assert_eq!(pixmaps[0].0, 2);
+        assert_eq!(pixmaps[0].1, 2);
+        assert_eq!(pixmaps[0].2, [0xFF, 0x11, 0x22, 0x33].repeat(4));
+
+        let tooltip: DbusToolTip = read_dbus_prop(
+            &local_panel,
+            &local_dest,
+            &local_item_path,
+            SNI_INTERFACE,
+            "ToolTip",
+        );
+        assert_eq!(tooltip.0, "", "unsafe remote tooltip icon path stripped");
+        assert_eq!(tooltip.2, "[remote] RemoteChat");
+        assert_eq!(tooltip.3, "Online (0 unread)");
+
+        let menu_path: OwnedObjectPath = read_dbus_prop(
+            &local_panel,
+            &local_dest,
+            &local_item_path,
+            SNI_INTERFACE,
+            "Menu",
+        );
+        assert!(menu_path.as_str().starts_with("/org/wprs/shellfwd/Menu/"));
+
+        // Poll GetLayout until the initial TrayMenuUpdate (revision 1) is applied.
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let reply = local_panel
+                .call_method(
+                    Some(local_dest.as_str()),
+                    menu_path.as_str(),
+                    Some(MENU_INTERFACE),
+                    "GetLayout",
+                    &(0i32, -1i32, Vec::<String>::new()),
+                )
+                .unwrap();
+            let (rev, root_node): (u32, DbusMenuLayoutNode) = reply.body().deserialize().unwrap();
+            if rev == 1 {
+                let parsed = parse_dbus_menu_layout(1, rev, &root_node);
+                assert_eq!(parsed.root.children.len(), 2);
+                assert_eq!(parsed.root.children[0].label, "Open Chat");
+                assert_eq!(parsed.root.children[0].icon_name, "");
+                assert_eq!(
+                    parsed.root.children[0].icon_data.as_deref(),
+                    Some(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..]),
+                );
+                assert_eq!(parsed.root.children[1].label, "Quit");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for initial DBusMenu layout",
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Verify GetProperty and GetGroupProperties on the proxied local DBusMenu.
+        let prop_label: String = local_panel
+            .call_method(
+                Some(local_dest.as_str()),
+                menu_path.as_str(),
+                Some(MENU_INTERFACE),
+                "GetProperty",
+                &(10i32, "label"),
+            )
+            .unwrap()
+            .body()
+            .deserialize::<OwnedValue>()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(prop_label, "Open Chat");
+
+        let group_props: Vec<(i32, HashMap<String, OwnedValue>)> = local_panel
+            .call_method(
+                Some(local_dest.as_str()),
+                menu_path.as_str(),
+                Some(MENU_INTERFACE),
+                "GetGroupProperties",
+                &(vec![10i32, 11i32], vec!["label".to_string()]),
+            )
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
+        assert_eq!(group_props.len(), 2);
+
+        // 3. Bidirectional actions: Activate, SecondaryActivate, ContextMenu,
+        //    Scroll, DBusMenu Event("clicked"), and AboutToShow arrive on remote
+        //    mock app (and AboutToShow refreshes the local DBusMenu layout!).
+        local_panel
+            .call_method(
+                Some(local_dest.as_str()),
+                local_item_path.as_str(),
+                Some(SNI_INTERFACE),
+                "Activate",
+                &(100i32, 200i32),
+            )
+            .unwrap();
+        local_panel
+            .call_method(
+                Some(local_dest.as_str()),
+                local_item_path.as_str(),
+                Some(SNI_INTERFACE),
+                "SecondaryActivate",
+                &(110i32, 210i32),
+            )
+            .unwrap();
+        local_panel
+            .call_method(
+                Some(local_dest.as_str()),
+                local_item_path.as_str(),
+                Some(SNI_INTERFACE),
+                "ContextMenu",
+                &(120i32, 220i32),
+            )
+            .unwrap();
+        local_panel
+            .call_method(
+                Some(local_dest.as_str()),
+                local_item_path.as_str(),
+                Some(SNI_INTERFACE),
+                "Scroll",
+                &(-120i32, "vertical"),
+            )
+            .unwrap();
+        local_panel
+            .call_method(
+                Some(local_dest.as_str()),
+                menu_path.as_str(),
+                Some(MENU_INTERFACE),
+                "Event",
+                &(10i32, "clicked", Value::from(""), 77u32),
+            )
+            .unwrap();
+        local_panel
+            .call_method(
+                Some(local_dest.as_str()),
+                menu_path.as_str(),
+                Some(MENU_INTERFACE),
+                "AboutToShow",
+                &(0i32,),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let actions = remote_app.state.lock().unwrap().actions.clone();
+            if actions.contains(&RecordedRemoteTrayAction::Activate(100, 200))
+                && actions.contains(&RecordedRemoteTrayAction::SecondaryActivate(110, 210))
+                && actions.contains(&RecordedRemoteTrayAction::ContextMenu(120, 220))
+                && actions.contains(&RecordedRemoteTrayAction::Scroll(
+                    -120,
+                    "vertical".to_string(),
+                ))
+                && actions.contains(&RecordedRemoteTrayAction::MenuEvent(
+                    10,
+                    "clicked".to_string(),
+                    77,
+                ))
+                && actions.contains(&RecordedRemoteTrayAction::AboutToShow(0))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for remote tray actions (got {actions:?})",
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Verify AboutToShow refresh pushed revision 2 to the local menu.
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let reply = local_panel
+                .call_method(
+                    Some(local_dest.as_str()),
+                    menu_path.as_str(),
+                    Some(MENU_INTERFACE),
+                    "GetLayout",
+                    &(0i32, -1i32, Vec::<String>::new()),
+                )
+                .unwrap();
+            let (rev, root_node): (u32, DbusMenuLayoutNode) = reply.body().deserialize().unwrap();
+            if rev >= 2 {
+                let parsed = parse_dbus_menu_layout(1, rev, &root_node);
+                assert!(parsed.root.find_node(99).is_some());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for AboutToShow refreshed layout",
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // 4. Live remote NewTitle + NewIcon + LayoutUpdated propagate locally.
+        {
+            let mut g = remote_app.state.lock().unwrap();
+            g.title = "RemoteChat (3)".to_string();
+            g.icon_pixmap = vec![(2, 2, [0xFF, 0xAA, 0xBB, 0xCC].repeat(4))];
+            g.menu_revision += 1;
+            g.menu_root.children[0].label = "Open 3 Unread".to_string();
+        }
+        remote_app.emit_new_title();
+        remote_app.emit_new_icon();
+        let expected_rev = remote_app.state.lock().unwrap().menu_revision;
+        remote_app.emit_layout_updated(expected_rev);
+
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let title: String = read_dbus_prop(
+                &local_panel,
+                &local_dest,
+                &local_item_path,
+                SNI_INTERFACE,
+                "Title",
+            );
+            let pixmaps: Vec<DbusIconPixmap> = read_dbus_prop(
+                &local_panel,
+                &local_dest,
+                &local_item_path,
+                SNI_INTERFACE,
+                "IconPixmap",
+            );
+            let reply = local_panel
+                .call_method(
+                    Some(local_dest.as_str()),
+                    menu_path.as_str(),
+                    Some(MENU_INTERFACE),
+                    "GetLayout",
+                    &(0i32, -1i32, Vec::<String>::new()),
+                )
+                .unwrap();
+            let (rev, root_node): (u32, DbusMenuLayoutNode) = reply.body().deserialize().unwrap();
+            let parsed = parse_dbus_menu_layout(1, rev, &root_node);
+            if title == "[remote] RemoteChat (3)"
+                && pixmaps[0].2 == [0xFF, 0xAA, 0xBB, 0xCC].repeat(4)
+                && parsed.root.children[0].label == "Open 3 Unread"
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for live tray title/icon/menu updates",
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // 5. Local StatusNotifierWatcher restart triggers automatic re-registration.
+        local_watcher.stop();
+        let restarted_watcher = MockLocalWatcher::start(&local_bus.address);
+        let reregistered = restarted_watcher.wait_for_items(1);
+        assert_eq!(reregistered[0].1, local_item_path);
+
+        // 6. Client disconnect cleanly unexports/removes local proxied items,
+        //    clears remote IsStatusNotifierHostRegistered, and reconnect replays
+        //    the live remote item without restarting it.
+        client.stop();
+        let _ = restarted_watcher.wait_for_items(0);
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let host_after: bool = read_dbus_prop(
+                &remote_probe,
+                WATCHER_BUS_NAME,
+                WATCHER_OBJECT_PATH,
+                WATCHER_INTERFACE,
+                "IsStatusNotifierHostRegistered",
+            );
+            if !host_after {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for IsStatusNotifierHostRegistered to become false",
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let _reconnected_client = RunningClient::start(
+            &sock_path,
+            &local_bus.address,
+            ClientConfig {
+                prefix: Some("[reconn] ".to_string()),
+                tray: true,
+                reconnect: false,
+                ..ClientConfig::default()
+            },
+        );
+        let replayed = restarted_watcher.wait_for_items(1);
+        let replayed_title: String = read_dbus_prop(
+            &local_panel,
+            &replayed[0].0,
+            &replayed[0].1,
+            SNI_INTERFACE,
+            "Title",
+        );
+        assert_eq!(replayed_title, "[reconn] RemoteChat (3)");
+
+        // 7. Remote app exit (NameOwnerChanged) removes the local proxied item.
+        remote_app.stop();
+        let _ = restarted_watcher.wait_for_items(0);
+    }
+
+    #[test]
+    fn tray_disabled_by_default_keeps_local_watcher_empty_while_notifications_work() {
+        let tmp = TempDir::new("shellfwd_e2e_tray_off");
+        let remote_bus = PrivateDbusDaemon::start(tmp.path(), "remote");
+        let local_bus = PrivateDbusDaemon::start(tmp.path(), "local");
+        let sock_path = tmp.path().join("shellfwd.sock");
+
+        let local_daemon = MockLocalDaemon::start(&local_bus.address, vec!["body".to_string()]);
+        let local_watcher = MockLocalWatcher::start(&local_bus.address);
+        let _server = RunningServer::start(&sock_path, &remote_bus.address);
+        let _remote_tray =
+            MockRemoteTrayApp::start(&remote_bus.address, "/StatusNotifierItem", "/MenuBar");
+
+        // Default ClientConfig has tray == false.
+        let _client = RunningClient::start(&sock_path, &local_bus.address, ClientConfig::default());
+
+        let remote_app = Builder::address(remote_bus.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let _ = call_remote_notify(
+                &remote_app,
+                "App",
+                0,
+                "",
+                "notif-only",
+                "works without tray",
+                &[],
+                HashMap::new(),
+                -1,
+            );
+            thread::sleep(Duration::from_millis(30));
+            if local_daemon
+                .state
+                .lock()
+                .unwrap()
+                .notifications
+                .iter()
+                .any(|n| n.summary == "notif-only")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for notification while tray disabled",
+            );
+        }
+
+        // Local StatusNotifierWatcher must have zero proxied items.
+        assert!(local_watcher.state.lock().unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn shellfwdd_continues_notifications_when_another_watcher_owns_bus_name() {
+        let tmp = TempDir::new("shellfwd_e2e_watcher_conflict");
+        let remote_bus = PrivateDbusDaemon::start(tmp.path(), "remote");
+        let local_bus = PrivateDbusDaemon::start(tmp.path(), "local");
+        let sock_path = tmp.path().join("shellfwd.sock");
+
+        // Pre-claim org.kde.StatusNotifierWatcher on the remote bus.
+        let _existing_remote_watcher = MockLocalWatcher::start(&remote_bus.address);
+        let local_daemon = MockLocalDaemon::start(&local_bus.address, vec!["body".to_string()]);
+        let _server = RunningServer::start(&sock_path, &remote_bus.address);
+        let _client = RunningClient::start(
+            &sock_path,
+            &local_bus.address,
+            ClientConfig {
+                tray: true,
+                ..ClientConfig::default()
+            },
+        );
+
+        let remote_app = Builder::address(remote_bus.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let _ = call_remote_notify(
+                &remote_app,
+                "App",
+                0,
+                "",
+                "still-works",
+                "watcher conflict survived",
+                &[],
+                HashMap::new(),
+                -1,
+            );
+            thread::sleep(Duration::from_millis(30));
+            if local_daemon
+                .state
+                .lock()
+                .unwrap()
+                .notifications
+                .iter()
+                .any(|n| n.summary == "still-works")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for notification after watcher conflict",
             );
         }
     }

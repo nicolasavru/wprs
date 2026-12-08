@@ -45,6 +45,68 @@ pub const MAX_FRAME_LEN: usize = 2 * 1024 * 1024;
 /// [`Frame::ServerHello`] for `org.freedesktop.Notifications` forwarding.
 pub const CAP_NOTIFICATIONS: u32 = 0x0001;
 
+/// Capability bit negotiated in [`Frame::ClientHello`] and
+/// [`Frame::ServerHello`] for `org.kde.StatusNotifierItem` and
+/// `com.canonical.dbusmenu` system-tray proxying.
+pub const CAP_TRAY: u32 = 0x0002;
+
+/// Maximum width or height in pixels for [`TrayPixmap`].
+pub const MAX_TRAY_PIXMAP_DIM: i32 = 256;
+
+/// Maximum ARGB32 byte length for one [`TrayPixmap`] (`256 KiB`).
+pub const MAX_TRAY_PIXMAP_BYTES: usize = 256 * 1024;
+
+/// Maximum number of pixmap variants in one SNI icon set.
+pub const MAX_TRAY_PIXMAPS_PER_SET: usize = 4;
+
+/// Maximum cumulative pixmap byte length across all icon sets in one
+/// [`TrayItemSnapshot`] (`1.5 MiB`, comfortably within [`MAX_FRAME_LEN`]).
+pub const MAX_TRAY_SNAPSHOT_PIXMAP_BYTES: usize = 1536 * 1024;
+
+/// Maximum UTF-8 byte length of [`TrayItemSnapshot::id`].
+pub const MAX_TRAY_ID_LEN: usize = 256;
+
+/// Maximum UTF-8 byte length of [`TrayItemSnapshot::category`].
+pub const MAX_TRAY_CATEGORY_LEN: usize = 64;
+
+/// Maximum UTF-8 byte length of [`TrayItemSnapshot::status`].
+pub const MAX_TRAY_STATUS_LEN: usize = 64;
+
+/// Maximum UTF-8 byte length of [`TrayItemSnapshot::title`].
+pub const MAX_TRAY_TITLE_LEN: usize = 256;
+
+/// Maximum UTF-8 byte length of [`TrayToolTip::title`].
+pub const MAX_TRAY_TOOLTIP_TITLE_LEN: usize = 256;
+
+/// Maximum UTF-8 byte length of [`TrayToolTip::description`].
+pub const MAX_TRAY_TOOLTIP_DESC_LEN: usize = 2048;
+
+/// Maximum nesting depth of a [`TrayMenuItem`] tree (root is depth `0`).
+pub const MAX_MENU_DEPTH: usize = 8;
+
+/// Maximum total number of [`TrayMenuItem`] nodes in a [`TrayMenuSnapshot`].
+pub const MAX_MENU_ITEMS: usize = 256;
+
+/// Maximum UTF-8 byte length of [`TrayMenuItem::label`].
+pub const MAX_MENU_LABEL_LEN: usize = 256;
+
+/// Maximum UTF-8 byte length of [`TrayMenuItem::item_type`],
+/// [`TrayMenuItem::toggle_type`], and [`TrayMenuItem::children_display`].
+pub const MAX_MENU_TYPE_LEN: usize = 64;
+
+/// Maximum encoded icon byte length in [`TrayMenuItem::icon_data`] (`64 KiB`).
+pub const MAX_MENU_ICON_BYTES: usize = 64 * 1024;
+
+/// Maximum cumulative [`TrayMenuItem::icon_data`] byte length across a
+/// [`TrayMenuSnapshot`] (`1 MiB`).
+pub const MAX_MENU_TOTAL_ICON_BYTES: usize = 1024 * 1024;
+
+/// Maximum UTF-8 byte length of [`TrayMenuEvent::event_id`].
+pub const MAX_MENU_EVENT_ID_LEN: usize = 64;
+
+/// Maximum UTF-8 byte length of [`TrayActionKind::Scroll::orientation`].
+pub const MAX_SCROLL_ORIENTATION_LEN: usize = 32;
+
 /// Maximum width or height in pixels for [`NotificationImage`].
 pub const MAX_IMAGE_DIM: i32 = 512;
 
@@ -150,10 +212,81 @@ mod cbor_bytes {
     use std::fmt;
 
     use serde::Deserializer;
+    use serde::Serialize;
     use serde::Serializer;
     use serde::de;
 
     use crate::protocol::MAX_IMAGE_BYTES;
+    use crate::protocol::MAX_MENU_ICON_BYTES;
+    use crate::protocol::MAX_TRAY_PIXMAP_BYTES;
+
+    struct BoundedBytesVisitor<const MAX_BYTES: usize>;
+
+    impl<const MAX_BYTES: usize> de::Visitor<'_> for BoundedBytesVisitor<MAX_BYTES> {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "a CBOR byte string of at most {MAX_BYTES} bytes",)
+        }
+
+        fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+            if value.len() > MAX_BYTES {
+                return Err(E::custom(format!(
+                    "byte buffer length {} exceeds {MAX_BYTES} bytes",
+                    value.len(),
+                )));
+            }
+            Ok(value.to_vec())
+        }
+
+        fn visit_byte_buf<E: de::Error>(self, value: Vec<u8>) -> Result<Self::Value, E> {
+            if value.len() > MAX_BYTES {
+                return Err(E::custom(format!(
+                    "byte buffer length {} exceeds {MAX_BYTES} bytes",
+                    value.len(),
+                )));
+            }
+            Ok(value)
+        }
+    }
+
+    struct BytesRef<'a>(&'a [u8]);
+
+    impl Serialize for BytesRef<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(self.0)
+        }
+    }
+
+    struct OptionalBoundedBytesVisitor<const MAX_BYTES: usize>;
+
+    impl<'de, const MAX_BYTES: usize> de::Visitor<'de> for OptionalBoundedBytesVisitor<MAX_BYTES> {
+        type Value = Option<Vec<u8>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "null or a CBOR byte string of at most {MAX_BYTES} bytes",
+            )
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer
+                .deserialize_byte_buf(BoundedBytesVisitor::<MAX_BYTES>)
+                .map(Some)
+        }
+    }
 
     pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_bytes(bytes)
@@ -162,40 +295,53 @@ mod cbor_bytes {
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Vec<u8>, D::Error> {
-        struct BoundedBytesVisitor;
+        deserializer.deserialize_byte_buf(BoundedBytesVisitor::<MAX_IMAGE_BYTES>)
+    }
 
-        impl de::Visitor<'_> for BoundedBytesVisitor {
-            type Value = Vec<u8>;
+    pub(super) mod tray_pixmap {
+        use serde::Deserializer;
+        use serde::Serializer;
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(
-                    formatter,
-                    "a CBOR byte string of at most {MAX_IMAGE_BYTES} bytes"
-                )
-            }
+        use super::BoundedBytesVisitor;
+        use super::MAX_TRAY_PIXMAP_BYTES;
 
-            fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
-                if value.len() > MAX_IMAGE_BYTES {
-                    return Err(E::custom(format!(
-                        "image byte buffer length {} exceeds {MAX_IMAGE_BYTES} bytes",
-                        value.len(),
-                    )));
-                }
-                Ok(value.to_vec())
-            }
+        pub(crate) fn serialize<S: Serializer>(
+            bytes: &[u8],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(bytes)
+        }
 
-            fn visit_byte_buf<E: de::Error>(self, value: Vec<u8>) -> Result<Self::Value, E> {
-                if value.len() > MAX_IMAGE_BYTES {
-                    return Err(E::custom(format!(
-                        "image byte buffer length {} exceeds {MAX_IMAGE_BYTES} bytes",
-                        value.len(),
-                    )));
-                }
-                Ok(value)
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Vec<u8>, D::Error> {
+            deserializer.deserialize_byte_buf(BoundedBytesVisitor::<MAX_TRAY_PIXMAP_BYTES>)
+        }
+    }
+
+    pub(super) mod opt_menu_icon {
+        use serde::Deserializer;
+        use serde::Serializer;
+
+        use super::BytesRef;
+        use super::MAX_MENU_ICON_BYTES;
+        use super::OptionalBoundedBytesVisitor;
+
+        pub(crate) fn serialize<S: Serializer>(
+            bytes: &Option<Vec<u8>>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match bytes {
+                Some(buf) => serializer.serialize_some(&BytesRef(buf)),
+                None => serializer.serialize_none(),
             }
         }
 
-        deserializer.deserialize_byte_buf(BoundedBytesVisitor)
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Vec<u8>>, D::Error> {
+            deserializer.deserialize_option(OptionalBoundedBytesVisitor::<MAX_MENU_ICON_BYTES>)
+        }
     }
 }
 
@@ -309,6 +455,135 @@ pub struct NotifyRequest {
     pub expire_timeout: i32,
 }
 
+/// One ARGB32 (network/big-endian byte order) pixmap entry per the
+/// `org.kde.StatusNotifierItem` specification.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrayPixmap {
+    pub width: i32,
+    pub height: i32,
+    #[serde(with = "cbor_bytes::tray_pixmap")]
+    pub argb32: Vec<u8>,
+}
+
+impl TrayPixmap {
+    /// Validates pixmap dimensions (`1..=256`) and exact `width * height * 4`
+    /// ARGB32 byte length (`<= 256 KiB`).
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(1..=MAX_TRAY_PIXMAP_DIM).contains(&self.width) {
+            return Err("TrayPixmap width must be in 1..=256");
+        }
+        if !(1..=MAX_TRAY_PIXMAP_DIM).contains(&self.height) {
+            return Err("TrayPixmap height must be in 1..=256");
+        }
+        let width = usize::try_from(self.width).expect("validated positive width");
+        let height = usize::try_from(self.height).expect("validated positive height");
+        let Some(expected_len) = width.checked_mul(height).and_then(|px| px.checked_mul(4)) else {
+            return Err("TrayPixmap byte length overflowed");
+        };
+        if expected_len > MAX_TRAY_PIXMAP_BYTES || self.argb32.len() > MAX_TRAY_PIXMAP_BYTES {
+            return Err("TrayPixmap exceeds 256 KiB limit");
+        }
+        if self.argb32.len() != expected_len {
+            return Err("TrayPixmap argb32 length must equal width * height * 4");
+        }
+        Ok(())
+    }
+}
+
+/// `org.kde.StatusNotifierItem` `ToolTip` property payload.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrayToolTip {
+    pub icon_name: String,
+    pub icon_pixmap: Vec<TrayPixmap>,
+    pub title: String,
+    pub description: String,
+}
+
+/// Snapshot of one remote `org.kde.StatusNotifierItem`.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrayItemSnapshot {
+    pub item_id: u32,
+    pub id: String,
+    pub category: String,
+    pub title: String,
+    pub status: String,
+    pub icon_name: String,
+    pub icon_pixmap: Vec<TrayPixmap>,
+    pub attention_icon_name: String,
+    pub attention_icon_pixmap: Vec<TrayPixmap>,
+    pub overlay_icon_name: String,
+    pub overlay_icon_pixmap: Vec<TrayPixmap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_tip: Option<TrayToolTip>,
+    pub item_is_menu: bool,
+    pub has_menu: bool,
+}
+
+/// One node in a proxied `com.canonical.dbusmenu` layout tree.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrayMenuItem {
+    pub id: i32,
+    pub label: String,
+    pub enabled: bool,
+    pub visible: bool,
+    pub item_type: String,
+    pub icon_name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "cbor_bytes::opt_menu_icon"
+    )]
+    pub icon_data: Option<Vec<u8>>,
+    pub toggle_type: String,
+    pub toggle_state: i32,
+    pub children_display: String,
+    pub children: Vec<Self>,
+}
+
+impl Default for TrayMenuItem {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            label: String::new(),
+            enabled: true,
+            visible: true,
+            item_type: String::new(),
+            icon_name: String::new(),
+            icon_data: None,
+            toggle_type: String::new(),
+            toggle_state: -1,
+            children_display: String::new(),
+            children: Vec::new(),
+        }
+    }
+}
+
+/// Snapshot of a remote `com.canonical.dbusmenu` layout tree for one tray item.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrayMenuSnapshot {
+    pub item_id: u32,
+    pub revision: u32,
+    pub root: TrayMenuItem,
+}
+
+/// User interaction invoked on a proxied local `org.kde.StatusNotifierItem`.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TrayActionKind {
+    Activate { x: i32, y: i32 },
+    SecondaryActivate { x: i32, y: i32 },
+    ContextMenu { x: i32, y: i32 },
+    Scroll { delta: i32, orientation: String },
+}
+
+/// User event invoked on a proxied local `com.canonical.dbusmenu` item.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrayMenuEvent {
+    pub item_id: u32,
+    pub menu_item_id: i32,
+    pub event_id: String,
+    pub timestamp: u32,
+}
+
 /// One framed CBOR message on a `shellfwd` Unix stream connection.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Frame {
@@ -326,6 +601,21 @@ pub enum Frame {
     NotificationClosed { remote_id: u32, reason: u32 },
     /// Local daemon's `GetCapabilities` list forwarded to `shellfwdd`.
     CapabilitiesUpdate { capabilities: Vec<String> },
+    /// New or updated remote `org.kde.StatusNotifierItem` state.
+    TrayItemUpsert(TrayItemSnapshot),
+    /// Remote `org.kde.StatusNotifierItem` vanished or was evicted.
+    TrayItemRemoved { item_id: u32 },
+    /// New or updated `com.canonical.dbusmenu` layout for a tray item.
+    TrayMenuUpdate(TrayMenuSnapshot),
+    /// Local desktop panel called `AboutToShow` on a proxied menu.
+    TrayMenuRefreshRequest { item_id: u32, parent_id: i32 },
+    /// Local user activated, context-clicked, or scrolled a proxied tray icon.
+    TrayItemAction {
+        item_id: u32,
+        action: TrayActionKind,
+    },
+    /// Local user triggered a `com.canonical.dbusmenu.Event` on a menu item.
+    TrayMenuEvent(TrayMenuEvent),
     /// Liveness ping.
     Ping,
     /// Liveness pong.
@@ -398,6 +688,117 @@ fn validate_hints(hints: &NotificationHints) -> Result<(), &'static str> {
     }
     if let Some(image_data) = &hints.image_data {
         image_data.validate()?;
+    }
+    Ok(())
+}
+
+fn validate_tray_pixmap_set(
+    pixmaps: &[TrayPixmap],
+    total_bytes: &mut usize,
+) -> Result<(), &'static str> {
+    if pixmaps.len() > MAX_TRAY_PIXMAPS_PER_SET {
+        return Err("Tray icon pixmap set exceeds 4-entry limit");
+    }
+    for pm in pixmaps {
+        pm.validate()?;
+        *total_bytes = total_bytes
+            .checked_add(pm.argb32.len())
+            .ok_or("Tray snapshot pixmap byte total overflowed")?;
+        if *total_bytes > MAX_TRAY_SNAPSHOT_PIXMAP_BYTES {
+            return Err("TrayItemSnapshot cumulative pixmap bytes exceed 1.5 MiB limit");
+        }
+    }
+    Ok(())
+}
+
+fn validate_tray_item_snapshot(item: &TrayItemSnapshot) -> Result<(), &'static str> {
+    if item.item_id == 0 {
+        return Err("TrayItemSnapshot item_id must be non-zero");
+    }
+    if item.id.len() > MAX_TRAY_ID_LEN {
+        return Err("TrayItemSnapshot id exceeds length limit");
+    }
+    if item.category.len() > MAX_TRAY_CATEGORY_LEN {
+        return Err("TrayItemSnapshot category exceeds length limit");
+    }
+    if item.title.len() > MAX_TRAY_TITLE_LEN {
+        return Err("TrayItemSnapshot title exceeds length limit");
+    }
+    if item.status.len() > MAX_TRAY_STATUS_LEN {
+        return Err("TrayItemSnapshot status exceeds length limit");
+    }
+    if !item.icon_name.is_empty() && !is_safe_icon_name(&item.icon_name) {
+        return Err("TrayItemSnapshot icon_name must be empty or a safe icon theme name");
+    }
+    if !item.attention_icon_name.is_empty() && !is_safe_icon_name(&item.attention_icon_name) {
+        return Err("TrayItemSnapshot attention_icon_name must be empty or a safe icon theme name");
+    }
+    if !item.overlay_icon_name.is_empty() && !is_safe_icon_name(&item.overlay_icon_name) {
+        return Err("TrayItemSnapshot overlay_icon_name must be empty or a safe icon theme name");
+    }
+    let mut total_pixmap_bytes = 0usize;
+    validate_tray_pixmap_set(&item.icon_pixmap, &mut total_pixmap_bytes)?;
+    validate_tray_pixmap_set(&item.attention_icon_pixmap, &mut total_pixmap_bytes)?;
+    validate_tray_pixmap_set(&item.overlay_icon_pixmap, &mut total_pixmap_bytes)?;
+    if let Some(tt) = &item.tool_tip {
+        if !tt.icon_name.is_empty() && !is_safe_icon_name(&tt.icon_name) {
+            return Err("TrayToolTip icon_name must be empty or a safe icon theme name");
+        }
+        validate_tray_pixmap_set(&tt.icon_pixmap, &mut total_pixmap_bytes)?;
+        if tt.title.len() > MAX_TRAY_TOOLTIP_TITLE_LEN {
+            return Err("TrayToolTip title exceeds length limit");
+        }
+        if tt.description.len() > MAX_TRAY_TOOLTIP_DESC_LEN {
+            return Err("TrayToolTip description exceeds length limit");
+        }
+    }
+    Ok(())
+}
+
+fn validate_tray_menu_tree(root: &TrayMenuItem) -> Result<(), &'static str> {
+    let mut total_nodes = 0usize;
+    let mut total_icon_bytes = 0usize;
+    let mut stack = vec![(root, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_MENU_DEPTH {
+            return Err("TrayMenuItem tree exceeds maximum depth 8");
+        }
+        total_nodes += 1;
+        if total_nodes > MAX_MENU_ITEMS {
+            return Err("TrayMenuItem tree exceeds maximum 256 nodes");
+        }
+        if node.label.len() > MAX_MENU_LABEL_LEN {
+            return Err("TrayMenuItem label exceeds length limit");
+        }
+        if node.item_type.len() > MAX_MENU_TYPE_LEN {
+            return Err("TrayMenuItem item_type exceeds length limit");
+        }
+        if !node.icon_name.is_empty() && !is_safe_icon_name(&node.icon_name) {
+            return Err("TrayMenuItem icon_name must be empty or a safe icon theme name");
+        }
+        if let Some(icon_data) = &node.icon_data {
+            if icon_data.len() > MAX_MENU_ICON_BYTES {
+                return Err("TrayMenuItem icon_data exceeds 64 KiB limit");
+            }
+            total_icon_bytes = total_icon_bytes
+                .checked_add(icon_data.len())
+                .ok_or("TrayMenuSnapshot icon_data total overflowed")?;
+            if total_icon_bytes > MAX_MENU_TOTAL_ICON_BYTES {
+                return Err("TrayMenuSnapshot cumulative icon_data exceeds 1 MiB limit");
+            }
+        }
+        if node.toggle_type.len() > MAX_MENU_TYPE_LEN {
+            return Err("TrayMenuItem toggle_type exceeds length limit");
+        }
+        if !(-1..=1).contains(&node.toggle_state) {
+            return Err("TrayMenuItem toggle_state must be -1, 0, or 1");
+        }
+        if node.children_display.len() > MAX_MENU_TYPE_LEN {
+            return Err("TrayMenuItem children_display exceeds length limit");
+        }
+        for child in node.children.iter().rev() {
+            stack.push((child, depth + 1));
+        }
     }
     Ok(())
 }
@@ -477,6 +878,56 @@ pub fn validate_frame(frame: &Frame) -> Result<(), &'static str> {
                     || cap.chars().any(char::is_control)
             }) {
                 return Err("CapabilitiesUpdate contains empty, oversized, or control capability");
+            }
+            Ok(())
+        },
+        Frame::TrayItemUpsert(snapshot) => validate_tray_item_snapshot(snapshot),
+        Frame::TrayItemRemoved { item_id } => {
+            if *item_id == 0 {
+                return Err("TrayItemRemoved item_id must be non-zero");
+            }
+            Ok(())
+        },
+        Frame::TrayMenuUpdate(menu) => {
+            if menu.item_id == 0 {
+                return Err("TrayMenuSnapshot item_id must be non-zero");
+            }
+            validate_tray_menu_tree(&menu.root)
+        },
+        Frame::TrayMenuRefreshRequest {
+            item_id,
+            parent_id: _,
+        } => {
+            if *item_id == 0 {
+                return Err("TrayMenuRefreshRequest item_id must be non-zero");
+            }
+            Ok(())
+        },
+        Frame::TrayItemAction { item_id, action } => {
+            if *item_id == 0 {
+                return Err("TrayItemAction item_id must be non-zero");
+            }
+            if let TrayActionKind::Scroll {
+                delta: _,
+                orientation,
+            } = action
+                && (orientation.is_empty()
+                    || orientation.len() > MAX_SCROLL_ORIENTATION_LEN
+                    || orientation.chars().any(char::is_control))
+            {
+                return Err("TrayActionKind::Scroll orientation is empty, oversized, or control");
+            }
+            Ok(())
+        },
+        Frame::TrayMenuEvent(event) => {
+            if event.item_id == 0 {
+                return Err("TrayMenuEvent item_id must be non-zero");
+            }
+            if event.event_id.is_empty()
+                || event.event_id.len() > MAX_MENU_EVENT_ID_LEN
+                || event.event_id.chars().any(char::is_control)
+            {
+                return Err("TrayMenuEvent event_id is empty, oversized, or control");
             }
             Ok(())
         },

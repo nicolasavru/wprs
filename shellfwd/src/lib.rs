@@ -15,19 +15,22 @@
 //! Standalone desktop shell forwarding bridge over Unix stream sockets.
 //!
 //! `shellfwdd` runs on a remote Linux host (standalone or under user systemd
-//! socket activation), claims `org.freedesktop.Notifications` on the remote
-//! session D-Bus, allocates non-zero notification IDs immediately without
-//! stalling remote applications on WAN RTT (or closes detached notifications
-//! immediately with reason `4`), and relays notifications and bidirectional
-//! `ActionInvoked` / `NotificationClosed` signals to a single active `shellfwd`
-//! client with clean client displacement and 0% idle CPU while detached.
+//! socket activation), claims `org.freedesktop.Notifications` (and optionally
+//! `org.kde.StatusNotifierWatcher`) on the remote session D-Bus, allocates
+//! non-zero notification IDs immediately without stalling remote applications
+//! on WAN RTT (or closes detached notifications immediately with reason `4`),
+//! caches live remote `org.kde.StatusNotifierItem` / `com.canonical.dbusmenu`
+//! state for instant reconnect replay, and relays notifications and tray
+//! interactions to a single active `shellfwd` client with clean client
+//! displacement and 0% idle CPU while detached.
 //!
 //! `shellfwd` runs on the local workstation, connects over a forwarded Unix
 //! socket (for example via SSH `-L`) with bounded exponential reconnect
 //! backoff, queries the local `org.freedesktop.Notifications` daemon's
 //! capabilities, translates remote notification IDs to local IDs, optionally
-//! prepends a configured host prefix, and relays `ActionInvoked` and
-//! `NotificationClosed` signals back to `shellfwdd`.
+//! prepends a configured host prefix, optionally proxies remote tray items and
+//! DBusMenus locally (`--tray`), and relays interactions and signals back to
+//! `shellfwdd`.
 
 pub mod client;
 pub mod dbus;
@@ -35,3 +38,5 @@ pub mod notifications;
 pub mod protocol;
 pub mod server;
 pub mod systemd;
+pub mod tray;
+pub mod tray_dbus;
