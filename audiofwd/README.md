@@ -97,6 +97,34 @@ ssh -N -L "${XDG_RUNTIME_DIR:-/tmp}/audiofwd.sock:/run/user/${REMOTE_UID}/audiof
 audiofwd --socket "${XDG_RUNTIME_DIR:-/tmp}/audiofwd.sock"
 ```
 
+## Launcher Integration (`wprs`)
+
+Audio forwarding is enabled by default in the `wprs` launcher for SSH-tunneled
+sessions (skipped automatically for local and direct non-SSH destinations):
+
+```sh
+wprs user@remote-host attach
+```
+
+Disable it per invocation with `--audio-forwarding=false`, or customize with
+`--audiofwd-path`, `--audiofwd-remote-socket` (default
+`<remote_socket_dir>/audiofwd.sock`), `--audiofwd-args`, or a launcher JSON
+config file at `$XDG_CONFIG_HOME/wprs/wprs.json` (default
+`~/.config/wprs/wprs.json`, or explicit `--config-file <PATH>`):
+
+```json
+{
+  "audio_forwarding": true,
+  "audiofwd_path": "/usr/local/bin/audiofwd",
+  "audiofwd_remote_socket": "/run/user/1000/audiofwd.sock",
+  "audiofwd_args": ["--bitrate-kbps=192", "--min-jitter-ms=40"]
+}
+```
+
+`wprs` forwards the remote `audiofwdd` socket via SSH `-L`, supervises local
+`audiofwd` alongside `wprsc` (via `systemd-run --user` or detached fallback),
+and tears both down on `wprs detach` / `wprs detach --all`.
+
 ## Tuning Options
 
 ### `audiofwdd` (remote)
