@@ -143,10 +143,10 @@ fn sample_tray_menu_snapshot(item_id: u32) -> TrayMenuSnapshot {
 fn all_frame_variants_roundtrip() {
     let frames = [
         Frame::ClientHello {
-            capabilities: CAP_NOTIFICATIONS | CAP_TRAY,
+            capabilities: CAP_NOTIFICATIONS | CAP_TRAY | CAP_THEME,
         },
         Frame::ServerHello {
-            capabilities: CAP_NOTIFICATIONS | CAP_TRAY,
+            capabilities: CAP_NOTIFICATIONS | CAP_TRAY | CAP_THEME,
         },
         Frame::Notify(sample_notify_request()),
         Frame::CloseNotification { remote_id: 42 },
@@ -196,6 +196,10 @@ fn all_frame_variants_roundtrip() {
             menu_item_id: 3,
             event_id: "clicked".to_string(),
             timestamp: 99,
+        }),
+        Frame::ThemeUpdate(AppearanceSettings {
+            color_scheme: 1,
+            contrast: 1,
         }),
         Frame::Ping,
         Frame::Pong,
@@ -645,4 +649,49 @@ fn write_queue_enforces_cap_and_partial_flushes() {
     q.flush_to(&mut writer).unwrap();
     assert_eq!(writer.out, b"helloworld");
     assert!(q.is_empty());
+}
+
+#[test]
+fn theme_update_validation_enforces_color_scheme_and_contrast_bounds() {
+    assert_eq!(
+        AppearanceSettings::default(),
+        AppearanceSettings {
+            color_scheme: 0,
+            contrast: 0,
+        },
+    );
+
+    for color_scheme in 0..=2 {
+        for contrast in 0..=1 {
+            let frame = Frame::ThemeUpdate(AppearanceSettings {
+                color_scheme,
+                contrast,
+            });
+            validate_frame(&frame).unwrap();
+            let encoded = encode_frame_vec(&frame).unwrap();
+            assert_eq!(read_frame(&mut Cursor::new(&encoded)).unwrap(), frame);
+        }
+    }
+
+    assert!(
+        validate_frame(&Frame::ThemeUpdate(AppearanceSettings {
+            color_scheme: 3,
+            contrast: 0,
+        }))
+        .is_err()
+    );
+    assert!(
+        validate_frame(&Frame::ThemeUpdate(AppearanceSettings {
+            color_scheme: 0,
+            contrast: 2,
+        }))
+        .is_err()
+    );
+    assert!(
+        encode_frame_vec(&Frame::ThemeUpdate(AppearanceSettings {
+            color_scheme: u32::MAX,
+            contrast: 0,
+        }))
+        .is_err()
+    );
 }

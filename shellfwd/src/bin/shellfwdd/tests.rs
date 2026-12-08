@@ -20,11 +20,12 @@ fn parses_default_args() {
     assert!(args.socket.is_none());
     assert!(args.dbus_address.is_none());
     assert!(args.tray);
+    assert!(args.theme);
     assert_eq!(args.log_level, "info");
 }
 
 #[test]
-fn parses_explicit_socket_dbus_tray_and_log_level() {
+fn parses_explicit_socket_dbus_tray_theme_and_log_level() {
     let args = Args::try_parse_from([
         "shellfwdd",
         "--socket",
@@ -32,6 +33,7 @@ fn parses_explicit_socket_dbus_tray_and_log_level() {
         "--dbus-address",
         "unix:path=/tmp/test-bus.sock",
         "--tray=false",
+        "--theme=false",
         "--log-level",
         "debug",
     ])
@@ -45,8 +47,10 @@ fn parses_explicit_socket_dbus_tray_and_log_level() {
         Some("unix:path=/tmp/test-bus.sock"),
     );
     assert!(!args.tray);
+    assert!(!args.theme);
     assert_eq!(args.log_level, "debug");
 
-    let bare_tray = Args::try_parse_from(["shellfwdd", "--tray"]).unwrap();
-    assert!(bare_tray.tray);
+    let bare_flags = Args::try_parse_from(["shellfwdd", "--tray", "--theme"]).unwrap();
+    assert!(bare_flags.tray);
+    assert!(bare_flags.theme);
 }

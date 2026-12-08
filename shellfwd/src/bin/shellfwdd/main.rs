@@ -14,9 +14,10 @@
 
 //! Remote desktop shell forwarding daemon (`shellfwdd`) claiming
 //! `org.freedesktop.Notifications` (and optionally
-//! `org.kde.StatusNotifierWatcher`) on the remote session D-Bus and relaying
-//! notifications and system-tray state over a Unix stream socket with 0% idle
-//! CPU while detached.
+//! `org.kde.StatusNotifierWatcher` and `org.freedesktop.portal.Desktop` /
+//! `org.freedesktop.portal.Settings`) on the remote session D-Bus and relaying
+//! notifications, system-tray state, and desktop theme settings over a Unix
+//! stream socket with 0% idle CPU while detached.
 
 use std::os::fd::AsFd;
 use std::path::PathBuf;
@@ -30,6 +31,7 @@ use nix::sys::signal::Signal;
 use nix::sys::signalfd::SfdFlags;
 use nix::sys::signalfd::SignalFd;
 use shellfwd::dbus::ZbusRemoteNotifications;
+use shellfwd::protocol::CAP_THEME;
 use shellfwd::protocol::CAP_TRAY;
 use shellfwd::server::ServerConfig;
 use shellfwd::server::run_server;
@@ -37,6 +39,7 @@ use shellfwd::systemd::adopt_systemd_socket;
 use shellfwd::systemd::bind_unix_socket;
 use shellfwd::systemd::default_socket_path;
 use shellfwd::systemd::notify_ready;
+use shellfwd::theme_dbus::ZbusRemoteTheme;
 use shellfwd::tray_dbus::ZbusRemoteTray;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -50,7 +53,7 @@ const SOCKET_MODE: u32 = 0o600;
 #[command(
     name = "shellfwdd",
     version,
-    about = "Remote desktop shell forwarding daemon (notifications and StatusNotifierItem tray) over Unix stream sockets"
+    about = "Remote desktop shell forwarding daemon (notifications, StatusNotifierItem tray, and desktop theme) over Unix stream sockets"
 )]
 struct Args {
     /// Unix socket path to bind when not running under systemd socket
@@ -74,6 +77,19 @@ struct Args {
         action = ArgAction::Set,
     )]
     tray: bool,
+
+    /// Claim `org.freedesktop.portal.Desktop` and serve
+    /// `org.freedesktop.portal.Settings` for synced desktop appearance
+    /// (`true` by default; degrades cleanly if `xdg-desktop-portal` already
+    /// owns the bus name).
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set,
+    )]
+    theme: bool,
 
     /// Log level filter (error, warn, info, debug, trace).
     #[arg(long, default_value = "info")]
@@ -143,12 +159,29 @@ fn main() -> Result<()> {
         None
     };
 
+    let mut theme = if args.theme {
+        ZbusRemoteTheme::try_connect(args.dbus_address.as_deref())
+    } else {
+        info!("Desktop theme sync disabled (--theme=false).");
+        None
+    };
+
     let mut config = ServerConfig::default();
     if tray.is_some() {
         config.supported_capabilities |= CAP_TRAY;
     }
+    if theme.is_some() {
+        config.supported_capabilities |= CAP_THEME;
+    }
 
     notify_ready();
 
-    run_server(listener, config, &mut bus, &mut tray, signal_fd.as_fd())
+    run_server(
+        listener,
+        config,
+        &mut bus,
+        &mut tray,
+        &mut theme,
+        signal_fd.as_fd(),
+    )
 }

@@ -42,6 +42,7 @@ use crate::dbus::RemoteBusEvent;
 use crate::dbus::RemoteNotificationBus;
 use crate::notifications::CLOSE_REASON_UNDEFINED;
 use crate::protocol::CAP_NOTIFICATIONS;
+use crate::protocol::CAP_THEME;
 use crate::protocol::CAP_TRAY;
 use crate::protocol::Frame;
 use crate::protocol::FrameDecoder;
@@ -49,6 +50,7 @@ use crate::protocol::MAGIC_HEADER;
 use crate::protocol::ProtocolError;
 use crate::protocol::WriteQueue;
 use crate::protocol::encode_frame_vec;
+use crate::theme_dbus::RemoteThemeBus;
 use crate::tray_dbus::RemoteTrayBus;
 use crate::tray_dbus::RemoteTrayEvent;
 
@@ -225,12 +227,13 @@ fn send_handshake_error(stream: &mut UnixStream, detail: &str) {
     }
 }
 
-fn dispatch_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus>(
+fn dispatch_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
     frame: Frame,
     negotiated_capabilities: u32,
     write_queue: &mut WriteQueue,
     bus: &mut B,
     tray: &mut T,
+    theme: &mut H,
 ) -> bool {
     match frame {
         Frame::CapabilitiesUpdate { capabilities } => {
@@ -305,6 +308,20 @@ fn dispatch_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus>(
             }
             true
         },
+        Frame::ThemeUpdate(settings) => {
+            if negotiated_capabilities & CAP_THEME == 0 {
+                warn!("Ignoring ThemeUpdate because CAP_THEME was not negotiated.");
+                return true;
+            }
+            if let Err(err) = theme.apply_theme(settings) {
+                warn!(
+                    color_scheme = settings.color_scheme,
+                    contrast = settings.contrast,
+                    "Failed applying remote theme update: {err:#}",
+                );
+            }
+            true
+        },
         Frame::Ping => match write_queue.enqueue_frame(&Frame::Pong) {
             Ok(true) => true,
             Ok(false) => {
@@ -362,11 +379,12 @@ struct ActiveClient {
 }
 
 impl ActiveClient {
-    fn handle_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus>(
+    fn handle_client_frame<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
         &mut self,
         frame: Frame,
         bus: &mut B,
         tray: &mut T,
+        theme: &mut H,
     ) -> bool {
         dispatch_client_frame(
             frame,
@@ -374,6 +392,7 @@ impl ActiveClient {
             &mut self.write_queue,
             bus,
             tray,
+            theme,
         )
     }
 
@@ -469,11 +488,12 @@ enum AttachOutcome {
     Shutdown,
 }
 
-fn attach_client<B: RemoteNotificationBus, T: RemoteTrayBus>(
+fn attach_client<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
     mut stream: UnixStream,
     config: &ServerConfig,
     bus: &mut B,
     tray: &mut T,
+    theme: &mut H,
     shutdown_fd: BorrowedFd<'_>,
 ) -> AttachOutcome {
     if let Err(err) = stream.set_nonblocking(true) {
@@ -537,11 +557,11 @@ fn attach_client<B: RemoteNotificationBus, T: RemoteTrayBus>(
     }
 
     // Handle any frames pipelined right after ClientHello (for example
-    // CapabilitiesUpdate or Ping).
+    // CapabilitiesUpdate, ThemeUpdate, or Ping).
     loop {
         match client.decoder.next_frame() {
             Ok(Some(frame)) => {
-                if !client.handle_client_frame(frame, bus, tray) {
+                if !client.handle_client_frame(frame, bus, tray, theme) {
                     bus.set_client_connected(false);
                     let _ = tray.set_tray_client_connected(false);
                     return AttachOutcome::Rejected;
@@ -623,11 +643,12 @@ fn handle_detached_bus_events<B: RemoteNotificationBus>(bus: &mut B) {
 /// While detached (and while idle with an attached client), `poll(2)` sleeps
 /// indefinitely with 0% idle CPU. Connecting a second client cleanly displaces
 /// the previous client without interrupting the D-Bus services.
-pub fn run_server<B: RemoteNotificationBus, T: RemoteTrayBus>(
+pub fn run_server<B: RemoteNotificationBus, T: RemoteTrayBus, H: RemoteThemeBus>(
     listener: UnixListener,
     config: ServerConfig,
     bus: &mut B,
     tray: &mut T,
+    theme: &mut H,
     shutdown_fd: BorrowedFd<'_>,
 ) -> Result<()> {
     listener
@@ -673,7 +694,7 @@ pub fn run_server<B: RemoteNotificationBus, T: RemoteTrayBus>(
             if listener_revents.contains(PollFlags::POLLIN)
                 && let Some(stream) = accept_latest_client(&listener)
             {
-                match attach_client(stream, &config, bus, tray, shutdown_fd) {
+                match attach_client(stream, &config, bus, tray, theme, shutdown_fd) {
                     AttachOutcome::Attached(new_client) => active = Some(new_client),
                     AttachOutcome::Rejected => {},
                     AttachOutcome::Shutdown => {
@@ -723,7 +744,7 @@ pub fn run_server<B: RemoteNotificationBus, T: RemoteTrayBus>(
             let _ = tray.set_tray_client_connected(false);
             handle_detached_bus_events(bus);
             let _ = tray.drain_events();
-            match attach_client(new_stream, &config, bus, tray, shutdown_fd) {
+            match attach_client(new_stream, &config, bus, tray, theme, shutdown_fd) {
                 AttachOutcome::Attached(new_client) => active = Some(new_client),
                 AttachOutcome::Rejected => {},
                 AttachOutcome::Shutdown => {
@@ -751,7 +772,7 @@ pub fn run_server<B: RemoteNotificationBus, T: RemoteTrayBus>(
                             match client.decoder.next_frame() {
                                 Ok(Some(frame)) => {
                                     let prev_bytes = client.write_queue.queued_bytes();
-                                    if !client.handle_client_frame(frame, bus, tray) {
+                                    if !client.handle_client_frame(frame, bus, tray, theme) {
                                         disconnect = true;
                                         break;
                                     }

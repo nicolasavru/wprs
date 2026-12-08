@@ -22,6 +22,7 @@ use std::io::BufRead;
 use std::io::BufReader;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
@@ -50,11 +51,31 @@ use shellfwd::dbus::hints_from_dbus;
 use shellfwd::notifications::CLOSE_REASON_CLOSED;
 use shellfwd::notifications::CLOSE_REASON_DISMISSED;
 use shellfwd::notifications::CLOSE_REASON_UNDEFINED;
+use shellfwd::protocol::CAP_NOTIFICATIONS;
+use shellfwd::protocol::CAP_THEME;
 use shellfwd::protocol::CAP_TRAY;
+use shellfwd::protocol::Frame;
 use shellfwd::protocol::NotificationHints;
 use shellfwd::protocol::TrayMenuItem;
+use shellfwd::protocol::read_frame;
+use shellfwd::protocol::read_header;
+use shellfwd::protocol::write_frame;
+use shellfwd::protocol::write_header;
 use shellfwd::server::ServerConfig;
 use shellfwd::server::run_server;
+use shellfwd::theme::APPEARANCE_NAMESPACE;
+use shellfwd::theme::COLOR_SCHEME_KEY;
+use shellfwd::theme::CONTRAST_KEY;
+use shellfwd::theme::PORTAL_BUS_NAME;
+use shellfwd::theme::PORTAL_OBJECT_PATH;
+use shellfwd::theme::SETTINGS_INTERFACE;
+use shellfwd::theme::SETTINGS_VERSION;
+use shellfwd::theme_dbus::PORTAL_ERROR_NOT_FOUND;
+use shellfwd::theme_dbus::SettingsError;
+use shellfwd::theme_dbus::ZbusLocalTheme;
+use shellfwd::theme_dbus::ZbusRemoteTheme;
+use shellfwd::theme_dbus::double_boxed_u32;
+use shellfwd::theme_dbus::parse_portal_u32;
 use shellfwd::tray_dbus::DbusIconPixmap;
 use shellfwd::tray_dbus::DbusMenuLayoutNode;
 use shellfwd::tray_dbus::DbusToolTip;
@@ -401,10 +422,15 @@ struct RunningServer {
 
 impl RunningServer {
     fn start(sock_path: &Path, remote_bus_addr: &str) -> Self {
-        Self::start_with_tray(sock_path, remote_bus_addr, true)
+        Self::start_with_options(sock_path, remote_bus_addr, true, true)
     }
 
-    fn start_with_tray(sock_path: &Path, remote_bus_addr: &str, enable_tray: bool) -> Self {
+    fn start_with_options(
+        sock_path: &Path,
+        remote_bus_addr: &str,
+        enable_tray: bool,
+        enable_theme: bool,
+    ) -> Self {
         let listener = UnixListener::bind(sock_path).expect("bind shellfwdd test socket");
         let mut bus = ZbusRemoteNotifications::connect(Some(remote_bus_addr))
             .expect("connect ZbusRemoteNotifications");
@@ -413,9 +439,17 @@ impl RunningServer {
         } else {
             None
         };
+        let mut theme = if enable_theme {
+            ZbusRemoteTheme::try_connect(Some(remote_bus_addr))
+        } else {
+            None
+        };
         let mut config = ServerConfig::default();
         if tray.is_some() {
             config.supported_capabilities |= CAP_TRAY;
+        }
+        if theme.is_some() {
+            config.supported_capabilities |= CAP_THEME;
         }
         let shutdown = Arc::new(
             EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
@@ -428,6 +462,7 @@ impl RunningServer {
                 config,
                 &mut bus,
                 &mut tray,
+                &mut theme,
                 server_shutdown.as_fd(),
             )
             .expect("shellfwdd run_server exited with error");
@@ -466,6 +501,11 @@ impl RunningClient {
         } else {
             None
         };
+        let mut theme = if config.theme {
+            Some(ZbusLocalTheme::connect(Some(local_bus_addr)).expect("connect ZbusLocalTheme"))
+        } else {
+            None
+        };
         let shutdown = Arc::new(
             EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
                 .unwrap(),
@@ -473,8 +513,15 @@ impl RunningClient {
         let client_shutdown = Arc::clone(&shutdown);
         let sock = sock_path.to_path_buf();
         let handle = thread::spawn(move || {
-            run_client(&sock, config, &mut bus, &mut tray, client_shutdown.as_fd())
-                .expect("shellfwd run_client exited with error");
+            run_client(
+                &sock,
+                config,
+                &mut bus,
+                &mut tray,
+                &mut theme,
+                client_shutdown.as_fd(),
+            )
+            .expect("shellfwd run_client exited with error");
         });
         Self {
             shutdown,
@@ -2005,5 +2052,821 @@ mod tests {
                 "timed out waiting for notification after watcher conflict",
             );
         }
+    }
+
+    struct MockPortalState {
+        color_scheme: u32,
+        contrast: u32,
+    }
+
+    struct MockPortalV2Iface {
+        state: Arc<Mutex<MockPortalState>>,
+    }
+
+    #[interface(name = "org.freedesktop.portal.Settings")]
+    impl MockPortalV2Iface {
+        #[zbus(property, name = "version")]
+        fn version(&self) -> u32 {
+            SETTINGS_VERSION
+        }
+
+        fn read_one(&self, namespace: &str, key: &str) -> Result<OwnedValue, SettingsError> {
+            let guard = self.state.lock().unwrap();
+            if namespace == APPEARANCE_NAMESPACE {
+                match key {
+                    COLOR_SCHEME_KEY => return Ok(OwnedValue::from(guard.color_scheme)),
+                    CONTRAST_KEY => return Ok(OwnedValue::from(guard.contrast)),
+                    _ => {},
+                }
+            }
+            Err(SettingsError::NotFound(format!(
+                "Mock portal missing {namespace}/{key}.",
+            )))
+        }
+
+        fn read(&self, namespace: &str, key: &str) -> Result<OwnedValue, SettingsError> {
+            let guard = self.state.lock().unwrap();
+            if namespace == APPEARANCE_NAMESPACE {
+                match key {
+                    COLOR_SCHEME_KEY => return Ok(double_boxed_u32(guard.color_scheme)),
+                    CONTRAST_KEY => return Ok(double_boxed_u32(guard.contrast)),
+                    _ => {},
+                }
+            }
+            Err(SettingsError::NotFound(format!(
+                "Mock portal missing {namespace}/{key}.",
+            )))
+        }
+
+        #[zbus(signal)]
+        async fn setting_changed(
+            emitter: &SignalEmitter<'_>,
+            namespace: &str,
+            key: &str,
+            value: Value<'_>,
+        ) -> zbus::Result<()>;
+    }
+
+    struct MockLocalPortal {
+        conn: Option<Connection>,
+        state: Arc<Mutex<MockPortalState>>,
+    }
+
+    impl MockLocalPortal {
+        fn start(bus_addr: &str, color_scheme: u32, contrast: u32) -> Self {
+            let state = Arc::new(Mutex::new(MockPortalState {
+                color_scheme,
+                contrast,
+            }));
+            let conn = Builder::address(bus_addr)
+                .expect("valid bus addr")
+                .serve_at(
+                    PORTAL_OBJECT_PATH,
+                    MockPortalV2Iface {
+                        state: Arc::clone(&state),
+                    },
+                )
+                .expect("serve mock portal")
+                .name(PORTAL_BUS_NAME)
+                .expect("claim org.freedesktop.portal.Desktop")
+                .build()
+                .expect("connect mock portal");
+            Self {
+                conn: Some(conn),
+                state,
+            }
+        }
+
+        fn emit_setting_changed(&self, namespace: &str, key: &str, value: Value<'_>) {
+            let conn = self.conn.as_ref().unwrap();
+            let emitter = SignalEmitter::new(conn.inner(), PORTAL_OBJECT_PATH).unwrap();
+            zbus::block_on(MockPortalV2Iface::setting_changed(
+                &emitter, namespace, key, value,
+            ))
+            .unwrap();
+        }
+
+        fn stop(&mut self) {
+            if let Some(conn) = self.conn.take() {
+                let _ = conn.close();
+            }
+        }
+    }
+
+    impl Drop for MockLocalPortal {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    struct MockPortalV1Iface {
+        state: Arc<Mutex<MockPortalState>>,
+    }
+
+    #[interface(name = "org.freedesktop.portal.Settings")]
+    impl MockPortalV1Iface {
+        #[zbus(property, name = "version")]
+        fn version(&self) -> u32 {
+            1
+        }
+
+        fn read(&self, namespace: &str, key: &str) -> Result<OwnedValue, SettingsError> {
+            let guard = self.state.lock().unwrap();
+            if namespace == APPEARANCE_NAMESPACE {
+                match key {
+                    COLOR_SCHEME_KEY => return Ok(double_boxed_u32(guard.color_scheme)),
+                    CONTRAST_KEY => return Ok(double_boxed_u32(guard.contrast)),
+                    _ => {},
+                }
+            }
+            Err(SettingsError::NotFound(format!(
+                "Mock v1 portal missing {namespace}/{key}.",
+            )))
+        }
+    }
+
+    struct MockLocalPortalV1 {
+        conn: Option<Connection>,
+    }
+
+    impl MockLocalPortalV1 {
+        fn start(bus_addr: &str, color_scheme: u32, contrast: u32) -> Self {
+            let state = Arc::new(Mutex::new(MockPortalState {
+                color_scheme,
+                contrast,
+            }));
+            let conn = Builder::address(bus_addr)
+                .expect("valid bus addr")
+                .serve_at(PORTAL_OBJECT_PATH, MockPortalV1Iface { state })
+                .expect("serve mock v1 portal")
+                .name(PORTAL_BUS_NAME)
+                .expect("claim org.freedesktop.portal.Desktop")
+                .build()
+                .expect("connect mock v1 portal");
+            Self { conn: Some(conn) }
+        }
+    }
+
+    impl Drop for MockLocalPortalV1 {
+        fn drop(&mut self) {
+            if let Some(conn) = self.conn.take() {
+                let _ = conn.close();
+            }
+        }
+    }
+
+    struct RemoteThemeSignalCollector {
+        conn: Option<Connection>,
+        received: Arc<Mutex<VecDeque<(String, String, u32)>>>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl RemoteThemeSignalCollector {
+        fn start(remote_bus_addr: &str) -> Self {
+            let conn = Builder::address(remote_bus_addr)
+                .expect("valid remote bus addr")
+                .build()
+                .expect("connect remote theme signal collector");
+            let rule = MatchRule::builder()
+                .msg_type(MessageType::Signal)
+                .interface(SETTINGS_INTERFACE)
+                .unwrap()
+                .member("SettingChanged")
+                .unwrap()
+                .path(PORTAL_OBJECT_PATH)
+                .unwrap()
+                .build();
+            let iter = MessageIterator::for_match_rule(rule, &conn, Some(64)).unwrap();
+            let received = Arc::new(Mutex::new(VecDeque::new()));
+            let rec_clone = Arc::clone(&received);
+            let thread = thread::spawn(move || {
+                for msg_res in iter {
+                    let Ok(msg) = msg_res else { break };
+                    if let Ok((ns, key, val)) =
+                        msg.body().deserialize::<(String, String, OwnedValue)>()
+                    {
+                        assert_eq!(
+                            val.value_signature().to_string(),
+                            "u",
+                            "SettingChanged must emit a single-boxed u32 variant",
+                        );
+                        if let Some(n) = parse_portal_u32(&val) {
+                            rec_clone.lock().unwrap().push_back((ns, key, n));
+                        }
+                    }
+                }
+            });
+            Self {
+                conn: Some(conn),
+                received,
+                thread: Some(thread),
+            }
+        }
+
+        fn wait_for_signal(&self, timeout: Duration) -> (String, String, u32) {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(sig) = self.received.lock().unwrap().pop_front() {
+                    return sig;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for remote SettingChanged signal",
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for RemoteThemeSignalCollector {
+        fn drop(&mut self) {
+            if let Some(conn) = self.conn.take() {
+                let _ = conn.close();
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn call_remote_read_one(conn: &Connection, namespace: &str, key: &str) -> OwnedValue {
+        conn.call_method(
+            Some(PORTAL_BUS_NAME),
+            PORTAL_OBJECT_PATH,
+            Some(SETTINGS_INTERFACE),
+            "ReadOne",
+            &(namespace, key),
+        )
+        .expect("call ReadOne")
+        .body()
+        .deserialize()
+        .expect("decode ReadOne reply")
+    }
+
+    fn call_remote_read(conn: &Connection, namespace: &str, key: &str) -> OwnedValue {
+        conn.call_method(
+            Some(PORTAL_BUS_NAME),
+            PORTAL_OBJECT_PATH,
+            Some(SETTINGS_INTERFACE),
+            "Read",
+            &(namespace, key),
+        )
+        .expect("call Read")
+        .body()
+        .deserialize()
+        .expect("decode Read reply")
+    }
+
+    fn call_remote_read_all(
+        conn: &Connection,
+        namespaces: &[&str],
+    ) -> HashMap<String, HashMap<String, OwnedValue>> {
+        conn.call_method(
+            Some(PORTAL_BUS_NAME),
+            PORTAL_OBJECT_PATH,
+            Some(SETTINGS_INTERFACE),
+            "ReadAll",
+            &(namespaces,),
+        )
+        .expect("call ReadAll")
+        .body()
+        .deserialize()
+        .expect("decode ReadAll reply")
+    }
+
+    #[test]
+    fn two_bus_theme_sync_queries_live_switch_dedup_disconnect_and_portal_restart() {
+        let tmp = TempDir::new("shellfwd_e2e_theme");
+        let remote_bus = PrivateDbusDaemon::start(tmp.path(), "remote");
+        let local_bus = PrivateDbusDaemon::start(tmp.path(), "local");
+        let sock_path = tmp.path().join("shellfwd.sock");
+
+        let _local_notif = MockLocalDaemon::start(&local_bus.address, vec!["body".to_string()]);
+        let mut local_portal = MockLocalPortal::start(&local_bus.address, 1, 1);
+        let _server = RunningServer::start(&sock_path, &remote_bus.address);
+        let signals = RemoteThemeSignalCollector::start(&remote_bus.address);
+        let mut client = RunningClient::start(
+            &sock_path,
+            &local_bus.address,
+            ClientConfig {
+                reconnect: false,
+                ..ClientConfig::default()
+            },
+        );
+
+        let remote_app = Builder::address(remote_bus.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+
+        // Verify lowercase `version` property == 2 per freedesktop portal spec.
+        let version: u32 = read_dbus_prop(
+            &remote_app,
+            PORTAL_BUS_NAME,
+            PORTAL_OBJECT_PATH,
+            SETTINGS_INTERFACE,
+            "version",
+        );
+        assert_eq!(version, SETTINGS_VERSION);
+
+        // 1. Initial sync propagates PreferDark (1) + High (1) via SettingChanged.
+        let mut initial_signals = vec![
+            signals.wait_for_signal(TEST_TIMEOUT),
+            signals.wait_for_signal(TEST_TIMEOUT),
+        ];
+        initial_signals.sort();
+        assert_eq!(
+            initial_signals,
+            vec![
+                (
+                    APPEARANCE_NAMESPACE.to_string(),
+                    COLOR_SCHEME_KEY.to_string(),
+                    1,
+                ),
+                (
+                    APPEARANCE_NAMESPACE.to_string(),
+                    CONTRAST_KEY.to_string(),
+                    1,
+                ),
+            ],
+        );
+
+        // ReadOne returns single-boxed u32 variants.
+        let cs_one = call_remote_read_one(&remote_app, APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY);
+        assert_eq!(cs_one.value_signature().to_string(), "u");
+        assert_eq!(u32::try_from(&cs_one).unwrap(), 1);
+        let ct_one = call_remote_read_one(&remote_app, APPEARANCE_NAMESPACE, CONTRAST_KEY);
+        assert_eq!(ct_one.value_signature().to_string(), "u");
+        assert_eq!(u32::try_from(&ct_one).unwrap(), 1);
+
+        // Read returns DOUBLE-boxed v(v(u)) variants per Settings v1 quirk!
+        let cs_read = call_remote_read(&remote_app, APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY);
+        assert_eq!(
+            cs_read.value_signature().to_string(),
+            "v",
+            "Read must return a double-boxed variant (outer v wrapping inner v)",
+        );
+        assert!(matches!(
+            &*cs_read,
+            Value::Value(inner) if matches!(inner.as_ref(), Value::U32(1))
+        ));
+        let ct_read = call_remote_read(&remote_app, APPEARANCE_NAMESPACE, CONTRAST_KEY);
+        assert_eq!(ct_read.value_signature().to_string(), "v");
+        assert!(matches!(
+            &*ct_read,
+            Value::Value(inner) if matches!(inner.as_ref(), Value::U32(1))
+        ));
+
+        // ReadAll handles empty, exact, glob, and non-matching namespace filters.
+        for filter in [&[][..], &[APPEARANCE_NAMESPACE], &["org.freedesktop.*"]] {
+            let map = call_remote_read_all(&remote_app, filter);
+            let app = map
+                .get(APPEARANCE_NAMESPACE)
+                .unwrap_or_else(|| panic!("expected appearance for filter {filter:?}"));
+            assert_eq!(
+                u32::try_from(app.get(COLOR_SCHEME_KEY).unwrap()).unwrap(),
+                1
+            );
+            assert_eq!(u32::try_from(app.get(CONTRAST_KEY).unwrap()).unwrap(), 1);
+        }
+        assert!(call_remote_read_all(&remote_app, &["org.other"]).is_empty());
+
+        // Unknown keys / namespaces return org.freedesktop.portal.Error.NotFound.
+        for method in ["ReadOne", "Read"] {
+            let err = remote_app
+                .call_method(
+                    Some(PORTAL_BUS_NAME),
+                    PORTAL_OBJECT_PATH,
+                    Some(SETTINGS_INTERFACE),
+                    method,
+                    &(APPEARANCE_NAMESPACE, "nonexistent-key"),
+                )
+                .unwrap_err();
+            match err {
+                zbus::Error::MethodError(name, _, _) => {
+                    assert_eq!(name.as_str(), PORTAL_ERROR_NOT_FOUND);
+                },
+                other => panic!("expected MethodError({PORTAL_ERROR_NOT_FOUND}), got {other:?}"),
+            }
+        }
+
+        // 2. Live local theme switch (PreferDark/High -> PreferLight/Normal).
+        {
+            let mut g = local_portal.state.lock().unwrap();
+            g.color_scheme = 2;
+            g.contrast = 0;
+        }
+        local_portal.emit_setting_changed(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, Value::U32(2));
+        local_portal.emit_setting_changed(APPEARANCE_NAMESPACE, CONTRAST_KEY, Value::U32(0));
+
+        let mut switch_signals = vec![
+            signals.wait_for_signal(TEST_TIMEOUT),
+            signals.wait_for_signal(TEST_TIMEOUT),
+        ];
+        switch_signals.sort();
+        assert_eq!(
+            switch_signals,
+            vec![
+                (
+                    APPEARANCE_NAMESPACE.to_string(),
+                    COLOR_SCHEME_KEY.to_string(),
+                    2,
+                ),
+                (
+                    APPEARANCE_NAMESPACE.to_string(),
+                    CONTRAST_KEY.to_string(),
+                    0,
+                ),
+            ],
+        );
+        assert_eq!(
+            u32::try_from(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                COLOR_SCHEME_KEY,
+            ))
+            .unwrap(),
+            2,
+        );
+        assert_eq!(
+            u32::try_from(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                CONTRAST_KEY,
+            ))
+            .unwrap(),
+            0,
+        );
+        assert_eq!(
+            parse_portal_u32(&call_remote_read(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                COLOR_SCHEME_KEY,
+            )),
+            Some(2),
+        );
+        let all_after = call_remote_read_all(&remote_app, &[APPEARANCE_NAMESPACE]);
+        assert_eq!(
+            u32::try_from(
+                all_after
+                    .get(APPEARANCE_NAMESPACE)
+                    .unwrap()
+                    .get(COLOR_SCHEME_KEY)
+                    .unwrap(),
+            )
+            .unwrap(),
+            2,
+        );
+
+        // 3. Unchanged repeat does NOT emit a duplicate SettingChanged signal:
+        //    send duplicate color-scheme=2, an unrelated namespace signal, and
+        //    then a distinct contrast=1 fence; the VERY NEXT signal must be contrast=1.
+        local_portal.emit_setting_changed(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, Value::U32(2));
+        local_portal.emit_setting_changed(
+            "org.gnome.desktop.interface",
+            "font-name",
+            Value::from("Cantarell 11"),
+        );
+        local_portal.state.lock().unwrap().contrast = 1;
+        local_portal.emit_setting_changed(APPEARANCE_NAMESPACE, CONTRAST_KEY, Value::U32(1));
+        assert_eq!(
+            signals.wait_for_signal(TEST_TIMEOUT),
+            (
+                APPEARANCE_NAMESPACE.to_string(),
+                CONTRAST_KEY.to_string(),
+                1,
+            ),
+        );
+
+        // 4. Last synced theme (2, 1) is preserved across client disconnect.
+        client.stop();
+        assert_eq!(
+            u32::try_from(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                COLOR_SCHEME_KEY,
+            ))
+            .unwrap(),
+            2,
+        );
+        assert_eq!(
+            u32::try_from(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                CONTRAST_KEY,
+            ))
+            .unwrap(),
+            1,
+        );
+
+        // 5. Reconnect client and restart local portal with new values ->
+        //    NameOwnerChanged triggers automatic re-query & sync.
+        let _reconnected = RunningClient::start(
+            &sock_path,
+            &local_bus.address,
+            ClientConfig {
+                reconnect: false,
+                ..ClientConfig::default()
+            },
+        );
+        // Wait until the reconnected client is active (using a notification round-trip).
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while call_remote_get_capabilities(&remote_app) != vec!["body".to_string()] {
+            assert!(
+                Instant::now() < deadline,
+                "reconnected client handshake timed out"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        local_portal.stop();
+        let _restarted_portal = MockLocalPortal::start(&local_bus.address, 1, 0);
+        let mut restart_signals = vec![
+            signals.wait_for_signal(TEST_TIMEOUT),
+            signals.wait_for_signal(TEST_TIMEOUT),
+        ];
+        restart_signals.sort();
+        assert_eq!(
+            restart_signals,
+            vec![
+                (
+                    APPEARANCE_NAMESPACE.to_string(),
+                    COLOR_SCHEME_KEY.to_string(),
+                    1,
+                ),
+                (
+                    APPEARANCE_NAMESPACE.to_string(),
+                    CONTRAST_KEY.to_string(),
+                    0,
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn two_bus_theme_missing_local_portal_and_v1_read_fallback_work_gracefully() {
+        let tmp = TempDir::new("shellfwd_e2e_theme_v1");
+        let remote_bus = PrivateDbusDaemon::start(tmp.path(), "remote");
+        let local_bus = PrivateDbusDaemon::start(tmp.path(), "local");
+        let sock_path = tmp.path().join("shellfwd.sock");
+
+        let local_daemon = MockLocalDaemon::start(&local_bus.address, vec!["body".to_string()]);
+        let _server = RunningServer::start(&sock_path, &remote_bus.address);
+        // Start client with NO local portal running yet.
+        let _client = RunningClient::start(&sock_path, &local_bus.address, ClientConfig::default());
+
+        let remote_app = Builder::address(remote_bus.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+
+        // Notifications work fine despite missing local portal.
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let _ = call_remote_notify(
+                &remote_app,
+                "App",
+                0,
+                "",
+                "no-portal-ok",
+                "still works",
+                &[],
+                HashMap::new(),
+                -1,
+            );
+            thread::sleep(Duration::from_millis(30));
+            if local_daemon
+                .state
+                .lock()
+                .unwrap()
+                .notifications
+                .iter()
+                .any(|n| n.summary == "no-portal-ok")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for notification with missing local portal",
+            );
+        }
+
+        // Now start a v1-only local portal (no ReadOne, only double-boxed Read).
+        // NameOwnerChanged triggers fallback query and updates remote portal to (1, 1).
+        let _v1_portal = MockLocalPortalV1::start(&local_bus.address, 1, 1);
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let cs = u32::try_from(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                COLOR_SCHEME_KEY,
+            ))
+            .unwrap();
+            let ct = u32::try_from(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                CONTRAST_KEY,
+            ))
+            .unwrap();
+            if cs == 1 && ct == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for late v1 portal Read fallback sync (got cs={cs}, ct={ct})",
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn theme_disabled_flag_leaves_cap_theme_unnegotiated() {
+        let tmp = TempDir::new("shellfwd_e2e_theme_off");
+        let remote_bus = PrivateDbusDaemon::start(tmp.path(), "remote");
+        let local_bus = PrivateDbusDaemon::start(tmp.path(), "local");
+        let sock_path = tmp.path().join("shellfwd.sock");
+
+        let local_daemon = MockLocalDaemon::start(&local_bus.address, vec!["body".to_string()]);
+        let _local_portal = MockLocalPortal::start(&local_bus.address, 1, 1);
+        let _server = RunningServer::start(&sock_path, &remote_bus.address);
+
+        // Verify capability negotiation directly on the wire when client omits CAP_THEME.
+        {
+            let mut raw = UnixStream::connect(&sock_path).unwrap();
+            raw.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            write_header(&mut raw).unwrap();
+            write_frame(
+                &mut raw,
+                &Frame::ClientHello {
+                    capabilities: CAP_NOTIFICATIONS,
+                },
+            )
+            .unwrap();
+            read_header(&mut raw).unwrap();
+            let Frame::ServerHello { capabilities } = read_frame(&mut raw).unwrap() else {
+                panic!("expected ServerHello");
+            };
+            assert_eq!(capabilities & CAP_THEME, 0);
+        }
+
+        // Start shellfwd with theme=false and verify notifications work while
+        // remote appearance stays at default (0, 0).
+        let _client = RunningClient::start(
+            &sock_path,
+            &local_bus.address,
+            ClientConfig {
+                theme: false,
+                ..ClientConfig::default()
+            },
+        );
+        let remote_app = Builder::address(remote_bus.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let _ = call_remote_notify(
+                &remote_app,
+                "App",
+                0,
+                "",
+                "theme-off-ok",
+                "works without theme",
+                &[],
+                HashMap::new(),
+                -1,
+            );
+            thread::sleep(Duration::from_millis(30));
+            if local_daemon
+                .state
+                .lock()
+                .unwrap()
+                .notifications
+                .iter()
+                .any(|n| n.summary == "theme-off-ok")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for notification while theme disabled",
+            );
+        }
+
+        assert_eq!(
+            u32::try_from(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                COLOR_SCHEME_KEY,
+            ))
+            .unwrap(),
+            0,
+        );
+        assert_eq!(
+            u32::try_from(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                CONTRAST_KEY,
+            ))
+            .unwrap(),
+            0,
+        );
+    }
+
+    #[test]
+    fn shellfwdd_degrades_cleanly_when_existing_portal_owns_bus_name() {
+        let tmp = TempDir::new("shellfwd_e2e_portal_conflict");
+        let remote_bus = PrivateDbusDaemon::start(tmp.path(), "remote");
+        let local_bus = PrivateDbusDaemon::start(tmp.path(), "local");
+        let sock_path = tmp.path().join("shellfwd.sock");
+
+        // Pre-claim org.freedesktop.portal.Desktop on the remote bus (simulating
+        // an existing remote xdg-desktop-portal with PreferLight=2, Normal=0).
+        let _existing_remote_portal = MockLocalPortal::start(&remote_bus.address, 2, 0);
+        let local_daemon = MockLocalDaemon::start(&local_bus.address, vec!["body".to_string()]);
+        let _local_portal = MockLocalPortal::start(&local_bus.address, 1, 1);
+        let local_watcher = MockLocalWatcher::start(&local_bus.address);
+        let _server = RunningServer::start(&sock_path, &remote_bus.address);
+
+        // Verify shellfwdd does NOT advertise CAP_THEME when portal name is taken.
+        {
+            let mut raw = UnixStream::connect(&sock_path).unwrap();
+            raw.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            write_header(&mut raw).unwrap();
+            write_frame(
+                &mut raw,
+                &Frame::ClientHello {
+                    capabilities: CAP_NOTIFICATIONS | CAP_TRAY | CAP_THEME,
+                },
+            )
+            .unwrap();
+            read_header(&mut raw).unwrap();
+            let Frame::ServerHello { capabilities } = read_frame(&mut raw).unwrap() else {
+                panic!("expected ServerHello");
+            };
+            assert_eq!(capabilities & CAP_NOTIFICATIONS, CAP_NOTIFICATIONS);
+            assert_eq!(capabilities & CAP_TRAY, CAP_TRAY);
+            assert_eq!(capabilities & CAP_THEME, 0);
+        }
+
+        // Both notifications AND tray proxying continue working cleanly!
+        let _remote_tray =
+            MockRemoteTrayApp::start(&remote_bus.address, "/StatusNotifierItem", "/MenuBar");
+        let _client = RunningClient::start(
+            &sock_path,
+            &local_bus.address,
+            ClientConfig {
+                tray: true,
+                theme: true,
+                ..ClientConfig::default()
+            },
+        );
+
+        let _ = local_watcher.wait_for_items(1);
+
+        let remote_app = Builder::address(remote_bus.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let _ = call_remote_notify(
+                &remote_app,
+                "App",
+                0,
+                "",
+                "portal-conflict-ok",
+                "notifications and tray survived",
+                &[],
+                HashMap::new(),
+                -1,
+            );
+            thread::sleep(Duration::from_millis(30));
+            if local_daemon
+                .state
+                .lock()
+                .unwrap()
+                .notifications
+                .iter()
+                .any(|n| n.summary == "portal-conflict-ok")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for notification after portal conflict",
+            );
+        }
+
+        // Existing remote portal remains the untouched owner serving (2, 0).
+        assert_eq!(
+            u32::try_from(&call_remote_read_one(
+                &remote_app,
+                APPEARANCE_NAMESPACE,
+                COLOR_SCHEME_KEY,
+            ))
+            .unwrap(),
+            2,
+        );
     }
 }

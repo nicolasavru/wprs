@@ -11904,6 +11904,7 @@ class ShellfwdIntegrationTest(_WprsTestCase):
     args = self.parse_args(['myhost', 'attach'])
     self.assertFalse(args.shell_forwarding)
     self.assertFalse(args.shell_tray)
+    self.assertTrue(args.shell_theme)
     self.assertEqual(args.shellfwd_path, 'shellfwd')
     self.assertIsNone(args.shellfwd_remote_socket)
     self.assertEqual(args.shellfwd_args, [])
@@ -11975,6 +11976,7 @@ class ShellfwdIntegrationTest(_WprsTestCase):
         {
             'shell_forwarding': True,
             'shell_tray': True,
+            'shell_theme': False,
             'shellfwd_path': '/opt/bin/shellfwd',
             'shellfwd_remote_socket': '/run/custom/shellfwd.sock',
             'shellfwd_args': ['--prefix=[dev] ', '--log-level=debug'],
@@ -11983,6 +11985,7 @@ class ShellfwdIntegrationTest(_WprsTestCase):
     parsed = self.parse_args(['myhost', 'attach'])
     self.assertTrue(parsed.shell_forwarding)
     self.assertTrue(parsed.shell_tray)
+    self.assertFalse(parsed.shell_theme)
     self.assertEqual(parsed.shellfwd_path, '/opt/bin/shellfwd')
     self.assertEqual(
         parsed.shellfwd_remote_socket, '/run/custom/shellfwd.sock'
@@ -11994,6 +11997,7 @@ class ShellfwdIntegrationTest(_WprsTestCase):
     overridden = self.parse_args([
         '--shell-forwarding=false',
         '--shell-tray=false',
+        '--shell-theme=true',
         '--shellfwd-path=/usr/bin/shellfwd',
         '--shellfwd-remote-socket=/tmp/override-shell.sock',
         '--shellfwd-args=',
@@ -12002,6 +12006,7 @@ class ShellfwdIntegrationTest(_WprsTestCase):
     ])
     self.assertFalse(overridden.shell_forwarding)
     self.assertFalse(overridden.shell_tray)
+    self.assertTrue(overridden.shell_theme)
     self.assertEqual(overridden.shellfwd_path, '/usr/bin/shellfwd')
     self.assertEqual(
         overridden.shellfwd_remote_socket, '/tmp/override-shell.sock'
@@ -12015,6 +12020,9 @@ class ShellfwdIntegrationTest(_WprsTestCase):
         ('shell_tray_str', {'shell_tray': 'true'}),
         ('shell_tray_int', {'shell_tray': 1}),
         ('shell_tray_null', {'shell_tray': None}),
+        ('shell_theme_str', {'shell_theme': 'true'}),
+        ('shell_theme_int', {'shell_theme': 1}),
+        ('shell_theme_null', {'shell_theme': None}),
         (
             'shell_tray_with_shell_false',
             {'shell_forwarding': False, 'shell_tray': True},
@@ -12089,6 +12097,23 @@ class ShellfwdIntegrationTest(_WprsTestCase):
     )
     self.assertTrue(enabled_cli.shell_forwarding)
     self.assertTrue(enabled_cli.shell_tray)
+
+    # Config shell_theme=true or false does NOT conflict with shell_forwarding=false.
+    for theme_val in (True, False):
+      self._write_json(
+          wprs.default_config_file_path(),
+          {'shell_forwarding': False, 'shell_theme': theme_val},
+      )
+      ok_theme = self.parse_args(['myhost', 'attach'])
+      self.assertFalse(ok_theme.shell_forwarding)
+      self.assertIs(ok_theme.shell_theme, theme_val)
+
+    os.remove(wprs.default_config_file_path())
+    cli_theme_only = self.parse_args(
+        ['--shell-forwarding=false', '--shell-theme=false', 'myhost', 'attach']
+    )
+    self.assertFalse(cli_theme_only.shell_forwarding)
+    self.assertFalse(cli_theme_only.shell_theme)
 
   def test_shell_forwarding_rejected_for_local_and_direct_destinations(
       self,
@@ -12494,18 +12519,20 @@ class ShellfwdIntegrationTest(_WprsTestCase):
             'socket_path': shell_sock,
             'log_file': None,
             'tray': False,
+            'theme': True,
         },
     )
     self.assertIn('shellfwd.sock', snap['local']['sockets'])
     human = wprs.format_info_human(snap)
     self.assertIn(
         f'  shellfwd:  active  supervisor=systemd'
-        f'  target={wprs.shellfwd_systemd_unit_name(dest_hash)}  tray=disabled',
+        f'  target={wprs.shellfwd_systemd_unit_name(dest_hash)}'
+        '  tray=disabled  theme=enabled',
         human,
     )
     snap_all, _ = wprs.collect_info_snapshot(self.parse_args(['info']))
     self.assertIn(
-        '- shell-host (ssh, active, shellfwd=active)',
+        '- shell-host (ssh, active, shellfwd=active+theme)',
         wprs.format_info_human(snap_all),
     )
 
@@ -12517,6 +12544,7 @@ class ShellfwdIntegrationTest(_WprsTestCase):
         'shellfwd_pid',
         'shellfwd_log_file',
         'shellfwd_tray',
+        'shellfwd_theme',
     ):
       del legacy_dict[k]
 
@@ -12526,6 +12554,7 @@ class ShellfwdIntegrationTest(_WprsTestCase):
     self.assertIsNone(legacy_rec.shellfwd_pid)
     self.assertIsNone(legacy_rec.shellfwd_log_file)
     self.assertIsNone(legacy_rec.shellfwd_tray)
+    self.assertIsNone(legacy_rec.shellfwd_theme)
 
     for bad_key, bad_val in (
         ('shellfwd_socket_path', 123),
@@ -12535,6 +12564,8 @@ class ShellfwdIntegrationTest(_WprsTestCase):
         ('shellfwd_log_file', []),
         ('shellfwd_tray', 'yes'),
         ('shellfwd_tray', 1),
+        ('shellfwd_theme', 'yes'),
+        ('shellfwd_theme', 1),
     ):
       bad_dict = dataclasses.asdict(rec)
       bad_dict[bad_key] = bad_val
@@ -12721,13 +12752,15 @@ class ShellfwdIntegrationTest(_WprsTestCase):
         self.parse_args(['info', 'tray-host'])
     )
     self.assertIs(snap_on['local']['session']['shellfwd']['tray'], True)
+    self.assertIs(snap_on['local']['session']['shellfwd']['theme'], True)
     self.assertIn(
-        '  shellfwd:  active  supervisor=detached  target=pid=9201  tray=enabled',
+        '  shellfwd:  active  supervisor=detached  target=pid=9201'
+        '  tray=enabled  theme=enabled',
         wprs.format_info_human(snap_on),
     )
     snap_all_on, _ = wprs.collect_info_snapshot(self.parse_args(['info']))
     self.assertIn(
-        '- tray-host (ssh, active, shellfwd=active+tray)',
+        '- tray-host (ssh, active, shellfwd=active+tray+theme)',
         wprs.format_info_human(snap_all_on),
     )
 
@@ -12752,20 +12785,221 @@ class ShellfwdIntegrationTest(_WprsTestCase):
     entry2 = wprs.find_session_by_hash(dest_hash)
     assert entry2 is not None
     self.assertIs(entry2[1].shellfwd_tray, False)
+    self.assertIs(entry2[1].shellfwd_theme, True)
 
     snap_off, _ = wprs.collect_info_snapshot(
         self.parse_args(['info', 'tray-host'])
     )
     self.assertIs(snap_off['local']['session']['shellfwd']['tray'], False)
+    self.assertIs(snap_off['local']['session']['shellfwd']['theme'], True)
     self.assertIn(
         '  shellfwd:  active  supervisor=detached  target=pid=9202'
-        '  tray=disabled',
+        '  tray=disabled  theme=enabled',
         wprs.format_info_human(snap_off),
     )
     snap_all_off, _ = wprs.collect_info_snapshot(self.parse_args(['info']))
     self.assertIn(
-        '- tray-host (ssh, active, shellfwd=active)',
+        '- tray-host (ssh, active, shellfwd=active+theme)',
         wprs.format_info_human(snap_all_off),
+    )
+
+    _ = mock_pid_alive
+
+  def test_shell_theme_spawn_toggle_restart_and_info(self) -> None:
+    dest_hash = '54e11888888888888888888888888888'
+    fake_shellfwd = self._make_fake_shellfwd_bin()
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'has_systemd_user', autospec=True, return_value=False
+        )
+    )
+    mock_pid_alive = self.enter_context(
+        mock.patch.object(wprs, 'is_pid_alive', autospec=True, return_value=True)
+    )
+    mock_stop_detached = self.enter_context(
+        mock.patch.object(wprs, 'stop_detached_pid', autospec=True)
+    )
+    next_pid = [9300]
+
+    def fake_popen(
+        cmd: Sequence[str], **_kwargs: object
+    ) -> mock.NonCallableMock:
+      next_pid[0] += 1
+      proc = mock.NonCallableMock(pid=next_pid[0])
+      _ = cmd
+      return proc
+
+    mock_popen = self.enter_context(
+        mock.patch.object(
+            subprocess, 'Popen', autospec=True, side_effect=fake_popen
+        )
+    )
+    wprs_sock = os.path.join(self.runtime_dir, f'wprs_{dest_hash}.sock')
+    ctrl_sock = os.path.join(self.runtime_dir, f'wprsc-ctrl_{dest_hash}.sock')
+    shell_sock = wprs._shellfwd_socket_path_for_hash(dest_hash)
+    wprs.save_session_record(
+        wprs.SessionRecord(
+            version=wprs._SESSION_RECORD_VERSION,
+            destination='theme-host',
+            destination_hash=dest_hash,
+            supervisor='detached',
+            unit_name=None,
+            pid=9150,
+            log_file='/tmp/wprsc.log',
+            socket_path=wprs_sock,
+            control_socket_path=ctrl_sock,
+            wprsc_cmd=['wprsc'],
+            wprsc_env={},
+            ssh_tunnel_args=[],
+            started_at='2026-12-08T21:30:00Z',
+            transport='ssh',
+        )
+    )
+
+    # 1. Start with --shell-forwarding=true --shell-theme=false -> passes --theme=false.
+    args_theme_off = self.parse_args([
+        '--shell-forwarding=true',
+        '--shell-theme=false',
+        f'--shellfwd-path={fake_shellfwd}',
+        '--shellfwd-args=--prefix=[theme] ',
+        'theme-host',
+        'attach',
+    ])
+    wprs.maybe_start_shellfwd(args_theme_off)
+    self.assertEqual(len(mock_popen.mock_calls), 1)
+    self.assertEqual(
+        mock_popen.mock_calls[0].args[0],
+        [
+            fake_shellfwd,
+            '--socket',
+            shell_sock,
+            '--theme=false',
+            '--prefix=[theme]',
+        ],
+    )
+    entry1 = wprs.find_session_by_hash(dest_hash)
+    assert entry1 is not None
+    self.assertIs(entry1[1].shellfwd_theme, False)
+
+    # Re-attaching with same shell_theme=False reuses live shellfwd.
+    wprs.maybe_start_shellfwd(args_theme_off)
+    self.assertEqual(len(mock_popen.mock_calls), 1)
+
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_binary',
+            autospec=True,
+            return_value={
+                'path': '/usr/bin/wprsc',
+                'build_info': {
+                    'version': '0.1.0',
+                    'simd_tier': 'avx2',
+                    'schema_hash': 'same1234',
+                    'features': [],
+                },
+                'error': None,
+            },
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_resolve_local_wprsd_binary_path',
+            autospec=True,
+            return_value=None,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_check_ssh_control_master_silent',
+            autospec=True,
+            return_value=False,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_remote_doctor',
+            autospec=True,
+            return_value={'reachable': False, 'error': 'offline'},
+        )
+    )
+    snap_off, _ = wprs.collect_info_snapshot(
+        self.parse_args(['info', 'theme-host'])
+    )
+    self.assertIs(snap_off['local']['session']['shellfwd']['theme'], False)
+    self.assertIn(
+        '  shellfwd:  active  supervisor=detached  target=pid=9301'
+        '  tray=disabled  theme=disabled',
+        wprs.format_info_human(snap_off),
+    )
+    snap_all_off, _ = wprs.collect_info_snapshot(self.parse_args(['info']))
+    self.assertIn(
+        '- theme-host (ssh, active, shellfwd=active)',
+        wprs.format_info_human(snap_all_off),
+    )
+
+    # 2. Toggling to --shell-theme=true stops old shellfwd and restarts without --theme=false.
+    args_theme_on = self.parse_args([
+        '--shell-forwarding=true',
+        '--shell-theme=true',
+        f'--shellfwd-path={fake_shellfwd}',
+        'theme-host',
+        'attach',
+    ])
+    wprs.maybe_start_shellfwd(args_theme_on)
+    self.assertEqual(
+        mock_stop_detached.mock_calls,
+        [mock.call(9301, label='shellfwd', kill_on_timeout=True)],
+    )
+    self.assertEqual(len(mock_popen.mock_calls), 2)
+    self.assertEqual(
+        mock_popen.mock_calls[1].args[0],
+        [fake_shellfwd, '--socket', shell_sock],
+    )
+    entry2 = wprs.find_session_by_hash(dest_hash)
+    assert entry2 is not None
+    self.assertIs(entry2[1].shellfwd_theme, True)
+
+    snap_on, _ = wprs.collect_info_snapshot(
+        self.parse_args(['info', 'theme-host'])
+    )
+    self.assertIs(snap_on['local']['session']['shellfwd']['theme'], True)
+    self.assertIn(
+        '  shellfwd:  active  supervisor=detached  target=pid=9302'
+        '  tray=disabled  theme=enabled',
+        wprs.format_info_human(snap_on),
+    )
+    snap_all_on, _ = wprs.collect_info_snapshot(self.parse_args(['info']))
+    self.assertIn(
+        '- theme-host (ssh, active, shellfwd=active+theme)',
+        wprs.format_info_human(snap_all_on),
+    )
+
+    # 3. Legacy v1 record with shellfwd_theme=None reuses for --shell-theme=true
+    #    and restarts when toggled to --shell-theme=false.
+    entry2[1].shellfwd_theme = None
+    wprs.save_session_record(entry2[1])
+    wprs.maybe_start_shellfwd(args_theme_on)
+    self.assertEqual(len(mock_popen.mock_calls), 2)
+    wprs.maybe_start_shellfwd(args_theme_off)
+    self.assertEqual(len(mock_popen.mock_calls), 3)
+    self.assertEqual(
+        mock_stop_detached.mock_calls,
+        [
+            mock.call(9301, label='shellfwd', kill_on_timeout=True),
+            mock.call(9302, label='shellfwd', kill_on_timeout=True),
+        ],
     )
 
     _ = mock_pid_alive
