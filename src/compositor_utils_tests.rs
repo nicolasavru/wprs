@@ -992,7 +992,14 @@ mod sigbus_tests {
         let res = shm::with_buffer_contents(&trunc.server_buf, |ptr, len, _| {
             assert!(len >= 8192);
             // SAFETY: `8192 < len` inside Smithay's `SIGBUS_GUARD`.
-            unsafe { std::ptr::read_volatile(ptr.add(8192)) }
+            let byte = unsafe { std::ptr::read_volatile(ptr.add(8192)) };
+            // TODO: Remove once upstream Smithay makes `SIGBUS_GUARD` atomic or
+            // inserts a compiler barrier around its thread-local `Cell` fault
+            // bit. When `LocalKey::with` inlines under `--release`, LLVM can
+            // otherwise forward `false` across the faulting volatile load and
+            // eliminate the `BadMap` branch.
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            byte
         });
         assert!(matches!(res, Err(BufferAccessError::BadMap)));
         assert_eq!(

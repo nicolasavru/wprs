@@ -165,6 +165,8 @@ fn sample_server_info() -> WprsdInfo {
             stderr: "info".to_string(),
             file: None,
         }),
+        quic_endpoint_id: None,
+        quic_listen_addrs: Vec::new(),
     }
 }
 
@@ -217,6 +219,8 @@ fn sample_client_info() -> WprscInfo {
         debug_overlay: false,
         adaptive_hybrid_override: None,
         wire_record: None,
+        transport_kind: Some("unix".to_string()),
+        quic_used_0rtt: None,
     }
 }
 
@@ -275,6 +279,19 @@ fn session_record_parsing_defaults_and_validation() {
     assert!(
         plan_restart_wprsd_commands(Path::new("wprs"), &direct.destination, "direct").is_empty()
     );
+
+    let quic_raw = r#"{
+        "version": 1,
+        "destination": "devbox.example",
+        "destination_hash": "quic123456",
+        "supervisor": "systemd",
+        "socket_path": "quic://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef@devbox.example:4443",
+        "control_socket_path": "/run/user/1000/wprsc-ctrl_quic.sock",
+        "transport": "quic"
+    }"#;
+    let quic = parse_session_record(quic_raw).expect("valid quic record must parse");
+    assert_eq!(quic.transport, "quic");
+    assert!(!plan_restart_wprsd_commands(Path::new("wprs"), &quic.destination, "quic").is_empty());
 
     for invalid in [
         // Wrong version.

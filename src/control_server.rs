@@ -77,6 +77,7 @@ fn compiled_features() -> Vec<String> {
         (cfg!(feature = "av1"), "av1"),
         (cfg!(feature = "dbus"), "dbus"),
         (cfg!(feature = "dmabuf"), "dmabuf"),
+        (cfg!(feature = "quic"), "quic"),
         (cfg!(feature = "tracy"), "tracy"),
     ]
     .into_iter()
@@ -192,6 +193,17 @@ pub enum WprscControlRequest {
     StopWireRecord,
 }
 
+/// Response payload returned by `wprsd` for
+/// [`WprsdControlRequest::QuicBootstrap`].
+#[derive(Debug, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
+pub struct WprsdQuicBootstrapResponse {
+    pub endpoint_id: String,
+    pub direct_addrs: Vec<String>,
+    pub relay_url: Option<String>,
+    pub mdns: bool,
+    pub expires_in_s: u64,
+}
+
 /// Typed newline-delimited JSON requests accepted on `wprsd`'s control socket.
 #[derive(Debug, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -209,6 +221,11 @@ pub enum WprsdControlRequest {
         filter: String,
         #[serde(default)]
         target: LogTarget,
+    },
+    QuicBootstrap {
+        client_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_s: Option<u64>,
     },
 }
 
@@ -329,6 +346,10 @@ pub struct WprsdInfo {
     pub local_dmabuf: LocalDmabufServerStats,
     #[serde(default)]
     pub log_levels: Option<LogLevels>,
+    #[serde(default)]
+    pub quic_endpoint_id: Option<String>,
+    #[serde(default)]
+    pub quic_listen_addrs: Vec<String>,
 }
 
 /// Mapping from a remote Wayland surface on `wprsd` to its host `wl_surface`
@@ -370,6 +391,10 @@ pub struct WprscInfo {
     pub adaptive_hybrid_override: Option<bool>,
     #[serde(default)]
     pub wire_record: Option<WireRecordStatus>,
+    #[serde(default)]
+    pub transport_kind: Option<String>,
+    #[serde(default)]
+    pub quic_used_0rtt: Option<bool>,
 }
 
 struct ControlReplySlot<T> {

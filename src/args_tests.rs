@@ -891,3 +891,70 @@ fn test_ron_config_errors_and_cli_override_precedence() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_quic_cli_parsers() {
+    let empty: &[&str] = &[];
+
+    let print_id_opts = print_quic_id().to_options();
+    assert_eq!(print_id_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        print_id_opts.run_inner(&["--print-quic-id"][..]).unwrap(),
+        Some(true)
+    );
+
+    let listen_opts = quic_listen().to_options();
+    assert_eq!(listen_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        listen_opts
+            .run_inner(&["--quic-listen", "quic://0.0.0.0:4443"][..])
+            .unwrap(),
+        Some(Some(QuicEndpoint::bind("0.0.0.0", 4443)))
+    );
+    assert!(
+        listen_opts
+            .run_inner(&["--quic-listen", "tcp://0.0.0.0:4443"][..])
+            .is_err()
+    );
+
+    let key_opts = quic_key().to_options();
+    assert_eq!(key_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        key_opts
+            .run_inner(&["--quic-key", "/tmp/my.key"][..])
+            .unwrap(),
+        Some(Some(PathBuf::from("/tmp/my.key")))
+    );
+    assert!(key_opts.run_inner(&["--quic-key", ""][..]).is_err());
+    assert!(key_opts.run_inner(&["--quic-key", "   "][..]).is_err());
+
+    let auth_opts = quic_authorized_clients().to_options();
+    assert_eq!(auth_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        auth_opts
+            .run_inner(&["--quic-authorized-clients", "/etc/wprs/authorized_clients"][..])
+            .unwrap(),
+        Some(Some(PathBuf::from("/etc/wprs/authorized_clients")))
+    );
+    assert!(
+        auth_opts
+            .run_inner(&["--quic-authorized-clients", ""][..])
+            .is_err()
+    );
+
+    let fallback_opts = fallback_socket().to_options();
+    assert_eq!(fallback_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        fallback_opts
+            .run_inner(&["--fallback-socket", "/tmp/fallback.sock"][..])
+            .unwrap(),
+        Some(Some(TransportEndpoint::Unix(PathBuf::from(
+            "/tmp/fallback.sock"
+        ))))
+    );
+    assert!(
+        fallback_opts
+            .run_inner(&["--fallback-socket", "quic://0.0.0.0:4443"][..])
+            .is_err()
+    );
+}

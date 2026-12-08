@@ -7,6 +7,7 @@ import dataclasses
 import datetime
 import getpass
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -185,6 +186,7 @@ class _TitlePrefixCacheKey:
 class _ResolvedSshConfig:
   destination_hash: str
   keepalive_args: tuple[str, ...]
+  hostname: str = ''
 
 
 _ssh_config_cache: dict[_DestinationCacheKey, _ResolvedSshConfig] = {}
@@ -200,7 +202,7 @@ def clear_caches() -> None:
 
 _LOOPBACK_ADDRESSES = frozenset(('127.0.0.1', '::1', '[::1]'))
 _LOOPBACK_HOSTNAMES = frozenset(('localhost', 'localhost.localdomain'))
-_DIRECT_TRANSPORT_SCHEMES = frozenset(('unix', 'tcp', 'vsock'))
+_DIRECT_TRANSPORT_SCHEMES = frozenset(('unix', 'tcp', 'vsock', 'quic'))
 
 
 def _parse_direct_transport_destination(
@@ -217,7 +219,9 @@ def _parse_direct_transport_destination(
   if not body or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in destination):
     return None
 
-  if scheme_lower in ('tcp', 'vsock') and any(ch.isspace() for ch in body):
+  if scheme_lower in ('tcp', 'vsock', 'quic') and any(
+      ch.isspace() for ch in body
+  ):
     return None
   else:
     return scheme_lower, body
@@ -243,6 +247,13 @@ def _canonical_direct_destination(destination: str) -> str:
   scheme, body = parsed
   if scheme == 'unix':
     return f'unix://{body}'
+  elif scheme == 'quic':
+    authority, sep, query = body.partition('?')
+    return (
+        f'quic://{authority.lower()}?{query}'
+        if sep
+        else f'quic://{authority.lower()}'
+    )
   else:
     return f'{scheme}://{body.lower()}'
 
@@ -254,7 +265,8 @@ def _reject_direct_transport_for_subcommand(
       f'Subcommand {subcommand!r} is not supported for direct transport'
       f' destination {args.destination!r} because it requires SSH or a local'
       ' shell. Use `wprs attach`, `wprs detach`, `wprs info`, `wprs logs`, or'
-      ' `wprs ctl` with direct transport endpoints (unix://, tcp://, vsock://).'
+      ' `wprs ctl` with direct transport endpoints (unix://, tcp://, vsock://,'
+      ' quic://).'
   )
 
 
@@ -357,6 +369,7 @@ def _resolve_ssh_config(args: argparse.Namespace) -> _ResolvedSshConfig:
           ssh_connection_params.encode()
       ).hexdigest(),
       keepalive_args=_keepalive_args_from_ssh_config(ssh_config_dict),
+      hostname=ssh_config_dict['hostname'],
   )
   _ssh_config_cache[key] = resolved
   return resolved
@@ -491,7 +504,7 @@ def _require_str_dict(
   return items
 
 
-_VALID_TRANSPORTS = frozenset(('ssh', 'local', 'direct'))
+_VALID_TRANSPORTS = frozenset(('ssh', 'local', 'direct', 'quic'))
 
 
 @dataclasses.dataclass
@@ -662,7 +675,8 @@ def _stop_ssh_tunnel_for(
   )
   print(f'Stopping SSH tunnel: {cmd!r}')
   subprocess.run(cmd, env=os.environ)
-  unlink_if_exists(socket_path)
+  if socket_path and '://' not in socket_path:
+    unlink_if_exists(socket_path)
 
 
 def stop_ssh_tunnel(args: argparse.Namespace) -> None:
@@ -945,26 +959,39 @@ def pulse_socket() -> str:
     return f'{xrd}/pulse/native'
 
 
-def forward_sockets(args: argparse.Namespace) -> None:
+def forward_sockets(
+    args: argparse.Namespace, *, forward_wprs_socket: bool = True
+) -> None:
   remote_dir = remote_socket_dir(args)
-  forward_args = [
-      '-L', f'{get_wprs_socket_path(args)}:{remote_dir}/wprs.sock',
-  ]
+  forward_args: list[str] = []
+  if forward_wprs_socket:
+    forward_args.extend(
+        ['-L', f'{get_wprs_socket_path(args)}:{remote_dir}/wprs.sock']
+    )
+
   if args.pulseaudio_forwarding:
     forward_args.extend(
         ['-R', f'{remote_dir}/wprs-pulse:{pulse_socket()}']
     )
+
+  if not forward_args:
+    return
 
   cmd = ssh_common_args() + ['-O', 'forward'] + forward_args + [args.destination]
   print(f'Forwarding sockets: {cmd!r}')
   subprocess.run(cmd, env=os.environ, check=True)
 
 
-def cancel_socket_forwards(args: argparse.Namespace) -> None:
+def cancel_socket_forwards(
+    args: argparse.Namespace, *, forward_wprs_socket: bool = True
+) -> None:
   remote_dir = remote_socket_dir(args)
-  forward_args = [
-      '-L', f'{get_wprs_socket_path(args)}:{remote_dir}/wprs.sock',
-  ]
+  forward_args: list[str] = []
+  if forward_wprs_socket:
+    forward_args.extend(
+        ['-L', f'{get_wprs_socket_path(args)}:{remote_dir}/wprs.sock']
+    )
+
   if args.pulseaudio_forwarding:
     try:
       local_pulse = pulse_socket()
@@ -974,6 +1001,9 @@ def cancel_socket_forwards(args: argparse.Namespace) -> None:
       forward_args.extend(
           ['-R', f'{remote_dir}/wprs-pulse:{local_pulse}']
       )
+
+  if not forward_args:
+    return
 
   cmd = (
       ssh_common_args() + ['-O', 'cancel'] + forward_args + [args.destination]
@@ -1254,7 +1284,12 @@ def _start_detached_wprsc(
 
 
 def start_wprsc(
-    args: argparse.Namespace, cmd: list[str], wayland_debug: bool
+    args: argparse.Namespace,
+    cmd: list[str],
+    wayland_debug: bool,
+    *,
+    socket_path_override: str | None = None,
+    transport_override: str | None = None,
 ) -> SessionRecord:
   dest_hash = get_hashed_destination_params(args)
   started_at = datetime.datetime.now(datetime.timezone.utc).strftime(
@@ -1274,7 +1309,9 @@ def start_wprsc(
 
   local = is_local_destination(args)
   direct = is_direct_transport_destination(args)
-  if local:
+  if transport_override is not None:
+    transport = transport_override
+  elif local:
     transport = 'local'
   elif direct:
     transport = 'direct'
@@ -1289,7 +1326,11 @@ def start_wprsc(
       unit_name=unit_name,
       pid=pid,
       log_file=log_file,
-      socket_path=get_wprs_socket_path(args),
+      socket_path=(
+          socket_path_override
+          if socket_path_override is not None
+          else get_wprs_socket_path(args)
+      ),
       control_socket_path=get_wprs_control_socket_path(args),
       wprsc_cmd=list(cmd),
       wprsc_env=wprsc_env(wayland_debug),
@@ -1471,13 +1512,27 @@ def get_title_prefix(args: argparse.Namespace) -> list[str]:
   return [f'{param}{hostname}: ']
 
 
-def maybe_start_wprsc(args: argparse.Namespace) -> Capabilities | None:
+def maybe_start_wprsc(
+    args: argparse.Namespace,
+    *,
+    socket_override: str | None = None,
+    fallback_socket: str | None = None,
+    transport_override: str | None = None,
+) -> Capabilities | None:
   # Using different names for the forwarded socket paths allows running
   # multiple instances without conflicts.
+  socket_target = (
+      socket_override
+      if socket_override is not None
+      else get_wprs_socket_path(args)
+  )
   socket_args = [
-      f'--socket={get_wprs_socket_path(args)}',
+      f'--socket={socket_target}',
       f'--control-socket={get_wprs_control_socket_path(args)}',
   ]
+  if fallback_socket is not None:
+    socket_args.append(f'--fallback-socket={fallback_socket}')
+
   if getattr(args, 'allow_insecure_tcp', False):
     socket_args.append('--allow-insecure-tcp')
 
@@ -1497,7 +1552,17 @@ def maybe_start_wprsc(args: argparse.Namespace) -> Capabilities | None:
       or session_entry[1].wprsc_env != expected_env
   ):
     stop_wprsc(args)
-    record = start_wprsc(args, cmd, args.wprsc_wayland_debug)
+    if socket_override is not None or transport_override is not None:
+      record = start_wprsc(
+          args,
+          cmd,
+          args.wprsc_wayland_debug,
+          socket_path_override=socket_override,
+          transport_override=transport_override,
+      )
+    else:
+      record = start_wprsc(args, cmd, args.wprsc_wayland_debug)
+
   else:
     record = session_entry[1]
 
@@ -1785,7 +1850,7 @@ def detach_all() -> int:
     except (OSError, subprocess.SubprocessError) as ex:
       session_errors.append(f'stop wprsc: {ex}')
 
-    if record.transport == 'ssh':
+    if record.transport in ('ssh', 'quic'):
       try:
         _stop_ssh_tunnel_for(
             record.destination,
@@ -1795,11 +1860,17 @@ def detach_all() -> int:
       except (OSError, subprocess.SubprocessError) as ex:
         session_errors.append(f'stop SSH tunnel: {ex}')
 
-    paths_to_unlink = (
-        (record.socket_path, record.control_socket_path, session_path)
-        if record.transport == 'ssh'
-        else (record.control_socket_path, session_path)
-    )
+    paths_to_unlink: list[str] = [record.control_socket_path, session_path]
+    if record.transport == 'ssh':
+      paths_to_unlink.insert(0, record.socket_path)
+    elif record.transport == 'quic':
+      fallback_sock = os.path.join(
+          socket_dir(), f'wprs_{record.destination_hash}.sock'
+      )
+      paths_to_unlink.insert(0, fallback_sock)
+      if '://' not in record.socket_path and record.socket_path != fallback_sock:
+        paths_to_unlink.insert(0, record.socket_path)
+
     for path in paths_to_unlink:
       try:
         unlink_if_exists(path)
@@ -1818,27 +1889,414 @@ def detach_all() -> int:
   return 1 if had_error else 0
 
 
-def attach(args: argparse.Namespace) -> Capabilities | None:
-  if is_local_destination(args):
-    sock_path = get_wprs_socket_path(args)
-    if not os.path.exists(sock_path):
-      raise FileNotFoundError(
-          f'Local wprsd socket not found at {sock_path}. Start wprsd first'
-          ' (e.g., `systemctl --user start wprsd.socket` or run `wprsd`).'
-      )
-    else:
-      return maybe_start_wprsc(args)
+_QUIC_ENDPOINT_ID_RE = re.compile(r'^[0-9a-fA-F]{64}$')
+_REMOTE_ATTACH_PREPARE_QUIC = (
+    'set -e; '
+    f'{_REMOTE_DIR_RESOLVE}; '
+    'if [ -n "${SSH_AUTH_SOCK:-}" ]'
+    ' && [ "$SSH_AUTH_SOCK" != "$dir/wprs-ssh-auth.sock" ]; then'
+    ' ln -sf "$SSH_AUTH_SOCK" "$dir/wprs-ssh-auth.sock"; fi; '
+    'if [ "$1" = 1 ]; then rm -f "$dir/wprs-pulse"; fi; '
+    'printf "DIR=%s\\n" "$dir"; '
+    'if [ -n "${2:-}" ]; then'
+    ' host=$(hostname "$2");'
+    ' [ -n "$host" ] || exit 1;'
+    ' printf "HOST=%s\\n" "$host"; fi; '
+    'if [ ! -S "$dir/wprsd-ctrl.sock" ]; then'
+    ' printf "QUIC_BOOTSTRAP_ERR=Remote wprsd control socket not found at'
+    ' %s/wprsd-ctrl.sock.\\n" "$dir";'
+    ' elif ! command -v python3 >/dev/null 2>&1; then'
+    ' printf "QUIC_BOOTSTRAP_ERR=Remote python3 is required for QUIC control'
+    ' bootstrap.\\n";'
+    ' else '
+    ' python3 - "$dir/wprsd-ctrl.sock" "$3" <<\'PY\'\n'
+    'import json, socket, sys\n'
+    'try:\n'
+    '  with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n'
+    '    s.settimeout(5.0)\n'
+    '    s.connect(sys.argv[1])\n'
+    '    with s.makefile("rw", encoding="utf-8") as f:\n'
+    '      req = {"cmd": "quic_bootstrap", "client_id": sys.argv[2]}\n'
+    '      f.write(json.dumps(req, separators=(",", ":")) + "\\n")\n'
+    '      f.flush()\n'
+    '      line = f.readline().strip()\n'
+    '  resp = json.loads(line)\n'
+    '  if resp.get("status") == "Ok":\n'
+    '    print("QUIC_BOOTSTRAP=" + resp["payload"])\n'
+    '  else:\n'
+    '    print("QUIC_BOOTSTRAP_ERR=" + str(resp.get("payload", "error")))\n'
+    'except Exception as ex:\n'
+    '  print("QUIC_BOOTSTRAP_ERR=" + str(ex))\n'
+    'PY\n'
+    'fi'
+)
 
-  elif is_direct_transport_destination(args):
-    unix_path = _direct_unix_socket_path(args.destination)
-    if unix_path is not None and not os.path.exists(unix_path):
-      raise FileNotFoundError(
-          f'Direct Unix socket not found at {unix_path}. Start wprsd on'
-          f' {args.destination!r} first.'
-      )
-    else:
-      return maybe_start_wprsc(args)
 
+def _resolve_binary_path(binary_arg: str) -> str | None:
+  if os.path.sep in binary_arg:
+    return (
+        os.path.abspath(binary_arg)
+        if os.path.isfile(binary_arg) and os.access(binary_arg, os.X_OK)
+        else None
+    )
+  else:
+    return shutil.which(binary_arg)
+
+
+def _probe_local_binary(binary_arg: str) -> dict[str, Any]:
+  resolved = _resolve_binary_path(binary_arg)
+  if resolved is None:
+    return {
+        'path': None,
+        'build_info': None,
+        'error': f'Binary {binary_arg!r} not found.',
+    }
+
+  try:
+    proc = subprocess.run(
+        [resolved, '--build-info'],
+        env=os.environ,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+  except (OSError, subprocess.TimeoutExpired) as ex:
+    return {
+        'path': resolved,
+        'build_info': None,
+        'error': f'Failed running {resolved} --build-info: {ex}',
+    }
+
+  if proc.returncode != 0:
+    detail = (proc.stderr or proc.stdout).strip()
+    suffix = f': {detail}' if detail else ''
+    return {
+        'path': resolved,
+        'build_info': None,
+        'error': (
+            f'{resolved} --build-info exited with status'
+            f' {proc.returncode}{suffix}'
+        ),
+    }
+
+  try:
+    parsed = json.loads(proc.stdout.strip())
+  except ValueError as ex:
+    return {
+        'path': resolved,
+        'build_info': None,
+        'error': f'Invalid JSON from {resolved} --build-info: {ex}',
+    }
+
+  if not isinstance(parsed, dict):
+    return {
+        'path': resolved,
+        'build_info': None,
+        'error': f'Expected JSON object from {resolved} --build-info.',
+    }
+  else:
+    return {
+        'path': resolved,
+        'build_info': parsed,
+        'error': None,
+    }
+
+
+def _extract_wprsc_quic_key_args(wprsc_args: Sequence[str]) -> list[str]:
+  key_args: list[str] = []
+  idx = 0
+  while idx < len(wprsc_args):
+    tok = wprsc_args[idx]
+    if tok.startswith('--quic-key='):
+      key_args = [tok]
+      idx += 1
+    elif tok == '--quic-key' and idx + 1 < len(wprsc_args):
+      key_args = [tok, wprsc_args[idx + 1]]
+      idx += 2
+    else:
+      idx += 1
+
+  return key_args
+
+
+def _probe_local_wprsc_quic_id(
+    args: argparse.Namespace,
+) -> tuple[str | None, str | None]:
+  probe = _probe_local_binary(args.wprsc_path)
+  if probe['error'] is not None or not isinstance(probe['build_info'], dict):
+    return None, str(
+        probe['error'] or f'Failed to inspect {args.wprsc_path} --build-info.'
+    )
+
+  features = probe['build_info'].get('features')
+  if not isinstance(features, list) or 'quic' not in features:
+    return (
+        None,
+        f'Local {args.wprsc_path} was built without the quic Cargo feature.',
+    )
+
+  resolved = probe['path']
+  if not isinstance(resolved, str):
+    return None, f'Binary {args.wprsc_path!r} not found.'
+
+  cmd = [
+      resolved,
+      *_extract_wprsc_quic_key_args(args.wprsc_args),
+      '--print-quic-id',
+  ]
+  try:
+    proc = subprocess.run(
+        cmd,
+        env=os.environ,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+  except (OSError, subprocess.TimeoutExpired) as ex:
+    return None, f'Failed running {resolved} --print-quic-id: {ex}'
+
+  if proc.returncode != 0:
+    detail = (proc.stderr or proc.stdout).strip()
+    suffix = f': {detail}' if detail else ''
+    return (
+        None,
+        f'{resolved} --print-quic-id exited with status {proc.returncode}{suffix}',
+    )
+
+  raw_id = proc.stdout.strip()
+  if not _QUIC_ENDPOINT_ID_RE.fullmatch(raw_id):
+    return None, f'Invalid QUIC EndpointId from {resolved}: {raw_id!r}.'
+  else:
+    return raw_id.lower(), None
+
+
+def _parse_remote_attach_quic_output(
+    output: str, *, expect_host: bool
+) -> tuple[str, str | None, dict[str, Any] | None, str | None]:
+  lines = output.splitlines()
+  min_lines = 3 if expect_host else 2
+  if len(lines) != min_lines or not lines[0].startswith('DIR='):
+    raise RuntimeError(f'Unexpected remote QUIC attach output: {output!r}.')
+
+  raw_dir = lines[0].removeprefix('DIR=')
+  if not raw_dir.startswith('/'):
+    raise RuntimeError(f'Invalid remote runtime directory: {raw_dir!r}.')
+
+  remote_dir = raw_dir.rstrip('/') or '/'
+  idx = 1
+  host: str | None = None
+  if expect_host:
+    if not lines[idx].startswith('HOST='):
+      raise RuntimeError(f'Unexpected remote QUIC attach output: {output!r}.')
+
+    host = lines[idx].removeprefix('HOST=').strip()
+    if not host:
+      raise RuntimeError(
+          f'Empty remote hostname in QUIC attach output: {output!r}.'
+      )
+
+    idx += 1
+
+  bootstrap_line = lines[idx]
+  if bootstrap_line.startswith('QUIC_BOOTSTRAP='):
+    raw_json = bootstrap_line.removeprefix('QUIC_BOOTSTRAP=')
+    try:
+      payload = json.loads(raw_json)
+    except ValueError as ex:
+      return remote_dir, host, None, f'Invalid QUIC bootstrap JSON: {ex}'
+
+    if not isinstance(payload, dict):
+      return remote_dir, host, None, 'Expected JSON object from quic_bootstrap.'
+    else:
+      return remote_dir, host, payload, None
+
+  elif bootstrap_line.startswith('QUIC_BOOTSTRAP_ERR='):
+    err_msg = bootstrap_line.removeprefix('QUIC_BOOTSTRAP_ERR=').strip()
+    return (
+        remote_dir,
+        host,
+        None,
+        err_msg or 'Remote QUIC bootstrap failed.',
+    )
+  else:
+    raise RuntimeError(f'Unexpected remote QUIC attach output: {output!r}.')
+
+
+def _prepare_remote_attach_with_quic_bootstrap(
+    args: argparse.Namespace, client_id: str
+) -> tuple[str, dict[str, Any] | None, str | None]:
+  hostname_flag = _title_prefix_hostname_flag(args) or ''
+  pulse_flag = '1' if args.pulseaudio_forwarding else '0'
+  remote_cmd = [
+      'sh',
+      '-c',
+      _REMOTE_ATTACH_PREPARE_QUIC,
+      '_',
+      pulse_flag,
+      hostname_flag,
+      client_id,
+  ]
+  output = _run_remote_stdout(args, remote_cmd)
+  remote_dir, host, payload, bootstrap_err = _parse_remote_attach_quic_output(
+      output, expect_host=bool(hostname_flag)
+  )
+  cache_key = _remote_cache_key(args)
+  _remote_socket_dir_cache[cache_key] = remote_dir
+  if hostname_flag and host is not None:
+    _remote_title_prefix_cache[
+        _TitlePrefixCacheKey(cache_key, hostname_flag)
+    ] = host
+
+  return remote_dir, payload, bootstrap_err
+
+
+def _format_quic_host_port(host: str, port_str: str) -> str:
+  clean_host = host.strip()
+  if clean_host.startswith('[') and clean_host.endswith(']'):
+    return f'{clean_host}:{port_str}'
+  elif ':' in clean_host:
+    return f'[{clean_host}]:{port_str}'
+  else:
+    return f'{clean_host}:{port_str}'
+
+
+def _rewrite_quic_direct_addrs(
+    direct_addrs: Sequence[str], ssh_hostname: str
+) -> list[str]:
+  resolved_host = ssh_hostname.strip()
+  if resolved_host and any(
+      ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in resolved_host
+  ):
+    raise ValueError(f'Invalid SSH hostname for QUIC URI: {ssh_hostname!r}.')
+
+  rewritten: list[str] = []
+  seen: set[str] = set()
+  for raw in direct_addrs:
+    addr = raw.strip()
+    if not addr:
+      continue
+
+    if addr.startswith('['):
+      host_part, sep, port_str = addr[1:].partition(']:')
+      if not sep or not port_str.isdigit():
+        raise ValueError(f'Invalid QUIC direct address {addr!r}.')
+
+    else:
+      host_part, sep, port_str = addr.rpartition(':')
+      if not sep or not host_part or not port_str.isdigit():
+        raise ValueError(f'Invalid QUIC direct address {addr!r}.')
+
+    try:
+      parsed_ip = ipaddress.ip_address(host_part)
+    except ValueError:
+      is_unspecified = False
+    else:
+      is_unspecified = parsed_ip.is_unspecified
+
+    if is_unspecified:
+      if not resolved_host:
+        raise ValueError(
+            f'Cannot resolve unspecified QUIC bind address {addr!r} without an'
+            ' SSH hostname.'
+        )
+
+      candidate = _format_quic_host_port(resolved_host, port_str)
+    else:
+      candidate = _format_quic_host_port(host_part, port_str)
+
+    if candidate not in seen:
+      seen.add(candidate)
+      rewritten.append(candidate)
+
+  return rewritten
+
+
+def _build_quic_endpoint_uri(
+    bootstrap_payload: Mapping[str, object], ssh_hostname: str
+) -> str:
+  raw_id = bootstrap_payload.get('endpoint_id')
+  if not isinstance(raw_id, str) or not _QUIC_ENDPOINT_ID_RE.fullmatch(raw_id):
+    raise ValueError(
+        f'Invalid server endpoint_id in QUIC bootstrap response: {raw_id!r}.'
+    )
+
+  server_id = raw_id.lower()
+  raw_addrs = bootstrap_payload.get('direct_addrs', [])
+  if not isinstance(raw_addrs, list) or not all(
+      isinstance(item, str) for item in raw_addrs
+  ):
+    raise ValueError('Expected string list for QUIC bootstrap direct_addrs.')
+
+  addrs = _rewrite_quic_direct_addrs(raw_addrs, ssh_hostname)
+  relay_url = bootstrap_payload.get('relay_url')
+  if relay_url is not None and not isinstance(relay_url, str):
+    raise ValueError('Expected string or null for QUIC bootstrap relay_url.')
+
+  mdns = bool(bootstrap_payload.get('mdns', False))
+  if not addrs and not relay_url and not mdns:
+    raise ValueError(
+        'QUIC bootstrap response returned no direct addresses, relay_url, or'
+        ' mDNS.'
+    )
+
+  uri = (
+      f'quic://{server_id}@{",".join(addrs)}' if addrs else f'quic://{server_id}'
+  )
+  query_parts: list[str] = []
+  if relay_url:
+    query_parts.append(f'relay={relay_url}')
+
+  if mdns:
+    query_parts.append('mdns=true')
+
+  if query_parts:
+    return f'{uri}?{"&".join(query_parts)}'
+  else:
+    return uri
+
+
+def _forward_sockets_with_retry(
+    args: argparse.Namespace, *, forward_wprs_socket: bool = True
+) -> None:
+  try:
+    if forward_wprs_socket:
+      forward_sockets(args)
+    else:
+      forward_sockets(args, forward_wprs_socket=False)
+
+  except subprocess.CalledProcessError:
+    if check_ssh_tunnel(args):
+      time.sleep(0.25)
+      try:
+        if forward_wprs_socket:
+          cancel_socket_forwards(args)
+          unlink_if_exists(get_wprs_socket_path(args))
+        else:
+          cancel_socket_forwards(args, forward_wprs_socket=False)
+
+        if args.pulseaudio_forwarding:
+          _remove_remote_pulse_socket(args)
+
+        if forward_wprs_socket:
+          forward_sockets(args)
+        else:
+          forward_sockets(args, forward_wprs_socket=False)
+
+        return
+      except subprocess.CalledProcessError:
+        pass
+
+    detach(args)
+    start_ssh_tunnel(args)
+    wait_for_ssh_tunnel(args)
+    prepare_remote_attach(args)
+    if forward_wprs_socket:
+      forward_sockets(args)
+    else:
+      forward_sockets(args, forward_wprs_socket=False)
+
+
+def _attach_ssh(args: argparse.Namespace) -> Capabilities | None:
   if not check_ssh_tunnel(args):
     unlink_if_exists(get_wprs_socket_path(args))
     start_ssh_tunnel(args)
@@ -1875,6 +2333,118 @@ def attach(args: argparse.Namespace) -> Capabilities | None:
       forward_sockets(args)
 
   return maybe_start_wprsc(args)
+
+
+def _attach_quic(
+    args: argparse.Namespace, *, allow_fallback: bool
+) -> Capabilities | None:
+  client_id, local_err = _probe_local_wprsc_quic_id(args)
+  if client_id is None:
+    if not allow_fallback:
+      raise RuntimeError(
+          'QUIC transport requested with --quic-fallback=false, but local'
+          f' wprsc QUIC probe failed: {local_err}'
+      )
+
+    print(
+        f'Warning: QUIC transport unavailable ({local_err}); falling back to'
+        ' SSH transport.',
+        file=sys.stderr,
+    )
+    return _attach_ssh(args)
+
+  if not check_ssh_tunnel(args):
+    unlink_if_exists(get_wprs_socket_path(args))
+    start_ssh_tunnel(args)
+    wait_for_ssh_tunnel(args)
+
+  try:
+    _, payload, bootstrap_err = _prepare_remote_attach_with_quic_bootstrap(
+        args, client_id
+    )
+  except subprocess.CalledProcessError:
+    if check_ssh_tunnel(args):
+      raise
+
+    detach(args)
+    start_ssh_tunnel(args)
+    wait_for_ssh_tunnel(args)
+    _, payload, bootstrap_err = _prepare_remote_attach_with_quic_bootstrap(
+        args, client_id
+    )
+
+  quic_uri: str | None = None
+  if payload is not None:
+    try:
+      ssh_hostname = _resolve_ssh_config(args).hostname or args.destination
+      quic_uri = _build_quic_endpoint_uri(payload, ssh_hostname)
+    except (ValueError, subprocess.CalledProcessError) as ex:
+      bootstrap_err = str(ex)
+
+  if quic_uri is None:
+    reason = bootstrap_err or 'Remote QUIC bootstrap failed.'
+    if not allow_fallback:
+      raise RuntimeError(
+          'QUIC transport requested with --quic-fallback=false, but remote'
+          f' QUIC bootstrap failed: {reason}'
+      )
+
+    print(
+        f'Warning: QUIC bootstrap unavailable ({reason}); falling back to SSH'
+        ' transport.',
+        file=sys.stderr,
+    )
+    _forward_sockets_with_retry(args, forward_wprs_socket=True)
+    return maybe_start_wprsc(args)
+
+  if allow_fallback:
+    _forward_sockets_with_retry(args, forward_wprs_socket=True)
+    return maybe_start_wprsc(
+        args,
+        socket_override=quic_uri,
+        fallback_socket=get_wprs_socket_path(args),
+        transport_override='quic',
+    )
+  else:
+    if args.pulseaudio_forwarding:
+      _forward_sockets_with_retry(args, forward_wprs_socket=False)
+
+    return maybe_start_wprsc(
+        args,
+        socket_override=quic_uri,
+        transport_override='quic',
+    )
+
+
+def attach(args: argparse.Namespace) -> Capabilities | None:
+  if is_local_destination(args):
+    sock_path = get_wprs_socket_path(args)
+    if not os.path.exists(sock_path):
+      raise FileNotFoundError(
+          f'Local wprsd socket not found at {sock_path}. Start wprsd first'
+          ' (e.g., `systemctl --user start wprsd.socket` or run `wprsd`).'
+      )
+    else:
+      return maybe_start_wprsc(args)
+
+  elif is_direct_transport_destination(args):
+    unix_path = _direct_unix_socket_path(args.destination)
+    if unix_path is not None and not os.path.exists(unix_path):
+      raise FileNotFoundError(
+          f'Direct Unix socket not found at {unix_path}. Start wprsd on'
+          f' {args.destination!r} first.'
+      )
+    else:
+      return maybe_start_wprsc(args)
+
+  requested_transport = getattr(args, 'transport', 'ssh')
+  if requested_transport in ('quic', 'auto'):
+    allow_fallback = requested_transport == 'auto' or bool(
+        getattr(args, 'quic_fallback', True)
+    )
+    return _attach_quic(args, allow_fallback=allow_fallback)
+  else:
+    return _attach_ssh(args)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -2111,17 +2681,6 @@ _REMOTE_INFO_PROBE = (
 )
 
 
-def _resolve_binary_path(binary_arg: str) -> str | None:
-  if os.path.sep in binary_arg:
-    return (
-        os.path.abspath(binary_arg)
-        if os.path.isfile(binary_arg) and os.access(binary_arg, os.X_OK)
-        else None
-    )
-  else:
-    return shutil.which(binary_arg)
-
-
 def _resolve_local_wprsd_binary_path(wprsc_arg: str) -> str | None:
   found = shutil.which('wprsd')
   if found is not None:
@@ -2134,65 +2693,6 @@ def _resolve_local_wprsd_binary_path(wprsc_arg: str) -> str | None:
       return os.path.abspath(candidate)
 
   return None
-
-
-def _probe_local_binary(binary_arg: str) -> dict[str, Any]:
-  resolved = _resolve_binary_path(binary_arg)
-  if resolved is None:
-    return {
-        'path': None,
-        'build_info': None,
-        'error': f'Binary {binary_arg!r} not found.',
-    }
-
-  try:
-    proc = subprocess.run(
-        [resolved, '--build-info'],
-        env=os.environ,
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-  except (OSError, subprocess.TimeoutExpired) as ex:
-    return {
-        'path': resolved,
-        'build_info': None,
-        'error': f'Failed running {resolved} --build-info: {ex}',
-    }
-
-  if proc.returncode != 0:
-    detail = (proc.stderr or proc.stdout).strip()
-    suffix = f': {detail}' if detail else ''
-    return {
-        'path': resolved,
-        'build_info': None,
-        'error': (
-            f'{resolved} --build-info exited with status'
-            f' {proc.returncode}{suffix}'
-        ),
-    }
-
-  try:
-    parsed = json.loads(proc.stdout.strip())
-  except ValueError as ex:
-    return {
-        'path': resolved,
-        'build_info': None,
-        'error': f'Invalid JSON from {resolved} --build-info: {ex}',
-    }
-
-  if not isinstance(parsed, dict):
-    return {
-        'path': resolved,
-        'build_info': None,
-        'error': f'Expected JSON object from {resolved} --build-info.',
-    }
-  else:
-    return {
-        'path': resolved,
-        'build_info': parsed,
-        'error': None,
-    }
 
 
 def _stat_kind(mode: int) -> str:
@@ -2664,7 +3164,7 @@ def collect_info_snapshot(
   if wprs_sock_path is not None:
     inspect_sock_path = (
         _direct_unix_socket_path(wprs_sock_path)
-        if direct_dest
+        if '://' in wprs_sock_path
         else wprs_sock_path
     )
     if inspect_sock_path is not None:
@@ -5273,6 +5773,7 @@ _DEST_SUBCOMMANDS = frozenset((
 def _normalize_cli_argv(
     argv: Sequence[str],
     value_options: frozenset[str],
+    flag_options: frozenset[str] = frozenset(),
 ) -> list[str]:
   args = list(argv)
   idx = 0
@@ -5285,6 +5786,10 @@ def _normalize_cli_argv(
       opt_name, sep, _ = token.partition('=')
       if opt_name in value_options:
         idx += 1 if sep else 2
+        continue
+
+      if not sep and opt_name in flag_options:
+        idx += 1
         continue
 
       return args
@@ -5311,6 +5816,15 @@ class _WprsArgumentParser(argparse.ArgumentParser):
         for opt in action.option_strings
     )
 
+  def _flag_option_strings(self) -> frozenset[str]:
+    return frozenset(
+        opt
+        for action in self._actions
+        if action.option_strings and action.nargs == 0
+        for opt in action.option_strings
+        if opt not in ('-h', '--help')
+    )
+
   @overload
   def parse_args(
       self, args: Iterable[str] | None = None, namespace: None = None
@@ -5330,7 +5844,11 @@ class _WprsArgumentParser(argparse.ArgumentParser):
       namespace: _N | None = None,
   ) -> argparse.Namespace | _N:
     raw_args = list(sys.argv[1:] if args is None else args)
-    normalized = _normalize_cli_argv(raw_args, self._value_option_strings())
+    normalized = _normalize_cli_argv(
+        raw_args,
+        self._value_option_strings(),
+        self._flag_option_strings(),
+    )
     if namespace is None:
       parsed: argparse.Namespace | _N = super().parse_args(normalized)
     else:
@@ -5475,6 +5993,35 @@ def build_parser() -> argparse.ArgumentParser:
           ' transport endpoints (forwarded as --allow-insecure-tcp to wprsc).'
       ),
   )
+  transport_group = parser.add_mutually_exclusive_group()
+  transport_group.add_argument(
+      '--transport',
+      choices=['ssh', 'quic', 'auto'],
+      default='ssh',
+      help=(
+          'Transport mode for remote SSH destinations: ssh (default), quic'
+          ' (QUIC via one-shot SSH bootstrap), or auto (prefer QUIC, fall back'
+          ' to SSH).'
+      ),
+  )
+  transport_group.add_argument(
+      '--quic',
+      action='store_const',
+      const='quic',
+      dest='transport',
+      help='Shorthand for --transport=quic.',
+  )
+  parser.add_argument(
+      '--quic-fallback',
+      type=boolean,
+      choices=[True, False],
+      default=True,
+      help=(
+          'When using --transport=quic or --quic, automatically fall back to'
+          ' SSH forwarding if QUIC bootstrap or UDP connectivity fails'
+          ' (default True).'
+      ),
+  )
   parser.add_argument(
       '--additional-ssh-tunnel-args',
       type=shlex.split,
@@ -5567,8 +6114,8 @@ def build_parser() -> argparse.ArgumentParser:
       'attach',
       help=(
           'Start wprsc and connect to a wprsd session (directly for local'
-          ' destinations or unix://, tcp://, vsock:// endpoints; via SSH'
-          ' otherwise).'
+          ' destinations or unix://, tcp://, vsock://, quic:// endpoints; via'
+          ' SSH or QUIC otherwise).'
       ),
   )
   parser_attach.add_argument('destination')

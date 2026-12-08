@@ -71,7 +71,17 @@ use crate::local_shm;
 use crate::prelude::*;
 use crate::server::smithay_handlers::ClientState;
 use crate::transport;
+use crate::transport::MULTI_STREAM_CLOSE_DISPLACED;
+use crate::transport::MULTI_STREAM_CLOSE_NORMAL;
+use crate::transport::MultiStreamClose;
+use crate::transport::MultiStreamConnection;
+use crate::transport::MultiStreamDialer;
+use crate::transport::MultiStreamListener;
+use crate::transport::MultiStreamListenerClose;
+use crate::transport::ServerTransportListener;
+use crate::transport::TransportConnection;
 use crate::transport::TransportEndpoint;
+use crate::transport::TransportLane;
 use crate::transport::TransportListener;
 use crate::transport::TransportStream;
 use crate::utils;
@@ -442,6 +452,16 @@ pub trait Serializable:
 {
     fn priority(&self) -> OutboundPriority;
 
+    /// Returns the multi-stream transport lane for this message (used on QUIC;
+    /// single-stream transports continue to schedule strictly by [`Self::priority`]).
+    fn transport_lane(&self) -> TransportLane {
+        match self.priority() {
+            OutboundPriority::High => TransportLane::Interactive,
+            OutboundPriority::Normal => TransportLane::Primary,
+            OutboundPriority::Bulk => TransportLane::Bulk,
+        }
+    }
+
     /// Attempts to fold `newer` into `self` when both sit back-to-back in the
     /// same outbound priority lane.
     fn try_coalesce(&mut self, newer: Self) -> CoalesceOutcome<Self>
@@ -568,6 +588,51 @@ impl Serializable for Event {
         }
     }
 
+    fn transport_lane(&self) -> TransportLane {
+        match self {
+            Self::Heartbeat { .. }
+            | Self::FrameAck { .. }
+            | Self::PointerFrame(_)
+            | Self::PointerRelativeMotion(_)
+            | Self::PointerGesture(_)
+            | Self::KeyboardEvent(_)
+            | Self::Touch(_)
+            | Self::Tablet(_) => TransportLane::Interactive,
+            Self::Selection(wayland::SelectionMessage::Data { .. })
+            | Self::Data(wayland::DataEvent::TransferData(..) | wayland::DataEvent::FileDrop(_))
+            | Self::LoopbackOpen { .. }
+            | Self::LoopbackData { .. }
+            | Self::LoopbackClose { .. } => TransportLane::Bulk,
+            Self::Output(_)
+            | Self::PointerConstraint(_)
+            | Self::TextInput(_)
+            | Self::IdleNotify(_)
+            | Self::KeyboardShortcutsInhibit(_)
+            | Self::Toplevel(_)
+            | Self::Popup(_)
+            | Self::Selection(
+                wayland::SelectionMessage::Offer { .. } | wayland::SelectionMessage::Read { .. },
+            )
+            | Self::Data(
+                wayland::DataEvent::SourceEvent(_) | wayland::DataEvent::DestinationEvent(_),
+            )
+            | Self::Surface(_)
+            | Self::SetCompressionMode(_)
+            | Self::SetAdaptiveHybrid(_)
+            | Self::SetTileCacheConfig(_)
+            | Self::SetFileDndEnabled(_)
+            | Self::SessionLocked(_)
+            | Self::ToplevelIconSizes(_)
+            | Self::ActivationTokenDone { .. }
+            | Self::LocalShmSlotReleased { .. }
+            | Self::LocalDmabufHostCaps(_)
+            | Self::LocalDmabufBufferReleased { .. }
+            | Self::OpenUrlResult(_)
+            | Self::QueryServerInfo { .. }
+            | Self::SetLogLevel { .. } => TransportLane::Primary,
+        }
+    }
+
     fn try_coalesce(&mut self, newer: Self) -> CoalesceOutcome<Self> {
         match (self, newer) {
             (Self::PointerFrame(older_evs), Self::PointerFrame(newer_evs)) => {
@@ -651,6 +716,13 @@ where
         match self {
             Self::Object(obj) => obj.priority(),
             Self::RawBuffer(_) | Self::VideoFrame(_) => OutboundPriority::Normal,
+        }
+    }
+
+    pub fn transport_lane(&self) -> TransportLane {
+        match self {
+            Self::Object(obj) => obj.transport_lane(),
+            Self::RawBuffer(_) | Self::VideoFrame(_) => TransportLane::Primary,
         }
     }
 }
@@ -854,6 +926,25 @@ impl<T> PrioritySender<T> {
         // `RawBuffer` or `VideoFrame` streaming; a full bounded(1) channel
         // already has a wakeup queued.
         _ = self.high_notify_tx.try_send(());
+        drop(dropped);
+    }
+
+    /// Closes this lane immediately, discarding queued items without emitting a
+    /// `MessageType::Displaced` control frame.
+    fn close_and_drop_queued(&self) {
+        let dropped = {
+            let mut state = self.inner.state.lock().unwrap();
+            state.sender_closed = true;
+            self.inner.high_len.store(0, Ordering::SeqCst);
+            self.inner.queued_len.store(0, Ordering::Release);
+            (
+                mem::take(&mut state.high),
+                mem::take(&mut state.normal),
+                mem::take(&mut state.bulk),
+            )
+        };
+        self.inner.not_empty.notify_all();
+        self.inner.bulk_space.notify_all();
         drop(dropped);
     }
 }
@@ -1110,17 +1201,86 @@ fn priority_channel<T>() -> (PrioritySender<T>, PriorityReceiver<T>) {
     )
 }
 
+enum ConnectionSender<T> {
+    Single(PrioritySender<T>),
+    Multi {
+        primary: PrioritySender<T>,
+        interactive: PrioritySender<T>,
+        bulk: PrioritySender<T>,
+    },
+}
+
+impl<T> ConnectionSender<T> {
+    fn mark_displaced(&self) {
+        match self {
+            Self::Single(sender) => sender.mark_displaced(),
+            Self::Multi {
+                primary,
+                interactive,
+                bulk,
+            } => {
+                primary.mark_displaced();
+                interactive.close_and_drop_queued();
+                bulk.close_and_drop_queued();
+            },
+        }
+    }
+
+    fn bulk_queue_inner(&self) -> Arc<PriorityQueueInner<T>> {
+        match self {
+            Self::Single(sender) => sender.inner.clone(),
+            Self::Multi { bulk, .. } => bulk.inner.clone(),
+        }
+    }
+}
+
+impl<T: Coalesce> ConnectionSender<T> {
+    fn send(&self, priority: OutboundPriority, lane: TransportLane, item: T) -> bool {
+        match self {
+            Self::Single(sender) => sender.send(priority, item),
+            Self::Multi {
+                primary,
+                interactive,
+                bulk,
+            } => match lane {
+                TransportLane::Primary => primary.send(OutboundPriority::Normal, item),
+                TransportLane::Interactive => interactive.send(OutboundPriority::Normal, item),
+                TransportLane::Bulk => bulk.send(OutboundPriority::Bulk, item),
+            },
+        }
+    }
+}
+
+enum SessionCloseHandle {
+    ByteStream(TransportStream),
+    MultiStream(Arc<dyn MultiStreamClose>),
+}
+
+impl SessionCloseHandle {
+    fn close_local(&self) {
+        match self {
+            Self::ByteStream(stream) => {
+                // Ignore ENOTCONN when the peer already closed the socket.
+                _ = stream.shutdown(Shutdown::Both);
+            },
+            Self::MultiStream(handle) => {
+                handle.close(MULTI_STREAM_CLOSE_NORMAL, b"local close");
+            },
+        }
+    }
+}
+
 enum ConnectionSession<T> {
     Disconnected,
     Pending {
         conn_id: u64,
-        sender: PrioritySender<T>,
-        stream: Option<TransportStream>,
+        sender: ConnectionSender<T>,
+        close_handle: Option<SessionCloseHandle>,
     },
     Active {
         conn_id: u64,
-        sender: PrioritySender<T>,
-        stream: Option<TransportStream>,
+        sender: ConnectionSender<T>,
+        close_handle: Option<SessionCloseHandle>,
     },
 }
 
@@ -1149,21 +1309,28 @@ impl<T> ConnectionSlot<T> {
         Self::new_disconnected()
     }
 
-    fn new_client(sender: PrioritySender<T>, stream: Option<TransportStream>) -> Arc<Self> {
+    fn new_client(
+        sender: ConnectionSender<T>,
+        close_handle: Option<SessionCloseHandle>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ConnectionState {
                 next_conn_id: 1,
                 session: ConnectionSession::Active {
                     conn_id: 1,
                     sender,
-                    stream,
+                    close_handle,
                 },
                 disconnect_reason: None,
             }),
         })
     }
 
-    fn begin_connection(&self, sender: PrioritySender<T>, stream: Option<TransportStream>) -> u64 {
+    fn begin_connection(
+        &self,
+        sender: ConnectionSender<T>,
+        close_handle: Option<SessionCloseHandle>,
+    ) -> u64 {
         let (conn_id, _old_session) = {
             let mut guard = self.state.lock().unwrap();
             guard.next_conn_id += 1;
@@ -1173,7 +1340,7 @@ impl<T> ConnectionSlot<T> {
                 ConnectionSession::Pending {
                     conn_id,
                     sender,
-                    stream,
+                    close_handle,
                 },
             );
             (conn_id, old)
@@ -1192,15 +1359,18 @@ impl<T> ConnectionSlot<T> {
         ) {
             return false;
         }
-        let ConnectionSession::Pending { sender, stream, .. } =
-            mem::replace(&mut guard.session, ConnectionSession::Disconnected)
+        let ConnectionSession::Pending {
+            sender,
+            close_handle,
+            ..
+        } = mem::replace(&mut guard.session, ConnectionSession::Disconnected)
         else {
             unreachable!();
         };
         guard.session = ConnectionSession::Active {
             conn_id,
             sender,
-            stream,
+            close_handle,
         };
         true
     }
@@ -1280,12 +1450,11 @@ impl<T> ConnectionSlot<T> {
             mem::replace(&mut guard.session, ConnectionSession::Disconnected)
         };
         if let ConnectionSession::Active {
-            stream: Some(stream),
+            close_handle: Some(close_handle),
             ..
         } = old_session
         {
-            // Ignore ENOTCONN when the peer already closed the socket.
-            _ = stream.shutdown(Shutdown::Both);
+            close_handle.close_local();
         }
         true
     }
@@ -1331,7 +1500,8 @@ where
         let guard = self.0.state.lock().unwrap();
         if let ConnectionSession::Active { sender, .. } = &guard.session {
             let priority = msg.priority();
-            return sender.send(priority, msg);
+            let lane = msg.transport_lane();
+            return sender.send(priority, lane, msg);
         }
         false
     }
@@ -1348,7 +1518,8 @@ where
             && *conn_id == expected_conn_id
         {
             let priority = msg.priority();
-            return sender.send(priority, msg);
+            let lane = msg.transport_lane();
+            return sender.send(priority, lane, msg);
         }
         false
     }
@@ -1378,7 +1549,7 @@ where
             } = &guard.session
                 && *conn_id == expected_conn_id
             {
-                sender.inner.clone()
+                sender.bulk_queue_inner()
             } else {
                 return false;
             }
@@ -1721,6 +1892,21 @@ where
     ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
+    write_loop_with_displaced_hook(stream, input_channel, |_| {})
+}
+
+fn write_loop_with_displaced_hook<W, ST, F>(
+    stream: W,
+    input_channel: PriorityReceiver<SendType<ST>>,
+    on_displaced: F,
+) -> Result<()>
+where
+    W: Write,
+    F: FnOnce(&mut W),
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
     let mut stream = BufWriter::with_capacity(transport::write_buffer_capacity(), stream);
 
     let mut compressor = ObjectCompressor::new(1).location(loc!())?;
@@ -1734,6 +1920,7 @@ where
                     .framed_write(&mut stream)
                     .location(loc!())?;
                 stream.flush().location(loc!())?;
+                on_displaced(stream.get_mut());
                 return Ok(());
             },
             PriorityRecv::Closed => return Ok(()),
@@ -1837,7 +2024,10 @@ where
                     TileStreamWriteOutcome::Completed(compressed_size) => {
                         (uncompressed_size, compressed_size)
                     },
-                    TileStreamWriteOutcome::Displaced => return Ok(()),
+                    TileStreamWriteOutcome::Displaced => {
+                        on_displaced(stream.get_mut());
+                        return Ok(());
+                    },
                 }
             },
             SendType::VideoFrame(pending) => {
@@ -1865,6 +2055,7 @@ where
                             .framed_write(&mut stream)
                             .location(loc!())?;
                         stream.flush().location(loc!())?;
+                        on_displaced(stream.get_mut());
                         return Ok(());
                     },
                 };
@@ -1907,7 +2098,7 @@ where
 
 enum ServerControlMsg {
     IncomingClient {
-        stream: TransportStream,
+        conn: TransportConnection,
         handshake: ClientHandshake,
     },
     PeerReadEnded {
@@ -1916,13 +2107,25 @@ enum ServerControlMsg {
     Shutdown,
 }
 
+enum ActivePeerTransport {
+    ByteStream {
+        stream: TransportStream,
+        read_thread: thread::JoinHandle<ReadLoopExit>,
+        write_thread: thread::JoinHandle<Result<()>>,
+        write_done_rx: Receiver<()>,
+    },
+    MultiStream {
+        close_handle: Arc<dyn MultiStreamClose>,
+        read_threads: [thread::JoinHandle<ReadLoopExit>; 3],
+        write_threads: [thread::JoinHandle<Result<()>>; 3],
+        primary_write_done_rx: Receiver<()>,
+    },
+}
+
 struct ActivePeer {
     conn_id: u64,
-    stream: TransportStream,
     cancelled: Arc<AtomicBool>,
-    read_thread: thread::JoinHandle<ReadLoopExit>,
-    write_thread: thread::JoinHandle<Result<()>>,
-    write_done_rx: Receiver<()>,
+    transport: ActivePeerTransport,
 }
 
 struct PendingHandshakeGuard {
@@ -1975,6 +2178,34 @@ fn drain_and_drop_stream(mut stream: TransportStream) {
     drop(stream);
 }
 
+fn reject_connection_with_handshake(
+    conn: TransportConnection,
+    reply: &ServerHandshake,
+    close_reason: &[u8],
+) {
+    match conn {
+        TransportConnection::ByteStream(mut stream) => {
+            _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
+            _ = reply.write_to(&mut stream);
+            _ = stream.flush();
+            _ = stream.shutdown(Shutdown::Both);
+            drain_and_drop_stream(stream);
+        },
+        TransportConnection::MultiStream(mut multi) => {
+            _ = multi
+                .primary
+                .write
+                .set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
+            _ = reply.write_to(&mut multi.primary.write);
+            _ = multi.primary.write.flush();
+            _ = multi.primary.write.finish_stream();
+            multi
+                .close_handle
+                .close(MULTI_STREAM_CLOSE_NORMAL, close_reason);
+        },
+    }
+}
+
 #[instrument(skip(stream, control_tx, shutdown, server_version), level = "debug")]
 fn handle_incoming_handshake(
     mut stream: TransportStream,
@@ -2007,11 +2238,11 @@ fn handle_incoming_handshake(
             local_server_schema = %server_version,
             "Rejecting incoming wprsc connection due to incompatible serialization schema hash; ensure both wprsc and wprsd are built from compatible wprs versions.",
         );
-        // Best-effort rejection reply and teardown on mismatched probe socket.
-        _ = ServerHandshake::version_mismatch(server_version).write_to(&mut stream);
-        _ = stream.flush();
-        _ = stream.shutdown(Shutdown::Both);
-        drain_and_drop_stream(stream);
+        reject_connection_with_handshake(
+            TransportConnection::ByteStream(stream),
+            &ServerHandshake::version_mismatch(server_version),
+            b"version mismatch",
+        );
         return;
     }
     if shutdown.load(Ordering::Acquire) {
@@ -2019,13 +2250,100 @@ fn handle_incoming_handshake(
         return;
     }
     // Ignore send error when the server coordinator is already shutting down.
-    _ = control_tx.send(ServerControlMsg::IncomingClient { stream, handshake });
+    _ = control_tx.send(ServerControlMsg::IncomingClient {
+        conn: TransportConnection::ByteStream(stream),
+        handshake,
+    });
+}
+
+#[instrument(skip(conn, control_tx, shutdown, server_version), level = "debug")]
+fn handle_incoming_multi_handshake(
+    mut conn: MultiStreamConnection,
+    server_version: &str,
+    control_tx: &Sender<ServerControlMsg>,
+    shutdown: &AtomicBool,
+) {
+    if shutdown.load(Ordering::Acquire) {
+        conn.close_handle
+            .close(MULTI_STREAM_CLOSE_NORMAL, b"shutdown");
+        return;
+    }
+    if let Err(err) = conn
+        .primary
+        .read
+        .set_read_timeout(Some(SERVER_HANDSHAKE_READ_TIMEOUT))
+        .and_then(|()| {
+            conn.primary
+                .write
+                .set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT))
+        })
+    {
+        debug!("Failed to configure handshake timeouts on incoming multi-stream connection: {err}");
+        conn.close_handle
+            .close(MULTI_STREAM_CLOSE_NORMAL, b"timeout config error");
+        return;
+    }
+    let handshake = match ClientHandshake::read_from(&mut conn.primary.read) {
+        Ok(hs) => hs,
+        Err(err) => {
+            debug!("Rejecting incoming multi-stream connection with invalid handshake: {err:#}");
+            conn.close_handle
+                .close(MULTI_STREAM_CLOSE_NORMAL, b"invalid handshake");
+            return;
+        },
+    };
+    if handshake.version != server_version {
+        warn!(
+            remote_client_schema = %handshake.version,
+            local_server_schema = %server_version,
+            "Rejecting incoming wprsc connection due to incompatible serialization schema hash; ensure both wprsc and wprsd are built from compatible wprs versions.",
+        );
+        reject_connection_with_handshake(
+            TransportConnection::MultiStream(conn),
+            &ServerHandshake::version_mismatch(server_version),
+            b"version mismatch",
+        );
+        return;
+    }
+    if shutdown.load(Ordering::Acquire) {
+        conn.close_handle
+            .close(MULTI_STREAM_CLOSE_NORMAL, b"shutdown");
+        return;
+    }
+    _ = control_tx.send(ServerControlMsg::IncomingClient {
+        conn: TransportConnection::MultiStream(conn),
+        handshake,
+    });
+}
+
+#[derive(Clone)]
+enum AcceptStopper {
+    ByteStream(LoopSignal),
+    MultiStream(Arc<dyn MultiStreamListenerClose>),
+}
+
+impl AcceptStopper {
+    fn wake(&self) {
+        match self {
+            Self::ByteStream(signal) => signal.wakeup(),
+            Self::MultiStream(close_handle) => close_handle.close(),
+        }
+    }
+}
+
+fn wake_all_server_accepts(shutdown: &AtomicBool, accept_stoppers: &[AcceptStopper]) {
+    shutdown.store(true, Ordering::Release);
+    for stopper in accept_stoppers {
+        stopper.wake();
+    }
 }
 
 fn server_accept_loop(
     listener: TransportListener,
     control_tx: Sender<ServerControlMsg>,
     shutdown: Arc<AtomicBool>,
+    pending_handshakes: Arc<AtomicUsize>,
+    active_listeners: Arc<AtomicUsize>,
     server_version: Arc<str>,
     ready_tx: Sender<Result<LoopSignal>>,
 ) {
@@ -2037,7 +2355,6 @@ fn server_accept_loop(
         },
     };
     let loop_signal = event_loop.get_signal();
-    let pending_handshakes = Arc::new(AtomicUsize::new(0));
     let cb_control_tx = control_tx.clone();
     let cb_shutdown = shutdown.clone();
 
@@ -2102,7 +2419,6 @@ fn server_accept_loop(
                         Err(err) => {
                             if !cb_shutdown.load(Ordering::Acquire) {
                                 warn!("TransportListener accept failed: {err}; stopping accept loop.");
-                                cb_shutdown.store(true, Ordering::Release);
                             }
                             return Ok(PostAction::Remove);
                         },
@@ -2122,9 +2438,9 @@ fn server_accept_loop(
 
     // Drive `dispatch()` against our monotonic `shutdown` flag (rather than
     // `EventLoop::run`, which clears calloop's internal stop flag on entry) so
-    // an early `wake_server_accept` can never be lost, and dropping `listener`
-    // closes only this process's fd without `shutdown(SHUT_RDWR)` killing a
-    // systemd-owned listening socket across restarts.
+    // an early wakeup can never be lost, and dropping `listener` closes only
+    // this process's fd without `shutdown(SHUT_RDWR)` killing a systemd-owned
+    // listening socket across restarts.
     while !shutdown.load(Ordering::Acquire) {
         if let Err(err) = event_loop.dispatch(None, &mut ()) {
             if !shutdown.load(Ordering::Acquire) {
@@ -2133,7 +2449,54 @@ fn server_accept_loop(
             break;
         }
     }
-    _ = control_tx.send(ServerControlMsg::Shutdown);
+    if active_listeners.fetch_sub(1, Ordering::AcqRel) == 1 {
+        _ = control_tx.send(ServerControlMsg::Shutdown);
+    }
+}
+
+fn server_accept_loop_multi(
+    listener: Box<dyn MultiStreamListener>,
+    control_tx: Sender<ServerControlMsg>,
+    shutdown: Arc<AtomicBool>,
+    pending_handshakes: Arc<AtomicUsize>,
+    active_listeners: Arc<AtomicUsize>,
+    server_version: Arc<str>,
+) {
+    while !shutdown.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok(conn) => {
+                if shutdown.load(Ordering::Acquire) {
+                    conn.close_handle
+                        .close(MULTI_STREAM_CLOSE_NORMAL, b"shutdown");
+                    break;
+                }
+                let Some(guard) = PendingHandshakeGuard::try_acquire(&pending_handshakes) else {
+                    warn!(
+                        limit = MAX_CONCURRENT_HANDSHAKES,
+                        "Dropping incoming multi-stream connection: too many concurrent handshakes in progress.",
+                    );
+                    conn.close_handle.close(MULTI_STREAM_CLOSE_NORMAL, b"busy");
+                    continue;
+                };
+                let control_tx = control_tx.clone();
+                let shutdown = shutdown.clone();
+                let server_version = server_version.clone();
+                thread::spawn(move || {
+                    let _guard = guard;
+                    handle_incoming_multi_handshake(conn, &server_version, &control_tx, &shutdown);
+                });
+            },
+            Err(err) => {
+                if !shutdown.load(Ordering::Acquire) {
+                    warn!("Multi-stream listener accept stopped: {err}");
+                }
+                break;
+            },
+        }
+    }
+    if active_listeners.fetch_sub(1, Ordering::AcqRel) == 1 {
+        _ = control_tx.send(ServerControlMsg::Shutdown);
+    }
 }
 
 #[instrument(
@@ -2158,56 +2521,105 @@ where
 {
     let ActivePeer {
         conn_id,
-        stream,
         cancelled,
-        read_thread,
-        write_thread,
-        write_done_rx,
+        transport,
     } = active_peer;
 
-    if displaced {
-        cancelled.store(true, Ordering::Release);
-        // Bound any flush of `MessageType::Displaced` so a dead/wedged peer
-        // never stalls the incoming client.
-        _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
-        slot.displace_connection(conn_id);
-        if write_done_rx
-            .recv_timeout(SERVER_CONTROL_WRITE_TIMEOUT)
-            .is_err()
-        {
-            debug!(
-                conn_id,
-                timeout = ?SERVER_CONTROL_WRITE_TIMEOUT,
-                "Displaced peer writer did not finish within timeout; force-closing socket.",
-            );
-        }
-    } else {
-        if !notify_server {
-            cancelled.store(true, Ordering::Release);
-        }
-        slot.end_connection(conn_id);
-    }
+    match transport {
+        ActivePeerTransport::ByteStream {
+            stream,
+            read_thread,
+            write_thread,
+            write_done_rx,
+        } => {
+            if displaced {
+                cancelled.store(true, Ordering::Release);
+                // Bound any flush of `MessageType::Displaced` so a dead/wedged peer
+                // never stalls the incoming client.
+                _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
+                slot.displace_connection(conn_id);
+                if write_done_rx
+                    .recv_timeout(SERVER_CONTROL_WRITE_TIMEOUT)
+                    .is_err()
+                {
+                    debug!(
+                        conn_id,
+                        timeout = ?SERVER_CONTROL_WRITE_TIMEOUT,
+                        "Displaced peer writer did not finish within timeout; force-closing socket.",
+                    );
+                }
+            } else {
+                if !notify_server {
+                    cancelled.store(true, Ordering::Release);
+                }
+                slot.end_connection(conn_id);
+            }
 
-    // Shut down the socket before joining so a blocked `read()` or `write()`
-    // wakes immediately. Ignore ENOTCONN when the peer already closed.
-    _ = stream.shutdown(Shutdown::Both);
+            // Shut down the socket before joining so a blocked `read()` or `write()`
+            // wakes immediately. Ignore ENOTCONN when the peer already closed.
+            _ = stream.shutdown(Shutdown::Both);
 
-    let write_res = match write_thread.join() {
-        Ok(res) => res,
-        Err(payload) => std::panic::resume_unwind(payload),
-    };
-    debug!(conn_id, "write thread joined: {write_res:?}");
+            let write_res = match write_thread.join() {
+                Ok(res) => res,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            debug!(conn_id, "write thread joined: {write_res:?}");
 
-    let read_exit = match read_thread.join() {
-        Ok(exit) => exit,
-        Err(payload) => std::panic::resume_unwind(payload),
-    };
-    debug!(conn_id, "read thread joined: {read_exit:?}");
+            let read_exit = match read_thread.join() {
+                Ok(exit) => exit,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            debug!(conn_id, "read thread joined: {read_exit:?}");
 
-    if displaced {
-        drain_and_drop_stream(stream);
-    } else {
-        drop(stream);
+            if displaced {
+                drain_and_drop_stream(stream);
+            } else {
+                drop(stream);
+            }
+        },
+        ActivePeerTransport::MultiStream {
+            close_handle,
+            read_threads,
+            write_threads,
+            primary_write_done_rx,
+        } => {
+            if displaced {
+                cancelled.store(true, Ordering::Release);
+                slot.displace_connection(conn_id);
+                if primary_write_done_rx
+                    .recv_timeout(SERVER_CONTROL_WRITE_TIMEOUT)
+                    .is_err()
+                {
+                    debug!(
+                        conn_id,
+                        timeout = ?SERVER_CONTROL_WRITE_TIMEOUT,
+                        "Displaced multi-stream primary writer did not finish within timeout; force-closing connection.",
+                    );
+                }
+                close_handle.close(MULTI_STREAM_CLOSE_DISPLACED, b"displaced");
+            } else {
+                if !notify_server {
+                    cancelled.store(true, Ordering::Release);
+                }
+                slot.end_connection(conn_id);
+                close_handle.close(MULTI_STREAM_CLOSE_NORMAL, b"closed");
+            }
+
+            for write_thread in write_threads {
+                let write_res = match write_thread.join() {
+                    Ok(res) => res,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                };
+                debug!(conn_id, "multi-stream write thread joined: {write_res:?}");
+            }
+            for read_thread in read_threads {
+                let read_exit = match read_thread.join() {
+                    Ok(exit) => exit,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                };
+                debug!(conn_id, "multi-stream read thread joined: {read_exit:?}");
+            }
+        },
     }
 
     if notify_server {
@@ -2219,11 +2631,6 @@ where
     }
 }
 
-fn wake_server_accept(shutdown: &AtomicBool, accept_signal: &LoopSignal) {
-    shutdown.store(true, Ordering::Release);
-    accept_signal.wakeup();
-}
-
 #[instrument(skip_all, level = "debug")]
 fn server_coordinator_loop<ST, RT>(
     control_rx: Receiver<ServerControlMsg>,
@@ -2233,7 +2640,7 @@ fn server_coordinator_loop<ST, RT>(
     options: ServerOptions,
     server_version: Arc<str>,
     shutdown: Arc<AtomicBool>,
-    accept_signal: LoopSignal,
+    accept_stoppers: Vec<AcceptStopper>,
 ) where
     ST: Serializable,
     ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
@@ -2256,17 +2663,14 @@ fn server_coordinator_loop<ST, RT>(
                 {
                     let peer = active_peer.take().unwrap();
                     if !teardown_active_peer(peer, false, true, &slot, &read_channel_tx) {
-                        wake_server_accept(&shutdown, &accept_signal);
+                        wake_all_server_accepts(&shutdown, &accept_stoppers);
                         break;
                     }
                 }
             },
-            ServerControlMsg::IncomingClient {
-                mut stream,
-                handshake,
-            } => {
+            ServerControlMsg::IncomingClient { conn, handshake } => {
                 if shutdown.load(Ordering::Acquire) {
-                    _ = stream.shutdown(Shutdown::Both);
+                    conn.close_now(MULTI_STREAM_CLOSE_NORMAL, b"shutdown");
                     break;
                 }
                 let decision = decide_handshake(
@@ -2283,12 +2687,11 @@ fn server_coordinator_loop<ST, RT>(
                             local_server_schema = %server_version,
                             "Rejecting incoming wprsc connection due to incompatible serialization schema hash; ensure both wprsc and wprsd are built from compatible wprs versions.",
                         );
-                        _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
-                        _ = ServerHandshake::version_mismatch(server_version.as_ref())
-                            .write_to(&mut stream);
-                        _ = stream.flush();
-                        _ = stream.shutdown(Shutdown::Both);
-                        drain_and_drop_stream(stream);
+                        reject_connection_with_handshake(
+                            conn,
+                            &ServerHandshake::version_mismatch(server_version.as_ref()),
+                            b"version mismatch",
+                        );
                     },
                     HandshakeDecision::RejectAlreadyConnected => {
                         info!(
@@ -2296,12 +2699,11 @@ fn server_coordinator_loop<ST, RT>(
                             allow_force_disconnect = options.allow_force_disconnect,
                             "Rejecting incoming wprsc connection: another client is already connected.",
                         );
-                        _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
-                        _ = ServerHandshake::already_connected(server_version.as_ref())
-                            .write_to(&mut stream);
-                        _ = stream.flush();
-                        _ = stream.shutdown(Shutdown::Both);
-                        drain_and_drop_stream(stream);
+                        reject_connection_with_handshake(
+                            conn,
+                            &ServerHandshake::already_connected(server_version.as_ref()),
+                            b"already connected",
+                        );
                     },
                     HandshakeDecision::DisplaceAndAccept | HandshakeDecision::Accept => {
                         if let Some(old_peer) = active_peer.take() {
@@ -2311,111 +2713,262 @@ fn server_coordinator_loop<ST, RT>(
                             );
                             if !teardown_active_peer(old_peer, true, true, &slot, &read_channel_tx)
                             {
-                                _ = stream.shutdown(Shutdown::Both);
-                                wake_server_accept(&shutdown, &accept_signal);
+                                conn.close_now(MULTI_STREAM_CLOSE_NORMAL, b"shutdown");
+                                wake_all_server_accepts(&shutdown, &accept_stoppers);
                                 break;
                             }
                         }
-                        _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
-                        let prepared_probe = if options.allow_local_shm
-                            && handshake.local_shm
-                            && stream.supports_local_fd_passing()
-                        {
-                            local_shm::prepare_server_local_shm_probe()
-                        } else {
-                            None
-                        };
-                        if let Err(err) = ServerHandshake::accepted_with_local_shm_probe(
-                            server_version.as_ref(),
-                            prepared_probe.is_some(),
-                        )
-                        .write_to(&mut stream)
-                        .and_then(|()| stream.flush().location(loc!()))
-                        {
-                            warn!(
-                                "Failed to send handshake acceptance to incoming client: {err:#}"
-                            );
-                            _ = stream.shutdown(Shutdown::Both);
-                            continue;
-                        }
-                        let local_fd_channel = if let Some(probe) = prepared_probe {
-                            let unix_stream = stream
-                                .as_unix_mut()
-                                .expect("supports_local_fd_passing holds only for Unix streams");
-                            match local_shm::run_server_local_shm_probe(
-                                unix_stream,
-                                probe,
-                                SERVER_HANDSHAKE_READ_TIMEOUT,
-                            ) {
-                                Ok(chan) => chan,
-                                Err(err) => {
-                                    warn!("Local SHM probe failed during client attach: {err:#}");
+
+                        match conn {
+                            TransportConnection::ByteStream(mut stream) => {
+                                _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
+                                let prepared_probe = if options.allow_local_shm
+                                    && handshake.local_shm
+                                    && stream.supports_local_fd_passing()
+                                {
+                                    local_shm::prepare_server_local_shm_probe()
+                                } else {
+                                    None
+                                };
+                                if let Err(err) = ServerHandshake::accepted_with_local_shm_probe(
+                                    server_version.as_ref(),
+                                    prepared_probe.is_some(),
+                                )
+                                .write_to(&mut stream)
+                                .and_then(|()| stream.flush().location(loc!()))
+                                {
+                                    warn!(
+                                        "Failed to send handshake acceptance to incoming client: {err:#}"
+                                    );
                                     _ = stream.shutdown(Shutdown::Both);
                                     continue;
-                                },
-                            }
-                        } else {
-                            None
-                        };
-                        if let Err(err) = stream
-                            .set_read_timeout(None)
-                            .and_then(|()| stream.set_write_timeout(None))
-                        {
-                            warn!("Failed to clear handshake timeouts on client socket: {err}");
-                            _ = stream.shutdown(Shutdown::Both);
-                            continue;
-                        }
-                        let (slot_stream, read_stream, write_stream) =
-                            match (stream.try_clone(), stream.try_clone(), stream.try_clone()) {
-                                (Ok(s), Ok(r), Ok(w)) => (s, r, w),
-                                (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
-                                    warn!("Failed to clone accepted client socket: {err}");
+                                }
+                                let local_fd_channel = if let Some(probe) = prepared_probe {
+                                    let unix_stream = stream.as_unix_mut().expect(
+                                        "supports_local_fd_passing holds only for Unix streams",
+                                    );
+                                    match local_shm::run_server_local_shm_probe(
+                                        unix_stream,
+                                        probe,
+                                        SERVER_HANDSHAKE_READ_TIMEOUT,
+                                    ) {
+                                        Ok(chan) => chan,
+                                        Err(err) => {
+                                            warn!(
+                                                "Local SHM probe failed during client attach: {err:#}"
+                                            );
+                                            _ = stream.shutdown(Shutdown::Both);
+                                            continue;
+                                        },
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Err(err) = stream
+                                    .set_read_timeout(None)
+                                    .and_then(|()| stream.set_write_timeout(None))
+                                {
+                                    warn!(
+                                        "Failed to clear handshake timeouts on client socket: {err}"
+                                    );
                                     _ = stream.shutdown(Shutdown::Both);
                                     continue;
-                                },
-                            };
-                        let (conn_tx, conn_rx) = priority_channel();
-                        let conn_id = slot.begin_connection(conn_tx, Some(slot_stream));
-                        let attach_info = ClientAttachInfo {
-                            cache_resume: handshake.cache_resume,
-                            tile_cache_l2: handshake.tile_cache_l2,
-                            local_fd_channel,
-                            supported_video_codecs: handshake.supported_video_codecs,
-                        };
-                        info!(conn_id, "wprs client connected");
-                        if read_channel_tx
-                            .send((conn_id, RecvType::Connected(attach_info)))
-                            .is_err()
-                        {
-                            slot.end_connection(conn_id);
-                            _ = stream.shutdown(Shutdown::Both);
-                            wake_server_accept(&shutdown, &accept_signal);
-                            break;
+                                }
+                                let (slot_stream, read_stream, write_stream) = match (
+                                    stream.try_clone(),
+                                    stream.try_clone(),
+                                    stream.try_clone(),
+                                ) {
+                                    (Ok(s), Ok(r), Ok(w)) => (s, r, w),
+                                    (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+                                        warn!("Failed to clone accepted client socket: {err}");
+                                        _ = stream.shutdown(Shutdown::Both);
+                                        continue;
+                                    },
+                                };
+                                let (conn_tx, conn_rx) = priority_channel();
+                                let conn_id = slot.begin_connection(
+                                    ConnectionSender::Single(conn_tx),
+                                    Some(SessionCloseHandle::ByteStream(slot_stream)),
+                                );
+                                let attach_info = ClientAttachInfo {
+                                    cache_resume: handshake.cache_resume,
+                                    tile_cache_l2: handshake.tile_cache_l2,
+                                    local_fd_channel,
+                                    supported_video_codecs: handshake.supported_video_codecs,
+                                };
+                                info!(conn_id, "wprs client connected");
+                                if read_channel_tx
+                                    .send((conn_id, RecvType::Connected(attach_info)))
+                                    .is_err()
+                                {
+                                    slot.end_connection(conn_id);
+                                    _ = stream.shutdown(Shutdown::Both);
+                                    wake_all_server_accepts(&shutdown, &accept_stoppers);
+                                    break;
+                                }
+                                let cancelled = Arc::new(AtomicBool::new(false));
+                                let (write_done_tx, write_done_rx) = crossbeam_channel::bounded(1);
+                                let read_tx = read_channel_tx.clone();
+                                let ended_tx = peer_ended_tx.clone();
+                                let read_cancelled = cancelled.clone();
+                                let read_thread = thread::spawn(move || {
+                                    let exit = read_loop(
+                                        conn_id,
+                                        read_stream,
+                                        read_tx,
+                                        Some(&read_cancelled),
+                                    );
+                                    _ = ended_tx.send(ServerControlMsg::PeerReadEnded { conn_id });
+                                    exit
+                                });
+                                let write_thread = thread::spawn(move || {
+                                    let res = write_loop(write_stream, conn_rx);
+                                    _ = write_done_tx.send(());
+                                    res
+                                });
+                                active_peer = Some(ActivePeer {
+                                    conn_id,
+                                    cancelled,
+                                    transport: ActivePeerTransport::ByteStream {
+                                        stream,
+                                        read_thread,
+                                        write_thread,
+                                        write_done_rx,
+                                    },
+                                });
+                            },
+                            TransportConnection::MultiStream(mut multi) => {
+                                _ = multi
+                                    .primary
+                                    .write
+                                    .set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
+                                if let Err(err) = ServerHandshake::accepted_with_local_shm_probe(
+                                    server_version.as_ref(),
+                                    false,
+                                )
+                                .write_to(&mut multi.primary.write)
+                                .and_then(|()| multi.primary.write.flush().location(loc!()))
+                                {
+                                    warn!(
+                                        "Failed to send handshake acceptance on multi-stream connection: {err:#}"
+                                    );
+                                    multi.close_handle.close(
+                                        MULTI_STREAM_CLOSE_NORMAL,
+                                        b"handshake write failed",
+                                    );
+                                    continue;
+                                }
+                                if let Err(err) = multi
+                                    .primary
+                                    .read
+                                    .set_read_timeout(None)
+                                    .and_then(|()| multi.primary.write.set_write_timeout(None))
+                                {
+                                    warn!(
+                                        "Failed to clear handshake timeouts on multi-stream connection: {err}"
+                                    );
+                                    multi
+                                        .close_handle
+                                        .close(MULTI_STREAM_CLOSE_NORMAL, b"timeout reset failed");
+                                    continue;
+                                }
+
+                                let (primary_tx, primary_rx) = priority_channel();
+                                let (interactive_tx, interactive_rx) = priority_channel();
+                                let (bulk_tx, bulk_rx) = priority_channel();
+                                let close_handle = Arc::clone(&multi.close_handle);
+                                let conn_id = slot.begin_connection(
+                                    ConnectionSender::Multi {
+                                        primary: primary_tx,
+                                        interactive: interactive_tx,
+                                        bulk: bulk_tx,
+                                    },
+                                    Some(SessionCloseHandle::MultiStream(Arc::clone(
+                                        &close_handle,
+                                    ))),
+                                );
+                                let attach_info = ClientAttachInfo {
+                                    cache_resume: handshake.cache_resume,
+                                    tile_cache_l2: handshake.tile_cache_l2,
+                                    local_fd_channel: None,
+                                    supported_video_codecs: handshake.supported_video_codecs,
+                                };
+                                info!(conn_id, "wprs client connected (multi-stream)");
+                                if read_channel_tx
+                                    .send((conn_id, RecvType::Connected(attach_info)))
+                                    .is_err()
+                                {
+                                    slot.end_connection(conn_id);
+                                    close_handle.close(MULTI_STREAM_CLOSE_NORMAL, b"shutdown");
+                                    wake_all_server_accepts(&shutdown, &accept_stoppers);
+                                    break;
+                                }
+
+                                let cancelled = Arc::new(AtomicBool::new(false));
+                                let (primary_write_done_tx, primary_write_done_rx) =
+                                    crossbeam_channel::bounded(1);
+
+                                let spawn_reader =
+                                    |read_half: Box<dyn transport::StreamReadHalf>| {
+                                        let read_tx = read_channel_tx.clone();
+                                        let ended_tx = peer_ended_tx.clone();
+                                        let read_cancelled = cancelled.clone();
+                                        thread::spawn(move || {
+                                            let exit = read_loop(
+                                                conn_id,
+                                                read_half,
+                                                read_tx,
+                                                Some(&read_cancelled),
+                                            );
+                                            _ = ended_tx
+                                                .send(ServerControlMsg::PeerReadEnded { conn_id });
+                                            exit
+                                        })
+                                    };
+
+                                let read_threads = [
+                                    spawn_reader(multi.primary.read),
+                                    spawn_reader(multi.interactive.read),
+                                    spawn_reader(multi.bulk.read),
+                                ];
+
+                                let primary_write = multi.primary.write;
+                                let interactive_write = multi.interactive.write;
+                                let bulk_write = multi.bulk.write;
+                                let write_threads = [
+                                    thread::spawn(move || {
+                                        let res = write_loop_with_displaced_hook(
+                                            primary_write,
+                                            primary_rx,
+                                            |w| {
+                                                let _ = w.set_write_timeout(Some(
+                                                    SERVER_CONTROL_WRITE_TIMEOUT,
+                                                ));
+                                                let _ = w.finish_stream();
+                                            },
+                                        );
+                                        _ = primary_write_done_tx.send(());
+                                        res
+                                    }),
+                                    thread::spawn(move || {
+                                        write_loop(interactive_write, interactive_rx)
+                                    }),
+                                    thread::spawn(move || write_loop(bulk_write, bulk_rx)),
+                                ];
+
+                                active_peer = Some(ActivePeer {
+                                    conn_id,
+                                    cancelled,
+                                    transport: ActivePeerTransport::MultiStream {
+                                        close_handle,
+                                        read_threads,
+                                        write_threads,
+                                        primary_write_done_rx,
+                                    },
+                                });
+                            },
                         }
-                        let cancelled = Arc::new(AtomicBool::new(false));
-                        let (write_done_tx, write_done_rx) = crossbeam_channel::bounded(1);
-                        let read_tx = read_channel_tx.clone();
-                        let ended_tx = peer_ended_tx.clone();
-                        let read_cancelled = cancelled.clone();
-                        let read_thread = thread::spawn(move || {
-                            let exit =
-                                read_loop(conn_id, read_stream, read_tx, Some(&read_cancelled));
-                            _ = ended_tx.send(ServerControlMsg::PeerReadEnded { conn_id });
-                            exit
-                        });
-                        let write_thread = thread::spawn(move || {
-                            let res = write_loop(write_stream, conn_rx);
-                            _ = write_done_tx.send(());
-                            res
-                        });
-                        active_peer = Some(ActivePeer {
-                            conn_id,
-                            stream,
-                            cancelled,
-                            read_thread,
-                            write_thread,
-                            write_done_rx,
-                        });
                     },
                 }
             },
@@ -2429,17 +2982,17 @@ fn server_coordinator_loop<ST, RT>(
 
 struct ServerShutdown {
     shutdown: Arc<AtomicBool>,
-    accept_signal: LoopSignal,
+    accept_stoppers: Vec<AcceptStopper>,
     control_tx: Sender<ServerControlMsg>,
-    accept_thread: Option<thread::JoinHandle<()>>,
+    accept_threads: Vec<thread::JoinHandle<()>>,
     coordinator_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for ServerShutdown {
     fn drop(&mut self) {
-        wake_server_accept(&self.shutdown, &self.accept_signal);
+        wake_all_server_accepts(&self.shutdown, &self.accept_stoppers);
         _ = self.control_tx.send(ServerControlMsg::Shutdown);
-        if let Some(handle) = self.accept_thread.take() {
+        for handle in self.accept_threads.drain(..) {
             _ = handle.join();
         }
         if let Some(handle) = self.coordinator_thread.take() {
@@ -2511,6 +3064,107 @@ fn client_loop<ST, RT>(
     drop(keepalive_tx);
 }
 
+fn client_loop_multi<ST, RT>(
+    conn: MultiStreamConnection,
+    read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
+    primary_rx: PriorityReceiver<SendType<ST>>,
+    interactive_rx: PriorityReceiver<SendType<ST>>,
+    bulk_rx: PriorityReceiver<SendType<ST>>,
+    slot: Arc<ConnectionSlot<SendType<ST>>>,
+) where
+    ST: Serializable,
+    ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+    RT: Serializable,
+    RT::Archived: Deserialize<RT, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    let keepalive_tx = read_channel_tx.clone();
+    let close_handle = Arc::clone(&conn.close_handle);
+    thread::scope(|scope| {
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<TransportLane>(3);
+
+        let p_read_tx = read_channel_tx.clone();
+        let p_done = done_tx.clone();
+        let p_read = conn.primary.read;
+        let primary_read_thread = scope.spawn(move || {
+            let exit = read_loop(1, p_read, p_read_tx, None);
+            _ = p_done.send(TransportLane::Primary);
+            exit
+        });
+
+        let i_read_tx = read_channel_tx.clone();
+        let i_done = done_tx.clone();
+        let i_read = conn.interactive.read;
+        let interactive_read_thread = scope.spawn(move || {
+            let exit = read_loop(1, i_read, i_read_tx, None);
+            _ = i_done.send(TransportLane::Interactive);
+            exit
+        });
+
+        let b_done = done_tx;
+        let b_read = conn.bulk.read;
+        let bulk_read_thread = scope.spawn(move || {
+            let exit = read_loop(1, b_read, read_channel_tx, None);
+            _ = b_done.send(TransportLane::Bulk);
+            exit
+        });
+
+        let primary_write = conn.primary.write;
+        let interactive_write = conn.interactive.write;
+        let bulk_write = conn.bulk.write;
+        let primary_write_thread = scope.spawn(move || write_loop(primary_write, primary_rx));
+        let interactive_write_thread =
+            scope.spawn(move || write_loop(interactive_write, interactive_rx));
+        let bulk_write_thread = scope.spawn(move || write_loop(bulk_write, bulk_rx));
+
+        let first_lane = done_rx.recv().ok();
+        if first_lane.is_some_and(|lane| lane != TransportLane::Primary)
+            && close_handle.peer_close_code() != Some(MULTI_STREAM_CLOSE_DISPLACED)
+        {
+            // Give Stream 0 a short window to finish reading any in-flight
+            // `MessageType::Displaced` notice before closing the connection.
+            let _ = done_rx.recv_timeout(Duration::from_millis(25));
+        }
+        let local_disconnect = !slot.is_connected();
+        let peer_displaced = close_handle.peer_close_code() == Some(MULTI_STREAM_CLOSE_DISPLACED);
+        close_handle.close(MULTI_STREAM_CLOSE_NORMAL, b"closing");
+
+        let exits = [
+            utils::join_unwrap(primary_read_thread),
+            utils::join_unwrap(interactive_read_thread),
+            utils::join_unwrap(bulk_read_thread),
+        ];
+        debug!("multi-stream read threads joined: {exits:?}");
+
+        let reason = if peer_displaced
+            || close_handle.peer_close_code() == Some(MULTI_STREAM_CLOSE_DISPLACED)
+            || exits
+                .iter()
+                .any(|exit| matches!(exit, ReadLoopExit::Displaced))
+        {
+            DisconnectReason::Displaced
+        } else if local_disconnect {
+            DisconnectReason::LocalClose
+        } else if let Some(ReadLoopExit::Error(err)) = exits
+            .iter()
+            .find(|exit| matches!(exit, ReadLoopExit::Error(_)))
+        {
+            DisconnectReason::TransportError(format!("{err:#}"))
+        } else {
+            DisconnectReason::PeerClosed
+        };
+
+        slot.set_disconnect_reason_if_unset(reason);
+        slot.end_connection(1);
+
+        let _ = utils::join_unwrap(primary_write_thread);
+        let _ = utils::join_unwrap(interactive_write_thread);
+        let _ = utils::join_unwrap(bulk_write_thread);
+    });
+    drop(keepalive_tx);
+}
+
 pub struct Serializer<ST, RT>
 where
     ST: Serializable,
@@ -2525,6 +3179,8 @@ where
     server_shutdown: Option<ServerShutdown>,
     local_fd_channel: Option<OwnedFd>,
     local_endpoint: Option<TransportEndpoint>,
+    transport_kind: Option<&'static str>,
+    used_0rtt: bool,
 }
 
 impl<ST, RT> Drop for Serializer<ST, RT>
@@ -2601,9 +3257,28 @@ where
         listener: TransportListener,
         options: ServerOptions,
     ) -> Result<Self> {
-        let local_endpoint = listener.local_endpoint().ok();
-        transport::enlarge_socket_buffer(&listener);
-        listener.set_nonblocking(true).location(loc!())?;
+        Self::new_server_from_server_listeners(
+            ServerTransportListener::ByteStream(listener),
+            Vec::new(),
+            options,
+        )
+    }
+
+    /// Starts a server [`Serializer`] fed by `primary` and any `extra_listeners`
+    /// (for example a Unix socket listener paired with a secondary QUIC
+    /// listener sharing the same connection coordinator).
+    #[instrument(skip(primary, extra_listeners), fields(allow_force_disconnect = options.allow_force_disconnect), level = "debug")]
+    pub fn new_server_from_server_listeners(
+        primary: ServerTransportListener,
+        extra_listeners: Vec<ServerTransportListener>,
+        options: ServerOptions,
+    ) -> Result<Self> {
+        let local_endpoint = primary.local_endpoint().ok();
+        let transport_kind = local_endpoint.as_ref().map(TransportEndpoint::kind_name);
+
+        let mut all_listeners = Vec::with_capacity(1 + extra_listeners.len());
+        all_listeners.push(primary);
+        all_listeners.extend(extra_listeners);
 
         let (reader_tx, reader_rx): (
             channel::SyncSender<(u64, RecvType<RT>)>,
@@ -2612,38 +3287,100 @@ where
         let slot = ConnectionSlot::new_server();
         let (control_tx, control_rx) = crossbeam_channel::unbounded();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let pending_handshakes = Arc::new(AtomicUsize::new(0));
+        let active_listeners = Arc::new(AtomicUsize::new(all_listeners.len()));
         let server_version: Arc<str> = Arc::from(serialization_version());
-        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
 
-        let accept_thread = {
-            let control_tx = control_tx.clone();
-            let shutdown = shutdown.clone();
-            let server_version = server_version.clone();
-            thread::spawn(move || {
-                server_accept_loop(listener, control_tx, shutdown, server_version, ready_tx);
-            })
-        };
+        let mut accept_stoppers = Vec::with_capacity(all_listeners.len());
+        let mut accept_threads: Vec<thread::JoinHandle<()>> =
+            Vec::with_capacity(all_listeners.len());
 
-        let accept_signal = match ready_rx.recv() {
-            Ok(Ok(signal)) => signal,
-            Ok(Err(err)) => {
-                _ = accept_thread.join();
-                return Err(err);
-            },
-            Err(err) => {
-                _ = accept_thread.join();
-                return Err(anyhow!(
-                    "Server accept thread exited before initialization: {err}"
-                ))
-                .location(loc!());
-            },
-        };
+        for listener in all_listeners {
+            match listener {
+                ServerTransportListener::ByteStream(listener) => {
+                    transport::enlarge_socket_buffer(&listener);
+                    if let Err(err) = listener.set_nonblocking(true).location(loc!()) {
+                        wake_all_server_accepts(&shutdown, &accept_stoppers);
+                        for handle in accept_threads {
+                            _ = handle.join();
+                        }
+                        return Err(err);
+                    }
+                    let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+                    let accept_thread = {
+                        let control_tx = control_tx.clone();
+                        let shutdown = shutdown.clone();
+                        let pending_handshakes = pending_handshakes.clone();
+                        let active_listeners = active_listeners.clone();
+                        let server_version = server_version.clone();
+                        thread::spawn(move || {
+                            server_accept_loop(
+                                listener,
+                                control_tx,
+                                shutdown,
+                                pending_handshakes,
+                                active_listeners,
+                                server_version,
+                                ready_tx,
+                            );
+                        })
+                    };
+                    match ready_rx.recv() {
+                        Ok(Ok(signal)) => {
+                            accept_stoppers.push(AcceptStopper::ByteStream(signal));
+                            accept_threads.push(accept_thread);
+                        },
+                        Ok(Err(err)) => {
+                            wake_all_server_accepts(&shutdown, &accept_stoppers);
+                            _ = accept_thread.join();
+                            for handle in accept_threads {
+                                _ = handle.join();
+                            }
+                            return Err(err);
+                        },
+                        Err(err) => {
+                            wake_all_server_accepts(&shutdown, &accept_stoppers);
+                            _ = accept_thread.join();
+                            for handle in accept_threads {
+                                _ = handle.join();
+                            }
+                            return Err(anyhow!(
+                                "Server accept thread exited before initialization: {err}"
+                            ))
+                            .location(loc!());
+                        },
+                    }
+                },
+                ServerTransportListener::MultiStream(listener) => {
+                    let close_handle = listener.close_handle();
+                    let accept_thread = {
+                        let control_tx = control_tx.clone();
+                        let shutdown = shutdown.clone();
+                        let pending_handshakes = pending_handshakes.clone();
+                        let active_listeners = active_listeners.clone();
+                        let server_version = server_version.clone();
+                        thread::spawn(move || {
+                            server_accept_loop_multi(
+                                listener,
+                                control_tx,
+                                shutdown,
+                                pending_handshakes,
+                                active_listeners,
+                                server_version,
+                            );
+                        })
+                    };
+                    accept_stoppers.push(AcceptStopper::MultiStream(close_handle));
+                    accept_threads.push(accept_thread);
+                },
+            }
+        }
 
         let coordinator_thread = {
             let slot = slot.clone();
             let peer_ended_tx = control_tx.clone();
             let shutdown = shutdown.clone();
-            let coordinator_accept_signal = accept_signal.clone();
+            let coordinator_stoppers = accept_stoppers.clone();
             thread::spawn(move || {
                 server_coordinator_loop(
                     control_rx,
@@ -2653,7 +3390,7 @@ where
                     options,
                     server_version,
                     shutdown,
-                    coordinator_accept_signal,
+                    coordinator_stoppers,
                 );
             })
         };
@@ -2663,13 +3400,15 @@ where
             slot,
             server_shutdown: Some(ServerShutdown {
                 shutdown,
-                accept_signal,
+                accept_stoppers,
                 control_tx,
-                accept_thread: Some(accept_thread),
+                accept_threads,
                 coordinator_thread: Some(coordinator_thread),
             }),
             local_fd_channel: None,
             local_endpoint,
+            transport_kind,
+            used_0rtt: false,
         })
     }
 
@@ -2682,6 +3421,8 @@ where
             server_shutdown: None,
             local_fd_channel: None,
             local_endpoint: None,
+            transport_kind: None,
+            used_0rtt: false,
         }
     }
 
@@ -2698,128 +3439,322 @@ where
         Self::new_client_at_endpoint(&endpoint, false, options)
     }
 
-    /// Connects a client [`Serializer`] to `endpoint` (`unix://`, `tcp://`, or
-    /// `vsock://`) and completes the `wprs` wire handshake.
-    #[instrument(skip(endpoint), fields(force = options.force, allow_local_shm = options.allow_local_shm, allow_insecure_tcp), level = "debug")]
+    /// Connects a client [`Serializer`] to `endpoint` (`unix://`, `tcp://`,
+    /// `vsock://`, or `quic://`) and completes the `wprs` wire handshake.
     pub fn new_client_at_endpoint(
         endpoint: &TransportEndpoint,
         allow_insecure_tcp: bool,
         options: ClientConnectOptions,
     ) -> std::result::Result<Self, DisconnectReason> {
-        let mut stream = TransportStream::connect(endpoint, allow_insecure_tcp).map_err(|err| {
-            DisconnectReason::TransportError(format!("Failed to connect to {endpoint}: {err:#}"))
-        })?;
-        stream
-            .set_read_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT))
-            .and_then(|()| stream.set_write_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT)))
-            .map_err(|err| {
-                DisconnectReason::TransportError(format!(
-                    "Failed to configure client handshake timeout: {err}"
-                ))
-            })?;
+        Self::new_client_at_endpoint_with_dialer(endpoint, allow_insecure_tcp, None, options)
+    }
 
+    /// Connects a client [`Serializer`] to `endpoint`, reusing `quic_dialer`
+    /// (for 0-RTT TLS session ticket resumption across reconnects) when
+    /// `endpoint` uses `quic://`.
+    #[instrument(skip(endpoint, quic_dialer), fields(force = options.force, allow_local_shm = options.allow_local_shm, allow_insecure_tcp), level = "debug")]
+    pub fn new_client_at_endpoint_with_dialer(
+        endpoint: &TransportEndpoint,
+        allow_insecure_tcp: bool,
+        quic_dialer: Option<&Arc<dyn MultiStreamDialer>>,
+        options: ClientConnectOptions,
+    ) -> std::result::Result<Self, DisconnectReason> {
         let client_version = serialization_version();
         let request_local_shm = cfg!(target_os = "linux")
             && options.allow_local_shm
-            && stream.supports_local_fd_passing();
-        ClientHandshake::new(
+            && endpoint.supports_local_fd_passing();
+        let handshake = ClientHandshake::new(
             options.force,
             request_local_shm,
             client_version,
             options.cache_resume,
             options.tile_cache_l2.clamped(),
             options.supported_video_codecs,
-        )
-        .write_to(&mut stream)
-        .and_then(|()| stream.flush().location(loc!()))
-        .map_err(|err| {
+        );
+        let mut handshake_bytes = Vec::new();
+        handshake.write_to(&mut handshake_bytes).map_err(|err| {
             DisconnectReason::TransportError(format!(
-                "Failed to send client handshake to wprsd: {err:#}"
+                "Failed to encode client handshake for wprsd: {err:#}"
             ))
         })?;
 
-        let reply = ServerHandshake::read_from(&mut stream).map_err(|err| {
-            DisconnectReason::TransportError(format!(
-                "Failed to read server handshake from wprsd: {err:#}"
-            ))
+        let (conn, handshake_already_written) = transport::connect_client_transport(
+            endpoint,
+            allow_insecure_tcp,
+            quic_dialer,
+            &handshake_bytes,
+            CLIENT_HANDSHAKE_TIMEOUT,
+        )
+        .map_err(|err| {
+            DisconnectReason::TransportError(format!("Failed to connect to {endpoint}: {err:#}"))
         })?;
-        match reply.status {
-            HandshakeStatus::Accepted => {
-                if reply.server_version != client_version {
-                    return Err(DisconnectReason::VersionMismatch {
-                        client_version: client_version.to_string(),
-                        server_version: reply.server_version,
+        let transport_kind = Some(endpoint.kind_name());
+        let used_0rtt = conn.used_0rtt();
+
+        match conn {
+            TransportConnection::ByteStream(mut stream) => {
+                stream
+                    .set_read_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT))
+                    .and_then(|()| stream.set_write_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT)))
+                    .map_err(|err| {
+                        DisconnectReason::TransportError(format!(
+                            "Failed to configure client handshake timeout: {err}"
+                        ))
+                    })?;
+
+                if !handshake_already_written {
+                    stream
+                        .write_all(&handshake_bytes)
+                        .and_then(|()| stream.flush())
+                        .map_err(|err| {
+                            DisconnectReason::TransportError(format!(
+                                "Failed to send client handshake to wprsd: {err:#}"
+                            ))
+                        })?;
+                }
+
+                let reply = ServerHandshake::read_from(&mut stream).map_err(|err| {
+                    DisconnectReason::TransportError(format!(
+                        "Failed to read server handshake from wprsd: {err:#}"
+                    ))
+                })?;
+                match reply.status {
+                    HandshakeStatus::Accepted => {
+                        if reply.server_version != client_version {
+                            return Err(DisconnectReason::VersionMismatch {
+                                client_version: client_version.to_string(),
+                                server_version: reply.server_version,
+                            });
+                        }
+                    },
+                    HandshakeStatus::AlreadyConnected => {
+                        return Err(DisconnectReason::AlreadyConnected);
+                    },
+                    HandshakeStatus::VersionMismatch => {
+                        return Err(DisconnectReason::VersionMismatch {
+                            client_version: client_version.to_string(),
+                            server_version: reply.server_version,
+                        });
+                    },
+                }
+
+                let local_fd_channel = if reply.local_shm_probe {
+                    if !request_local_shm {
+                        return Err(DisconnectReason::TransportError(
+                            "Server initiated local SHM probe without client request.".to_string(),
+                        ));
+                    }
+                    let unix_stream = stream.as_unix_mut().ok_or_else(|| {
+                        DisconnectReason::TransportError(
+                            "Local SHM probe is only supported on Unix domain sockets.".to_string(),
+                        )
+                    })?;
+                    local_shm::run_client_local_shm_probe(unix_stream).map_err(|err| {
+                        DisconnectReason::TransportError(format!(
+                            "Local SHM probe failed during client handshake: {err:#}"
+                        ))
+                    })?
+                } else {
+                    None
+                };
+
+                stream
+                    .set_read_timeout(None)
+                    .and_then(|()| stream.set_write_timeout(None))
+                    .map_err(|err| {
+                        DisconnectReason::TransportError(format!(
+                            "Failed to clear client handshake timeout: {err}"
+                        ))
+                    })?;
+
+                let (reader_tx, reader_rx): (
+                    channel::SyncSender<(u64, RecvType<RT>)>,
+                    Channel<(u64, RecvType<RT>)>,
+                ) = channel::sync_channel(CHANNEL_SIZE);
+                let (writer_tx, writer_rx) = priority_channel();
+                let slot_stream = stream.try_clone().map_err(|err| {
+                    DisconnectReason::TransportError(format!(
+                        "Failed to clone client socket: {err}"
+                    ))
+                })?;
+                let slot = ConnectionSlot::new_client(
+                    ConnectionSender::Single(writer_tx),
+                    Some(SessionCloseHandle::ByteStream(slot_stream)),
+                );
+
+                {
+                    let slot = slot.clone();
+                    thread::spawn(move || client_loop(stream, reader_tx, writer_rx, slot));
+                }
+
+                Ok(Self {
+                    read_handle: Some(reader_rx),
+                    slot,
+                    server_shutdown: None,
+                    local_fd_channel,
+                    local_endpoint: None,
+                    transport_kind,
+                    used_0rtt: false,
+                })
+            },
+            TransportConnection::MultiStream(mut multi) => {
+                multi
+                    .primary
+                    .read
+                    .set_read_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT))
+                    .and_then(|()| {
+                        multi
+                            .primary
+                            .write
+                            .set_write_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT))
+                    })
+                    .map_err(|err| {
+                        multi
+                            .close_handle
+                            .close(MULTI_STREAM_CLOSE_NORMAL, b"timeout config error");
+                        DisconnectReason::TransportError(format!(
+                            "Failed to configure multi-stream client handshake timeout: {err}"
+                        ))
+                    })?;
+
+                if !handshake_already_written {
+                    multi
+                        .primary
+                        .write
+                        .write_all(&handshake_bytes)
+                        .and_then(|()| multi.primary.write.flush())
+                        .map_err(|err| {
+                            multi
+                                .close_handle
+                                .close(MULTI_STREAM_CLOSE_NORMAL, b"handshake write error");
+                            DisconnectReason::TransportError(format!(
+                                "Failed to send client handshake to wprsd: {err:#}"
+                            ))
+                        })?;
+                }
+
+                let reply = ServerHandshake::read_from(&mut multi.primary.read).map_err(|err| {
+                    multi
+                        .close_handle
+                        .close(MULTI_STREAM_CLOSE_NORMAL, b"handshake read error");
+                    DisconnectReason::TransportError(format!(
+                        "Failed to read server handshake from wprsd: {err:#}"
+                    ))
+                })?;
+                match reply.status {
+                    HandshakeStatus::Accepted => {
+                        if reply.server_version != client_version {
+                            multi
+                                .close_handle
+                                .close(MULTI_STREAM_CLOSE_NORMAL, b"version mismatch");
+                            return Err(DisconnectReason::VersionMismatch {
+                                client_version: client_version.to_string(),
+                                server_version: reply.server_version,
+                            });
+                        }
+                    },
+                    HandshakeStatus::AlreadyConnected => {
+                        multi
+                            .close_handle
+                            .close(MULTI_STREAM_CLOSE_NORMAL, b"already connected");
+                        return Err(DisconnectReason::AlreadyConnected);
+                    },
+                    HandshakeStatus::VersionMismatch => {
+                        multi
+                            .close_handle
+                            .close(MULTI_STREAM_CLOSE_NORMAL, b"version mismatch");
+                        return Err(DisconnectReason::VersionMismatch {
+                            client_version: client_version.to_string(),
+                            server_version: reply.server_version,
+                        });
+                    },
+                }
+
+                if reply.local_shm_probe {
+                    multi
+                        .close_handle
+                        .close(MULTI_STREAM_CLOSE_NORMAL, b"invalid local_shm probe");
+                    return Err(DisconnectReason::TransportError(
+                        "Server initiated local SHM probe on a multi-stream transport.".to_string(),
+                    ));
+                }
+
+                multi
+                    .primary
+                    .read
+                    .set_read_timeout(None)
+                    .and_then(|()| multi.primary.write.set_write_timeout(None))
+                    .map_err(|err| {
+                        multi
+                            .close_handle
+                            .close(MULTI_STREAM_CLOSE_NORMAL, b"timeout reset error");
+                        DisconnectReason::TransportError(format!(
+                            "Failed to clear client handshake timeout: {err}"
+                        ))
+                    })?;
+
+                let (reader_tx, reader_rx): (
+                    channel::SyncSender<(u64, RecvType<RT>)>,
+                    Channel<(u64, RecvType<RT>)>,
+                ) = channel::sync_channel(CHANNEL_SIZE);
+                let (primary_tx, primary_rx) = priority_channel();
+                let (interactive_tx, interactive_rx) = priority_channel();
+                let (bulk_tx, bulk_rx) = priority_channel();
+                let slot = ConnectionSlot::new_client(
+                    ConnectionSender::Multi {
+                        primary: primary_tx,
+                        interactive: interactive_tx,
+                        bulk: bulk_tx,
+                    },
+                    Some(SessionCloseHandle::MultiStream(Arc::clone(
+                        &multi.close_handle,
+                    ))),
+                );
+
+                {
+                    let slot = slot.clone();
+                    thread::spawn(move || {
+                        client_loop_multi(
+                            multi,
+                            reader_tx,
+                            primary_rx,
+                            interactive_rx,
+                            bulk_rx,
+                            slot,
+                        );
                     });
                 }
-            },
-            HandshakeStatus::AlreadyConnected => {
-                return Err(DisconnectReason::AlreadyConnected);
-            },
-            HandshakeStatus::VersionMismatch => {
-                return Err(DisconnectReason::VersionMismatch {
-                    client_version: client_version.to_string(),
-                    server_version: reply.server_version,
-                });
+
+                Ok(Self {
+                    read_handle: Some(reader_rx),
+                    slot,
+                    server_shutdown: None,
+                    local_fd_channel: None,
+                    local_endpoint: None,
+                    transport_kind,
+                    used_0rtt,
+                })
             },
         }
-
-        let local_fd_channel = if reply.local_shm_probe {
-            if !request_local_shm {
-                return Err(DisconnectReason::TransportError(
-                    "Server initiated local SHM probe without client request.".to_string(),
-                ));
-            }
-            let unix_stream = stream.as_unix_mut().ok_or_else(|| {
-                DisconnectReason::TransportError(
-                    "Local SHM probe is only supported on Unix domain sockets.".to_string(),
-                )
-            })?;
-            local_shm::run_client_local_shm_probe(unix_stream).map_err(|err| {
-                DisconnectReason::TransportError(format!(
-                    "Local SHM probe failed during client handshake: {err:#}"
-                ))
-            })?
-        } else {
-            None
-        };
-
-        stream
-            .set_read_timeout(None)
-            .and_then(|()| stream.set_write_timeout(None))
-            .map_err(|err| {
-                DisconnectReason::TransportError(format!(
-                    "Failed to clear client handshake timeout: {err}"
-                ))
-            })?;
-
-        let (reader_tx, reader_rx): (
-            channel::SyncSender<(u64, RecvType<RT>)>,
-            Channel<(u64, RecvType<RT>)>,
-        ) = channel::sync_channel(CHANNEL_SIZE);
-        let (writer_tx, writer_rx) = priority_channel();
-        let slot_stream = stream.try_clone().map_err(|err| {
-            DisconnectReason::TransportError(format!("Failed to clone client socket: {err}"))
-        })?;
-        let slot = ConnectionSlot::new_client(writer_tx, Some(slot_stream));
-
-        {
-            let slot = slot.clone();
-            thread::spawn(move || client_loop(stream, reader_tx, writer_rx, slot));
-        }
-
-        Ok(Self {
-            read_handle: Some(reader_rx),
-            slot,
-            server_shutdown: None,
-            local_fd_channel,
-            local_endpoint: None,
-        })
     }
 
     /// Returns the actual bound listening endpoint for a server [`Serializer`],
     /// if available.
     pub fn local_endpoint(&self) -> Option<&TransportEndpoint> {
         self.local_endpoint.as_ref()
+    }
+
+    /// Returns the short transport kind label (for example `unix`, `tcp`,
+    /// `vsock`, or `quic`) for this serializer, if connected or bound.
+    #[inline]
+    pub const fn transport_kind(&self) -> Option<&'static str> {
+        self.transport_kind
+    }
+
+    /// Returns `true` if this client connection completed a 0-RTT handshake.
+    #[inline]
+    pub const fn used_0rtt(&self) -> bool {
+        self.used_0rtt
     }
 
     /// Takes the dedicated non-blocking `SOCK_SEQPACKET` descriptor side-channel
@@ -2882,6 +3817,8 @@ where
             server_shutdown: None,
             local_fd_channel: None,
             local_endpoint: None,
+            transport_kind: None,
+            used_0rtt: false,
         }
     }
 
@@ -2890,10 +3827,12 @@ where
         (
             Self {
                 read_handle: None,
-                slot: ConnectionSlot::new_client(tx, None),
+                slot: ConnectionSlot::new_client(ConnectionSender::Single(tx), None),
                 server_shutdown: None,
                 local_fd_channel: None,
                 local_endpoint: None,
+                transport_kind: None,
+                used_0rtt: false,
             },
             rx,
         )
@@ -2901,7 +3840,9 @@ where
 
     pub(crate) fn connect_test_client(&mut self) -> (u64, PriorityReceiver<SendType<ST>>) {
         let (tx, rx) = priority_channel();
-        let conn_id = self.slot.begin_connection(tx, None);
+        let conn_id = self
+            .slot
+            .begin_connection(ConnectionSender::Single(tx), None);
         (conn_id, rx)
     }
 

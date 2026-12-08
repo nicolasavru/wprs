@@ -886,7 +886,13 @@ pub struct ObjectCompressor {
         for (rel_path, full_path) in files {
             let source = fs::read_to_string(&full_path)
                 .unwrap_or_else(|err| panic!("failed to read {}: {err}", full_path.display()));
-            for forbidden in ["\"av1\"", "\"rav1d-asm\"", "\"dbus\"", "\"dmabuf\""] {
+            for forbidden in [
+                "\"av1\"",
+                "\"rav1d-asm\"",
+                "\"dbus\"",
+                "\"dmabuf\"",
+                "\"quic\"",
+            ] {
                 assert!(
                     !source.contains(forbidden),
                     "src/serialization/{rel_path} must not reference feature {forbidden}"

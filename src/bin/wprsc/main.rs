@@ -16,6 +16,7 @@ use std::env;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::calloop::channel as calloop_channel;
@@ -38,6 +39,7 @@ use wprs::client::ClientOptions;
 use wprs::client::ReconnectConfig;
 use wprs::client::SessionLockMonitor;
 use wprs::client::WprsClientState;
+use wprs::client::connect_client_with_fallback;
 use wprs::client::should_retry_disconnect;
 use wprs::control_server;
 use wprs::prelude::*;
@@ -51,6 +53,9 @@ use wprs::serialization::TileCacheResumeToken;
 use wprs::state_dir;
 use wprs::systemd::TerminationSignalSource;
 use wprs::time::BootTime;
+use wprs::transport::MultiStreamDialer;
+#[cfg(not(feature = "quic"))]
+use wprs::transport::QUIC_FEATURE_REQUIRED_MSG;
 use wprs::transport::TransportEndpoint;
 use wprs::utils;
 use wprs::video;
@@ -62,6 +67,10 @@ wprs::define_bin_config! {
     common_vis = pub,
     fields = {
         pub socket: TransportEndpoint = args::default_socket_endpoint() => args::socket(),
+        #[serde(skip_serializing)]
+        pub print_quic_id: bool = false => args::print_quic_id(),
+        pub fallback_socket: Option<TransportEndpoint> = None => args::fallback_socket(),
+        pub quic_key: Option<PathBuf> = None => args::quic_key(),
         pub allow_insecure_tcp: bool = false => args::allow_insecure_tcp(),
         pub control_socket: PathBuf = args::default_control_socket_path("wprsc") => args::control_socket(),
         pub title_prefix: String = String::new() => args::title_prefix(),
@@ -117,8 +126,40 @@ fn format_connect_error(
     }
 }
 
+#[cfg(feature = "quic")]
+fn resolve_client_quic_id(key_path: Option<&Path>) -> Result<String> {
+    let resolved = match key_path {
+        Some(path) => path.to_path_buf(),
+        None => wprs::quic::default_client_key_path().location(loc!())?,
+    };
+    wprs::quic::load_or_create_endpoint_id(&resolved).location(loc!())
+}
+
+#[cfg(not(feature = "quic"))]
+fn resolve_client_quic_id(_key_path: Option<&Path>) -> Result<String> {
+    bail!("{QUIC_FEATURE_REQUIRED_MSG}");
+}
+
+fn validate_optional_path(name: &str, path: Option<&Path>) -> Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || path.to_str().is_some_and(|s| s.trim().is_empty())
+    {
+        bail!("Invalid {name}: expected a non-empty file path without NUL bytes.");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let config = args::init_config::<WprscConfig, OptionalWprscConfig>().location(loc!())?;
+    validate_optional_path("quic_key", config.quic_key.as_deref()).location(loc!())?;
+    if config.print_quic_id {
+        let id = resolve_client_quic_id(config.quic_key.as_deref()).location(loc!())?;
+        println!("{id}");
+        return Ok(());
+    }
     if let Some(cmd) = config.open_url_command.as_deref()
         && (cmd.is_empty() || cmd.contains('\0'))
     {
@@ -131,6 +172,18 @@ fn main() -> Result<()> {
         .socket
         .validate_for_client(config.allow_insecure_tcp)
         .location(loc!())?;
+    #[cfg(not(feature = "quic"))]
+    if config.socket.is_quic() {
+        bail!("{QUIC_FEATURE_REQUIRED_MSG}");
+    }
+    if let Some(fallback) = &config.fallback_socket {
+        if fallback.is_quic() {
+            bail!("Invalid fallback_socket {fallback}: fallback endpoint must not be quic://.");
+        }
+        fallback
+            .validate_for_client(config.allow_insecure_tcp)
+            .location(loc!())?;
+    }
     let compression_mode = config.resolved_compression_mode();
     let tile_cache_l1_bytes = config.tile_cache_l1_mib.bytes();
     let tile_cache_l2 = config.resolved_tile_cache_l2();
@@ -161,19 +214,50 @@ fn main() -> Result<()> {
         supported_video_codecs: video::supported_video_codecs(),
         ..ClientConnectOptions::default()
     };
-    let (serializer, initial_retry_reason) = match Serializer::new_client_at_endpoint(
+    let quic_dialer: Option<Arc<dyn MultiStreamDialer>> = match config.socket.as_quic() {
+        #[cfg(feature = "quic")]
+        Some(quic_ep) => {
+            let key_path = match config.quic_key.as_deref() {
+                Some(path) => path.to_path_buf(),
+                None => wprs::quic::default_client_key_path().location(loc!())?,
+            };
+            let secret_key = wprs::quic::load_or_create_secret_key(&key_path).location(loc!())?;
+            let endpoint = wprs::quic::QuicClientEndpoint::new(
+                secret_key,
+                quic_ep.relay.clone(),
+                quic_ep.mdns,
+            )
+            .location(loc!())?;
+            info!(
+                client_endpoint_id = %endpoint.endpoint_id(),
+                "Initialized persistent QUIC client endpoint for 0-RTT reconnects.",
+            );
+            Some(endpoint)
+        },
+        #[cfg(not(feature = "quic"))]
+        Some(_) => bail!("{QUIC_FEATURE_REQUIRED_MSG}"),
+        None => None,
+    };
+
+    let (serializer, active_endpoint, initial_retry_reason) = match connect_client_with_fallback(
         &config.socket,
+        config.fallback_socket.as_ref(),
         config.allow_insecure_tcp,
+        quic_dialer.as_ref(),
         connect_options.clone(),
     ) {
-        Ok(serializer) => (serializer, None),
+        Ok((serializer, active_endpoint)) => (serializer, active_endpoint, None),
         Err(reason) if should_retry_disconnect(config.auto_reconnect, &reason) => {
             info!(
                 endpoint = %config.socket,
                 %reason,
                 "Waiting for wprsd; will connect automatically once available.",
             );
-            (Serializer::new_disconnected_client(), Some(reason))
+            (
+                Serializer::new_disconnected_client(),
+                config.socket.clone(),
+                Some(reason),
+            )
         },
         Err(reason) => {
             return Err(format_connect_error(&config.socket, config.force, reason));
@@ -210,12 +294,11 @@ fn main() -> Result<()> {
     .location(loc!())?;
     let decode_results = state.take_decode_result_channel().location(loc!())?;
 
-    let reconnect_config = ReconnectConfig::new(
-        config.socket.clone(),
-        connect_options,
-        config.auto_reconnect,
-    )
-    .with_allow_insecure_tcp(config.allow_insecure_tcp);
+    let reconnect_config =
+        ReconnectConfig::new(active_endpoint, connect_options, config.auto_reconnect)
+            .with_allow_insecure_tcp(config.allow_insecure_tcp)
+            .with_fallback_endpoint(config.fallback_socket.clone())
+            .with_quic_dialer(quic_dialer);
     match initial_retry_reason {
         None => state
             .start_connected_transport(

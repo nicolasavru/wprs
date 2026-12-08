@@ -9227,6 +9227,8 @@ fn test_wprsc_info_ctl_caps_and_pending_server_info_lifecycle() {
         local_shm: LocalShmServerStats::default(),
         local_dmabuf: LocalDmabufServerStats::default(),
         log_levels: None,
+        quic_endpoint_id: None,
+        quic_listen_addrs: Vec::new(),
     };
     let sample_json = serde_json::to_string(&sample_server_info).unwrap();
     assert!(WprsClientState::is_immediate_request(&RecvType::Object(

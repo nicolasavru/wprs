@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::ffi::OsStr;
+use std::str::FromStr;
 
 use optional_struct::Applicable;
 use ron::Options;
@@ -639,5 +640,74 @@ fn test_wprsd_config_transport_endpoint_and_allow_insecure_tcp_ron_and_cli() {
             .to_options()
             .run_inner(&["--allow-insecure-tcp", "--no-allow-insecure-tcp"][..])
             .is_err()
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_config_quic_ron_and_cli() {
+    let default_cfg = WprsdConfig::default();
+    assert!(!default_cfg.print_quic_id);
+    assert_eq!(default_cfg.quic_listen, None);
+    assert_eq!(default_cfg.quic_key, None);
+    assert_eq!(default_cfg.quic_authorized_clients, None);
+
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    assert!(!printed.contains("print_quic_id"));
+    assert!(printed.contains("quic_listen: None"));
+
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let ron_cfg: OptionalWprsdConfig = opts
+        .from_str(
+            r#"(
+                quic_listen: "quic://0.0.0.0:4443?mdns=true",
+                quic_key: "/var/lib/wprs/server.key",
+                quic_authorized_clients: "/etc/wprs/authorized_clients",
+            )"#,
+        )
+        .unwrap();
+    let mut cfg = WprsdConfig::default();
+    ron_cfg.apply_to(&mut cfg);
+    assert_eq!(
+        cfg.quic_listen,
+        Some(QuicEndpoint::from_str("quic://0.0.0.0:4443?mdns=true").unwrap())
+    );
+    assert_eq!(
+        cfg.quic_key,
+        Some(PathBuf::from("/var/lib/wprs/server.key"))
+    );
+    assert_eq!(
+        cfg.quic_authorized_clients,
+        Some(PathBuf::from("/etc/wprs/authorized_clients"))
+    );
+
+    // Invalid non-QUIC URI in RON `quic_listen` must fail loudly.
+    assert!(
+        opts.from_str::<OptionalWprsdConfig>(r#"(quic_listen: "tcp://0.0.0.0:4443")"#)
+            .is_err()
+    );
+
+    let cli = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(
+            &[
+                "--print-quic-id",
+                "--quic-listen",
+                "quic://[::]:4444",
+                "--quic-key",
+                "/tmp/k.key",
+                "--quic-authorized-clients",
+                "/tmp/auth",
+            ][..],
+        )
+        .unwrap();
+    cli.apply_to(&mut cfg);
+    assert!(cfg.print_quic_id);
+    assert_eq!(cfg.quic_listen, Some(QuicEndpoint::bind("::", 4444)));
+    assert_eq!(cfg.quic_key, Some(PathBuf::from("/tmp/k.key")));
+    assert_eq!(
+        cfg.quic_authorized_clients,
+        Some(PathBuf::from("/tmp/auth"))
     );
 }

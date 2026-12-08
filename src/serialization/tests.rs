@@ -29,7 +29,7 @@ fn test_connection_slot_session_gating() {
 
     // 2. Pending session keeps `is_connected() == false` and discards pre-activation sends.
     let (tx1, rx1) = priority_channel();
-    let c1 = slot.begin_connection(tx1, None);
+    let c1 = slot.begin_connection(ConnectionSender::Single(tx1), None);
     assert_eq!(c1, 1);
     assert!(!slot.is_connected());
     assert!(!slot.is_active_connection(c1));
@@ -45,7 +45,7 @@ fn test_connection_slot_session_gating() {
 
     // 4. Activating `c2` delivers messages once and rejects duplicate activation.
     let (tx2, rx2) = priority_channel();
-    let c2 = slot.begin_connection(tx2, None);
+    let c2 = slot.begin_connection(ConnectionSender::Single(tx2), None);
     assert_eq!(c2, 2);
     assert!(slot.activate_connection(c2));
     assert!(!slot.activate_connection(c2));
@@ -61,7 +61,7 @@ fn test_connection_slot_session_gating() {
     // 5. Rapid reconnect `c3` immediately closes `rx2`, ignores stale `c2`
     // calls, and buffers nothing until `c3` activates.
     let (tx3, rx3) = priority_channel();
-    let c3 = slot.begin_connection(tx3, None);
+    let c3 = slot.begin_connection(ConnectionSender::Single(tx3), None);
     assert_eq!(c3, 3);
     assert!(!slot.is_connected());
     assert!(!slot.is_active_connection(c2));
@@ -89,7 +89,7 @@ fn test_connection_slot_session_gating() {
     // 7. Displacing an active connection clears queued items and wakes receiver
     //    with `PriorityRecv::Displaced`.
     let (tx4, rx4) = priority_channel();
-    let c4 = slot.begin_connection(tx4, None);
+    let c4 = slot.begin_connection(ConnectionSender::Single(tx4), None);
     assert!(slot.activate_connection(c4));
     assert!(writer.send(SendType::Object(65)));
     slot.displace_connection(c4);
@@ -102,7 +102,7 @@ fn test_connection_slot_session_gating() {
     //    `disconnect_active_with_reason`, and preserves the first recorded reason.
     let (tx_client, rx_client) = priority_channel();
     let client_slot: Arc<ConnectionSlot<SendType<u32>>> =
-        ConnectionSlot::new_client(tx_client, None);
+        ConnectionSlot::new_client(ConnectionSender::Single(tx_client), None);
     let client_writer = SerializerWriter(client_slot.clone());
     assert!(client_slot.is_connected());
     assert!(client_slot.is_active_connection(1));

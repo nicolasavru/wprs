@@ -50,8 +50,23 @@ use wprs::client::ClientControlCommand;
 use wprs::client::ClientOptions;
 use wprs::client::ReconnectConfig;
 use wprs::client::WprsClientState;
+use wprs::client::connect_client_with_fallback;
 use wprs::client::should_retry_disconnect;
 use wprs::control_server;
+#[cfg(feature = "quic")]
+use wprs::quic::AuthorizedClients;
+#[cfg(feature = "quic")]
+use wprs::quic::QuicBootstrapHandle;
+#[cfg(feature = "quic")]
+use wprs::quic::QuicClientEndpoint;
+#[cfg(feature = "quic")]
+use wprs::quic::QuicListener;
+#[cfg(feature = "quic")]
+use wprs::quic::QuicServerConfig;
+#[cfg(feature = "quic")]
+use wprs::quic::SecretKey;
+#[cfg(feature = "quic")]
+use wprs::quic::format_endpoint_id;
 use wprs::serialization::ClientConnectOptions;
 use wprs::serialization::CompressionMode;
 use wprs::serialization::DisconnectReason;
@@ -67,6 +82,16 @@ use wprs::server::ServerControlCommand;
 use wprs::server::WprsServerState;
 use wprs::server::smithay_handlers::ClientState;
 use wprs::time::BootTime;
+#[cfg(feature = "quic")]
+use wprs::transport::MultiStreamDialer;
+#[cfg(feature = "quic")]
+use wprs::transport::QuicEndpoint;
+#[cfg(feature = "quic")]
+use wprs::transport::QuicHostPort;
+#[cfg(feature = "quic")]
+use wprs::transport::QuicRelaySetting;
+#[cfg(feature = "quic")]
+use wprs::transport::ServerTransportListener;
 use wprs::transport::TransportEndpoint;
 use wprs::utils::OwnedSocketPath;
 use wprs::video;
@@ -233,6 +258,76 @@ impl WprsdNode {
             socket_guard,
             control_tx,
         }
+    }
+
+    #[cfg(feature = "quic")]
+    pub fn new_quic(
+        quic_endpoint: &QuicEndpoint,
+        quic_config: QuicServerConfig,
+        server_options: ServerOptions,
+    ) -> (Self, QuicBootstrapHandle) {
+        let listener =
+            QuicListener::bind(quic_endpoint, quic_config).expect("Failed to bind QuicListener.");
+        let bootstrap = listener.bootstrap_handle();
+        let mut serializer: Serializer<Request, Event> =
+            Serializer::new_server_from_server_listeners(
+                ServerTransportListener::MultiStream(Box::new(listener)),
+                Vec::new(),
+                server_options,
+            )
+            .expect("Failed to start QUIC wprsd Serializer.");
+        let reader = serializer
+            .reader()
+            .expect("QUIC wprsd Serializer missing reader channel.");
+
+        let event_loop: EventLoop<WprsServerState> =
+            EventLoop::try_new().expect("Failed to create wprsd EventLoop.");
+        let display: Display<WprsServerState> =
+            Display::new().expect("Failed to create wprsd Wayland Display.");
+
+        let mut state = WprsServerState::new_with_dmabuf(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            None,
+            Duration::from_millis(16),
+            false,
+            None,
+            DmabufConfig::off(),
+        )
+        .expect("Failed to create WprsServerState.");
+        state.set_quic_bootstrap(bootstrap.clone());
+
+        event_loop
+            .handle()
+            .insert_source(reader, |event, _metadata, state| match event {
+                ChannelEvent::Msg((conn_id, msg)) => state.handle_event(conn_id, msg),
+                ChannelEvent::Closed => {
+                    unreachable!("wprsd serializer reader channel closed unexpectedly.");
+                },
+            })
+            .expect("Failed to register wprsd serializer reader on EventLoop.");
+
+        let (control_tx, control_rx) = calloop_channel::channel::<ServerControlCommand>();
+        event_loop
+            .handle()
+            .insert_source(control_rx, |event, _metadata, state| {
+                if let ChannelEvent::Msg(cmd) = event {
+                    state.handle_control_command(cmd);
+                }
+            })
+            .expect("Failed to register wprsd control channel on EventLoop.");
+
+        (
+            Self {
+                event_loop: Some(event_loop),
+                display: Some(display),
+                state: Some(state),
+                socket_guard: None,
+                control_tx,
+            },
+            bootstrap,
+        )
     }
 
     pub fn local_endpoint(&self) -> TransportEndpoint {
@@ -449,14 +544,19 @@ impl WprscNode {
     pub fn connect_with_reconnect_config(
         host: &mut MockHost,
         options: ClientOptions,
-        reconnect_config: ReconnectConfig,
+        mut reconnect_config: ReconnectConfig,
     ) -> std::result::Result<(Self, Client), DisconnectReason> {
-        let (serializer, initial_retry_reason) = match Serializer::new_client_at_endpoint(
+        let (serializer, initial_retry_reason) = match connect_client_with_fallback(
             &reconnect_config.endpoint,
+            reconnect_config.fallback_endpoint.as_ref(),
             reconnect_config.allow_insecure_tcp,
+            reconnect_config.quic_dialer.as_ref(),
             reconnect_config.connect_options.clone(),
         ) {
-            Ok(serializer) => (serializer, None),
+            Ok((serializer, active_endpoint)) => {
+                reconnect_config.endpoint = active_endpoint;
+                (serializer, None)
+            },
             Err(reason) if should_retry_disconnect(reconnect_config.auto_reconnect, &reason) => {
                 (Serializer::new_disconnected_client(), Some(reason))
             },
@@ -1107,6 +1207,98 @@ impl E2eHarness {
         )
     }
 
+    #[cfg(feature = "quic")]
+    pub fn with_quic_auto_reconnect(
+        tag: &str,
+        server_key: SecretKey,
+        client_key: SecretKey,
+        options: ClientOptions,
+        auto_reconnect: bool,
+        config: E2eConfig,
+    ) -> (Self, QuicBootstrapHandle, Arc<QuicClientEndpoint>) {
+        let temp_dir = TempSocketDir::new(tag);
+        let expected_mode = options.compression_mode;
+        let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
+
+        let authorized = AuthorizedClients::from_ids([client_key.public()]);
+        let (server, bootstrap) = WprsdNode::new_quic(
+            &QuicEndpoint::bind("127.0.0.1", 0),
+            QuicServerConfig {
+                secret_key: server_key.clone(),
+                authorized_clients: authorized,
+            },
+            ServerOptions {
+                allow_local_shm: config.allow_local_shm,
+                ..ServerOptions::default()
+            },
+        );
+        let direct_addrs: Vec<QuicHostPort> = bootstrap
+            .direct_addr_strings()
+            .into_iter()
+            .map(|raw| {
+                let sock: std::net::SocketAddr = raw.parse().expect("valid SocketAddr");
+                QuicHostPort {
+                    host: sock.ip().to_string(),
+                    port: sock.port(),
+                }
+            })
+            .collect();
+        let connect_endpoint = TransportEndpoint::Quic(
+            QuicEndpoint::connect(&format_endpoint_id(server_key.public()), direct_addrs)
+                .expect("valid QUIC connect endpoint"),
+        );
+
+        let (server_app_sock, client_app_sock) =
+            UnixStream::pair().expect("Failed to create UnixStream pair for app <-> wprsd.");
+        server.insert_app_client(server_app_sock);
+        let app = RemoteApp::from_socket(client_app_sock, temp_dir.path().to_path_buf());
+
+        let quic_client = QuicClientEndpoint::new(client_key, QuicRelaySetting::Disabled, false)
+            .expect("Failed to initialize QuicClientEndpoint.");
+        let dialer: Arc<dyn MultiStreamDialer> =
+            Arc::clone(&quic_client) as Arc<dyn MultiStreamDialer>;
+
+        let mut host = MockHost::new();
+        let reconnect_config = ReconnectConfig::new(
+            connect_endpoint.clone(),
+            ClientConnectOptions {
+                force: true,
+                tile_cache_l2: options.tile_cache_l2.clamped(),
+                cache_resume: TileCacheResumeToken::NONE,
+                allow_local_shm: config.allow_local_shm,
+                supported_video_codecs: config.supported_video_codecs,
+            },
+            auto_reconnect,
+        )
+        .with_quic_dialer(Some(dialer));
+        let mut reconnect_config = reconnect_config;
+        reconnect_config.initial_backoff = Duration::from_millis(20);
+        reconnect_config.max_backoff = Duration::from_millis(100);
+        reconnect_config.heartbeat_interval = Duration::from_secs(60);
+
+        let (client, host_client) =
+            WprscNode::connect_with_reconnect_config(&mut host, options, reconnect_config)
+                .expect("QUIC wprsc connect_with_reconnect_config failed.");
+
+        let mut harness = Self {
+            client: Some(client),
+            _proxy: None,
+            app,
+            extra_apps: Vec::new(),
+            server,
+            host,
+            host_client: Some(host_client),
+            endpoint: connect_endpoint,
+            temp_dir,
+        };
+        harness.wait_for_session_ready(expected_mode, expected_tile_cache_l2, true);
+        harness.pump_until(DEFAULT_TIMEOUT, "remote app initial globals", |h| {
+            h.app.state.is_ready()
+        });
+        harness.roundtrip_app();
+        (harness, bootstrap, quic_client)
+    }
+
     fn with_auto_reconnect_full(
         tag: &str,
         options: ClientOptions,
@@ -1188,7 +1380,9 @@ impl E2eHarness {
 
         let reconnect_config = ReconnectConfig {
             endpoint: endpoint.clone(),
+            fallback_endpoint: None,
             allow_insecure_tcp: false,
+            quic_dialer: None,
             connect_options: ClientConnectOptions {
                 force: true,
                 tile_cache_l2: options.tile_cache_l2.clamped(),
@@ -1319,6 +1513,42 @@ impl E2eHarness {
         options: ClientOptions,
     ) -> (WprscNode, MockHost, Option<Client>) {
         self.displace_client_on_fresh_host_with_local_shm(options, false)
+    }
+
+    #[cfg(feature = "quic")]
+    pub fn displace_quic_client_on_fresh_host(
+        &mut self,
+        dialer: Arc<dyn MultiStreamDialer>,
+        options: ClientOptions,
+    ) -> (WprscNode, MockHost, Option<Client>) {
+        let expected_mode = options.compression_mode;
+        let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
+        let mut reconnect_config = ReconnectConfig::new(
+            self.endpoint.clone(),
+            ClientConnectOptions {
+                force: true,
+                tile_cache_l2: options.tile_cache_l2.clamped(),
+                cache_resume: TileCacheResumeToken::NONE,
+                allow_local_shm: true,
+                supported_video_codecs: video::supported_video_codecs(),
+            },
+            false,
+        )
+        .with_quic_dialer(Some(dialer));
+        reconnect_config.heartbeat_interval = Duration::from_secs(60);
+
+        let mut new_host = MockHost::new();
+        let (new_client, new_host_client) =
+            WprscNode::connect_with_reconnect_config(&mut new_host, options, reconnect_config)
+                .expect("displacing QUIC wprsc connect failed.");
+        let old_client = self
+            .client
+            .replace(new_client)
+            .expect("An active wprsc must be connected before displacement.");
+        let old_host = std::mem::replace(&mut self.host, new_host);
+        let old_host_client = self.host_client.replace(new_host_client);
+        self.wait_for_session_ready(expected_mode, expected_tile_cache_l2, true);
+        (old_client, old_host, old_host_client)
     }
 
     pub fn temp_dir_path(&self) -> &Path {

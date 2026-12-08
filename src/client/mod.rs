@@ -293,6 +293,7 @@ use pointer_warp::HostPointerWarpManager;
 use reconnect::ClientTransportDriver;
 pub use reconnect::ReconnectBackoff;
 pub use reconnect::ReconnectConfig;
+pub use reconnect::connect_client_with_fallback;
 pub use reconnect::should_preserve_windows_on_disconnect;
 pub use reconnect::should_retry_disconnect;
 use relative_pointer::HostRelativePointer;
@@ -2458,6 +2459,9 @@ impl WprsClientState {
         }
         surfaces.sort_unstable_by_key(|m| (m.client_id, m.remote_surface_id));
 
+        let transport_kind = self.serializer.transport_kind();
+        let quic_used_0rtt = (transport_kind == Some("quic")).then(|| self.serializer.used_0rtt());
+
         WprscInfo {
             build: BuildInfo::current(),
             pid: process::id(),
@@ -2478,6 +2482,8 @@ impl WprsClientState {
             debug_overlay: self.debug_overlay,
             adaptive_hybrid_override: self.adaptive_hybrid_override,
             wire_record: self.decode_pipeline.wire_record_status(),
+            transport_kind: transport_kind.map(str::to_string),
+            quic_used_0rtt,
         }
     }
 
