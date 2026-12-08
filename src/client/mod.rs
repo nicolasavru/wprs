@@ -208,6 +208,7 @@ mod tests;
 mod text_input;
 mod toplevel_tag;
 mod touch;
+pub mod url_opener;
 mod window_border;
 pub(crate) mod xdg_dialog;
 mod xdg_session;
@@ -271,6 +272,7 @@ use text_input::HostTextInputManager;
 use toplevel_tag::HostToplevelTagManager;
 use touch::HostTouch;
 use touch::TouchTracker;
+use url_opener::UrlOpenService;
 use window_border::BorderSyncContext;
 use window_border::effective_toplevel_border_rect;
 use window_border::find_toplevel_border_z_anchor;
@@ -306,6 +308,8 @@ pub struct ClientOptions {
     pub tile_cache_l2: TileCacheConfig,
     pub state_dir: Option<PathBuf>,
     pub desktop_env: String,
+    pub allow_open_url: bool,
+    pub open_url_command: Option<String>,
 }
 
 impl Default for ClientOptions {
@@ -320,6 +324,8 @@ impl Default for ClientOptions {
             tile_cache_l2: TileCacheConfig::DEFAULT,
             state_dir: None,
             desktop_env: String::new(),
+            allow_open_url: false,
+            open_url_command: None,
         }
     }
 }
@@ -1830,6 +1836,7 @@ pub struct WprsClientState {
     resolved_border_color: Option<Rgba8>,
     icon_badge_color: HostColor,
     resolved_icon_badge_color: Option<Rgba8>,
+    pub(crate) url_opener: UrlOpenService,
     pub(crate) compression_mode: CompressionMode,
     pub(crate) tile_cache_l2: TileCacheConfig,
     pub(crate) tile_cache_session_id: [u8; 16],
@@ -1936,6 +1943,7 @@ impl WprsClientState {
             resolved_border_color,
             icon_badge_color: options.icon_badge_color,
             resolved_icon_badge_color,
+            url_opener: UrlOpenService::new(options.allow_open_url, options.open_url_command),
             compression_mode: options.compression_mode,
             tile_cache_l2: options.tile_cache_l2,
             tile_cache_session_id: [0u8; 16],

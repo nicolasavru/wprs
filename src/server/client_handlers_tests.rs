@@ -2882,3 +2882,144 @@ fn test_server_clear_xwayland_display_updates_subsequent_capabilities() {
     assert!(!caps2.xwayland);
     assert_eq!(caps2.xwayland_display, None);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_server_open_url_control_lifecycle_caps_and_disconnect_fail_fast() {
+    use crate::serialization::OpenUrlRequest;
+    use crate::serialization::OpenUrlResult;
+    use crate::server::MAX_PENDING_OPEN_URL_REQUESTS;
+    use crate::server::open_url_reply_channel;
+
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        None,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+
+    // 1. Detached server immediately rejects valid URLs.
+    let (tx_detached, rx_detached) = open_url_reply_channel();
+    state.handle_open_url_control_request("https://example.com/".to_string(), tx_detached);
+    let err = rx_detached
+        .try_recv()
+        .expect("detached rejection must be immediate")
+        .unwrap_err();
+    assert_eq!(err.to_string(), "No wprsc client is currently connected.");
+
+    // Connect a test client and drain initial sync messages.
+    let (conn1, rx1) = state.serializer.connect_test_client();
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+    while rx1.try_recv().is_ok() {}
+
+    // 2. Invalid URLs are rejected on wprsd without sending anything over wire.
+    let (tx_bad, rx_bad) = open_url_reply_channel();
+    state.handle_open_url_control_request("file:///etc/passwd".to_string(), tx_bad);
+    assert!(
+        rx_bad
+            .try_recv()
+            .expect("invalid URL rejection must be immediate")
+            .is_err()
+    );
+    assert!(rx1.try_recv().is_err());
+    assert_eq!(state.pending_open_url_count(), 0);
+
+    // 3. Valid URL sends Request::OpenUrl and routes Ok/Err OpenUrlResult by request_id.
+    let (tx_ok, rx_ok) = open_url_reply_channel();
+    state.handle_open_url_control_request("https://example.com".to_string(), tx_ok);
+    let req_ok = match rx1.try_recv().unwrap() {
+        SendType::Object(Request::OpenUrl(req)) => req,
+        other => panic!("expected Request::OpenUrl, got {other:?}"),
+    };
+    assert_eq!(
+        req_ok,
+        OpenUrlRequest {
+            request_id: 1,
+            url: "https://example.com/".to_string(),
+        }
+    );
+    assert_eq!(state.pending_open_url_count(), 1);
+
+    let (tx_err, rx_err) = open_url_reply_channel();
+    state.handle_open_url_control_request("http://example.org/a".to_string(), tx_err);
+    let req_err = match rx1.try_recv().unwrap() {
+        SendType::Object(Request::OpenUrl(req)) => req,
+        other => panic!("expected Request::OpenUrl, got {other:?}"),
+    };
+    assert_eq!(req_err.request_id, 2);
+
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::OpenUrlResult(OpenUrlResult {
+            request_id: req_err.request_id,
+            error: Some("denied\nwith\tcontrols".to_string()),
+        })),
+    );
+    let err = rx_err.try_recv().unwrap().unwrap_err();
+    assert_eq!(err.to_string(), "denied with controls");
+
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::OpenUrlResult(OpenUrlResult {
+            request_id: req_ok.request_id,
+            error: None,
+        })),
+    );
+    rx_ok.try_recv().unwrap().unwrap();
+    assert_eq!(state.pending_open_url_count(), 0);
+
+    // 4. Cap MAX_PENDING_OPEN_URL_REQUESTS is enforced, and closed receivers are pruned.
+    let mut live_receivers = Vec::new();
+    for i in 0..MAX_PENDING_OPEN_URL_REQUESTS {
+        let (tx, rx) = open_url_reply_channel();
+        state.handle_open_url_control_request(format!("https://example.com/{i}"), tx);
+        live_receivers.push(rx);
+    }
+    assert_eq!(
+        state.pending_open_url_count(),
+        MAX_PENDING_OPEN_URL_REQUESTS
+    );
+
+    let (tx_over, rx_over) = open_url_reply_channel();
+    state.handle_open_url_control_request("https://example.com/over".to_string(), tx_over);
+    let over_err = rx_over.try_recv().unwrap().unwrap_err();
+    assert!(
+        over_err.to_string().contains("Too many open-URL requests"),
+        "got: {over_err}"
+    );
+
+    // Dropping one receiver allows the next request after pruning.
+    drop(live_receivers.pop());
+    let (tx_after_prune, rx_after_prune) = open_url_reply_channel();
+    state.handle_open_url_control_request(
+        "https://example.com/after-prune".to_string(),
+        tx_after_prune,
+    );
+    assert!(rx_after_prune.try_recv().is_none());
+    live_receivers.push(rx_after_prune);
+    assert_eq!(
+        state.pending_open_url_count(),
+        MAX_PENDING_OPEN_URL_REQUESTS
+    );
+
+    // 5. Disconnect fails all pending open-URL requests immediately.
+    state.handle_event(conn1, RecvType::Disconnected);
+    assert_eq!(state.pending_open_url_count(), 0);
+    for rx in live_receivers {
+        let disc_err = rx
+            .try_recv()
+            .expect("disconnect must wake all pending open-URL waiters")
+            .unwrap_err();
+        assert!(
+            disc_err.to_string().contains("disconnected"),
+            "got: {disc_err}"
+        );
+    }
+}

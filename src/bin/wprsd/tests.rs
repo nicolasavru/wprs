@@ -433,3 +433,41 @@ fn test_wprsd_config_wayland_fd_cli_and_default_ron() {
         );
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_config_control_socket_ron_and_cli() {
+    let default_cfg = WprsdConfig::default();
+    assert_eq!(
+        default_cfg.control_socket.file_name(),
+        Some(OsStr::new("wprsd-ctrl.sock"))
+    );
+
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let ron_opt: OptionalWprsdConfig = opts
+        .from_str(r#"(control_socket: "/tmp/custom-wprsd-ctrl.sock")"#)
+        .unwrap();
+    let mut cfg = WprsdConfig::default();
+    ron_opt.apply_to(&mut cfg);
+    let empty: &[&str] = &[];
+    let empty_cli = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(empty)
+        .unwrap();
+    assert_eq!(empty_cli.control_socket, None);
+    empty_cli.apply_to(&mut cfg);
+    assert_eq!(
+        cfg.control_socket,
+        PathBuf::from("/tmp/custom-wprsd-ctrl.sock")
+    );
+
+    let cli_opt = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(&["--control-socket", "/tmp/cli-wprsd-ctrl.sock"][..])
+        .unwrap();
+    cli_opt.apply_to(&mut cfg);
+    assert_eq!(
+        cfg.control_socket,
+        PathBuf::from("/tmp/cli-wprsd-ctrl.sock")
+    );
+}

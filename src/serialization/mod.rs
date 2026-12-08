@@ -164,6 +164,22 @@ pub struct Capabilities {
     pub supported_video_codecs: Vec<VideoCodec>,
 }
 
+/// Request from `wprsd` asking `wprsc` to open a validated `http://` or
+/// `https://` URL in the local browser.
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct OpenUrlRequest {
+    pub request_id: u64,
+    pub url: String,
+}
+
+/// Reply from `wprsc` reporting whether [`OpenUrlRequest`] succeeded (`None`)
+/// or was rejected/failed with a bounded error reason (`Some`).
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct OpenUrlResult {
+    pub request_id: u64,
+    pub error: Option<String>,
+}
+
 // TODO: https://github.com/rust-lang/rfcs/pull/2593 - simplify all the enums.
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -207,6 +223,9 @@ pub enum Request {
     HeartbeatAck {
         seq: u64,
     },
+    /// Request to open an `http://` or `https://` URL in the local browser
+    /// when opt-in URL forwarding is enabled on `wprsc`.
+    OpenUrl(OpenUrlRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -248,6 +267,8 @@ pub enum Event {
         pool_id: u32,
         slot_id: u32,
     },
+    /// Reply for a prior [`Request::OpenUrl`] request.
+    OpenUrlResult(OpenUrlResult),
 }
 
 const CHANNEL_SIZE: usize = 1024;
@@ -344,7 +365,8 @@ impl Serializable for Request {
             | Self::RemoveAppSessionKeys(_)
             | Self::ActiveAppSessionKeys(_)
             | Self::InitialSyncComplete
-            | Self::LocalShmPoolResize { .. } => OutboundPriority::Normal,
+            | Self::LocalShmPoolResize { .. }
+            | Self::OpenUrl(_) => OutboundPriority::Normal,
         }
     }
 }
@@ -399,7 +421,8 @@ impl Serializable for Event {
             | Self::SessionLocked(_)
             | Self::ToplevelIconSizes(_)
             | Self::ActivationTokenDone { .. }
-            | Self::LocalShmSlotReleased { .. } => OutboundPriority::Normal,
+            | Self::LocalShmSlotReleased { .. }
+            | Self::OpenUrlResult(_) => OutboundPriority::Normal,
         }
     }
 

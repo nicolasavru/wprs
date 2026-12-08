@@ -71,6 +71,7 @@ tracy-client = { version = "0.19.0", optional = true, features = [
 ] }
 turbojpeg = { version = "1.5.1", default-features = false, features = ["cmake", "require-simd"] }
 turbojpeg-sys = { version = "1.2.0", default-features = false, features = ["cmake", "require-simd"] }
+url = "2.5.9"
 # TODO: Remove once Chrome and other major apps migrate from experimental
 # `xx_session_manager_v1` to staging `xdg_session_manager_v1`.
 wayland-protocols-experimental = { version = "20251230.0.3", features = ["client", "server"] }

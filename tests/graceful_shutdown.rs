@@ -217,6 +217,7 @@ mod tests {
     fn wprsd_self_bound_graceful_sigterm_unlinks_sockets_stops_xwayland_and_flushes_log() {
         let dir = TempTestDir::new("self-bound");
         let transport_sock = dir.path().join("wprs.sock");
+        let control_sock = dir.path().join("wprsd-ctrl.sock");
         let wayland_name = "wprs-graceful-0";
         let wayland_sock = dir.path().join(wayland_name);
         let log_file = dir.path().join("wprsd.log");
@@ -231,6 +232,8 @@ mod tests {
             wayland_name,
             "--socket",
             transport_sock.to_str().unwrap(),
+            "--control-socket",
+            control_sock.to_str().unwrap(),
             "--log-file",
             log_file.to_str().unwrap(),
             // Keep stderr at WARN and file at INFO so the INFO shutdown line
@@ -256,6 +259,7 @@ mod tests {
         let mut wprsd = ChildGuard::new(cmd.spawn().expect("Failed to spawn wprsd."));
 
         wait_for_path(&transport_sock, "self-bound transport socket");
+        wait_for_path(&control_sock, "self-bound control socket");
         wait_for_path(&wayland_sock, "self-bound Wayland socket");
         wait_for_path(&pid_file, "mock XWayland PID file");
 
@@ -279,6 +283,11 @@ mod tests {
             fs::symlink_metadata(&transport_sock).unwrap_err().kind(),
             io::ErrorKind::NotFound,
             "wprsd must unlink its self-bound transport socket on graceful shutdown.",
+        );
+        assert_eq!(
+            fs::symlink_metadata(&control_sock).unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+            "wprsd must unlink its self-bound control socket on graceful shutdown.",
         );
         assert_eq!(
             fs::symlink_metadata(&wayland_sock).unwrap_err().kind(),
@@ -306,6 +315,7 @@ mod tests {
     fn wprsd_systemd_socket_activated_sigterm_preserves_sockets_stops_xwayland_and_flushes_log() {
         let dir = TempTestDir::new("systemd");
         let transport_sock = dir.path().join("wprs.sock");
+        let control_sock = dir.path().join("wprsd-ctrl.sock");
         let wayland_sock = dir.path().join("wprs-activated");
         let notify_sock = dir.path().join("notify.sock");
         let log_file = dir.path().join("wprsd.log");
@@ -385,6 +395,7 @@ mod tests {
         );
 
         wait_for_notify_datagram(&notify_rx, "READY=1\nSTATUS=Listening (detached)");
+        wait_for_path(&control_sock, "self-bound control socket");
         wait_for_path(&pid_file, "mock XWayland PID file");
 
         let xwayland_pid: u32 = fs::read_to_string(&pid_file)
@@ -407,6 +418,11 @@ mod tests {
         assert!(
             wayland_sock.exists(),
             "wprsd must NEVER unlink a systemd-inherited Wayland socket.",
+        );
+        assert_eq!(
+            fs::symlink_metadata(&control_sock).unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+            "wprsd must unlink its self-bound control socket even when transport/Wayland sockets are systemd-inherited.",
         );
         let _transport_probe = UnixStream::connect(&transport_sock)
             .expect("Systemd transport socket must remain connectable after wprsd exits.");
@@ -434,6 +450,7 @@ mod tests {
     fn wprsd_invalid_xwayland_path_fails_without_panic_and_unlinks_self_bound_socket() {
         let dir = TempTestDir::new("spawn-err");
         let transport_sock = dir.path().join("wprs.sock");
+        let control_sock = dir.path().join("wprsd-ctrl.sock");
         let wayland_name = "wprs-spawn-err-0";
         let wayland_sock = dir.path().join(wayland_name);
         let missing_cfg = dir.path().join("nonexistent.ron");
@@ -447,6 +464,8 @@ mod tests {
                 wayland_name,
                 "--socket",
                 transport_sock.to_str().unwrap(),
+                "--control-socket",
+                control_sock.to_str().unwrap(),
                 "--xwayland",
                 "xwayland-satellite",
                 "--xwayland-path",
@@ -473,6 +492,11 @@ mod tests {
             fs::symlink_metadata(&transport_sock).unwrap_err().kind(),
             io::ErrorKind::NotFound,
             "wprsd must unlink self-bound transport socket when startup fails in start_xwayland.",
+        );
+        assert_eq!(
+            fs::symlink_metadata(&control_sock).unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+            "wprsd must unlink self-bound control socket when startup fails in start_xwayland.",
         );
         assert_eq!(
             fs::symlink_metadata(&wayland_sock).unwrap_err().kind(),

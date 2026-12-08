@@ -1,4 +1,5 @@
 wprs usr/bin
+target/release-lto/wprs-open usr/bin
 target/release-lto/wprsc usr/bin
 target/release-lto/wprsd usr/bin
 target/release-lto/xwayland-xdg-shell usr/bin

@@ -358,3 +358,76 @@ fn test_wprsc_config_host_color_border_and_icon_badge_ron_and_cli() {
         );
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_config_open_url_ron_and_cli() {
+    let default_cfg = WprscConfig::default();
+    assert!(!default_cfg.allow_open_url);
+    assert_eq!(default_cfg.open_url_command, None);
+
+    // Default RON round-trips cleanly with URL opening disabled by default.
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    assert!(printed.contains("allow_open_url: false"));
+    assert!(printed.contains("open_url_command: None"));
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let parsed_default: OptionalWprscConfig = opts.from_str(&printed).unwrap();
+    let mut applied = WprscConfig::default();
+    parsed_default.apply_to(&mut applied);
+    assert_eq!(applied, default_cfg);
+
+    // RON overrides apply and survive omitted CLI flags.
+    let ron_on: OptionalWprscConfig = opts
+        .from_str(r#"(allow_open_url: true, open_url_command: "/usr/bin/firefox")"#)
+        .unwrap();
+    let mut cfg = WprscConfig::default();
+    ron_on.apply_to(&mut cfg);
+    let empty: &[&str] = &[];
+    let empty_cli = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(empty)
+        .unwrap();
+    assert_eq!(empty_cli.allow_open_url, None);
+    assert_eq!(empty_cli.open_url_command, None);
+    empty_cli.apply_to(&mut cfg);
+    assert!(cfg.allow_open_url);
+    assert_eq!(cfg.open_url_command.as_deref(), Some("/usr/bin/firefox"));
+
+    // CLI flags override RON values.
+    let cli_override = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(
+            &[
+                "--allow-open-url",
+                "false",
+                "--open-url-command",
+                "/usr/bin/chromium",
+            ][..],
+        )
+        .unwrap();
+    cli_override.apply_to(&mut cfg);
+    assert!(!cfg.allow_open_url);
+    assert_eq!(cfg.open_url_command.as_deref(), Some("/usr/bin/chromium"));
+
+    let cli_enable = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--allow-open-url", "true"][..])
+        .unwrap();
+    cli_enable.apply_to(&mut cfg);
+    assert!(cfg.allow_open_url);
+
+    // Empty `--open-url-command` and invalid bool fail loudly.
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--open-url-command", ""][..])
+            .is_err()
+    );
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--allow-open-url", "maybe"][..])
+            .is_err()
+    );
+}

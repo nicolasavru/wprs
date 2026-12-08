@@ -37,6 +37,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::calloop::channel as calloop_channel;
 use smithay::reexports::calloop::channel::Event as ChannelEvent;
 use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::Display;
@@ -47,6 +48,7 @@ use wprs::client::ClientOptions;
 use wprs::client::ReconnectConfig;
 use wprs::client::WprsClientState;
 use wprs::client::should_retry_disconnect;
+use wprs::control_server;
 use wprs::serialization::ClientConnectOptions;
 use wprs::serialization::CompressionMode;
 use wprs::serialization::DisconnectReason;
@@ -57,9 +59,12 @@ use wprs::serialization::ServerOptions;
 use wprs::serialization::TileCacheConfig;
 use wprs::serialization::TileCacheResumeToken;
 use wprs::serialization::VideoCodec;
+use wprs::server;
+use wprs::server::ServerControlCommand;
 use wprs::server::WprsServerState;
 use wprs::server::smithay_handlers::ClientState;
 use wprs::time::BootTime;
+use wprs::utils::OwnedSocketPath;
 use wprs::video;
 
 use crate::mock_host::MockHost;
@@ -115,6 +120,7 @@ pub struct WprsdNode {
     event_loop: Option<EventLoop<'static, WprsServerState>>,
     display: Option<Display<WprsServerState>>,
     state: Option<WprsServerState>,
+    control_tx: calloop_channel::Sender<ServerControlCommand>,
 }
 
 impl WprsdNode {
@@ -162,11 +168,33 @@ impl WprsdNode {
             })
             .expect("Failed to register wprsd serializer reader on EventLoop.");
 
+        let (control_tx, control_rx) = calloop_channel::channel::<ServerControlCommand>();
+        event_loop
+            .handle()
+            .insert_source(control_rx, |event, _metadata, state| {
+                if let ChannelEvent::Msg(cmd) = event {
+                    state.handle_control_command(cmd);
+                }
+            })
+            .expect("Failed to register wprsd control channel on EventLoop.");
+
         Self {
             event_loop: Some(event_loop),
             display: Some(display),
             state: Some(state),
+            control_tx,
         }
+    }
+
+    /// Starts `wprsd`'s control socket listener wired to this node's
+    /// `calloop` event loop, returning its inode-safe socket guard.
+    pub fn start_control_socket(&self, sock_path: &Path) -> OwnedSocketPath {
+        let control_tx = self.control_tx.clone();
+        let _guard = UMASK_LOCK.lock().unwrap();
+        control_server::start(sock_path, move |input| {
+            server::handle_wprsd_control_line(input, &control_tx, server::OPEN_URL_REQUEST_TIMEOUT)
+        })
+        .expect("Failed to start wprsd control socket.")
     }
 
     pub fn state(&self) -> &WprsServerState {
@@ -1047,6 +1075,10 @@ impl E2eHarness {
         options: ClientOptions,
     ) -> (WprscNode, MockHost, Option<Client>) {
         self.displace_client_on_fresh_host_with_local_shm(options, false)
+    }
+
+    pub fn temp_dir_path(&self) -> &Path {
+        self.temp_dir.path()
     }
 
     pub fn focus_host_data_device(&mut self) {
