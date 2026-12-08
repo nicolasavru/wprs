@@ -172,6 +172,28 @@ pub struct Capabilities {
     pub supported_video_codecs: Vec<VideoCodec>,
 }
 
+/// Selects which logging output sink(s) a runtime log-filter reload applies to.
+#[derive(
+    Debug,
+    Copy,
+    Clone,
+    Default,
+    Eq,
+    PartialEq,
+    Archive,
+    Deserialize,
+    Serialize,
+    serde_derive::Deserialize,
+    serde_derive::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LogTarget {
+    #[default]
+    All,
+    Stderr,
+    File,
+}
+
 /// Request from `wprsd` asking `wprsc` to open a validated `http://` or
 /// `https://` URL in the local browser.
 #[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -270,6 +292,15 @@ pub enum Request {
         request_id: u64,
         payload_json: String,
     },
+    /// Reply to a prior [`Event::SetLogLevel`] reporting the updated active log
+    /// filters (`ok == true`) or an actionable rejection reason (`ok == false`).
+    SetLogLevelResult {
+        request_id: u64,
+        ok: bool,
+        stderr: String,
+        file: Option<String>,
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -352,6 +383,13 @@ pub enum Event {
     /// from `wprsd`.
     QueryServerInfo {
         request_id: u64,
+    },
+    /// Requests a live `tracing` filter reload on `wprsd`, replied to with
+    /// [`Request::SetLogLevelResult`].
+    SetLogLevel {
+        request_id: u64,
+        target: LogTarget,
+        filter: String,
     },
 }
 
@@ -457,7 +495,8 @@ impl Serializable for Request {
             | Self::LocalDmabufDestroyBuffer { .. }
             | Self::LocalDmabufDestroyTimeline { .. }
             | Self::OpenUrl(_)
-            | Self::ServerInfo { .. } => OutboundPriority::Normal,
+            | Self::ServerInfo { .. }
+            | Self::SetLogLevelResult { .. } => OutboundPriority::Normal,
         }
     }
 }
@@ -520,7 +559,8 @@ impl Serializable for Event {
             | Self::LocalDmabufHostCaps(_)
             | Self::LocalDmabufBufferReleased { .. }
             | Self::OpenUrlResult(_)
-            | Self::QueryServerInfo { .. } => OutboundPriority::Normal,
+            | Self::QueryServerInfo { .. }
+            | Self::SetLogLevel { .. } => OutboundPriority::Normal,
         }
     }
 

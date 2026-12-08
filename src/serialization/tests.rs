@@ -1012,6 +1012,75 @@ fn test_server_info_wire_roundtrip_priority_and_non_coalescing() {
 }
 
 #[test]
+fn test_log_target_rkyv_and_serde_roundtrip() {
+    for target in [LogTarget::All, LogTarget::Stderr, LogTarget::File] {
+        let bytes = rkyv::to_bytes::<RancorError>(&target).unwrap();
+        let decoded = rkyv::from_bytes::<LogTarget, RancorError>(&bytes).unwrap();
+        assert_eq!(decoded, target);
+
+        let json = serde_json::to_string(&target).unwrap();
+        let decoded_json: LogTarget = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded_json, target);
+    }
+}
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag when out-of-line;
+// run under Tree Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_set_log_level_wire_roundtrip_priority_and_non_coalescing() {
+    let ev = Event::SetLogLevel {
+        request_id: 7,
+        target: LogTarget::Stderr,
+        filter: "info,wprs::server=debug,wprs::client::decode_worker=trace".to_string(),
+    };
+    assert_eq!(ev.priority(), OutboundPriority::Normal);
+    let ev_bytes = rkyv::to_bytes::<RancorError>(&ev).unwrap();
+    let decoded_ev = rkyv::from_bytes::<Event, RancorError>(&ev_bytes).unwrap();
+    assert_eq!(decoded_ev, ev);
+
+    let ok_reply = Request::SetLogLevelResult {
+        request_id: 7,
+        ok: true,
+        stderr: "info,wprs::client::decode_worker=trace,wprs::server=debug".to_string(),
+        file: Some("trace".to_string()),
+        error: String::new(),
+    };
+    assert_eq!(ok_reply.priority(), OutboundPriority::Normal);
+    let ok_bytes = rkyv::to_bytes::<RancorError>(&ok_reply).unwrap();
+    let decoded_ok = rkyv::from_bytes::<Request, RancorError>(&ok_bytes).unwrap();
+    assert_eq!(decoded_ok, ok_reply);
+
+    let err_reply = Request::SetLogLevelResult {
+        request_id: 8,
+        ok: false,
+        stderr: String::new(),
+        file: None,
+        error: "No --log-file is configured for this process.".to_string(),
+    };
+    assert_eq!(err_reply.priority(), OutboundPriority::Normal);
+    let err_bytes = rkyv::to_bytes::<RancorError>(&err_reply).unwrap();
+    let decoded_err = rkyv::from_bytes::<Request, RancorError>(&err_bytes).unwrap();
+    assert_eq!(decoded_err, err_reply);
+
+    let mut first = Event::SetLogLevel {
+        request_id: 1,
+        target: LogTarget::All,
+        filter: "debug".to_string(),
+    };
+    let second = Event::SetLogLevel {
+        request_id: 2,
+        target: LogTarget::All,
+        filter: "info".to_string(),
+    };
+    assert_eq!(
+        first.try_coalesce(second.clone()),
+        CoalesceOutcome::KeepSeparate(second)
+    );
+}
+
+#[test]
 #[cfg_attr(miri, ignore)]
 fn test_live_write_read_loop_tile_boundary_interleaving() {
     let (write_sock, read_sock) = UnixStream::pair().unwrap();

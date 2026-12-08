@@ -22,11 +22,20 @@ use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use super::*;
+
+/// Serializes unit tests that install thread-local `tracing` subscribers or
+/// trigger `tracing_core::callsite::rebuild_interest_cache()` via reload
+/// handles so process-global callsite interest caches never race across tests.
+pub(crate) fn lock_tracing_dispatch() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Clone, Default)]
 struct SharedBuffer {
@@ -86,21 +95,21 @@ impl Drop for TempLogFile {
 
 #[test]
 fn tracing_subscriber_max_level_hint_matches_most_verbose_layer() {
-    let (stderr_info_only, _) =
+    let (stderr_info_only, _, _) =
         build_tracing_subscriber(io::sink, Level::INFO, None::<(Vec<u8>, Level)>);
-    let (stderr_warn_only, _) =
+    let (stderr_warn_only, _, _) =
         build_tracing_subscriber(io::sink, Level::WARN, None::<(Vec<u8>, Level)>);
-    let (info_and_debug_file, _) = build_tracing_subscriber(
+    let (info_and_debug_file, _, _) = build_tracing_subscriber(
         io::sink,
         Level::INFO,
         Some((Vec::<u8>::new(), Level::DEBUG)),
     );
-    let (info_and_trace_file, _) = build_tracing_subscriber(
+    let (info_and_trace_file, _, _) = build_tracing_subscriber(
         io::sink,
         Level::INFO,
         Some((Vec::<u8>::new(), Level::TRACE)),
     );
-    let (debug_and_warn_file, _) = build_tracing_subscriber(
+    let (debug_and_warn_file, _, _) = build_tracing_subscriber(
         io::sink,
         Level::DEBUG,
         Some((Vec::<u8>::new(), Level::WARN)),
@@ -123,6 +132,7 @@ fn tracing_subscriber_max_level_hint_matches_most_verbose_layer() {
             Some(LevelFilter::DEBUG),
         );
 
+        let _tracing_guard = lock_tracing_dispatch();
         let mut debug_evaluated = false;
         let mut trace_evaluated = false;
         tracing::subscriber::with_default(stderr_info_only, || {
@@ -215,11 +225,12 @@ fn buffered_file_writer_flushes_on_drop_and_recovers_from_poison_and_contention(
 #[test]
 #[cfg_attr(miri, ignore)] // Real filesystem I/O and `SystemTime` timestamps are blocked under Miri isolation.
 fn per_layer_filtering_buffers_debug_until_warn_or_error_and_omits_ansi() {
+    let _tracing_guard = lock_tracing_dispatch();
     let temp_log = TempLogFile::new("per-layer");
     let file = File::create(&temp_log.path).expect("Failed to create temp log file.");
     let stderr = SharedBuffer::default();
 
-    let (subscriber, active_file) =
+    let (subscriber, active_file, _) =
         build_tracing_subscriber(stderr.clone(), Level::WARN, Some((file, Level::DEBUG)));
     let _guard = LogFlushGuard {
         writer: active_file,
@@ -292,11 +303,12 @@ fn per_layer_filtering_buffers_debug_until_warn_or_error_and_omits_ansi() {
 #[test]
 #[cfg_attr(miri, ignore)] // Real filesystem I/O and `SystemTime` timestamps are blocked under Miri isolation.
 fn log_flush_guard_drop_flushes_buffered_info_and_debug_to_disk() {
+    let _tracing_guard = lock_tracing_dispatch();
     let temp_log = TempLogFile::new("guard-drop");
     let file = File::create(&temp_log.path).expect("Failed to create temp log file.");
     let stderr = SharedBuffer::default();
 
-    let (subscriber, active_file) =
+    let (subscriber, active_file, _) =
         build_tracing_subscriber(stderr.clone(), Level::WARN, Some((file, Level::DEBUG)));
     let guard = LogFlushGuard {
         writer: active_file,
@@ -619,4 +631,300 @@ fn owned_socket_path_tolerates_already_removed_path() {
         fs::symlink_metadata(&sock_path).unwrap_err().kind(),
         io::ErrorKind::NotFound,
     );
+}
+
+#[test]
+fn parse_log_filter_accepts_levels_and_scoped_targets_and_rejects_invalid_specs() {
+    for (spec, expected_canonical, expected_max) in [
+        ("off", "off", LevelFilter::OFF),
+        ("error", "error", LevelFilter::ERROR),
+        ("warn", "warn", LevelFilter::WARN),
+        ("info", "info", LevelFilter::INFO),
+        ("debug", "debug", LevelFilter::DEBUG),
+        ("trace", "trace", LevelFilter::TRACE),
+        ("  DEBUG  ", "debug", LevelFilter::DEBUG),
+        ("INFO", "info", LevelFilter::INFO),
+        (
+            "INFO, wprs::server = DEBUG, wprs::client::decode_worker = TRACE",
+            "info,wprs::client::decode_worker=trace,wprs::server=debug",
+            LevelFilter::TRACE,
+        ),
+        (
+            "wprs::server=debug",
+            "wprs::server=debug",
+            LevelFilter::DEBUG,
+        ),
+        (
+            "my-crate::mod_1=warn",
+            "my-crate::mod_1=warn",
+            LevelFilter::WARN,
+        ),
+        // Last-wins deduplication recomputes an exact `max_level_hint`.
+        (
+            "trace,info,wprs::server=trace,wprs::server=warn",
+            "info,wprs::server=warn",
+            LevelFilter::INFO,
+        ),
+    ] {
+        let (targets, canonical) = parse_log_filter_canonical(spec)
+            .unwrap_or_else(|err| panic!("Expected {spec:?} to parse cleanly, got: {err}"));
+        assert_eq!(canonical, expected_canonical, "spec={spec:?}");
+        assert_eq!(
+            Layer::<Registry>::max_level_hint(&targets),
+            Some(expected_max),
+            "spec={spec:?}",
+        );
+        assert_eq!(parse_log_filter(spec).unwrap(), targets);
+    }
+
+    // Exact `MAX_LOG_FILTER_BYTES` succeeds; one byte over fails.
+    let prefix = "wprs::";
+    let suffix = "=info";
+    let pad_len = MAX_LOG_FILTER_BYTES - prefix.len() - suffix.len();
+    let exact_max = format!("{prefix}{}{suffix}", "a".repeat(pad_len));
+    assert_eq!(exact_max.len(), MAX_LOG_FILTER_BYTES);
+    assert!(parse_log_filter(&exact_max).is_ok());
+
+    let over_max = format!("{prefix}{}{suffix}", "a".repeat(pad_len + 1));
+    assert_eq!(over_max.len(), MAX_LOG_FILTER_BYTES + 1);
+    let err = parse_log_filter(&over_max).unwrap_err();
+    assert!(err.to_string().contains("maximum length"), "got: {err}");
+
+    for invalid in [
+        "",
+        "   ",
+        "deubg",
+        "notalevel",
+        "warning",
+        "verbose",
+        "wprs::server",
+        "wprs::server=nope",
+        "wprs::server=",
+        "wprs::server=3",
+        "3",
+        "=debug",
+        "::wprs=debug",
+        "wprs::=debug",
+        "wprs::::server=debug",
+        "wprs:server=debug",
+        "wprs server=debug",
+        "wprs[{field}]=debug",
+        "---=debug",
+        "info,",
+        ",info",
+        "info,,debug",
+        "wprs::server=debug=trace",
+        "info\n",
+        "info\r",
+        "info\0",
+        "info\t",
+        "info\x1b[31m",
+    ] {
+        assert!(
+            parse_log_filter(invalid).is_err(),
+            "Expected invalid log filter {invalid:?} to fail loudly.",
+        );
+    }
+}
+
+#[test]
+fn log_reload_controller_updates_max_level_hint_and_rejects_missing_file_or_dropped_subscriber() {
+    let _tracing_guard = lock_tracing_dispatch();
+    let (sub_no_file, _, mut ctrl_no_file) =
+        build_reloadable_tracing_subscriber(io::sink, Level::INFO, None::<(Vec<u8>, Level)>);
+    assert_eq!(
+        ctrl_no_file.levels(),
+        LogLevels {
+            stderr: "info".to_string(),
+            file: None,
+        }
+    );
+
+    // `File` target fails loudly without mutating `stderr` when no log file exists.
+    let err = ctrl_no_file
+        .reload(LogTarget::File, "debug")
+        .expect_err("Reloading File without --log-file must fail.");
+    assert!(err.to_string().contains("--log-file"), "got: {err}");
+    assert_eq!(ctrl_no_file.levels().stderr, "info");
+
+    // `All` succeeds when only stderr is configured.
+    let updated = ctrl_no_file
+        .reload(LogTarget::All, "DEBUG")
+        .expect("Reloading All without log file must update stderr.");
+    assert_eq!(
+        updated,
+        LogLevels {
+            stderr: "debug".to_string(),
+            file: None,
+        }
+    );
+    assert_eq!(sub_no_file.max_level_hint(), Some(LevelFilter::DEBUG));
+
+    // Module-scoped directive raises `max_level_hint` and `off` lowers it back.
+    ctrl_no_file
+        .reload(LogTarget::Stderr, "warn,wprs::server=trace")
+        .unwrap();
+    assert_eq!(sub_no_file.max_level_hint(), Some(LevelFilter::TRACE));
+
+    ctrl_no_file.reload(LogTarget::Stderr, "off").unwrap();
+    assert_eq!(sub_no_file.max_level_hint(), Some(LevelFilter::OFF));
+
+    // Dropping the subscriber makes subsequent reloads fail loudly without
+    // corrupting the stored state.
+    drop(sub_no_file);
+    assert!(ctrl_no_file.reload(LogTarget::Stderr, "info").is_err());
+    assert_eq!(ctrl_no_file.levels().stderr, "off");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // `tracing_subscriber::fmt` timestamps call `SystemTime` under Miri isolation.
+fn dynamic_log_reload_toggles_live_tracing_dispatch_for_global_scoped_and_file_layers() {
+    let _tracing_guard = lock_tracing_dispatch();
+    let stderr = SharedBuffer::default();
+    let file_buf = SharedBuffer::default();
+    let (subscriber, active_file, controller) = build_reloadable_tracing_subscriber(
+        stderr.clone(),
+        Level::INFO,
+        Some((file_buf.clone(), Level::WARN)),
+    );
+    let active_file = active_file.expect("file writer must exist");
+    let reloader = LogReloader::from_controller(controller);
+    assert_eq!(
+        reloader.levels(),
+        Some(LogLevels {
+            stderr: "info".to_string(),
+            file: Some("warn".to_string()),
+        })
+    );
+
+    fn emit_reusable_debug_callsite(tag: &str, evaluated: &mut bool) {
+        debug!(
+            evaluated = {
+                *evaluated = true;
+                1
+            },
+            "{tag}",
+        );
+    }
+
+    tracing::subscriber::with_default(subscriber, || {
+        // 1. Initial levels: stderr=INFO, file=WARN.
+        info!("phase1-info");
+        debug!("phase1-debug");
+        trace!("phase1-trace");
+        warn!("phase1-warn");
+        let mut phase1_eval = false;
+        emit_reusable_debug_callsite("same-callsite-phase1", &mut phase1_eval);
+        assert!(!phase1_eval);
+        flush_writer_on_drop(&active_file);
+
+        let stderr_out = stderr.contents();
+        assert!(stderr_out.contains("phase1-info"));
+        assert!(stderr_out.contains("phase1-warn"));
+        assert!(!stderr_out.contains("phase1-debug"));
+        assert!(!stderr_out.contains("phase1-trace"));
+        assert!(!stderr_out.contains("same-callsite-phase1"));
+
+        let file_out = file_buf.contents();
+        assert!(file_out.contains("phase1-warn"));
+        assert!(!file_out.contains("phase1-info"));
+        assert!(!file_out.contains("phase1-debug"));
+
+        // 2. Reload `Stderr` only to `debug`: stderr emits debug (not trace),
+        //    including a previously-cached callsite, while file stays at `warn`.
+        let levels = reloader.reload(LogTarget::Stderr, "debug").unwrap();
+        assert_eq!(
+            levels,
+            LogLevels {
+                stderr: "debug".to_string(),
+                file: Some("warn".to_string()),
+            }
+        );
+        debug!("phase2-debug");
+        trace!("phase2-trace");
+        warn!("phase2-warn");
+        let mut phase2_eval = false;
+        emit_reusable_debug_callsite("same-callsite-phase2", &mut phase2_eval);
+        assert!(phase2_eval);
+        flush_writer_on_drop(&active_file);
+
+        let stderr_out = stderr.contents();
+        assert!(stderr_out.contains("phase2-debug"));
+        assert!(stderr_out.contains("same-callsite-phase2"));
+        assert!(!stderr_out.contains("phase2-trace"));
+        let file_out = file_buf.contents();
+        assert!(file_out.contains("phase2-warn"));
+        assert!(!file_out.contains("phase2-debug"));
+
+        // 3. Reload `All` to module-scoped directive: trace emitted ONLY for
+        //    `wprs::test_reload_target` (and submodules), info suppressed elsewhere.
+        let levels = reloader
+            .reload(LogTarget::All, "warn,wprs::test_reload_target=trace")
+            .unwrap();
+        assert_eq!(
+            levels,
+            LogLevels {
+                stderr: "warn,wprs::test_reload_target=trace".to_string(),
+                file: Some("warn,wprs::test_reload_target=trace".to_string()),
+            }
+        );
+        info!("phase3-default-info");
+        warn!("phase3-default-warn");
+        tracing::trace!(target: "wprs::test_reload_target", "phase3-scoped-trace");
+        tracing::trace!(
+            target: "wprs::test_reload_target::sub",
+            "phase3-scoped-sub-trace"
+        );
+        tracing::trace!(target: "wprs::other_target", "phase3-other-trace");
+        flush_writer_on_drop(&active_file);
+
+        for out in [stderr.contents(), file_buf.contents()] {
+            assert!(out.contains("phase3-default-warn"));
+            assert!(out.contains("phase3-scoped-trace"));
+            assert!(out.contains("phase3-scoped-sub-trace"));
+            assert!(!out.contains("phase3-default-info"));
+            assert!(!out.contains("phase3-other-trace"));
+        }
+
+        // 4. Reload `File` independently of `Stderr`.
+        let levels = reloader.reload(LogTarget::File, "debug").unwrap();
+        assert_eq!(
+            levels,
+            LogLevels {
+                stderr: "warn,wprs::test_reload_target=trace".to_string(),
+                file: Some("debug".to_string()),
+            }
+        );
+        tracing::debug!(target: "wprs::other_target", "phase4-file-only-debug");
+        flush_writer_on_drop(&active_file);
+
+        assert!(!stderr.contents().contains("phase4-file-only-debug"));
+        assert!(file_buf.contents().contains("phase4-file-only-debug"));
+
+        // 5. Invalid reload leaves both filters untouched and active.
+        assert!(reloader.reload(LogTarget::All, "deubg").is_err());
+        assert_eq!(
+            reloader.levels(),
+            Some(LogLevels {
+                stderr: "warn,wprs::test_reload_target=trace".to_string(),
+                file: Some("debug".to_string()),
+            })
+        );
+        tracing::debug!(target: "wprs::other_target", "phase5-still-debug-in-file");
+        flush_writer_on_drop(&active_file);
+        assert!(file_buf.contents().contains("phase5-still-debug-in-file"));
+
+        // 6. Reloading `Stderr` to `off` suppresses even `error!`, then back to `info`.
+        reloader.reload(LogTarget::Stderr, "off").unwrap();
+        error!("phase6-suppressed-stderr-error");
+        assert!(!stderr.contents().contains("phase6-suppressed-stderr-error"));
+
+        reloader.reload(LogTarget::All, "info").unwrap();
+        info!("phase6-restored-info");
+        let mut phase6_eval = false;
+        emit_reusable_debug_callsite("same-callsite-phase6", &mut phase6_eval);
+        assert!(!phase6_eval);
+        assert!(stderr.contents().contains("phase6-restored-info"));
+        assert!(!stderr.contents().contains("same-callsite-phase6"));
+    });
 }

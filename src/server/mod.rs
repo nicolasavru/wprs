@@ -83,6 +83,7 @@ use crate::control_server::BuildInfo;
 use crate::control_server::ControlReplySender;
 use crate::control_server::FrameCountersSummary;
 use crate::control_server::LinkEstimatorSummary;
+use crate::control_server::LogLevels;
 use crate::control_server::ServerTileCacheSummary;
 use crate::control_server::ShadowBufferSummary;
 use crate::control_server::WprsdControlRequest;
@@ -104,6 +105,7 @@ use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
+use crate::serialization::LogTarget;
 use crate::serialization::OpenUrlRequest;
 use crate::serialization::Request;
 use crate::serialization::SendType;
@@ -126,6 +128,7 @@ use crate::state_dir;
 use crate::systemd::SystemdNotifier;
 use crate::time::BootTime;
 use crate::url_open;
+use crate::utils::LogReloader;
 use crate::utils::SerialMap;
 #[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1Encoder;
@@ -836,6 +839,11 @@ pub enum ServerControlCommand {
         mode: CompressionMode,
         reply_tx: ControlReplySender<CompressionMode>,
     },
+    SetLogLevel {
+        target: LogTarget,
+        filter: String,
+        reply_tx: ControlReplySender<LogLevels>,
+    },
 }
 
 /// Parses a single JSON line from `wprsd`'s control socket, forwards the typed
@@ -871,6 +879,18 @@ pub fn handle_wprsd_control_line(
                 .map_err(|_| anyhow!("wprsd is shutting down."))?;
             let active = reply_rx.recv_timeout(timeout)?;
             serde_json::to_string(&active).context(loc!(), "Failed to serialize compression mode.")
+        },
+        WprsdControlRequest::SetLogLevel { filter, target } => {
+            let (reply_tx, reply_rx) = control_reply_channel();
+            cmd_tx
+                .send(ServerControlCommand::SetLogLevel {
+                    target,
+                    filter,
+                    reply_tx,
+                })
+                .map_err(|_| anyhow!("wprsd is shutting down."))?;
+            let levels = reply_rx.recv_timeout(timeout)?;
+            serde_json::to_string(&levels).context(loc!(), "Failed to serialize log levels.")
         },
     }
 }
@@ -1697,6 +1717,9 @@ pub struct WprsServerState {
     /// Optional systemd `sd_notify` handle for live `STATUS=...` updates on
     /// client attach/detach.
     systemd_notifier: Option<SystemdNotifier>,
+    /// Handle for querying and dynamically reloading `wprsd`'s `tracing`
+    /// filters.
+    log_reloader: LogReloader,
 }
 
 impl PipePumpHost for WprsServerState {
@@ -1943,6 +1966,7 @@ impl WprsServerState {
             outputs: HashMap::new(),
             session: None,
             systemd_notifier: None,
+            log_reloader: LogReloader::global(),
         })
     }
 
@@ -1982,6 +2006,24 @@ impl WprsServerState {
     /// when a `wprsc` client attaches or detaches.
     pub fn set_systemd_notifier(&mut self, notifier: SystemdNotifier) {
         self.systemd_notifier = notifier.is_enabled().then_some(notifier);
+    }
+
+    /// Binds a custom [`LogReloader`] to this server instance instead of the
+    /// process-global `tracing` subscriber.
+    pub fn set_log_reloader(&mut self, reloader: LogReloader) {
+        self.log_reloader = reloader;
+    }
+
+    /// Validates `filter` and reloads `wprsd`'s live `tracing` filter for
+    /// `target`.
+    pub fn reload_log_filter(&self, target: LogTarget, filter: &str) -> Result<LogLevels> {
+        self.log_reloader.reload(target, filter)
+    }
+
+    /// Returns `wprsd`'s currently active `tracing` filters, if reload support
+    /// is initialized.
+    pub fn current_log_levels(&self) -> Option<LogLevels> {
+        self.log_reloader.levels()
     }
 
     /// Records the listening Wayland display name (for example `"wprs-0"`)
@@ -2438,6 +2480,7 @@ impl WprsServerState {
             frame_counters,
             local_shm: self.local_shm_stats(),
             local_dmabuf: self.local_dmabuf_stats(),
+            log_levels: self.current_log_levels(),
         }
     }
 
@@ -2454,6 +2497,17 @@ impl WprsServerState {
                 info!("control socket set compression mode: {mode:?}");
                 self.apply_compression_mode(mode);
                 reply_tx.send(Ok(self.compression_mode));
+            },
+            ServerControlCommand::SetLogLevel {
+                target,
+                filter,
+                reply_tx,
+            } => {
+                let res = self.reload_log_filter(target, &filter);
+                if let Ok(levels) = &res {
+                    info!(?target, ?levels, "Control socket updated wprsd log filter.");
+                }
+                reply_tx.send(res);
             },
         }
     }

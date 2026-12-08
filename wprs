@@ -2684,6 +2684,34 @@ def _format_compression_mode(mode: Any) -> str:
   return str(mode)
 
 
+def _format_log_levels(levels: Any) -> str:
+  if not isinstance(levels, Mapping):
+    return str(levels)
+
+  stderr = levels.get('stderr', '?')
+  file_level = levels.get('file')
+  if file_level is not None:
+    return f'stderr={stderr}; file={file_level}'
+  else:
+    return f'stderr={stderr}'
+
+
+def _format_set_log_level_confirmation(response: Mapping[str, Any]) -> str:
+  parts: list[str] = []
+  client = response.get('client')
+  if isinstance(client, Mapping):
+    parts.append(f'wprsc ({_format_log_levels(client)})')
+
+  server = response.get('server')
+  if isinstance(server, Mapping):
+    parts.append(f'wprsd ({_format_log_levels(server)})')
+
+  if parts:
+    return 'Log levels updated: ' + ', '.join(parts) + '.'
+  else:
+    return 'Log levels updated.'
+
+
 def _format_build_line(
     label: str,
     live_info: Mapping[str, Any] | None,
@@ -2871,6 +2899,10 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
         f'  timelines={client_info.get("local_dmabuf_timelines", 0)}'
     )
     lines.append(f'  capabilities: {caps_str}')
+    client_logs = client_info.get('log_levels')
+    if isinstance(client_logs, Mapping):
+      lines.append(f'  log={_format_log_levels(client_logs)}')
+
   else:
     err = snapshot.get('client_info_error')
     lines.append(f'  stopped / unreachable' + (f' ({err})' if err else ''))
@@ -2912,6 +2944,9 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
         f'  locked={server_info.get("session_locked")}'
         f'  file_dnd={server_info.get("file_dnd_enabled")}'
     )
+    server_logs = server_info.get('log_levels')
+    if isinstance(server_logs, Mapping):
+      lines.append(f'  log={_format_log_levels(server_logs)}')
 
     lines.append('')
     lines.append('Link & Pipeline')
@@ -3157,6 +3192,84 @@ def run_ctl(args: argparse.Namespace) -> int:
       print(f'Compression mode set to {_format_compression_mode(active_mode)}.')
       return 0
 
+  elif args.ctl_action == 'log-level':
+    payload = {
+        'cmd': 'set_log_level',
+        'filter': args.log_filter,
+        'target': args.log_target,
+        'scope': args.log_daemon,
+    }
+    try:
+      raw_reply = _send_control_request(ctrl_sock, payload, timeout_s=10.0)
+    except FileNotFoundError:
+      if args.log_daemon == 'server' and is_local_destination(args):
+        wprsd_ctrl = os.path.join(local_wprsd_socket_dir(), 'wprsd-ctrl.sock')
+        try:
+          raw_server_reply = _send_control_request(
+              wprsd_ctrl,
+              {
+                  'cmd': 'set_log_level',
+                  'filter': args.log_filter,
+                  'target': args.log_target,
+              },
+              timeout_s=10.0,
+          )
+        except FileNotFoundError:
+          attach_cmd = f'wprs attach {shlex.quote(args.destination)}'
+          print(
+              f'No active wprsc control socket at {ctrl_sock} or local wprsd'
+              f' control socket at {wprsd_ctrl} for {args.destination!r}. Start'
+              f' wprsd or run `{attach_cmd}` first.',
+              file=sys.stderr,
+          )
+          return 1
+        except (OSError, RuntimeError, ValueError) as ex:
+          print(
+              f'Failed to set log level on {wprsd_ctrl}: {ex}',
+              file=sys.stderr,
+          )
+          return 1
+        else:
+          try:
+            server_levels = json.loads(raw_server_reply)
+          except ValueError:
+            print(f'Log levels updated: wprsd ({raw_server_reply}).')
+            return 0
+
+          print(
+              _format_set_log_level_confirmation(
+                  {'client': None, 'server': server_levels}
+              )
+          )
+          return 0
+
+      attach_cmd = f'wprs attach {shlex.quote(args.destination)}'
+      print(
+          f'No active wprsc control socket found at {ctrl_sock} for'
+          f' {args.destination!r}. Run `{attach_cmd}` first.',
+          file=sys.stderr,
+      )
+      return 1
+    except (OSError, RuntimeError, ValueError) as ex:
+      print(
+          f'Failed to set log level on {ctrl_sock}: {ex}',
+          file=sys.stderr,
+      )
+      return 1
+    else:
+      try:
+        parsed_reply = json.loads(raw_reply)
+      except ValueError:
+        print(f'Log levels updated: {raw_reply}')
+        return 0
+
+      if isinstance(parsed_reply, Mapping):
+        print(_format_set_log_level_confirmation(parsed_reply))
+      else:
+        print(f'Log levels updated: {parsed_reply}')
+
+      return 0
+
   else:
     print(f'Unsupported ctl action: {args.ctl_action!r}.', file=sys.stderr)
     return 1
@@ -3249,7 +3362,7 @@ class _WprsArgumentParser(argparse.ArgumentParser):
     elif subcmd == 'ctl':
       ctl_action = getattr(parsed, 'ctl_action', None)
       if ctl_action is None:
-        self.error('ctl requires an action (e.g. mode).')
+        self.error('ctl requires an action (e.g. mode, log-level).')
 
       if (
           ctl_action == 'mode'
@@ -3275,6 +3388,8 @@ def build_parser() -> argparse.ArgumentParser:
           ' [--watch [SECONDS]]\n'
           '       %(prog)s [options] ctl <destination> mode'
           ' {lossless,hybrid} [--quality 1..100] [--subsamp {444,422,420}]\n'
+          '       %(prog)s [options] ctl <destination> log-level <FILTER>'
+          ' [--target {all,stderr,file}] [--daemon {both,client,server}]\n'
           '       %(prog)s [options] logs [-f] [-n LINES] <destination>\n'
           '       %(prog)s [options] detach --all'
       ),
@@ -3510,6 +3625,32 @@ def build_parser() -> argparse.ArgumentParser:
       choices=('444', '422', '420'),
       default=None,
       help='JPEG chroma subsampling (444, 422, or 420; default 444; valid only with hybrid).',
+  )
+  parser_ctl_log_level = ctl_subparsers.add_parser(
+      'log-level',
+      help='Reload live tracing log filters on wprsc and/or wprsd.',
+  )
+  parser_ctl_log_level.add_argument(
+      'log_filter',
+      metavar='FILTER',
+      help=(
+          'Tracing filter (e.g. debug, info,wprs::server=debug,'
+          'wprs::client::decode_worker=trace).'
+      ),
+  )
+  parser_ctl_log_level.add_argument(
+      '--target',
+      dest='log_target',
+      choices=('all', 'stderr', 'file'),
+      default='all',
+      help='Logging output target to reload (default: all).',
+  )
+  parser_ctl_log_level.add_argument(
+      '--daemon',
+      dest='log_daemon',
+      choices=('both', 'client', 'server'),
+      default='both',
+      help='Daemon(s) to reload (default: both).',
   )
 
   return parser

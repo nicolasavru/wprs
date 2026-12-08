@@ -177,11 +177,73 @@ fn wprsc_and_wprsd_control_request_json_roundtrip() {
             mode: CompressionMode::Lossless,
         },
         WprsdControlRequest::SetCompressionMode { mode: hybrid },
+        WprsdControlRequest::SetLogLevel {
+            filter: "info,wprs::server=debug".to_string(),
+            target: LogTarget::All,
+        },
+        WprsdControlRequest::SetLogLevel {
+            filter: "trace".to_string(),
+            target: LogTarget::File,
+        },
     ] {
         let encoded = serde_json::to_string(&req).unwrap();
         let decoded: WprsdControlRequest = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, req);
     }
+
+    // Omitted `target` / `scope` default to `All` / `Both`.
+    let default_client_log: WprscControlRequest =
+        serde_json::from_str(r#"{"cmd":"set_log_level","filter":"debug"}"#).unwrap();
+    assert_eq!(
+        default_client_log,
+        WprscControlRequest::SetLogLevel {
+            filter: "debug".to_string(),
+            target: LogTarget::All,
+            scope: LogScope::Both,
+        }
+    );
+    let default_server_log: WprsdControlRequest =
+        serde_json::from_str(r#"{"cmd":"set_log_level","filter":"debug"}"#).unwrap();
+    assert_eq!(
+        default_server_log,
+        WprsdControlRequest::SetLogLevel {
+            filter: "debug".to_string(),
+            target: LogTarget::All,
+        }
+    );
+
+    for req in [
+        WprscControlRequest::SetLogLevel {
+            filter: "debug".to_string(),
+            target: LogTarget::Stderr,
+            scope: LogScope::Client,
+        },
+        WprscControlRequest::SetLogLevel {
+            filter: "info,wprs::server=trace".to_string(),
+            target: LogTarget::File,
+            scope: LogScope::Server,
+        },
+    ] {
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: WprscControlRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, req);
+    }
+
+    let resp = SetLogLevelResponse {
+        client: Some(LogLevels {
+            stderr: "debug".to_string(),
+            file: Some("trace".to_string()),
+        }),
+        server: Some(LogLevels {
+            stderr: "info,wprs::server=debug".to_string(),
+            file: None,
+        }),
+    };
+    let resp_json = serde_json::to_string(&resp).unwrap();
+    assert_eq!(
+        serde_json::from_str::<SetLogLevelResponse>(&resp_json).unwrap(),
+        resp
+    );
 }
 
 #[test]

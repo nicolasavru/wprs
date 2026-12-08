@@ -501,6 +501,7 @@ impl WprsClientState {
                     | Request::LoopbackData { .. }
                     | Request::LoopbackClose { .. }
                     | Request::ServerInfo { .. }
+                    | Request::SetLogLevelResult { .. }
             )
         )
     }
@@ -523,6 +524,13 @@ impl WprsClientState {
                 request_id,
                 payload_json,
             }) => self.handle_server_info(request_id, payload_json),
+            RecvType::Object(Request::SetLogLevelResult {
+                request_id,
+                ok,
+                stderr,
+                file,
+                error,
+            }) => self.handle_set_log_level_result(request_id, ok, stderr, file, error),
             other => unreachable!("non-immediate request routed to immediate handler: {other:?}"),
         }
     }
@@ -596,6 +604,13 @@ impl WprsClientState {
                 request_id,
                 payload_json,
             }) => self.handle_server_info(request_id, payload_json),
+            RecvType::Object(Request::SetLogLevelResult {
+                request_id,
+                ok,
+                stderr,
+                file,
+                error,
+            }) => self.handle_set_log_level_result(request_id, ok, stderr, file, error),
             RecvType::RawBuffer(buffer) => self.dispatch_raw_buffer(buffer),
             RecvType::VideoFrame(frame) => self.dispatch_video_frame(frame),
         }

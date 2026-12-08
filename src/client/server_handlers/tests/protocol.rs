@@ -9209,6 +9209,7 @@ fn test_wprsc_info_ctl_caps_and_pending_server_info_lifecycle() {
         frame_counters: FrameCountersSummary::default(),
         local_shm: LocalShmServerStats::default(),
         local_dmabuf: LocalDmabufServerStats::default(),
+        log_levels: None,
     };
     let sample_json = serde_json::to_string(&sample_server_info).unwrap();
     assert!(WprsClientState::is_immediate_request(&RecvType::Object(
@@ -9307,4 +9308,286 @@ fn test_wprsc_info_ctl_caps_and_pending_server_info_lifecycle() {
                 .is_some_and(|e| e.contains("Disconnected"))
         );
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_set_log_level_scopes_atomicity_cap_and_disconnect() {
+    use std::io;
+
+    use tracing::Level;
+
+    use crate::client::ClientControlCommand;
+    use crate::client::MAX_PENDING_LOG_LEVEL_REQUESTS;
+    use crate::control_server::LogLevels;
+    use crate::control_server::LogScope;
+    use crate::control_server::SetLogLevelResponse;
+    use crate::control_server::control_reply_channel;
+    use crate::serialization::LogTarget;
+    use crate::utils::LogReloader;
+    use crate::utils::build_reloadable_tracing_subscriber;
+    use crate::utils::tests::lock_tracing_dispatch;
+
+    let _tracing_guard = lock_tracing_dispatch();
+    let mut h = ClientDndHarness::new();
+    let (_subscriber, _, controller) = build_reloadable_tracing_subscriber(
+        io::sink,
+        Level::INFO,
+        Some((Vec::<u8>::new(), Level::WARN)),
+    );
+    h.client
+        .set_log_reloader(LogReloader::from_controller(controller));
+    assert_eq!(
+        h.client.collect_info().log_levels,
+        Some(LogLevels {
+            stderr: "info".to_string(),
+            file: Some("warn".to_string()),
+        })
+    );
+
+    // 1. Invalid filter fails upfront without mutating client or emitting any wire event.
+    let (tx_bad, rx_bad) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::SetLogLevel {
+            target: LogTarget::All,
+            filter: "deubg".to_string(),
+            scope: LogScope::Both,
+            reply_tx: tx_bad,
+        });
+    assert!(rx_bad.try_recv().unwrap().is_err());
+    assert!(h.drain_events().is_empty());
+    assert_eq!(h.client.current_log_levels().unwrap().stderr, "info");
+
+    // 2. `LogScope::Client` reloads locally with no wire traffic.
+    let (tx_cli, rx_cli) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::SetLogLevel {
+            target: LogTarget::Stderr,
+            filter: "debug".to_string(),
+            scope: LogScope::Client,
+            reply_tx: tx_cli,
+        });
+    assert_eq!(
+        rx_cli.try_recv().unwrap().unwrap(),
+        SetLogLevelResponse {
+            client: Some(LogLevels {
+                stderr: "debug".to_string(),
+                file: Some("warn".to_string()),
+            }),
+            server: None,
+        }
+    );
+    assert!(h.drain_events().is_empty());
+
+    // 3. `Request::SetLogLevelResult` is routed as an immediate request.
+    assert!(WprsClientState::is_immediate_request(&RecvType::Object(
+        Request::SetLogLevelResult {
+            request_id: 1,
+            ok: true,
+            stderr: "debug".to_string(),
+            file: None,
+            error: String::new(),
+        }
+    )));
+
+    // 4. `LogScope::Server` forwards `Event::SetLogLevel` and returns server levels only.
+    let (tx_srv, rx_srv) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::SetLogLevel {
+            target: LogTarget::All,
+            filter: "trace".to_string(),
+            scope: LogScope::Server,
+            reply_tx: tx_srv,
+        });
+    let srv_req_id = h
+        .drain_events()
+        .into_iter()
+        .find_map(|ev| match ev {
+            Event::SetLogLevel {
+                request_id,
+                target,
+                filter,
+            } => {
+                assert_eq!(target, LogTarget::All);
+                assert_eq!(filter, "trace");
+                Some(request_id)
+            },
+            _ => None,
+        })
+        .expect("LogScope::Server must emit Event::SetLogLevel");
+    h.client
+        .handle_request(RecvType::Object(Request::SetLogLevelResult {
+            request_id: srv_req_id,
+            ok: true,
+            stderr: "trace".to_string(),
+            file: None,
+            error: String::new(),
+        }));
+    assert_eq!(
+        rx_srv.try_recv().unwrap().unwrap(),
+        SetLogLevelResponse {
+            client: None,
+            server: Some(LogLevels {
+                stderr: "trace".to_string(),
+                file: None,
+            }),
+        }
+    );
+    assert_eq!(h.client.current_log_levels().unwrap().stderr, "debug");
+
+    // 5. `LogScope::Both` is atomic: if `wprsd` rejects, `wprsc` stays unchanged;
+    //    if `wprsd` accepts, `wprsc` updates and replies with both.
+    let (tx_both_rej, rx_both_rej) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::SetLogLevel {
+            target: LogTarget::File,
+            filter: "trace".to_string(),
+            scope: LogScope::Both,
+            reply_tx: tx_both_rej,
+        });
+    let rej_id = h
+        .drain_events()
+        .into_iter()
+        .find_map(|ev| match ev {
+            Event::SetLogLevel { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("LogScope::Both must emit Event::SetLogLevel");
+    h.client
+        .handle_request(RecvType::Object(Request::SetLogLevelResult {
+            request_id: rej_id,
+            ok: false,
+            stderr: String::new(),
+            file: None,
+            error: "No --log-file is configured for this process.".to_string(),
+        }));
+    let rej_err = rx_both_rej.try_recv().unwrap().unwrap_err();
+    assert!(rej_err.to_string().contains("--log-file"), "got: {rej_err}");
+    assert_eq!(
+        h.client.current_log_levels().unwrap().file.as_deref(),
+        Some("warn")
+    );
+
+    let (tx_both_ok, rx_both_ok) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::SetLogLevel {
+            target: LogTarget::All,
+            filter: "info,wprs::server=debug".to_string(),
+            scope: LogScope::Both,
+            reply_tx: tx_both_ok,
+        });
+    let ok_id = h
+        .drain_events()
+        .into_iter()
+        .find_map(|ev| match ev {
+            Event::SetLogLevel { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .unwrap();
+    h.client
+        .handle_request(RecvType::Object(Request::SetLogLevelResult {
+            request_id: ok_id,
+            ok: true,
+            stderr: "info,wprs::server=debug".to_string(),
+            file: None,
+            error: String::new(),
+        }));
+    assert_eq!(
+        rx_both_ok.try_recv().unwrap().unwrap(),
+        SetLogLevelResponse {
+            client: Some(LogLevels {
+                stderr: "info,wprs::server=debug".to_string(),
+                file: Some("info,wprs::server=debug".to_string()),
+            }),
+            server: Some(LogLevels {
+                stderr: "info,wprs::server=debug".to_string(),
+                file: None,
+            }),
+        }
+    );
+
+    // 6. Cap pending requests at `MAX_PENDING_LOG_LEVEL_REQUESTS` and fail fast
+    //    on transport close without mutating `wprsc`.
+    let mut pending_rxs = Vec::new();
+    for _ in 0..MAX_PENDING_LOG_LEVEL_REQUESTS {
+        let (tx, rx) = control_reply_channel();
+        h.client
+            .handle_control_command(ClientControlCommand::SetLogLevel {
+                target: LogTarget::Stderr,
+                filter: "trace".to_string(),
+                scope: LogScope::Both,
+                reply_tx: tx,
+            });
+        pending_rxs.push(rx);
+    }
+    let (tx_cap, rx_cap) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::SetLogLevel {
+            target: LogTarget::Stderr,
+            filter: "trace".to_string(),
+            scope: LogScope::Server,
+            reply_tx: tx_cap,
+        });
+    assert!(
+        rx_cap
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("Too many log-level requests")
+    );
+
+    h.client.on_transport_closed();
+    for rx in pending_rxs {
+        let err = rx
+            .try_recv()
+            .expect("transport close must wake pending log-level waiters immediately")
+            .unwrap_err();
+        assert!(err.to_string().contains("Disconnected"), "got: {err}");
+    }
+    assert_eq!(
+        h.client.current_log_levels().unwrap().stderr,
+        "info,wprs::server=debug"
+    );
+
+    // While disconnected, `Both` and `Server` fail loudly while `Client` still works.
+    let (tx_disc_both, rx_disc_both) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::SetLogLevel {
+            target: LogTarget::Stderr,
+            filter: "error".to_string(),
+            scope: LogScope::Both,
+            reply_tx: tx_disc_both,
+        });
+    assert!(
+        rx_disc_both
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("Not connected")
+    );
+    assert_eq!(
+        h.client.current_log_levels().unwrap().stderr,
+        "info,wprs::server=debug"
+    );
+
+    let (tx_disc_cli, rx_disc_cli) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::SetLogLevel {
+            target: LogTarget::Stderr,
+            filter: "error".to_string(),
+            scope: LogScope::Client,
+            reply_tx: tx_disc_cli,
+        });
+    assert_eq!(
+        rx_disc_cli
+            .try_recv()
+            .unwrap()
+            .unwrap()
+            .client
+            .unwrap()
+            .stderr,
+        "error"
+    );
 }

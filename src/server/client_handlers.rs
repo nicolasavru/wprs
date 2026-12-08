@@ -85,6 +85,7 @@ use crate::serialization::Capabilities;
 use crate::serialization::ClientAttachInfo;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
+use crate::serialization::LogTarget;
 use crate::serialization::OpenUrlResult;
 use crate::serialization::RecvType;
 use crate::serialization::Request;
@@ -3640,6 +3641,43 @@ impl WprsServerState {
         Ok(())
     }
 
+    #[instrument(skip(self, filter), fields(request_id, ?target), level = "debug")]
+    fn handle_set_log_level(
+        &mut self,
+        request_id: u64,
+        target: LogTarget,
+        filter: String,
+    ) -> Result<()> {
+        let reply = match self.reload_log_filter(target, &filter) {
+            Ok(levels) => {
+                info!(?target, ?levels, "Client updated wprsd log filter.");
+                Request::SetLogLevelResult {
+                    request_id,
+                    ok: true,
+                    stderr: levels.stderr,
+                    file: levels.file,
+                    error: String::new(),
+                }
+            },
+            Err(err) => {
+                warn!(
+                    request_id,
+                    ?target,
+                    "Rejected client SetLogLevel request: {err}",
+                );
+                Request::SetLogLevelResult {
+                    request_id,
+                    ok: false,
+                    stderr: String::new(),
+                    file: None,
+                    error: err.to_string(),
+                }
+            },
+        };
+        self.serializer.writer().send(SendType::Object(reply));
+        Ok(())
+    }
+
     #[instrument(skip(self), level = "debug")]
     fn handle_set_tile_cache_config(&mut self, config: TileCacheConfig) -> Result<()> {
         let clamped = config.clamped();
@@ -3910,6 +3948,11 @@ impl WprsServerState {
             RecvType::Object(Event::QueryServerInfo { request_id }) => {
                 self.handle_query_server_info(request_id)
             },
+            RecvType::Object(Event::SetLogLevel {
+                request_id,
+                target,
+                filter,
+            }) => self.handle_set_log_level(request_id, target, filter),
             RecvType::RawBuffer(_) | RecvType::VideoFrame(_) => unreachable!(),
         }
         .log_and_ignore(loc!());

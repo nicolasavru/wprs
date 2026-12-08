@@ -14,6 +14,7 @@
 
 use std::backtrace::Backtrace;
 use std::backtrace::BacktraceStatus;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsStr;
@@ -49,6 +50,7 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::Registry;
 use tracing_subscriber::field::RecordFields;
 use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::filter::Targets;
 use tracing_subscriber::fmt::FormatFields;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::DefaultFields;
@@ -56,8 +58,11 @@ use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::fmt::format::Format;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::prelude::*;
+use tracing_subscriber::reload;
 
+use crate::control_server::LogLevels;
 use crate::prelude::*;
+use crate::serialization::LogTarget;
 
 type SharedBufWriter<W> = Arc<Mutex<BufWriter<W>>>;
 
@@ -194,28 +199,309 @@ where
         .with_span_events(FmtSpan::NEW | FmtSpan::CLOSE)
 }
 
+/// Maximum permitted byte length of a runtime log filter specification.
+pub const MAX_LOG_FILTER_BYTES: usize = 4096;
+
+fn level_filter_str(level: LevelFilter) -> &'static str {
+    match level {
+        LevelFilter::OFF => "off",
+        LevelFilter::ERROR => "error",
+        LevelFilter::WARN => "warn",
+        LevelFilter::INFO => "info",
+        LevelFilter::DEBUG => "debug",
+        LevelFilter::TRACE => "trace",
+    }
+}
+
+fn parse_level_filter(level: &str) -> Result<LevelFilter> {
+    if level.eq_ignore_ascii_case("off") {
+        Ok(LevelFilter::OFF)
+    } else if level.eq_ignore_ascii_case("error") {
+        Ok(LevelFilter::ERROR)
+    } else if level.eq_ignore_ascii_case("warn") {
+        Ok(LevelFilter::WARN)
+    } else if level.eq_ignore_ascii_case("info") {
+        Ok(LevelFilter::INFO)
+    } else if level.eq_ignore_ascii_case("debug") {
+        Ok(LevelFilter::DEBUG)
+    } else if level.eq_ignore_ascii_case("trace") {
+        Ok(LevelFilter::TRACE)
+    } else {
+        bail!(
+            "Invalid log level {level:?}; expected one of: off, error, warn, info, debug, trace."
+        );
+    }
+}
+
+fn is_valid_log_target(target: &str) -> bool {
+    !target.is_empty()
+        && target.split("::").all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                && segment
+                    .bytes()
+                    .any(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+fn parse_log_filter_canonical(spec: &str) -> Result<(Targets, String)> {
+    if spec.len() > MAX_LOG_FILTER_BYTES {
+        bail!("Log filter exceeds maximum length of {MAX_LOG_FILTER_BYTES} bytes.");
+    }
+    if spec.bytes().any(|b| b.is_ascii_control()) {
+        bail!("Log filter must not contain ASCII control characters.");
+    }
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        bail!("Log filter must not be empty.");
+    }
+
+    let mut default_level: Option<LevelFilter> = None;
+    let mut targets: BTreeMap<String, LevelFilter> = BTreeMap::new();
+
+    for raw_part in trimmed.split(',') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            bail!("Log filter contains an empty directive.");
+        }
+        if let Some((raw_target, raw_level)) = part.split_once('=') {
+            if raw_level.contains('=') {
+                bail!("Invalid log filter directive {part:?}: expected at most one '='.");
+            }
+            let target = raw_target.trim();
+            if !is_valid_log_target(target) {
+                bail!(
+                    "Invalid log filter target {target:?}; expected a module path such as 'wprs::server'."
+                );
+            }
+            let level = parse_level_filter(raw_level.trim())?;
+            targets.insert(target.to_string(), level);
+        } else {
+            let level = parse_level_filter(part).with_context(loc!(), || {
+                format!(
+                    "Invalid log filter directive {part:?}; expected a level (off, error, warn, info, debug, trace) or target=level."
+                )
+            })?;
+            default_level = Some(level);
+        }
+    }
+
+    let mut parsed = Targets::new();
+    let mut canonical_parts =
+        Vec::with_capacity(targets.len() + usize::from(default_level.is_some()));
+    if let Some(level) = default_level {
+        parsed = parsed.with_default(level);
+        canonical_parts.push(level_filter_str(level).to_string());
+    }
+    for (target, level) in targets {
+        canonical_parts.push(format!("{target}={}", level_filter_str(level)));
+        parsed = parsed.with_target(target, level);
+    }
+    Ok((parsed, canonical_parts.join(",")))
+}
+
+/// Validates and parses a runtime `tracing` log filter string supporting both
+/// bare global levels (`info`, `debug`, `trace`, `warn`, `error`, `off`) and
+/// module-scoped directives (`info,wprs::server=debug`).
+pub fn parse_log_filter(spec: &str) -> Result<Targets> {
+    parse_log_filter_canonical(spec).map(|(targets, _)| targets)
+}
+
+/// Controls live reloading of per-layer [`Targets`] filters attached to a
+/// `tracing` subscriber built by [`build_reloadable_tracing_subscriber`].
+#[derive(Debug)]
+pub struct LogReloadController {
+    stderr_handle: reload::Handle<Targets, Registry>,
+    stderr_targets: Targets,
+    stderr_filter: String,
+    file_handle: Option<reload::Handle<Targets, Registry>>,
+    file_filter: Option<String>,
+}
+
+impl LogReloadController {
+    /// Checks whether `target` can be reloaded on this subscriber.
+    pub fn check_target(&self, target: LogTarget) -> Result<()> {
+        if target == LogTarget::File && self.file_handle.is_none() {
+            bail!("No --log-file is configured for this process.");
+        }
+        Ok(())
+    }
+
+    /// Validates `filter` and atomically reloads the requested output target(s),
+    /// returning the updated canonical [`LogLevels`].
+    pub fn reload(&mut self, target: LogTarget, filter: &str) -> Result<LogLevels> {
+        let (new_targets, canonical) = parse_log_filter_canonical(filter)?;
+        self.check_target(target)?;
+
+        match target {
+            LogTarget::Stderr => {
+                self.stderr_handle
+                    .reload(new_targets.clone())
+                    .map_err(|err| anyhow!("Failed to reload stderr log filter: {err}."))?;
+                self.stderr_targets = new_targets;
+                self.stderr_filter = canonical;
+            },
+            LogTarget::File => {
+                let file_handle = self
+                    .file_handle
+                    .as_ref()
+                    .expect("check_target verified file_handle is Some");
+                file_handle
+                    .reload(new_targets)
+                    .map_err(|err| anyhow!("Failed to reload file log filter: {err}."))?;
+                self.file_filter = Some(canonical);
+            },
+            LogTarget::All => {
+                self.stderr_handle
+                    .reload(new_targets.clone())
+                    .map_err(|err| anyhow!("Failed to reload stderr log filter: {err}."))?;
+                if let Some(file_handle) = &self.file_handle {
+                    if let Err(err) = file_handle.reload(new_targets.clone()) {
+                        // Best-effort rollback so stderr and file filters stay consistent.
+                        let _ = self.stderr_handle.reload(self.stderr_targets.clone());
+                        bail!("Failed to reload file log filter: {err}.");
+                    }
+                    self.file_filter = Some(canonical.clone());
+                }
+                self.stderr_targets = new_targets;
+                self.stderr_filter = canonical;
+            },
+        }
+
+        Ok(self.levels())
+    }
+
+    /// Returns the currently active canonical filter strings.
+    pub fn levels(&self) -> LogLevels {
+        LogLevels {
+            stderr: self.stderr_filter.clone(),
+            file: self.file_filter.clone(),
+        }
+    }
+}
+
+static ACTIVE_LOG_RELOAD: Mutex<Option<LogReloadController>> = Mutex::new(None);
+
+/// Checks whether `target` can be reloaded on the process-global `tracing`
+/// subscriber configured by [`configure_tracing`].
+pub fn check_log_reload_target(target: LogTarget) -> Result<()> {
+    let guard = ACTIVE_LOG_RELOAD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(controller) = guard.as_ref() else {
+        bail!("Tracing subscriber has not been initialized with reload support.");
+    };
+    controller.check_target(target)
+}
+
+/// Reloads the process-global `tracing` subscriber's filter for `target`.
+pub fn reload_log_filter(target: LogTarget, filter: &str) -> Result<LogLevels> {
+    let mut guard = ACTIVE_LOG_RELOAD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(controller) = guard.as_mut() else {
+        bail!("Tracing subscriber has not been initialized with reload support.");
+    };
+    controller.reload(target, filter)
+}
+
+/// Returns the active canonical log filters of the process-global `tracing`
+/// subscriber, or `None` if [`configure_tracing`] has not been called.
+pub fn current_log_levels() -> Option<LogLevels> {
+    ACTIVE_LOG_RELOAD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(LogReloadController::levels)
+}
+
+/// Handle for querying and reloading a daemon's active `tracing` filters.
+///
+/// Defaults to the process-global subscriber initialized by
+/// [`configure_tracing`], or can wrap a dedicated [`LogReloadController`] when
+/// multiple daemon instances run in the same process.
+#[derive(Debug, Default, Clone)]
+pub struct LogReloader {
+    local: Option<Arc<Mutex<LogReloadController>>>,
+}
+
+impl LogReloader {
+    /// Returns a reloader backed by the process-global `tracing` subscriber.
+    pub fn global() -> Self {
+        Self { local: None }
+    }
+
+    /// Returns a reloader bound to a dedicated [`LogReloadController`].
+    pub fn from_controller(controller: LogReloadController) -> Self {
+        Self {
+            local: Some(Arc::new(Mutex::new(controller))),
+        }
+    }
+
+    /// Checks whether `target` can be reloaded on this reloader.
+    pub fn check_target(&self, target: LogTarget) -> Result<()> {
+        match &self.local {
+            Some(controller) => controller
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .check_target(target),
+            None => check_log_reload_target(target),
+        }
+    }
+
+    /// Validates `filter` and reloads `target` atomically.
+    pub fn reload(&self, target: LogTarget, filter: &str) -> Result<LogLevels> {
+        match &self.local {
+            Some(controller) => controller
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reload(target, filter),
+            None => reload_log_filter(target, filter),
+        }
+    }
+
+    /// Returns the active canonical log filters, if tracing reload is active.
+    pub fn levels(&self) -> Option<LogLevels> {
+        match &self.local {
+            Some(controller) => Some(
+                controller
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .levels(),
+            ),
+            None => current_log_levels(),
+        }
+    }
+}
+
 const LOG_FILE_BUFFER_CAPACITY: usize = 64 * 1024;
 
-fn build_tracing_subscriber<S, F>(
+type BoxedLayer = Box<dyn Layer<Registry> + Send + Sync>;
+
+fn build_reloadable_tracing_layers<S, F>(
     stderr_writer: S,
     stderr_log_level: Level,
     file: Option<(F, Level)>,
 ) -> (
-    impl Subscriber + Send + Sync + 'static,
-    Option<SharedBufWriter<F>>,
+    Vec<BoxedLayer>,
+    Option<Arc<Mutex<BufWriter<F>>>>,
+    LogReloadController,
 )
 where
     S: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
     F: Write + Send + 'static,
 {
-    let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> = Vec::new();
+    let mut layers: Vec<BoxedLayer> = Vec::new();
 
-    layers.push(
-        fmt_layer(stderr_writer)
-            .with_filter(LevelFilter::from_level(stderr_log_level))
-            .boxed(),
-    );
+    let stderr_level_filter = LevelFilter::from_level(stderr_log_level);
+    let stderr_targets = Targets::new().with_default(stderr_level_filter);
+    let (stderr_filter, stderr_handle) = reload::Layer::new(stderr_targets.clone());
+    layers.push(fmt_layer(stderr_writer).with_filter(stderr_filter).boxed());
 
+    let mut file_handle = None;
+    let mut file_filter = None;
     let shared_file = file.map(|(file, file_log_level)| {
         let shared = Arc::new(Mutex::new(BufWriter::with_capacity(
             LOG_FILE_BUFFER_CAPACITY,
@@ -224,15 +510,73 @@ where
         let buffered_writer = BufferedFileWriter {
             writer: Arc::clone(&shared),
         };
+        let file_level_filter = LevelFilter::from_level(file_log_level);
+        let file_targets = Targets::new().with_default(file_level_filter);
+        let (reload_layer, handle) = reload::Layer::new(file_targets);
+        file_handle = Some(handle);
+        file_filter = Some(level_filter_str(file_level_filter).to_string());
         layers.push(
             fmt_layer(buffered_writer)
                 .fmt_fields(FileFormatFields::default())
                 .with_ansi(false)
-                .with_filter(LevelFilter::from_level(file_log_level))
+                .with_filter(reload_layer)
                 .boxed(),
         );
         shared
     });
+
+    let reload_controller = LogReloadController {
+        stderr_handle,
+        stderr_targets,
+        stderr_filter: level_filter_str(stderr_level_filter).to_string(),
+        file_handle,
+        file_filter,
+    };
+
+    (layers, shared_file, reload_controller)
+}
+
+/// Builds an isolated `tracing` subscriber with reloadable per-layer
+/// [`Targets`] filters for `stderr` and an optional buffered log file without
+/// starting process-global profiler clients.
+pub fn build_reloadable_tracing_subscriber<S, F>(
+    stderr_writer: S,
+    stderr_log_level: Level,
+    file: Option<(F, Level)>,
+) -> (
+    impl Subscriber + Send + Sync + 'static,
+    Option<Arc<Mutex<BufWriter<F>>>>,
+    LogReloadController,
+)
+where
+    S: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+    F: Write + Send + 'static,
+{
+    let (layers, shared_file, reload_controller) =
+        build_reloadable_tracing_layers(stderr_writer, stderr_log_level, file);
+    (
+        tracing_subscriber::registry().with(layers),
+        shared_file,
+        reload_controller,
+    )
+}
+
+fn build_tracing_subscriber<S, F>(
+    stderr_writer: S,
+    stderr_log_level: Level,
+    file: Option<(F, Level)>,
+) -> (
+    impl Subscriber + Send + Sync + 'static,
+    Option<Arc<Mutex<BufWriter<F>>>>,
+    LogReloadController,
+)
+where
+    S: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+    F: Write + Send + 'static,
+{
+    #[cfg_attr(not(feature = "tracy"), allow(unused_mut))]
+    let (mut layers, shared_file, reload_controller) =
+        build_reloadable_tracing_layers(stderr_writer, stderr_log_level, file);
 
     #[cfg(feature = "tracy")]
     {
@@ -240,12 +584,16 @@ where
             .push(tracing_tracy::TracyLayer::new(tracing_tracy::DefaultConfig::default()).boxed());
     }
 
-    (tracing_subscriber::registry().with(layers), shared_file)
+    (
+        tracing_subscriber::registry().with(layers),
+        shared_file,
+        reload_controller,
+    )
 }
 
-/// Initializes the global `tracing` subscriber with per-layer `LevelFilter`s
-/// for `stderr` and an optional buffered `--log-file`, returning a guard that
-/// flushes the log file on drop.
+/// Initializes the global `tracing` subscriber with reloadable per-layer
+/// [`Targets`] filters for `stderr` and an optional buffered `--log-file`,
+/// returning a guard that flushes the log file on drop.
 pub fn configure_tracing<P: AsRef<Path>>(
     stderr_log_level: Level,
     path: Option<P>,
@@ -255,11 +603,15 @@ pub fn configure_tracing<P: AsRef<Path>>(
         Some(path) => Some((File::create(path).location(loc!())?, file_log_level)),
         None => None,
     };
-    let (subscriber, active_file) = build_tracing_subscriber(io::stderr, stderr_log_level, file);
+    let (subscriber, active_file, reload_controller) =
+        build_tracing_subscriber(io::stderr, stderr_log_level, file);
     subscriber.init();
     *ACTIVE_LOG_FILE
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = active_file.clone();
+    *ACTIVE_LOG_RELOAD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(reload_controller);
     Ok(LogFlushGuard {
         writer: active_file,
     })
@@ -476,4 +828,4 @@ impl<const N1: usize, const N2: usize, const N3: usize> AssertN3<N1, N2, N3> {
 
 #[cfg(test)]
 #[path = "utils_tests.rs"]
-mod tests;
+pub(crate) mod tests;
