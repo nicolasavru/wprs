@@ -1096,7 +1096,6 @@ impl X86Tier {
         tiers
     }
 
-    #[cfg(test)]
     pub(super) const fn label(self) -> &'static str {
         match self {
             #[cfg(all(

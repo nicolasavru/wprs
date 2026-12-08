@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::process;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -28,6 +29,7 @@ use std::time::Instant;
 use bimap::BiMap;
 use enum_as_inner::EnumAsInner;
 use smithay::reexports::calloop::LoopHandle;
+use smithay::reexports::calloop::channel as calloop_channel;
 use smithay::reexports::calloop::channel::Channel;
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
@@ -109,6 +111,14 @@ use crate::client_utils::snapshot_rect_history;
 use crate::client_utils::subtract_rects_bounded;
 use crate::client_utils::tile_rects_in_bounds_and_disjoint;
 use crate::constants;
+use crate::control_server::BuildInfo;
+use crate::control_server::ControlReplySender;
+use crate::control_server::MAX_SERVER_INFO_JSON_BYTES;
+use crate::control_server::SurfaceIdMapping;
+use crate::control_server::WprscControlRequest;
+use crate::control_server::WprscInfo;
+use crate::control_server::WprsdInfo;
+use crate::control_server::control_reply_channel;
 use crate::file_dnd::FileDropStoreHost;
 use crate::file_dnd::ManagedDropStagingStore;
 use crate::file_dnd::OutboundFileDropTracker;
@@ -371,6 +381,11 @@ impl CapabilitiesLatch {
 
     pub fn clear(&self) {
         *self.state.lock().unwrap() = None;
+    }
+
+    /// Returns the currently latched capabilities immediately without waiting.
+    pub fn try_get(&self) -> Option<Capabilities> {
+        self.state.lock().unwrap().clone()
     }
 
     pub fn get(&self, timeout: Duration) -> Option<Capabilities> {
@@ -1872,6 +1887,67 @@ fn clear_remote_display_ordered(
     object_bimap.clear();
 }
 
+/// Default timeout used by `wprsc`'s control socket when awaiting replies from
+/// the `calloop` event loop or remote `wprsd` info queries.
+pub const CLIENT_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum number of concurrent `Event::QueryServerInfo` requests allowed in
+/// flight on `wprsc`.
+pub const MAX_PENDING_SERVER_INFO_REQUESTS: usize = 16;
+
+/// Control commands dispatched from `wprsc`'s control socket threads into the
+/// `calloop` event loop.
+pub enum ClientControlCommand {
+    Info {
+        include_server: bool,
+        reply_tx: ControlReplySender<WprscInfo>,
+    },
+    SetCompressionMode {
+        mode: CompressionMode,
+        reply_tx: ControlReplySender<CompressionMode>,
+    },
+}
+
+/// Parses a single JSON line from `wprsc`'s control socket and executes or
+/// dispatches the typed request with bounded `timeout`.
+pub fn handle_wprsc_control_line(
+    input: &str,
+    capabilities: &CapabilitiesLatch,
+    cmd_tx: &calloop_channel::Sender<ClientControlCommand>,
+    timeout: Duration,
+) -> Result<String> {
+    let req: WprscControlRequest =
+        serde_json::from_str(input).context(loc!(), "Invalid wprsc control request.")?;
+    match req {
+        WprscControlRequest::Caps => serde_json::to_string(&capabilities.get(timeout))
+            .context(loc!(), "Failed to serialize capabilities."),
+        WprscControlRequest::Info { include_server } => {
+            let (reply_tx, reply_rx) = control_reply_channel();
+            cmd_tx
+                .send(ClientControlCommand::Info {
+                    include_server,
+                    reply_tx,
+                })
+                .map_err(|_| anyhow!("wprsc is shutting down."))?;
+            let info = reply_rx.recv_timeout(timeout)?;
+            serde_json::to_string(&info).context(loc!(), "Failed to serialize wprsc info.")
+        },
+        WprscControlRequest::SetCompressionMode { mode } => {
+            let (reply_tx, reply_rx) = control_reply_channel();
+            cmd_tx
+                .send(ClientControlCommand::SetCompressionMode { mode, reply_tx })
+                .map_err(|_| anyhow!("wprsc is shutting down."))?;
+            let active = reply_rx.recv_timeout(timeout)?;
+            serde_json::to_string(&active).context(loc!(), "Failed to serialize compression mode.")
+        },
+    }
+}
+
+struct PendingServerInfo {
+    reply_tx: ControlReplySender<WprscInfo>,
+    sent_at: Instant,
+}
+
 pub struct WprsClientState {
     qh: QueueHandle<Self>,
     conn: Connection,
@@ -1946,6 +2022,8 @@ pub struct WprsClientState {
     pub(crate) local_fd_channel: Option<LocalFdChannel>,
     pub(crate) local_shm: LocalShmClientState,
     pub(crate) local_dmabuf: LocalDmabufClientState,
+    next_server_info_request_id: u64,
+    pending_server_info: HashMap<u64, PendingServerInfo>,
 
     // Declared LAST so `wl_fixes.destroy_registry`, `wl_fixes.destroy`, and
     // the final `Connection::flush` run strictly after every child proxy,
@@ -2076,6 +2154,8 @@ impl WprsClientState {
             local_fd_channel,
             local_shm,
             local_dmabuf,
+            next_server_info_request_id: 1,
+            pending_server_info: HashMap::new(),
             _host_registry_teardown: host_registry_teardown,
         };
         let initial_seats: Vec<WlSeat> = state.globals.seat_state.seats().collect();
@@ -2170,6 +2250,216 @@ impl WprsClientState {
             .last()
             .and_then(|seat| seat.data_control_device.as_ref())
             .map(HostDataControlDevice::protocol)
+    }
+
+    fn surface_role_name(role: Option<&Role>) -> &'static str {
+        match role {
+            Some(Role::XdgToplevel(_)) => "toplevel",
+            Some(Role::XdgPopup(_)) => "popup",
+            Some(Role::SubSurface(_)) => "subsurface",
+            Some(Role::Cursor) => "cursor",
+            None => "none",
+        }
+    }
+
+    fn surface_buffer_kind(surface: &RemoteSurface) -> &'static str {
+        if surface.local_dmabuf_buffer.is_some() {
+            "local_dmabuf"
+        } else if surface.local_shm_buffer.is_some() {
+            "local_shm"
+        } else if surface.single_pixel_buffer.is_some() {
+            "single_pixel"
+        } else if surface.buffer.is_some() || surface.decoding {
+            "compressed"
+        } else {
+            "none"
+        }
+    }
+
+    fn is_serializer_connected(&self) -> bool {
+        !self.transport_closed && self.serializer.other_end_connected()
+    }
+
+    fn collect_info_with_server_error(&self, server_info_error: Option<String>) -> WprscInfo {
+        let mut tile_cache = self.decode_pipeline.tile_cache_summary();
+        tile_cache.resumed = self.last_connect_tile_cache_resumed;
+        tile_cache.last_applied_seq = self.last_applied_cache_seq;
+
+        let mut surfaces = Vec::new();
+        for (&client_id, client) in &self.remote_display.clients {
+            for (&surface_id, surface) in &client.surfaces {
+                surfaces.push(SurfaceIdMapping {
+                    client_id: client_id.0,
+                    remote_surface_id: surface_id.0,
+                    host_object_id: surface.wl_surface().id().protocol_id(),
+                    role: Self::surface_role_name(surface.role.as_ref()).to_string(),
+                    size: surface.committed_buffer_size.map(|s| [s.w, s.h]),
+                    buffer_kind: Self::surface_buffer_kind(surface).to_string(),
+                });
+            }
+        }
+        surfaces.sort_unstable_by_key(|m| (m.client_id, m.remote_surface_id));
+
+        WprscInfo {
+            build: BuildInfo::current(),
+            pid: process::id(),
+            connected: self.is_serializer_connected(),
+            transport_closed: self.transport_closed,
+            local_fd_channel_active: self.local_fd_channel.is_some(),
+            session_locked: self.session_locked,
+            compression_mode: self.compression_mode,
+            capabilities: self.capabilities.try_get(),
+            tile_cache,
+            local_shm_pools: self.local_shm.pool_count(),
+            local_dmabuf_buffers: self.local_dmabuf.buffer_count(),
+            local_dmabuf_timelines: self.local_dmabuf.timeline_count(),
+            surfaces,
+            server_info: None,
+            server_info_error,
+        }
+    }
+
+    /// Collects a read-only live telemetry snapshot of `wprsc`.
+    pub fn collect_info(&self) -> WprscInfo {
+        self.collect_info_with_server_error(None)
+    }
+
+    fn fail_all_pending_server_info(&mut self, reason: &str) {
+        if self.pending_server_info.is_empty() {
+            return;
+        }
+        let pending: Vec<PendingServerInfo> = self
+            .pending_server_info
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        let info = self.collect_info_with_server_error(Some(reason.to_string()));
+        for entry in pending {
+            entry.reply_tx.send(Ok(info.clone()));
+        }
+    }
+
+    fn prune_pending_server_info(&mut self, now: Instant) {
+        if self.pending_server_info.is_empty() {
+            return;
+        }
+        let mut expired = Vec::new();
+        self.pending_server_info.retain(|&id, pending| {
+            if pending.reply_tx.is_closed() {
+                return false;
+            }
+            if now.saturating_duration_since(pending.sent_at) >= CLIENT_CONTROL_REQUEST_TIMEOUT {
+                expired.push(id);
+            }
+            true
+        });
+        if expired.is_empty() {
+            return;
+        }
+        let info = self.collect_info_with_server_error(Some(
+            "Timed out waiting for wprsd info reply.".to_string(),
+        ));
+        for id in expired {
+            if let Some(pending) = self.pending_server_info.remove(&id) {
+                pending.reply_tx.send(Ok(info.clone()));
+            }
+        }
+    }
+
+    /// Dispatches a control command received from `wprsc`'s control socket.
+    pub fn handle_control_command(&mut self, cmd: ClientControlCommand) {
+        match cmd {
+            ClientControlCommand::Info {
+                include_server,
+                reply_tx,
+            } => {
+                if !include_server {
+                    reply_tx.send(Ok(self.collect_info()));
+                    return;
+                }
+                if !self.is_serializer_connected() {
+                    reply_tx.send(Ok(self.collect_info_with_server_error(Some(
+                        "Not connected to wprsd.".to_string(),
+                    ))));
+                    return;
+                }
+                let now = Instant::now();
+                self.prune_pending_server_info(now);
+                if self.pending_server_info.len() >= MAX_PENDING_SERVER_INFO_REQUESTS {
+                    reply_tx.send(Ok(self.collect_info_with_server_error(Some(format!(
+                        "Too many server info requests in flight (limit: {MAX_PENDING_SERVER_INFO_REQUESTS})."
+                    )))));
+                    return;
+                }
+                let request_id = self.next_server_info_request_id;
+                self.next_server_info_request_id =
+                    self.next_server_info_request_id.wrapping_add(1).max(1);
+                if !self
+                    .serializer
+                    .writer()
+                    .send(SendType::Object(Event::QueryServerInfo { request_id }))
+                {
+                    reply_tx.send(Ok(self.collect_info_with_server_error(Some(
+                        "Failed to send server info query to wprsd.".to_string(),
+                    ))));
+                    return;
+                }
+                self.pending_server_info.insert(
+                    request_id,
+                    PendingServerInfo {
+                        reply_tx,
+                        sent_at: now,
+                    },
+                );
+            },
+            ClientControlCommand::SetCompressionMode { mode, reply_tx } => {
+                info!("control socket set compression mode: {mode:?}");
+                self.compression_mode = mode;
+                if self.is_serializer_connected() {
+                    self.serializer
+                        .writer()
+                        .send(SendType::Object(Event::SetCompressionMode(mode)));
+                }
+                reply_tx.send(Ok(mode));
+            },
+        }
+    }
+
+    pub(crate) fn handle_server_info(
+        &mut self,
+        request_id: u64,
+        payload_json: String,
+    ) -> Result<()> {
+        let Some(pending) = self.pending_server_info.remove(&request_id) else {
+            debug!(request_id, "Ignoring stale or unknown Request::ServerInfo.");
+            return Ok(());
+        };
+        let mut info = self.collect_info();
+        if payload_json.len() > MAX_SERVER_INFO_JSON_BYTES {
+            warn!(
+                request_id,
+                bytes = payload_json.len(),
+                limit = MAX_SERVER_INFO_JSON_BYTES,
+                "Rejecting oversized Request::ServerInfo payload from wprsd.",
+            );
+            info.server_info_error = Some(format!(
+                "Server info payload exceeded maximum size of {MAX_SERVER_INFO_JSON_BYTES} bytes."
+            ));
+        } else {
+            match serde_json::from_str::<WprsdInfo>(&payload_json) {
+                Ok(server_info) => info.server_info = Some(server_info),
+                Err(err) => {
+                    warn!(
+                        request_id,
+                        "Failed to decode Request::ServerInfo JSON payload: {err}",
+                    );
+                    info.server_info_error =
+                        Some(format!("Failed to decode server info JSON: {err}"));
+                },
+            }
+        }
+        pending.reply_tx.send(Ok(info));
+        Ok(())
     }
 
     pub fn take_decode_result_channel(&mut self) -> Option<Channel<DecodeResult>> {
@@ -2717,6 +3007,7 @@ impl WprsClientState {
     }
 
     pub fn handle_heartbeat_tick(&mut self, now: BootTime) -> HeartbeatTickAction {
+        self.prune_pending_server_info(Instant::now());
         if self.transport_closed {
             return HeartbeatTickAction::Continue;
         }
@@ -4868,6 +5159,9 @@ impl WprsClientState {
         self.serializer = Serializer::new_disconnected_client();
         self.local_shm.clear();
         self.transport_closed = true;
+        self.fail_all_pending_server_info(
+            "Disconnected from wprsd before server info reply arrived.",
+        );
         self.heartbeat.reset(BootTime::now());
 
         let preserve_instance_id = self
@@ -4997,6 +5291,9 @@ impl WprsClientState {
 
     pub fn on_transport_closed(&mut self) {
         self.transport_closed = true;
+        self.fail_all_pending_server_info(
+            "Disconnected from wprsd before server info reply arrived.",
+        );
         self.outbound_file_drops.cancel_all();
         self.file_drop_store.clear_all();
         self.loopback_forwarder.clear_all();

@@ -118,7 +118,6 @@ use wprs::serialization::wayland::TextInputContentType;
 use wprs::serialization::wayland::TextInputSurroundingText;
 use wprs::serialization::wayland::ToplevelIcon;
 use wprs::serialization::wayland::ToplevelIconBuffer;
-use wprs::server;
 use wprs::state_dir;
 use wprs::time::BootTime;
 use wprs::xdg_session_protocol::client::xdg_session_manager_v1::Reason as ClientXdgSessionReason;
@@ -20591,7 +20590,7 @@ fn e2e_open_url_disabled_by_default_and_opt_in_forwarding() {
 
     // 5. Disconnecting wprsc fails in-flight open-URL requests immediately (no stall),
     //    and subsequent requests while detached fail immediately.
-    let (reply_tx, reply_rx) = server::open_url_reply_channel();
+    let (reply_tx, reply_rx) = control_server::control_reply_channel();
     h.server
         .state_mut()
         .handle_open_url_control_request("https://example.com/in-flight".to_string(), reply_tx);
@@ -22022,4 +22021,263 @@ fn e2e_local_dmabuf_remote_ssh_proxy_fallback() {
     h.pump_until(DEFAULT_TIMEOUT, "host tears down SSH proxy window", |h| {
         h.host.toplevel_count() == 0
     });
+}
+
+fn send_control_while_pumping(
+    h: &mut E2eHarness,
+    sock_path: &Path,
+    line: String,
+) -> anyhow::Result<String> {
+    let path = sock_path.to_path_buf();
+    let handle = thread::spawn(move || control_server::send_request(&path, &line, DEFAULT_TIMEOUT));
+    h.pump_until(DEFAULT_TIMEOUT, "control request completion", |_| {
+        handle.is_finished()
+    });
+    handle.join().expect("control client thread panicked")
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_info_and_ctl_live_telemetry_and_compression_mode() {
+    use wprs::args::XwaylandBackend;
+    use wprs::control_server::BuildInfo;
+    use wprs::control_server::WprscControlRequest;
+    use wprs::control_server::WprscInfo;
+    use wprs::control_server::WprsdControlRequest;
+    use wprs::control_server::WprsdInfo;
+    use wprs::serialization::Capabilities;
+    use wprs::serialization::JpegQuality;
+    use wprs::serialization::JpegSubsamp;
+
+    // 1. `--build-info` works offline on both `wprsc` and `wprsd` with no Wayland
+    //    display and a nonexistent config path, emitting clean JSON and matching schemas.
+    let wprsc_build_out = Command::new(env!("CARGO_BIN_EXE_wprsc"))
+        .arg("--build-info")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_CONFIG_HOME", "/nonexistent/wprs-e2e-config")
+        .output()
+        .expect("failed running wprsc --build-info");
+    assert!(
+        wprsc_build_out.status.success(),
+        "wprsc --build-info failed: {}",
+        String::from_utf8_lossy(&wprsc_build_out.stderr)
+    );
+    assert!(
+        wprsc_build_out.stderr.is_empty(),
+        "wprsc --build-info must not write stderr noise, got: {}",
+        String::from_utf8_lossy(&wprsc_build_out.stderr)
+    );
+    let wprsc_build: BuildInfo = serde_json::from_slice(&wprsc_build_out.stdout)
+        .expect("wprsc --build-info must emit valid BuildInfo JSON");
+
+    let wprsd_build_out = Command::new(env!("CARGO_BIN_EXE_wprsd"))
+        .arg("--build-info")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_CONFIG_HOME", "/nonexistent/wprs-e2e-config")
+        .output()
+        .expect("failed running wprsd --build-info");
+    assert!(
+        wprsd_build_out.status.success(),
+        "wprsd --build-info failed: {}",
+        String::from_utf8_lossy(&wprsd_build_out.stderr)
+    );
+    assert!(
+        wprsd_build_out.stderr.is_empty(),
+        "wprsd --build-info must not write stderr noise, got: {}",
+        String::from_utf8_lossy(&wprsd_build_out.stderr)
+    );
+    let wprsd_build: BuildInfo = serde_json::from_slice(&wprsd_build_out.stdout)
+        .expect("wprsd --build-info must emit valid BuildInfo JSON");
+    assert_eq!(wprsc_build.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(wprsd_build.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(wprsc_build.schema_hash, wprsd_build.schema_hash);
+    assert_eq!(
+        wprsc_build.schema_hash,
+        wprs::serialization::serialization_version()
+    );
+    assert_eq!(wprsc_build.simd_tier, wprs::filtering::detected_simd_tier());
+
+    // 2. Live E2E session with both control sockets active.
+    let options = ClientOptions {
+        compression_mode: CompressionMode::Lossless,
+        tile_cache_l2: TileCacheConfig::DEFAULT,
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::new("info-and-ctl", options);
+    h.server
+        .state_mut()
+        .set_wayland_display("wprs-e2e-0".to_string());
+    h.server
+        .state_mut()
+        .set_xwayland_backend(XwaylandBackend::XwaylandXdgShell);
+
+    let wprsd_ctrl = h.temp_dir_path().join("wprsd-ctrl.sock");
+    let _wprsd_ctrl_guard = h.server.start_control_socket(&wprsd_ctrl);
+    let wprsc_ctrl = h.temp_dir_path().join("wprsc-ctrl.sock");
+    let _wprsc_ctrl_guard = h
+        .client
+        .as_ref()
+        .expect("client must be connected")
+        .start_control_socket(&wprsc_ctrl);
+
+    let (w, h_px) = (256usize, 256usize);
+    let frame1 = make_pattern_frame(w, h_px, 5);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Info & Ctl Window",
+        "org.wprs.e2e.info",
+        None,
+        w as i32,
+        h_px as i32,
+        &frame1,
+    );
+    let mut frame2 = frame1.clone();
+    patch_ui_rect(
+        &mut frame2,
+        w,
+        16,
+        16,
+        64,
+        64,
+        [0x11, 0x22, 0x33, 0xFF],
+        [0xEE, 0xDD, 0xCC, 0xFF],
+    );
+    let _buf2 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (16, 16, 64, 64),
+        &frame2,
+        2,
+    );
+    // Commit frame1 again to guarantee tile cache activity and FrameAck samples.
+    let _buf3 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (0, 0, w as i32, h_px as i32),
+        &frame1,
+        3,
+    );
+    // Wait until wprsd has received at least one FrameAck delivery sample.
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd records delivery sample", |h| {
+        h.server.state().collect_info().link_estimator.samples >= 1
+    });
+
+    // 3. Typed JSON `{"cmd":"caps"}` on `wprsc-ctrl.sock`.
+    let caps_payload = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::Caps).unwrap(),
+    )
+    .expect("caps request must succeed");
+    let caps: Option<Capabilities> = serde_json::from_str(&caps_payload).unwrap();
+    assert!(caps.is_some());
+
+    // 4. `WprscControlRequest::Info { include_server: true }` returns both live
+    //    `WprscInfo` and live `WprsdInfo` over the wire with surface ID mapping,
+    //    tile cache, shadow buffer, and link estimator telemetry.
+    let info_payload = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::Info {
+            include_server: true,
+        })
+        .unwrap(),
+    )
+    .expect("wprsc info request must succeed");
+    let client_info: WprscInfo = serde_json::from_str(&info_payload).unwrap();
+    assert!(client_info.connected);
+    assert!(!client_info.transport_closed);
+    assert_eq!(client_info.compression_mode, CompressionMode::Lossless);
+    assert!(client_info.tile_cache.enabled);
+    assert!(client_info.tile_cache.l2_entries > 0);
+    assert!(client_info.server_info_error.is_none());
+
+    let mapped = client_info
+        .surfaces
+        .iter()
+        .find(|s| s.role == "toplevel")
+        .expect("live toplevel must appear in SurfaceIdMapping");
+    assert_eq!(mapped.size, Some([w as i32, h_px as i32]));
+    assert_eq!(mapped.buffer_kind, "compressed");
+    assert!(mapped.host_object_id > 0);
+
+    let server_info = client_info
+        .server_info
+        .as_ref()
+        .expect("include_server=true must populate server_info");
+    assert!(server_info.connected);
+    assert_eq!(server_info.wayland_display.as_deref(), Some("wprs-e2e-0"));
+    assert_eq!(server_info.xwayland_backend, "xwayland-xdg-shell");
+    assert_eq!(server_info.compression_mode, CompressionMode::Lossless);
+    assert_eq!(server_info.build.schema_hash, client_info.build.schema_hash);
+    assert!(server_info.surface_count >= 1);
+    assert_eq!(server_info.shadow_buffers.raw_surfaces, 1);
+    assert_eq!(server_info.shadow_buffers.raw_bytes, w * h_px * 4);
+    assert!(server_info.tile_cache.enabled);
+    assert!(server_info.tile_cache.entries > 0);
+    assert!(server_info.tile_cache.puts > 0);
+    assert!(server_info.link_estimator.samples >= 1);
+    assert!(server_info.link_estimator.min_rtt_ms.is_some());
+    assert!(server_info.link_estimator.ewma_rtt_ms.is_some());
+
+    // 5. `WprscControlRequest::SetCompressionMode` switches compression mode live
+    //    on both `wprsc` and `wprsd`, observable via direct `WprsdControlRequest::Info`.
+    let hybrid = CompressionMode::Hybrid {
+        quality: JpegQuality::new(80).unwrap(),
+        subsamp: JpegSubsamp::Sub420,
+    };
+    let set_reply = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetCompressionMode { mode: hybrid }).unwrap(),
+    )
+    .expect("set_compression_mode to hybrid must succeed");
+    assert_eq!(
+        serde_json::from_str::<CompressionMode>(&set_reply).unwrap(),
+        hybrid
+    );
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd applies hybrid mode", |h| {
+        h.server.state().compression_mode == hybrid
+    });
+
+    let direct_server_payload = send_control_while_pumping(
+        &mut h,
+        &wprsd_ctrl,
+        serde_json::to_string(&WprsdControlRequest::Info).unwrap(),
+    )
+    .expect("direct wprsd info request must succeed");
+    let direct_server: WprsdInfo = serde_json::from_str(&direct_server_payload).unwrap();
+    assert_eq!(direct_server.compression_mode, hybrid);
+    assert_eq!(direct_server.effective_compression_mode, hybrid);
+    assert_eq!(direct_server.adaptive_tier, Some(0));
+
+    // Switch back to Lossless live and confirm on wprsd.
+    let reset_reply = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetCompressionMode {
+            mode: CompressionMode::Lossless,
+        })
+        .unwrap(),
+    )
+    .expect("set_compression_mode back to lossless must succeed");
+    assert_eq!(
+        serde_json::from_str::<CompressionMode>(&reset_reply).unwrap(),
+        CompressionMode::Lossless
+    );
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd applies lossless mode", |h| {
+        h.server.state().compression_mode == CompressionMode::Lossless
+    });
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host tears down info-and-ctl window",
+        |h| h.host.toplevel_count() == 0,
+    );
 }

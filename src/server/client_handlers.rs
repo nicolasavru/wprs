@@ -3623,22 +3623,20 @@ impl WprsServerState {
     #[instrument(skip(self), level = "debug")]
     fn handle_set_compression_mode(&mut self, mode: CompressionMode) -> Result<()> {
         info!("client set compression mode: {mode:?}");
-        if self.compression_mode != mode {
-            self.compression_mode = mode;
-            let session = self.session_mut();
-            session.link_estimator.set_base_mode(mode);
-            session.clear_all_degraded_quads();
-            if matches!(mode, CompressionMode::Lossless) {
-                session.reset_all_video_state();
-            }
-            if let Some(in_flight) = &mut self.encode_in_flight {
-                in_flight.clear_degraded_on_return = true;
-                if matches!(mode, CompressionMode::Lossless) {
-                    in_flight.mark_discard_video_encoder();
-                }
-            }
-            self.idle_refresh_timer_deadline = None;
-        }
+        self.apply_compression_mode(mode);
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn handle_query_server_info(&mut self, request_id: u64) -> Result<()> {
+        let payload_json = serde_json::to_string(&self.collect_info())
+            .context(loc!(), "Failed to serialize wprsd info snapshot.")?;
+        self.serializer
+            .writer()
+            .send(SendType::Object(Request::ServerInfo {
+                request_id,
+                payload_json,
+            }));
         Ok(())
     }
 
@@ -3908,6 +3906,9 @@ impl WprsServerState {
             },
             RecvType::Object(Event::LoopbackClose { conn_id, write_eof }) => {
                 self.handle_loopback_close(conn_id, write_eof)
+            },
+            RecvType::Object(Event::QueryServerInfo { request_id }) => {
+                self.handle_query_server_info(request_id)
             },
             RecvType::RawBuffer(_) | RecvType::VideoFrame(_) => unreachable!(),
         }

@@ -1523,6 +1523,7 @@ pub struct ServerTileCache {
     hash_key: TileHashKey,
     used_bytes: usize,
     occupied_count: usize,
+    evictions: u64,
     reset_pending: bool,
 }
 
@@ -1556,6 +1557,7 @@ impl ServerTileCache {
             hash_key: TileHashKey::new_random(),
             used_bytes: 0,
             occupied_count: 0,
+            evictions: 0,
             reset_pending: false,
         }
     }
@@ -1619,6 +1621,7 @@ impl ServerTileCache {
         self.main_bytes = 0;
         self.used_bytes = 0;
         self.occupied_count = 0;
+        self.evictions = 0;
     }
 
     /// Clears all directory and ghost entries (call on disconnect, reconfigure,
@@ -1721,6 +1724,11 @@ impl ServerTileCache {
     #[inline]
     pub fn ghost_len(&self) -> usize {
         self.ghost.len()
+    }
+
+    #[inline]
+    pub fn evictions(&self) -> u64 {
+        self.evictions
     }
 
     #[cfg(test)]
@@ -1839,6 +1847,7 @@ impl ServerTileCache {
             self.ghost
                 .insert(seed, slot.ghost_key(), self.config.max_slots as usize);
         }
+        self.evictions = self.evictions.saturating_add(1);
         self.used_bytes -= slot.bytes as usize;
         self.occupied_count -= 1;
         self.slots[idx] = ServerSlot::EMPTY;

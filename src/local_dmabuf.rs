@@ -915,6 +915,14 @@ impl LocalDmabufClientState {
         self.timelines.clear();
     }
 
+    pub(crate) fn buffer_count(&self) -> usize {
+        self.buffers.len()
+    }
+
+    pub(crate) fn timeline_count(&self) -> usize {
+        self.timelines.len()
+    }
+
     /// Imports a `dmabuf` received over the `SOCK_SEQPACKET` side-channel into
     /// the host compositor via `zwp_linux_buffer_params_v1.create_immed`.
     pub(crate) fn import_buffer(

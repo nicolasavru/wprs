@@ -666,6 +666,7 @@ fn test_log_level_cli_flags_are_distinct() {
 
     let logging = LoggingConfig::default();
     let mut cfg = TestBinConfig {
+        build_info: false,
         print_default_config_and_exit: false,
         config_file: PathBuf::from("/tmp/test-bin.ron"),
         log_file: logging.log_file,

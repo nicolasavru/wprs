@@ -336,6 +336,8 @@ pub fn main() -> Result<()> {
         },
     )
     .location(loc!())?;
+    state.set_wayland_display(config.wayland_display.clone());
+    state.set_xwayland_backend(config.xwayland);
     state.set_systemd_notifier(activation.notifier.clone());
     state.set_framerate_setting(config.framerate);
     state

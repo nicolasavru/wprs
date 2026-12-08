@@ -1483,7 +1483,9 @@ impl SurfaceDmabufState {
 
 /// Observable diagnostics for the active session's zero-copy same-kernel
 /// `dmabuf` passthrough path.
-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+#[derive(
+    Debug, Default, Copy, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
+)]
 pub struct LocalDmabufServerStats {
     pub active: bool,
     pub supports_explicit_sync: bool,

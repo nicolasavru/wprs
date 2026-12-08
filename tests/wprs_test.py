@@ -4816,7 +4816,9 @@ class CapabilitiesAndXwaylandDisplayTest(_WprsTestCase):
     caps_none = wprs.query_capabilities(args)
     thread.join(timeout=5)
     self.assertFalse(thread.is_alive())
-    self.assertEqual(received_commands, ['caps\n', 'caps\n'])
+    self.assertEqual(
+        received_commands, ['{"cmd":"caps"}\n', '{"cmd":"caps"}\n']
+    )
     self.assertEqual(
         caps, wprs.Capabilities(xwayland=True, xwayland_display=101)
     )
@@ -5077,7 +5079,7 @@ class QueryCapabilitiesRetryAndErrorTest(_WprsTestCase):
     self.assertEqual(len(threads), 1)
     threads[0].join(timeout=5)
     self.assertFalse(threads[0].is_alive())
-    self.assertEqual(received_commands, ['caps\n'])
+    self.assertEqual(received_commands, ['{"cmd":"caps"}\n'])
     self.assertEqual(
         caps, wprs.Capabilities(xwayland=True, xwayland_display=102)
     )
@@ -5503,6 +5505,668 @@ class QueryCapabilitiesRetryAndErrorTest(_WprsTestCase):
     thread.join(timeout=5)
     self.assertFalse(thread.is_alive())
     self.assertEqual(mock_sleep.mock_calls, [])
+
+
+def _sample_build_info(schema_hash: str = 'abc123def456') -> dict[str, Any]:
+  return {
+      'version': '0.1.0',
+      'schema_hash': schema_hash,
+      'simd_tier': 'avx2+aes',
+      'features': ['av1', 'dbus'],
+  }
+
+
+def _sample_server_info(schema_hash: str = 'abc123def456') -> dict[str, Any]:
+  return {
+      'build': _sample_build_info(schema_hash),
+      'pid': 2222,
+      'wayland_display': 'wprs-0',
+      'xwayland_backend': 'xwayland-xdg-shell',
+      'xwayland_display': 100,
+      'dmabuf_mode': 'auto',
+      'dmabuf_backend': 'inactive',
+      'dmabuf_explicit_sync': False,
+      'connected': True,
+      'compression_mode': 'Lossless',
+      'effective_compression_mode': 'Lossless',
+      'adaptive_hybrid_enabled': True,
+      'adaptive_tier': None,
+      'video_mode_enabled': True,
+      'peer_supports_av1': True,
+      'session_locked': False,
+      'file_dnd_enabled': False,
+      'in_flight_frames': 1,
+      'max_in_flight_frames': 3,
+      'deferred_surfaces': 0,
+      'deferred_surface_ids': [],
+      'surface_count': 2,
+      'shadow_buffers': {
+          'raw_surfaces': 1,
+          'raw_bytes': 262144,
+          'dormant_surfaces': 1,
+          'dormant_compressed_bytes': 16384,
+          'dormant_uncompressed_bytes': 262144,
+      },
+      'tile_cache': {
+          'enabled': True,
+          'entries': 12,
+          'max_entries': 4096,
+          'l2_bytes': 65536,
+          'l2_budget_bytes': 67108864,
+          'small_entries': 4,
+          'main_entries': 8,
+          'ghost_entries': 2,
+          'hits': 30,
+          'misses': 15,
+          'puts': 12,
+          'evictions': 1,
+          'resumed': False,
+          'committed_seq': 7,
+      },
+      'link_estimator': {
+          'samples': 10,
+          'min_rtt_ms': 4.2,
+          'ewma_rtt_ms': 5.1,
+          'queue_delay_ms': 0.9,
+          'ewma_bps': 500_000_000,
+          'target_framerate_hz': 60,
+          'video_active_surfaces': 0,
+      },
+      'frame_counters': {
+          'idle_refresh_frames': 2,
+          'idle_refresh_tiles': 5,
+          'video_frames_encoded': 0,
+          'video_idle_lossless_refreshes': 0,
+      },
+      'local_shm': {
+          'active': False,
+          'pool_id': 0,
+          'pool_size_bytes': 0,
+          'frames_sent': 0,
+          'partial_damage_frames': 0,
+          'slot_reuses': 0,
+          'pool_resizes': 0,
+          'slots_busy': 0,
+          'slots_released': 0,
+          'speshka_fallbacks': 0,
+      },
+      'local_dmabuf': {
+          'active': False,
+          'supports_explicit_sync': False,
+          'host_format_count': 0,
+          'cached_buffers': 0,
+          'cached_timelines': 0,
+          'held_commits': 0,
+          'frames_sent': 0,
+          'buffers_imported': 0,
+          'timelines_imported': 0,
+          'buffers_released': 0,
+          'gles_readbacks_dispatched': 0,
+      },
+  }
+
+
+def _sample_client_info(
+    schema_hash: str = 'abc123def456',
+    server_info: dict[str, Any] | None = None,
+    server_info_error: str | None = None,
+) -> dict[str, Any]:
+  return {
+      'build': _sample_build_info(schema_hash),
+      'pid': 1111,
+      'connected': True,
+      'transport_closed': False,
+      'local_fd_channel_active': False,
+      'session_locked': False,
+      'compression_mode': 'Lossless',
+      'capabilities': {
+          'xwayland': True,
+          'xwayland_display': 100,
+          'server_instance_id': [1] * 16,
+          'remote_host_id': [2] * 16,
+          'tile_cache_session_id': [3] * 16,
+          'tile_cache_resumed': False,
+          'local_shm': False,
+          'supported_video_codecs': ['Av1'],
+      },
+      'tile_cache': {
+          'enabled': True,
+          'l1_entries': 6,
+          'l1_bytes': 1572864,
+          'l1_budget_bytes': 134217728,
+          'l2_entries': 12,
+          'l2_max_entries': 4096,
+          'l2_bytes': 65536,
+          'l2_budget_bytes': 67108864,
+          'small_entries': 4,
+          'main_entries': 8,
+          'resumed': False,
+          'last_applied_seq': 7,
+      },
+      'local_shm_pools': 0,
+      'local_dmabuf_buffers': 0,
+      'local_dmabuf_timelines': 0,
+      'surfaces': [{
+          'client_id': 1,
+          'remote_surface_id': 42,
+          'host_object_id': 19,
+          'role': 'toplevel',
+          'size': [1280, 720],
+          'buffer_kind': 'compressed',
+      }],
+      'server_info': server_info,
+      'server_info_error': server_info_error,
+  }
+
+
+class InfoCommandTest(_WprsTestCase):
+
+  def _start_fake_ctrl_server(
+      self, sock_path: str, replies: Sequence[dict[str, str]]
+  ) -> tuple[list[dict[str, Any]], threading.Thread]:
+    received: list[dict[str, Any]] = []
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    os.chmod(sock_path, 0o600)
+    srv.listen(len(replies))
+    self.addCleanup(srv.close)
+
+    def serve() -> None:
+      for reply in replies:
+        conn, _ = srv.accept()
+        with conn:
+          with conn.makefile('rw', encoding='utf-8') as fp:
+            received.append(json.loads(fp.readline()))
+            fp.write(json.dumps(reply) + '\n')
+            fp.flush()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    self.addCleanup(thread.join, 5.0)
+    return received, thread
+
+  def test_info_cli_parsing_supports_both_orders_and_validates_watch(
+      self,
+  ) -> None:
+    parsed_no_dest = self.parse_args(['info'])
+    self.assertEqual(parsed_no_dest.subcommands, 'info')
+    self.assertIsNone(parsed_no_dest.destination)
+    self.assertFalse(parsed_no_dest.json)
+    self.assertIsNone(parsed_no_dest.watch)
+
+    parsed_dest_first = self.parse_args(['myhost', 'info', '--json', '--watch'])
+    self.assertEqual(parsed_dest_first.subcommands, 'info')
+    self.assertEqual(parsed_dest_first.destination, 'myhost')
+    self.assertTrue(parsed_dest_first.json)
+    self.assertEqual(parsed_dest_first.watch, 1.0)
+
+    parsed_subcmd_first = self.parse_args(
+        ['info', 'myhost', '--watch', '0.5', '--json']
+    )
+    self.assertEqual(parsed_subcmd_first.subcommands, 'info')
+    self.assertEqual(parsed_subcmd_first.destination, 'myhost')
+    self.assertEqual(parsed_subcmd_first.watch, 0.5)
+    self.assertTrue(parsed_subcmd_first.json)
+
+    # Host named after top-level `list` works in both orders.
+    parsed_list_host = self.parse_args(['list', 'info'])
+    self.assertEqual(parsed_list_host.subcommands, 'info')
+    self.assertEqual(parsed_list_host.destination, 'list')
+    parsed_info_list_host = self.parse_args(['info', 'list'])
+    self.assertEqual(parsed_info_list_host.subcommands, 'info')
+    self.assertEqual(parsed_info_list_host.destination, 'list')
+
+    for bad_argv in (
+        ['info', '--watch', '0'],
+        ['info', '--watch', '-1'],
+        ['info', '--watch', 'nan'],
+        ['info', 'myhost', '--watch', 'abc'],
+    ):
+      with self.subTest(argv=bad_argv):
+        with contextlib.redirect_stderr(io.StringIO()):
+          with self.assertRaises(SystemExit):
+            self.parse_args(bad_argv)
+
+  def test_info_no_destination_inspects_local_env_sockets_and_sessions(
+      self,
+  ) -> None:
+    wprsd_ctrl = os.path.join(self.runtime_dir, 'wprsd-ctrl.sock')
+    server_info = _sample_server_info('schema-local-1')
+    received, thread = self._start_fake_ctrl_server(
+        wprsd_ctrl, [{'status': 'Ok', 'payload': json.dumps(server_info)}]
+    )
+
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_binary',
+            autospec=True,
+            side_effect=lambda b: {
+                'path': f'/usr/bin/{os.path.basename(b)}',
+                'build_info': _sample_build_info('schema-local-1'),
+                'error': None,
+            },
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_resolve_local_wprsd_binary_path',
+            autospec=True,
+            return_value='/usr/bin/wprsd',
+        )
+    )
+    mock_start_wprsc = self.enter_context(
+        mock.patch.object(wprs, 'start_wprsc', autospec=True)
+    )
+    mock_start_tunnel = self.enter_context(
+        mock.patch.object(wprs, 'start_ssh_tunnel', autospec=True)
+    )
+
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+      rc = wprs.main(['info', '--json'])
+
+    thread.join(timeout=5)
+    self.assertEqual(rc, 0)
+    self.assertEqual(received, [{'cmd': 'info'}])
+    self.assertEqual(mock_start_wprsc.mock_calls, [])
+    self.assertEqual(mock_start_tunnel.mock_calls, [])
+
+    payload = json.loads(stdout.getvalue())
+    self.assertIsNone(payload['destination'])
+    self.assertTrue(payload['schema_match'])
+    self.assertEqual(payload['server_info']['pid'], 2222)
+    self.assertEqual(
+        payload['local']['sockets']['wprsd-ctrl.sock']['kind'], 'socket'
+    )
+    self.assertEqual(
+        payload['local']['sockets']['wprsd-ctrl.sock']['mode'], '0600'
+    )
+    self.assertTrue(
+        payload['local']['sockets']['wprsd-ctrl.sock']['owner_matches']
+    )
+
+  def test_info_local_destination_queries_both_sockets_and_degrades_cleanly(
+      self,
+  ) -> None:
+    wprsd_ctrl = os.path.join(self.runtime_dir, 'wprsd-ctrl.sock')
+    server_info = _sample_server_info('schema-a')
+    received_srv, srv_thread = self._start_fake_ctrl_server(
+        wprsd_ctrl, [{'status': 'Ok', 'payload': json.dumps(server_info)}]
+    )
+
+    # wprsc is stopped (no wprsc-ctrl.sock), wprsd is running locally.
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_binary',
+            autospec=True,
+            side_effect=lambda b: {
+                'path': f'/usr/bin/{os.path.basename(b)}',
+                'build_info': _sample_build_info('schema-a'),
+                'error': None,
+            },
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_resolve_local_wprsd_binary_path',
+            autospec=True,
+            return_value='/usr/bin/wprsd',
+        )
+    )
+    mock_start_wprsc = self.enter_context(
+        mock.patch.object(wprs, 'start_wprsc', autospec=True)
+    )
+
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+      rc = wprs.main(['localhost', 'info'])
+
+    srv_thread.join(timeout=5)
+    self.assertEqual(rc, 0)
+    self.assertEqual(received_srv, [{'cmd': 'info'}])
+    self.assertEqual(mock_start_wprsc.mock_calls, [])
+
+    text = stdout.getvalue()
+    self.assertIn('wprs info: localhost (local)', text)
+    self.assertIn('Client (wprsc)', text)
+    self.assertIn('stopped / unreachable', text)
+    self.assertIn('Server (wprsd)', text)
+    self.assertIn('schema   OK', text)
+
+  def test_info_remote_running_detects_schema_mismatch_and_watch_skips_ssh_repeat(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value='remote1234567890',
+        )
+    )
+    args = self.parse_args(['myhost', 'info'])
+    ctrl_sock = wprs.get_wprs_control_socket_path(args)
+    srv_info = _sample_server_info('server-schema-999')
+    cli_info = _sample_client_info('client-schema-111', server_info=srv_info)
+    received, thread = self._start_fake_ctrl_server(
+        ctrl_sock,
+        [
+            {'status': 'Ok', 'payload': json.dumps(cli_info)},
+            {'status': 'Ok', 'payload': json.dumps(cli_info)},
+        ],
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_binary',
+            autospec=True,
+            return_value={
+                'path': '/usr/bin/wprsc',
+                'build_info': _sample_build_info('client-schema-111'),
+                'error': None,
+            },
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_check_ssh_control_master_silent',
+            autospec=True,
+            return_value=True,
+        )
+    )
+    probe_stdout = (
+        'REMOTE_UID=1000\n'
+        'REMOTE_SOCKET_DIR=/run/user/1000\n'
+        'ENV_WAYLAND_DISPLAY=wprs-0\n'
+        'ENV_DISPLAY=:100\n'
+        'ENV_XDG_RUNTIME_DIR=/run/user/1000\n'
+        'WPRSD_PATH=/usr/local/bin/wprsd\n'
+        f'WPRSD_BUILD_INFO={json.dumps(_sample_build_info("server-schema-999"))}\n'
+        'SOCK_wprs.sock=/run/user/1000/wprs.sock|socket|600|1000\n'
+        'SOCK_wprsd-ctrl.sock=/run/user/1000/wprsd-ctrl.sock|socket|600|1000\n'
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(
+                args=['ssh'], returncode=0, stdout=probe_stdout, stderr=''
+            ),
+        )
+    )
+    mock_sleep = self.enter_context(
+        mock.patch.object(
+            time,
+            'sleep',
+            autospec=True,
+            side_effect=[None, KeyboardInterrupt()],
+        )
+    )
+    mock_start_tunnel = self.enter_context(
+        mock.patch.object(wprs, 'start_ssh_tunnel', autospec=True)
+    )
+
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+      rc = wprs.main(['myhost', 'info', '--json', '--watch', '0.25'])
+
+    thread.join(timeout=5)
+    self.assertEqual(rc, 0)
+    self.assertEqual(mock_start_tunnel.mock_calls, [])
+    self.assertEqual(
+        received,
+        [
+            {'cmd': 'info', 'include_server': True},
+            {'cmd': 'info', 'include_server': True},
+        ],
+    )
+    # Single read-only SSH probe on tick 1 only (NOT repeated on tick 2).
+    self.assertEqual(len(mock_run.mock_calls), 1)
+    ssh_argv = mock_run.mock_calls[0].args[0]
+    self.assertIn('BatchMode=yes', ssh_argv)
+    self.assertIn('ControlMaster=no', ssh_argv)
+    self.assertIn('ControlPersist=no', ssh_argv)
+    self.assertEqual(mock_sleep.mock_calls, [mock.call(0.25), mock.call(0.25)])
+
+    ndjson_lines = stdout.getvalue().strip().splitlines()
+    self.assertEqual(len(ndjson_lines), 2)
+    snap1 = json.loads(ndjson_lines[0])
+    self.assertFalse(snap1['schema_match'])
+    self.assertEqual(snap1['server_info']['pid'], 2222)
+    self.assertEqual(snap1['remote']['sockets']['wprs.sock']['mode'], '0600')
+    self.assertTrue(snap1['remote']['sockets']['wprs.sock']['owner_matches'])
+
+    human = wprs.format_info_human(snap1)
+    self.assertIn('MISMATCH!', human)
+    self.assertIn('client-schema-111', human)
+    self.assertIn('server-schema-999', human)
+    self.assertIn('1280x720', human)
+
+  def test_info_remote_stopped_recovers_remote_wprsd_and_handles_ssh_failure(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value='remote-stopped-1',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_binary',
+            autospec=True,
+            return_value={
+                'path': '/usr/bin/wprsc',
+                'build_info': _sample_build_info('same-schema'),
+                'error': None,
+            },
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_check_ssh_control_master_silent',
+            autospec=True,
+            return_value=False,
+        )
+    )
+    srv_info = _sample_server_info('same-schema')
+    probe_stdout = (
+        'REMOTE_UID=1000\n'
+        'REMOTE_SOCKET_DIR=/run/user/1000\n'
+        'WPRSD_PATH=/usr/bin/wprsd\n'
+        f'WPRSD_BUILD_INFO={json.dumps(_sample_build_info("same-schema"))}\n'
+        'SOCK_wprs.sock=/run/user/1000/wprs.sock|socket|600|1000\n'
+        'SOCK_wprsd-ctrl.sock=/run/user/1000/wprsd-ctrl.sock|socket|600|1000\n'
+        f'WPRSD_INFO={json.dumps(srv_info)}\n'
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(
+                args=['ssh'], returncode=0, stdout=probe_stdout, stderr=''
+            ),
+        )
+    )
+
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+      rc = wprs.main(['info', 'myhost', '--json'])
+
+    self.assertEqual(rc, 0)
+    snap = json.loads(stdout.getvalue())
+    self.assertIsNone(snap['client_info'])
+    self.assertEqual(snap['server_info']['pid'], 2222)
+    self.assertTrue(snap['schema_match'])
+
+    # Unreachable SSH degrades cleanly with exit 0 and clear error field.
+    mock_run.return_value = subprocess.CompletedProcess(
+        args=['ssh'],
+        returncode=255,
+        stdout='',
+        stderr='Permission denied (publickey).',
+    )
+    stdout2 = io.StringIO()
+    with contextlib.redirect_stdout(stdout2):
+      rc2 = wprs.main(['info', 'myhost', '--json'])
+
+    self.assertEqual(rc2, 0)
+    snap2 = json.loads(stdout2.getvalue())
+    self.assertFalse(snap2['remote']['reachable'])
+    self.assertIn('Permission denied', snap2['remote']['error'])
+    self.assertIsNone(snap2['schema_match'])
+
+
+class CtlCommandTest(_WprsTestCase):
+
+  def test_ctl_cli_parsing_validation_and_both_orders(self) -> None:
+    p1 = self.parse_args(['myhost', 'ctl', 'mode', 'lossless'])
+    self.assertEqual(p1.subcommands, 'ctl')
+    self.assertEqual(p1.destination, 'myhost')
+    self.assertEqual(p1.ctl_action, 'mode')
+    self.assertEqual(p1.compression_mode, 'lossless')
+
+    p2 = self.parse_args(
+        ['ctl', 'myhost', 'mode', 'hybrid', '--quality', '75', '--subsamp', '420']
+    )
+    self.assertEqual(p2.subcommands, 'ctl')
+    self.assertEqual(p2.destination, 'myhost')
+    self.assertEqual(p2.compression_mode, 'hybrid')
+    self.assertEqual(p2.quality, 75)
+    self.assertEqual(p2.subsamp, '420')
+
+    for bad_argv in (
+        ['myhost', 'ctl'],
+        ['myhost', 'ctl', 'mode', 'lossless', '--quality', '80'],
+        ['myhost', 'ctl', 'mode', 'lossless', '--subsamp', '420'],
+        ['myhost', 'ctl', 'mode', 'hybrid', '--quality', '0'],
+        ['myhost', 'ctl', 'mode', 'hybrid', '--quality', '101'],
+        ['myhost', 'ctl', 'mode', 'hybrid', '--subsamp', '411'],
+    ):
+      with self.subTest(argv=bad_argv):
+        with contextlib.redirect_stderr(io.StringIO()):
+          with self.assertRaises(SystemExit):
+            self.parse_args(bad_argv)
+
+  def test_ctl_mode_sends_typed_json_requests_and_reports_active_mode(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value='ctlhash123456',
+        )
+    )
+    args = self.parse_args(['myhost', 'ctl', 'mode', 'lossless'])
+    ctrl_sock = wprs.get_wprs_control_socket_path(args)
+
+    received: list[dict[str, Any]] = []
+    replies = [
+        {'status': 'Ok', 'payload': '"Lossless"'},
+        {
+            'status': 'Ok',
+            'payload': json.dumps(
+                {'Hybrid': {'quality': 90, 'subsamp': 'Sub444'}}
+            ),
+        },
+        {
+            'status': 'Ok',
+            'payload': json.dumps(
+                {'Hybrid': {'quality': 80, 'subsamp': 'Sub420'}}
+            ),
+        },
+    ]
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(ctrl_sock)
+    srv.listen(len(replies))
+    self.addCleanup(srv.close)
+
+    def serve() -> None:
+      for reply in replies:
+        conn, _ = srv.accept()
+        with conn:
+          with conn.makefile('rw', encoding='utf-8') as fp:
+            received.append(json.loads(fp.readline()))
+            fp.write(json.dumps(reply) + '\n')
+            fp.flush()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    self.addCleanup(thread.join, 5.0)
+
+    out1 = io.StringIO()
+    with contextlib.redirect_stdout(out1):
+      rc1 = wprs.main(['myhost', 'ctl', 'mode', 'lossless'])
+
+    out2 = io.StringIO()
+    with contextlib.redirect_stdout(out2):
+      rc2 = wprs.main(['ctl', 'myhost', 'mode', 'hybrid'])
+
+    out3 = io.StringIO()
+    with contextlib.redirect_stdout(out3):
+      rc3 = wprs.main([
+          'myhost',
+          'ctl',
+          'mode',
+          'hybrid',
+          '--quality',
+          '80',
+          '--subsamp',
+          '420',
+      ])
+
+    thread.join(timeout=5)
+    self.assertEqual((rc1, rc2, rc3), (0, 0, 0))
+    self.assertEqual(
+        received,
+        [
+            {'cmd': 'set_compression_mode', 'mode': 'Lossless'},
+            {
+                'cmd': 'set_compression_mode',
+                'mode': {'Hybrid': {'quality': 90, 'subsamp': 'Sub444'}},
+            },
+            {
+                'cmd': 'set_compression_mode',
+                'mode': {'Hybrid': {'quality': 80, 'subsamp': 'Sub420'}},
+            },
+        ],
+    )
+    self.assertIn('lossless', out1.getvalue())
+    self.assertIn('quality=90, subsamp=444', out2.getvalue())
+    self.assertIn('quality=80, subsamp=420', out3.getvalue())
+
+  def test_ctl_mode_errors_clearly_when_session_is_not_attached(self) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value='ctl-missing-sock',
+        )
+    )
+    mock_start_wprsc = self.enter_context(
+        mock.patch.object(wprs, 'start_wprsc', autospec=True)
+    )
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+      rc = wprs.main(['myhost', 'ctl', 'mode', 'hybrid', '--quality', '85'])
+
+    self.assertEqual(rc, 1)
+    self.assertEqual(mock_start_wprsc.mock_calls, [])
+    self.assertIn('wprs attach myhost', stderr.getvalue())
 
 
 if __name__ == '__main__':

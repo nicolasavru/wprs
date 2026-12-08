@@ -22,8 +22,7 @@ use std::os::fd::OwnedFd;
 #[cfg(feature = "dmabuf")]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::Condvar;
+use std::process;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
@@ -77,9 +76,18 @@ use crate::args::DmabufConfig;
 use crate::args::DmabufMode;
 use crate::args::FramerateSetting;
 use crate::args::VideoModeConfig;
+use crate::args::XwaylandBackend;
 use crate::compositor_utils;
 use crate::constants;
+use crate::control_server::BuildInfo;
+use crate::control_server::ControlReplySender;
+use crate::control_server::FrameCountersSummary;
+use crate::control_server::LinkEstimatorSummary;
+use crate::control_server::ServerTileCacheSummary;
+use crate::control_server::ShadowBufferSummary;
 use crate::control_server::WprsdControlRequest;
+use crate::control_server::WprsdInfo;
+use crate::control_server::control_reply_channel;
 use crate::file_dnd::FileDropStoreHost;
 use crate::file_dnd::ManagedDropStagingStore;
 use crate::file_dnd::OutboundFileDropTracker;
@@ -449,6 +457,17 @@ impl FrameBackpressure {
         self.in_flight.len()
     }
 
+    pub(crate) fn max_in_flight(&self) -> usize {
+        self.max_in_flight
+    }
+
+    pub(crate) fn deferred_surface_ids(&self) -> Vec<u64> {
+        self.deferred_queue
+            .iter()
+            .map(|entry| entry.surface_id.0)
+            .collect()
+    }
+
     pub(crate) fn has_in_flight_for_surface(&self, surface_id: WlSurfaceId) -> bool {
         self.in_flight
             .values()
@@ -803,123 +822,19 @@ pub const MAX_PENDING_OPEN_URL_REQUESTS: usize = 16;
 /// reply to an `OpenUrl` request.
 pub const OPEN_URL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct OpenUrlReplySlot {
-    result: Option<Result<()>>,
-    receiver_dropped: bool,
-    sender_dropped: bool,
-}
-
-/// One-shot reply sender passed into [`WprsServerState::handle_open_url_control_request`].
-pub struct OpenUrlReplySender {
-    inner: Arc<(Mutex<OpenUrlReplySlot>, Condvar)>,
-}
-
-impl OpenUrlReplySender {
-    /// Returns `true` if the waiting receiver has already dropped or timed out.
-    pub fn is_closed(&self) -> bool {
-        self.inner.0.lock().unwrap().receiver_dropped
-    }
-
-    /// Delivers `result` to the waiting receiver and wakes it immediately.
-    pub fn send(self, result: Result<()>) {
-        let mut guard = self.inner.0.lock().unwrap();
-        guard.result = Some(result);
-        guard.sender_dropped = true;
-        drop(guard);
-        self.inner.1.notify_one();
-    }
-}
-
-impl Drop for OpenUrlReplySender {
-    fn drop(&mut self) {
-        let mut guard = self.inner.0.lock().unwrap();
-        if !guard.sender_dropped {
-            guard.sender_dropped = true;
-            drop(guard);
-            self.inner.1.notify_one();
-        }
-    }
-}
-
-/// One-shot reply receiver paired with [`OpenUrlReplySender`].
-pub struct OpenUrlReplyReceiver {
-    inner: Arc<(Mutex<OpenUrlReplySlot>, Condvar)>,
-}
-
-impl OpenUrlReplyReceiver {
-    /// Returns the delivered result without blocking if already available.
-    pub fn try_recv(&self) -> Option<Result<()>> {
-        let mut guard = self.inner.0.lock().unwrap();
-        if let Some(res) = guard.result.take() {
-            return Some(res);
-        }
-        if guard.sender_dropped {
-            return Some(Err(anyhow!(
-                "wprsd closed the open-URL request before wprsc replied."
-            )));
-        }
-        None
-    }
-
-    /// Waits up to `timeout` for `wprsd` and `wprsc` to complete the request.
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
-        let mut guard = self.inner.0.lock().unwrap();
-        loop {
-            if let Some(res) = guard.result.take() {
-                return res;
-            }
-            if guard.sender_dropped {
-                bail!("wprsd closed the open-URL request before wprsc replied.");
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                bail!("Timed out waiting for wprsc to open URL.");
-            };
-            let (next_guard, wait_res) = self.inner.1.wait_timeout(guard, remaining).unwrap();
-            guard = next_guard;
-            if wait_res.timed_out() {
-                if let Some(res) = guard.result.take() {
-                    return res;
-                }
-                if guard.sender_dropped {
-                    bail!("wprsd closed the open-URL request before wprsc replied.");
-                }
-                bail!("Timed out waiting for wprsc to open URL.");
-            }
-        }
-    }
-}
-
-impl Drop for OpenUrlReplyReceiver {
-    fn drop(&mut self) {
-        self.inner.0.lock().unwrap().receiver_dropped = true;
-    }
-}
-
-/// Creates a paired one-shot channel for awaiting `wprsd` open-URL results.
-pub fn open_url_reply_channel() -> (OpenUrlReplySender, OpenUrlReplyReceiver) {
-    let inner = Arc::new((
-        Mutex::new(OpenUrlReplySlot {
-            result: None,
-            receiver_dropped: false,
-            sender_dropped: false,
-        }),
-        Condvar::new(),
-    ));
-    (
-        OpenUrlReplySender {
-            inner: Arc::clone(&inner),
-        },
-        OpenUrlReplyReceiver { inner },
-    )
-}
-
 /// Control commands dispatched from `wprsd`'s control socket threads into the
 /// `calloop` event loop.
 pub enum ServerControlCommand {
     OpenUrl {
         url: String,
-        reply_tx: OpenUrlReplySender,
+        reply_tx: ControlReplySender<()>,
+    },
+    Info {
+        reply_tx: ControlReplySender<WprsdInfo>,
+    },
+    SetCompressionMode {
+        mode: CompressionMode,
+        reply_tx: ControlReplySender<CompressionMode>,
     },
 }
 
@@ -934,18 +849,34 @@ pub fn handle_wprsd_control_line(
         serde_json::from_str(input).context(loc!(), "Invalid wprsd control request.")?;
     match req {
         WprsdControlRequest::OpenUrl { url } => {
-            let (reply_tx, reply_rx) = open_url_reply_channel();
+            let (reply_tx, reply_rx) = control_reply_channel();
             cmd_tx
                 .send(ServerControlCommand::OpenUrl { url, reply_tx })
                 .map_err(|_| anyhow!("wprsd is shutting down."))?;
             reply_rx.recv_timeout(timeout)?;
             Ok(String::new())
         },
+        WprsdControlRequest::Info => {
+            let (reply_tx, reply_rx) = control_reply_channel();
+            cmd_tx
+                .send(ServerControlCommand::Info { reply_tx })
+                .map_err(|_| anyhow!("wprsd is shutting down."))?;
+            let info = reply_rx.recv_timeout(timeout)?;
+            serde_json::to_string(&info).context(loc!(), "Failed to serialize wprsd info.")
+        },
+        WprsdControlRequest::SetCompressionMode { mode } => {
+            let (reply_tx, reply_rx) = control_reply_channel();
+            cmd_tx
+                .send(ServerControlCommand::SetCompressionMode { mode, reply_tx })
+                .map_err(|_| anyhow!("wprsd is shutting down."))?;
+            let active = reply_rx.recv_timeout(timeout)?;
+            serde_json::to_string(&active).context(loc!(), "Failed to serialize compression mode.")
+        },
     }
 }
 
 pub(crate) struct PendingOpenUrl {
-    pub(crate) reply_tx: OpenUrlReplySender,
+    pub(crate) reply_tx: ControlReplySender<()>,
     pub(crate) sent_at: Instant,
     pub(crate) loopback_port: Option<u16>,
 }
@@ -1568,6 +1499,29 @@ fn mint_tile_cache_session_id(prev: [u8; 16]) -> [u8; 16] {
     state_dir::mint_random_id_128(prev)
 }
 
+#[derive(Debug, Copy, Clone, Default)]
+struct ServerTileCacheOccupancy {
+    entries: usize,
+    l2_bytes: usize,
+    small_entries: usize,
+    main_entries: usize,
+    ghost_entries: usize,
+    evictions: u64,
+}
+
+impl ServerTileCacheOccupancy {
+    fn from_cache(cache: &ServerTileCache) -> Self {
+        Self {
+            entries: cache.occupied_slots(),
+            l2_bytes: cache.used_bytes(),
+            small_entries: cache.small_slots(),
+            main_entries: cache.main_slots(),
+            ghost_entries: cache.ghost_len(),
+            evictions: cache.evictions(),
+        }
+    }
+}
+
 /// Observable RAM tile-cache session and hit/put counters on `wprsd`.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub struct ServerTileCacheStats {
@@ -1621,6 +1575,8 @@ pub struct WprsServerState {
     worker_count: usize,
     pub(crate) idle_refresh_timer_deadline: Option<Instant>,
     pub(crate) idle_refresh_timer_gen: u64,
+    wayland_display: Option<String>,
+    xwayland_backend: XwaylandBackend,
     pub xwayland_display: Option<u32>,
     instance_id: [u8; 16],
     remote_host_id: [u8; 16],
@@ -1709,7 +1665,9 @@ pub struct WprsServerState {
     tile_cache_last_frame_puts: u32,
     tile_cache_last_frame_wire_bytes: u64,
     tile_cache_total_hits: u64,
+    tile_cache_total_misses: u64,
     tile_cache_total_puts: u64,
+    tile_cache_snapshot: ServerTileCacheOccupancy,
     /// Active off-main-thread Phase-B encode job, if any.
     pub(crate) encode_in_flight: Option<InFlightEncode>,
     pub(crate) next_encode_generation: u64,
@@ -1897,6 +1855,12 @@ impl WprsServerState {
             worker_count: workers.get(),
             idle_refresh_timer_deadline: None,
             idle_refresh_timer_gen: 0,
+            wayland_display: None,
+            xwayland_backend: if xwayland_display.is_some() {
+                XwaylandBackend::XwaylandXdgShell
+            } else {
+                XwaylandBackend::Disabled
+            },
             xwayland_display,
             instance_id: state_dir::mint_random_id_128([0u8; 16]),
             remote_host_id,
@@ -1962,7 +1926,9 @@ impl WprsServerState {
             tile_cache_last_frame_puts: 0,
             tile_cache_last_frame_wire_bytes: 0,
             tile_cache_total_hits: 0,
+            tile_cache_total_misses: 0,
             tile_cache_total_puts: 0,
+            tile_cache_snapshot: ServerTileCacheOccupancy::default(),
             encode_in_flight: None,
             next_encode_generation: 0,
             #[cfg(test)]
@@ -2016,6 +1982,17 @@ impl WprsServerState {
     /// when a `wprsc` client attaches or detaches.
     pub fn set_systemd_notifier(&mut self, notifier: SystemdNotifier) {
         self.systemd_notifier = notifier.is_enabled().then_some(notifier);
+    }
+
+    /// Records the listening Wayland display name (for example `"wprs-0"`)
+    /// reported in [`WprsdInfo`].
+    pub fn set_wayland_display(&mut self, display: String) {
+        self.wayland_display = Some(display);
+    }
+
+    /// Records the configured XWayland backend reported in [`WprsdInfo`].
+    pub fn set_xwayland_backend(&mut self, backend: XwaylandBackend) {
+        self.xwayland_backend = backend;
     }
 
     /// Clears the advertised XWayland display number after the XWayland
@@ -2199,7 +2176,11 @@ impl WprsServerState {
     /// Validates an incoming control-socket `OpenUrl` request, enforces the
     /// active-connection and in-flight caps, authorizes any detected loopback
     /// port (`>= 1024`), and forwards `Request::OpenUrl` to `wprsc`.
-    pub fn handle_open_url_control_request(&mut self, url: String, reply_tx: OpenUrlReplySender) {
+    pub fn handle_open_url_control_request(
+        &mut self,
+        url: String,
+        reply_tx: ControlReplySender<()>,
+    ) {
         let validated = match url_open::validate_open_url(&url) {
             Ok(validated) => validated,
             Err(err) => {
@@ -2264,11 +2245,215 @@ impl WprsServerState {
         );
     }
 
+    fn dmabuf_backend_summary(&self) -> (String, bool) {
+        if self.dmabuf_mode == DmabufMode::Off {
+            return ("disabled".to_string(), false);
+        }
+        #[cfg(feature = "dmabuf")]
+        if let Some(backend) = &self.dmabuf_backend {
+            return (
+                format!("hardware:{}", backend.render_node_path.display()),
+                backend.drm_syncobj_state.is_some(),
+            );
+        }
+        if self.local_passthrough_dmabuf_global.is_some() {
+            return (
+                "local-passthrough-only".to_string(),
+                self.local_passthrough_syncobj_state.is_some(),
+            );
+        }
+        ("inactive".to_string(), false)
+    }
+
+    /// Applies a new base compression mode (from `Event::SetCompressionMode` or
+    /// `WprsdControlRequest::SetCompressionMode`) and updates any active
+    /// session immediately.
+    pub(crate) fn apply_compression_mode(&mut self, mode: CompressionMode) {
+        if self.compression_mode == mode {
+            return;
+        }
+        self.compression_mode = mode;
+        if let Some(session) = self.session.as_mut() {
+            session.link_estimator.set_base_mode(mode);
+            session.clear_all_degraded_quads();
+            if matches!(mode, CompressionMode::Lossless) {
+                session.reset_all_video_state();
+            }
+        }
+        if let Some(in_flight) = &mut self.encode_in_flight {
+            in_flight.clear_degraded_on_return = true;
+            if matches!(mode, CompressionMode::Lossless) {
+                in_flight.mark_discard_video_encoder();
+            }
+        }
+        self.idle_refresh_timer_deadline = None;
+    }
+
+    /// Collects a read-only live telemetry snapshot of `wprsd`.
+    pub fn collect_info(&self) -> WprsdInfo {
+        let (dmabuf_backend, dmabuf_explicit_sync) = self.dmabuf_backend_summary();
+        let occupancy = self.tile_cache.as_ref().map_or(
+            self.tile_cache_snapshot,
+            ServerTileCacheOccupancy::from_cache,
+        );
+        let tile_cache = ServerTileCacheSummary {
+            enabled: self.tile_cache_config.is_enabled(),
+            entries: occupancy.entries,
+            max_entries: self.tile_cache_config.max_slots as usize,
+            l2_bytes: occupancy.l2_bytes,
+            l2_budget_bytes: self.tile_cache_config.l2_budget_bytes as usize,
+            small_entries: occupancy.small_entries,
+            main_entries: occupancy.main_entries,
+            ghost_entries: occupancy.ghost_entries,
+            hits: self.tile_cache_total_hits,
+            misses: self.tile_cache_total_misses,
+            puts: self.tile_cache_total_puts,
+            evictions: occupancy.evictions,
+            resumed: self.tile_cache_last_connect_resumed,
+            committed_seq: self.tile_cache_committed_seq,
+        };
+
+        let mut shadow_buffers = ShadowBufferSummary::default();
+        let (
+            effective_compression_mode,
+            adaptive_tier,
+            peer_supports_av1,
+            session_locked,
+            file_dnd_enabled,
+            in_flight_frames,
+            max_in_flight_frames,
+            deferred_surfaces,
+            deferred_surface_ids,
+            link_estimator,
+            frame_counters,
+        ) = match self.session.as_ref() {
+            Some(session) => {
+                for surface in session.surfaces.values() {
+                    let Some(synced) = surface.synced_buffer.as_ref() else {
+                        continue;
+                    };
+                    if synced.shadow.is_compressed() {
+                        shadow_buffers.dormant_surfaces += 1;
+                        shadow_buffers.dormant_compressed_bytes = shadow_buffers
+                            .dormant_compressed_bytes
+                            .saturating_add(synced.shadow.compressed_bytes().unwrap_or(0));
+                        shadow_buffers.dormant_uncompressed_bytes = shadow_buffers
+                            .dormant_uncompressed_bytes
+                            .saturating_add(synced.shadow.len());
+                    } else {
+                        shadow_buffers.raw_surfaces += 1;
+                        shadow_buffers.raw_bytes =
+                            shadow_buffers.raw_bytes.saturating_add(synced.shadow.len());
+                    }
+                }
+                #[cfg(feature = "av1")]
+                let video_active_surfaces = session
+                    .surfaces
+                    .values()
+                    .filter(|surface| surface.video_tracker.is_active())
+                    .count();
+                #[cfg(not(feature = "av1"))]
+                let video_active_surfaces = 0usize;
+
+                let status = session
+                    .link_estimator
+                    .status(session.idle_refresh_frames, session.idle_refresh_tiles);
+                let adaptive_tier = session
+                    .link_estimator
+                    .is_active()
+                    .then_some(status.tier_idx);
+                let link_estimator = LinkEstimatorSummary {
+                    samples: status.samples,
+                    min_rtt_ms: status.min_rtt.map(|d| d.as_secs_f64() * 1000.0),
+                    ewma_rtt_ms: status.ewma_rtt.map(|d| d.as_secs_f64() * 1000.0),
+                    queue_delay_ms: status.last_queue_delay.as_secs_f64() * 1000.0,
+                    ewma_bps: status.estimated_bps,
+                    target_framerate_hz: status.target_framerate_hz,
+                    video_active_surfaces,
+                };
+                let frame_counters = FrameCountersSummary {
+                    idle_refresh_frames: session.idle_refresh_frames,
+                    idle_refresh_tiles: session.idle_refresh_tiles,
+                    video_frames_encoded: session.video_frames_encoded,
+                    video_idle_lossless_refreshes: session.video_idle_lossless_refreshes,
+                };
+                (
+                    status.active_mode,
+                    adaptive_tier,
+                    session.peer_supports_av1,
+                    session.session_locked,
+                    session.file_dnd_enabled,
+                    session.frame_backpressure.in_flight_count(),
+                    session.frame_backpressure.max_in_flight(),
+                    session.frame_backpressure.deferred_len(),
+                    session.frame_backpressure.deferred_surface_ids(),
+                    link_estimator,
+                    frame_counters,
+                )
+            },
+            None => (
+                self.compression_mode,
+                None,
+                false,
+                false,
+                false,
+                0,
+                constants::MAX_IN_FLIGHT_FRAMES,
+                0,
+                Vec::new(),
+                LinkEstimatorSummary {
+                    target_framerate_hz: self.resolve_base_framerate_hz(),
+                    ..LinkEstimatorSummary::default()
+                },
+                FrameCountersSummary::default(),
+            ),
+        };
+
+        WprsdInfo {
+            build: BuildInfo::current(),
+            pid: process::id(),
+            wayland_display: self.wayland_display.clone(),
+            xwayland_backend: self.xwayland_backend.to_string(),
+            xwayland_display: self.xwayland_display,
+            dmabuf_mode: self.dmabuf_mode.to_string(),
+            dmabuf_backend,
+            dmabuf_explicit_sync,
+            connected: self.is_connected(),
+            compression_mode: self.compression_mode,
+            effective_compression_mode,
+            adaptive_hybrid_enabled: self.adaptive_hybrid.enabled,
+            adaptive_tier,
+            video_mode_enabled: self.video_mode.enabled,
+            peer_supports_av1,
+            session_locked,
+            file_dnd_enabled,
+            in_flight_frames,
+            max_in_flight_frames,
+            deferred_surfaces,
+            deferred_surface_ids,
+            surface_count: self.object_map.len(),
+            shadow_buffers,
+            tile_cache,
+            link_estimator,
+            frame_counters,
+            local_shm: self.local_shm_stats(),
+            local_dmabuf: self.local_dmabuf_stats(),
+        }
+    }
+
     /// Dispatches a control command received from `wprsd`'s control socket.
     pub fn handle_control_command(&mut self, cmd: ServerControlCommand) {
         match cmd {
             ServerControlCommand::OpenUrl { url, reply_tx } => {
                 self.handle_open_url_control_request(url, reply_tx);
+            },
+            ServerControlCommand::Info { reply_tx } => {
+                reply_tx.send(Ok(self.collect_info()));
+            },
+            ServerControlCommand::SetCompressionMode { mode, reply_tx } => {
+                info!("control socket set compression mode: {mode:?}");
+                self.apply_compression_mode(mode);
+                reply_tx.send(Ok(self.compression_mode));
             },
         }
     }
@@ -2642,6 +2827,7 @@ impl WprsServerState {
 
     pub(crate) fn reset_tile_cache_for_peer(&mut self) {
         self.tile_cache_committed_seq = 0;
+        self.tile_cache_snapshot = ServerTileCacheOccupancy::default();
         if let Some(tile_cache) = self.tile_cache.as_mut() {
             tile_cache.reset_for_peer();
         } else if let Some(in_flight) = &mut self.encode_in_flight {
@@ -2656,6 +2842,7 @@ impl WprsServerState {
         let clamped = config.clamped();
         self.tile_cache_config = clamped;
         self.tile_cache_committed_seq = 0;
+        self.tile_cache_snapshot = ServerTileCacheOccupancy::default();
         if let Some(tile_cache) = self.tile_cache.as_mut() {
             tile_cache.reconfigure(clamped);
         } else if let Some(in_flight) = &mut self.encode_in_flight {
@@ -2685,6 +2872,7 @@ impl WprsServerState {
             EncodeJobOutcome::Tiles {
                 disconnected,
                 cache_hits,
+                cache_misses,
                 cache_puts,
                 ..
             } => {
@@ -2694,6 +2882,9 @@ impl WprsServerState {
                 self.tile_cache_total_hits = self
                     .tile_cache_total_hits
                     .saturating_add(u64::from(*cache_hits));
+                self.tile_cache_total_misses = self
+                    .tile_cache_total_misses
+                    .saturating_add(u64::from(*cache_misses));
                 self.tile_cache_total_puts = self
                     .tile_cache_total_puts
                     .saturating_add(u64::from(*cache_puts));
@@ -2717,6 +2908,7 @@ impl WprsServerState {
             }
             self.tile_cache_committed_seq = 0;
         }
+        self.tile_cache_snapshot = ServerTileCacheOccupancy::from_cache(&tile_cache);
         self.tile_cache = Some(tile_cache);
 
         let now = Instant::now();

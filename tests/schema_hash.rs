@@ -919,6 +919,10 @@ pub struct ObjectCompressor {
             schema_hash::compute_schema_from_sources(&rkyv_version, &refs).unwrap()
         };
         assert_eq!(baseline.hash, env!("SERIALIZATION_TREE_HASH"));
+        assert_eq!(
+            wprs::serialization::serialization_version(),
+            env!("SERIALIZATION_TREE_HASH")
+        );
 
         let mod_src = &mut owned_sources
             .iter_mut()

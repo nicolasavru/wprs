@@ -42,6 +42,7 @@ pub use crate::client::host_color::HostColor;
 pub use crate::client::host_color::MAX_BORDER_WIDTH;
 pub use crate::client::host_color::MIN_BORDER_WIDTH;
 pub use crate::client::host_color::Rgba8;
+use crate::control_server::BuildInfo;
 use crate::prelude::*;
 use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_MIB;
 use crate::serialization::framing::DEFAULT_TILE_CACHE_L2_MIB;
@@ -144,6 +145,7 @@ pub trait OptionalConfig<Conf: Config>:
     Debug + Default + Applicable<Base = Conf> + for<'a> Deserialize<'a>
 {
     fn parse_args() -> Self;
+    fn build_info(&self) -> Option<bool>;
     fn print_default_config_and_exit(&self) -> Option<bool>;
     fn config_file(&self) -> Option<PathBuf>;
 
@@ -187,6 +189,14 @@ pub fn resolve_config<Conf: Config, OptConf: OptionalConfig<Conf>>(args: OptConf
 
 pub fn init_config<Conf: Config, OptConf: OptionalConfig<Conf>>() -> Result<Conf> {
     let args = OptConf::parse_args();
+    // Handle `--build-info` before emitting debug stderr output or touching
+    // config files, sockets, Wayland, or logging.
+    if let Some(true) = args.build_info() {
+        let encoded = serde_json::to_string(&BuildInfo::current())
+            .context(loc!(), "Failed to serialize build info as JSON.")?;
+        println!("{encoded}");
+        process::exit(0);
+    }
     eprintln!("Config from args: {args:#?}");
 
     // Do this before parsing the config file so a broken config file doesn't
@@ -225,6 +235,8 @@ macro_rules! define_bin_config {
             // Skip serializing fields which aren't ever useful to put into a
             // config file.
             #[serde(skip_serializing)]
+            build_info: bool,
+            #[serde(skip_serializing)]
             print_default_config_and_exit: bool,
             #[serde(skip_serializing)]
             config_file: ::std::path::PathBuf,
@@ -240,6 +252,8 @@ macro_rules! define_bin_config {
 
         #[derive(Clone, Debug, Default, Eq, PartialEq, ::serde_derive::Deserialize, ::serde_derive::Serialize)]
         $opt_vis struct $opt_name {
+            #[serde(skip_serializing)]
+            build_info: ::std::option::Option<bool>,
             #[serde(skip_serializing)]
             print_default_config_and_exit: ::std::option::Option<bool>,
             #[serde(skip_serializing)]
@@ -258,6 +272,7 @@ macro_rules! define_bin_config {
             fn default() -> Self {
                 let logging = $crate::args::LoggingConfig::default();
                 Self {
+                    build_info: false,
                     print_default_config_and_exit: false,
                     config_file: $crate::args::default_config_file($bin_name),
                     log_file: logging.log_file,
@@ -290,6 +305,9 @@ macro_rules! define_bin_config {
             type Base = $config_name;
 
             fn apply_to(self, base: &mut Self::Base) {
+                if let ::std::option::Option::Some(val) = self.build_info {
+                    base.build_info = val;
+                }
                 if let ::std::option::Option::Some(val) = self.print_default_config_and_exit {
                     base.print_default_config_and_exit = val;
                 }
@@ -316,6 +334,9 @@ macro_rules! define_bin_config {
             }
 
             fn apply_to_opt(self, other: &mut Self) {
+                if self.build_info.is_some() {
+                    other.build_info = self.build_info;
+                }
                 if self.print_default_config_and_exit.is_some() {
                     other.print_default_config_and_exit = self.print_default_config_and_exit;
                 }
@@ -342,7 +363,8 @@ macro_rules! define_bin_config {
             }
 
             fn can_convert(&self) -> bool {
-                self.print_default_config_and_exit.is_some()
+                self.build_info.is_some()
+                    && self.print_default_config_and_exit.is_some()
                     && self.config_file.is_some()
                     && self.log_file.is_some()
                     && self.stderr_log_level.is_some()
@@ -354,6 +376,7 @@ macro_rules! define_bin_config {
 
         impl $opt_name {
             pub(crate) fn args_parser() -> impl ::bpaf::Parser<Self> {
+                let build_info = $crate::args::build_info();
                 let print_default_config_and_exit = $crate::args::print_default_config_and_exit();
                 let config_file = $crate::args::config_file();
                 let log_file = $crate::args::log_file();
@@ -364,6 +387,7 @@ macro_rules! define_bin_config {
                     let $field_name = $field_parser;
                 )*
                 ::bpaf::construct!(Self {
+                    build_info,
                     print_default_config_and_exit,
                     config_file,
                     log_file,
@@ -382,6 +406,10 @@ macro_rules! define_bin_config {
                 ::bpaf::Parser::to_options(Self::args_parser()).run()
             }
 
+            fn build_info(&self) -> ::std::option::Option<bool> {
+                self.build_info
+            }
+
             fn print_default_config_and_exit(&self) -> ::std::option::Option<bool> {
                 self.print_default_config_and_exit
             }
@@ -391,6 +419,13 @@ macro_rules! define_bin_config {
             }
         }
     };
+}
+
+pub fn build_info() -> impl Parser<Option<bool>> {
+    bpaf::long("build-info")
+        .help("Print build version, wire schema hash, detected SIMD tier, and compiled Cargo features as JSON to stdout and exit.")
+        .switch()
+        .map(|enabled| enabled.then_some(true))
 }
 
 pub fn print_default_config_and_exit() -> impl Parser<Option<bool>> {

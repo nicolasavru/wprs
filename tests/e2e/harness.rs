@@ -45,6 +45,8 @@ use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use wprs::args::DmabufConfig;
+use wprs::client;
+use wprs::client::ClientControlCommand;
 use wprs::client::ClientOptions;
 use wprs::client::ReconnectConfig;
 use wprs::client::WprsClientState;
@@ -286,6 +288,7 @@ pub struct WprscNode {
     pub state: WprsClientState,
     event_loop: EventLoop<'static, WprsClientState>,
     conn: Connection,
+    control_tx: calloop_channel::Sender<ClientControlCommand>,
 }
 
 impl WprscNode {
@@ -365,11 +368,25 @@ impl WprscNode {
             .insert(event_loop.handle())
             .expect("Failed to insert wprsc WaylandSource into EventLoop.");
 
+        let (control_tx, control_rx) = calloop_channel::channel::<ClientControlCommand>();
+        event_loop
+            .handle()
+            .insert_source(
+                control_rx,
+                |event, _metadata, state: &mut WprsClientState| {
+                    if let ChannelEvent::Msg(cmd) = event {
+                        state.handle_control_command(cmd);
+                    }
+                },
+            )
+            .expect("Failed to register wprsc control channel on EventLoop.");
+
         Ok((
             Self {
                 state,
                 event_loop,
                 conn,
+                control_tx,
             },
             host_client,
         ))
@@ -453,11 +470,25 @@ impl WprscNode {
             .insert(event_loop.handle())
             .expect("Failed to insert wprsc WaylandSource into EventLoop.");
 
+        let (control_tx, control_rx) = calloop_channel::channel::<ClientControlCommand>();
+        event_loop
+            .handle()
+            .insert_source(
+                control_rx,
+                |event, _metadata, state: &mut WprsClientState| {
+                    if let ChannelEvent::Msg(cmd) = event {
+                        state.handle_control_command(cmd);
+                    }
+                },
+            )
+            .expect("Failed to register wprsc control channel on EventLoop.");
+
         Ok((
             Self {
                 state,
                 event_loop,
                 conn,
+                control_tx,
             },
             host_client,
         ))
@@ -500,6 +531,23 @@ impl WprscNode {
         Self::connect_with_local_shm(socket_path, host, options, false)
     }
 
+    /// Starts `wprsc`'s control socket listener wired to this node's
+    /// `calloop` event loop, returning its inode-safe socket guard.
+    pub fn start_control_socket(&self, sock_path: &Path) -> OwnedSocketPath {
+        let capabilities = self.state.capabilities.clone();
+        let control_tx = self.control_tx.clone();
+        let _guard = UMASK_LOCK.lock().unwrap();
+        control_server::start(sock_path, move |input| {
+            client::handle_wprsc_control_line(
+                input,
+                &capabilities,
+                &control_tx,
+                client::CLIENT_CONTROL_REQUEST_TIMEOUT,
+            )
+        })
+        .expect("Failed to start wprsc control socket.")
+    }
+
     pub fn pump(&mut self) {
         self.conn.flush().expect("wprsc Wayland flush failed.");
         self.event_loop
@@ -515,6 +563,7 @@ impl WprscNode {
             state,
             event_loop,
             conn,
+            control_tx: _,
         } = self;
         drop(state);
         drop(event_loop);
@@ -1365,6 +1414,7 @@ impl E2eHarness {
             state,
             event_loop,
             conn,
+            control_tx: _,
         } = self
             .client
             .take()

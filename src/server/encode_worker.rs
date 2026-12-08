@@ -119,6 +119,7 @@ pub(crate) enum EncodeJobOutcome {
         content_type: ContentType,
         disconnected: bool,
         cache_hits: u32,
+        cache_misses: u32,
         cache_puts: u32,
     },
     #[cfg(feature = "av1")]
@@ -235,6 +236,7 @@ fn run_encode_job(
                     content_type,
                     disconnected: stats.disconnected,
                     cache_hits: stats.cache_hits,
+                    cache_misses: stats.cache_misses,
                     cache_puts: stats.cache_puts,
                 },
             }
