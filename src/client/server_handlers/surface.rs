@@ -29,11 +29,14 @@ use crate::client::Role;
 use crate::client::StagedPlayoutFrame;
 use crate::client::SurfaceFlushContext;
 use crate::client::WprsClientState;
+use crate::client::draw_surface_with_border;
 use crate::client::playout_pacer::MAX_STAGED_PLAYOUT_FRAMES;
 use crate::client::playout_pacer::PlayoutDecision;
 use crate::client::proto_conv::IntoSctk;
 use crate::client::subsurface;
 use crate::client::subsurface::RemoteSubSurface;
+use crate::client::sync_toplevel_border_before_commit;
+use crate::client::window_border;
 use crate::client::xdg_session::HostXdgToplevelSession;
 use crate::client::xdg_shell;
 use crate::client::xdg_shell::ResizeCommitOutcome;
@@ -44,6 +47,7 @@ use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::Event;
 use crate::serialization::SendType;
+use crate::serialization::geometry::Size;
 use crate::serialization::wayland;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
@@ -393,6 +397,10 @@ impl WprsClientState {
                 buffer,
                 buffer_data,
                 commit_seq: commit.commit_seq,
+                size: Size {
+                    w: commit.width,
+                    h: commit.height,
+                },
                 acquire_sync,
                 release_sync,
                 had_release_sync: commit.release_sync.is_some(),
@@ -618,7 +626,8 @@ impl WprsClientState {
         let mut window_geometry_changed = false;
         match &surface_state.role {
             Some(wayland::Role::Cursor(_)) => {},
-            Some(wayland::Role::SubSurface(_)) => {
+            Some(wayland::Role::SubSurface(subsurface_state)) => {
+                let parent_id = subsurface_state.parent;
                 pause_transitions.extend(
                     RemoteSubSurface::apply(
                         client.id,
@@ -633,6 +642,7 @@ impl WprsClientState {
                     )
                     .location(loc!())?,
                 );
+                window_border::ensure_parent_border_above_children(parent_id, surfaces);
             },
             Some(wayland::Role::XdgToplevel(_)) => {
                 let (geom_changed, session_key) = RemoteXdgToplevel::apply(
@@ -715,28 +725,55 @@ impl WprsClientState {
             ));
         }
 
+        let border_ctx = self.globals.border_sync_context(
+            self.resolved_border_color,
+            self.border_width.get(),
+            &self.qh,
+        );
+
         // Decouple `wl_surface.commit` from `frame_callback_completed` so new
         // remote frames are published immediately (mailbox semantics) while
         // `draw_buffer_impl` keeps at most one `wl_surface.frame` callback
         // in flight for pause detection.
         let any_child_attached =
             subsurface::commit_sync_children(surface_id, surfaces, flush_ctx).location(loc!())?;
-        let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
-        let video_timing = remote_surface.pending_video_timing.take();
+        enum CommitAction {
+            SkipSyncSubsurface,
+            CommitUnconfiguredToplevel,
+            CommitUnconfiguredPopup,
+            Draw,
+        }
+        let action = match &surfaces.get(&surface_id).location(loc!())?.role {
+            Some(Role::SubSurface(subsurface)) if subsurface.sync => {
+                CommitAction::SkipSyncSubsurface
+            },
+            Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => {
+                CommitAction::CommitUnconfiguredToplevel
+            },
+            Some(Role::XdgPopup(popup)) if !popup.configured => {
+                CommitAction::CommitUnconfiguredPopup
+            },
+            _ => CommitAction::Draw,
+        };
         let mut playout_timer_to_arm = None;
         let mut committed_host_tree = false;
-        match &remote_surface.role {
-            Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
-            Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => {
-                remote_surface
+        match action {
+            CommitAction::SkipSyncSubsurface => {},
+            CommitAction::CommitUnconfiguredToplevel => {
+                surfaces
+                    .get_mut(&surface_id)
+                    .location(loc!())?
                     .flush_pending_non_buffer_attributes(flush_ctx)
                     .location(loc!())?;
+                sync_toplevel_border_before_commit(surfaces, surface_id, &border_ctx);
+                let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
                 if let Some(Role::XdgToplevel(toplevel)) = &remote_surface.role {
                     toplevel.commit();
                 }
                 committed_host_tree = true;
             },
-            Some(Role::XdgPopup(popup)) if !popup.configured => {
+            CommitAction::CommitUnconfiguredPopup => {
+                let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
                 remote_surface
                     .flush_pending_non_buffer_attributes(flush_ctx)
                     .location(loc!())?;
@@ -745,52 +782,62 @@ impl WprsClientState {
                 }
                 committed_host_tree = true;
             },
-            _ => {
+            CommitAction::Draw => {
                 let commit_now = Instant::now();
-                let mut delayed = false;
-                if had_new_buffer
-                    && let Some(timing) = video_timing
-                    && timing.is_full_surface
-                    && let PlayoutDecision::DelayUntil { deadline, .. } =
-                        remote_surface.playout_pacer.schedule(
-                            remote_surface.effective_content_type(),
-                            timing.capture_ts_us,
-                            timing.is_keyframe,
-                            commit_now,
-                        )
-                    && let Some(buffer) = remote_surface.buffer.take()
-                {
-                    let monotonic_deadline = remote_surface
-                        .staged_playout
-                        .back()
-                        .map_or(deadline, |back| deadline.max(back.deadline));
-                    remote_surface.frame_damage = FrameDamage::Empty;
-                    remote_surface.staged_playout.push_back(StagedPlayoutFrame {
-                        buffer,
-                        deadline: monotonic_deadline,
-                    });
-                    while remote_surface.staged_playout.len() > MAX_STAGED_PLAYOUT_FRAMES {
-                        remote_surface
-                            .flush_oldest_staged_playout(flush_ctx)
-                            .location(loc!())?;
-                        committed_host_tree = true;
+                let delayed = {
+                    let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
+                    let video_timing = remote_surface.pending_video_timing.take();
+                    if had_new_buffer
+                        && let Some(timing) = video_timing
+                        && timing.is_full_surface
+                        && let PlayoutDecision::DelayUntil { deadline, .. } =
+                            remote_surface.playout_pacer.schedule(
+                                remote_surface.effective_content_type(),
+                                timing.capture_ts_us,
+                                timing.is_keyframe,
+                                commit_now,
+                            )
+                        && let Some(buffer) = remote_surface.buffer.take()
+                    {
+                        let monotonic_deadline = remote_surface
+                            .staged_playout
+                            .back()
+                            .map_or(deadline, |back| deadline.max(back.deadline));
+                        remote_surface.frame_damage = FrameDamage::Empty;
+                        remote_surface.staged_playout.push_back(StagedPlayoutFrame {
+                            buffer,
+                            deadline: monotonic_deadline,
+                        });
+                        while remote_surface.staged_playout.len() > MAX_STAGED_PLAYOUT_FRAMES {
+                            remote_surface
+                                .flush_oldest_staged_playout(flush_ctx)
+                                .location(loc!())?;
+                            committed_host_tree = true;
+                        }
+                        if let Some(front) = remote_surface.staged_playout.front() {
+                            let next_deadline = front.deadline;
+                            let timer_gen = remote_surface.playout_pacer.arm_next(next_deadline);
+                            playout_timer_to_arm = Some((timer_gen, next_deadline, commit_now));
+                        }
+                        true
+                    } else {
+                        if !remote_surface.staged_playout.is_empty() {
+                            remote_surface.staged_playout.clear();
+                            remote_surface.playout_pacer.clear_pending();
+                            remote_surface.frame_damage = FrameDamage::Full;
+                        }
+                        false
                     }
-                    if let Some(front) = remote_surface.staged_playout.front() {
-                        let next_deadline = front.deadline;
-                        let timer_gen = remote_surface.playout_pacer.arm_next(next_deadline);
-                        playout_timer_to_arm = Some((timer_gen, next_deadline, commit_now));
-                    }
-                    delayed = true;
-                }
+                };
                 if !delayed {
-                    if !remote_surface.staged_playout.is_empty() {
-                        remote_surface.staged_playout.clear();
-                        remote_surface.playout_pacer.clear_pending();
-                        remote_surface.frame_damage = FrameDamage::Full;
-                    }
-                    let _ = remote_surface
-                        .draw_buffer_send_frame_with_child_attached(flush_ctx, any_child_attached)
-                        .location(loc!())?;
+                    let _ = draw_surface_with_border(
+                        surfaces,
+                        surface_id,
+                        flush_ctx,
+                        any_child_attached,
+                        &border_ctx,
+                    )
+                    .location(loc!())?;
                     committed_host_tree = true;
                 }
             },

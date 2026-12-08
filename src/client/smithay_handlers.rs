@@ -170,6 +170,7 @@ use crate::client::Role;
 use crate::client::SinglePixelBufferData;
 use crate::client::SurfaceFlushContext;
 use crate::client::WprsClientState;
+use crate::client::draw_surface_with_border;
 use crate::client::pointer_coalescer::PointerCoalesceContext;
 use crate::client::proto_conv::FromSctk;
 use crate::client::proto_conv::OutputInfoExt;
@@ -178,6 +179,8 @@ use crate::client::proto_conv::PopupConfigureExt;
 use crate::client::proto_conv::ToplevelConfigureExt;
 use crate::client::server_handlers::is_resize_edge_cursor;
 use crate::client::subsurface;
+use crate::client::sync_and_commit_toplevel_border_if_changed;
+use crate::client::window_border::BorderSyncContext;
 use crate::constants::WAN_CONSTRAINED_MIN_RTT;
 use crate::local_dmabuf::DmabufV3SyncData;
 use crate::local_dmabuf::HostDmabufParamsData;
@@ -267,6 +270,7 @@ fn commit_children_and_draw(
     client: &mut RemoteClient,
     surface_id: WlSurfaceId,
     flush_ctx: SurfaceFlushContext<'_>,
+    border_ctx: &BorderSyncContext<'_>,
 ) {
     let any_child_attached =
         match subsurface::commit_sync_children(surface_id, &mut client.surfaces, flush_ctx) {
@@ -276,13 +280,15 @@ fn commit_children_and_draw(
                 false
             },
         };
-    client
-        .surface(&surface_id)
-        .and_then(|surface| {
-            surface.draw_buffer_send_frame_with_child_attached(flush_ctx, any_child_attached)
-        })
-        .map(|_| ())
-        .log_and_ignore(loc!());
+    draw_surface_with_border(
+        &mut client.surfaces,
+        surface_id,
+        flush_ctx,
+        any_child_attached,
+        border_ctx,
+    )
+    .map(|_| ())
+    .log_and_ignore(loc!());
 }
 
 impl CompositorHandler for WprsClientState {
@@ -420,32 +426,39 @@ impl CompositorHandler for WprsClientState {
             subsurface::SyncCommitOutcome::default()
         };
 
-        let Ok(surface) = client.surface(&surface_id) else {
-            return;
+        let (should_draw, pause_transition) = {
+            let Ok(surface) = client.surface(&surface_id) else {
+                return;
+            };
+            surface.frame_callback_completed = true;
+            let pause_transition = surface.pause_tracker.on_frame_done();
+            if is_detached {
+                return;
+            }
+            let is_sync = matches!(&surface.role, Some(Role::SubSurface(sub)) if sub.sync);
+            let should_draw = !is_sync
+                && (surface.has_dirty_buffer()
+                    || surface.has_pending_attrs()
+                    || sync_outcome.any_committed);
+            (should_draw, pause_transition)
         };
-
-        surface.frame_callback_completed = true;
-        let pause_transition = surface.pause_tracker.on_frame_done();
-        if is_detached {
-            return;
-        }
         let mut committed = false;
-        match &surface.role {
-            Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
-            _ if surface.has_dirty_buffer()
-                || surface.has_pending_attrs()
-                || sync_outcome.any_committed =>
-            {
-                surface
-                    .draw_buffer_send_frame_with_child_attached(
-                        flush_ctx,
-                        sync_outcome.any_attached,
-                    )
-                    .map(|_| ())
-                    .log_and_ignore(loc!());
-                committed = true;
-            },
-            _ => {},
+        if should_draw {
+            let border_ctx = self.globals.border_sync_context(
+                self.resolved_border_color,
+                self.border_width.get(),
+                qh,
+            );
+            draw_surface_with_border(
+                &mut client.surfaces,
+                surface_id,
+                flush_ctx,
+                sync_outcome.any_attached,
+                &border_ctx,
+            )
+            .map(|_| ())
+            .log_and_ignore(loc!());
+            committed = true;
         }
         if committed {
             self.flush_committed_pointer_constraints_for_tree(client_id, surface_id);
@@ -579,45 +592,63 @@ impl WindowHandler for WprsClientState {
         else {
             return;
         };
+        let border_ctx = self.globals.border_sync_context(
+            self.resolved_border_color,
+            self.border_width.get(),
+            qh,
+        );
         let is_detached = self.is_surface_detached(client_id, surface_id);
 
         let Some(client) = self.remote_display.clients.get_mut(&client_id) else {
             return;
         };
-        let Ok(surface) = client.surface(&surface_id) else {
-            return;
-        };
         let is_suspended = configure.state.contains(CsdWindowState::SUSPENDED);
         let is_resizing = configure.is_resizing();
+        let now = Instant::now();
         let mut wire_configure =
             ToplevelConfigure::from_sctk_configure(&surface_id, configure, serial);
-        let Some(toplevel) = surface.role.as_mut().and_then(Role::as_xdg_toplevel_mut) else {
-            return;
+        let (was_configured, configure_to_send, arm_timer, pause_transition) = {
+            let Ok(surface) = client.surface(&surface_id) else {
+                return;
+            };
+            let Some(toplevel) = surface.role.as_mut().and_then(Role::as_xdg_toplevel_mut) else {
+                return;
+            };
+            if let Some(mode) = toplevel.pending_host_decoration_mode() {
+                wire_configure.decoration_mode = mode;
+            }
+            toplevel.record_host_configure(wire_configure, is_suspended);
+            if is_detached {
+                sync_and_commit_toplevel_border_if_changed(client, surface_id, &border_ctx);
+                return;
+            }
+            wire_configure.session_restored =
+                std::mem::take(&mut toplevel.pending_session_restored);
+            let was_configured = std::mem::replace(&mut toplevel.configured, true);
+            let was_pending = toplevel.resize_pacer.pending_deadline().is_some();
+            let configure_to_send = toplevel.resize_pacer.on_configure(
+                wire_configure,
+                is_resizing,
+                !was_configured,
+                now,
+            );
+            let arm_timer = (!was_pending)
+                .then(|| toplevel.resize_pacer.pending_deadline())
+                .flatten();
+            let pause_transition = surface.pause_tracker.on_suspended(is_suspended);
+            (
+                was_configured,
+                configure_to_send,
+                arm_timer,
+                pause_transition,
+            )
         };
-        if let Some(mode) = toplevel.pending_host_decoration_mode() {
-            wire_configure.decoration_mode = mode;
-        }
-        let now = Instant::now();
-        toplevel.last_host_configure = Some(wire_configure);
-        toplevel.last_host_suspended = is_suspended;
-        if is_detached {
-            return;
-        }
-        wire_configure.session_restored = std::mem::take(&mut toplevel.pending_session_restored);
-        let was_configured = std::mem::replace(&mut toplevel.configured, true);
-        let was_pending = toplevel.resize_pacer.pending_deadline().is_some();
-        let configure_to_send =
-            toplevel
-                .resize_pacer
-                .on_configure(wire_configure, is_resizing, !was_configured, now);
-        let arm_timer = (!was_pending)
-            .then(|| toplevel.resize_pacer.pending_deadline())
-            .flatten();
-        let pause_transition = surface.pause_tracker.on_suspended(is_suspended);
         if !was_configured {
             let flush_ctx = SurfaceFlushContext::from_globals(&self.globals, qh);
-            commit_children_and_draw(client, surface_id, flush_ctx);
+            commit_children_and_draw(client, surface_id, flush_ctx, &border_ctx);
             self.flush_committed_pointer_constraints_for_tree(client_id, surface_id);
+        } else {
+            sync_and_commit_toplevel_border_if_changed(client, surface_id, &border_ctx);
         }
 
         // Send `Paused(true)` before `Configure(Suspended)` so `wprsd` is
@@ -668,9 +699,14 @@ impl popup::PopupHandler for WprsClientState {
         let Some(remote_popup) = surface.role.as_mut().and_then(Role::as_xdg_popup_mut) else {
             return;
         };
+        let border_ctx = self.globals.border_sync_context(
+            self.resolved_border_color,
+            self.border_width.get(),
+            qh,
+        );
         if !std::mem::replace(&mut remote_popup.configured, true) {
             let flush_ctx = SurfaceFlushContext::from_globals(&self.globals, qh);
-            commit_children_and_draw(client, surface_id, flush_ctx);
+            commit_children_and_draw(client, surface_id, flush_ctx, &border_ctx);
             self.flush_committed_pointer_constraints_for_tree(client_id, surface_id);
         }
 

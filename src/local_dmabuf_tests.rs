@@ -690,6 +690,7 @@ fn test_f1_surface_buffer_drop_and_disarm_release_sync() {
             buffer: wl_buffer::WlBuffer::inert(conn.backend().downgrade()),
             buffer_data: Arc::clone(&data),
             commit_seq,
+            size: Size { w: 16, h: 16 },
             acquire_sync: None,
             release_sync: None,
             had_release_sync,
