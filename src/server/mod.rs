@@ -23,6 +23,8 @@ use std::os::fd::OwnedFd;
 #[cfg(feature = "dmabuf")]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
@@ -82,6 +84,7 @@ use crate::args::FramerateSetting;
 use crate::args::VideoModeConfig;
 use crate::compositor_utils;
 use crate::constants;
+use crate::control_server::WprsdControlRequest;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;
 use crate::local_dmabuf::LocalFdChannel;
@@ -95,6 +98,7 @@ use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
 use crate::serialization::Event;
 use crate::serialization::HostProtocolCaps;
+use crate::serialization::OpenUrlRequest;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
@@ -125,6 +129,7 @@ use crate::sharding_compression::default_worker_count;
 use crate::state_dir;
 use crate::systemd::SystemdNotifier;
 use crate::time::BootTime;
+use crate::url_open;
 use crate::utils::InputTimestampRebaser;
 use crate::utils::SerialKind;
 use crate::utils::SerialMap;
@@ -1092,6 +1097,160 @@ pub(crate) struct PendingActivationCreateToken {
     pub(crate) app_id: Option<String>,
 }
 
+/// Maximum number of concurrent `OpenUrl` control requests awaiting a reply
+/// from `wprsc`.
+pub const MAX_PENDING_OPEN_URL_REQUESTS: usize = 16;
+
+/// Default timeout for `wprsd`'s control socket handler waiting on `wprsc` to
+/// reply to an `OpenUrl` request.
+pub const OPEN_URL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct OpenUrlReplySlot {
+    result: Option<Result<()>>,
+    receiver_dropped: bool,
+    sender_dropped: bool,
+}
+
+/// One-shot reply sender passed into [`WprsServerState::handle_open_url_control_request`].
+pub struct OpenUrlReplySender {
+    inner: Arc<(Mutex<OpenUrlReplySlot>, Condvar)>,
+}
+
+impl OpenUrlReplySender {
+    /// Returns `true` if the waiting receiver has already dropped or timed out.
+    pub fn is_closed(&self) -> bool {
+        self.inner.0.lock().unwrap().receiver_dropped
+    }
+
+    /// Delivers `result` to the waiting receiver and wakes it immediately.
+    pub fn send(self, result: Result<()>) {
+        let mut guard = self.inner.0.lock().unwrap();
+        guard.result = Some(result);
+        guard.sender_dropped = true;
+        drop(guard);
+        self.inner.1.notify_one();
+    }
+}
+
+impl Drop for OpenUrlReplySender {
+    fn drop(&mut self) {
+        let mut guard = self.inner.0.lock().unwrap();
+        if !guard.sender_dropped {
+            guard.sender_dropped = true;
+            drop(guard);
+            self.inner.1.notify_one();
+        }
+    }
+}
+
+/// One-shot reply receiver paired with [`OpenUrlReplySender`].
+pub struct OpenUrlReplyReceiver {
+    inner: Arc<(Mutex<OpenUrlReplySlot>, Condvar)>,
+}
+
+impl OpenUrlReplyReceiver {
+    /// Returns the delivered result without blocking if already available.
+    pub fn try_recv(&self) -> Option<Result<()>> {
+        let mut guard = self.inner.0.lock().unwrap();
+        if let Some(res) = guard.result.take() {
+            return Some(res);
+        }
+        if guard.sender_dropped {
+            return Some(Err(anyhow!(
+                "wprsd closed the open-URL request before wprsc replied."
+            )));
+        }
+        None
+    }
+
+    /// Waits up to `timeout` for `wprsd` and `wprsc` to complete the request.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.inner.0.lock().unwrap();
+        loop {
+            if let Some(res) = guard.result.take() {
+                return res;
+            }
+            if guard.sender_dropped {
+                bail!("wprsd closed the open-URL request before wprsc replied.");
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                bail!("Timed out waiting for wprsc to open URL.");
+            };
+            let (next_guard, wait_res) = self.inner.1.wait_timeout(guard, remaining).unwrap();
+            guard = next_guard;
+            if wait_res.timed_out() {
+                if let Some(res) = guard.result.take() {
+                    return res;
+                }
+                if guard.sender_dropped {
+                    bail!("wprsd closed the open-URL request before wprsc replied.");
+                }
+                bail!("Timed out waiting for wprsc to open URL.");
+            }
+        }
+    }
+}
+
+impl Drop for OpenUrlReplyReceiver {
+    fn drop(&mut self) {
+        self.inner.0.lock().unwrap().receiver_dropped = true;
+    }
+}
+
+/// Creates a paired one-shot channel for awaiting `wprsd` open-URL results.
+pub fn open_url_reply_channel() -> (OpenUrlReplySender, OpenUrlReplyReceiver) {
+    let inner = Arc::new((
+        Mutex::new(OpenUrlReplySlot {
+            result: None,
+            receiver_dropped: false,
+            sender_dropped: false,
+        }),
+        Condvar::new(),
+    ));
+    (
+        OpenUrlReplySender {
+            inner: Arc::clone(&inner),
+        },
+        OpenUrlReplyReceiver { inner },
+    )
+}
+
+/// Control commands dispatched from `wprsd`'s control socket threads into the
+/// `calloop` event loop.
+pub enum ServerControlCommand {
+    OpenUrl {
+        url: String,
+        reply_tx: OpenUrlReplySender,
+    },
+}
+
+/// Parses a single JSON line from `wprsd`'s control socket, forwards the typed
+/// command to `wprsd`'s `calloop` channel, and awaits the reply up to `timeout`.
+pub fn handle_wprsd_control_line(
+    input: &str,
+    cmd_tx: &calloop_channel::Sender<ServerControlCommand>,
+    timeout: Duration,
+) -> Result<String> {
+    let req: WprsdControlRequest =
+        serde_json::from_str(input).context(loc!(), "Invalid wprsd control request.")?;
+    match req {
+        WprsdControlRequest::OpenUrl { url } => {
+            let (reply_tx, reply_rx) = open_url_reply_channel();
+            cmd_tx
+                .send(ServerControlCommand::OpenUrl { url, reply_tx })
+                .map_err(|_| anyhow!("wprsd is shutting down."))?;
+            reply_rx.recv_timeout(timeout)?;
+            Ok(String::new())
+        },
+    }
+}
+
+pub(crate) struct PendingOpenUrl {
+    pub(crate) reply_tx: OpenUrlReplySender,
+    pub(crate) sent_at: Instant,
+}
+
 /// Per-connection state for the currently active `wprsc` client session.
 ///
 /// Created on connect and dropped atomically on disconnect so no
@@ -1155,6 +1314,7 @@ pub(crate) struct ClientSession {
     /// referenced an uncommitted surface, keyed by that surface's ID.
     pub(crate) pending_activation_create_tokens:
         HashMap<WlSurfaceId, Vec<PendingActivationCreateToken>>,
+    pub(crate) pending_open_urls: HashMap<u64, PendingOpenUrl>,
 }
 
 impl ClientSession {
@@ -1213,6 +1373,33 @@ impl ClientSession {
             dmabuf_surface_feedback_overrides: HashMap::new(),
             pending_activations: HashMap::new(),
             pending_activation_create_tokens: HashMap::new(),
+            pending_open_urls: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn prune_pending_open_urls(&mut self, now: Instant) {
+        let mut expired = Vec::new();
+        self.pending_open_urls.retain(|&id, pending| {
+            if pending.reply_tx.is_closed() {
+                return false;
+            }
+            if now.saturating_duration_since(pending.sent_at) >= OPEN_URL_REQUEST_TIMEOUT {
+                expired.push(id);
+            }
+            true
+        });
+        for id in expired {
+            if let Some(pending) = self.pending_open_urls.remove(&id) {
+                pending
+                    .reply_tx
+                    .send(Err(anyhow!("Timed out waiting for wprsc to open URL.")));
+            }
+        }
+    }
+
+    pub(crate) fn fail_all_pending_open_urls(&mut self, reason: &str) {
+        for (_, pending) in self.pending_open_urls.drain() {
+            pending.reply_tx.send(Err(anyhow!("{reason}")));
         }
     }
 
@@ -1697,6 +1884,12 @@ impl ClientSession {
     }
 }
 
+impl Drop for ClientSession {
+    fn drop(&mut self) {
+        self.fail_all_pending_open_urls("wprsc client disconnected before opening URL.");
+    }
+}
+
 /// Computes the fallback output scale (`>= 1.0`) for a surface when no host
 /// `wp_fractional_scale_v1` preference has been received in the active session.
 pub(crate) fn fallback_fractional_scale(
@@ -2016,6 +2209,7 @@ pub struct WprsServerState {
     /// tracked so `reconcile_destroyed_subsurfaces` can detect `wl_subsurface.destroy()`
     /// immediately after `dispatch_clients` without requiring a follow-up commit.
     pub(crate) active_subsurfaces: HashMap<WlSurfaceId, (WlSurface, WlSurface)>,
+    next_open_url_request_id: u64,
     pub outputs: HashMap<u32, (Output, GlobalId)>,
     pub(crate) retired_globals: VecDeque<(Instant, RetiredGlobal)>,
     retired_globals_timer_armed: bool,
@@ -2261,6 +2455,7 @@ impl WprsServerState {
             toplevel_surfaces: HashMap::new(),
             popup_surfaces: HashMap::new(),
             active_subsurfaces: HashMap::new(),
+            next_open_url_request_id: 1,
             outputs: HashMap::new(),
             retired_globals: VecDeque::new(),
             retired_globals_timer_armed: false,
@@ -2603,6 +2798,79 @@ impl WprsServerState {
         }
     }
 
+    /// Returns the number of `OpenUrl` control requests currently awaiting a
+    /// reply from `wprsc`.
+    pub fn pending_open_url_count(&self) -> usize {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.pending_open_urls.len())
+    }
+
+    fn allocate_open_url_request_id(&mut self) -> u64 {
+        let id = self.next_open_url_request_id;
+        self.next_open_url_request_id = self
+            .next_open_url_request_id
+            .checked_add(1)
+            .expect("open_url_request_id counter overflowed u64");
+        id
+    }
+
+    /// Validates an incoming control-socket `OpenUrl` request, enforces the
+    /// active-connection and in-flight caps, and forwards `Request::OpenUrl` to
+    /// `wprsc`.
+    pub fn handle_open_url_control_request(&mut self, url: String, reply_tx: OpenUrlReplySender) {
+        let validated = match url_open::validate_open_url(&url) {
+            Ok(validated) => validated,
+            Err(err) => {
+                reply_tx.send(Err(err));
+                return;
+            },
+        };
+        if !self.is_connected() {
+            reply_tx.send(Err(anyhow!("No wprsc client is currently connected.")));
+            return;
+        }
+        let now = Instant::now();
+        let pending_len = {
+            let session = self.session_mut();
+            session.prune_pending_open_urls(now);
+            session.pending_open_urls.len()
+        };
+        if pending_len >= MAX_PENDING_OPEN_URL_REQUESTS {
+            reply_tx.send(Err(anyhow!(
+                "Too many open-URL requests are already in flight (limit: {MAX_PENDING_OPEN_URL_REQUESTS})."
+            )));
+            return;
+        }
+        let request_id = self.allocate_open_url_request_id();
+        let sent = self
+            .serializer
+            .writer()
+            .send(SendType::Object(Request::OpenUrl(OpenUrlRequest {
+                request_id,
+                url: validated.into_string(),
+            })));
+        if !sent {
+            reply_tx.send(Err(anyhow!("No wprsc client is currently connected.")));
+            return;
+        }
+        self.session_mut().pending_open_urls.insert(
+            request_id,
+            PendingOpenUrl {
+                reply_tx,
+                sent_at: now,
+            },
+        );
+    }
+
+    /// Dispatches a control command received from `wprsd`'s control socket.
+    pub fn handle_control_command(&mut self, cmd: ServerControlCommand) {
+        match cmd {
+            ServerControlCommand::OpenUrl { url, reply_tx } => {
+                self.handle_open_url_control_request(url, reply_tx);
+            },
+        }
+    }
     /// Returns whether `surface_id` is currently 2x auto-downscaled in AV1 video mode.
     pub fn is_surface_video_downscaled(&self, surface_id: WlSurfaceId) -> bool {
         #[cfg(feature = "av1")]
@@ -3828,6 +4096,13 @@ impl WprsServerState {
                 held.ready_at,
             );
         }
+    }
+
+    /// Returns whether `wprsd` currently holds a live `ClientSession` (false
+    /// only after `end_session_inner` finishes tearing down a disconnected
+    /// client).
+    pub fn has_session(&self) -> bool {
+        self.session.is_some()
     }
 
     /// Returns the number of surfaces currently marked paused in the active
