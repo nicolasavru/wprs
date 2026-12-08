@@ -23,6 +23,7 @@ override_dh_dwz:
 # symbolized stack traces with `file:line:col` and inlined frames on panic;
 # compress DWARF sections with zlib (`SHF_COMPRESSED`) to reduce installed size.
 override_dh_strip:
+	objcopy --compress-debug-sections=zlib debian/wprs/usr/bin/wprs-open
 	objcopy --compress-debug-sections=zlib debian/wprs/usr/bin/wprsc
 	objcopy --compress-debug-sections=zlib debian/wprs/usr/bin/wprsd
 	objcopy --compress-debug-sections=zlib debian/wprs/usr/bin/xwayland-xdg-shell

@@ -847,6 +847,62 @@ fn test_request_and_event_priority_classification() {
         .priority(),
         OutboundPriority::Normal
     );
+    assert_eq!(
+        Request::OpenUrl(OpenUrlRequest {
+            request_id: 1,
+            url: "https://example.com/".to_string(),
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::OpenUrlResult(OpenUrlResult {
+            request_id: 1,
+            error: None,
+        })
+        .priority(),
+        OutboundPriority::Normal
+    );
+}
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag when out-of-line;
+// run under Tree Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_open_url_wire_roundtrip_and_non_coalescing() {
+    let req = Request::OpenUrl(OpenUrlRequest {
+        request_id: 7,
+        url: "https://example.com/path?x=1#frag".to_string(),
+    });
+    let req_bytes = rkyv::to_bytes::<RancorError>(&req).unwrap();
+    let decoded_req = rkyv::from_bytes::<Request, RancorError>(&req_bytes).unwrap();
+    assert_eq!(decoded_req, req);
+
+    for ev in [
+        Event::OpenUrlResult(OpenUrlResult {
+            request_id: 7,
+            error: None,
+        }),
+        Event::OpenUrlResult(OpenUrlResult {
+            request_id: 8,
+            error: Some("Opening remote URLs is disabled in wprsc.".to_string()),
+        }),
+    ] {
+        let ev_bytes = rkyv::to_bytes::<RancorError>(&ev).unwrap();
+        let decoded_ev = rkyv::from_bytes::<Event, RancorError>(&ev_bytes).unwrap();
+        assert_eq!(decoded_ev, ev);
+    }
+
+    let mut first = Event::OpenUrlResult(OpenUrlResult {
+        request_id: 1,
+        error: None,
+    });
+    let second = Event::OpenUrlResult(OpenUrlResult {
+        request_id: 2,
+        error: Some("failed".to_string()),
+    });
+    assert_eq!(first.try_coalesce(second.clone()), Err(second));
 }
 
 #[test]
@@ -3422,4 +3478,51 @@ fn test_deserialize_object_zstd_inline_string_bomb_and_8mib_toplevel_icon_shrink
         .read_framed_with(&mut ping_rdr, deserialize_object::<Request>)
         .unwrap();
     assert_eq!(decoded_ping, ping);
+}
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString` dereferences
+// `RelPtr` outside `&self`'s Stacked Borrows tag; run under Tree Borrows via
+// `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_validate_archived_rejects_oversized_and_nul_open_url_wire_messages() {
+    let oversized_req = Request::OpenUrl(OpenUrlRequest {
+        request_id: 1,
+        url: "a".repeat(crate::url_open::MAX_OPEN_URL_LEN + 1),
+    });
+    let oversized_req_bytes = rkyv::to_bytes::<RancorError>(&oversized_req).unwrap();
+    assert!(
+        deserialize_object::<Request>(&oversized_req_bytes).is_err(),
+        "oversized OpenUrlRequest.url must fail pre-deserialization validation"
+    );
+
+    let nul_req = Request::OpenUrl(OpenUrlRequest {
+        request_id: 2,
+        url: "https://example.com/\0bad".to_string(),
+    });
+    let nul_req_bytes = rkyv::to_bytes::<RancorError>(&nul_req).unwrap();
+    assert!(
+        deserialize_object::<Request>(&nul_req_bytes).is_err(),
+        "NUL byte in OpenUrlRequest.url must fail pre-deserialization validation"
+    );
+
+    let oversized_res = Event::OpenUrlResult(OpenUrlResult {
+        request_id: 1,
+        error: Some("e".repeat(crate::url_open::MAX_OPEN_URL_ERROR_LEN + 1)),
+    });
+    let oversized_res_bytes = rkyv::to_bytes::<RancorError>(&oversized_res).unwrap();
+    assert!(
+        deserialize_object::<Event>(&oversized_res_bytes).is_err(),
+        "oversized OpenUrlResult.error must fail pre-deserialization validation"
+    );
+
+    let nul_res = Event::OpenUrlResult(OpenUrlResult {
+        request_id: 2,
+        error: Some("err\0bad".to_string()),
+    });
+    let nul_res_bytes = rkyv::to_bytes::<RancorError>(&nul_res).unwrap();
+    assert!(
+        deserialize_object::<Event>(&nul_res_bytes).is_err(),
+        "NUL byte in OpenUrlResult.error must fail pre-deserialization validation"
+    );
 }

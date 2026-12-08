@@ -38,6 +38,7 @@ use smithay::reexports::calloop::PostAction;
 use smithay::reexports::calloop::Readiness;
 use smithay::reexports::calloop::Token;
 use smithay::reexports::calloop::TokenFactory;
+use smithay::reexports::calloop::channel as calloop_channel;
 use smithay::reexports::calloop::channel::Event;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::ping::make_ping;
@@ -59,9 +60,12 @@ use wprs::child_supervisor::ChildExitMonitor;
 use wprs::child_supervisor::SupervisedChild;
 #[cfg(not(feature = "tracy"))]
 use wprs::compositor_utils;
+use wprs::control_server;
 use wprs::prelude::*;
 use wprs::serialization::Serializer;
 use wprs::serialization::ServerOptions;
+use wprs::server;
+use wprs::server::ServerControlCommand;
 use wprs::server::WprsServerState;
 use wprs::server::smithay_handlers::ClientState;
 use wprs::state_dir;
@@ -116,6 +120,7 @@ wprs::define_bin_config! {
         #[serde(skip_serializing)]
         wayland_fd: Option<RawFd> = None => args::wayland_fd(),
         socket: PathBuf = args::default_socket_path() => args::socket(),
+        control_socket: PathBuf = args::default_control_socket_path("wprsd") => args::control_socket(),
         framerate: FramerateSetting = FramerateSetting::default() => args::framerate(),
         adaptive_hybrid: AdaptiveHybridConfig = AdaptiveHybridConfig::default() => bpaf::pure(None),
         video_mode: VideoModeConfig = VideoModeConfig::default() => args::video_mode(),
@@ -586,6 +591,24 @@ pub fn main() -> Result<()> {
             }
         }).unwrap();
 
+    let (control_tx, control_rx) = calloop_channel::channel::<ServerControlCommand>();
+    event_loop
+        .handle()
+        .insert_source(control_rx, |event, _metadata, state| match event {
+            Event::Msg(cmd) => state.handle_control_command(cmd),
+            Event::Closed => {
+                debug!("wprsd control command channel closed.");
+            },
+        })
+        .map_err(|err| anyhow!("{err}"))
+        .location(loc!())?;
+
+    state_dir::ensure_socket_parent_dir(&config.control_socket, &runtime_dir).location(loc!())?;
+    let control_socket_guard = control_server::start(&config.control_socket, move |input| {
+        server::handle_wprsd_control_line(input, &control_tx, server::OPEN_URL_REQUEST_TIMEOUT)
+    })
+    .location(loc!())?;
+
     let xwayland = start_xwayland(
         &config,
         &runtime_dir,
@@ -608,9 +631,10 @@ pub fn main() -> Result<()> {
     const XWAYLAND_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
     // Drop the calloop loop (owning the Wayland listener, display, pidfd
-    // monitor, and reader channel) before tearing down `WprsServerState`,
-    // shutting down XWayland, and unlinking our self-bound transport socket.
-    // `_log_guard` drops last at scope exit so all shutdown logs flush.
+    // monitor, control channel, and reader channel) before tearing down
+    // `WprsServerState`, shutting down XWayland, and unlinking our self-bound
+    // control and transport sockets. `_log_guard` drops last at scope exit so
+    // all shutdown logs flush.
     drop(event_loop);
     drop(state);
     if let Some(xwayland) = xwayland
@@ -618,6 +642,7 @@ pub fn main() -> Result<()> {
     {
         warn!("Failed shutting down XWayland backend cleanly: {err}");
     }
+    drop(control_socket_guard);
     drop(transport_socket_guard);
 
     run_result

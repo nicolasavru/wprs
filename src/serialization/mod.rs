@@ -238,6 +238,22 @@ impl BitOrAssign for HostProtocolCaps {
     }
 }
 
+/// Request from `wprsd` asking `wprsc` to open a validated `http://` or
+/// `https://` URL in the local browser.
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct OpenUrlRequest {
+    pub request_id: u64,
+    pub url: String,
+}
+
+/// Reply from `wprsc` reporting whether [`OpenUrlRequest`] succeeded (`None`)
+/// or was rejected/failed with a bounded error reason (`Some`).
+#[derive(Debug, Clone, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct OpenUrlResult {
+    pub request_id: u64,
+    pub error: Option<String>,
+}
+
 // TODO: https://github.com/rust-lang/rfcs/pull/2593 - simplify all the enums.
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -292,6 +308,9 @@ pub enum Request {
         seq: u64,
         uplink_congested: bool,
     },
+    /// Request to open an `http://` or `https://` URL in the local browser
+    /// when opt-in URL forwarding is enabled on `wprsc`.
+    OpenUrl(OpenUrlRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -359,6 +378,8 @@ pub enum Event {
     SessionLocked(bool),
     SetCompressionMode(CompressionMode),
     SetTileCacheConfig(TileCacheConfig),
+    /// Reply for a prior [`Request::OpenUrl`] request.
+    OpenUrlResult(OpenUrlResult),
 }
 
 const CHANNEL_SIZE: usize = 1024;
@@ -1147,6 +1168,13 @@ fn validate_archived_request(archived: &ArchivedRequest) -> Result<()> {
         ArchivedRequest::ActiveAppSessionKeys(keys) => {
             validate_archived_app_session_keys("ActiveAppSessionKeys", keys)?;
         },
+        ArchivedRequest::OpenUrl(req) => {
+            validate_wire_str(
+                "OpenUrlRequest.url",
+                req.url.as_str(),
+                crate::url_open::MAX_OPEN_URL_LEN,
+            )?;
+        },
         ArchivedRequest::CursorImage(_)
         | ArchivedRequest::Popup(_)
         | ArchivedRequest::IdleInhibit(_)
@@ -1384,6 +1412,13 @@ fn validate_archived_event(archived: &ArchivedEvent) -> Result<()> {
         ArchivedEvent::LocalDmabufSurfaceFeedback(fb) => {
             validate_archived_dmabuf_tranches("LocalDmabufSurfaceFeedback", &fb.tranches)?;
         },
+        ArchivedEvent::OpenUrlResult(res) => {
+            validate_opt_wire_str(
+                "OpenUrlResult.error",
+                &res.error,
+                crate::url_open::MAX_OPEN_URL_ERROR_LEN,
+            )?;
+        },
         ArchivedEvent::PointerConstraint(_)
         | ArchivedEvent::IdleNotify(_)
         | ArchivedEvent::KeyboardShortcutsInhibit(_)
@@ -1511,7 +1546,8 @@ impl Serializable for Request {
             | Self::InitialSyncComplete
             | Self::LocalShmPoolResize { .. }
             | Self::LocalDmabufDestroyBuffer { .. }
-            | Self::LocalDmabufDestroyTimeline { .. } => OutboundPriority::Normal,
+            | Self::LocalDmabufDestroyTimeline { .. }
+            | Self::OpenUrl(_) => OutboundPriority::Normal,
         }
     }
 }
@@ -1574,7 +1610,8 @@ impl Serializable for Event {
             | Self::Heartbeat { .. }
             | Self::SessionLocked(_)
             | Self::SetCompressionMode(_)
-            | Self::SetTileCacheConfig(_) => OutboundPriority::Normal,
+            | Self::SetTileCacheConfig(_)
+            | Self::OpenUrlResult(_) => OutboundPriority::Normal,
         }
     }
 
