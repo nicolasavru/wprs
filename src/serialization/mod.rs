@@ -254,6 +254,11 @@ pub struct OpenUrlResult {
     pub error: Option<String>,
 }
 
+/// Maximum payload bytes carried by a single [`Request::LoopbackData`] or
+/// [`Event::LoopbackData`] message on the wire (enforced on both send and
+/// receive).
+pub const MAX_LOOPBACK_CHUNK_BYTES: usize = 32 * 1024;
+
 // TODO: https://github.com/rust-lang/rfcs/pull/2593 - simplify all the enums.
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -311,6 +316,21 @@ pub enum Request {
     /// Request to open an `http://` or `https://` URL in the local browser
     /// when opt-in URL forwarding is enabled on `wprsc`.
     OpenUrl(OpenUrlRequest),
+    /// Loopback TCP stream payload chunk (`<= MAX_LOOPBACK_CHUNK_BYTES`) from
+    /// remote loopback on `wprsd` to the forwarded local loopback client on
+    /// `wprsc`.
+    LoopbackData {
+        conn_id: u64,
+        data: Vec<u8>,
+    },
+    /// Closes a forwarded loopback TCP stream from `wprsd` to `wprsc`.
+    /// When `write_eof` is `true`, `wprsc` performs a clean write half-close
+    /// (`Shutdown::Write`) after draining queued bytes; when `false`, `wprsc`
+    /// tears down the connection immediately.
+    LoopbackClose {
+        conn_id: u64,
+        write_eof: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -380,6 +400,29 @@ pub enum Event {
     SetTileCacheConfig(TileCacheConfig),
     /// Reply for a prior [`Request::OpenUrl`] request.
     OpenUrlResult(OpenUrlResult),
+    /// Opens a forwarded loopback TCP connection on `wprsd` for an authorized
+    /// port (`>= 1024`). `prefer_ipv6` hints whether `[::1]` should be tried
+    /// before `127.0.0.1`.
+    LoopbackOpen {
+        conn_id: u64,
+        port: u16,
+        prefer_ipv6: bool,
+    },
+    /// Loopback TCP stream payload chunk (`<= MAX_LOOPBACK_CHUNK_BYTES`) from
+    /// a local loopback client on `wprsc` to the remote loopback server on
+    /// `wprsd`.
+    LoopbackData {
+        conn_id: u64,
+        data: Vec<u8>,
+    },
+    /// Closes a forwarded loopback TCP stream from `wprsc` to `wprsd`.
+    /// When `write_eof` is `true`, `wprsd` performs a clean write half-close
+    /// (`Shutdown::Write`) after draining queued bytes; when `false`, `wprsd`
+    /// tears down the connection immediately.
+    LoopbackClose {
+        conn_id: u64,
+        write_eof: bool,
+    },
 }
 
 const CHANNEL_SIZE: usize = 1024;
@@ -1175,6 +1218,15 @@ fn validate_archived_request(archived: &ArchivedRequest) -> Result<()> {
                 crate::url_open::MAX_OPEN_URL_LEN,
             )?;
         },
+        ArchivedRequest::LoopbackData { data, .. } => {
+            if data.len() > MAX_LOOPBACK_CHUNK_BYTES {
+                bail!(
+                    "Wire Request::LoopbackData chunk length {} exceeds MAX_LOOPBACK_CHUNK_BYTES ({MAX_LOOPBACK_CHUNK_BYTES}).",
+                    data.len()
+                );
+            }
+        },
+        ArchivedRequest::LoopbackClose { .. } => {},
         ArchivedRequest::CursorImage(_)
         | ArchivedRequest::Popup(_)
         | ArchivedRequest::IdleInhibit(_)
@@ -1419,6 +1471,15 @@ fn validate_archived_event(archived: &ArchivedEvent) -> Result<()> {
                 crate::url_open::MAX_OPEN_URL_ERROR_LEN,
             )?;
         },
+        ArchivedEvent::LoopbackData { data, .. } => {
+            if data.len() > MAX_LOOPBACK_CHUNK_BYTES {
+                bail!(
+                    "Wire Event::LoopbackData chunk length {} exceeds MAX_LOOPBACK_CHUNK_BYTES ({MAX_LOOPBACK_CHUNK_BYTES}).",
+                    data.len()
+                );
+            }
+        },
+        ArchivedEvent::LoopbackOpen { .. } | ArchivedEvent::LoopbackClose { .. } => {},
         ArchivedEvent::PointerConstraint(_)
         | ArchivedEvent::IdleNotify(_)
         | ArchivedEvent::KeyboardShortcutsInhibit(_)
@@ -1516,7 +1577,9 @@ impl Serializable for Request {
                 | wayland::TextInputRequest::Deactivate { .. },
             ) => OutboundPriority::High,
             Self::Selection(wayland::SelectionMessage::Data { .. })
-            | Self::Data(wayland::DataRequest::TransferData(..)) => OutboundPriority::Bulk,
+            | Self::Data(wayland::DataRequest::TransferData(..))
+            | Self::LoopbackData { .. }
+            | Self::LoopbackClose { .. } => OutboundPriority::Bulk,
             Self::Surface(_)
             | Self::CursorImage(wayland::CursorImage {
                 status: wayland::CursorImageStatus::Surface { .. },
@@ -1572,7 +1635,10 @@ impl Serializable for Event {
     fn priority(&self) -> OutboundPriority {
         match self {
             Self::Selection(wayland::SelectionMessage::Data { .. })
-            | Self::Data(wayland::DataEvent::TransferData(..)) => OutboundPriority::Bulk,
+            | Self::Data(wayland::DataEvent::TransferData(..))
+            | Self::LoopbackOpen { .. }
+            | Self::LoopbackData { .. }
+            | Self::LoopbackClose { .. } => OutboundPriority::Bulk,
             // `wprsc` never sends `RawBuffer`s, so keeping all non-`Data` /
             // non-`TransferData` client->server events in `Normal` gives a
             // single strict-FIFO lane that preempts `Bulk` clipboard chunks

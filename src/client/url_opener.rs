@@ -198,9 +198,9 @@ impl<O: UrlOpener> UrlOpenService<O> {
         }
     }
 
-    /// Validates policy, URL syntax/allowlist, and rate limits before invoking
-    /// the local opener.
-    pub fn handle_open_url(&mut self, raw_url: &str, now: Instant) -> Result<()> {
+    /// Validates policy, URL syntax/allowlist, and rate limits, returning the
+    /// canonical [`ValidatedOpenUrl`] before launching the local browser.
+    pub fn authorize_open_url(&mut self, raw_url: &str, now: Instant) -> Result<ValidatedOpenUrl> {
         if !self.allow_open_url {
             bail!("{OPEN_URL_DISABLED_MSG}");
         }
@@ -212,7 +212,20 @@ impl<O: UrlOpener> UrlOpenService<O> {
                 self.rate_limiter.window.as_secs(),
             );
         }
-        self.opener.open(&validated)
+        Ok(validated)
+    }
+
+    /// Launches a previously authorized [`ValidatedOpenUrl`] in the local
+    /// browser opener.
+    pub fn open_validated(&mut self, validated: &ValidatedOpenUrl) -> Result<()> {
+        self.opener.open(validated)
+    }
+
+    /// Validates policy, URL syntax/allowlist, and rate limits before invoking
+    /// the local opener.
+    pub fn handle_open_url(&mut self, raw_url: &str, now: Instant) -> Result<()> {
+        let validated = self.authorize_open_url(raw_url, now)?;
+        self.open_validated(&validated)
     }
 }
 
