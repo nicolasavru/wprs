@@ -42,6 +42,7 @@ use crate::prelude::*;
 use crate::serialization;
 use crate::serialization::Capabilities;
 use crate::serialization::CompressionMode;
+use crate::serialization::LogTarget;
 use crate::server::dmabuf::LocalDmabufServerStats;
 use crate::utils;
 use crate::utils::OwnedSocketPath;
@@ -108,6 +109,35 @@ where
     Ok(mode)
 }
 
+/// Selects which daemon(s) receive a `wprsc` control-socket log-level reload.
+#[derive(
+    Debug, Copy, Clone, Default, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LogScope {
+    #[default]
+    Both,
+    Client,
+    Server,
+}
+
+/// Active runtime `tracing` filter directives for `stderr` and any configured
+/// `--log-file`.
+#[derive(
+    Debug, Clone, Default, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
+)]
+pub struct LogLevels {
+    pub stderr: String,
+    pub file: Option<String>,
+}
+
+/// Response payload returned by `wprsc` for [`WprscControlRequest::SetLogLevel`].
+#[derive(Debug, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
+pub struct SetLogLevelResponse {
+    pub client: Option<LogLevels>,
+    pub server: Option<LogLevels>,
+}
+
 /// Typed newline-delimited JSON requests accepted on `wprsc`'s control socket.
 #[derive(Debug, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -120,6 +150,13 @@ pub enum WprscControlRequest {
     SetCompressionMode {
         #[serde(deserialize_with = "deserialize_validated_compression_mode")]
         mode: CompressionMode,
+    },
+    SetLogLevel {
+        filter: String,
+        #[serde(default)]
+        target: LogTarget,
+        #[serde(default)]
+        scope: LogScope,
     },
 }
 
@@ -134,6 +171,11 @@ pub enum WprsdControlRequest {
     SetCompressionMode {
         #[serde(deserialize_with = "deserialize_validated_compression_mode")]
         mode: CompressionMode,
+    },
+    SetLogLevel {
+        filter: String,
+        #[serde(default)]
+        target: LogTarget,
     },
 }
 
@@ -252,6 +294,8 @@ pub struct WprsdInfo {
     pub frame_counters: FrameCountersSummary,
     pub local_shm: LocalShmServerStats,
     pub local_dmabuf: LocalDmabufServerStats,
+    #[serde(default)]
+    pub log_levels: Option<LogLevels>,
 }
 
 /// Mapping from a remote Wayland surface on `wprsd` to its host `wl_surface`
@@ -285,6 +329,8 @@ pub struct WprscInfo {
     pub surfaces: Vec<SurfaceIdMapping>,
     pub server_info: Option<WprsdInfo>,
     pub server_info_error: Option<String>,
+    #[serde(default)]
+    pub log_levels: Option<LogLevels>,
 }
 
 struct ControlReplySlot<T> {

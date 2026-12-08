@@ -4063,3 +4063,185 @@ fn test_wprsd_collect_info_control_commands_and_wire_query() {
     let serialized_info_req = serde_json::to_string(&WprsdControlRequest::Info).unwrap();
     assert_eq!(serialized_info_req, r#"{"cmd":"info"}"#);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_set_log_level_control_and_wire_events() {
+    use std::io;
+    use std::time::Duration;
+
+    use smithay::reexports::calloop::channel as calloop_channel;
+    use tracing::Level;
+
+    use crate::control_server::LogLevels;
+    use crate::control_server::WprsdControlRequest;
+    use crate::control_server::control_reply_channel;
+    use crate::serialization::ClientAttachInfo;
+    use crate::serialization::Event;
+    use crate::serialization::LogTarget;
+    use crate::serialization::RecvType;
+    use crate::serialization::Request;
+    use crate::serialization::SendType;
+    use crate::server::ServerControlCommand;
+    use crate::server::handle_wprsd_control_line;
+    use crate::utils::LogReloader;
+    use crate::utils::build_reloadable_tracing_subscriber;
+    use crate::utils::tests::lock_tracing_dispatch;
+
+    let _tracing_guard = lock_tracing_dispatch();
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        Some(101),
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+
+    // 1. Without a configured reloader (in unit tests), `collect_info().log_levels`
+    //    is `None` and `SetLogLevel` fails loudly.
+    assert_eq!(state.collect_info().log_levels, None);
+    let (tx_uninit, rx_uninit) = control_reply_channel();
+    state.handle_control_command(ServerControlCommand::SetLogLevel {
+        target: LogTarget::All,
+        filter: "debug".to_string(),
+        reply_tx: tx_uninit,
+    });
+    assert!(
+        rx_uninit
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("not been initialized")
+    );
+
+    // 2. Bind an isolated reloadable subscriber (stderr=INFO, no log file).
+    let (_subscriber, _, controller) =
+        build_reloadable_tracing_subscriber(io::sink, Level::INFO, None::<(Vec<u8>, Level)>);
+    state.set_log_reloader(LogReloader::from_controller(controller));
+    assert_eq!(
+        state.collect_info().log_levels,
+        Some(LogLevels {
+            stderr: "info".to_string(),
+            file: None,
+        })
+    );
+
+    // Control-socket `SetLogLevel` updates stderr and rejects missing `--log-file`
+    // or typos atomically.
+    let (tx_ok, rx_ok) = control_reply_channel();
+    state.handle_control_command(ServerControlCommand::SetLogLevel {
+        target: LogTarget::All,
+        filter: "info,wprs::server=debug".to_string(),
+        reply_tx: tx_ok,
+    });
+    let updated = rx_ok.try_recv().unwrap().unwrap();
+    assert_eq!(
+        updated,
+        LogLevels {
+            stderr: "info,wprs::server=debug".to_string(),
+            file: None,
+        }
+    );
+    assert_eq!(state.collect_info().log_levels, Some(updated));
+
+    let (tx_file, rx_file) = control_reply_channel();
+    state.handle_control_command(ServerControlCommand::SetLogLevel {
+        target: LogTarget::File,
+        filter: "trace".to_string(),
+        reply_tx: tx_file,
+    });
+    assert!(
+        rx_file
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("--log-file")
+    );
+    assert_eq!(
+        state.collect_info().log_levels.unwrap().stderr,
+        "info,wprs::server=debug"
+    );
+
+    // 3. Wire `Event::SetLogLevel` replies with `Request::SetLogLevelResult`
+    //    for both accepted and rejected updates.
+    let (conn1, rx1) = state.serializer.connect_test_client();
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+    while rx1.try_recv().is_ok() {}
+
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::SetLogLevel {
+            request_id: 11,
+            target: LogTarget::Stderr,
+            filter: "DEBUG".to_string(),
+        }),
+    );
+    match rx1.try_recv().unwrap() {
+        SendType::Object(Request::SetLogLevelResult {
+            request_id,
+            ok,
+            stderr,
+            file,
+            error,
+        }) => {
+            assert_eq!(request_id, 11);
+            assert!(ok);
+            assert_eq!(stderr, "debug");
+            assert_eq!(file, None);
+            assert!(error.is_empty());
+        },
+        other => panic!("expected Request::SetLogLevelResult, got {other:?}"),
+    }
+
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::SetLogLevel {
+            request_id: 12,
+            target: LogTarget::All,
+            filter: "deubg".to_string(),
+        }),
+    );
+    match rx1.try_recv().unwrap() {
+        SendType::Object(Request::SetLogLevelResult {
+            request_id,
+            ok,
+            stderr,
+            file,
+            error,
+        }) => {
+            assert_eq!(request_id, 12);
+            assert!(!ok);
+            assert!(stderr.is_empty());
+            assert!(file.is_none());
+            assert!(!error.is_empty());
+        },
+        other => panic!("expected Request::SetLogLevelResult, got {other:?}"),
+    }
+    assert_eq!(state.collect_info().log_levels.unwrap().stderr, "debug");
+
+    // 4. `handle_wprsd_control_line` dispatches `set_log_level` cleanly.
+    let (cmd_tx, cmd_rx) = calloop_channel::channel::<ServerControlCommand>();
+    let line = serde_json::to_string(&WprsdControlRequest::SetLogLevel {
+        filter: "warn".to_string(),
+        target: LogTarget::Stderr,
+    })
+    .unwrap();
+    let handle = std::thread::spawn(move || {
+        handle_wprsd_control_line(&line, &cmd_tx, Duration::from_secs(1))
+    });
+    let cmd = cmd_rx
+        .recv()
+        .expect("handle_wprsd_control_line must enqueue SetLogLevel");
+    state.handle_control_command(cmd);
+    let reply_json = handle.join().unwrap().unwrap();
+    let reply_levels: LogLevels = serde_json::from_str(&reply_json).unwrap();
+    assert_eq!(reply_levels.stderr, "warn");
+}

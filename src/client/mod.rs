@@ -113,7 +113,10 @@ use crate::client_utils::tile_rects_in_bounds_and_disjoint;
 use crate::constants;
 use crate::control_server::BuildInfo;
 use crate::control_server::ControlReplySender;
+use crate::control_server::LogLevels;
+use crate::control_server::LogScope;
 use crate::control_server::MAX_SERVER_INFO_JSON_BYTES;
+use crate::control_server::SetLogLevelResponse;
 use crate::control_server::SurfaceIdMapping;
 use crate::control_server::WprscControlRequest;
 use crate::control_server::WprscInfo;
@@ -152,6 +155,7 @@ use crate::serialization::ClientId;
 use crate::serialization::CompressionMode;
 use crate::serialization::DisconnectReason;
 use crate::serialization::Event;
+use crate::serialization::LogTarget;
 use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::Serializer;
@@ -207,6 +211,8 @@ use crate::serialization::xdg_shell::ToplevelSessionBinding;
 use crate::sharding_compression::ShardingDecompressor;
 use crate::sharding_compression::default_worker_count;
 use crate::time::BootTime;
+use crate::utils;
+use crate::utils::LogReloader;
 use crate::xdg_session_protocol::client::xdg_session_v1::XdgSessionV1;
 use crate::xdg_session_protocol::client::xdg_toplevel_session_v1::XdgToplevelSessionV1;
 
@@ -1893,6 +1899,10 @@ pub const CLIENT_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// flight on `wprsc`.
 pub const MAX_PENDING_SERVER_INFO_REQUESTS: usize = 16;
 
+/// Maximum number of concurrent `Event::SetLogLevel` requests allowed in flight
+/// on `wprsc`.
+pub const MAX_PENDING_LOG_LEVEL_REQUESTS: usize = 16;
+
 /// Control commands dispatched from `wprsc`'s control socket threads into the
 /// `calloop` event loop.
 pub enum ClientControlCommand {
@@ -1903,6 +1913,12 @@ pub enum ClientControlCommand {
     SetCompressionMode {
         mode: CompressionMode,
         reply_tx: ControlReplySender<CompressionMode>,
+    },
+    SetLogLevel {
+        target: LogTarget,
+        filter: String,
+        scope: LogScope,
+        reply_tx: ControlReplySender<SetLogLevelResponse>,
     },
 }
 
@@ -1938,12 +1954,56 @@ pub fn handle_wprsc_control_line(
             let active = reply_rx.recv_timeout(timeout)?;
             serde_json::to_string(&active).context(loc!(), "Failed to serialize compression mode.")
         },
+        WprscControlRequest::SetLogLevel {
+            filter,
+            target,
+            scope,
+        } => {
+            let (reply_tx, reply_rx) = control_reply_channel();
+            cmd_tx
+                .send(ClientControlCommand::SetLogLevel {
+                    target,
+                    filter,
+                    scope,
+                    reply_tx,
+                })
+                .map_err(|_| anyhow!("wprsc is shutting down."))?;
+            let response = reply_rx.recv_timeout(timeout)?;
+            serde_json::to_string(&response)
+                .context(loc!(), "Failed to serialize log-level response.")
+        },
     }
 }
 
 struct PendingServerInfo {
     reply_tx: ControlReplySender<WprscInfo>,
     sent_at: Instant,
+}
+
+struct PendingLogLevel {
+    reply_tx: ControlReplySender<SetLogLevelResponse>,
+    apply_local: Option<(LogTarget, String)>,
+    sent_at: Instant,
+}
+
+const MAX_WIRE_LOG_ERROR_BYTES: usize = 1024;
+
+fn sanitize_wire_log_error(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        let mapped = if ch.is_ascii_control() { ' ' } else { ch };
+        if out.len() + mapped.len_utf8() > MAX_WIRE_LOG_ERROR_BYTES {
+            break;
+        }
+        out.push(mapped);
+    }
+    out.trim().to_string()
+}
+
+fn is_valid_wire_log_filter(filter: &str) -> bool {
+    !filter.is_empty()
+        && filter.len() <= utils::MAX_LOG_FILTER_BYTES
+        && !filter.bytes().any(|b| b.is_ascii_control())
 }
 
 pub struct WprsClientState {
@@ -2024,6 +2084,9 @@ pub struct WprsClientState {
     pub(crate) local_dmabuf: LocalDmabufClientState,
     next_server_info_request_id: u64,
     pending_server_info: HashMap<u64, PendingServerInfo>,
+    next_log_level_request_id: u64,
+    pending_log_level: HashMap<u64, PendingLogLevel>,
+    log_reloader: LogReloader,
 
     // Declared LAST so `wl_fixes.destroy_registry`, `wl_fixes.destroy`, and
     // the final `Connection::flush` run strictly after every child proxy,
@@ -2157,6 +2220,9 @@ impl WprsClientState {
             local_dmabuf,
             next_server_info_request_id: 1,
             pending_server_info: HashMap::new(),
+            next_log_level_request_id: 1,
+            pending_log_level: HashMap::new(),
+            log_reloader: LogReloader::global(),
             _host_registry_teardown: host_registry_teardown,
         };
         let initial_seats: Vec<WlSeat> = state.globals.seat_state.seats().collect();
@@ -2190,6 +2256,24 @@ impl WprsClientState {
     /// file drops (primarily for isolated tests).
     pub fn set_file_drop_staging_dir(&mut self, dir: PathBuf) {
         self.file_drop_store.set_base_dir(dir);
+    }
+
+    /// Binds a custom [`LogReloader`] to this client instance instead of the
+    /// process-global `tracing` subscriber.
+    pub fn set_log_reloader(&mut self, reloader: LogReloader) {
+        self.log_reloader = reloader;
+    }
+
+    /// Validates `filter` and reloads `wprsc`'s live `tracing` filter for
+    /// `target`.
+    pub fn reload_log_filter(&self, target: LogTarget, filter: &str) -> Result<LogLevels> {
+        self.log_reloader.reload(target, filter)
+    }
+
+    /// Returns `wprsc`'s currently active `tracing` filters, if reload support
+    /// is initialized.
+    pub fn current_log_levels(&self) -> Option<LogLevels> {
+        self.log_reloader.levels()
     }
 
     /// Returns the number of completed staged file drops currently retained.
@@ -2261,6 +2345,7 @@ impl WprsClientState {
             surfaces,
             server_info: None,
             server_info_error,
+            log_levels: self.current_log_levels(),
         }
     }
 
@@ -2307,6 +2392,35 @@ impl WprsClientState {
         for id in expired {
             if let Some(pending) = self.pending_server_info.remove(&id) {
                 pending.reply_tx.send(Ok(info.clone()));
+            }
+        }
+    }
+
+    fn fail_all_pending_log_level(&mut self, reason: &str) {
+        for (_, pending) in self.pending_log_level.drain() {
+            pending.reply_tx.send(Err(anyhow!("{reason}")));
+        }
+    }
+
+    fn prune_pending_log_level(&mut self, now: Instant) {
+        if self.pending_log_level.is_empty() {
+            return;
+        }
+        let mut expired = Vec::new();
+        self.pending_log_level.retain(|&id, pending| {
+            if pending.reply_tx.is_closed() {
+                return false;
+            }
+            if now.saturating_duration_since(pending.sent_at) >= CLIENT_CONTROL_REQUEST_TIMEOUT {
+                expired.push(id);
+            }
+            true
+        });
+        for id in expired {
+            if let Some(pending) = self.pending_log_level.remove(&id) {
+                pending
+                    .reply_tx
+                    .send(Err(anyhow!("Timed out waiting for wprsd log-level reply.")));
             }
         }
     }
@@ -2367,7 +2481,152 @@ impl WprsClientState {
                 }
                 reply_tx.send(Ok(mode));
             },
+            ClientControlCommand::SetLogLevel {
+                target,
+                filter,
+                scope,
+                reply_tx,
+            } => {
+                if let Err(err) = utils::parse_log_filter(&filter) {
+                    reply_tx.send(Err(err));
+                    return;
+                }
+                if scope == LogScope::Client {
+                    let res = self.reload_log_filter(target, &filter).map(|client| {
+                        info!(?target, ?client, "Control socket updated wprsc log filter.");
+                        SetLogLevelResponse {
+                            client: Some(client),
+                            server: None,
+                        }
+                    });
+                    reply_tx.send(res);
+                    return;
+                }
+                if !self.is_serializer_connected() {
+                    let msg = match scope {
+                        LogScope::Both => {
+                            "Not connected to wprsd; use --daemon client to update wprsc only."
+                        },
+                        LogScope::Server => "Not connected to wprsd.",
+                        LogScope::Client => unreachable!(),
+                    };
+                    reply_tx.send(Err(anyhow!("{msg}")));
+                    return;
+                }
+                let now = Instant::now();
+                self.prune_pending_log_level(now);
+                if self.pending_log_level.len() >= MAX_PENDING_LOG_LEVEL_REQUESTS {
+                    reply_tx.send(Err(anyhow!(
+                        "Too many log-level requests in flight (limit: {MAX_PENDING_LOG_LEVEL_REQUESTS})."
+                    )));
+                    return;
+                }
+                // For `Both`, validate local target eligibility before
+                // forwarding to `wprsd`, then apply locally only once `wprsd`
+                // confirms so neither daemon is half-mutated on rejection or
+                // disconnect.
+                let apply_local = if scope == LogScope::Both {
+                    if let Err(err) = self.log_reloader.check_target(target) {
+                        reply_tx.send(Err(err));
+                        return;
+                    }
+                    Some((target, filter.clone()))
+                } else {
+                    None
+                };
+                let request_id = self.next_log_level_request_id;
+                self.next_log_level_request_id =
+                    self.next_log_level_request_id.wrapping_add(1).max(1);
+                if !self
+                    .serializer
+                    .writer()
+                    .send(SendType::Object(Event::SetLogLevel {
+                        request_id,
+                        target,
+                        filter,
+                    }))
+                {
+                    reply_tx.send(Err(anyhow!("Failed to send log-level request to wprsd.")));
+                    return;
+                }
+                self.pending_log_level.insert(
+                    request_id,
+                    PendingLogLevel {
+                        reply_tx,
+                        apply_local,
+                        sent_at: now,
+                    },
+                );
+            },
         }
+    }
+
+    pub(crate) fn handle_set_log_level_result(
+        &mut self,
+        request_id: u64,
+        ok: bool,
+        stderr: String,
+        file: Option<String>,
+        error: String,
+    ) -> Result<()> {
+        let Some(pending) = self.pending_log_level.remove(&request_id) else {
+            debug!(
+                request_id,
+                "Ignoring stale or unknown Request::SetLogLevelResult.",
+            );
+            return Ok(());
+        };
+        if !ok {
+            let sanitized = sanitize_wire_log_error(&error);
+            let msg = if sanitized.is_empty() {
+                "wprsd rejected log-level update.".to_string()
+            } else {
+                format!("wprsd rejected log-level update: {sanitized}")
+            };
+            pending.reply_tx.send(Err(anyhow!("{msg}")));
+            return Ok(());
+        }
+        if !is_valid_wire_log_filter(&stderr)
+            || file
+                .as_deref()
+                .is_some_and(|f| !is_valid_wire_log_filter(f))
+        {
+            warn!(
+                request_id,
+                "Rejecting malformed Request::SetLogLevelResult payload from wprsd.",
+            );
+            pending
+                .reply_tx
+                .send(Err(anyhow!("Received invalid log-level reply from wprsd.")));
+            return Ok(());
+        }
+        let server_levels = LogLevels { stderr, file };
+        let outcome = match pending.apply_local {
+            Some((target, filter)) => self.reload_log_filter(target, &filter).map(|client| {
+                info!(
+                    ?target,
+                    ?client,
+                    server = ?server_levels,
+                    "Control socket updated client and server log filters.",
+                );
+                SetLogLevelResponse {
+                    client: Some(client),
+                    server: Some(server_levels),
+                }
+            }),
+            None => {
+                info!(
+                    server = ?server_levels,
+                    "Control socket updated wprsd log filter.",
+                );
+                Ok(SetLogLevelResponse {
+                    client: None,
+                    server: Some(server_levels),
+                })
+            },
+        };
+        pending.reply_tx.send(outcome);
+        Ok(())
     }
 
     pub(crate) fn handle_server_info(
@@ -2740,7 +2999,9 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     pub fn handle_heartbeat_tick(&mut self, now: BootTime) -> HeartbeatTickAction {
-        self.prune_pending_server_info(Instant::now());
+        let wall_now = Instant::now();
+        self.prune_pending_server_info(wall_now);
+        self.prune_pending_log_level(wall_now);
         if self.transport_closed {
             return HeartbeatTickAction::Continue;
         }
@@ -2775,6 +3036,7 @@ impl WprsClientState {
         self.fail_all_pending_server_info(
             "Disconnected from wprsd before server info reply arrived.",
         );
+        self.fail_all_pending_log_level("Disconnected from wprsd before log-level reply arrived.");
         self.outbound_file_drops.cancel_all();
         self.file_drop_store.clear_all();
         self.loopback_forwarder.clear_all();
@@ -5189,6 +5451,7 @@ impl WprsClientState {
         self.fail_all_pending_server_info(
             "Disconnected from wprsd before server info reply arrived.",
         );
+        self.fail_all_pending_log_level("Disconnected from wprsd before log-level reply arrived.");
         self.heartbeat.reset(BootTime::now());
 
         let preserve_instance_id = self

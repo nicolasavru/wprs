@@ -5603,6 +5603,10 @@ def _sample_server_info(schema_hash: str = 'abc123def456') -> dict[str, Any]:
           'buffers_released': 0,
           'gles_readbacks_dispatched': 0,
       },
+      'log_levels': {
+          'stderr': 'info,wprs::server=debug',
+          'file': None,
+      },
   }
 
 
@@ -5656,6 +5660,10 @@ def _sample_client_info(
       }],
       'server_info': server_info,
       'server_info_error': server_info_error,
+      'log_levels': {
+          'stderr': 'info',
+          'file': 'trace',
+      },
   }
 
 
@@ -5947,6 +5955,8 @@ class InfoCommandTest(_WprsTestCase):
     self.assertIn('client-schema-111', human)
     self.assertIn('server-schema-999', human)
     self.assertIn('1280x720', human)
+    self.assertIn('  log=stderr=info; file=trace', human)
+    self.assertIn('  log=stderr=info,wprs::server=debug', human)
 
   def test_info_remote_stopped_recovers_remote_wprsd_and_handles_ssh_failure(
       self,
@@ -6167,6 +6177,278 @@ class CtlCommandTest(_WprsTestCase):
     self.assertEqual(rc, 1)
     self.assertEqual(mock_start_wprsc.mock_calls, [])
     self.assertIn('wprs attach myhost', stderr.getvalue())
+
+  def test_ctl_log_level_cli_parsing_both_orders_and_validation(self) -> None:
+    p1 = self.parse_args(['myhost', 'ctl', 'log-level', 'debug'])
+    self.assertEqual(p1.subcommands, 'ctl')
+    self.assertEqual(p1.destination, 'myhost')
+    self.assertEqual(p1.ctl_action, 'log-level')
+    self.assertEqual(p1.log_filter, 'debug')
+    self.assertEqual(p1.log_target, 'all')
+    self.assertEqual(p1.log_daemon, 'both')
+
+    p2 = self.parse_args([
+        'ctl',
+        'myhost',
+        'log-level',
+        'info,wprs::server=debug,wprs::client::decode_worker=trace',
+        '--target',
+        'stderr',
+        '--daemon',
+        'server',
+    ])
+    self.assertEqual(p2.subcommands, 'ctl')
+    self.assertEqual(p2.destination, 'myhost')
+    self.assertEqual(p2.ctl_action, 'log-level')
+    self.assertEqual(
+        p2.log_filter,
+        'info,wprs::server=debug,wprs::client::decode_worker=trace',
+    )
+    self.assertEqual(p2.log_target, 'stderr')
+    self.assertEqual(p2.log_daemon, 'server')
+
+    for bad_argv in (
+        ['myhost', 'ctl', 'log-level'],
+        ['myhost', 'ctl', 'log-level', 'debug', '--target', 'stdout'],
+        ['myhost', 'ctl', 'log-level', 'debug', '--daemon', 'all'],
+    ):
+      with self.subTest(argv=bad_argv):
+        with contextlib.redirect_stderr(io.StringIO()):
+          with self.assertRaises(SystemExit):
+            self.parse_args(bad_argv)
+
+  def test_ctl_log_level_sends_requests_for_all_scopes_and_targets(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value='ctlloghash123',
+        )
+    )
+    args = self.parse_args(['myhost', 'ctl', 'log-level', 'debug'])
+    ctrl_sock = wprs.get_wprs_control_socket_path(args)
+
+    received: list[dict[str, Any]] = []
+    replies = [
+        {
+            'status': 'Ok',
+            'payload': json.dumps({
+                'client': {'stderr': 'debug', 'file': 'debug'},
+                'server': {'stderr': 'debug', 'file': None},
+            }),
+        },
+        {
+            'status': 'Ok',
+            'payload': json.dumps({
+                'client': {'stderr': 'info', 'file': 'trace'},
+                'server': None,
+            }),
+        },
+        {
+            'status': 'Ok',
+            'payload': json.dumps({
+                'client': None,
+                'server': {'stderr': 'info,wprs::server=debug', 'file': None},
+            }),
+        },
+        {
+            'status': 'Err',
+            'payload': "Invalid log level 'deubg'.",
+        },
+    ]
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(ctrl_sock)
+    srv.listen(len(replies))
+    self.addCleanup(srv.close)
+
+    def serve() -> None:
+      for reply in replies:
+        conn, _ = srv.accept()
+        with conn:
+          with conn.makefile('rw', encoding='utf-8') as fp:
+            received.append(json.loads(fp.readline()))
+            fp.write(json.dumps(reply) + '\n')
+            fp.flush()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    self.addCleanup(thread.join, 5.0)
+
+    out1 = io.StringIO()
+    with contextlib.redirect_stdout(out1):
+      rc1 = wprs.main(['myhost', 'ctl', 'log-level', 'debug'])
+
+    out2 = io.StringIO()
+    with contextlib.redirect_stdout(out2):
+      rc2 = wprs.main([
+          'ctl',
+          'myhost',
+          'log-level',
+          'trace',
+          '--target',
+          'file',
+          '--daemon',
+          'client',
+      ])
+
+    out3 = io.StringIO()
+    with contextlib.redirect_stdout(out3):
+      rc3 = wprs.main([
+          'myhost',
+          'ctl',
+          'log-level',
+          'info,wprs::server=debug',
+          '--target',
+          'stderr',
+          '--daemon',
+          'server',
+      ])
+
+    err4 = io.StringIO()
+    with contextlib.redirect_stderr(err4):
+      rc4 = wprs.main(['myhost', 'ctl', 'log-level', 'deubg'])
+
+    thread.join(timeout=5)
+    self.assertEqual((rc1, rc2, rc3, rc4), (0, 0, 0, 1))
+    self.assertEqual(
+        received,
+        [
+            {
+                'cmd': 'set_log_level',
+                'filter': 'debug',
+                'target': 'all',
+                'scope': 'both',
+            },
+            {
+                'cmd': 'set_log_level',
+                'filter': 'trace',
+                'target': 'file',
+                'scope': 'client',
+            },
+            {
+                'cmd': 'set_log_level',
+                'filter': 'info,wprs::server=debug',
+                'target': 'stderr',
+                'scope': 'server',
+            },
+            {
+                'cmd': 'set_log_level',
+                'filter': 'deubg',
+                'target': 'all',
+                'scope': 'both',
+            },
+        ],
+    )
+    self.assertIn(
+        'wprsc (stderr=debug; file=debug), wprsd (stderr=debug)',
+        out1.getvalue(),
+    )
+    self.assertIn('wprsc (stderr=info; file=trace)', out2.getvalue())
+    self.assertIn('wprsd (stderr=info,wprs::server=debug)', out3.getvalue())
+    self.assertIn('deubg', err4.getvalue())
+
+  def test_ctl_log_level_local_detached_wprsd_fallback_and_missing_errors(
+      self,
+  ) -> None:
+    wprsd_ctrl = os.path.join(self.runtime_dir, 'wprsd-ctrl.sock')
+    received: list[dict[str, Any]] = []
+    replies = [
+        {
+            'status': 'Ok',
+            'payload': json.dumps(
+                {'stderr': 'info,wprs::server=trace', 'file': None}
+            ),
+        },
+        {
+            'status': 'Err',
+            'payload': 'No --log-file is configured for this process.',
+        },
+    ]
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(wprsd_ctrl)
+    srv.listen(len(replies))
+    self.addCleanup(srv.close)
+
+    def serve() -> None:
+      for reply in replies:
+        conn, _ = srv.accept()
+        with conn:
+          with conn.makefile('rw', encoding='utf-8') as fp:
+            received.append(json.loads(fp.readline()))
+            fp.write(json.dumps(reply) + '\n')
+            fp.flush()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    self.addCleanup(thread.join, 5.0)
+
+    # Local destination + `--daemon server` falls back to `wprsd-ctrl.sock`
+    # when `wprsc-ctrl.sock` is absent.
+    out1 = io.StringIO()
+    with contextlib.redirect_stdout(out1):
+      rc1 = wprs.main([
+          'localhost',
+          'ctl',
+          'log-level',
+          'info,wprs::server=trace',
+          '--daemon',
+          'server',
+      ])
+
+    err2 = io.StringIO()
+    with contextlib.redirect_stderr(err2):
+      rc2 = wprs.main([
+          'ctl',
+          'localhost',
+          'log-level',
+          'debug',
+          '--target',
+          'file',
+          '--daemon',
+          'server',
+      ])
+
+    thread.join(timeout=5)
+    self.assertEqual((rc1, rc2), (0, 1))
+    self.assertEqual(
+        received,
+        [
+            {
+                'cmd': 'set_log_level',
+                'filter': 'info,wprs::server=trace',
+                'target': 'all',
+            },
+            {
+                'cmd': 'set_log_level',
+                'filter': 'debug',
+                'target': 'file',
+            },
+        ],
+    )
+    self.assertIn('wprsd (stderr=info,wprs::server=trace)', out1.getvalue())
+    self.assertIn('--log-file', err2.getvalue())
+
+    # Local `--daemon both` still requires an attached `wprsc-ctrl.sock`.
+    err3 = io.StringIO()
+    with contextlib.redirect_stderr(err3):
+      rc3 = wprs.main(['localhost', 'ctl', 'log-level', 'debug'])
+
+    self.assertEqual(rc3, 1)
+    self.assertIn('wprs attach localhost', err3.getvalue())
+
+    # When both local sockets are absent, `--daemon server` reports both paths.
+    os.unlink(wprsd_ctrl)
+    err4 = io.StringIO()
+    with contextlib.redirect_stderr(err4):
+      rc4 = wprs.main(
+          ['localhost', 'ctl', 'log-level', 'debug', '--daemon', 'server']
+      )
+
+    self.assertEqual(rc4, 1)
+    self.assertIn('wprsd-ctrl.sock', err4.getvalue())
 
 
 if __name__ == '__main__':

@@ -21866,3 +21866,380 @@ fn e2e_info_and_ctl_live_telemetry_and_compression_mode() {
         |h| h.host.toplevel_count() == 0,
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_dynamic_log_level_reload_over_control_sockets_and_wire() {
+    use std::io;
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::PoisonError;
+
+    use tracing::Dispatch;
+    use tracing::Level;
+    use tracing_subscriber::fmt::MakeWriter;
+    use wprs::control_server::LogLevels;
+    use wprs::control_server::LogScope;
+    use wprs::control_server::SetLogLevelResponse;
+    use wprs::control_server::WprscControlRequest;
+    use wprs::control_server::WprscInfo;
+    use wprs::control_server::WprsdControlRequest;
+    use wprs::control_server::WprsdInfo;
+    use wprs::serialization::LogTarget;
+    use wprs::utils::LogReloader;
+    use wprs::utils::build_reloadable_tracing_subscriber;
+
+    #[derive(Clone, Default)]
+    struct CaptureBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl CaptureBuf {
+        fn text(&self) -> String {
+            let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            String::from_utf8(guard.clone()).expect("captured log bytes must be UTF-8")
+        }
+    }
+
+    impl Write for CaptureBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for CaptureBuf {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let client_stderr = CaptureBuf::default();
+    let client_file = CaptureBuf::default();
+    let (client_sub, client_file_writer, client_ctrl) = build_reloadable_tracing_subscriber(
+        client_stderr.clone(),
+        Level::INFO,
+        Some((client_file.clone(), Level::WARN)),
+    );
+    let client_file_writer = client_file_writer.expect("client file writer must exist");
+    let client_dispatch = Dispatch::new(client_sub);
+
+    let server_stderr = CaptureBuf::default();
+    let (server_sub, _, server_ctrl) = build_reloadable_tracing_subscriber(
+        server_stderr.clone(),
+        Level::INFO,
+        None::<(Vec<u8>, Level)>,
+    );
+    let server_dispatch = Dispatch::new(server_sub);
+
+    let mut h = E2eHarness::new("dynamic-log-level", ClientOptions::default());
+    h.server
+        .state_mut()
+        .set_log_reloader(LogReloader::from_controller(server_ctrl));
+    h.client
+        .as_mut()
+        .expect("client must be connected")
+        .state
+        .set_log_reloader(LogReloader::from_controller(client_ctrl));
+
+    let wprsd_ctrl = h.temp_dir_path().join("wprsd-ctrl.sock");
+    let _wprsd_ctrl_guard = h.server.start_control_socket(&wprsd_ctrl);
+    let wprsc_ctrl = h.temp_dir_path().join("wprsc-ctrl.sock");
+    let _wprsc_ctrl_guard = h
+        .client
+        .as_ref()
+        .expect("client must be connected")
+        .start_control_socket(&wprsc_ctrl);
+
+    // 1. Initial `WprscInfo { include_server: true }` exposes live `log_levels`
+    //    for both daemons, and initial `INFO` suppresses `debug!`/`trace!`.
+    let initial_info_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::Info {
+            include_server: true,
+        })
+        .unwrap(),
+    )
+    .expect("initial info request must succeed");
+    let initial_info: WprscInfo = serde_json::from_str(&initial_info_json).unwrap();
+    assert_eq!(
+        initial_info.log_levels,
+        Some(LogLevels {
+            stderr: "info".to_string(),
+            file: Some("warn".to_string()),
+        })
+    );
+    assert_eq!(
+        initial_info
+            .server_info
+            .as_ref()
+            .expect("server_info present")
+            .log_levels,
+        Some(LogLevels {
+            stderr: "info".to_string(),
+            file: None,
+        })
+    );
+
+    tracing::dispatcher::with_default(&client_dispatch, || {
+        tracing::debug!("e2e-cli-before-debug");
+    });
+    tracing::dispatcher::with_default(&server_dispatch, || {
+        tracing::debug!("e2e-srv-before-debug");
+    });
+    assert!(!client_stderr.text().contains("e2e-cli-before-debug"));
+    assert!(!server_stderr.text().contains("e2e-srv-before-debug"));
+
+    // 2. `scope=client`, `target=stderr` updates only client stderr.
+    let cli_resp_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetLogLevel {
+            filter: "debug".to_string(),
+            target: LogTarget::Stderr,
+            scope: LogScope::Client,
+        })
+        .unwrap(),
+    )
+    .expect("client-only SetLogLevel must succeed");
+    let cli_resp: SetLogLevelResponse = serde_json::from_str(&cli_resp_json).unwrap();
+    assert_eq!(
+        cli_resp,
+        SetLogLevelResponse {
+            client: Some(LogLevels {
+                stderr: "debug".to_string(),
+                file: Some("warn".to_string()),
+            }),
+            server: None,
+        }
+    );
+    tracing::dispatcher::with_default(&client_dispatch, || {
+        tracing::debug!("e2e-cli-after-debug");
+    });
+    tracing::dispatcher::with_default(&server_dispatch, || {
+        tracing::debug!("e2e-srv-still-info");
+    });
+    assert!(client_stderr.text().contains("e2e-cli-after-debug"));
+    assert!(!server_stderr.text().contains("e2e-srv-still-info"));
+
+    // 3. `scope=server` with module-scoped directive updates only `wprsd` over the wire.
+    let srv_resp_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetLogLevel {
+            filter: "warn,wprs::e2e_log_target=trace".to_string(),
+            target: LogTarget::All,
+            scope: LogScope::Server,
+        })
+        .unwrap(),
+    )
+    .expect("server-only SetLogLevel must succeed");
+    let srv_resp: SetLogLevelResponse = serde_json::from_str(&srv_resp_json).unwrap();
+    assert_eq!(
+        srv_resp,
+        SetLogLevelResponse {
+            client: None,
+            server: Some(LogLevels {
+                stderr: "warn,wprs::e2e_log_target=trace".to_string(),
+                file: None,
+            }),
+        }
+    );
+    tracing::dispatcher::with_default(&server_dispatch, || {
+        tracing::info!("e2e-srv-info-suppressed");
+        tracing::trace!(target: "wprs::e2e_log_target", "e2e-srv-scoped-trace-ok");
+    });
+    assert!(!server_stderr.text().contains("e2e-srv-info-suppressed"));
+    assert!(server_stderr.text().contains("e2e-srv-scoped-trace-ok"));
+
+    // 4. `scope=both`, `target=all` updates both daemons and reflects in `Info`.
+    let both_resp_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetLogLevel {
+            filter: "info,wprs::server=debug".to_string(),
+            target: LogTarget::All,
+            scope: LogScope::Both,
+        })
+        .unwrap(),
+    )
+    .expect("both-scope SetLogLevel must succeed");
+    let both_resp: SetLogLevelResponse = serde_json::from_str(&both_resp_json).unwrap();
+    assert_eq!(
+        both_resp,
+        SetLogLevelResponse {
+            client: Some(LogLevels {
+                stderr: "info,wprs::server=debug".to_string(),
+                file: Some("info,wprs::server=debug".to_string()),
+            }),
+            server: Some(LogLevels {
+                stderr: "info,wprs::server=debug".to_string(),
+                file: None,
+            }),
+        }
+    );
+
+    // 5. `scope=both`, `target=file` fails atomically when `wprsd` has no `--log-file`,
+    //    leaving `wprsc`'s file filter untouched; `scope=client`, `target=file` succeeds.
+    let both_file_err = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetLogLevel {
+            filter: "trace".to_string(),
+            target: LogTarget::File,
+            scope: LogScope::Both,
+        })
+        .unwrap(),
+    )
+    .expect_err("scope=both target=file must fail when wprsd has no --log-file");
+    assert!(
+        both_file_err.to_string().contains("--log-file"),
+        "got: {both_file_err}"
+    );
+    assert_eq!(
+        h.client
+            .as_ref()
+            .unwrap()
+            .state
+            .current_log_levels()
+            .unwrap()
+            .file
+            .as_deref(),
+        Some("info,wprs::server=debug"),
+    );
+
+    let cli_file_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetLogLevel {
+            filter: "trace".to_string(),
+            target: LogTarget::File,
+            scope: LogScope::Client,
+        })
+        .unwrap(),
+    )
+    .expect("scope=client target=file must succeed");
+    let cli_file_resp: SetLogLevelResponse = serde_json::from_str(&cli_file_json).unwrap();
+    assert_eq!(
+        cli_file_resp.client.as_ref().unwrap().file.as_deref(),
+        Some("trace")
+    );
+    tracing::dispatcher::with_default(&client_dispatch, || {
+        tracing::trace!("e2e-cli-file-only-trace");
+    });
+    client_file_writer
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .flush()
+        .unwrap();
+    assert!(!client_stderr.text().contains("e2e-cli-file-only-trace"));
+    assert!(client_file.text().contains("e2e-cli-file-only-trace"));
+
+    // 6. Direct `WprsdControlRequest::SetLogLevel` on `wprsd-ctrl.sock` works
+    //    and reflects in direct `WprsdControlRequest::Info`.
+    let direct_set_json = send_control_while_pumping(
+        &mut h,
+        &wprsd_ctrl,
+        serde_json::to_string(&WprsdControlRequest::SetLogLevel {
+            filter: "error".to_string(),
+            target: LogTarget::Stderr,
+        })
+        .unwrap(),
+    )
+    .expect("direct wprsd SetLogLevel must succeed");
+    assert_eq!(
+        serde_json::from_str::<LogLevels>(&direct_set_json).unwrap(),
+        LogLevels {
+            stderr: "error".to_string(),
+            file: None,
+        }
+    );
+    let direct_info_json = send_control_while_pumping(
+        &mut h,
+        &wprsd_ctrl,
+        serde_json::to_string(&WprsdControlRequest::Info).unwrap(),
+    )
+    .expect("direct wprsd Info must succeed");
+    let direct_info: WprsdInfo = serde_json::from_str(&direct_info_json).unwrap();
+    assert_eq!(
+        direct_info.log_levels,
+        Some(LogLevels {
+            stderr: "error".to_string(),
+            file: None,
+        })
+    );
+
+    // 7. After `wprsd` stops, `scope=server` and `scope=both` fail fast without
+    //    mutating `wprsc`, while `scope=client` still succeeds.
+    h.server.stop();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsc observes transport close", |h| {
+        h.client
+            .as_ref()
+            .is_some_and(|c| c.state.is_transport_closed())
+    });
+
+    let disc_srv_err = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetLogLevel {
+            filter: "debug".to_string(),
+            target: LogTarget::All,
+            scope: LogScope::Server,
+        })
+        .unwrap(),
+    )
+    .expect_err("scope=server must fail fast when disconnected");
+    assert!(
+        disc_srv_err.to_string().contains("Not connected"),
+        "got: {disc_srv_err}"
+    );
+
+    let disc_both_err = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetLogLevel {
+            filter: "error".to_string(),
+            target: LogTarget::Stderr,
+            scope: LogScope::Both,
+        })
+        .unwrap(),
+    )
+    .expect_err("scope=both must fail fast when disconnected");
+    assert!(
+        disc_both_err.to_string().contains("Not connected"),
+        "got: {disc_both_err}"
+    );
+    assert_eq!(
+        h.client
+            .as_ref()
+            .unwrap()
+            .state
+            .current_log_levels()
+            .unwrap()
+            .stderr,
+        "info,wprs::server=debug",
+    );
+
+    let disc_cli_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetLogLevel {
+            filter: "warn".to_string(),
+            target: LogTarget::Stderr,
+            scope: LogScope::Client,
+        })
+        .unwrap(),
+    )
+    .expect("scope=client must still succeed when disconnected");
+    let disc_cli_resp: SetLogLevelResponse = serde_json::from_str(&disc_cli_json).unwrap();
+    assert_eq!(disc_cli_resp.client.unwrap().stderr, "warn");
+}
