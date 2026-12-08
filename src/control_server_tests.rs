@@ -534,3 +534,48 @@ fn wire_record_control_requests_and_info_roundtrip() {
         serde_json::from_str(&serde_json::to_string(&info_with_record).unwrap()).unwrap();
     assert_eq!(roundtripped.wire_record, Some(status));
 }
+
+#[test]
+fn quic_bootstrap_control_protocol_and_info_compat() {
+    let req = WprsdControlRequest::QuicBootstrap {
+        client_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        ttl_s: Some(300),
+    };
+    let req_json = serde_json::to_string(&req).unwrap();
+    assert!(req_json.contains(r#""cmd":"quic_bootstrap""#));
+    assert_eq!(
+        serde_json::from_str::<WprsdControlRequest>(&req_json).unwrap(),
+        req
+    );
+
+    // Optional `ttl_s` defaults to `None` when omitted.
+    let req_default_ttl: WprsdControlRequest = serde_json::from_str(
+        r#"{"cmd":"quic_bootstrap","client_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        req_default_ttl,
+        WprsdControlRequest::QuicBootstrap {
+            client_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_string(),
+            ttl_s: None,
+        }
+    );
+
+    let resp = WprsdQuicBootstrapResponse {
+        endpoint_id: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
+        direct_addrs: vec!["0.0.0.0:4443".to_string()],
+        relay_url: Some("default".to_string()),
+        mdns: true,
+        expires_in_s: 300,
+    };
+    let resp_json = serde_json::to_string(&resp).unwrap();
+    assert_eq!(
+        serde_json::from_str::<WprsdQuicBootstrapResponse>(&resp_json).unwrap(),
+        resp
+    );
+
+    // `compiled_features()` tracks `cfg!(feature = "quic")` accurately.
+    let features = BuildInfo::current().features;
+    assert_eq!(features.iter().any(|f| f == "quic"), cfg!(feature = "quic"));
+}

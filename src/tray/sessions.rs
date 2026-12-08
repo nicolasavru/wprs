@@ -98,7 +98,10 @@ pub fn parse_session_record(raw: &str) -> Result<SessionRecord> {
     if !matches!(record.supervisor.as_str(), "systemd" | "detached") {
         bail!("Unsupported session supervisor {:?}.", record.supervisor);
     }
-    if !matches!(record.transport.as_str(), "ssh" | "local" | "direct") {
+    if !matches!(
+        record.transport.as_str(),
+        "ssh" | "local" | "direct" | "quic"
+    ) {
         bail!("Unsupported session transport {:?}.", record.transport);
     }
     if record.destination.trim().is_empty() {

@@ -53,6 +53,7 @@ use crate::serialization::framing::MAX_TILE_CACHE_L1_MIB;
 use crate::serialization::framing::MAX_TILE_CACHE_L2_MIB;
 use crate::serialization::framing::MIN_JPEG_QUALITY;
 use crate::systemd::SD_LISTEN_FDS_START;
+use crate::transport::QuicEndpoint;
 use crate::transport::TransportEndpoint;
 use crate::utils;
 use crate::utils::LogFlushGuard;
@@ -524,9 +525,67 @@ pub fn default_socket_endpoint() -> TransportEndpoint {
 pub fn socket() -> impl Parser<Option<TransportEndpoint>> {
     bpaf::long("socket")
         .argument::<String>("ENDPOINT")
-        .help("Transport endpoint for wprsd <-> wprsc: Unix path, unix://<path>, tcp://<host>:<port>, or vsock://<cid>:<port>.")
+        .help("Transport endpoint for wprsd <-> wprsc: Unix path, unix://<path>, tcp://<host>:<port>, vsock://<cid>:<port>, or quic://<endpoint>.")
         .parse(|s| TransportEndpoint::from_str(&s))
         .optional()
+}
+
+pub fn print_quic_id() -> impl Parser<Option<bool>> {
+    bpaf::long("print-quic-id")
+        .help("Load or create the persistent QUIC Ed25519 identity keypair, print its 64-character hex EndpointId to stdout, and exit.")
+        .switch()
+        .map(|enabled| enabled.then_some(true))
+}
+
+fn validate_cli_file_path(flag: &str, path: PathBuf) -> Result<PathBuf> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || path.to_str().is_some_and(|s| s.trim().is_empty())
+    {
+        bail!("Invalid {flag}: expected a non-empty file path without NUL bytes.");
+    }
+    Ok(path)
+}
+
+pub fn quic_listen() -> impl Parser<Option<Option<QuicEndpoint>>> {
+    bpaf::long("quic-listen")
+        .argument::<String>("ENDPOINT")
+        .help("Secondary QUIC transport endpoint to listen on alongside --socket (for example quic://0.0.0.0:4443 or quic://[::]:4443).")
+        .parse(|s| QuicEndpoint::from_str(&s))
+        .optional()
+        .map(|endpoint| endpoint.map(Some))
+}
+
+pub fn quic_key() -> impl Parser<Option<Option<PathBuf>>> {
+    bpaf::long("quic-key")
+        .argument::<PathBuf>("PATH")
+        .help("Path to the persistent QUIC Ed25519 secret key file (default $XDG_STATE_HOME/wprs/quic-{server,client}.key).")
+        .parse(|path| validate_cli_file_path("--quic-key", path))
+        .optional()
+        .map(|path| path.map(Some))
+}
+
+pub fn quic_authorized_clients() -> impl Parser<Option<Option<PathBuf>>> {
+    bpaf::long("quic-authorized-clients")
+        .argument::<PathBuf>("PATH")
+        .help("Path to the QUIC authorized_clients allowlist file containing one 64-character hex client EndpointId per line (default $XDG_CONFIG_HOME/wprs/authorized_clients).")
+        .parse(|path| validate_cli_file_path("--quic-authorized-clients", path))
+        .optional()
+        .map(|path| path.map(Some))
+}
+
+pub fn fallback_socket() -> impl Parser<Option<Option<TransportEndpoint>>> {
+    bpaf::long("fallback-socket")
+        .argument::<String>("ENDPOINT")
+        .help("Fallback transport endpoint (typically a forwarded Unix socket) to use automatically if an initial quic:// connection fails due to a UDP/QUIC transport error.")
+        .parse(|s| {
+            let endpoint = TransportEndpoint::from_str(&s)?;
+            if endpoint.is_quic() {
+                bail!("Invalid --fallback-socket {s:?}: fallback endpoint must not be quic://.");
+            }
+            Ok(endpoint)
+        })
+        .optional()
+        .map(|endpoint| endpoint.map(Some))
 }
 
 pub fn allow_insecure_tcp() -> impl Parser<Option<bool>> {

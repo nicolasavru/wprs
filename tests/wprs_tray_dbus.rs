@@ -262,6 +262,8 @@ impl MockControlState {
                 stderr: "warn".to_string(),
                 file: None,
             }),
+            quic_endpoint_id: None,
+            quic_listen_addrs: Vec::new(),
         };
         let info = WprscInfo {
             build: BuildInfo::current(),
@@ -293,6 +295,8 @@ impl MockControlState {
             debug_overlay: false,
             adaptive_hybrid_override: None,
             wire_record: None,
+            transport_kind: Some("unix".to_string()),
+            quic_used_0rtt: None,
         };
         Self {
             info,

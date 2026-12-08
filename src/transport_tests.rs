@@ -249,12 +249,196 @@ fn test_transport_endpoint_rejects_malformed_inputs() {
         );
     }
 
-    let scheme_err = TransportEndpoint::from_str("quic://127.0.0.1:4444").unwrap_err();
+    let scheme_err = TransportEndpoint::from_str("ftp://127.0.0.1:4444").unwrap_err();
     let msg = format!("{scheme_err:#}");
     assert!(
-        msg.contains("unix://") && msg.contains("tcp://") && msg.contains("vsock://"),
+        msg.contains("unix://")
+            && msg.contains("tcp://")
+            && msg.contains("vsock://")
+            && msg.contains("quic://"),
         "Unknown scheme error should list supported schemes: {msg}"
     );
+}
+
+#[test]
+fn test_quic_endpoint_parsing_display_roundtrip_and_validation() {
+    let id_lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let id_upper = id_lower.to_ascii_uppercase();
+
+    // Server bind endpoints (IPv4, IPv6, ephemeral port 0, opt-in relay/mDNS).
+    for (input, expected, expected_display) in [
+        (
+            "quic://0.0.0.0:4443",
+            QuicEndpoint::bind("0.0.0.0", 4443),
+            "quic://0.0.0.0:4443",
+        ),
+        (
+            "QUIC://[::]:4443",
+            QuicEndpoint::bind("::", 4443),
+            "quic://[::]:4443",
+        ),
+        (
+            "quic://127.0.0.1:0?mdns=true",
+            QuicEndpoint {
+                endpoint_id: None,
+                addrs: vec![QuicHostPort {
+                    host: "127.0.0.1".to_string(),
+                    port: 0,
+                }],
+                relay: QuicRelaySetting::Disabled,
+                mdns: true,
+            },
+            "quic://127.0.0.1:0?mdns=true",
+        ),
+        (
+            "quic://0.0.0.0:4443?relay=default&mdns=false",
+            QuicEndpoint {
+                endpoint_id: None,
+                addrs: vec![QuicHostPort {
+                    host: "0.0.0.0".to_string(),
+                    port: 4443,
+                }],
+                relay: QuicRelaySetting::Default,
+                mdns: false,
+            },
+            "quic://0.0.0.0:4443?relay=default",
+        ),
+        (
+            "quic://0.0.0.0:4443?relay=https://relay.example.com:8443/path",
+            QuicEndpoint {
+                endpoint_id: None,
+                addrs: vec![QuicHostPort {
+                    host: "0.0.0.0".to_string(),
+                    port: 4443,
+                }],
+                relay: QuicRelaySetting::Custom("https://relay.example.com:8443/path".to_string()),
+                mdns: false,
+            },
+            "quic://0.0.0.0:4443?relay=https://relay.example.com:8443/path",
+        ),
+    ] {
+        let parsed = TransportEndpoint::from_str(input).unwrap();
+        assert!(parsed.is_quic());
+        assert_eq!(parsed.kind_name(), "quic");
+        assert!(!parsed.supports_local_fd_passing());
+        assert_eq!(parsed, TransportEndpoint::Quic(expected.clone()));
+        assert_eq!(parsed.to_string(), expected_display);
+        assert_eq!(QuicEndpoint::from_str(input).unwrap(), expected);
+        assert_eq!(
+            TransportEndpoint::from_str(&parsed.to_string()).unwrap(),
+            parsed
+        );
+        // Server bind forms must be rejected by `validate_for_client`.
+        assert!(parsed.validate_for_client(false).is_err());
+        assert!(parsed.validate_for_client(true).is_err());
+    }
+
+    // Client connect forms: ID@addr, multi-addr, uppercase hex normalization,
+    // bare ID with `?mdns=true` or `?relay=...`.
+    let client_multi = format!("quic://{id_upper}@10.0.0.5:4443,[2001:db8::1]:4444");
+    let parsed_multi = TransportEndpoint::from_str(&client_multi).unwrap();
+    let expected_multi = QuicEndpoint {
+        endpoint_id: Some(id_lower.to_string()),
+        addrs: vec![
+            QuicHostPort {
+                host: "10.0.0.5".to_string(),
+                port: 4443,
+            },
+            QuicHostPort {
+                host: "2001:db8::1".to_string(),
+                port: 4444,
+            },
+        ],
+        relay: QuicRelaySetting::Disabled,
+        mdns: false,
+    };
+    assert_eq!(parsed_multi, TransportEndpoint::Quic(expected_multi));
+    assert_eq!(
+        parsed_multi.to_string(),
+        format!("quic://{id_lower}@10.0.0.5:4443,[2001:db8::1]:4444")
+    );
+    // QUIC is mutually authenticated TLS 1.3 and does NOT require allow_insecure_tcp.
+    parsed_multi.validate_for_client(false).unwrap();
+    assert_eq!(
+        TransportEndpoint::from_str(&parsed_multi.to_string()).unwrap(),
+        parsed_multi
+    );
+
+    let client_mdns = TransportEndpoint::from_str(&format!("quic://{id_lower}?mdns=true")).unwrap();
+    client_mdns.validate_for_client(false).unwrap();
+    assert_eq!(
+        client_mdns.to_string(),
+        format!("quic://{id_lower}?mdns=true")
+    );
+
+    let client_relay =
+        TransportEndpoint::from_str(&format!("quic://{id_lower}?relay=default")).unwrap();
+    client_relay.validate_for_client(false).unwrap();
+    assert_eq!(
+        client_relay.to_string(),
+        format!("quic://{id_lower}?relay=default")
+    );
+
+    // RON roundtrip for both `TransportEndpoint` and `QuicEndpoint`.
+    let ron_str = ron::to_string(&parsed_multi).unwrap();
+    assert_eq!(
+        ron::from_str::<TransportEndpoint>(&ron_str).unwrap(),
+        parsed_multi
+    );
+    assert_eq!(
+        ron::from_str::<QuicEndpoint>(&ron_str).unwrap(),
+        parsed_multi.as_quic().unwrap().clone()
+    );
+    assert!(ron::from_str::<QuicEndpoint>(r#""tcp://127.0.0.1:4444""#).is_err());
+
+    // Client endpoint with bare ID and neither direct addr nor mDNS/relay fails client validation.
+    let unreachable_client = TransportEndpoint::from_str(&format!("quic://{id_lower}")).unwrap();
+    assert!(unreachable_client.validate_for_client(false).is_err());
+
+    // Client endpoint with port 0 fails client validation.
+    let port_zero_client =
+        TransportEndpoint::from_str(&format!("quic://{id_lower}@127.0.0.1:0")).unwrap();
+    assert!(port_zero_client.validate_for_client(false).is_err());
+
+    // Malformed QUIC URIs rejected loudly.
+    let invalid_quic = [
+        "quic://",
+        "quic://?mdns=true",
+        "quic://not-hex",
+        "quic://0123@127.0.0.1:4443",
+        "quic://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz@127.0.0.1:4443",
+        &format!("quic://{id_lower}@"),
+        &format!("quic://{id_lower}@127.0.0.1:4443,"),
+        &format!("quic://{id_lower}@127.0.0.1:4443?unknown=1"),
+        &format!("quic://{id_lower}@127.0.0.1:4443?mdns=maybe"),
+        &format!("quic://{id_lower}@127.0.0.1:4443?mdns=true&mdns=false"),
+        &format!("quic://{id_lower}@127.0.0.1:4443?relay=default&relay=disabled"),
+        &format!("quic://{id_lower}@127.0.0.1:4443?relay=ftp://bad.example"),
+        &format!("quic://{id_lower}@127.0.0.1:4443#fragment"),
+        &format!("quic://{id_lower}@127.0.0.1:4443/path"),
+        "quic://127.0.0.1:4443 ",
+        "quic://127.0.0.1:4443\0",
+        "quic://127.0.0.1:4443?badparam",
+    ];
+    for raw in invalid_quic {
+        assert!(
+            TransportEndpoint::from_str(raw).is_err(),
+            "Expected invalid QUIC endpoint {raw:?} to fail."
+        );
+    }
+
+    // Without `--features quic`, bind/connect fail loudly with actionable message.
+    #[cfg(not(feature = "quic"))]
+    {
+        let bind_err = TransportListener::bind(
+            &TransportEndpoint::Quic(QuicEndpoint::bind("127.0.0.1", 0)),
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{bind_err:#}").contains("--features quic"));
+        let conn_err = TransportStream::connect(&parsed_multi, false).unwrap_err();
+        assert!(format!("{conn_err:#}").contains("--features quic"));
+    }
 }
 
 #[test]

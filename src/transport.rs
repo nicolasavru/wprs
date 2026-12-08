@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Direct transport endpoints, listeners, streams, and socket tuning for
-//! `wprsd <-> wprsc` (`unix://`, `tcp://`, and `vsock://`).
+//! `wprsd <-> wprsc` (`unix://`, `tcp://`, `vsock://`, and `quic://`).
 
 use std::fmt;
 use std::fs;
@@ -34,6 +34,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -47,6 +48,7 @@ use socket2::SockRef;
 use socket2::Socket;
 use socket2::TcpKeepalive;
 use socket2::Type;
+use url::Url;
 use vsock::VsockAddr;
 use vsock::VsockListener;
 use vsock::VsockStream;
@@ -63,10 +65,76 @@ pub const DEFAULT_SOCKET_BUF_BYTES: usize = 256 * 1024;
 /// wire write loop even when `net.core.wmem_max` is configured much larger.
 pub const MAX_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 
+/// Actionable error message returned whenever QUIC transport is requested on a
+/// binary compiled without `--features quic`.
+pub const QUIC_FEATURE_REQUIRED_MSG: &str =
+    "QUIC transport requires building wprs with --features quic.";
+
+/// Multi-stream application close code indicating a normal clean shutdown.
+pub const MULTI_STREAM_CLOSE_NORMAL: u32 = 0;
+
+/// Multi-stream application close code indicating the client was displaced by a
+/// newer `wprsc` connection.
+pub const MULTI_STREAM_CLOSE_DISPLACED: u32 = 1;
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const VSOCK_CID_LOCAL: u32 = vsock::VMADDR_CID_LOCAL;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const VSOCK_CID_LOCAL: u32 = 1;
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Validates and decodes a 64-character hexadecimal QUIC `EndpointId` (32-byte
+/// Ed25519 public key) into raw bytes.
+pub fn parse_quic_endpoint_id_bytes(raw: &str) -> Result<[u8; 32]> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 64 {
+        bail!(
+            "Invalid QUIC EndpointId {raw:?}: expected 64 hexadecimal characters (32-byte Ed25519 public key)."
+        );
+    }
+    let mut out = [0u8; 32];
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (dst, &[hi_b, lo_b]) in out.iter_mut().zip(pairs) {
+        let Some(hi) = hex_nibble(hi_b) else {
+            bail!(
+                "Invalid QUIC EndpointId {raw:?}: expected 64 hexadecimal characters (32-byte Ed25519 public key)."
+            );
+        };
+        let Some(lo) = hex_nibble(lo_b) else {
+            bail!(
+                "Invalid QUIC EndpointId {raw:?}: expected 64 hexadecimal characters (32-byte Ed25519 public key)."
+            );
+        };
+        *dst = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+/// Validates a 64-character hexadecimal QUIC `EndpointId` and normalizes it to
+/// lowercase.
+pub fn normalize_quic_endpoint_id(raw: &str) -> Result<String> {
+    parse_quic_endpoint_id_bytes(raw).location(loc!())?;
+    Ok(raw.to_ascii_lowercase())
+}
+
+/// Formats a 32-byte Ed25519 key as 64 lowercase hexadecimal characters.
+pub fn format_hex_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
 
 fn parse_strict_u16(raw: &str, label: &str, full: &str) -> Result<u16> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
@@ -90,6 +158,42 @@ fn parse_strict_u32(raw: &str, label: &str, full: &str) -> Result<u32> {
     })
 }
 
+fn parse_host_port(raw: &str, proto: &str, full: &str) -> Result<(String, u16)> {
+    if raw.is_empty() {
+        bail!("Invalid {proto} endpoint {full:?}: missing <host>:<port>.");
+    }
+    if let Some(bracketed) = raw.strip_prefix('[') {
+        let Some((inside, after)) = bracketed.split_once(']') else {
+            bail!("Invalid {proto} endpoint {full:?}: missing closing ']' for IPv6 address.");
+        };
+        if inside.is_empty() || Ipv6Addr::from_str(inside).is_err() {
+            bail!("Invalid IPv6 address {inside:?} in {proto} endpoint {full:?}.");
+        }
+        let Some(port_str) = after.strip_prefix(':') else {
+            bail!("Invalid {proto} endpoint {full:?}: expected :<port> immediately after ']'.");
+        };
+        let port = parse_strict_u16(port_str, &format!("{proto} port"), full)?;
+        return Ok((inside.to_string(), port));
+    }
+
+    if raw.contains(['[', ']']) {
+        bail!("Invalid {proto} endpoint {full:?}: unexpected bracket character.");
+    }
+    let Some((host, port_str)) = raw.rsplit_once(':') else {
+        bail!("Invalid {proto} endpoint {full:?}: expected <host>:<port>.");
+    };
+    if host.contains(':') {
+        bail!(
+            "Invalid {proto} endpoint {full:?}: enclose IPv6 addresses in brackets (for example [::1]:{port_str})."
+        );
+    }
+    if host.is_empty() {
+        bail!("Invalid {proto} endpoint {full:?}: missing host before ':'.");
+    }
+    let port = parse_strict_u16(port_str, &format!("{proto} port"), full)?;
+    Ok((host.to_string(), port))
+}
+
 fn parse_tcp_endpoint(rest: &str, full: &str) -> Result<TransportEndpoint> {
     if rest.is_empty() {
         bail!("Invalid TCP endpoint {full:?}: expected tcp://<host>:<port>.");
@@ -105,43 +209,344 @@ fn parse_tcp_endpoint(rest: &str, full: &str) -> Result<TransportEndpoint> {
             "Invalid TCP endpoint {full:?}: expected tcp://<host>:<port> without path, query, fragment, or userinfo."
         );
     }
+    let (host, port) = parse_host_port(rest, "TCP", full)?;
+    Ok(TransportEndpoint::Tcp { host, port })
+}
 
-    if let Some(bracketed) = rest.strip_prefix('[') {
-        let Some((inside, after)) = bracketed.split_once(']') else {
-            bail!("Invalid TCP endpoint {full:?}: missing closing ']' for IPv6 address.");
-        };
-        if inside.is_empty() || Ipv6Addr::from_str(inside).is_err() {
-            bail!("Invalid IPv6 address {inside:?} in TCP endpoint {full:?}.");
+/// Relay server policy for a `quic://` transport endpoint.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum QuicRelaySetting {
+    /// Disable relay servers completely (default; zero third-party traffic).
+    #[default]
+    Disabled,
+    /// Opt in to iroh's default relay servers (`?relay=default`).
+    Default,
+    /// Opt in to a specific custom relay server URL (`?relay=https://...`).
+    Custom(String),
+}
+
+/// Direct UDP host and port target for a `quic://` endpoint.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct QuicHostPort {
+    pub host: String,
+    pub port: u16,
+}
+
+impl fmt::Display for QuicHostPort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.host.contains(':') {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
         }
-        let Some(port_str) = after.strip_prefix(':') else {
-            bail!("Invalid TCP endpoint {full:?}: expected :<port> immediately after ']'.");
-        };
-        let port = parse_strict_u16(port_str, "TCP port", full)?;
-        return Ok(TransportEndpoint::Tcp {
-            host: inside.to_string(),
-            port,
-        });
+    }
+}
+
+/// Parsed `quic://` transport endpoint supporting both server bind and client
+/// connect forms.
+///
+/// Server bind forms:
+/// - `quic://0.0.0.0:4443`
+/// - `quic://[::]:4443`
+/// - `quic://127.0.0.1:0`
+///
+/// Client connect forms:
+/// - `quic://<64-hex-endpoint-id>@<host>:<port>[,<host2>:<port2>...]`
+/// - `quic://<64-hex-endpoint-id>?mdns=true`
+/// - `quic://<64-hex-endpoint-id>?relay=default`
+///
+/// Optional query parameters on both forms:
+/// - `relay=disabled|default|<https://...|http://...>` (default: `disabled`)
+/// - `mdns=true|false` (default: `false`)
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct QuicEndpoint {
+    /// Peer Ed25519 `EndpointId` (64 lowercase hex characters), required on
+    /// client connect endpoints and optional on server bind endpoints.
+    pub endpoint_id: Option<String>,
+    /// Server bind UDP addresses or client direct UDP target addresses.
+    pub addrs: Vec<QuicHostPort>,
+    /// Opt-in relay server mode (`Disabled` by default).
+    pub relay: QuicRelaySetting,
+    /// Opt-in LAN mDNS address lookup (`false` by default).
+    pub mdns: bool,
+}
+
+impl QuicEndpoint {
+    /// Creates a minimal server bind endpoint with `RelayMode::Disabled` and
+    /// mDNS off.
+    pub fn bind(host: impl Into<String>, port: u16) -> Self {
+        Self {
+            endpoint_id: None,
+            addrs: vec![QuicHostPort {
+                host: host.into(),
+                port,
+            }],
+            relay: QuicRelaySetting::Disabled,
+            mdns: false,
+        }
     }
 
-    if rest.contains(['[', ']']) {
-        bail!("Invalid TCP endpoint {full:?}: unexpected bracket character.");
+    /// Creates a client connect endpoint targeting `endpoint_id` at direct
+    /// addresses `addrs` with `RelayMode::Disabled` and mDNS off.
+    pub fn connect(endpoint_id: &str, addrs: Vec<QuicHostPort>) -> Result<Self> {
+        let normalized = normalize_quic_endpoint_id(endpoint_id).location(loc!())?;
+        Ok(Self {
+            endpoint_id: Some(normalized),
+            addrs,
+            relay: QuicRelaySetting::Disabled,
+            mdns: false,
+        })
     }
-    let Some((host, port_str)) = rest.rsplit_once(':') else {
-        bail!("Invalid TCP endpoint {full:?}: expected tcp://<host>:<port>.");
-    };
-    if host.contains(':') {
+
+    /// Validates that this endpoint can be used by a `wprsc` client.
+    pub fn validate_for_client(&self) -> Result<()> {
+        let Some(endpoint_id) = self.endpoint_id.as_deref() else {
+            bail!(
+                "QUIC client endpoint {self} is missing a peer EndpointId: expected quic://<64-hex-id>@<host>:<port> (or quic://<64-hex-id>?mdns=true / ?relay=...)."
+            );
+        };
+        parse_quic_endpoint_id_bytes(endpoint_id).location(loc!())?;
+        if self.addrs.is_empty() && !self.mdns && self.relay == QuicRelaySetting::Disabled {
+            bail!(
+                "QUIC client endpoint {self} has no reachable address: provide at least one direct <host>:<port>, ?mdns=true, or ?relay=default|<url>."
+            );
+        }
+        for addr in &self.addrs {
+            if addr.port == 0 {
+                bail!(
+                    "Cannot connect to QUIC port 0 ({addr} in {self}): specify a non-zero server UDP port."
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for QuicEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("quic://")?;
+        if let Some(id) = &self.endpoint_id {
+            f.write_str(id)?;
+            if !self.addrs.is_empty() {
+                f.write_str("@")?;
+            }
+        }
+        for (idx, addr) in self.addrs.iter().enumerate() {
+            if idx > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{addr}")?;
+        }
+        let mut sep = '?';
+        match &self.relay {
+            QuicRelaySetting::Disabled => {},
+            QuicRelaySetting::Default => {
+                write!(f, "{sep}relay=default")?;
+                sep = '&';
+            },
+            QuicRelaySetting::Custom(url) => {
+                write!(f, "{sep}relay={url}")?;
+                sep = '&';
+            },
+        }
+        if self.mdns {
+            write!(f, "{sep}mdns=true")?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for QuicEndpoint {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let Some((scheme, rest)) = s.split_once("://") else {
+            bail!("Invalid QUIC endpoint {s:?}: expected a quic:// URI.");
+        };
+        if !scheme.eq_ignore_ascii_case("quic") {
+            bail!("Invalid QUIC endpoint {s:?}: expected scheme quic://, got {scheme}://.");
+        }
+        match parse_quic_endpoint(rest, s)? {
+            TransportEndpoint::Quic(endpoint) => Ok(endpoint),
+            _ => unreachable!("parse_quic_endpoint always returns TransportEndpoint::Quic"),
+        }
+    }
+}
+
+impl Serialize for QuicEndpoint {
+    fn serialize<S: SerdeSerializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for QuicEndpoint {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_str(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+fn validate_relay_url(raw: &str, full: &str) -> Result<String> {
+    let parsed = Url::parse(raw).with_context(loc!(), || {
+        format!("Invalid QUIC relay URL {raw:?} in endpoint {full:?}: expected https://... or http://....")
+    })?;
+    if !matches!(parsed.scheme(), "https" | "http") {
         bail!(
-            "Invalid TCP endpoint {full:?}: enclose IPv6 addresses in brackets (for example tcp://[::1]:{port_str})."
+            "Invalid QUIC relay URL scheme {:?} in endpoint {full:?}: expected https:// or http://.",
+            parsed.scheme()
         );
     }
-    if host.is_empty() {
-        bail!("Invalid TCP endpoint {full:?}: missing host before ':'.");
+    if parsed.host_str().is_none() {
+        bail!("Invalid QUIC relay URL {raw:?} in endpoint {full:?}: missing host.");
     }
-    let port = parse_strict_u16(port_str, "TCP port", full)?;
-    Ok(TransportEndpoint::Tcp {
-        host: host.to_string(),
-        port,
-    })
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("Invalid QUIC relay URL {raw:?} in endpoint {full:?}: userinfo is not supported.");
+    }
+    if parsed.fragment().is_some() {
+        bail!("Invalid QUIC relay URL {raw:?} in endpoint {full:?}: fragment is not supported.");
+    }
+    Ok(raw.to_string())
+}
+
+fn parse_quic_query(query: &str, full: &str) -> Result<(QuicRelaySetting, bool)> {
+    if query.is_empty() {
+        bail!("Invalid QUIC endpoint {full:?}: empty query string after '?'.");
+    }
+    if query.contains('?') {
+        bail!("Invalid QUIC endpoint {full:?}: unexpected extra '?' in query string.");
+    }
+    let mut relay: Option<QuicRelaySetting> = None;
+    let mut mdns: Option<bool> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            bail!("Invalid QUIC endpoint {full:?}: empty query parameter.");
+        }
+        let Some((key, value)) = pair.split_once('=') else {
+            bail!(
+                "Invalid QUIC query parameter {pair:?} in endpoint {full:?}: expected key=value."
+            );
+        };
+        if value.is_empty() {
+            bail!(
+                "Invalid QUIC query parameter {key:?} in endpoint {full:?}: value must not be empty."
+            );
+        }
+        if key.eq_ignore_ascii_case("relay") {
+            if relay.is_some() {
+                bail!("Duplicate QUIC query parameter 'relay' in endpoint {full:?}.");
+            }
+            let setting = if value.eq_ignore_ascii_case("disabled") {
+                QuicRelaySetting::Disabled
+            } else if value.eq_ignore_ascii_case("default") {
+                QuicRelaySetting::Default
+            } else {
+                QuicRelaySetting::Custom(validate_relay_url(value, full)?)
+            };
+            relay = Some(setting);
+        } else if key.eq_ignore_ascii_case("mdns") {
+            if mdns.is_some() {
+                bail!("Duplicate QUIC query parameter 'mdns' in endpoint {full:?}.");
+            }
+            let enabled = if value.eq_ignore_ascii_case("true") {
+                true
+            } else if value.eq_ignore_ascii_case("false") {
+                false
+            } else {
+                bail!(
+                    "Invalid QUIC query parameter mdns={value:?} in endpoint {full:?}: expected 'true' or 'false'."
+                );
+            };
+            mdns = Some(enabled);
+        } else {
+            bail!(
+                "Unknown QUIC query parameter {key:?} in endpoint {full:?}: supported parameters are 'relay' and 'mdns'."
+            );
+        }
+    }
+    Ok((relay.unwrap_or_default(), mdns.unwrap_or(false)))
+}
+
+fn parse_quic_addrs(raw: &str, full: &str) -> Result<Vec<QuicHostPort>> {
+    if raw.is_empty() {
+        bail!("Invalid QUIC endpoint {full:?}: missing direct address list.");
+    }
+    let mut addrs = Vec::new();
+    for entry in raw.split(',') {
+        if entry.is_empty() {
+            bail!("Invalid QUIC endpoint {full:?}: empty address entry in comma-separated list.");
+        }
+        let (host, port) = parse_host_port(entry, "QUIC", full)?;
+        addrs.push(QuicHostPort { host, port });
+    }
+    Ok(addrs)
+}
+
+fn parse_quic_endpoint(rest: &str, full: &str) -> Result<TransportEndpoint> {
+    if rest.is_empty() {
+        bail!(
+            "Invalid QUIC endpoint {full:?}: expected quic://<host>:<port> or quic://<64-hex-id>[@<host>:<port>]."
+        );
+    }
+    if rest
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        bail!("Invalid QUIC endpoint {full:?}: must not contain whitespace or control characters.");
+    }
+    if rest.contains('#') {
+        bail!("Invalid QUIC endpoint {full:?}: fragments ('#') are not supported.");
+    }
+
+    let (authority, (relay, mdns)) = match rest.split_once('?') {
+        Some((auth, query)) => (auth, parse_quic_query(query, full)?),
+        None => (rest, (QuicRelaySetting::Disabled, false)),
+    };
+    if authority.is_empty() {
+        bail!("Invalid QUIC endpoint {full:?}: missing host:port or EndpointId before '?'.");
+    }
+    if authority.contains('/') {
+        bail!(
+            "Invalid QUIC endpoint {full:?}: unexpected '/' in authority (expected quic://<host>:<port> or quic://<64-hex-id>[@<host>:<port>])."
+        );
+    }
+
+    if let Some((id_part, addrs_part)) = authority.split_once('@') {
+        if addrs_part.contains('@') {
+            bail!("Invalid QUIC endpoint {full:?}: unexpected extra '@'.");
+        }
+        let endpoint_id = normalize_quic_endpoint_id(id_part).with_context(loc!(), || {
+            format!("Invalid EndpointId in QUIC endpoint {full:?}.")
+        })?;
+        let addrs = parse_quic_addrs(addrs_part, full)?;
+        return Ok(TransportEndpoint::Quic(QuicEndpoint {
+            endpoint_id: Some(endpoint_id),
+            addrs,
+            relay,
+            mdns,
+        }));
+    }
+
+    if !authority.contains(':') && !authority.contains(',') {
+        let endpoint_id = normalize_quic_endpoint_id(authority).with_context(loc!(), || {
+            format!(
+                "Invalid QUIC endpoint {full:?}: expected quic://<host>:<port> or quic://<64-hex-id>[@<host>:<port>]."
+            )
+        })?;
+        return Ok(TransportEndpoint::Quic(QuicEndpoint {
+            endpoint_id: Some(endpoint_id),
+            addrs: Vec::new(),
+            relay,
+            mdns,
+        }));
+    }
+
+    let addrs = parse_quic_addrs(authority, full)?;
+    Ok(TransportEndpoint::Quic(QuicEndpoint {
+        endpoint_id: None,
+        addrs,
+        relay,
+        mdns,
+    }))
 }
 
 fn parse_vsock_endpoint(rest: &str, full: &str) -> Result<TransportEndpoint> {
@@ -196,6 +601,7 @@ pub enum TransportEndpoint {
     Unix(PathBuf),
     Tcp { host: String, port: u16 },
     Vsock { cid: u32, port: u32 },
+    Quic(QuicEndpoint),
 }
 
 impl TransportEndpoint {
@@ -205,12 +611,39 @@ impl TransportEndpoint {
         matches!(self, Self::Unix(_))
     }
 
+    /// Returns `true` if this endpoint is a QUIC transport endpoint.
+    #[inline]
+    pub const fn is_quic(&self) -> bool {
+        matches!(self, Self::Quic(_))
+    }
+
+    /// Returns a short lowercase transport kind label (`"unix"`, `"tcp"`,
+    /// `"vsock"`, or `"quic"`).
+    #[inline]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Unix(_) => "unix",
+            Self::Tcp { .. } => "tcp",
+            Self::Vsock { .. } => "vsock",
+            Self::Quic(_) => "quic",
+        }
+    }
+
     /// Returns the filesystem path when this endpoint is a Unix domain socket.
     #[inline]
     pub fn unix_path(&self) -> Option<&Path> {
         match self {
             Self::Unix(path) => Some(path.as_path()),
-            Self::Tcp { .. } | Self::Vsock { .. } => None,
+            Self::Tcp { .. } | Self::Vsock { .. } | Self::Quic(_) => None,
+        }
+    }
+
+    /// Returns the parsed [`QuicEndpoint`] when this endpoint uses `quic://`.
+    #[inline]
+    pub const fn as_quic(&self) -> Option<&QuicEndpoint> {
+        match self {
+            Self::Quic(quic) => Some(quic),
+            Self::Unix(_) | Self::Tcp { .. } | Self::Vsock { .. } => None,
         }
     }
 
@@ -222,9 +655,9 @@ impl TransportEndpoint {
     }
 
     /// Performs static pre-connect validation for client endpoints so invalid
-    /// targets (port `0`, wildcard `vsock://any:...`, or disallowed literal
-    /// non-loopback TCP IPs) fail immediately instead of spinning in
-    /// auto-reconnect backoff.
+    /// targets (port `0`, wildcard `vsock://any:...`, disallowed literal
+    /// non-loopback TCP IPs, or incomplete `quic://` targets) fail immediately
+    /// instead of spinning in auto-reconnect backoff.
     pub fn validate_for_client(&self, allow_insecure_tcp: bool) -> Result<()> {
         match self {
             Self::Unix(_) => Ok(()),
@@ -254,6 +687,7 @@ impl TransportEndpoint {
                 }
                 Ok(())
             },
+            Self::Quic(quic) => quic.validate_for_client(),
         }
     }
 }
@@ -276,7 +710,7 @@ impl FromStr for TransportEndpoint {
     fn from_str(s: &str) -> Result<Self> {
         if s.is_empty() {
             bail!(
-                "Transport endpoint must not be empty: expected a Unix socket path, unix://<path>, tcp://<host>:<port>, or vsock://<cid>:<port>."
+                "Transport endpoint must not be empty: expected a Unix socket path, unix://<path>, tcp://<host>:<port>, vsock://<cid>:<port>, or quic://...."
             );
         }
         if s.contains('\0') {
@@ -298,8 +732,11 @@ impl FromStr for TransportEndpoint {
             if scheme.eq_ignore_ascii_case("vsock") {
                 return parse_vsock_endpoint(rest, s);
             }
+            if scheme.eq_ignore_ascii_case("quic") {
+                return parse_quic_endpoint(rest, s);
+            }
             bail!(
-                "Unsupported transport scheme {scheme:?} in {s:?}: supported schemes are unix://, tcp://, and vsock:// (or a bare Unix socket path)."
+                "Unsupported transport scheme {scheme:?} in {s:?}: supported schemes are unix://, tcp://, vsock://, and quic:// (or a bare Unix socket path)."
             );
         }
 
@@ -329,6 +766,7 @@ impl fmt::Display for TransportEndpoint {
                     write!(f, "vsock://{cid}:{port}")
                 }
             },
+            Self::Quic(quic) => write!(f, "{quic}"),
         }
     }
 }
@@ -622,6 +1060,14 @@ impl TransportListener {
                 enlarge_socket_buffer(&listener);
                 Ok((Self::Vsock(listener), None))
             },
+            TransportEndpoint::Quic(_) => {
+                #[cfg(not(feature = "quic"))]
+                bail!("{QUIC_FEATURE_REQUIRED_MSG}");
+                #[cfg(feature = "quic")]
+                bail!(
+                    "QUIC listener requires a QuicServerConfig (persistent keypair and authorized_clients allowlist) via ServerTransportListener."
+                );
+            },
         }
     }
 
@@ -759,6 +1205,14 @@ impl TransportStream {
                 stream.configure_for_wprs();
                 Ok(stream)
             },
+            TransportEndpoint::Quic(_) => {
+                #[cfg(not(feature = "quic"))]
+                bail!("{QUIC_FEATURE_REQUIRED_MSG}");
+                #[cfg(feature = "quic")]
+                bail!(
+                    "QUIC transport uses 3-stream MultiStreamConnection via connect_client_transport rather than single byte-stream TransportStream::connect."
+                );
+            },
         }
     }
 
@@ -868,6 +1322,233 @@ impl AsFd for TransportStream {
             Self::Tcp(stream) => stream.as_fd(),
             Self::Vsock(stream) => stream.as_fd(),
         }
+    }
+}
+
+/// Logical stream lane for multi-stream transports (such as QUIC).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum TransportLane {
+    /// Handshake, Wayland protocol, frames (`RawBuffer`/`VideoFrame`),
+    /// lockstep `ClientTileCache` updates, and `Displaced`.
+    Primary = 0,
+    /// Latency-critical interactive traffic (input, cursor, heartbeats,
+    /// `FrameAck`) isolated from frame and bulk head-of-line blocking.
+    Interactive = 1,
+    /// Chunked bulk transfers (clipboard, file DnD, loopback forwarding)
+    /// isolated from primary and interactive traffic.
+    Bulk = 2,
+}
+
+impl TryFrom<u8> for TransportLane {
+    type Error = anyhow::Error;
+
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            0 => Ok(Self::Primary),
+            1 => Ok(Self::Interactive),
+            2 => Ok(Self::Bulk),
+            other => bail!("Invalid transport lane header byte {other}: expected 0, 1, or 2."),
+        }
+    }
+}
+
+/// Read half of a single reliable ordered stream inside a
+/// [`MultiStreamConnection`].
+pub trait StreamReadHalf: Read + Send + 'static {
+    /// Configures an optional per-read timeout (used during handshake).
+    fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()>;
+}
+
+/// Write half of a single reliable ordered stream inside a
+/// [`MultiStreamConnection`].
+pub trait StreamWriteHalf: Write + Send + 'static {
+    /// Configures an optional per-write timeout (used during handshake and
+    /// displacement notices).
+    fn set_write_timeout(&mut self, dur: Option<Duration>) -> io::Result<()>;
+
+    /// Cleanly finishes the send half of this stream and waits (bounded by any
+    /// active write timeout) for the peer to receive buffered control bytes.
+    fn finish_stream(&mut self) -> io::Result<()>;
+}
+
+/// Connection-level shutdown handle shared across all streams of a
+/// [`MultiStreamConnection`].
+pub trait MultiStreamClose: Send + Sync + fmt::Debug + 'static {
+    /// Immediately closes the underlying multi-stream connection, waking all
+    /// blocked readers and writers across every lane.
+    fn close(&self, code: u32, reason: &[u8]);
+
+    /// Returns the peer-supplied application close code if the remote peer
+    /// closed the connection with an application error code.
+    fn peer_close_code(&self) -> Option<u32>;
+}
+
+/// A single reliable ordered bidirectional stream split into independent read
+/// and write halves.
+pub struct BiStreamHalves {
+    pub read: Box<dyn StreamReadHalf>,
+    pub write: Box<dyn StreamWriteHalf>,
+}
+
+/// Connected 3-lane multi-stream transport (QUIC) between `wprsd` and `wprsc`.
+pub struct MultiStreamConnection {
+    pub primary: BiStreamHalves,
+    pub interactive: BiStreamHalves,
+    pub bulk: BiStreamHalves,
+    pub close_handle: Arc<dyn MultiStreamClose>,
+    pub used_0rtt: bool,
+}
+
+impl fmt::Debug for MultiStreamConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MultiStreamConnection")
+            .field("used_0rtt", &self.used_0rtt)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Wakeup / shutdown handle for a [`MultiStreamListener`].
+pub trait MultiStreamListenerClose: Send + Sync + fmt::Debug + 'static {
+    /// Closes the underlying listener, immediately waking any blocked
+    /// [`MultiStreamListener::accept`] call.
+    fn close(&self);
+}
+
+/// Server-side multi-stream transport listener (such as `QuicListener`).
+pub trait MultiStreamListener: Send + 'static {
+    /// Returns the actual bound endpoint (including ephemeral UDP port and
+    /// server `EndpointId`).
+    fn local_endpoint(&self) -> io::Result<TransportEndpoint>;
+
+    /// Blocks until the next authenticated client completes stream setup or the
+    /// listener is closed.
+    fn accept(&self) -> io::Result<MultiStreamConnection>;
+
+    /// Returns a handle that closes this listener and wakes [`Self::accept`].
+    fn close_handle(&self) -> Arc<dyn MultiStreamListenerClose>;
+}
+
+/// Reusable client-side multi-stream transport dialer (such as
+/// `QuicClientEndpoint`, which retains the TLS 1.3 session ticket cache across
+/// reconnects for 0-RTT).
+pub trait MultiStreamDialer: Send + Sync + fmt::Debug + 'static {
+    /// Connects to `endpoint`, writing `initial_primary_payload` onto Stream 0
+    /// (`Primary`) in 0-RTT when a cached TLS ticket is available (falling back
+    /// cleanly to 1-RTT when 0-RTT is unavailable or rejected).
+    fn connect(
+        &self,
+        endpoint: &QuicEndpoint,
+        initial_primary_payload: &[u8],
+        timeout: Duration,
+    ) -> Result<MultiStreamConnection>;
+}
+
+/// Server listening transport feeding `Serializer`'s connection coordinator.
+pub enum ServerTransportListener {
+    ByteStream(TransportListener),
+    MultiStream(Box<dyn MultiStreamListener>),
+}
+
+impl ServerTransportListener {
+    /// Returns the actual bound endpoint for this listener.
+    pub fn local_endpoint(&self) -> io::Result<TransportEndpoint> {
+        match self {
+            Self::ByteStream(listener) => listener.local_endpoint(),
+            Self::MultiStream(listener) => listener.local_endpoint(),
+        }
+    }
+}
+
+/// Connected transport between `wprsd` and `wprsc`: either a single byte
+/// stream (`Unix`, `Tcp`, `Vsock`) or a 3-lane multi-stream connection (`Quic`).
+pub enum TransportConnection {
+    ByteStream(TransportStream),
+    MultiStream(MultiStreamConnection),
+}
+
+impl TransportConnection {
+    /// Returns `true` if this connection supports `SCM_RIGHTS` descriptor
+    /// passing (`Unix` sockets only).
+    #[inline]
+    pub const fn supports_local_fd_passing(&self) -> bool {
+        match self {
+            Self::ByteStream(stream) => stream.supports_local_fd_passing(),
+            Self::MultiStream(_) => false,
+        }
+    }
+
+    /// Returns whether this connection completed a 0-RTT QUIC handshake.
+    #[inline]
+    pub const fn used_0rtt(&self) -> bool {
+        match self {
+            Self::ByteStream(_) => false,
+            Self::MultiStream(conn) => conn.used_0rtt,
+        }
+    }
+
+    /// Immediately closes or shuts down the underlying transport.
+    pub fn close_now(&self, code: u32, reason: &[u8]) {
+        match self {
+            Self::ByteStream(stream) => {
+                let _ = stream.shutdown(Shutdown::Both);
+            },
+            Self::MultiStream(conn) => {
+                conn.close_handle.close(code, reason);
+            },
+        }
+    }
+}
+
+/// Connects a client transport to `endpoint`.
+///
+/// Returns `(connection, initial_payload_already_written)`. For `Quic`
+/// endpoints, `initial_primary_payload` is sent on Stream 0 (`Primary`) during
+/// 0-RTT (with automatic 1-RTT retry on rejection), so the caller skips writing
+/// it again and proceeds directly to reading `ServerHandshake`.
+pub fn connect_client_transport(
+    endpoint: &TransportEndpoint,
+    allow_insecure_tcp: bool,
+    quic_dialer: Option<&Arc<dyn MultiStreamDialer>>,
+    initial_primary_payload: &[u8],
+    handshake_timeout: Duration,
+) -> Result<(TransportConnection, bool)> {
+    endpoint
+        .validate_for_client(allow_insecure_tcp)
+        .location(loc!())?;
+
+    match endpoint {
+        TransportEndpoint::Unix(_)
+        | TransportEndpoint::Tcp { .. }
+        | TransportEndpoint::Vsock { .. } => {
+            let stream = TransportStream::connect(endpoint, allow_insecure_tcp).location(loc!())?;
+            Ok((TransportConnection::ByteStream(stream), false))
+        },
+        TransportEndpoint::Quic(quic_endpoint) => {
+            if let Some(dialer) = quic_dialer {
+                let conn = dialer
+                    .connect(quic_endpoint, initial_primary_payload, handshake_timeout)
+                    .location(loc!())?;
+                return Ok((TransportConnection::MultiStream(conn), true));
+            }
+            #[cfg(not(feature = "quic"))]
+            {
+                let _ = (quic_endpoint, initial_primary_payload, handshake_timeout);
+                bail!("{QUIC_FEATURE_REQUIRED_MSG}");
+            }
+            #[cfg(feature = "quic")]
+            {
+                let dialer = crate::quic::QuicClientEndpoint::connect_default_for_endpoint(
+                    quic_endpoint,
+                    None,
+                )
+                .location(loc!())?;
+                let conn = dialer
+                    .connect(quic_endpoint, initial_primary_payload, handshake_timeout)
+                    .location(loc!())?;
+                Ok((TransportConnection::MultiStream(conn), true))
+            }
+        },
     }
 }
 

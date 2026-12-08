@@ -692,3 +692,69 @@ fn test_wprsc_config_transport_endpoint_and_allow_insecure_tcp_ron_and_cli() {
     cli_enable.apply_to(&mut cfg);
     assert!(cfg.allow_insecure_tcp);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_config_quic_ron_and_cli() {
+    let default_cfg = WprscConfig::default();
+    assert!(!default_cfg.print_quic_id);
+    assert_eq!(default_cfg.fallback_socket, None);
+    assert_eq!(default_cfg.quic_key, None);
+
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    assert!(!printed.contains("print_quic_id"));
+    assert!(printed.contains("fallback_socket: None"));
+
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let ron_cfg: OptionalWprscConfig = opts
+        .from_str(&format!(
+            r#"(
+                socket: "quic://{id}@10.0.0.5:4443",
+                fallback_socket: "/run/user/1000/wprs_fallback.sock",
+                quic_key: "/tmp/client.key",
+            )"#
+        ))
+        .unwrap();
+    let mut cfg = WprscConfig::default();
+    ron_cfg.apply_to(&mut cfg);
+    assert!(cfg.socket.is_quic());
+    assert_eq!(
+        cfg.fallback_socket,
+        Some(TransportEndpoint::Unix(PathBuf::from(
+            "/run/user/1000/wprs_fallback.sock"
+        )))
+    );
+    assert_eq!(cfg.quic_key, Some(PathBuf::from("/tmp/client.key")));
+
+    let cli = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(
+            &[
+                "--print-quic-id",
+                "--fallback-socket",
+                "tcp://127.0.0.1:4444",
+                "--quic-key",
+                "/tmp/override.key",
+            ][..],
+        )
+        .unwrap();
+    cli.apply_to(&mut cfg);
+    assert!(cfg.print_quic_id);
+    assert_eq!(
+        cfg.fallback_socket,
+        Some(TransportEndpoint::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 4444,
+        })
+    );
+    assert_eq!(cfg.quic_key, Some(PathBuf::from("/tmp/override.key")));
+
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--fallback-socket", "quic://0.0.0.0:4443"][..])
+            .is_err()
+    );
+}

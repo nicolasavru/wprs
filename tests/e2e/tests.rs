@@ -15682,7 +15682,9 @@ fn e2e_wprsc_auto_reconnect_stops_on_displaced_and_no_force() {
     let mut rejected_host = MockHost::new();
     let no_force_config = ReconnectConfig {
         endpoint: TransportEndpoint::Unix(h.socket_path()),
+        fallback_endpoint: None,
         allow_insecure_tcp: false,
+        quic_dialer: None,
         connect_options: ClientConnectOptions {
             force: false,
             ..Default::default()
@@ -15791,7 +15793,9 @@ fn e2e_wprsc_auto_reconnect_waits_for_wprsd_startup() {
     let mut fail_host = MockHost::new();
     let fail_cfg = ReconnectConfig {
         endpoint: TransportEndpoint::Unix(socket_path.clone()),
+        fallback_endpoint: None,
         allow_insecure_tcp: false,
+        quic_dialer: None,
         connect_options: ClientConnectOptions::default(),
         auto_reconnect: false,
         initial_backoff: Duration::from_millis(20),
@@ -15814,7 +15818,9 @@ fn e2e_wprsc_auto_reconnect_waits_for_wprsd_startup() {
     let mut host = MockHost::new();
     let cfg = ReconnectConfig {
         endpoint: TransportEndpoint::Unix(socket_path.clone()),
+        fallback_endpoint: None,
         allow_insecure_tcp: false,
+        quic_dialer: None,
         connect_options: ClientConnectOptions::default(),
         auto_reconnect: true,
         initial_backoff: Duration::from_millis(20),
@@ -23185,5 +23191,303 @@ fn e2e_direct_tcp_loopback_session_reconnect_and_displacement() {
             .expect("displacing TCP wprsc #2 toplevel buffer missing.")
             .pixels,
         pixels_v2,
+    );
+}
+
+#[test]
+#[cfg(all(feature = "quic", not(miri)))]
+fn e2e_quic_iroh_wayland_authz_multistream_0rtt_and_displacement() {
+    use std::sync::Arc;
+
+    use wprs::control_server::WprscControlRequest;
+    use wprs::control_server::WprscInfo;
+    use wprs::control_server::WprsdControlRequest;
+    use wprs::control_server::WprsdQuicBootstrapResponse;
+    use wprs::quic::QuicClientEndpoint;
+    use wprs::quic::SecretKey;
+    use wprs::quic::format_endpoint_id;
+    use wprs::serialization::Event;
+    use wprs::serialization::Request;
+    use wprs::serialization::Serializer;
+    use wprs::transport::MultiStreamDialer;
+    use wprs::transport::QuicRelaySetting;
+
+    const MIME_UTF8: &str = "text/plain;charset=utf-8";
+    const KEY_C: u32 = 46;
+
+    let server_key = SecretKey::generate();
+    let client1_key = SecretKey::generate();
+    let server_id_hex = format_endpoint_id(server_key.public());
+
+    let (mut h, _bootstrap, _client1_ep) = E2eHarness::with_quic_auto_reconnect(
+        "quic-iroh-e2e",
+        server_key,
+        client1_key,
+        ClientOptions::default(),
+        true,
+        E2eConfig {
+            allow_local_shm: true,
+            ..E2eConfig::default()
+        },
+    );
+    assert!(h.endpoint().is_quic());
+
+    // Even when both sides enable `allow_local_shm`, QUIC streams never
+    // negotiate `SCM_RIGHTS` local SHM.
+    let initial_caps = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .capabilities
+        .get(Duration::ZERO)
+        .expect("QUIC session must negotiate capabilities.");
+    assert!(!initial_caps.local_shm);
+
+    // 1. Unauthorized peer must be rejected at TLS 1.3 handshake without
+    //    disrupting the active authorized session.
+    let rogue_ep: Arc<dyn MultiStreamDialer> =
+        QuicClientEndpoint::new(SecretKey::generate(), QuicRelaySetting::Disabled, false).unwrap();
+    let rogue_err = Serializer::<Event, Request>::new_client_at_endpoint_with_dialer(
+        h.endpoint(),
+        false,
+        Some(&rogue_ep),
+        ClientConnectOptions::default(),
+    )
+    .err()
+    .expect("unauthorized QUIC peer must be rejected at handshake");
+    assert!(
+        matches!(rogue_err, DisconnectReason::TransportError(_)),
+        "expected TransportError for unauthorized QUIC peer, got {rogue_err:?}"
+    );
+    assert!(h.server.state().serializer.other_end_connected());
+    assert!(!h.client.as_ref().unwrap().state.is_transport_closed());
+
+    // 2. Live control-socket telemetry reports QUIC transport kind, initial
+    //    1-RTT (`quic_used_0rtt == Some(false)`), and server EndpointId/addrs.
+    let wprsd_ctrl = h.temp_dir_path().join("wprsd-ctrl.sock");
+    let wprsc_ctrl = h.temp_dir_path().join("wprsc-ctrl.sock");
+    let _wprsd_ctrl_guard = h.server.start_control_socket(&wprsd_ctrl);
+    let _wprsc_ctrl_guard = h.client.as_ref().unwrap().start_control_socket(&wprsc_ctrl);
+
+    let info_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::Info {
+            include_server: true,
+        })
+        .unwrap(),
+    )
+    .expect("wprsc info over QUIC must succeed");
+    let client_info: WprscInfo = serde_json::from_str(&info_json).unwrap();
+    assert_eq!(client_info.transport_kind.as_deref(), Some("quic"));
+    assert_eq!(client_info.quic_used_0rtt, Some(false));
+    let server_info = client_info
+        .server_info
+        .as_ref()
+        .expect("include_server=true must populate WprsdInfo over QUIC");
+    assert_eq!(
+        server_info.quic_endpoint_id.as_deref(),
+        Some(server_id_hex.as_str())
+    );
+    assert!(!server_info.quic_listen_addrs.is_empty());
+
+    // 3. Surface commit + exact pixel roundtrip over Stream 0 (Primary).
+    let pixels_v1 = make_pattern_frame(160, 120, 83);
+    let (toplevel_v1, _buf_v1) = map_initial_toplevel(
+        &mut h,
+        "QUIC Wayland v1",
+        "org.wprs.e2e.quic",
+        None,
+        160,
+        120,
+        &pixels_v1,
+    );
+    let app_surface_id = toplevel_v1.surface.id();
+    let host_surface = h.host.toplevel_surface(0);
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("QUIC toplevel buffer missing.")
+            .pixels,
+        pixels_v1,
+    );
+
+    // 4. Interactive pointer + keyboard input over Stream 1 (Interactive) AND
+    //    150 KiB multi-chunk clipboard transfer over Stream 2 (Bulk).
+    h.host.pointer_motion(&host_surface, 42.5, 51.25);
+    h.pump_until(DEFAULT_TIMEOUT, "QUIC pointer enter on remote app", |h| {
+        h.app.state.pointer_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppPointerEvent::Enter { surface_id, x, y, .. }
+                    if *surface_id == app_surface_id
+                        && (*x - 42.5).abs() < 1e-3
+                        && (*y - 51.25).abs() < 1e-3
+            )
+        })
+    });
+
+    h.host.keyboard_focus(Some(&host_surface));
+    h.pump_until(DEFAULT_TIMEOUT, "QUIC keyboard enter", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+            )
+        })
+    });
+    h.host.keyboard_key(KEY_C, true);
+    h.pump_until(DEFAULT_TIMEOUT, "QUIC keyboard key press", |h| {
+        h.app.state.keyboard_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppKeyboardEvent::Key {
+                    key: KEY_C,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+    });
+    let key_serial = h
+        .app
+        .state
+        .keyboard_events
+        .iter()
+        .find_map(|ev| match ev {
+            AppKeyboardEvent::Key {
+                serial,
+                key: KEY_C,
+                pressed: true,
+            } => Some(*serial),
+            _ => None,
+        })
+        .expect("QUIC key press serial missing.");
+    h.host.keyboard_key(KEY_C, false);
+
+    let bulk_clipboard: Vec<u8> = (0..150 * 1024)
+        .map(|i| b'a' + ((i * 11 + (i >> 7)) % 26) as u8)
+        .collect();
+    let _app_source = h
+        .app
+        .set_clipboard_selection(MIME_UTF8, bulk_clipboard.clone(), key_serial);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "QUIC host receives remote clipboard offer",
+        |h| {
+            h.host
+                .client_clipboard_mime_types()
+                .is_some_and(|mimes| mimes.iter().any(|m| m == MIME_UTF8))
+        },
+    );
+    let mut host_reader = h.host.request_client_clipboard(MIME_UTF8);
+    let host_received = h.read_pipe_to_end(&mut host_reader, "QUIC Stream 2 bulk clipboard");
+    assert_eq!(host_received, bulk_clipboard);
+
+    // 5. 0-RTT auto-reconnect: drop active server connection while keeping
+    //    wprsd's QuicListener running -> wprsc reconnects automatically using
+    //    its warm TLS ticket cache with `used_0rtt() == true`.
+    h.server.state().serializer.disconnect_active_connection();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "QUIC wprsc auto-reconnects via 0-RTT",
+        |h| {
+            let state = &h.client.as_ref().unwrap().state;
+            state.connected_sessions() == 2 && !state.is_transport_closed()
+        },
+    );
+    h.wait_for_reconnected_session(CompressionMode::Lossless, TileCacheConfig::DEFAULT);
+    assert_eq!(
+        h.client
+            .as_ref()
+            .unwrap()
+            .state
+            .collect_info()
+            .quic_used_0rtt,
+        Some(true),
+        "auto-reconnect reusing persistent QuicClientEndpoint must complete via 0-RTT"
+    );
+
+    let info_0rtt_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::Info {
+            include_server: false,
+        })
+        .unwrap(),
+    )
+    .expect("wprsc info after 0-RTT reconnect must succeed");
+    let info_0rtt: WprscInfo = serde_json::from_str(&info_0rtt_json).unwrap();
+    assert_eq!(info_0rtt.transport_kind.as_deref(), Some("quic"));
+    assert_eq!(info_0rtt.quic_used_0rtt, Some(true));
+
+    // Commit a fresh frame after 0-RTT reconnect and verify pixel parity.
+    let pixels_v2 = make_pattern_frame(160, 120, 97);
+    let buf_v2 = h
+        .app
+        .create_shm_buffer(160, 120, wl_shm::Format::Argb8888, &pixels_v2);
+    toplevel_v1.surface.attach(Some(&buf_v2.wl_buffer), 0, 0);
+    toplevel_v1.surface.damage_buffer(0, 0, 160, 120);
+    toplevel_v1.surface.commit();
+    h.pump_until(DEFAULT_TIMEOUT, "post-0-RTT frame pixels reach host", |h| {
+        h.host
+            .toplevel_buffer(0)
+            .is_some_and(|b| b.pixels == pixels_v2)
+    });
+
+    // 6. Dynamic one-shot `quic_bootstrap` via `wprsd-ctrl.sock` authorizes
+    //    client #2, which displaces client #1 cleanly (`Displaced`, zero
+    //    ping-pong) and receives the resynced toplevel with exact pixels.
+    let client2_key = SecretKey::generate();
+    let client2_id = format_endpoint_id(client2_key.public());
+    let bootstrap_json = send_control_while_pumping(
+        &mut h,
+        &wprsd_ctrl,
+        serde_json::to_string(&WprsdControlRequest::QuicBootstrap {
+            client_id: client2_id,
+            ttl_s: Some(60),
+        })
+        .unwrap(),
+    )
+    .expect("wprsd quic_bootstrap must succeed");
+    let bootstrap_resp: WprsdQuicBootstrapResponse = serde_json::from_str(&bootstrap_json).unwrap();
+    assert_eq!(bootstrap_resp.endpoint_id, server_id_hex);
+    assert!(!bootstrap_resp.direct_addrs.is_empty());
+    assert_eq!(bootstrap_resp.expires_in_s, 60);
+
+    let client2_dialer: Arc<dyn MultiStreamDialer> =
+        QuicClientEndpoint::new(client2_key, QuicRelaySetting::Disabled, false).unwrap();
+    let (mut old_client, mut old_host, _old_host_client) =
+        h.displace_quic_client_on_fresh_host(client2_dialer, ClientOptions::default());
+
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !old_client.state.is_transport_stopped() || old_host.toplevel_count() > 0 {
+        old_client.pump();
+        old_host.dispatch();
+        h.pump_once();
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for displaced QUIC wprsc #1 to stop and tear down windows."
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        old_client.state.disconnect_reason(),
+        Some(DisconnectReason::Displaced),
+    );
+    assert!(old_client.state.is_transport_closed());
+    assert_eq!(old_host.toplevel_count(), 0);
+    old_client.close();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "displacing QUIC wprsc #2 receives resynced toplevel",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|b| b.pixels == pixels_v2)
+        },
     );
 }
