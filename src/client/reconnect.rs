@@ -815,6 +815,7 @@ impl WprsClientState {
     pub fn stop_for_shutdown(&mut self) {
         self.serializer
             .disconnect_with_reason(DisconnectReason::LocalClose);
+        self.loopback_forwarder.clear_all();
         self.last_disconnect_reason = Some(DisconnectReason::LocalClose);
         self.transport_closed = true;
         self.stop_transport_driver();

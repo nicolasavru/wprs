@@ -123,6 +123,8 @@ use crate::local_dmabuf::LocalFdChannel;
 use crate::local_shm::FdChannelMsg;
 use crate::local_shm::LocalShmBuffer;
 use crate::local_shm::LocalShmClientState;
+use crate::loopback_forward::ClientLoopbackForwarder;
+use crate::loopback_forward::LoopbackClientHost;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
@@ -385,6 +387,7 @@ pub struct ClientOptions {
     pub state_dir: Option<PathBuf>,
     pub desktop_env: String,
     pub allow_open_url: bool,
+    pub allow_open_url_loopback: bool,
     pub open_url_command: Option<String>,
 }
 
@@ -401,6 +404,7 @@ impl Default for ClientOptions {
             state_dir: None,
             desktop_env: String::new(),
             allow_open_url: false,
+            allow_open_url_loopback: true,
             open_url_command: None,
         }
     }
@@ -434,6 +438,16 @@ impl CapabilitiesLatch {
             .wait_timeout_while(guard, timeout, |caps| caps.is_none())
             .unwrap();
         guard.clone()
+    }
+
+    /// Returns `true` if `wprsd` confirmed same-host (`local_shm`) transport
+    /// for the current session.
+    pub fn is_local_shm(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|caps| caps.local_shm)
     }
 }
 
@@ -1838,6 +1852,7 @@ pub struct WprsClientState {
     input: InputState,
     selection: SelectionState,
     pub(crate) pipe_pump: PipePump<Self>,
+    pub(crate) loopback_forwarder: ClientLoopbackForwarder<Self>,
 
     pub(crate) serializer: Serializer<Event, Request>,
     remote_display: RemoteDisplay,
@@ -1867,6 +1882,7 @@ pub struct WprsClientState {
     icon_badge_color: HostColor,
     resolved_icon_badge_color: Option<Rgba8>,
     pub(crate) url_opener: UrlOpenService,
+    pub(crate) allow_open_url_loopback: bool,
     pub(crate) compression_mode: CompressionMode,
     pub(crate) tile_cache_l2: TileCacheConfig,
     pub(crate) tile_cache_session_id: [u8; 16],
@@ -1894,6 +1910,17 @@ pub struct WprsClientState {
 impl PipePumpHost for WprsClientState {
     fn pipe_pump_mut(&mut self) -> &mut PipePump<Self> {
         &mut self.pipe_pump
+    }
+}
+
+impl LoopbackClientHost for WprsClientState {
+    fn with_loopback_client<R>(
+        &mut self,
+        f: impl FnOnce(&mut ClientLoopbackForwarder<Self>, &mut dyn FnMut(Event) -> bool) -> R,
+    ) -> R {
+        let writer = self.serializer.writer();
+        let mut send = |event: Event| writer.send(SendType::Object(event));
+        f(&mut self.loopback_forwarder, &mut send)
     }
 }
 
@@ -1951,7 +1978,8 @@ impl WprsClientState {
             globals,
             input: InputState::new(),
             selection: SelectionState::new(),
-            pipe_pump: PipePump::new(lh),
+            pipe_pump: PipePump::new(lh.clone()),
+            loopback_forwarder: ClientLoopbackForwarder::new(lh),
             serializer,
             remote_display: RemoteDisplay::new(),
             object_bimap: BiMap::new(),
@@ -1982,6 +2010,7 @@ impl WprsClientState {
             icon_badge_color: options.icon_badge_color,
             resolved_icon_badge_color,
             url_opener: UrlOpenService::new(options.allow_open_url, options.open_url_command),
+            allow_open_url_loopback: options.allow_open_url_loopback,
             compression_mode: options.compression_mode,
             tile_cache_l2: options.tile_cache_l2,
             tile_cache_session_id: [0u8; 16],
@@ -2378,6 +2407,7 @@ impl WprsClientState {
 
     pub fn on_transport_closed(&mut self) {
         self.transport_closed = true;
+        self.loopback_forwarder.clear_all();
     }
 
     pub fn is_transport_closed(&self) -> bool {
@@ -4777,6 +4807,7 @@ impl WprsClientState {
             .unwrap_or(fallback_reason);
         self.last_disconnect_reason = Some(reason.clone());
         self.serializer.disconnect_active_connection();
+        self.loopback_forwarder.clear_all();
         self.serializer = Serializer::new_disconnected_client();
         self.local_shm.clear();
         self.transport_closed = true;
@@ -4806,6 +4837,7 @@ impl WprsClientState {
             .reset_session(preserve_tile_cache)
             .log_and_ignore(loc!());
         self.pipe_pump.cancel_all(false);
+        self.loopback_forwarder.clear_all();
         self.capabilities.clear();
 
         // Destroy per-session host extension proxies strictly BEFORE destroying
@@ -4914,6 +4946,7 @@ impl Drop for WprsClientState {
         // `"wprsc-decode"` so `read_loop` exits and closes any in-flight
         // `CompressedTileStream` tile channel instead of hanging shutdown.
         self.serializer.disconnect_active_connection();
+        self.loopback_forwarder.clear_all();
         // Destroy host pointer-constraint proxies before `globals` (manager),
         // `input` (`wl_pointer.release`), and `remote_display` (`wl_surface.destroy`)
         // drop.

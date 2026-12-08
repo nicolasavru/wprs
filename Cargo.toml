@@ -40,7 +40,7 @@ crossbeam-channel = "0.5.17"
 enum-as-inner = "0.7.0"
 hashbrown = { version = "0.17.1", default-features = false }
 home = "0.5.12"
-nix = { version = "0.31.3", features = ["fs", "mman", "poll", "socket", "uio", "user"] }
+nix = { version = "0.31.3", features = ["fs", "mman", "net", "poll", "socket", "uio", "user"] }
 num_enum = "0.7.6"
 optional_struct = "0.5.2"
 rav1d = { package = "glycin-ng-rav1d", version = "1.1.1", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }

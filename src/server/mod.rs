@@ -81,6 +81,9 @@ use crate::filtering::ShadowBuffer;
 use crate::local_dmabuf::LocalFdChannel;
 use crate::local_shm::LocalShmServerPool;
 use crate::local_shm::LocalShmServerStats;
+use crate::loopback_forward::LoopbackDialAddrs;
+use crate::loopback_forward::LoopbackServerHost;
+use crate::loopback_forward::ServerLoopbackForwarder;
 use crate::pipe_pump::PipePump;
 use crate::pipe_pump::PipePumpHost;
 use crate::prelude::*;
@@ -950,6 +953,7 @@ pub fn handle_wprsd_control_line(
 pub(crate) struct PendingOpenUrl {
     pub(crate) reply_tx: OpenUrlReplySender,
     pub(crate) sent_at: Instant,
+    pub(crate) loopback_port: Option<u16>,
 }
 
 /// Per-connection state for the currently active `wprsc` client session.
@@ -1042,10 +1046,14 @@ impl ClientSession {
         }
     }
 
-    pub(crate) fn prune_pending_open_urls(&mut self, now: Instant) {
+    pub(crate) fn prune_pending_open_urls(&mut self, now: Instant) -> Vec<u16> {
         let mut expired = Vec::new();
+        let mut revoked_ports = Vec::new();
         self.pending_open_urls.retain(|&id, pending| {
             if pending.reply_tx.is_closed() {
+                if let Some(port) = pending.loopback_port {
+                    revoked_ports.push(port);
+                }
                 return false;
             }
             if now.saturating_duration_since(pending.sent_at) >= OPEN_URL_REQUEST_TIMEOUT {
@@ -1055,11 +1063,15 @@ impl ClientSession {
         });
         for id in expired {
             if let Some(pending) = self.pending_open_urls.remove(&id) {
+                if let Some(port) = pending.loopback_port {
+                    revoked_ports.push(port);
+                }
                 pending
                     .reply_tx
                     .send(Err(anyhow!("Timed out waiting for wprsc to open URL.")));
             }
         }
+        revoked_ports
     }
 
     pub(crate) fn fail_all_pending_open_urls(&mut self, reason: &str) {
@@ -1623,6 +1635,7 @@ pub struct WprsServerState {
     pub session_management_state: SessionManagementState,
     pub fixes_state: FixesState,
     pub(crate) pipe_pump: PipePump<Self>,
+    pub(crate) loopback_forwarder: ServerLoopbackForwarder<Self>,
 
     pub seat: Seat<Self>,
     pub(crate) cursor_status: Option<SmithayCursorImageStatus>,
@@ -1681,8 +1694,19 @@ pub struct WprsServerState {
     systemd_notifier: Option<SystemdNotifier>,
 }
 
+impl LoopbackServerHost for WprsServerState {
+    fn with_loopback_server<R>(
+        &mut self,
+        f: impl FnOnce(&mut ServerLoopbackForwarder<Self>, &mut dyn FnMut(Request) -> bool) -> R,
+    ) -> R {
+        let writer = self.serializer.writer();
+        let mut send = |req: Request| writer.send(SendType::Object(req));
+        f(&mut self.loopback_forwarder, &mut send)
+    }
+}
 impl Drop for WprsServerState {
     fn drop(&mut self) {
+        self.loopback_forwarder.clear_all();
         self.serializer.disconnect_active_connection();
     }
 }
@@ -1799,6 +1823,7 @@ impl WprsServerState {
         };
         let framerate_setting = FramerateSetting::fixed(initial_hz).unwrap_or_default();
 
+        let loopback_forwarder = ServerLoopbackForwarder::new(lh.clone());
         let remote_host_id = state_dir::load_or_create_host_id(state_dir.as_deref());
 
         Ok(Self {
@@ -1863,6 +1888,7 @@ impl WprsServerState {
             session_management_state: SessionManagementState::new(&dh, state_dir),
             fixes_state: FixesState::new::<Self>(&dh),
             pipe_pump,
+            loopback_forwarder,
             seat,
             cursor_status: None,
             next_cursor_seq: 1,
@@ -2074,9 +2100,31 @@ impl WprsServerState {
         id
     }
 
+    /// Overrides the loopback addresses dialed by the server loopback
+    /// forwarder (all addresses are strictly validated to be loopback).
+    pub fn set_loopback_dial_addrs(&mut self, dial_addrs: LoopbackDialAddrs) {
+        self.loopback_forwarder.set_dial_addrs(dial_addrs);
+    }
+
+    /// Returns whether `port` is currently authorized for loopback forwarding
+    /// on this server session.
+    pub fn is_loopback_port_authorized(&self, port: u16) -> bool {
+        self.loopback_forwarder.is_port_authorized(port)
+    }
+
+    /// Returns the number of currently authorized loopback forwarding ports.
+    pub fn authorized_loopback_port_count(&self) -> usize {
+        self.loopback_forwarder.authorized_port_count()
+    }
+
+    /// Returns the number of active forwarded loopback TCP connections.
+    pub fn active_loopback_conn_count(&self) -> usize {
+        self.loopback_forwarder.active_conn_count()
+    }
+
     /// Validates an incoming control-socket `OpenUrl` request, enforces the
-    /// active-connection and in-flight caps, and forwards `Request::OpenUrl` to
-    /// `wprsc`.
+    /// active-connection and in-flight caps, authorizes any detected loopback
+    /// port (`>= 1024`), and forwards `Request::OpenUrl` to `wprsc`.
     pub fn handle_open_url_control_request(&mut self, url: String, reply_tx: OpenUrlReplySender) {
         let validated = match url_open::validate_open_url(&url) {
             Ok(validated) => validated,
@@ -2090,16 +2138,31 @@ impl WprsServerState {
             return;
         }
         let now = Instant::now();
-        let pending_len = {
+        let (pending_len, pruned_ports) = {
             let session = self.session_mut();
-            session.prune_pending_open_urls(now);
-            session.pending_open_urls.len()
+            let pruned = session.prune_pending_open_urls(now);
+            (session.pending_open_urls.len(), pruned)
         };
+        for port in pruned_ports {
+            self.loopback_forwarder.revoke_pending_port_if_unused(port);
+        }
         if pending_len >= MAX_PENDING_OPEN_URL_REQUESTS {
             reply_tx.send(Err(anyhow!(
                 "Too many open-URL requests are already in flight (limit: {MAX_PENDING_OPEN_URL_REQUESTS})."
             )));
             return;
+        }
+        let loopback_target = url_open::detect_loopback_target(&validated);
+        if let Some(target) = loopback_target {
+            let writer = self.serializer.writer();
+            let mut send = |req: Request| writer.send(SendType::Object(req));
+            if let Err(err) = self
+                .loopback_forwarder
+                .authorize_port_pending(target, now, &mut send)
+            {
+                reply_tx.send(Err(err));
+                return;
+            }
         }
         let request_id = self.allocate_open_url_request_id();
         let sent = self
@@ -2110,6 +2173,10 @@ impl WprsServerState {
                 url: validated.into_string(),
             })));
         if !sent {
+            if let Some(target) = loopback_target {
+                self.loopback_forwarder
+                    .revoke_pending_port_if_unused(target.port);
+            }
             reply_tx.send(Err(anyhow!("No wprsc client is currently connected.")));
             return;
         }
@@ -2118,6 +2185,7 @@ impl WprsServerState {
             PendingOpenUrl {
                 reply_tx,
                 sent_at: now,
+                loopback_port: loopback_target.map(|t| t.port),
             },
         );
     }

@@ -19,6 +19,13 @@
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
+use std::io::Read;
+use std::io::Write;
+use std::net::Ipv4Addr;
+use std::net::Shutdown;
+use std::net::SocketAddrV4;
+use std::net::TcpListener;
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -76,6 +83,7 @@ use wprs::client::ReconnectConfig;
 use wprs::client::host_color::derive_host_color;
 use wprs::constants;
 use wprs::control_server;
+use wprs::loopback_forward::LoopbackDialAddrs;
 use wprs::selection::DataControlProtocol;
 use wprs::serialization::ClientConnectOptions;
 use wprs::serialization::CompressionMode;
@@ -20479,4 +20487,319 @@ fn e2e_open_url_disabled_by_default_and_opt_in_forwarding() {
         detached_stderr.contains("No wprsc client is currently connected."),
         "unexpected detached stderr: {detached_stderr}",
     );
+}
+
+fn write_recording_opener_script(records_dir: &Path, script_path: &Path) {
+    fs::create_dir_all(records_dir).expect("Failed to create opener records dir.");
+    let script = format!(
+        concat!(
+            "#!/bin/sh\n",
+            "dir='{dir}'\n",
+            "i=0\n",
+            "while [ -e \"$dir/$i.txt\" ]; do i=$((i + 1)); done\n",
+            "tmp=\"$dir/$i.tmp\"\n",
+            ": > \"$tmp\"\n",
+            "for arg in \"$@\"; do\n",
+            "    printf '%s\\n' \"$arg\" >> \"$tmp\"\n",
+            "done\n",
+            "mv \"$tmp\" \"$dir/$i.txt\"\n",
+        ),
+        dir = records_dir.display(),
+    );
+    fs::write(script_path, script).expect("Failed to write opener recording script.");
+    fs::set_permissions(script_path, fs::Permissions::from_mode(0o755))
+        .expect("Failed to mark opener recording script executable.");
+}
+
+#[test]
+fn e2e_open_url_loopback_forwarding() {
+    let mut h = E2eHarness::with_default_options("open-url-loopback");
+    let ctrl_sock = h.temp_dir_path().join("wprsd-ctrl.sock");
+    let _ctrl_guard = h.server.start_control_socket(&ctrl_sock);
+    let ctrl_str = ctrl_sock.to_str().unwrap().to_string();
+
+    let records_dir = h.temp_dir_path().join("opener-records");
+    let script_path = h.temp_dir_path().join("record-opener.sh");
+    write_recording_opener_script(&records_dir, &script_path);
+    let script_str = script_path.to_string_lossy().into_owned();
+
+    // Route wprsd's loopback dialer to 127.0.0.2 so remote (127.0.0.2) and
+    // local (127.0.0.1) loopback listeners coexist on the test host without
+    // a self-connect loop.
+    let remote_ip = Ipv4Addr::new(127, 0, 0, 2);
+    h.server
+        .state_mut()
+        .set_loopback_dial_addrs(LoopbackDialAddrs::new(Some(remote_ip), None).unwrap());
+
+    // 1. Full OAuth callback roundtrip: wprs-open -> wprsd -> wire -> wprsc
+    //    binds 127.0.0.1:<port> before spawning opener, then tunnels HTTP/1.1
+    //    callback traffic back to the remote server on 127.0.0.2:<port>.
+    h.disconnect_client();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd observes disconnect", |h| {
+        !h.server.state().serializer.other_end_connected()
+    });
+    h.reconnect_client_on_same_host(ClientOptions {
+        allow_open_url: true,
+        allow_open_url_loopback: true,
+        open_url_command: Some(script_str.clone()),
+        ..ClientOptions::default()
+    });
+
+    let remote_listener = TcpListener::bind(SocketAddrV4::new(remote_ip, 0)).unwrap();
+    let oauth_port = remote_listener.local_addr().unwrap().port();
+    assert!(oauth_port >= wprs::url_open::MIN_LOOPBACK_FORWARD_PORT);
+
+    let remote_thread = thread::spawn(move || {
+        let (mut stream, _) = remote_listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(DEFAULT_TIMEOUT))
+            .expect("Failed to set read timeout.");
+        let mut req = Vec::new();
+        stream.read_to_end(&mut req).unwrap();
+        assert!(
+            String::from_utf8_lossy(&req)
+                .starts_with("GET /callback?code=oauth-token-42 HTTP/1.1\r\n"),
+            "unexpected forwarded HTTP request: {:?}",
+            String::from_utf8_lossy(&req),
+        );
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nLOGIN-DONE")
+            .unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+    });
+
+    let oauth_url = format!(
+        "https://accounts.example.com/authorize?client_id=demo&redirect_uri=http%3A%2F%2F127.0.0.1%3A{oauth_port}%2Fcallback"
+    );
+    let open_out =
+        run_wprs_open_while_pumping(&mut h, &["--control-socket", &ctrl_str, &oauth_url], None);
+    assert!(
+        open_out.status.success(),
+        "OAuth wprs-open must succeed; stderr: {}",
+        String::from_utf8_lossy(&open_out.stderr),
+    );
+    assert_eq!(
+        wait_for_recorded_argv(&records_dir, 0),
+        vec!["--", &oauth_url],
+    );
+    assert!(h.server.state().is_loopback_port_authorized(oauth_port));
+
+    let browser_thread = thread::spawn(move || {
+        let mut stream =
+            TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, oauth_port)).unwrap();
+        stream
+            .set_read_timeout(Some(DEFAULT_TIMEOUT))
+            .expect("Failed to set browser read timeout.");
+        stream
+            .write_all(
+                b"GET /callback?code=oauth-token-42 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).unwrap();
+        resp
+    });
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "OAuth callback HTTP roundtrip completes over wprs wire",
+        |h| browser_thread.is_finished() && h.server.state().active_loopback_conn_count() == 0,
+    );
+    let resp = browser_thread.join().unwrap();
+    remote_thread.join().unwrap();
+    assert_eq!(
+        resp,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nLOGIN-DONE"
+    );
+
+    // 2. `--allow-open-url-loopback=false` kill switch skips binding local port
+    //    while still opening the URL.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd observes disconnect before kill switch",
+        |h| !h.server.state().serializer.other_end_connected(),
+    );
+    h.reconnect_client_on_same_host(ClientOptions {
+        allow_open_url: true,
+        allow_open_url_loopback: false,
+        open_url_command: Some(script_str.clone()),
+        ..ClientOptions::default()
+    });
+
+    let kill_port = {
+        let tmp = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        tmp.local_addr().unwrap().port()
+    };
+    let kill_url = format!("http://127.0.0.1:{kill_port}/dev");
+    let kill_out =
+        run_wprs_open_while_pumping(&mut h, &["--control-socket", &ctrl_str, &kill_url], None);
+    assert!(
+        kill_out.status.success(),
+        "wprs-open with loopback kill switch must succeed; stderr: {}",
+        String::from_utf8_lossy(&kill_out.stderr),
+    );
+    assert_eq!(
+        wait_for_recorded_argv(&records_dir, 1),
+        vec!["--", &kill_url],
+    );
+    // Local port must remain unbound because loopback forwarding is disabled.
+    let probe = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, kill_port)).unwrap();
+    drop(probe);
+
+    // 3. Remote AddrInUse fails loudly, does not spawn browser, and revokes
+    //    server port authorization.
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd observes disconnect before AddrInUse",
+        |h| !h.server.state().serializer.other_end_connected(),
+    );
+    h.reconnect_client_on_same_host(ClientOptions {
+        allow_open_url: true,
+        allow_open_url_loopback: true,
+        open_url_command: Some(script_str),
+        ..ClientOptions::default()
+    });
+
+    let busy_listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let busy_port = busy_listener.local_addr().unwrap().port();
+    let busy_url = format!("http://localhost:{busy_port}/busy");
+    let busy_out =
+        run_wprs_open_while_pumping(&mut h, &["--control-socket", &ctrl_str, &busy_url], None);
+    assert!(
+        !busy_out.status.success(),
+        "Remote AddrInUse must fail loudly.",
+    );
+    let busy_stderr = String::from_utf8_lossy(&busy_out.stderr);
+    assert!(
+        busy_stderr.contains("already in use"),
+        "unexpected AddrInUse stderr: {busy_stderr}",
+    );
+    assert!(
+        !records_dir.join("2.txt").exists(),
+        "AddrInUse failure must not launch local browser.",
+    );
+    assert!(
+        !h.server.state().is_loopback_port_authorized(busy_port),
+        "Failed OpenUrlResult must revoke server loopback port authorization.",
+    );
+    drop(busy_listener);
+
+    // 4. Disconnect cleanup immediately unbinds local port and revokes server
+    //    authorization.
+    let disc_port = {
+        let tmp = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        tmp.local_addr().unwrap().port()
+    };
+    let disc_url = format!("http://127.0.0.1:{disc_port}/dev");
+    let disc_out =
+        run_wprs_open_while_pumping(&mut h, &["--control-socket", &ctrl_str, &disc_url], None);
+    assert!(
+        disc_out.status.success(),
+        "wprs-open before disconnect must succeed; stderr: {}",
+        String::from_utf8_lossy(&disc_out.stderr),
+    );
+    assert_eq!(
+        wait_for_recorded_argv(&records_dir, 2),
+        vec!["--", &disc_url],
+    );
+    assert!(h.server.state().is_loopback_port_authorized(disc_port));
+    assert_eq!(
+        TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, disc_port))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AddrInUse,
+        "wprsc must hold local loopback listener while connected.",
+    );
+
+    h.disconnect_client();
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd observes final disconnect", |h| {
+        !h.server.state().serializer.other_end_connected()
+            && h.server.state().authorized_loopback_port_count() == 0
+    });
+    assert_eq!(h.server.state().authorized_loopback_port_count(), 0);
+    let rebound = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, disc_port)).unwrap();
+    drop(rebound);
+
+    // 4b. Browser spawn failure rolls back a newly bound local listener AND
+    //     revokes server port authorization immediately.
+    let nonexistent_opener = h.temp_dir_path().join("no-such-browser-binary");
+    h.reconnect_client_on_same_host(ClientOptions {
+        allow_open_url: true,
+        allow_open_url_loopback: true,
+        open_url_command: Some(nonexistent_opener.to_string_lossy().into_owned()),
+        ..ClientOptions::default()
+    });
+    let rollback_port = {
+        let tmp = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        tmp.local_addr().unwrap().port()
+    };
+    let rollback_url = format!("http://127.0.0.1:{rollback_port}/rollback");
+    let rollback_out = run_wprs_open_while_pumping(
+        &mut h,
+        &["--control-socket", &ctrl_str, &rollback_url],
+        None,
+    );
+    assert!(
+        !rollback_out.status.success(),
+        "Broken opener binary must fail wprs-open.",
+    );
+    assert!(
+        !h.server.state().is_loopback_port_authorized(rollback_port),
+        "Failed browser launch must revoke server port authorization.",
+    );
+    let rollback_probe =
+        TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, rollback_port)).unwrap();
+    drop(rollback_probe);
+
+    // 5. Same-host (`local_shm == true`) session treats local AddrInUse as a
+    //    passthrough (the target app's server is already locally reachable).
+    let local_records_dir = h.temp_dir_path().join("local-opener-records");
+    let local_script_path = h.temp_dir_path().join("local-record-opener.sh");
+    write_recording_opener_script(&local_records_dir, &local_script_path);
+    let mut h_local = E2eHarness::with_config(
+        "open-url-loopback-same-host",
+        ClientOptions {
+            allow_open_url: true,
+            allow_open_url_loopback: true,
+            open_url_command: Some(local_script_path.to_string_lossy().into_owned()),
+            ..ClientOptions::default()
+        },
+        E2eConfig {
+            allow_local_shm: true,
+            ..E2eConfig::default()
+        },
+    );
+    h_local.pump_until(
+        DEFAULT_TIMEOUT,
+        "same-host wprsc observes local_shm capability",
+        |h| {
+            h.client
+                .as_ref()
+                .is_some_and(|c| c.state.capabilities.is_local_shm())
+        },
+    );
+    let local_ctrl_sock = h_local.temp_dir_path().join("wprsd-local-ctrl.sock");
+    let _local_ctrl_guard = h_local.server.start_control_socket(&local_ctrl_sock);
+    let local_ctrl_str = local_ctrl_sock.to_str().unwrap().to_string();
+
+    let same_host_listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let same_host_port = same_host_listener.local_addr().unwrap().port();
+    let same_host_url = format!("http://127.0.0.1:{same_host_port}/local");
+    let same_host_out = run_wprs_open_while_pumping(
+        &mut h_local,
+        &["--control-socket", &local_ctrl_str, &same_host_url],
+        None,
+    );
+    assert!(
+        same_host_out.status.success(),
+        "Same-host AddrInUse must pass through cleanly; stderr: {}",
+        String::from_utf8_lossy(&same_host_out.stderr),
+    );
+    assert_eq!(
+        wait_for_recorded_argv(&local_records_dir, 0),
+        vec!["--", &same_host_url],
+    );
+    drop(same_host_listener);
 }

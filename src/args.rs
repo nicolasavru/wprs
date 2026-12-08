@@ -1622,6 +1622,13 @@ pub fn allow_open_url() -> impl Parser<Option<bool>> {
         .optional()
 }
 
+pub fn allow_open_url_loopback() -> impl Parser<Option<bool>> {
+    bpaf::long("allow-open-url-loopback")
+        .argument::<bool>("BOOL")
+        .help("Allow automatic short-lived local loopback port forwarding for wprs-open URLs and OAuth redirect_uri callbacks when --allow-open-url is enabled (default true).")
+        .optional()
+}
+
 pub fn open_url_command() -> impl Parser<Option<Option<String>>> {
     bpaf::long("open-url-command")
         .argument::<String>("PATH")

@@ -1665,6 +1665,7 @@ impl WprsServerState {
         self.on_idle_notify_disconnected();
         self.on_tablet_disconnected();
         self.clear_text_input_focus();
+        self.loopback_forwarder.clear_all();
         if self.session.is_none() {
             self.teardown_local_dmabuf_session_globals();
             return;
@@ -3702,8 +3703,16 @@ impl WprsServerState {
             return Ok(());
         };
         let outcome = match result.error {
-            None => Ok(()),
+            None => {
+                if let Some(port) = pending.loopback_port {
+                    self.loopback_forwarder.confirm_pending_port(port);
+                }
+                Ok(())
+            },
             Some(msg) => {
+                if let Some(port) = pending.loopback_port {
+                    self.loopback_forwarder.revoke_pending_port_if_unused(port);
+                }
                 let sanitized = url_open::sanitize_open_url_error(&msg);
                 if sanitized.is_empty() {
                     Err(anyhow!("wprsc rejected or failed to open URL."))
@@ -3713,6 +3722,33 @@ impl WprsServerState {
             },
         };
         pending.reply_tx.send(outcome);
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn handle_loopback_open(&mut self, conn_id: u64, port: u16, prefer_ipv6: bool) -> Result<()> {
+        let writer = self.serializer.writer();
+        let mut send = |req: Request| writer.send(SendType::Object(req));
+        self.loopback_forwarder
+            .handle_open(conn_id, port, prefer_ipv6, Instant::now(), &mut send);
+        Ok(())
+    }
+
+    #[instrument(skip(self, data), fields(conn_id, len = data.len()), level = "debug")]
+    fn handle_loopback_data(&mut self, conn_id: u64, data: Vec<u8>) -> Result<()> {
+        let writer = self.serializer.writer();
+        let mut send = |req: Request| writer.send(SendType::Object(req));
+        self.loopback_forwarder
+            .handle_data(conn_id, data, Instant::now(), &mut send);
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn handle_loopback_close(&mut self, conn_id: u64, write_eof: bool) -> Result<()> {
+        let writer = self.serializer.writer();
+        let mut send = |req: Request| writer.send(SendType::Object(req));
+        self.loopback_forwarder
+            .handle_close(conn_id, write_eof, Instant::now(), &mut send);
         Ok(())
     }
 
@@ -3890,6 +3926,17 @@ impl WprsServerState {
                 self.handle_set_tile_cache_config(config)
             },
             RecvType::Object(Event::OpenUrlResult(result)) => self.handle_open_url_result(result),
+            RecvType::Object(Event::LoopbackOpen {
+                conn_id,
+                port,
+                prefer_ipv6,
+            }) => self.handle_loopback_open(conn_id, port, prefer_ipv6),
+            RecvType::Object(Event::LoopbackData { conn_id, data }) => {
+                self.handle_loopback_data(conn_id, data)
+            },
+            RecvType::Object(Event::LoopbackClose { conn_id, write_eof }) => {
+                self.handle_loopback_close(conn_id, write_eof)
+            },
             RecvType::RawBuffer(_) | RecvType::VideoFrame(_) => unreachable!(),
         }
         .log_and_ignore(loc!());
