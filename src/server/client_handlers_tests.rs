@@ -3333,6 +3333,7 @@ fn test_wprsd_collect_info_control_commands_and_wire_query() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn test_wprsd_set_log_level_control_and_wire_events() {
     use std::io;
     use std::time::Duration;

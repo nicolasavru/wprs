@@ -21305,6 +21305,7 @@ fn e2e_cross_machine_file_dnd_bidirectional_and_safety() {
         .accept_dnd_offer(fifo_serial, MIME_URI_LIST, ClientDndAction::Copy);
     h.pump_until(DEFAULT_TIMEOUT, "fifo DnD accepted", |_| {
         fifo_handle.accepted_mime().as_deref() == Some(MIME_URI_LIST)
+            && fifo_handle.chosen_action() == SmithayDndAction::Copy
     });
     h.host.dnd_drop();
     h.pump_until(DEFAULT_TIMEOUT, "fifo DnD drop", |h| {
@@ -21362,6 +21363,7 @@ fn e2e_cross_machine_file_dnd_bidirectional_and_safety() {
         .accept_dnd_offer(https_serial, MIME_URI_LIST, ClientDndAction::Copy);
     h.pump_until(DEFAULT_TIMEOUT, "https DnD accepted", |_| {
         https_handle.accepted_mime().as_deref() == Some(MIME_URI_LIST)
+            && https_handle.chosen_action() == SmithayDndAction::Copy
     });
     h.host.dnd_drop();
     h.pump_until(DEFAULT_TIMEOUT, "https DnD drop", |h| {
