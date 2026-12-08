@@ -99,6 +99,29 @@ def _jpeg_quality(arg: str) -> int:
     return value
 
 
+_MIN_OPUS_BITRATE_KBPS = 16
+_MAX_OPUS_BITRATE_KBPS = 510
+_MAX_PULSE_DEVICE_LEN = 256
+
+
+def _opus_bitrate_kbps(arg: str) -> int:
+  try:
+    value = int(arg)
+  except ValueError as ex:
+    raise argparse.ArgumentTypeError(
+        f'Expected an integer between {_MIN_OPUS_BITRATE_KBPS} and'
+        f' {_MAX_OPUS_BITRATE_KBPS}, got {arg!r}.'
+    ) from ex
+
+  if not _MIN_OPUS_BITRATE_KBPS <= value <= _MAX_OPUS_BITRATE_KBPS:
+    raise argparse.ArgumentTypeError(
+        f'Expected an integer between {_MIN_OPUS_BITRATE_KBPS} and'
+        f' {_MAX_OPUS_BITRATE_KBPS}, got {arg!r}.'
+    )
+  else:
+    return value
+
+
 def xdg_runtime_dir() -> str | None:
   return os.getenv('XDG_RUNTIME_DIR')
 
@@ -511,6 +534,16 @@ def _require_optional_int(
     return value
 
 
+def _require_optional_bool(
+    mapping: Mapping[str, object], key: str
+) -> bool | None:
+  value = mapping.get(key)
+  if value is not None and not isinstance(value, bool):
+    raise ValueError(f'Expected boolean or null for {key!r}.')
+  else:
+    return value
+
+
 def _require_str_list(mapping: Mapping[str, object], key: str) -> list[str]:
   value = mapping.get(key)
   if not isinstance(value, list):
@@ -570,6 +603,7 @@ class SessionRecord:
   audiofwd_unit_name: str | None = None
   audiofwd_pid: int | None = None
   audiofwd_log_file: str | None = None
+  audiofwd_mic_forwarding: bool | None = None
 
   def __post_init__(self) -> None:
     if self.transport not in _VALID_TRANSPORTS:
@@ -617,6 +651,9 @@ class SessionRecord:
         audiofwd_unit_name=_require_optional_str(data, 'audiofwd_unit_name'),
         audiofwd_pid=_require_optional_int(data, 'audiofwd_pid'),
         audiofwd_log_file=_require_optional_str(data, 'audiofwd_log_file'),
+        audiofwd_mic_forwarding=_require_optional_bool(
+            data, 'audiofwd_mic_forwarding'
+        ),
     )
 
 
@@ -1502,6 +1539,24 @@ _AUDIOFWD_INSTALL_HINT = (
 )
 
 
+def _build_audiofwd_cmd(
+    args: argparse.Namespace, audiofwd_socket: str
+) -> list[str]:
+  cmd = [args.audiofwd_path, '--socket', audiofwd_socket]
+  if getattr(args, 'mic_forwarding', False):
+    cmd.append('--mic')
+    mic_device: str | None = getattr(args, 'mic_device', None)
+    if mic_device is not None:
+      cmd.append(f'--mic-device={mic_device}')
+
+    mic_bitrate_kbps: int | None = getattr(args, 'mic_bitrate_kbps', None)
+    if mic_bitrate_kbps is not None:
+      cmd.append(f'--mic-bitrate-kbps={mic_bitrate_kbps}')
+
+  cmd.extend(args.audiofwd_args)
+  return cmd
+
+
 def maybe_start_audiofwd(args: argparse.Namespace) -> None:
   if (
       not getattr(args, 'audio_forwarding', False)
@@ -1510,6 +1565,7 @@ def maybe_start_audiofwd(args: argparse.Namespace) -> None:
   ):
     return
 
+  mic_forwarding = bool(getattr(args, 'mic_forwarding', False))
   dest_hash = get_hashed_destination_params(args)
   audiofwd_socket = get_audiofwd_socket_path(args)
   session_entry = find_session_by_hash(dest_hash)
@@ -1517,6 +1573,7 @@ def maybe_start_audiofwd(args: argparse.Namespace) -> None:
   if (
       record is not None
       and record.audiofwd_socket_path == audiofwd_socket
+      and bool(record.audiofwd_mic_forwarding) == mic_forwarding
       and is_audiofwd_alive(record)
   ):
     return
@@ -1530,7 +1587,7 @@ def maybe_start_audiofwd(args: argparse.Namespace) -> None:
   if record is not None:
     stop_session_audiofwd(record)
 
-  cmd = [args.audiofwd_path, '--socket', audiofwd_socket, *args.audiofwd_args]
+  cmd = _build_audiofwd_cmd(args, audiofwd_socket)
   audiofwd_unit_name, audiofwd_pid, audiofwd_log_file = _start_helper(
       args.destination,
       dest_hash,
@@ -1545,6 +1602,7 @@ def maybe_start_audiofwd(args: argparse.Namespace) -> None:
     record.audiofwd_unit_name = audiofwd_unit_name
     record.audiofwd_pid = audiofwd_pid
     record.audiofwd_log_file = audiofwd_log_file
+    record.audiofwd_mic_forwarding = mic_forwarding
     save_session_record(record)
 
 
@@ -3498,6 +3556,9 @@ def _session_record_summary(record: SessionRecord) -> dict[str, Any]:
       log_file=record.audiofwd_log_file,
   )
   if audiofwd_summary is not None:
+    if record.audiofwd_mic_forwarding is not None:
+      audiofwd_summary['mic_forwarding'] = record.audiofwd_mic_forwarding
+
     summary['audiofwd'] = audiofwd_summary
 
   fidofwd_summary = _helper_record_summary(
@@ -3970,9 +4031,17 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
             if helper_sup == 'systemd' and helper.get('unit_name')
             else (f'pid={helper.get("pid")}' if helper.get('pid') else '-')
         )
+        mic_suffix = ''
+        if helper_name == 'audiofwd' and isinstance(
+            helper.get('mic_forwarding'), bool
+        ):
+          mic_suffix = (
+              f'  mic={"enabled" if helper["mic_forwarding"] else "disabled"}'
+          )
+
         lines.append(
             f'  {helper_name + ":":<10} {helper_status}'
-            f'  supervisor={helper_sup}  target={helper_target}'
+            f'  supervisor={helper_sup}  target={helper_target}{mic_suffix}'
         )
 
   for name, sock in (local.get('sockets') or {}).items():
@@ -4000,11 +4069,16 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
     for item in sessions_list:
       if isinstance(item, Mapping):
         st = 'active' if item.get('alive') else 'stopped'
-        helper_parts = [
-            f'{name}={"active" if helper.get("alive") else "stopped"}'
-            for name in ('audiofwd', 'fidofwd')
-            if isinstance(helper := item.get(name), Mapping)
-        ]
+        helper_parts: list[str] = []
+        for name in ('audiofwd', 'fidofwd'):
+          helper = item.get(name)
+          if isinstance(helper, Mapping):
+            helper_st = 'active' if helper.get('alive') else 'stopped'
+            if name == 'audiofwd' and helper.get('mic_forwarding') is True:
+              helper_st = f'{helper_st}+mic'
+
+            helper_parts.append(f'{name}={helper_st}')
+
         helper_suffix = (
             ', ' + ', '.join(helper_parts) if helper_parts else ''
         )
@@ -6320,6 +6394,13 @@ _LAUNCHER_CONFIG_SPECS: Mapping[str, _LauncherOptionSpec] = {
         'audiofwd_remote_socket', 'optional_non_empty_str', None
     ),
     'audiofwd_args': _LauncherOptionSpec('audiofwd_args', 'args_list', ()),
+    'mic_forwarding': _LauncherOptionSpec('mic_forwarding', 'bool', False),
+    'mic_device': _LauncherOptionSpec(
+        'mic_device', 'optional_pulse_device', None
+    ),
+    'mic_bitrate_kbps': _LauncherOptionSpec(
+        'mic_bitrate_kbps', 'optional_opus_bitrate_kbps', None
+    ),
     'fido_forwarding': _LauncherOptionSpec('fido_forwarding', 'bool', False),
     'fidofwd_path': _LauncherOptionSpec(
         'fidofwd_path', 'non_empty_str', 'fidofwd'
@@ -6378,6 +6459,20 @@ def _validate_non_empty_no_ctrl(value: str, label: str) -> str:
     raise ValueError(
         f'{label} must be non-empty and must not contain CR, LF, or NUL'
         ' characters.'
+    )
+  else:
+    return value
+
+
+def _validate_pulse_device(value: str, label: str) -> str:
+  if (
+      not value
+      or len(value) > _MAX_PULSE_DEVICE_LEN
+      or not all(0x21 <= ord(ch) <= 0x7E for ch in value)
+  ):
+    raise ValueError(
+        f'{label} must be 1..={_MAX_PULSE_DEVICE_LEN} printable ASCII'
+        ' characters without whitespace or control characters.'
     )
   else:
     return value
@@ -6442,6 +6537,37 @@ def _validate_config_value(
       raise ValueError(
           f'Invalid value for {key!r} in config file {path!r}: must be'
           ' non-empty and must not contain CR, LF, or NUL characters.'
+      )
+    else:
+      return value
+
+  elif spec.kind == 'optional_pulse_device':
+    if value is None:
+      return None
+
+    if not isinstance(value, str):
+      raise ValueError(
+          f'Invalid value for {key!r} in config file {path!r}: expected'
+          f' string or null, got {type(value).__name__}.'
+      )
+
+    return _validate_pulse_device(
+        value, f'Invalid value for {key!r} in config file {path!r}'
+    )
+
+  elif spec.kind == 'optional_opus_bitrate_kbps':
+    if value is None:
+      return None
+
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not _MIN_OPUS_BITRATE_KBPS <= value <= _MAX_OPUS_BITRATE_KBPS
+    ):
+      raise ValueError(
+          f'Invalid value for {key!r} in config file {path!r}: expected'
+          f' integer in {_MIN_OPUS_BITRATE_KBPS}..={_MAX_OPUS_BITRATE_KBPS}'
+          ' or null.'
       )
     else:
       return value
@@ -6549,6 +6675,15 @@ def load_launcher_config(
     raise ValueError(
         f'Invalid config file {path!r}: title_prefix, title_prefix_hostname,'
         ' and title_prefix_fqdn are mutually exclusive.'
+    )
+
+  if (
+      resolved.get('mic_forwarding') is True
+      and resolved.get('audio_forwarding') is False
+  ):
+    raise ValueError(
+        f'Invalid config file {path!r}: mic_forwarding cannot be true when'
+        ' audio_forwarding is false.'
     )
 
   return resolved
@@ -6669,6 +6804,21 @@ class _WprsArgumentParser(argparse.ArgumentParser):
         )
       except ValueError as ex:
         self.error(str(ex))
+
+    mic_device = getattr(parsed, 'mic_device', None)
+    if mic_device is not None:
+      try:
+        _validate_pulse_device(mic_device, '--mic-device')
+      except ValueError as ex:
+        self.error(str(ex))
+
+    if getattr(parsed, 'mic_forwarding', False) and not getattr(
+        parsed, 'audio_forwarding', False
+    ):
+      self.error(
+          '--mic-forwarding requires --audio-forwarding=True (cannot enable'
+          ' mic forwarding while audio forwarding is disabled).'
+      )
 
     if subcmd == 'detach':
       has_all = bool(getattr(parsed, 'all', False))
@@ -6814,6 +6964,35 @@ def build_parser() -> argparse.ArgumentParser:
       default=argparse.SUPPRESS,
       metavar='ARGS',
       help='Extra arguments passed to local audiofwd.',
+  )
+  parser.add_argument(
+      '--mic-forwarding',
+      type=boolean,
+      choices=[True, False],
+      default=argparse.SUPPRESS,
+      help=(
+          'Opt in to reverse mono Opus microphone forwarding over the audiofwd'
+          ' tunnel (default False).'
+      ),
+  )
+  parser.add_argument(
+      '--mic-device',
+      default=argparse.SUPPRESS,
+      metavar='DEVICE',
+      help=(
+          'Optional local PulseAudio/PipeWire microphone capture source passed'
+          ' to audiofwd --mic-device when --mic-forwarding is enabled.'
+      ),
+  )
+  parser.add_argument(
+      '--mic-bitrate-kbps',
+      type=_opus_bitrate_kbps,
+      default=argparse.SUPPRESS,
+      metavar='KBPS',
+      help=(
+          'Optional reverse microphone Opus bitrate in kbps (16..510) passed to'
+          ' audiofwd --mic-bitrate-kbps when --mic-forwarding is enabled.'
+      ),
   )
   parser.add_argument(
       '--fido-forwarding',

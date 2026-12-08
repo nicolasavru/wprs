@@ -24,6 +24,10 @@ fn cli_args_parse_defaults_and_overrides() {
     assert_eq!(defaults.min_jitter_ms, 40);
     assert_eq!(defaults.max_jitter_ms, 240);
     assert!(defaults.reconnect);
+    assert!(!defaults.mic);
+    assert_eq!(defaults.mic_device, None);
+    assert_eq!(defaults.mic_bitrate_kbps, DEFAULT_MIC_BITRATE_KBPS);
+    assert!(defaults.mic_dtx);
     assert_eq!(defaults.log_level, "info");
 
     let jitter = build_jitter_config(defaults.min_jitter_ms, defaults.max_jitter_ms).unwrap();
@@ -45,6 +49,12 @@ fn cli_args_parse_defaults_and_overrides() {
         "--max-jitter-ms",
         "300",
         "--reconnect=false",
+        "--mic",
+        "--mic-device",
+        "alsa_input.usb-mic",
+        "--mic-bitrate-kbps",
+        "48",
+        "--mic-dtx=false",
         "--log-level",
         "debug",
     ])
@@ -56,9 +66,20 @@ fn cli_args_parse_defaults_and_overrides() {
     assert_eq!(custom.min_jitter_ms, 60);
     assert_eq!(custom.max_jitter_ms, 300);
     assert!(!custom.reconnect);
+    assert!(custom.mic);
+    assert_eq!(custom.mic_device.as_deref(), Some("alsa_input.usb-mic"));
+    assert_eq!(custom.mic_bitrate_kbps, 48);
+    assert!(!custom.mic_dtx);
     assert_eq!(custom.log_level, "debug");
+
+    // Explicit `--mic=false` and space-separated `--mic-dtx false` parse cleanly.
+    let explicit = Args::try_parse_from(["audiofwd", "--mic=false", "--mic-dtx", "false"]).unwrap();
+    assert!(!explicit.mic);
+    assert!(!explicit.mic_dtx);
 
     assert!(build_jitter_config(10, 240).is_err());
     assert!(build_jitter_config(100, 60).is_err());
     assert!(Args::try_parse_from(["audiofwd", "--bitrate-kbps", "10"]).is_err());
+    assert!(Args::try_parse_from(["audiofwd", "--mic-bitrate-kbps", "10"]).is_err());
+    assert!(Args::try_parse_from(["audiofwd", "--mic-bitrate-kbps", "600"]).is_err());
 }

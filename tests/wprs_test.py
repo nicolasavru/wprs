@@ -3,6 +3,7 @@
 import argparse
 from collections.abc import Sequence
 import contextlib
+import dataclasses
 import getpass
 import hashlib
 import importlib.machinery
@@ -11562,6 +11563,323 @@ class AudiofwdIntegrationTest(_WprsTestCase):
         '- audio-host (ssh, active, audiofwd=active, fidofwd=active)', human_all
     )
     self.assertIn('- plain-host (ssh, active)\n', human_all + '\n')
+
+  def test_mic_forwarding_defaults_config_precedence_and_validation(
+      self,
+  ) -> None:
+    # Disabled by default.
+    defaults = self.parse_args(['myhost', 'attach'])
+    self.assertFalse(defaults.mic_forwarding)
+    self.assertIsNone(defaults.mic_device)
+    self.assertIsNone(defaults.mic_bitrate_kbps)
+
+    # Config file settings apply when CLI flags are omitted, and CLI overrides.
+    self._write_json(
+        wprs.default_config_file_path(),
+        {
+            'mic_forwarding': True,
+            'mic_device': 'alsa_input.usb-mic',
+            'mic_bitrate_kbps': 48,
+        },
+    )
+    from_cfg = self.parse_args(['myhost', 'attach'])
+    self.assertTrue(from_cfg.mic_forwarding)
+    self.assertEqual(from_cfg.mic_device, 'alsa_input.usb-mic')
+    self.assertEqual(from_cfg.mic_bitrate_kbps, 48)
+
+    overridden = self.parse_args([
+        '--mic-forwarding=false',
+        '--mic-device=@DEFAULT_SOURCE@',
+        '--mic-bitrate-kbps=24',
+        'myhost',
+        'attach',
+    ])
+    self.assertFalse(overridden.mic_forwarding)
+    self.assertEqual(overridden.mic_device, '@DEFAULT_SOURCE@')
+    self.assertEqual(overridden.mic_bitrate_kbps, 24)
+
+    # Explicit JSON nulls for optional mic_device and mic_bitrate_kbps.
+    self._write_json(
+        wprs.default_config_file_path(),
+        {
+            'mic_forwarding': False,
+            'mic_device': None,
+            'mic_bitrate_kbps': None,
+        },
+    )
+    from_nulls = self.parse_args(['myhost', 'attach'])
+    self.assertFalse(from_nulls.mic_forwarding)
+    self.assertIsNone(from_nulls.mic_device)
+    self.assertIsNone(from_nulls.mic_bitrate_kbps)
+
+    # Reject invalid JSON config values loudly.
+    bad_configs: list[tuple[str, dict[str, object]]] = [
+        ('mic_bool_str', {'mic_forwarding': 'true'}),
+        ('mic_bool_int', {'mic_forwarding': 1}),
+        ('mic_bool_null', {'mic_forwarding': None}),
+        (
+            'mic_with_audio_false',
+            {'audio_forwarding': False, 'mic_forwarding': True},
+        ),
+        ('mic_dev_int', {'mic_device': 42}),
+        ('mic_dev_empty', {'mic_device': ''}),
+        ('mic_dev_space', {'mic_device': 'bad device'}),
+        ('mic_dev_tab', {'mic_device': 'bad\tdevice'}),
+        ('mic_dev_nl', {'mic_device': 'bad\ndevice'}),
+        ('mic_dev_nul', {'mic_device': 'bad\0device'}),
+        ('mic_dev_too_long', {'mic_device': 'a' * 257}),
+        ('mic_bitrate_bool', {'mic_bitrate_kbps': True}),
+        ('mic_bitrate_str', {'mic_bitrate_kbps': '30'}),
+        ('mic_bitrate_low', {'mic_bitrate_kbps': 15}),
+        ('mic_bitrate_high', {'mic_bitrate_kbps': 511}),
+    ]
+    for label, payload in bad_configs:
+      cfg_path = self._write_json(
+          os.path.join(self.config_dir, f'bad_{label}.json'), payload
+      )
+      with self.subTest(case=label):
+        with self.assertRaises(ValueError):
+          wprs.load_launcher_config(cfg_path, required=True)
+
+    # Reject invalid CLI values and cross-flag combinations.
+    self._write_json(wprs.default_config_file_path(), {})
+    bad_cli_invocations = [
+        [
+            '--audio-forwarding=false',
+            '--mic-forwarding=true',
+            'myhost',
+            'attach',
+        ],
+        ['--mic-device=', 'myhost', 'attach'],
+        ['--mic-device=bad device', 'myhost', 'attach'],
+        ['--mic-device=bad\tdevice', 'myhost', 'attach'],
+        ['--mic-device=bad\ndevice', 'myhost', 'attach'],
+        ['--mic-device=bad\0device', 'myhost', 'attach'],
+        ['--mic-bitrate-kbps=15', 'myhost', 'attach'],
+        ['--mic-bitrate-kbps=511', 'myhost', 'attach'],
+        ['--mic-bitrate-kbps=abc', 'myhost', 'attach'],
+    ]
+    for argv in bad_cli_invocations:
+      with self.subTest(argv=argv):
+        with contextlib.redirect_stderr(io.StringIO()):
+          with self.assertRaises(SystemExit) as cm:
+            self.parse_args(argv)
+
+        self.assertEqual(cm.exception.code, 2)
+
+    # Config mic_forwarding=true combined with CLI --audio-forwarding=false fails.
+    self._write_json(wprs.default_config_file_path(), {'mic_forwarding': True})
+    with contextlib.redirect_stderr(io.StringIO()):
+      with self.assertRaises(SystemExit) as cm:
+        self.parse_args(['--audio-forwarding=false', 'myhost', 'attach'])
+
+    self.assertEqual(cm.exception.code, 2)
+
+  def test_mic_forwarding_cli_spawn_toggle_restart_skip_local_and_info(
+      self,
+  ) -> None:
+    dest_hash = '1234abcd5678ef901234abcd5678ef90'
+    fake_audiofwd = self._make_fake_audiofwd_bin()
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'has_systemd_user', autospec=True, return_value=False
+        )
+    )
+
+    # Create autospec instances BEFORE patching subprocess.Popen.
+    proc1 = mock.create_autospec(subprocess.Popen, instance=True)
+    proc1.pid = 8102
+    proc2 = mock.create_autospec(subprocess.Popen, instance=True)
+    proc2.pid = 8103
+
+    # Local and direct destinations silently skip audiofwd even with --mic-forwarding=true.
+    mock_popen = self.enter_context(
+        mock.patch.object(subprocess, 'Popen', autospec=True)
+    )
+    for dest in ('localhost', 'unix:///tmp/wprs.sock', 'tcp://127.0.0.1:4444'):
+      local_args = self.parse_args([
+          '--mic-forwarding=true',
+          '--mic-device=alsa_input.usb',
+          '--mic-bitrate-kbps=32',
+          dest,
+          'attach',
+      ])
+      wprs.maybe_start_audiofwd(local_args)
+
+    self.assertEqual(mock_popen.mock_calls, [])
+
+    # Save an active session record so maybe_start_audiofwd updates it.
+    audio_sock = wprs._audiofwd_socket_path_for_hash(dest_hash)
+    record = wprs.SessionRecord(
+        version=1,
+        destination='mic-host',
+        destination_hash=dest_hash,
+        supervisor='detached',
+        unit_name=None,
+        pid=8101,
+        log_file=None,
+        socket_path=os.path.join(self.runtime_dir, f'wprs_{dest_hash}.sock'),
+        control_socket_path=os.path.join(
+            self.runtime_dir, f'wprsc-ctrl_{dest_hash}.sock'
+        ),
+        wprsc_cmd=['wprsc'],
+        wprsc_env={},
+        ssh_tunnel_args=[],
+        started_at='2026-12-08T00:00:00Z',
+        transport='ssh',
+    )
+    wprs.save_session_record(record)
+
+    mock_popen.side_effect = [proc1, proc2]
+    mock_pid_alive = self.enter_context(
+        mock.patch.object(wprs, 'is_pid_alive', autospec=True, return_value=True)
+    )
+    mock_stop_detached = self.enter_context(
+        mock.patch.object(wprs, 'stop_detached_pid', autospec=True)
+    )
+
+    # 1. Start with --mic-forwarding=true + device + bitrate -> passes all flags.
+    args_mic_on = self.parse_args([
+        f'--audiofwd-path={fake_audiofwd}',
+        '--mic-forwarding=true',
+        '--mic-device=alsa_input.usb',
+        '--mic-bitrate-kbps=40',
+        '--audiofwd-args=--min-jitter-ms=60',
+        'mic-host',
+        'attach',
+    ])
+    wprs.maybe_start_audiofwd(args_mic_on)
+    self.assertEqual(
+        mock_popen.mock_calls[0].args[0],
+        [
+            fake_audiofwd,
+            '--socket',
+            audio_sock,
+            '--mic',
+            '--mic-device=alsa_input.usb',
+            '--mic-bitrate-kbps=40',
+            '--min-jitter-ms=60',
+        ],
+    )
+    entry1 = wprs.find_session_by_hash(dest_hash)
+    assert entry1 is not None
+    self.assertIs(entry1[1].audiofwd_mic_forwarding, True)
+
+    # Re-attaching with the same mic_forwarding=True reuses live audiofwd.
+    wprs.maybe_start_audiofwd(args_mic_on)
+    self.assertEqual(len(mock_popen.mock_calls), 1)
+
+    # Verify wprs info (human + JSON + multi-session) displays mic=enabled & active+mic.
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_binary',
+            autospec=True,
+            return_value={
+                'path': '/usr/bin/wprsc',
+                'build_info': {
+                    'version': '0.1.0',
+                    'simd_tier': 'avx2',
+                    'schema_hash': 'same1234',
+                    'features': [],
+                },
+                'error': None,
+            },
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_resolve_local_wprsd_binary_path',
+            autospec=True,
+            return_value=None,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_check_ssh_control_master_silent',
+            autospec=True,
+            return_value=False,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_remote_doctor',
+            autospec=True,
+            return_value={'reachable': False, 'error': 'offline'},
+        )
+    )
+    snap_on, _ = wprs.collect_info_snapshot(
+        self.parse_args(['info', 'mic-host'])
+    )
+    self.assertIs(snap_on['local']['session']['audiofwd']['mic_forwarding'], True)
+    human_on = wprs.format_info_human(snap_on)
+    self.assertIn(
+        '  audiofwd:  active  supervisor=detached  target=pid=8102  mic=enabled',
+        human_on,
+    )
+    snap_all_on, _ = wprs.collect_info_snapshot(self.parse_args(['info']))
+    self.assertIn(
+        '- mic-host (ssh, active, audiofwd=active+mic)',
+        wprs.format_info_human(snap_all_on),
+    )
+
+    # 2. Toggling to --mic-forwarding=false stops old audiofwd and restarts without --mic!
+    args_mic_off = self.parse_args([
+        f'--audiofwd-path={fake_audiofwd}',
+        '--mic-forwarding=false',
+        '--mic-device=alsa_input.usb',
+        '--mic-bitrate-kbps=40',
+        'mic-host',
+        'attach',
+    ])
+    wprs.maybe_start_audiofwd(args_mic_off)
+    self.assertEqual(
+        mock_stop_detached.mock_calls,
+        [mock.call(8102, label='audiofwd', kill_on_timeout=True)],
+    )
+    self.assertEqual(
+        mock_popen.mock_calls[1].args[0],
+        [fake_audiofwd, '--socket', audio_sock],
+    )
+    entry2 = wprs.find_session_by_hash(dest_hash)
+    assert entry2 is not None
+    self.assertIs(entry2[1].audiofwd_mic_forwarding, False)
+
+    snap_off, _ = wprs.collect_info_snapshot(
+        self.parse_args(['info', 'mic-host'])
+    )
+    self.assertIs(
+        snap_off['local']['session']['audiofwd']['mic_forwarding'], False
+    )
+    self.assertIn(
+        '  audiofwd:  active  supervisor=detached  target=pid=8103'
+        '  mic=disabled',
+        wprs.format_info_human(snap_off),
+    )
+    snap_all_off, _ = wprs.collect_info_snapshot(self.parse_args(['info']))
+    self.assertIn(
+        '- mic-host (ssh, active, audiofwd=active)',
+        wprs.format_info_human(snap_all_off),
+    )
+
+    # SessionRecord.from_dict rejects non-bool audiofwd_mic_forwarding.
+    bad_dict = dataclasses.asdict(entry2[1])
+    bad_dict['audiofwd_mic_forwarding'] = 'yes'
+    with self.assertRaises(ValueError):
+      wprs.SessionRecord.from_dict(bad_dict)
+
+    _ = mock_pid_alive
 
 
 if __name__ == '__main__':
