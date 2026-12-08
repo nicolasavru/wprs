@@ -3,13 +3,13 @@ Section: unknown
 Priority: optional
 Maintainer: Nicolas Avrutin <rasputin@google.com>
 Standards-Version: 4.0.0
-Build-Depends: build-essential, debhelper-compat (= 13), pkg-config, libxkbcommon-dev, libwayland-dev, cmake, nasm [amd64 i386]
+Build-Depends: build-essential, debhelper-compat (= 13), pkg-config, libxkbcommon-dev, libwayland-dev, cmake, nasm [amd64]
 Vcs-browser: https://github.com/wayland-transpositor/wprs
 Homepage: https://github.com/wayland-transpositor/wprs
 Rules-Requires-Root: no
 
 Package: wprs
-Architecture: i386 amd64
-Depends: ${misc:Depends}, ${shlibs:Depends}
-Recommends: python3, openssh-client, openssh-server
+Architecture: amd64 arm64
+Depends: ${misc:Depends}, ${shlibs:Depends}, python3
+Recommends: openssh-client, openssh-server, xwayland, xdg-utils
 Description: xpra, but for wayland, and written in rust

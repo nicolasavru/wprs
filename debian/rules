@@ -2,7 +2,7 @@
 #
 # You can test this locally with
 # ```
-# dpkg-buildpackage --sanitize-env -us -uc -b -d -rfakeroot
+# dpkg-buildpackage --sanitize-env -us -uc -b
 # ```
 #
 # `dh clean` will remove any dangling files afterwards
@@ -12,7 +12,13 @@ export DH_VERBOSE = 1
 	dh $@
 
 override_dh_auto_build:
-	cargo build --profile=release-lto
+	cargo build --locked --profile=release-lto --bins
+
+override_dh_auto_clean:
+	rm -rf target
+
+override_dh_installsystemduser:
+	dh_installsystemduser --no-enable
 
 # Skip `dh_dwz`: `dwz` multifile optimization moves shared DWARF into an
 # external `.dwz` file and rewrites cross-unit DIE references in a way that
@@ -23,7 +29,8 @@ override_dh_dwz:
 # symbolized stack traces with `file:line:col` and inlined frames on panic;
 # compress DWARF sections with zlib (`SHF_COMPRESSED`) to reduce installed size.
 override_dh_strip:
-	objcopy --compress-debug-sections=zlib debian/wprs/usr/bin/wprs-open
-	objcopy --compress-debug-sections=zlib debian/wprs/usr/bin/wprsc
-	objcopy --compress-debug-sections=zlib debian/wprs/usr/bin/wprsd
-	objcopy --compress-debug-sections=zlib debian/wprs/usr/bin/xwayland-xdg-shell
+	for bin in debian/wprs/usr/bin/*; do \
+		if readelf -h "$$bin" >/dev/null 2>&1; then \
+			objcopy --compress-debug-sections=zlib "$$bin"; \
+		fi; \
+	done

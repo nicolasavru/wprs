@@ -1,2 +1,3 @@
 disable wprsd.service
 disable wprsd.socket
+disable xwayland-xdg-shell.service
