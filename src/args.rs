@@ -1431,6 +1431,111 @@ pub fn xwayland_wayland_debug() -> impl Parser<Option<bool>> {
         .optional()
 }
 
+/// CLI/config selector for Linux DMA-BUF (`zwp_linux_dmabuf_v1`) support in
+/// `wprsd`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub enum DmabufMode {
+    /// Probe hardware DRM render nodes automatically and fall back cleanly to
+    /// headless `wl_shm`-only mode if no hardware GPU / EGL backend is present.
+    #[default]
+    Auto,
+    /// Require hardware DMA-BUF + EGL/GLES readback; fail startup if
+    /// unavailable or compiled without the `dmabuf` feature.
+    On,
+    /// Never touch `/dev/dri` or `libEGL.so.1` and never advertise
+    /// `zwp_linux_dmabuf_v1` or `wp_linux_drm_syncobj_manager_v1`.
+    Off,
+}
+
+#[derive(Deserialize)]
+enum DmabufModeNamed {
+    #[serde(alias = "auto")]
+    Auto,
+    #[serde(alias = "on")]
+    On,
+    #[serde(alias = "off")]
+    Off,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DmabufModeRaw {
+    Named(DmabufModeNamed),
+    String(String),
+}
+
+impl<'de> Deserialize<'de> for DmabufMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match DmabufModeRaw::deserialize(deserializer)? {
+            DmabufModeRaw::Named(DmabufModeNamed::Auto) => Ok(Self::Auto),
+            DmabufModeRaw::Named(DmabufModeNamed::On) => Ok(Self::On),
+            DmabufModeRaw::Named(DmabufModeNamed::Off) => Ok(Self::Off),
+            DmabufModeRaw::String(s) => Self::from_str(&s).map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+impl fmt::Display for DmabufMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        })
+    }
+}
+
+impl FromStr for DmabufMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            _ => bail!("invalid dmabuf mode {s:?}: expected \"auto\", \"on\", or \"off\""),
+        }
+    }
+}
+
+/// Configuration for `wprsd`'s Linux DMA-BUF + GLES readback subsystem.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DmabufConfig {
+    pub mode: DmabufMode,
+    pub drm_render_node: Option<PathBuf>,
+}
+
+impl DmabufConfig {
+    pub const fn off() -> Self {
+        Self {
+            mode: DmabufMode::Off,
+            drm_render_node: None,
+        }
+    }
+}
+
+pub fn dmabuf() -> impl Parser<Option<DmabufMode>> {
+    bpaf::long("dmabuf")
+        .argument::<String>("MODE")
+        .help("Linux DMA-BUF support in wprsd: auto (default; hardware DRM render nodes only, headless wl_shm fallback), on (require hardware DMA-BUF), or off.")
+        .parse(|s| DmabufMode::from_str(&s))
+        .optional()
+}
+
+pub fn drm_render_node() -> impl Parser<Option<Option<PathBuf>>> {
+    bpaf::long("drm-render-node")
+        .argument::<PathBuf>("PATH")
+        .help("Explicit DRM render node path (for example /dev/dri/renderD128) for linux-dmabuf GLES readback.")
+        .parse(|path| {
+            if path.as_os_str().is_empty() {
+                bail!("Invalid --drm-render-node: expected a non-empty device path.");
+            }
+            Ok(path)
+        })
+        .optional()
+        .map(|path| path.map(Some))
+}
+
 pub fn force() -> impl Parser<Option<bool>> {
     let force = bpaf::long("force")
         .help("Disconnect any already-connected wprsc client on wprsd (default).")

@@ -19,6 +19,8 @@ use std::collections::hash_map::Entry;
 use std::mem;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
+#[cfg(feature = "dmabuf")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Condvar;
@@ -26,6 +28,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(feature = "dmabuf")]
+use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::input::InputTime;
 use smithay::input::Seat;
 use smithay::input::SeatState;
@@ -51,6 +55,8 @@ use smithay::wayland::compositor;
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
+#[cfg(feature = "dmabuf")]
+use smithay::wayland::dmabuf::DmabufState;
 use smithay::wayland::fixes::FixesState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
@@ -69,6 +75,7 @@ use smithay::wayland::xdg_system_bell::XdgSystemBellState;
 use smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager;
 
 use crate::args::AdaptiveHybridConfig;
+use crate::args::DmabufConfig;
 use crate::args::FramerateSetting;
 use crate::args::VideoModeConfig;
 use crate::compositor_utils;
@@ -121,6 +128,7 @@ use crate::video::tracker::VideoModeTracker;
 
 pub mod client_handlers;
 pub mod data_device;
+pub mod dmabuf;
 mod encode_worker;
 pub mod link_estimator;
 pub mod session_management;
@@ -131,6 +139,11 @@ mod tests;
 mod touch;
 
 use data_device::WprsDataDeviceState;
+#[cfg(feature = "dmabuf")]
+use dmabuf::DmabufBackend;
+#[cfg(feature = "dmabuf")]
+use dmabuf::InFlightDmabufReadback;
+use dmabuf::SurfaceDmabufState;
 use encode_worker::EncodeJobDone;
 use encode_worker::EncodeJobOutcome;
 use encode_worker::EncodePipeline;
@@ -251,6 +264,9 @@ pub(crate) struct TrackedSurfaceState {
     /// deferred backpressure flushes, released when replaced, detached, or
     /// destroyed.
     pub(crate) committed_wl_buffer: Option<WlBuffer>,
+    /// Per-surface DMA-BUF CPU backing, generation counter, and unread pending
+    /// dmabuf commit state.
+    pub(crate) dmabuf: SurfaceDmabufState,
 }
 
 impl TrackedSurfaceState {
@@ -1444,6 +1460,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             .lock()
             .unwrap();
         tracked.set_committed_wl_buffer(None);
+        tracked.dmabuf.clear();
         let surface_state = &tracked.state;
 
         state.on_pointer_constraint_surface_destroyed(surface_state.id);
@@ -1596,6 +1613,21 @@ pub struct WprsServerState {
     // move to GTK4.
     pub kde_decoration_state: KdeDecorationState,
     pub shm_state: ShmState,
+    #[cfg(feature = "dmabuf")]
+    pub dmabuf_state: DmabufState,
+    #[cfg(feature = "dmabuf")]
+    pub(crate) dmabuf_supported_formats: FormatSet,
+    /// Active hardware DMA-BUF backend + `"wprsd-gl-readback"` worker thread.
+    ///
+    /// Drop-order invariant: declared BEFORE `in_flight_dmabuf_readbacks` so
+    /// shutdown joins `"wprsd-gl-readback"` before releasing any in-flight
+    /// `WlBuffer` or signaling its `DrmSyncPoint`.
+    #[cfg(feature = "dmabuf")]
+    pub(crate) dmabuf_backend: Option<DmabufBackend>,
+    #[cfg(feature = "dmabuf")]
+    pub(crate) in_flight_dmabuf_readbacks: HashMap<u64, InFlightDmabufReadback>,
+    #[cfg(feature = "dmabuf")]
+    pub(crate) next_dmabuf_job_id: u64,
     pub seat_state: SeatState<Self>,
     pub output_manager_state: OutputManagerState,
     pub data_device_state: WprsDataDeviceState,
@@ -1731,6 +1763,42 @@ impl WprsServerState {
         kde_server_side_decorations: bool,
         state_dir: Option<PathBuf>,
     ) -> Result<Self> {
+        Self::new_with_dmabuf(
+            dh,
+            lh,
+            serializer,
+            xwayland_display,
+            frame_interval,
+            kde_server_side_decorations,
+            state_dir,
+            DmabufConfig::off(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_dmabuf(
+        dh: DisplayHandle,
+        lh: LoopHandle<'static, Self>,
+        serializer: Serializer<Request, Event>,
+        xwayland_display: Option<u32>,
+        frame_interval: Duration,
+        kde_server_side_decorations: bool,
+        state_dir: Option<PathBuf>,
+        dmabuf_config: DmabufConfig,
+    ) -> Result<Self> {
+        #[cfg(feature = "dmabuf")]
+        let (dmabuf_state, dmabuf_supported_formats, dmabuf_backend) = {
+            let mut dmabuf_state = DmabufState::new();
+            let backend = DmabufBackend::init(&dmabuf_config, &dh, &lh, &mut dmabuf_state)?;
+            let formats = backend
+                .as_ref()
+                .map(|b| b.supported_formats.clone())
+                .unwrap_or_default();
+            (dmabuf_state, formats, backend)
+        };
+        #[cfg(not(feature = "dmabuf"))]
+        dmabuf::init_dmabuf_disabled(&dmabuf_config)?;
+
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "wprs");
         let _keyboard = seat
@@ -1811,6 +1879,16 @@ impl WprsServerState {
             xdg_decoration_state: XdgDecorationState::new::<Self>(&dh),
             kde_decoration_state: KdeDecorationState::new::<Self>(&dh, kde_default_decoration_mode),
             shm_state: ShmState::new::<Self>(&dh, Vec::new()),
+            #[cfg(feature = "dmabuf")]
+            dmabuf_state,
+            #[cfg(feature = "dmabuf")]
+            dmabuf_supported_formats,
+            #[cfg(feature = "dmabuf")]
+            dmabuf_backend,
+            #[cfg(feature = "dmabuf")]
+            in_flight_dmabuf_readbacks: HashMap::new(),
+            #[cfg(feature = "dmabuf")]
+            next_dmabuf_job_id: 0,
             seat_state,
             output_manager_state: OutputManagerState::new_with_xdg_output::<Self>(&dh),
             data_device_state: WprsDataDeviceState::new(&dh),
@@ -2327,6 +2405,47 @@ impl WprsServerState {
             .map_or(0, |session| session.frame_backpressure.deferred_len())
     }
 
+    /// Returns whether the hardware Linux DMA-BUF backend is active and
+    /// advertising `zwp_linux_dmabuf_v1`.
+    #[inline]
+    pub fn is_dmabuf_enabled(&self) -> bool {
+        #[cfg(feature = "dmabuf")]
+        {
+            self.dmabuf_backend.is_some()
+        }
+        #[cfg(not(feature = "dmabuf"))]
+        {
+            false
+        }
+    }
+
+    /// Returns the DRM render node path opened for Linux DMA-BUF GLES readback,
+    /// or `None` when running in `wl_shm`-only mode.
+    #[cfg(feature = "dmabuf")]
+    #[inline]
+    pub fn dmabuf_render_node_path(&self) -> Option<&Path> {
+        self.dmabuf_backend
+            .as_ref()
+            .map(|backend| backend.render_node_path.as_path())
+    }
+
+    /// Returns whether `surface_id` currently has a GLES dmabuf readback job
+    /// running on `"wprsd-gl-readback"`.
+    #[inline]
+    pub(crate) fn has_dmabuf_readback_in_flight(&self, surface_id: WlSurfaceId) -> bool {
+        #[cfg(feature = "dmabuf")]
+        {
+            self.in_flight_dmabuf_readbacks
+                .values()
+                .any(|job| job.surface_id == surface_id)
+        }
+        #[cfg(not(feature = "dmabuf"))]
+        {
+            let _ = surface_id;
+            false
+        }
+    }
+
     /// Returns whether an off-main-thread Phase-B encode job is currently running.
     pub fn has_encode_in_flight(&self) -> bool {
         self.encode_in_flight.is_some()
@@ -2751,7 +2870,8 @@ impl WprsServerState {
                 if state.active_session().is_some_and(|session| {
                     session.frame_backpressure.is_deferred(surface_id)
                         || session.is_surface_paused(surface_id)
-                }) {
+                }) || state.has_dmabuf_readback_in_flight(surface_id)
+                {
                     state.hold_frame_callbacks(
                         &surface,
                         surface_id,
@@ -2782,6 +2902,8 @@ impl WprsServerState {
     }
 
     pub(crate) fn release_unthrottled_held_frame_callbacks(&mut self) {
+        #[cfg(feature = "dmabuf")]
+        let dmabuf_in_flight = &self.in_flight_dmabuf_readbacks;
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -2790,8 +2912,15 @@ impl WprsServerState {
         }
         let mut ready = Vec::new();
         session.surfaces.retain(|&surface_id, surface_state| {
+            #[cfg(feature = "dmabuf")]
+            let readback_in_flight = dmabuf_in_flight
+                .values()
+                .any(|job| job.surface_id == surface_id);
+            #[cfg(not(feature = "dmabuf"))]
+            let readback_in_flight = false;
             if !surface_state.paused
                 && !session.frame_backpressure.is_deferred(surface_id)
+                && !readback_in_flight
                 && let Some(held) = surface_state.held_frame_callbacks.take()
             {
                 ready.push((surface_id, held));
@@ -2905,6 +3034,7 @@ impl WprsServerState {
                     pending_toplevel_icon: None,
                     toplevel_icon: None,
                     committed_wl_buffer: None,
+                    dmabuf: SurfaceDmabufState::default(),
                 }))
             })
         });

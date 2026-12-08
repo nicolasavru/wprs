@@ -93,13 +93,16 @@ quote = { version = "1.0.47", default-features = false }
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
 
 [features]
-default = ["av1", "rav1d-asm", "dbus"]
+default = ["av1", "rav1d-asm", "dbus", "dmabuf"]
 # Enables per-surface AV1 video mode (SVT-AV1 encoder + rav1d decoder + yuv).
 av1 = ["dep:rav1d", "dep:yuv", "dep:hwcodec-svt-av1-src", "dep:cmake"]
 # Enables hand-tuned x86/ARM64 assembly kernels inside rav1d.
 rav1d-asm = ["av1", "rav1d/asm", "rav1d/asm_arm64_dotprod", "rav1d/asm_arm64_i8mm"]
 # Enables host D-Bus session lock/unlock monitoring via zbus.
 dbus = ["dep:zbus"]
+# Enables Linux DMA-BUF (`zwp_linux_dmabuf_v1`), explicit sync
+# (`wp_linux_drm_syncobj_manager_v1`), and worker-thread GLES readback in `wprsd`.
+dmabuf = ["smithay/backend_drm", "smithay/backend_egl", "smithay/renderer_gl"]
 # Enables exporting data to the Tracy profiler.
 # NOTE: opens a port on localhost.
 # NOTE: breaks client reconnection due to sigpipe handling.

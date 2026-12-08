@@ -78,6 +78,20 @@ impl<'a, T: 'a + Copy> BufferPointer<'a, T> {
         }
     }
 
+    /// Constructs a [`BufferPointer`] borrowing `slice` for reads.
+    #[inline]
+    pub fn from_slice(slice: &'a [T]) -> Self {
+        let ptr = NonNull::from(slice).cast::<T>();
+        // SAFETY:
+        // Operation: `BufferPointer::new_unchecked(ptr, slice.len(), PhantomData)`.
+        // Contract from `new_unchecked`: `ptr` must be aligned for `T` and
+        // valid for reads of `slice.len()` elements for `'a`.
+        // Evidence: `slice` is a live shared Rust slice `&'a [T]`, so its base
+        // pointer is non-null, aligned for `T`, and valid for reads of
+        // `slice.len()` elements throughout `'a`.
+        unsafe { Self::new_unchecked(ptr, slice.len(), PhantomData) }
+    }
+
     #[inline]
     pub fn ptr(self) -> *const T {
         self.ptr.as_ptr()

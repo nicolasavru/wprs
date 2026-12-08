@@ -471,3 +471,79 @@ fn test_wprsd_config_control_socket_ron_and_cli() {
         PathBuf::from("/tmp/cli-wprsd-ctrl.sock")
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_config_dmabuf_ron_and_cli() {
+    let default_cfg = WprsdConfig::default();
+    assert_eq!(default_cfg.dmabuf, DmabufMode::Auto);
+    assert_eq!(default_cfg.drm_render_node, None);
+
+    // Pretty RON print-default roundtrip preserves `dmabuf` and `drm_render_node`.
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    assert!(printed.contains("dmabuf: Auto"), "printed RON:\n{printed}");
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let parsed: OptionalWprsdConfig = opts.from_str(&printed).unwrap();
+    let mut roundtrip = WprsdConfig::default();
+    parsed.apply_to(&mut roundtrip);
+    assert_eq!(roundtrip, default_cfg);
+
+    // RON overrides (both enum variant and lowercase string form).
+    let ron_opt: OptionalWprsdConfig = opts
+        .from_str(r#"(dmabuf: On, drm_render_node: "/dev/dri/renderD129")"#)
+        .unwrap();
+    let mut cfg = WprsdConfig::default();
+    ron_opt.apply_to(&mut cfg);
+    let empty: &[&str] = &[];
+    let empty_cli = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(empty)
+        .unwrap();
+    assert_eq!(empty_cli.dmabuf, None);
+    assert_eq!(empty_cli.drm_render_node, None);
+    empty_cli.apply_to(&mut cfg);
+    assert_eq!(cfg.dmabuf, DmabufMode::On);
+    assert_eq!(
+        cfg.drm_render_node,
+        Some(PathBuf::from("/dev/dri/renderD129"))
+    );
+
+    let ron_str_opt: OptionalWprsdConfig = opts
+        .from_str(r#"(dmabuf: "off", drm_render_node: Some(None))"#)
+        .unwrap();
+    ron_str_opt.apply_to(&mut cfg);
+    assert_eq!(cfg.dmabuf, DmabufMode::Off);
+    assert_eq!(cfg.drm_render_node, None);
+
+    assert!(
+        opts.from_str::<OptionalWprsdConfig>("(dmabuf: Invalid)")
+            .is_err()
+    );
+
+    // CLI flags override RON cleanly.
+    let cli_opt = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(&["--dmabuf", "on", "--drm-render-node", "/dev/dri/renderD128"][..])
+        .unwrap();
+    cli_opt.apply_to(&mut cfg);
+    assert_eq!(cfg.dmabuf, DmabufMode::On);
+    assert_eq!(
+        cfg.drm_render_node,
+        Some(PathBuf::from("/dev/dri/renderD128"))
+    );
+
+    let cli_off = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(&["--dmabuf", "off"][..])
+        .unwrap();
+    cli_off.apply_to(&mut cfg);
+    assert_eq!(cfg.dmabuf, DmabufMode::Off);
+
+    assert!(
+        OptionalWprsdConfig::args_parser()
+            .to_options()
+            .run_inner(&["--dmabuf", "bogus"][..])
+            .is_err()
+    );
+}

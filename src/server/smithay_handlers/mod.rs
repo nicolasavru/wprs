@@ -40,6 +40,8 @@ pub use idle_notify::IdleNotifyManagerState;
 pub use keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitManagerState;
 pub use pointer_constraints::PointerConstraintsManagerState;
 pub use session_management::SessionManagementState;
+#[cfg(feature = "dmabuf")]
+use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ClientData;
@@ -50,6 +52,18 @@ use smithay::reexports::wayland_server::protocol::wl_output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::CompositorClientState;
+#[cfg(feature = "dmabuf")]
+use smithay::wayland::dmabuf::DmabufGlobal;
+#[cfg(feature = "dmabuf")]
+use smithay::wayland::dmabuf::DmabufHandler;
+#[cfg(feature = "dmabuf")]
+use smithay::wayland::dmabuf::DmabufState;
+#[cfg(feature = "dmabuf")]
+use smithay::wayland::dmabuf::ImportNotifier;
+#[cfg(feature = "dmabuf")]
+use smithay::wayland::drm_syncobj::DrmSyncobjHandler;
+#[cfg(feature = "dmabuf")]
+use smithay::wayland::drm_syncobj::DrmSyncobjState;
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::shm::ShmHandler;
 use smithay::wayland::shm::ShmState;
@@ -83,6 +97,8 @@ use crate::serialization::Request;
 use crate::serialization::SendType;
 use crate::serialization::SerializerWriter;
 use crate::server::WprsServerState;
+#[cfg(feature = "dmabuf")]
+use crate::server::dmabuf;
 
 pub struct ClientState {
     id: ClientId,
@@ -125,6 +141,45 @@ impl BufferHandler for WprsServerState {
 impl ShmHandler for WprsServerState {
     fn shm_state(&self) -> &ShmState {
         &self.shm_state
+    }
+}
+
+#[cfg(feature = "dmabuf")]
+impl DmabufHandler for WprsServerState {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    #[instrument(skip(self, _global, dmabuf, notifier), level = "debug")]
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        dmabuf: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        match dmabuf::validate_dmabuf_import(&dmabuf, &self.dmabuf_supported_formats) {
+            Ok(_) => {
+                if let Err(err) = notifier.successful::<Self>() {
+                    debug!(
+                        ?err,
+                        "Client disconnected before dmabuf import notification completed."
+                    );
+                }
+            },
+            Err(err) => {
+                debug!(?err, "Rejected zwp_linux_dmabuf_v1 buffer import.");
+                notifier.failed();
+            },
+        }
+    }
+}
+
+#[cfg(feature = "dmabuf")]
+impl DrmSyncobjHandler for WprsServerState {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.dmabuf_backend
+            .as_mut()
+            .and_then(|backend| backend.drm_syncobj_state.as_mut())
     }
 }
 

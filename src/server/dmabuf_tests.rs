@@ -1,0 +1,1401 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#[cfg(feature = "dmabuf")]
+use std::fs::File;
+#[cfg(feature = "dmabuf")]
+use std::io::Write;
+#[cfg(feature = "dmabuf")]
+use std::os::unix::net::UnixStream;
+#[cfg(feature = "dmabuf")]
+use std::path::PathBuf;
+#[cfg(feature = "dmabuf")]
+use std::sync::Arc;
+#[cfg(feature = "dmabuf")]
+use std::sync::atomic::AtomicUsize;
+#[cfg(feature = "dmabuf")]
+use std::sync::atomic::Ordering;
+#[cfg(feature = "dmabuf")]
+use std::time::Duration;
+
+#[cfg(feature = "dmabuf")]
+use nix::unistd::pipe;
+#[cfg(feature = "dmabuf")]
+use smithay::backend::allocator::Format;
+#[cfg(feature = "dmabuf")]
+use smithay::backend::allocator::Modifier;
+#[cfg(feature = "dmabuf")]
+use smithay::backend::egl::native::EGLSurfacelessDisplay;
+#[cfg(feature = "dmabuf")]
+use smithay::backend::renderer::ImportMem;
+#[cfg(feature = "dmabuf")]
+use smithay::reexports::calloop::EventLoop;
+#[cfg(feature = "dmabuf")]
+use smithay::reexports::wayland_server::Display;
+#[cfg(feature = "dmabuf")]
+use smithay_client_toolkit::reexports::client::Connection;
+#[cfg(feature = "dmabuf")]
+use smithay_client_toolkit::reexports::client::Dispatch;
+#[cfg(feature = "dmabuf")]
+use smithay_client_toolkit::reexports::client::QueueHandle;
+#[cfg(feature = "dmabuf")]
+use smithay_client_toolkit::reexports::client::event_created_child;
+#[cfg(feature = "dmabuf")]
+use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer as ClientWlBuffer;
+#[cfg(feature = "dmabuf")]
+use smithay_client_toolkit::reexports::client::protocol::wl_compositor::WlCompositor;
+#[cfg(feature = "dmabuf")]
+use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+#[cfg(feature = "dmabuf")]
+use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface as ClientWlSurface;
+#[cfg(feature = "dmabuf")]
+use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1;
+#[cfg(feature = "dmabuf")]
+use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1;
+#[cfg(feature = "dmabuf")]
+use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1;
+
+use super::*;
+#[cfg(feature = "dmabuf")]
+use crate::serialization::Event;
+#[cfg(feature = "dmabuf")]
+use crate::serialization::RecvType;
+#[cfg(feature = "dmabuf")]
+use crate::serialization::Request;
+#[cfg(feature = "dmabuf")]
+use crate::serialization::Serializer;
+#[cfg(feature = "dmabuf")]
+use crate::serialization::wayland::BufferAssignment;
+#[cfg(feature = "dmabuf")]
+use crate::serialization::wayland::SurfaceRequestPayload;
+#[cfg(feature = "dmabuf")]
+use crate::server::LockedSurfaceState;
+#[cfg(feature = "dmabuf")]
+use crate::server::smithay_handlers::ClientState;
+
+#[test]
+fn test_plan_dmabuf_read_rect() {
+    let full = DmabufReadRect::full(100, 100);
+
+    // Without matching prior CPU backing, always read back full frame.
+    let small = [Rectangle::new(10, 10, 5, 5)];
+    assert_eq!(plan_dmabuf_read_rect(100, 100, Some(&small), false), full);
+
+    // Missing or empty damage falls back to full frame.
+    assert_eq!(plan_dmabuf_read_rect(100, 100, None, true), full);
+    assert_eq!(plan_dmabuf_read_rect(100, 100, Some(&[]), true), full);
+
+    // Clamped bounding box strictly below 75% of area uses partial readback.
+    let multi = [
+        Rectangle::new(-10, 5, 30, 10),
+        Rectangle::new(15, 10, 25, 20),
+    ];
+    assert_eq!(
+        plan_dmabuf_read_rect(100, 100, Some(&multi), true),
+        DmabufReadRect {
+            x: 0,
+            y: 5,
+            w: 40,
+            h: 25,
+        }
+    );
+
+    // Exact 75% threshold falls back to full frame (`< 75%` is strict).
+    let exact_75 = [Rectangle::new(0, 0, 75, 100)];
+    assert_eq!(plan_dmabuf_read_rect(100, 100, Some(&exact_75), true), full);
+
+    // Just under 75% (74 * 100 = 7400 < 7500) stays partial.
+    let under_75 = [Rectangle::new(0, 0, 74, 100)];
+    assert_eq!(
+        plan_dmabuf_read_rect(100, 100, Some(&under_75), true),
+        DmabufReadRect {
+            x: 0,
+            y: 0,
+            w: 74,
+            h: 100,
+        }
+    );
+
+    // Completely out-of-bounds or zero-sized damage falls back conservatively
+    // to full frame rather than producing an empty GL read rect.
+    let oob = [
+        Rectangle::new(100, 100, 10, 10),
+        Rectangle::new(-20, -20, 10, 10),
+        Rectangle::new(5, 5, 0, 10),
+        Rectangle::new(5, 5, 10, -2),
+    ];
+    assert_eq!(plan_dmabuf_read_rect(100, 100, Some(&oob), true), full);
+
+    // Saturating coordinates (`x + w` overflowing `i32::MAX`) clamp cleanly.
+    let huge = [Rectangle::new(80, 90, i32::MAX, i32::MAX)];
+    assert_eq!(
+        plan_dmabuf_read_rect(100, 100, Some(&huge), true),
+        DmabufReadRect {
+            x: 80,
+            y: 90,
+            w: 20,
+            h: 10,
+        }
+    );
+}
+
+#[test]
+fn test_dmabuf_cpu_backing_splicing_and_reset() {
+    let meta = BufferMetadata {
+        width: 4,
+        height: 3,
+        stride: 16,
+        format: BufferFormat::Argb8888,
+    };
+
+    // Reject non-tightly-packed stride and wrong byte lengths.
+    let bad_stride = BufferMetadata { stride: 20, ..meta };
+    assert!(DmabufCpuBacking::new_full(bad_stride, vec![0u8; 60]).is_err());
+    assert!(DmabufCpuBacking::new_full(meta, vec![0u8; 44]).is_err());
+
+    let mut initial = Vec::with_capacity(4 * 3 * 4);
+    for y in 0..3u8 {
+        for x in 0..4u8 {
+            initial.extend_from_slice(&[x, y, 0x10, 0xFF]);
+        }
+    }
+    let mut backing = DmabufCpuBacking::new_full(meta, initial.clone()).unwrap();
+    assert!(backing.matches(meta));
+    assert_eq!(backing.metadata(), meta);
+
+    // Splice a 2x2 sub-rectangle at (1, 1) and verify exact byte layout.
+    let patch_rect = DmabufReadRect {
+        x: 1,
+        y: 1,
+        w: 2,
+        h: 2,
+    };
+    let patch_pixels = vec![
+        0xA1, 0xA2, 0xA3, 0x80, 0xB1, 0xB2, 0xB3, 0x90, // row y = 1, x = 1..3
+        0xC1, 0xC2, 0xC3, 0xA0, 0xD1, 0xD2, 0xD3, 0xB0, // row y = 2, x = 1..3
+    ];
+    backing
+        .apply_readback(meta, patch_rect, patch_pixels)
+        .unwrap();
+
+    let mut expected = initial;
+    expected[16 + 4..16 + 12].copy_from_slice(&[0xA1, 0xA2, 0xA3, 0x80, 0xB1, 0xB2, 0xB3, 0x90]);
+    expected[32 + 4..32 + 12].copy_from_slice(&[0xC1, 0xC2, 0xC3, 0xA0, 0xD1, 0xD2, 0xD3, 0xB0]);
+    assert_eq!(backing.pixels(), expected.as_slice());
+
+    // Verify `BufferPointer::from_slice` view matches backing bytes (Miri-checked).
+    let mut copied = vec![0u8; expected.len()];
+    backing
+        .as_buffer_pointer()
+        .copy_to_nonoverlapping(&mut copied);
+    assert_eq!(copied, expected);
+
+    // Reject out-of-bounds partial rect and mismatched format partial splice.
+    assert!(
+        backing
+            .apply_readback(
+                meta,
+                DmabufReadRect {
+                    x: 3,
+                    y: 0,
+                    w: 2,
+                    h: 1,
+                },
+                vec![0u8; 8],
+            )
+            .is_err()
+    );
+    let xrgb_meta = BufferMetadata {
+        format: BufferFormat::Xrgb8888,
+        ..meta
+    };
+    assert!(
+        backing
+            .apply_readback(
+                xrgb_meta,
+                DmabufReadRect {
+                    x: 0,
+                    y: 0,
+                    w: 1,
+                    h: 1,
+                },
+                vec![0u8; 4],
+            )
+            .is_err()
+    );
+
+    // Full readback cleanly resets dimensions and format.
+    let resized_meta = BufferMetadata {
+        width: 2,
+        height: 2,
+        stride: 8,
+        format: BufferFormat::Xrgb8888,
+    };
+    let resized_pixels = vec![0x55u8; 16];
+    backing
+        .apply_readback(
+            resized_meta,
+            DmabufReadRect::full(2, 2),
+            resized_pixels.clone(),
+        )
+        .unwrap();
+    assert_eq!(backing.metadata(), resized_meta);
+    assert_eq!(backing.pixels(), resized_pixels.as_slice());
+}
+
+#[test]
+fn test_gles_pixel_swizzle_and_alpha_normalization() {
+    let rgba = [0x11u8, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0x00];
+
+    let mut bgra = rgba;
+    rgba_to_bgra_in_place(&mut bgra);
+    assert_eq!(bgra, [0x33, 0x22, 0x11, 0x44, 0xCC, 0xBB, 0xAA, 0x00]);
+
+    let mut bgrx = rgba;
+    rgba_to_bgrx_in_place(&mut bgrx);
+    assert_eq!(bgrx, [0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0xFF]);
+
+    let mut forced = bgra;
+    force_opaque_alpha_in_place(&mut forced);
+    assert_eq!(forced, [0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0xFF]);
+
+    assert_eq!(
+        copy_and_convert_gles_pixels(&rgba, true, BufferFormat::Argb8888),
+        bgra
+    );
+    assert_eq!(
+        copy_and_convert_gles_pixels(&rgba, true, BufferFormat::Xrgb8888),
+        bgrx
+    );
+    assert_eq!(
+        copy_and_convert_gles_pixels(&bgra, false, BufferFormat::Argb8888),
+        bgra
+    );
+    assert_eq!(
+        copy_and_convert_gles_pixels(&bgra, false, BufferFormat::Xrgb8888),
+        bgrx
+    );
+}
+
+#[test]
+fn test_validate_dmabuf_import_params_and_target_format() {
+    assert_eq!(
+        target_buffer_format_for_fourcc(Fourcc::Argb8888),
+        BufferFormat::Argb8888
+    );
+    assert_eq!(
+        target_buffer_format_for_fourcc(Fourcc::Abgr8888),
+        BufferFormat::Argb8888
+    );
+    assert_eq!(
+        target_buffer_format_for_fourcc(Fourcc::Abgr2101010),
+        BufferFormat::Argb8888
+    );
+    assert_eq!(
+        target_buffer_format_for_fourcc(Fourcc::Xrgb8888),
+        BufferFormat::Xrgb8888
+    );
+    assert_eq!(
+        target_buffer_format_for_fourcc(Fourcc::Nv12),
+        BufferFormat::Xrgb8888
+    );
+
+    let ok = validate_dmabuf_import_params(64, 32, 1, true, BufferFormat::Argb8888).unwrap();
+    assert_eq!(
+        ok,
+        BufferMetadata {
+            width: 64,
+            height: 32,
+            stride: 256,
+            format: BufferFormat::Argb8888,
+        }
+    );
+
+    assert!(validate_dmabuf_import_params(64, 32, 0, true, BufferFormat::Argb8888).is_err());
+    assert!(validate_dmabuf_import_params(64, 32, 1, false, BufferFormat::Argb8888).is_err());
+    assert!(validate_dmabuf_import_params(0, 32, 1, true, BufferFormat::Argb8888).is_err());
+    assert!(validate_dmabuf_import_params(64, -1, 1, true, BufferFormat::Argb8888).is_err());
+    assert!(validate_dmabuf_import_params(i32::MAX, 1, 1, true, BufferFormat::Argb8888).is_err());
+    assert!(
+        validate_dmabuf_import_params(32_768, 32_768, 1, true, BufferFormat::Argb8888).is_err()
+    );
+}
+
+#[test]
+fn test_surface_dmabuf_state_generations_and_failure() {
+    let mut st = SurfaceDmabufState::default();
+    let meta = BufferMetadata {
+        width: 2,
+        height: 2,
+        stride: 8,
+        format: BufferFormat::Argb8888,
+    };
+
+    st.readback_in_flight = Some(1);
+    let gen0 = st.generation;
+    assert!(
+        st.apply_completed_readback(1, gen0, meta, DmabufReadRect::full(2, 2), vec![7u8; 16])
+            .unwrap()
+    );
+    assert_eq!(st.readback_in_flight, None);
+    assert!(st.has_matching_backing(meta));
+
+    // Clear bumps generation and drops backing; stale completion is ignored.
+    st.clear();
+    assert!(!st.has_matching_backing(meta));
+    assert!(
+        !st.apply_completed_readback(2, gen0, meta, DmabufReadRect::full(2, 2), vec![9u8; 16])
+            .unwrap()
+    );
+    assert!(st.cpu_backing.is_none());
+
+    // Current-generation failure invalidates backing and marks full readback damage.
+    let gen1 = st.generation;
+    assert!(
+        st.apply_completed_readback(3, gen1, meta, DmabufReadRect::full(2, 2), vec![3u8; 16])
+            .unwrap()
+    );
+    st.readback_in_flight = Some(4);
+    assert!(!st.on_readback_failed(99, gen0));
+    assert!(st.has_matching_backing(meta));
+    assert!(st.on_readback_failed(4, gen1));
+    assert!(st.cpu_backing.is_none());
+    assert_eq!(st.readback_in_flight, None);
+    assert!(st.readback_damage.take_rects().is_none());
+}
+
+#[cfg(not(feature = "dmabuf"))]
+#[test]
+fn test_dmabuf_disabled_build_modes() {
+    init_dmabuf_disabled(&DmabufConfig::off()).unwrap();
+    init_dmabuf_disabled(&DmabufConfig {
+        mode: DmabufMode::Auto,
+        drm_render_node: None,
+    })
+    .unwrap();
+    let err = init_dmabuf_disabled(&DmabufConfig {
+        mode: DmabufMode::On,
+        drm_render_node: None,
+    })
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("dmabuf"),
+        "expected actionable feature error, got: {err:#}"
+    );
+}
+
+#[cfg(feature = "dmabuf")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_sync_file_blocker_single_and_multi_fd_calloop_wake() {
+    // Already-readable fd skips creating any blocker (zero overhead).
+    let (r_ready, w_ready) = pipe().unwrap();
+    File::from(w_ready).write_all(&[1u8]).unwrap();
+    assert!(SyncFileSource::from_unsignaled(vec![r_ready]).is_none());
+
+    // Multi-fd wake: blocker remains Pending until BOTH fds become readable.
+    let (r1, w1) = pipe().unwrap();
+    let (r2, w2) = pipe().unwrap();
+    let (blocker, source) = SyncFileSource::from_unsignaled(vec![r1, r2]).unwrap();
+    assert_eq!(blocker.state(), BlockerState::Pending);
+
+    let mut event_loop: EventLoop<'static, ()> = EventLoop::try_new().unwrap();
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_count_cb = Arc::clone(&wake_count);
+    event_loop
+        .handle()
+        .insert_source(source, move |(), (), ()| {
+            wake_count_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+
+    event_loop
+        .dispatch(Some(Duration::from_millis(5)), &mut ())
+        .unwrap();
+    assert_eq!(blocker.state(), BlockerState::Pending);
+    assert_eq!(wake_count.load(Ordering::SeqCst), 0);
+
+    // Signal fd 1 only -> still waiting on fd 2.
+    let mut w1_file = File::from(w1);
+    w1_file.write_all(&[1u8]).unwrap();
+    event_loop
+        .dispatch(Some(Duration::from_millis(20)), &mut ())
+        .unwrap();
+    assert_eq!(blocker.state(), BlockerState::Pending);
+    assert_eq!(wake_count.load(Ordering::SeqCst), 0);
+
+    // Signal fd 2 -> callback fires once and blocker releases.
+    let mut w2_file = File::from(w2);
+    w2_file.write_all(&[1u8]).unwrap();
+    event_loop
+        .dispatch(Some(Duration::from_millis(20)), &mut ())
+        .unwrap();
+    assert_eq!(blocker.state(), BlockerState::Released);
+    assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(feature = "dmabuf")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_export_dmabuf_read_sync_file_non_dmabuf_fallback() {
+    let (r, _w) = pipe().unwrap();
+    let err = export_dmabuf_read_sync_file(r.as_fd()).unwrap_err();
+    assert!(
+        is_export_sync_file_unsupported_error(&err),
+        "expected ENOTTY/EINVAL/ENOSYS/EOPNOTSUPP for non-dmabuf fd, got: {err:?}"
+    );
+}
+
+#[cfg(feature = "dmabuf")]
+struct RegistryGlobals {
+    interfaces: Vec<String>,
+    compositor: Option<WlCompositor>,
+    dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
+    created_buffer: Option<ClientWlBuffer>,
+    buffer_released_count: usize,
+    import_failed: bool,
+    feedback_done: bool,
+}
+
+#[cfg(feature = "dmabuf")]
+impl Dispatch<wl_registry::WlRegistry, ()> for RegistryGlobals {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        (): &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            if interface == "wl_compositor" {
+                let bound = registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ());
+                state.compositor = Some(bound);
+            } else if interface == "zwp_linux_dmabuf_v1" {
+                let bound = registry.bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(
+                    name,
+                    version.min(4),
+                    qh,
+                    (),
+                );
+                state.dmabuf = Some(bound);
+            }
+            state.interfaces.push(interface);
+        }
+    }
+}
+
+#[cfg(feature = "dmabuf")]
+impl Dispatch<WlCompositor, ()> for RegistryGlobals {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlCompositor,
+        _event: smithay_client_toolkit::reexports::client::protocol::wl_compositor::Event,
+        (): &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+#[cfg(feature = "dmabuf")]
+impl Dispatch<ClientWlSurface, ()> for RegistryGlobals {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ClientWlSurface,
+        _event: smithay_client_toolkit::reexports::client::protocol::wl_surface::Event,
+        (): &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+#[cfg(feature = "dmabuf")]
+impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for RegistryGlobals {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+        _event: zwp_linux_dmabuf_v1::Event,
+        (): &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+#[cfg(feature = "dmabuf")]
+impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for RegistryGlobals {
+    fn event(
+        state: &mut Self,
+        _proxy: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+        event: zwp_linux_dmabuf_feedback_v1::Event,
+        (): &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, zwp_linux_dmabuf_feedback_v1::Event::Done) {
+            state.feedback_done = true;
+        }
+    }
+}
+
+#[cfg(feature = "dmabuf")]
+impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, ()> for RegistryGlobals {
+    fn event(
+        state: &mut Self,
+        _proxy: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+        event: zwp_linux_buffer_params_v1::Event,
+        (): &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_linux_buffer_params_v1::Event::Created { buffer } => {
+                state.created_buffer = Some(buffer);
+            },
+            zwp_linux_buffer_params_v1::Event::Failed => {
+                state.import_failed = true;
+            },
+            _ => {},
+        }
+    }
+
+    event_created_child!(RegistryGlobals, zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, [
+        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (ClientWlBuffer, ()),
+    ]);
+}
+
+#[cfg(feature = "dmabuf")]
+impl Dispatch<ClientWlBuffer, ()> for RegistryGlobals {
+    fn event(
+        state: &mut Self,
+        _proxy: &ClientWlBuffer,
+        event: smithay_client_toolkit::reexports::client::protocol::wl_buffer::Event,
+        (): &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(
+            event,
+            smithay_client_toolkit::reexports::client::protocol::wl_buffer::Event::Release
+        ) {
+            state.buffer_released_count += 1;
+        }
+    }
+}
+
+#[cfg(feature = "dmabuf")]
+fn collect_advertised_globals(
+    display: &mut Display<WprsServerState>,
+    server: &mut WprsServerState,
+) -> (
+    Connection,
+    smithay_client_toolkit::reexports::client::EventQueue<RegistryGlobals>,
+    RegistryGlobals,
+) {
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    let writer = server.serializer.writer();
+    display
+        .handle()
+        .insert_client(server_sock, Arc::new(ClientState::new(writer)))
+        .unwrap();
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut queue = conn.new_event_queue::<RegistryGlobals>();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut client_state = RegistryGlobals {
+        interfaces: Vec::new(),
+        compositor: None,
+        dmabuf: None,
+        created_buffer: None,
+        buffer_released_count: 0,
+        import_failed: false,
+        feedback_done: false,
+    };
+    conn.flush().unwrap();
+    for _ in 0..4 {
+        display.dispatch_clients(server).unwrap();
+        display.flush_clients().unwrap();
+        let _ = queue.dispatch_pending(&mut client_state);
+        if let Some(guard) = conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = queue.dispatch_pending(&mut client_state);
+        conn.flush().unwrap();
+    }
+    (conn, queue, client_state)
+}
+
+#[cfg(feature = "dmabuf")]
+struct TempSockGuard(PathBuf);
+
+#[cfg(feature = "dmabuf")]
+impl Drop for TempSockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(feature = "dmabuf")]
+fn new_test_server_serializer(tag: &str) -> (Serializer<Request, Event>, TempSockGuard) {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let sock_path = std::env::temp_dir().join(format!(
+        "wprs_dmabuf_test_{}_{}_{}.sock",
+        tag,
+        std::process::id(),
+        seq
+    ));
+    let _ = fs::remove_file(&sock_path);
+    let serializer = Serializer::new_server(&sock_path).unwrap();
+    (serializer, TempSockGuard(sock_path))
+}
+
+#[cfg(feature = "dmabuf")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_dmabuf_server_startup_modes() {
+    // 1. `DmabufMode::Off`: never advertises dmabuf/syncobj globals.
+    {
+        let event_loop: EventLoop<'static, WprsServerState> = EventLoop::try_new().unwrap();
+        let mut display: Display<WprsServerState> = Display::new().unwrap();
+        let (serializer, _sock_guard) = new_test_server_serializer("off");
+        let mut server = WprsServerState::new_with_dmabuf(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            None,
+            Duration::from_millis(16),
+            false,
+            None,
+            DmabufConfig::off(),
+        )
+        .unwrap();
+        assert!(!server.is_dmabuf_enabled());
+        assert_eq!(server.dmabuf_render_node_path(), None);
+        let (_conn, _queue, globals) = collect_advertised_globals(&mut display, &mut server);
+        assert!(globals.interfaces.iter().any(|i| i == "wl_shm"));
+        assert!(
+            !globals
+                .interfaces
+                .iter()
+                .any(|i| i == "zwp_linux_dmabuf_v1")
+        );
+        assert!(
+            !globals
+                .interfaces
+                .iter()
+                .any(|i| i == "wp_linux_drm_syncobj_manager_v1")
+        );
+    }
+
+    // 2. `DmabufMode::Auto` with non-existent explicit render node never fails startup.
+    {
+        let event_loop: EventLoop<'static, WprsServerState> = EventLoop::try_new().unwrap();
+        let mut display: Display<WprsServerState> = Display::new().unwrap();
+        let (serializer, _sock_guard) = new_test_server_serializer("auto_bad_node");
+        let mut server = WprsServerState::new_with_dmabuf(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            None,
+            Duration::from_millis(16),
+            false,
+            None,
+            DmabufConfig {
+                mode: DmabufMode::Auto,
+                drm_render_node: Some(PathBuf::from("/dev/dri/wprs_nonexistent_renderD999")),
+            },
+        )
+        .unwrap();
+        assert!(!server.is_dmabuf_enabled());
+        let (_conn, _queue, globals) = collect_advertised_globals(&mut display, &mut server);
+        assert!(
+            !globals
+                .interfaces
+                .iter()
+                .any(|i| i == "zwp_linux_dmabuf_v1")
+        );
+    }
+
+    // 3. `DmabufMode::Auto` with default discovery succeeds on any host.
+    {
+        let event_loop: EventLoop<'static, WprsServerState> = EventLoop::try_new().unwrap();
+        let display: Display<WprsServerState> = Display::new().unwrap();
+        let (serializer, _sock_guard) = new_test_server_serializer("auto_default");
+        let server = WprsServerState::new_with_dmabuf(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            None,
+            Duration::from_millis(16),
+            false,
+            None,
+            DmabufConfig {
+                mode: DmabufMode::Auto,
+                drm_render_node: None,
+            },
+        )
+        .unwrap();
+        if !has_any_dri_render_node() {
+            assert!(!server.is_dmabuf_enabled());
+        }
+    }
+
+    // 4. `DmabufMode::On` with invalid render node fails startup with actionable error.
+    {
+        let event_loop: EventLoop<'static, WprsServerState> = EventLoop::try_new().unwrap();
+        let display: Display<WprsServerState> = Display::new().unwrap();
+        let (serializer, _sock_guard) = new_test_server_serializer("on_bad_node");
+        let err = WprsServerState::new_with_dmabuf(
+            display.handle(),
+            event_loop.handle(),
+            serializer,
+            None,
+            Duration::from_millis(16),
+            false,
+            None,
+            DmabufConfig {
+                mode: DmabufMode::On,
+                drm_render_node: Some(PathBuf::from("/dev/dri/wprs_nonexistent_renderD999")),
+            },
+        )
+        .err()
+        .expect("--dmabuf=on with nonexistent render node must fail startup");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("wprs_nonexistent_renderD999") && msg.contains("--dmabuf=on"),
+            "unexpected error message: {msg}"
+        );
+    }
+}
+
+#[cfg(feature = "dmabuf")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_dmabuf_protocol_import_validation_via_wayland() {
+    let event_loop: EventLoop<'static, WprsServerState> = EventLoop::try_new().unwrap();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let (serializer, _sock_guard) = new_test_server_serializer("proto_import");
+    let mut server = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        None,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let advertised_format = Format {
+        code: Fourcc::Argb8888,
+        modifier: Modifier::Linear,
+    };
+    let format_set = FormatSet::from_iter([advertised_format]);
+    let feedback = DmabufFeedbackBuilder::new(0, format_set.clone())
+        .build()
+        .unwrap();
+    let _global = server
+        .dmabuf_state
+        .create_global_with_default_feedback::<WprsServerState>(&display.handle(), &feedback);
+    server.dmabuf_supported_formats = format_set;
+
+    let (conn, mut queue, mut client_state) = collect_advertised_globals(&mut display, &mut server);
+    let qh = queue.handle();
+    let dmabuf_global = client_state
+        .dmabuf
+        .clone()
+        .expect("zwp_linux_dmabuf_v1 global must be advertised");
+    let _fb = dmabuf_global.get_default_feedback(&qh, ());
+
+    // Valid import (4x4 Argb8888 Linear backed by a 64-byte file).
+    let tmp_path =
+        std::env::temp_dir().join(format!("wprs_dmabuf_proto_test_{}.bin", std::process::id()));
+    let mut tmp = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&tmp_path)
+        .unwrap();
+    tmp.write_all(&[0xABu8; 64]).unwrap();
+    let _ = fs::remove_file(&tmp_path);
+
+    let params_ok = dmabuf_global.create_params(&qh, ());
+    params_ok.add(tmp.as_fd(), 0, 0, 16, 0, 0);
+    params_ok.create(
+        4,
+        4,
+        Fourcc::Argb8888 as u32,
+        zwp_linux_buffer_params_v1::Flags::empty(),
+    );
+
+    // Rejected import: valid fourcc + 1 plane with an unadvertised modifier
+    // reaches `DmabufHandler::dmabuf_imported`, fails `validate_dmabuf_import`,
+    // and emits `zwp_linux_buffer_params_v1.failed`.
+    let params_bad_mod = dmabuf_global.create_params(&qh, ());
+    params_bad_mod.add(tmp.as_fd(), 0, 0, 16, 0x0000_0001, 0x0000_0002);
+    params_bad_mod.create(
+        4,
+        4,
+        Fourcc::Argb8888 as u32,
+        zwp_linux_buffer_params_v1::Flags::empty(),
+    );
+
+    conn.flush().unwrap();
+    for _ in 0..8 {
+        display.dispatch_clients(&mut server).unwrap();
+        display.flush_clients().unwrap();
+        let _ = queue.dispatch_pending(&mut client_state);
+        if let Some(guard) = conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = queue.dispatch_pending(&mut client_state);
+        conn.flush().unwrap();
+        if client_state.feedback_done
+            && client_state.created_buffer.is_some()
+            && client_state.import_failed
+        {
+            break;
+        }
+    }
+
+    assert!(
+        client_state.feedback_done,
+        "client should receive default dmabuf feedback done event"
+    );
+    assert!(
+        client_state.created_buffer.is_some(),
+        "valid 4x4 Argb8888 dmabuf import should emit Created"
+    );
+    assert!(
+        client_state.import_failed,
+        "unadvertised-modifier dmabuf import should emit Failed"
+    );
+}
+
+#[cfg(feature = "dmabuf")]
+fn try_init_test_gles_renderer() -> Option<GlesRenderer> {
+    if let Ok(devices) = EGLDevice::enumerate() {
+        let mut ordered: Vec<EGLDevice> = devices.collect();
+        // Prefer Mesa software device (llvmpipe/softpipe) for deterministic
+        // headless testing, matching Smithay's own `context_activation_tests`.
+        ordered.sort_by_key(|d| !d.is_software());
+        for device in ordered {
+            // SAFETY:
+            // Operation: `EGLDisplay::new(device)` and `GlesRenderer::new(ctx)`.
+            // Contract: no external non-Smithay code terminates the EGLDisplay,
+            // and `ctx` is freshly created on this test thread and not active
+            // on any other thread.
+            // Evidence: isolated unit-test context created and owned locally.
+            if let Ok(display) = unsafe { EGLDisplay::new(device) }
+                && let Ok(ctx) = EGLContext::new(&display)
+                && let Ok(mut renderer) = unsafe { GlesRenderer::new(ctx) }
+            {
+                let _ = renderer.downscale_filter(TextureFilter::Nearest);
+                let _ = renderer.upscale_filter(TextureFilter::Nearest);
+                return Some(renderer);
+            }
+        }
+    }
+    // SAFETY:
+    // Operation: `EGLDisplay::new(EGLSurfacelessDisplay)` and `GlesRenderer::new(ctx)`.
+    // Contract: no external non-Smithay code terminates the EGLDisplay, and
+    // `ctx` is freshly created on this test thread and not active elsewhere.
+    // Evidence: isolated unit-test context created and owned locally.
+    if let Ok(display) = unsafe { EGLDisplay::new(EGLSurfacelessDisplay) }
+        && let Ok(ctx) = EGLContext::new(&display)
+        && let Ok(mut renderer) = unsafe { GlesRenderer::new(ctx) }
+    {
+        let _ = renderer.downscale_filter(TextureFilter::Nearest);
+        let _ = renderer.upscale_filter(TextureFilter::Nearest);
+        return Some(renderer);
+    }
+    None
+}
+
+#[cfg(feature = "dmabuf")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_mesa_gles_renderer_damage_cropped_readback_pixel_exactness() {
+    let Some(mut renderer) = try_init_test_gles_renderer() else {
+        eprintln!(
+            "Skipping Mesa GlesRenderer pixel-exactness test: no EGL software/surfaceless display available on this host."
+        );
+        return;
+    };
+
+    // Odd dimensions (13x7) exercise row packing without power-of-two luck.
+    let (w, h) = (13i32, 7i32);
+    let mut src_bgra = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let b = ((x * 17 + y * 5 + 11) & 0xFF) as u8;
+            let g = ((x * 9 + y * 29 + 37) & 0xFF) as u8;
+            let r = ((x * 23 + y * 13 + 71) & 0xFF) as u8;
+            let a = match (x, y) {
+                (0, 0) => 0x00,
+                (1, 0) => 0x80,
+                (6, 3) => 0x40,
+                _ => 0xFF,
+            };
+            src_bgra.extend_from_slice(&[b, g, r, a]);
+        }
+    }
+
+    let tex_frame1 = renderer
+        .import_memory(&src_bgra, Fourcc::Argb8888, (w, h).into(), false)
+        .unwrap();
+
+    let mut scratch = DmabufReadbackScratch::default();
+
+    // 1. Fast path (`copy_texture`) full-frame ARGB8888 readback.
+    let fast_argb = readback_gles_texture(
+        &mut renderer,
+        &mut scratch,
+        &tex_frame1,
+        Some(Fourcc::Argb8888),
+        DmabufReadRect::full(w, h),
+        BufferFormat::Argb8888,
+    )
+    .unwrap();
+    assert_eq!(
+        fast_argb, src_bgra,
+        "copy_texture fast path ARGB8888 readback must match source BGRA pixels verbatim"
+    );
+
+    // 2. General offscreen renderbuffer path (`source_fourcc = Abgr8888` forces
+    //    `render_texture_from_to` + `copy_framebuffer`), first with XRGB8888
+    //    (writes opaque pixels into scratch), then with ARGB8888 containing
+    //    `alpha = 0x00` and `0x80` to verify `GL_BLEND` is disabled and stale
+    //    scratch pixels never bleed through.
+    let offscreen_xrgb = readback_gles_texture(
+        &mut renderer,
+        &mut scratch,
+        &tex_frame1,
+        Some(Fourcc::Abgr8888),
+        DmabufReadRect::full(w, h),
+        BufferFormat::Xrgb8888,
+    )
+    .unwrap();
+    let mut expected_xrgb = src_bgra.clone();
+    force_opaque_alpha_in_place(&mut expected_xrgb);
+    assert_eq!(
+        offscreen_xrgb, expected_xrgb,
+        "offscreen XRGB8888 readback must enforce 0xFF alpha"
+    );
+
+    let offscreen_argb = readback_gles_texture(
+        &mut renderer,
+        &mut scratch,
+        &tex_frame1,
+        Some(Fourcc::Abgr8888),
+        DmabufReadRect::full(w, h),
+        BufferFormat::Argb8888,
+    )
+    .unwrap();
+    assert_eq!(
+        offscreen_argb, src_bgra,
+        "offscreen ARGB8888 readback over reused renderbuffer must preserve exact translucent/transparent pixels"
+    );
+
+    // 3. Damage-cropped sub-rect readback (5x3 at (4, 2)) spliced into
+    //    `DmabufCpuBacking` via both offscreen render path and fast path.
+    let meta = BufferMetadata {
+        width: w,
+        height: h,
+        stride: w * 4,
+        format: BufferFormat::Argb8888,
+    };
+    let mut backing = DmabufCpuBacking::new_full(meta, offscreen_argb).unwrap();
+
+    let mut frame2_bgra = src_bgra.clone();
+    let damage_rect = Rectangle::new(4, 2, 5, 3);
+    for y in 2..5 {
+        for x in 4..9 {
+            let idx = ((y * w + x) * 4) as usize;
+            frame2_bgra[idx] = 0xFE - (x as u8);
+            frame2_bgra[idx + 1] = 0x10 + (y as u8) * 20;
+            frame2_bgra[idx + 2] = 0x77;
+            frame2_bgra[idx + 3] = 0xC0;
+        }
+    }
+    let tex_frame2 = renderer
+        .import_memory(&frame2_bgra, Fourcc::Argb8888, (w, h).into(), false)
+        .unwrap();
+
+    let planned = plan_dmabuf_read_rect(w, h, Some(&[damage_rect]), backing.matches(meta));
+    assert_eq!(
+        planned,
+        DmabufReadRect {
+            x: 4,
+            y: 2,
+            w: 5,
+            h: 3,
+        }
+    );
+
+    let cropped_pixels = readback_gles_texture(
+        &mut renderer,
+        &mut scratch,
+        &tex_frame2,
+        Some(Fourcc::Abgr8888),
+        planned,
+        BufferFormat::Argb8888,
+    )
+    .unwrap();
+    backing
+        .apply_readback(meta, planned, cropped_pixels)
+        .unwrap();
+    assert_eq!(
+        backing.pixels(),
+        frame2_bgra.as_slice(),
+        "damage-cropped offscreen readback spliced into DmabufCpuBacking must match full frame 2 pixel-for-pixel"
+    );
+
+    // Also verify fast-path damage-cropped `copy_texture` readback on the same rect.
+    let mut backing_fast = DmabufCpuBacking::new_full(meta, src_bgra).unwrap();
+    let cropped_fast = readback_gles_texture(
+        &mut renderer,
+        &mut scratch,
+        &tex_frame2,
+        Some(Fourcc::Argb8888),
+        planned,
+        BufferFormat::Argb8888,
+    )
+    .unwrap();
+    backing_fast
+        .apply_readback(meta, planned, cropped_fast)
+        .unwrap();
+    assert_eq!(
+        backing_fast.pixels(),
+        frame2_bgra.as_slice(),
+        "damage-cropped fast-path copy_texture readback must match full frame 2 pixel-for-pixel"
+    );
+
+    renderer.cleanup_texture_cache().unwrap();
+}
+
+#[cfg(feature = "dmabuf")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_dmabuf_readback_done_encodes_releases_buffer_and_handles_unmap() {
+    let mut event_loop: EventLoop<'static, WprsServerState> = EventLoop::try_new().unwrap();
+    let mut display: Display<WprsServerState> = Display::new().unwrap();
+    let (mut serializer, sock_guard) = new_test_server_serializer("readback_done");
+    let server_reader = serializer.reader().unwrap();
+    let mut server = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        None,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+
+    // Connect an in-process wprsc serializer peer so `WprsServerState` is
+    // connected and emits real `SurfaceRequestPayload::Commit` + `RawBuffer`
+    // messages through the shared `encode_and_send_cpu_buffer` path.
+    let mut client_serializer: Serializer<Event, Request> =
+        Serializer::new_client(&sock_guard.0).unwrap();
+    let client_reader = client_serializer.reader().unwrap();
+
+    let mut connected_conn_id = None;
+    for _ in 0..50 {
+        while let Ok((conn_id, msg)) = server_reader.try_recv() {
+            if matches!(msg, RecvType::Connected(_)) {
+                connected_conn_id = Some(conn_id);
+            }
+            server.handle_event(conn_id, msg);
+        }
+        if connected_conn_id.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        connected_conn_id.is_some(),
+        "test wprsc serializer must connect to wprsd"
+    );
+
+    // Advertise dmabuf global so the Wayland client creates a real dmabuf WlBuffer.
+    let format_set = FormatSet::from_iter([Format {
+        code: Fourcc::Argb8888,
+        modifier: Modifier::Linear,
+    }]);
+    let feedback = DmabufFeedbackBuilder::new(0, format_set.clone())
+        .build()
+        .unwrap();
+    let _global = server
+        .dmabuf_state
+        .create_global_with_default_feedback::<WprsServerState>(&display.handle(), &feedback);
+    server.dmabuf_supported_formats = format_set;
+
+    let (conn, mut queue, mut client_state) = collect_advertised_globals(&mut display, &mut server);
+    let qh = queue.handle();
+    let compositor = client_state.compositor.clone().unwrap();
+    let dmabuf_global = client_state.dmabuf.clone().unwrap();
+
+    let wl_surface = compositor.create_surface(&qh, ());
+    let tmp_path =
+        std::env::temp_dir().join(format!("wprs_dmabuf_done_test_{}.bin", std::process::id()));
+    let mut tmp = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&tmp_path)
+        .unwrap();
+    tmp.write_all(&[0x33u8; 64]).unwrap();
+    let _ = fs::remove_file(&tmp_path);
+
+    let params = dmabuf_global.create_params(&qh, ());
+    params.add(tmp.as_fd(), 0, 0, 16, 0, 0);
+    params.create(
+        4,
+        4,
+        Fourcc::Argb8888 as u32,
+        zwp_linux_buffer_params_v1::Flags::empty(),
+    );
+    wl_surface.commit();
+    conn.flush().unwrap();
+
+    for _ in 0..8 {
+        display.dispatch_clients(&mut server).unwrap();
+        display.flush_clients().unwrap();
+        let _ = queue.dispatch_pending(&mut client_state);
+        if let Some(guard) = conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = queue.dispatch_pending(&mut client_state);
+        conn.flush().unwrap();
+        if client_state.created_buffer.is_some() && !server.object_map.is_empty() {
+            break;
+        }
+    }
+    let client_buf = client_state
+        .created_buffer
+        .clone()
+        .expect("dmabuf wl_buffer must be created");
+    let (&surface_id, _) = server.object_map.iter().next().unwrap();
+    let (_, _, server_surface) = server
+        .object_client_surface_from_id(&surface_id)
+        .ok()
+        .unwrap();
+
+    // Attach dmabuf on the Wayland client so the server sees the real server
+    // `WlBuffer` resource inside `SurfaceAttributes`, then simulate an in-flight
+    // readback job completion.
+    wl_surface.attach(Some(&client_buf), 0, 0);
+    wl_surface.commit();
+    conn.flush().unwrap();
+    // Disconnect briefly while attaching so `commit_impl` stores `pending_dmabuf`
+    // without requiring a hardware `/dev/dri/renderD*` worker thread!
+    server.handle_event(connected_conn_id.unwrap(), RecvType::Disconnected);
+    display.dispatch_clients(&mut server).unwrap();
+    display.flush_clients().unwrap();
+
+    // Reconnect session and extract the pending dmabuf commit to simulate
+    // worker-thread readback completion.
+    let re_conn = connected_conn_id.unwrap() + 1;
+    let _ = server.serializer.activate_connection(re_conn);
+    // Use the live active connection by re-connecting a fresh client serializer.
+    drop(client_reader);
+    drop(client_serializer);
+    let mut client_serializer2: Serializer<Event, Request> =
+        Serializer::new_client(&sock_guard.0).unwrap();
+    let client_reader2 = client_serializer2.reader().unwrap();
+    let mut conn2 = None;
+    for _ in 0..50 {
+        while let Ok((cid, msg)) = server_reader.try_recv() {
+            if matches!(msg, RecvType::Connected(_)) {
+                conn2 = Some(cid);
+                // Reconnect without triggering `sync_surface_data` hardware dispatch:
+                // verify `pending_dmabuf` was stored from the disconnected commit.
+                let pending = compositor::with_states(&server_surface, |surface_data| {
+                    let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+                    let mut tracked = locked.0.lock().unwrap();
+                    assert!(tracked.dmabuf.pending_dmabuf.is_some());
+                    let pending = tracked.dmabuf.pending_dmabuf.take().unwrap();
+                    let generation = tracked.dmabuf.generation;
+                    tracked.dmabuf.readback_in_flight = Some(1);
+                    (pending, generation)
+                });
+                server.handle_event(cid, msg);
+                let (pending, generation) = pending;
+                server.in_flight_dmabuf_readbacks.insert(
+                    1,
+                    InFlightDmabufReadback {
+                        surface_id,
+                        _release: pending.release,
+                    },
+                );
+                let pixels_frame1: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(3)).collect();
+                server.on_dmabuf_readback_done(DmabufReadbackDone {
+                    job_id: 1,
+                    surface_id,
+                    generation,
+                    metadata: pending.metadata,
+                    read_rect: DmabufReadRect::full(4, 4),
+                    pixels: Ok(pixels_frame1.clone()),
+                });
+                server.drain_pending_encode(&mut event_loop);
+
+                // Verify `cpu_backing` matches `pixels_frame1` and `wl_buffer.release()` fired.
+                compositor::with_states(&server_surface, |surface_data| {
+                    let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+                    let tracked = locked.0.lock().unwrap();
+                    assert_eq!(
+                        tracked.dmabuf.cpu_backing.as_ref().unwrap().pixels(),
+                        pixels_frame1.as_slice()
+                    );
+                });
+            }
+        }
+        if conn2.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(conn2.is_some());
+
+    // Flush Wayland events and confirm `wl_buffer.release()` arrived at the client!
+    for _ in 0..4 {
+        display.flush_clients().unwrap();
+        let _ = queue.dispatch_pending(&mut client_state);
+        if let Some(guard) = conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = queue.dispatch_pending(&mut client_state);
+        if client_state.buffer_released_count > 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        client_state.buffer_released_count, 1,
+        "wl_buffer.release() must fire immediately on on_dmabuf_readback_done"
+    );
+
+    // Verify `wprsc` received `SurfaceRequestPayload::Commit` with 4x4 buffer
+    // (either `LocalShm` on same-kernel Unix sockets or `New`).
+    let mut saw_frame1_commit = false;
+    for _ in 0..50 {
+        while let Ok((_, req)) = client_reader2.try_recv() {
+            if let RecvType::Object(Request::Surface(surf_req)) = req
+                && let SurfaceRequestPayload::Commit(st) = surf_req.payload
+                && (matches!(
+                    st.buffer,
+                    Some(BufferAssignment::New(m)) if m.width == 4 && m.height == 4
+                ) || matches!(
+                    st.buffer,
+                    Some(BufferAssignment::LocalShm(r))
+                        if r.metadata.width == 4 && r.metadata.height == 4
+                ))
+            {
+                saw_frame1_commit = true;
+            }
+        }
+        if saw_frame1_commit {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        saw_frame1_commit,
+        "wprsc must receive SurfaceRequestPayload::Commit with 4x4 buffer from dmabuf CPU backing"
+    );
+
+    // Frame 2: disable `local_shm` to exercise the `speshka` (`ShadowBuffer` +
+    // `RawBuffer`) path with a damage-cropped readback completion.
+    server.session_mut().local_shm = None;
+    let (generation, meta) = compositor::with_states(&server_surface, |surface_data| {
+        let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+        let mut tracked = locked.0.lock().unwrap();
+        tracked.dmabuf.readback_in_flight = Some(2);
+        tracked
+            .pending_damage
+            .merge(vec![Rectangle::new(1, 1, 2, 2)]);
+        (
+            tracked.dmabuf.generation,
+            tracked.dmabuf.cpu_backing.as_ref().unwrap().metadata(),
+        )
+    });
+    server.on_dmabuf_readback_done(DmabufReadbackDone {
+        job_id: 2,
+        surface_id,
+        generation,
+        metadata: meta,
+        read_rect: DmabufReadRect {
+            x: 1,
+            y: 1,
+            w: 2,
+            h: 2,
+        },
+        pixels: Ok(vec![0xEEu8; 16]),
+    });
+    server.drain_pending_encode(&mut event_loop);
+
+    let mut saw_speshka_commit = false;
+    let mut saw_raw_buffer = false;
+    for _ in 0..50 {
+        while let Ok((_, req)) = client_reader2.try_recv() {
+            match req {
+                RecvType::Object(Request::Surface(surf_req)) => {
+                    if let SurfaceRequestPayload::Commit(st) = surf_req.payload
+                        && matches!(
+                            st.buffer,
+                            Some(BufferAssignment::New(m)) if m.width == 4 && m.height == 4
+                        )
+                    {
+                        saw_speshka_commit = true;
+                    }
+                },
+                RecvType::RawBuffer(_) => {
+                    saw_raw_buffer = true;
+                },
+                _ => {},
+            }
+        }
+        if saw_speshka_commit && saw_raw_buffer {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        saw_speshka_commit && saw_raw_buffer,
+        "wprsc must receive speshka Commit + RawBuffer from damage-cropped dmabuf readback"
+    );
+
+    // Unmap (`attach(None)`) clears `DmabufCpuBacking` and bumps generation.
+    wl_surface.attach(None, 0, 0);
+    wl_surface.commit();
+    conn.flush().unwrap();
+    display.dispatch_clients(&mut server).unwrap();
+    compositor::with_states(&server_surface, |surface_data| {
+        let locked = surface_data.data_map.get::<LockedSurfaceState>().unwrap();
+        let tracked = locked.0.lock().unwrap();
+        assert!(tracked.dmabuf.cpu_backing.is_none());
+    });
+}
