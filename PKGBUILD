@@ -1,0 +1,70 @@
+pkgname=wprs-git
+pkgver=r34.64c01e1
+pkgrel=1
+pkgdesc="Like xpra, but for Wayland, and written in Rust."
+arch=(x86_64 aarch64)
+url="https://github.com/wayland-transpositor/wprs"
+license=('Apache-2.0')
+depends=(
+	gcc-libs
+	glibc
+	libxkbcommon
+	python
+	wayland
+)
+makedepends=(
+	cargo
+	cmake
+	git
+	pkgconf
+)
+makedepends_x86_64=(nasm)
+optdepends=(
+	'openssh: SSH tunneling in the wprs launcher'
+	'xdg-utils: default URL opener for wprs-open'
+	'xorg-xwayland: X11 application support via xwayland-xdg-shell'
+	'xwayland-satellite: alternative XWayland backend'
+)
+provides=("wprs")
+conflicts=("wprs")
+source=('wprs::git+https://github.com/wayland-transpositor/wprs.git')
+sha256sums=('SKIP')
+
+pkgver() {
+	cd "$srcdir/wprs"
+
+# Git, tags available
+#printf "%s" "$(git describe --long | sed 's/\([^-]*-\)g/r\1/;s/-/./g')"
+
+# Git, no tags available
+	printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+	cd "$srcdir/wprs"
+	export CARGO_TARGET_DIR=target
+	cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+	cd "$srcdir/wprs"
+	export CARGO_TARGET_DIR=target
+	# Arch's makepkg.conf enables GCC `-flto=auto`, which emits slim GIMPLE-only
+	# objects in C/C++ staticlibs (zstd, libjpeg-turbo, SVT-AV1, C shims) that
+	# rustc's linker cannot read without `-ffat-lto-objects`.
+	export CFLAGS="${CFLAGS:+$CFLAGS }-ffat-lto-objects"
+	export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-ffat-lto-objects"
+	cargo build --frozen --profile=release-lto
+}
+
+package() {
+	cd "$srcdir/wprs"
+	install -Dm755 wprs "$pkgdir/usr/bin/wprs"
+	install -Dm755 target/release-lto/wprs-open "$pkgdir/usr/bin/wprs-open"
+	install -Dm755 target/release-lto/wprsc "$pkgdir/usr/bin/wprsc"
+	install -Dm755 target/release-lto/wprsd "$pkgdir/usr/bin/wprsd"
+	install -Dm755 target/release-lto/xwayland-xdg-shell "$pkgdir/usr/bin/xwayland-xdg-shell"
+	install -Dm644 wprsd.service "$pkgdir/usr/lib/systemd/user/wprsd.service"
+	install -Dm644 wprsd.socket "$pkgdir/usr/lib/systemd/user/wprsd.socket"
+	install -Dm644 xwayland-xdg-shell.service "$pkgdir/usr/lib/systemd/user/xwayland-xdg-shell.service"
+}
