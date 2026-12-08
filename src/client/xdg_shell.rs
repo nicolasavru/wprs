@@ -47,6 +47,8 @@ use crate::client::RemoteSurface;
 use crate::client::Role;
 use crate::client::WprsClientState;
 use crate::client::find_output;
+use crate::client::host_color::Rgba8;
+use crate::client::icon_badge::composite_icon_badge;
 use crate::client::toplevel_tag::ToplevelTagAction;
 use crate::client::toplevel_tag::plan_toplevel_tag_update;
 use crate::client::window_border::BorderSyncContext;
@@ -163,11 +165,13 @@ impl HostToplevelIcon {
     #[instrument(skip_all, level = "debug")]
     fn new(
         icon: &ToplevelIcon,
+        badge_color: Option<Rgba8>,
         icon_manager: &XdgToplevelIconManagerV1,
         shm_state: &Shm,
         qh: &QueueHandle<WprsClientState>,
     ) -> Result<Self> {
         icon.validate().location(loc!())?;
+        let apply_badge = badge_color.filter(|color| color.a > 0 && !icon.buffers.is_empty());
         let total_bytes: usize = icon.buffers.iter().map(|b| b.data.len()).sum();
         let mut pool = if total_bytes > 0 {
             Some(
@@ -183,13 +187,22 @@ impl HostToplevelIcon {
             let mut offset = 0usize;
             for buffer in &icon.buffers {
                 let end = offset + buffer.data.len();
-                mmap[offset..end].copy_from_slice(&buffer.data);
+                let dst = &mut mmap[offset..end];
+                dst.copy_from_slice(&buffer.data);
+                if let Some(color) = apply_badge {
+                    composite_icon_badge(dst, buffer.size, buffer.format, color);
+                }
                 offset = end;
             }
         }
 
         let host_icon = icon_manager.create_icon(qh, ());
-        if let Some(name) = &icon.name {
+        // Per `xdg-toplevel-icon-v1.xml`, a compositor theme-icon name takes
+        // precedence over attached pixel buffers, so omit `set_name` whenever
+        // we composite a host badge onto buffer-bearing icons.
+        if apply_badge.is_none()
+            && let Some(name) = &icon.name
+        {
             host_icon.set_name(name.clone());
         }
 
@@ -341,6 +354,7 @@ pub struct RemoteXdgToplevel {
     pub max_size: Size<i32>,
     pub min_size: Size<i32>,
     applied_icon: Option<ToplevelIcon>,
+    applied_icon_badge_color: Option<Rgba8>,
     host_icon: Option<HostToplevelIcon>,
 }
 
@@ -500,6 +514,7 @@ impl RemoteXdgToplevel {
             max_size: (0, 0).into(),
             min_size: (0, 0).into(),
             applied_icon: None,
+            applied_icon_badge_color: None,
             host_icon: None,
         };
 
@@ -840,6 +855,7 @@ impl RemoteXdgToplevel {
     fn set_icon(
         &mut self,
         update: ToplevelIconUpdate,
+        badge_color: Option<Rgba8>,
         icon_manager: Option<&XdgToplevelIconManagerV1>,
         shm_state: &Shm,
         qh: &QueueHandle<WprsClientState>,
@@ -850,16 +866,20 @@ impl RemoteXdgToplevel {
             ToplevelIconUpdate::Set(icon) if icon.is_empty() => None,
             ToplevelIconUpdate::Set(icon) => Some(icon),
         };
-        if self.applied_icon == desired {
+        let effective_badge = desired
+            .as_ref()
+            .and_then(|icon| badge_color.filter(|color| color.a > 0 && !icon.buffers.is_empty()));
+        if self.applied_icon == desired && self.applied_icon_badge_color == effective_badge {
             return Ok(false);
         }
         let Some(icon_manager) = icon_manager else {
             self.applied_icon = desired;
+            self.applied_icon_badge_color = effective_badge;
             return Ok(false);
         };
         let new_host_icon = desired
             .as_ref()
-            .map(|icon| HostToplevelIcon::new(icon, icon_manager, shm_state, qh))
+            .map(|icon| HostToplevelIcon::new(icon, effective_badge, icon_manager, shm_state, qh))
             .transpose()
             .location(loc!())?;
         icon_manager.set_icon(
@@ -868,6 +888,38 @@ impl RemoteXdgToplevel {
         );
         self.host_icon = new_host_icon;
         self.applied_icon = desired;
+        self.applied_icon_badge_color = effective_badge;
+        Ok(true)
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    pub(crate) fn refresh_icon_badge(
+        &mut self,
+        badge_color: Option<Rgba8>,
+        icon_manager: Option<&XdgToplevelIconManagerV1>,
+        shm_state: &Shm,
+        qh: &QueueHandle<WprsClientState>,
+    ) -> Result<bool> {
+        let Some(icon) = self.applied_icon.as_ref() else {
+            return Ok(false);
+        };
+        if icon.buffers.is_empty() {
+            return Ok(false);
+        }
+        let effective_badge = badge_color.filter(|color| color.a > 0);
+        if self.applied_icon_badge_color == effective_badge {
+            return Ok(false);
+        }
+        let Some(icon_manager) = icon_manager else {
+            self.applied_icon_badge_color = effective_badge;
+            return Ok(false);
+        };
+        let new_host_icon =
+            HostToplevelIcon::new(icon, effective_badge, icon_manager, shm_state, qh)
+                .location(loc!())?;
+        icon_manager.set_icon(self.local_window.xdg_toplevel(), Some(&new_host_icon.icon));
+        self.host_icon = Some(new_host_icon);
+        self.applied_icon_badge_color = effective_badge;
         Ok(true)
     }
 
@@ -879,6 +931,7 @@ impl RemoteXdgToplevel {
         surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
         output_state: &OutputState,
         icon_manager: Option<&XdgToplevelIconManagerV1>,
+        icon_badge_color: Option<Rgba8>,
         tag_manager: Option<&HostToplevelTagManager>,
         dialog_manager: Option<&HostXdgWmDialog>,
         shm_state: &Shm,
@@ -930,7 +983,13 @@ impl RemoteXdgToplevel {
         remote_toplevel.set_dialog_hint(toplevel_state.dialog_hint, dialog_manager, qh);
         remote_toplevel.set_decoration_mode(toplevel_state.decoration_mode);
         let icon_updated = remote_toplevel
-            .set_icon(toplevel_state.icon, icon_manager, shm_state, qh)
+            .set_icon(
+                toplevel_state.icon,
+                icon_badge_color,
+                icon_manager,
+                shm_state,
+                qh,
+            )
             .warn(loc!())
             .unwrap_or(false);
 
@@ -947,6 +1006,7 @@ impl RemoteXdgToplevel {
         xdg_shell_state: &XdgShell,
         output_state: &OutputState,
         icon_manager: Option<&XdgToplevelIconManagerV1>,
+        icon_badge_color: Option<Rgba8>,
         tag_manager: Option<&HostToplevelTagManager>,
         dialog_manager: Option<&HostXdgWmDialog>,
         shm_state: &Shm,
@@ -979,6 +1039,7 @@ impl RemoteXdgToplevel {
             surfaces,
             output_state,
             icon_manager,
+            icon_badge_color,
             tag_manager,
             dialog_manager,
             shm_state,

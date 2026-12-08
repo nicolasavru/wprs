@@ -25,10 +25,10 @@ use smithay_client_toolkit::reexports::client::ConnectError;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use wprs::args;
-use wprs::args::BorderColor;
 use wprs::args::BorderWidth;
 use wprs::args::CompressionKind;
 use wprs::args::Config;
+use wprs::args::HostColor;
 use wprs::args::JpegQuality;
 use wprs::args::TileCacheL1MiB;
 use wprs::args::TileCacheL2MiB;
@@ -61,8 +61,9 @@ wprs::define_bin_config! {
         pub socket: PathBuf = args::default_socket_path() => args::socket(),
         pub control_socket: PathBuf = args::default_control_socket_path("wprsc") => args::control_socket(),
         pub title_prefix: String = String::new() => args::title_prefix(),
-        pub border_color: BorderColor = BorderColor::default() => args::border_color(),
+        pub border_color: HostColor = HostColor::default() => args::border_color(),
         pub border_width: BorderWidth = BorderWidth::default() => args::border_width(),
+        pub icon_badge_color: HostColor = HostColor::default() => args::icon_badge_color(),
         pub compression_mode: CompressionKind = CompressionKind::default() => args::compression_mode(),
         pub jpeg_quality: JpegQuality = JpegQuality::default() => args::jpeg_quality(),
         pub jpeg_subsamp: JpegSubsamp = JpegSubsamp::default() => args::jpeg_subsamp(),
@@ -152,6 +153,7 @@ fn main() -> Result<()> {
         title_prefix: config.title_prefix,
         border_color: config.border_color,
         border_width: config.border_width,
+        icon_badge_color: config.icon_badge_color,
         compression_mode,
         tile_cache_l1_bytes,
         tile_cache_l2,

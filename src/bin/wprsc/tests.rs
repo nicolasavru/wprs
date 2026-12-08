@@ -239,22 +239,25 @@ fn test_wprsc_config_auto_reconnect_ron_and_cli() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn test_wprsc_config_border_ron_and_cli() {
-    use wprs::args::BorderColor;
+fn test_wprsc_config_host_color_border_and_icon_badge_ron_and_cli() {
     use wprs::args::BorderWidth;
+    use wprs::args::HostColor;
     use wprs::args::Rgba8;
 
     let default_cfg = WprscConfig::default();
-    assert_eq!(default_cfg.border_color, BorderColor::Off);
+    assert_eq!(default_cfg.border_color, HostColor::Off);
     assert_eq!(default_cfg.border_width, BorderWidth::DEFAULT);
     assert_eq!(default_cfg.border_width.get(), 2);
+    assert_eq!(default_cfg.icon_badge_color, HostColor::Off);
 
     // Default RON printed by `--print-default-config-and-exit` includes the
-    // border fields and round-trips cleanly through `OptionalWprscConfig`.
+    // border and icon-badge fields and round-trips cleanly through
+    // `OptionalWprscConfig`.
     let printed =
         ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
     assert!(printed.contains("border_color: \"off\""));
     assert!(printed.contains("border_width: 2"));
+    assert!(printed.contains("icon_badge_color: \"off\""));
     let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
     let parsed_default: OptionalWprscConfig = opts.from_str(&printed).unwrap();
     let mut applied = WprscConfig::default();
@@ -263,22 +266,27 @@ fn test_wprsc_config_border_ron_and_cli() {
 
     // RON overrides for `auto`, fixed hex (including alpha), and width.
     let auto_opt: OptionalWprscConfig = opts
-        .from_str("(border_color: \"auto\", border_width: 4)")
+        .from_str("(border_color: \"auto\", border_width: 4, icon_badge_color: \"auto\")")
         .unwrap();
     let mut cfg = WprscConfig::default();
     auto_opt.apply_to(&mut cfg);
-    assert_eq!(cfg.border_color, BorderColor::Auto);
+    assert_eq!(cfg.border_color, HostColor::Auto);
     assert_eq!(cfg.border_width.get(), 4);
+    assert_eq!(cfg.icon_badge_color, HostColor::Auto);
 
     let hex_opt: OptionalWprscConfig = opts
-        .from_str("(border_color: \"#336699cc\", border_width: 1)")
+        .from_str("(border_color: \"#336699cc\", border_width: 1, icon_badge_color: \"#f57c0080\")")
         .unwrap();
     hex_opt.apply_to(&mut cfg);
     assert_eq!(
         cfg.border_color,
-        BorderColor::Fixed(Rgba8::new(0x33, 0x66, 0x99, 0xcc))
+        HostColor::Fixed(Rgba8::new(0x33, 0x66, 0x99, 0xcc))
     );
     assert_eq!(cfg.border_width.get(), 1);
+    assert_eq!(
+        cfg.icon_badge_color,
+        HostColor::Fixed(Rgba8::new(0xf5, 0x7c, 0x00, 0x80))
+    );
 
     for bad_ron in [
         "(border_width: 0)",
@@ -286,6 +294,9 @@ fn test_wprsc_config_border_ron_and_cli() {
         "(border_color: \"red\")",
         "(border_color: \"123456\")",
         "(border_color: \"#12345\")",
+        "(icon_badge_color: \"red\")",
+        "(icon_badge_color: \"123456\")",
+        "(icon_badge_color: \"#12345\")",
     ] {
         assert!(
             opts.from_str::<OptionalWprscConfig>(bad_ron).is_err(),
@@ -296,22 +307,36 @@ fn test_wprsc_config_border_ron_and_cli() {
     // CLI flag overrides and validation.
     let cli_opt = OptionalWprscConfig::args_parser()
         .to_options()
-        .run_inner(&["--border-color", "#f0a", "--border-width", "64"][..])
+        .run_inner(
+            &[
+                "--border-color",
+                "#f0a",
+                "--border-width",
+                "64",
+                "--icon-badge-color",
+                "#0f8c",
+            ][..],
+        )
         .unwrap();
     let mut cli_cfg = WprscConfig::default();
     cli_opt.apply_to(&mut cli_cfg);
     assert_eq!(
         cli_cfg.border_color,
-        BorderColor::Fixed(Rgba8::rgb(0xff, 0x00, 0xaa))
+        HostColor::Fixed(Rgba8::rgb(0xff, 0x00, 0xaa))
     );
     assert_eq!(cli_cfg.border_width.get(), 64);
+    assert_eq!(
+        cli_cfg.icon_badge_color,
+        HostColor::Fixed(Rgba8::new(0x00, 0xff, 0x88, 0xcc))
+    );
 
     let cli_auto = OptionalWprscConfig::args_parser()
         .to_options()
-        .run_inner(&["--border-color", "auto"][..])
+        .run_inner(&["--border-color", "auto", "--icon-badge-color", "auto"][..])
         .unwrap();
     cli_auto.apply_to(&mut cli_cfg);
-    assert_eq!(cli_cfg.border_color, BorderColor::Auto);
+    assert_eq!(cli_cfg.border_color, HostColor::Auto);
+    assert_eq!(cli_cfg.icon_badge_color, HostColor::Auto);
 
     for bad_args in [
         &["--border-width", "0"][..],
@@ -320,6 +345,9 @@ fn test_wprsc_config_border_ron_and_cli() {
         &["--border-color", "blue"][..],
         &["--border-color", "ff00aa"][..],
         &["--border-color", "#12345"][..],
+        &["--icon-badge-color", "green"][..],
+        &["--icon-badge-color", "ff00aa"][..],
+        &["--icon-badge-color", "#12345"][..],
     ] {
         assert!(
             OptionalWprscConfig::args_parser()

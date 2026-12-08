@@ -17,6 +17,7 @@
 mod async_decode;
 mod commit_diff;
 mod data;
+mod icon_badge;
 mod protocol;
 mod reconnect;
 mod swapchain;
@@ -4267,6 +4268,42 @@ impl ClientDndHarness {
             ClientOptions::default(),
         );
         (harness, outputs, icon_sizes, initial_touch_caps)
+    }
+
+    fn new_with_toplevel_icon_and_options(
+        sizes: Option<Vec<i32>>,
+        advertise_single_pixel: bool,
+        options: ClientOptions,
+    ) -> (Self, Option<Vec<u32>>) {
+        let (h, _, initial_sizes, _) = Self::new_with_full_config(
+            5,
+            HostDataControlMode::None,
+            None,
+            advertise_single_pixel,
+            true,
+            sizes,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            None,
+            7,
+            false,
+            options,
+        );
+        (h, initial_sizes)
     }
 
     fn new_with_border_options(
