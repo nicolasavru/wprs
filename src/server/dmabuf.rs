@@ -20,6 +20,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 #[cfg(feature = "dmabuf")]
+use std::ffi::CStr;
+#[cfg(feature = "dmabuf")]
 use std::fs;
 #[cfg(feature = "dmabuf")]
 use std::fs::OpenOptions;
@@ -2783,10 +2785,153 @@ fn has_any_dri_render_node() -> bool {
     })
 }
 
+/// Probes whether the dynamic linker can load shared library `name` via
+/// `dlopen(name, RTLD_LAZY | RTLD_LOCAL)`, immediately closing the temporary
+/// handle on success.
+///
+/// # Safety
+///
+/// The caller must ensure that `name` refers to a trusted shared library (or a
+/// nonexistent name expected to fail resolution) whose ELF initialization
+/// routines (`.init_array` / `DT_INIT`) and termination routines
+/// (`.fini_array` / `DT_FINI`) preserve Rust memory-safety invariants and do
+/// not unwind foreign exceptions across the C ABI boundary.
+#[cfg(feature = "dmabuf")]
+unsafe fn probe_shared_library(name: &CStr) -> Result<()> {
+    // Serializes `dlopen`/`dlerror`/`dlclose` across concurrent probes in this
+    // process (POSIX does not mandate thread-local `dlerror` on every target,
+    // even though glibc and musl provide it on Linux).
+    static DLOPEN_PROBE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = DLOPEN_PROBE_LOCK
+        .lock()
+        .expect("dlopen probe lock poisoned");
+
+    // SAFETY:
+    // Operation: `libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL)`.
+    // Contract from POSIX `dlopen(3)` / `libc::dlopen`:
+    // - `filename` must point to a valid NUL-terminated C string readable for
+    //   the duration of the call.
+    // - `flag` must be a valid bitmask containing `RTLD_LAZY` or `RTLD_NOW`.
+    // - Any ELF initialization routines executed by loading `name` must
+    //   preserve Rust soundness and must not unwind across the C ABI boundary.
+    // Evidence:
+    // - `name: &CStr` guarantees `name.as_ptr()` is non-null, valid for reads
+    //   through its NUL terminator, and remains live for the duration of the
+    //   call.
+    // - `libc::RTLD_LAZY | libc::RTLD_LOCAL` is a valid POSIX flag mask
+    //   matching `libloading::Library::new`.
+    // - By this function's `# Safety` precondition, the caller guarantees that
+    //   any loaded library's init/fini routines preserve Rust soundness and do
+    //   not unwind across FFI.
+    // Postcondition:
+    // - Returns either null (failure; error recorded for `dlerror()`) or an
+    //   opaque non-null dynamic linker handle with an incremented reference
+    //   count owned exclusively by this function until `libc::dlclose`.
+    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+    if !handle.is_null() {
+        // SAFETY:
+        // Operation: `libc::dlclose(handle)`.
+        // Contract from POSIX `dlclose(3)` / `libc::dlclose`:
+        // - `handle` must be a live, non-null handle previously returned by
+        //   `dlopen` that has not already been closed.
+        // - No code may dereference symbols resolved solely through this
+        //   handle after closing, and any termination routines run when the
+        //   reference count drops to zero must preserve Rust soundness.
+        // Evidence:
+        // - `!handle.is_null()` was verified immediately above; `handle` came
+        //   directly from `libc::dlopen` above and has neither been closed nor
+        //   shared.
+        // - No symbols were resolved from `handle`, so no pointers into the
+        //   loaded object escape this function.
+        // - By this function's `# Safety` precondition, termination routines
+        //   preserve Rust soundness and do not unwind across FFI.
+        // Postcondition:
+        // - Decrements the shared object's reference count and invalidates
+        //   `handle`; `handle` is not used again.
+        let close_rc = unsafe { libc::dlclose(handle) };
+        if close_rc != 0 {
+            debug!(
+                library = %name.to_string_lossy(),
+                rc = close_rc,
+                "dlclose failed after successful shared-library probe."
+            );
+        }
+        return Ok(());
+    }
+
+    // SAFETY:
+    // Operation: `libc::dlerror()`.
+    // Contract from POSIX `dlerror(3)`:
+    // - Takes no arguments; returns either null or a pointer to a
+    //   NUL-terminated diagnostic string owned by libc that remains valid
+    //   until the next `dlopen`/`dlsym`/`dlclose`/`dlerror` call.
+    // Evidence: `libc::dlopen` just returned null on this thread while holding
+    // `DLOPEN_PROBE_LOCK`, and no intervening `dl*` call occurred.
+    let err_ptr = unsafe { libc::dlerror() };
+    let err_msg = if err_ptr.is_null() {
+        "unknown dlopen error".to_string()
+    } else {
+        // SAFETY:
+        // Operation: `CStr::from_ptr(err_ptr.cast_const())`.
+        // Contract from `std::ffi::CStr::from_ptr`:
+        // - `ptr` must be non-null and valid for reads of bytes up to and
+        //   including a NUL terminator within a single allocation and within
+        //   `isize::MAX` bytes.
+        // - The pointed-to bytes must not be mutated for the lifetime of the
+        //   returned `&CStr`.
+        // Evidence:
+        // - `!err_ptr.is_null()` was verified on the branch above.
+        // - By POSIX `dlerror(3)`, a non-null return value points to a
+        //   NUL-terminated human-readable diagnostic string inside a single
+        //   libc-owned buffer (well within `isize::MAX` bytes).
+        // - On Linux (glibc/musl) `dlerror` storage is thread-local, and
+        //   `DLOPEN_PROBE_LOCK` remains held across this expression with no
+        //   intervening `dl*` call, so nothing mutates the buffer while the
+        //   temporary `&CStr` is live.
+        // - `.to_string_lossy().into_owned()` copies the string into an owned
+        //   `String` before the temporary `&CStr` and `_guard` drop.
+        unsafe { CStr::from_ptr(err_ptr.cast_const()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    Err(anyhow!(
+        "Failed to load {}: {err_msg}",
+        name.to_string_lossy()
+    ))
+}
+
+/// Checks whether the platform EGL loader (`libEGL.so.1`, or `libEGL.so` on
+/// OpenBSD) can be loaded before invoking Smithay's EGL APIs.
+#[cfg(feature = "dmabuf")]
+pub(crate) fn probe_libegl_available() -> Result<()> {
+    // UPSTREAM WORKAROUND TODO: Remove this preflight probe once upstream
+    // Smithay returns `Result` instead of panicking in
+    // `smithay::backend::egl::ffi::egl::LIB` (`expect("Failed to load LibEGL")`).
+    const LIBEGL_SONAME: &CStr = if cfg!(target_os = "openbsd") {
+        c"libEGL.so"
+    } else {
+        c"libEGL.so.1"
+    };
+
+    // SAFETY:
+    // Operation: `probe_shared_library(LIBEGL_SONAME)`.
+    // Contract from `probe_shared_library`: `LIBEGL_SONAME` must refer to a
+    // trusted shared library whose dynamic linker init/fini routines preserve
+    // Rust soundness and do not unwind across FFI.
+    // Evidence: `LIBEGL_SONAME` is a fixed compile-time constant naming the
+    // platform's standard EGL loader (`libEGL.so.1` / OpenBSD `libEGL.so`),
+    // matching `smithay::backend::egl::ffi::egl::LIB_NAME` — the same trusted
+    // host system library that Smithay's EGL backend loads via `libloading`.
+    unsafe { probe_shared_library(LIBEGL_SONAME) }
+}
+
 #[cfg(feature = "dmabuf")]
 fn select_hardware_render_node(explicit_path: Option<&Path>) -> Result<SelectedRenderNode> {
     if let Some(path) = explicit_path {
         let (drm_node, drm_device_fd) = open_drm_render_node(path)?;
+        probe_libegl_available().with_context(loc!(), || {
+            format!("EGL runtime library is unavailable for --drm-render-node {path:?}.")
+        })?;
         let devices = EGLDevice::enumerate().with_context(loc!(), || {
             format!(
                 "Failed to enumerate EGL devices via libEGL.so.1 for --drm-render-node {path:?}."
@@ -2817,6 +2962,10 @@ fn select_hardware_render_node(explicit_path: Option<&Path>) -> Result<SelectedR
         bail!("No /dev/dri/renderD* hardware DRM render nodes found.");
     }
 
+    probe_libegl_available().context(
+        loc!(),
+        "EGL runtime library is unavailable for hardware DMA-BUF.",
+    )?;
     let devices = EGLDevice::enumerate()
         .context(loc!(), "Failed to enumerate EGL devices via libEGL.so.1.")?;
     let mut last_err = None;

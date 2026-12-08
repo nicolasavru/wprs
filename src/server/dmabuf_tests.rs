@@ -975,7 +975,44 @@ fn test_dmabuf_protocol_import_validation_via_wayland() {
 }
 
 #[cfg(feature = "dmabuf")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_probe_shared_library_and_libegl_no_panic() {
+    let missing_name = c"libwprs_nonexistent_test_library_999.so.1";
+    // SAFETY:
+    // Operation: `probe_shared_library(missing_name)`.
+    // Contract from `probe_shared_library`: `name` must refer to a trusted
+    // shared library or a nonexistent name expected to fail resolution.
+    // Evidence: `missing_name` is a synthetic test-only SONAME not installed
+    // on the host, so `dlopen` returns null without executing any foreign
+    // init/fini routines.
+    let err = unsafe { probe_shared_library(missing_name) }
+        .expect_err("probing a nonexistent shared library must return Err");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("libwprs_nonexistent_test_library_999.so.1") && msg.contains("Failed to load"),
+        "expected actionable dlopen error message, got: {msg}"
+    );
+    assert!(
+        msg.len() > "Failed to load libwprs_nonexistent_test_library_999.so.1: ".len(),
+        "expected non-empty dlerror detail, got: {msg}"
+    );
+
+    match probe_libegl_available() {
+        Ok(()) => {},
+        Err(egl_err) => {
+            let egl_msg = format!("{egl_err:#}");
+            assert!(
+                egl_msg.contains("libEGL"),
+                "expected actionable libEGL error message, got: {egl_msg}"
+            );
+        },
+    }
+}
+
+#[cfg(feature = "dmabuf")]
 fn try_init_test_gles_renderer() -> Option<GlesRenderer> {
+    probe_libegl_available().ok()?;
     if let Ok(devices) = EGLDevice::enumerate() {
         let mut ordered: Vec<EGLDevice> = devices.collect();
         // Prefer Mesa software device (llvmpipe/softpipe) for deterministic
