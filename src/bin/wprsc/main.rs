@@ -72,6 +72,7 @@ wprs::define_bin_config! {
         pub force: bool = true => args::force(),
         pub auto_reconnect: bool = true => args::auto_reconnect(),
         pub allow_open_url: bool = false => args::allow_open_url(),
+        pub allow_open_url_loopback: bool = true => args::allow_open_url_loopback(),
         pub open_url_command: Option<String> = None => args::open_url_command(),
     }
 }
@@ -167,6 +168,7 @@ fn main() -> Result<()> {
         state_dir: state_dir::default_wprs_state_dir(),
         desktop_env: env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
         allow_open_url: config.allow_open_url,
+        allow_open_url_loopback: config.allow_open_url_loopback,
         open_url_command: config.open_url_command,
     };
     let mut state = WprsClientState::new(

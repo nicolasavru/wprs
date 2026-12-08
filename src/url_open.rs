@@ -15,7 +15,10 @@
 //! Strict URL validation for remote-to-local browser opening (`wprs-open`).
 
 use std::fmt;
+use std::net::Ipv4Addr;
+use std::net::Ipv6Addr;
 
+use url::Host;
 use url::Url;
 
 use crate::prelude::*;
@@ -27,6 +30,41 @@ pub const MAX_OPEN_URL_LEN: usize = 8192;
 /// Maximum length in bytes of an `OpenUrlResult` error message transmitted over
 /// the wire or returned over a control socket.
 pub const MAX_OPEN_URL_ERROR_LEN: usize = 512;
+
+/// Minimum TCP port eligible for automatic loopback forwarding (`>= 1024` so
+/// privileged system ports are never forwarded).
+pub const MIN_LOOPBACK_FORWARD_PORT: u16 = 1024;
+
+/// Loopback host form parsed from a validated URL or redirect parameter.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum LoopbackHostKind {
+    /// Explicit IPv4 loopback address (`127.0.0.1`).
+    Ipv4,
+    /// Explicit IPv6 loopback address (`[::1]`).
+    Ipv6,
+    /// Explicit `localhost` hostname (with optional single trailing dot).
+    Localhost,
+}
+
+/// Whether a detected loopback target came from the top-level URL or an OAuth
+/// callback query parameter.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum LoopbackKind {
+    /// Top-level URL itself targets loopback (e.g. a local dev server).
+    Direct,
+    /// A `redirect_uri`, `redirect_url`, or `callback` query parameter targets
+    /// loopback (e.g. an OAuth login callback).
+    OAuthRedirect,
+}
+
+/// Authorized single-port loopback forwarding target extracted from a
+/// [`ValidatedOpenUrl`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct LoopbackTarget {
+    pub port: u16,
+    pub host_kind: LoopbackHostKind,
+    pub kind: LoopbackKind,
+}
 
 /// A strictly validated `http://` or `https://` URL safe to forward across
 /// trust boundaries and pass to a local browser opener.
@@ -136,6 +174,65 @@ pub fn sanitize_open_url_error(msg: &str) -> String {
         out.push(replacement);
     }
     out.trim().to_string()
+}
+
+fn detect_direct_loopback(url: &Url) -> Option<(u16, LoopbackHostKind)> {
+    let port = url.port()?;
+    if port < MIN_LOOPBACK_FORWARD_PORT {
+        return None;
+    }
+    let host_kind = match url.host()? {
+        Host::Ipv4(addr) if addr == Ipv4Addr::LOCALHOST => LoopbackHostKind::Ipv4,
+        Host::Ipv6(addr) if addr == Ipv6Addr::LOCALHOST => LoopbackHostKind::Ipv6,
+        Host::Domain(domain)
+            if domain.eq_ignore_ascii_case("localhost")
+                || domain.eq_ignore_ascii_case("localhost.") =>
+        {
+            LoopbackHostKind::Localhost
+        },
+        _ => return None,
+    };
+    Some((port, host_kind))
+}
+
+fn is_loopback_redirect_param(key: &str) -> bool {
+    key.eq_ignore_ascii_case("redirect_uri")
+        || key.eq_ignore_ascii_case("redirect_url")
+        || key.eq_ignore_ascii_case("callback")
+}
+
+/// Strictly inspects a [`ValidatedOpenUrl`] for an eligible single-port
+/// loopback target (`127.0.0.1`, `[::1]`, or `localhost`/`localhost.` with an
+/// explicit port `>= MIN_LOOPBACK_FORWARD_PORT`).
+///
+/// Checks the top-level URL first ([`LoopbackKind::Direct`]); if it does not
+/// target loopback, checks `redirect_uri`, `redirect_url`, and `callback` query
+/// parameters (case-insensitive) via [`validate_open_url`] and returns the
+/// first valid loopback match ([`LoopbackKind::OAuthRedirect`]).
+pub fn detect_loopback_target(url: &ValidatedOpenUrl) -> Option<LoopbackTarget> {
+    if let Some((port, host_kind)) = detect_direct_loopback(url.url()) {
+        return Some(LoopbackTarget {
+            port,
+            host_kind,
+            kind: LoopbackKind::Direct,
+        });
+    }
+    for (key, value) in url.url().query_pairs() {
+        if !is_loopback_redirect_param(&key) {
+            continue;
+        }
+        let Ok(redirect_url) = validate_open_url(&value) else {
+            continue;
+        };
+        if let Some((port, host_kind)) = detect_direct_loopback(redirect_url.url()) {
+            return Some(LoopbackTarget {
+                port,
+                host_kind,
+                kind: LoopbackKind::OAuthRedirect,
+            });
+        }
+    }
+    None
 }
 
 #[cfg(test)]

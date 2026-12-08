@@ -42,6 +42,7 @@ use crate::client::WprsClientState;
 use crate::client::decode_worker::TileCacheDecodeOutcome;
 use crate::client::subsurface;
 use crate::fallible_entry::FallibleEntryExt;
+use crate::loopback_forward::EnsureForwardOutcome;
 use crate::prelude::*;
 use crate::serialization::Capabilities;
 use crate::serialization::ClientId;
@@ -413,9 +414,33 @@ impl WprsClientState {
             .handle_pool_resize(pool_id, new_size, &self.globals.shm_state)
     }
 
+    fn open_url_with_loopback(&mut self, raw_url: &str, now: Instant) -> Result<()> {
+        let validated = self.url_opener.authorize_open_url(raw_url, now)?;
+        let bound_port = if self.allow_open_url_loopback
+            && let Some(target) = url_open::detect_loopback_target(&validated)
+        {
+            let local_same_host = self.capabilities.is_local_shm();
+            let writer = self.serializer.writer();
+            let mut send = |event: Event| writer.send(SendType::Object(event));
+            let ensure_outcome =
+                self.loopback_forwarder
+                    .ensure_forward(target, local_same_host, now, &mut send)?;
+            (ensure_outcome == EnsureForwardOutcome::NewlyBound).then_some(target.port)
+        } else {
+            None
+        };
+        if let Err(err) = self.url_opener.open_validated(&validated) {
+            if let Some(port) = bound_port {
+                self.loopback_forwarder.remove_forward_if_idle(port);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     #[instrument(skip(self, req), fields(request_id = req.request_id), level = "debug")]
     fn handle_open_url(&mut self, req: OpenUrlRequest) -> Result<()> {
-        let error = match self.url_opener.handle_open_url(&req.url, Instant::now()) {
+        let error = match self.open_url_with_loopback(&req.url, Instant::now()) {
             Ok(()) => None,
             Err(err) => {
                 debug!(
@@ -434,6 +459,22 @@ impl WprsClientState {
         Ok(())
     }
 
+    fn handle_loopback_data(&mut self, conn_id: u64, data: Vec<u8>) -> Result<()> {
+        let writer = self.serializer.writer();
+        let mut send = |event: Event| writer.send(SendType::Object(event));
+        self.loopback_forwarder
+            .handle_data(conn_id, data, Instant::now(), &mut send);
+        Ok(())
+    }
+
+    fn handle_loopback_close(&mut self, conn_id: u64, write_eof: bool) -> Result<()> {
+        let writer = self.serializer.writer();
+        let mut send = |event: Event| writer.send(SendType::Object(event));
+        self.loopback_forwarder
+            .handle_close(conn_id, write_eof, Instant::now(), &mut send);
+        Ok(())
+    }
+
     fn is_immediate_request(request: &RecvType<Request>) -> bool {
         matches!(
             request,
@@ -445,6 +486,8 @@ impl WprsClientState {
                     })
                     | Request::Selection(SelectionMessage::Data { .. })
                     | Request::Data(DataRequest::TransferData(..))
+                    | Request::LoopbackData { .. }
+                    | Request::LoopbackClose { .. }
             )
         )
     }
@@ -457,6 +500,12 @@ impl WprsClientState {
             },
             RecvType::Object(Request::Selection(selection)) => self.handle_selection(selection),
             RecvType::Object(Request::Data(data)) => self.handle_data(data),
+            RecvType::Object(Request::LoopbackData { conn_id, data }) => {
+                self.handle_loopback_data(conn_id, data)
+            },
+            RecvType::Object(Request::LoopbackClose { conn_id, write_eof }) => {
+                self.handle_loopback_close(conn_id, write_eof)
+            },
             other => unreachable!("non-immediate request routed to immediate handler: {other:?}"),
         }
     }
@@ -514,6 +563,12 @@ impl WprsClientState {
             },
             RecvType::Object(Request::HeartbeatAck { seq: _ }) => Ok(()),
             RecvType::Object(Request::OpenUrl(open_url)) => self.handle_open_url(open_url),
+            RecvType::Object(Request::LoopbackData { conn_id, data }) => {
+                self.handle_loopback_data(conn_id, data)
+            },
+            RecvType::Object(Request::LoopbackClose { conn_id, write_eof }) => {
+                self.handle_loopback_close(conn_id, write_eof)
+            },
             RecvType::RawBuffer(buffer) => self.dispatch_raw_buffer(buffer),
             RecvType::VideoFrame(frame) => self.dispatch_video_frame(frame),
         }

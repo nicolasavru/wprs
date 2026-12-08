@@ -283,6 +283,7 @@ version = ""
             .map(String::as_str)
             .collect();
         for expected_wire_const in [
+            "mod.rs::MAX_LOOPBACK_CHUNK_BYTES",
             "handshake.rs::HANDSHAKE_MAGIC",
             "handshake.rs::HANDSHAKE_PROTOCOL_VERSION",
             "handshake.rs::HANDSHAKE_FLAG_FORCE",

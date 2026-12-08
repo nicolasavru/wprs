@@ -723,6 +723,47 @@ fn test_request_and_event_priority_classification() {
         .priority(),
         OutboundPriority::Normal
     );
+    assert_eq!(
+        Request::LoopbackData {
+            conn_id: 1,
+            data: vec![1, 2, 3],
+        }
+        .priority(),
+        OutboundPriority::Bulk
+    );
+    assert_eq!(
+        Request::LoopbackClose {
+            conn_id: 1,
+            write_eof: true,
+        }
+        .priority(),
+        OutboundPriority::Bulk
+    );
+    assert_eq!(
+        Event::LoopbackOpen {
+            conn_id: 1,
+            port: 8080,
+            prefer_ipv6: false,
+        }
+        .priority(),
+        OutboundPriority::Bulk
+    );
+    assert_eq!(
+        Event::LoopbackData {
+            conn_id: 1,
+            data: vec![4, 5, 6],
+        }
+        .priority(),
+        OutboundPriority::Bulk
+    );
+    assert_eq!(
+        Event::LoopbackClose {
+            conn_id: 1,
+            write_eof: false,
+        }
+        .priority(),
+        OutboundPriority::Bulk
+    );
 }
 
 // Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`
@@ -765,6 +806,109 @@ fn test_open_url_wire_roundtrip_and_non_coalescing() {
     assert_eq!(
         first.try_coalesce(second.clone()),
         CoalesceOutcome::KeepSeparate(second)
+    );
+}
+
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedVec` (for
+// `LoopbackData.data`) dereferences `RelPtr` outside `&self`'s Stacked Borrows
+// tag; run under Tree Borrows via `-Zmiri-tree-borrows` + `--cfg
+// miri_tree_borrows`.
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_loopback_wire_roundtrip_and_non_coalescing() {
+    let requests = [
+        Request::LoopbackData {
+            conn_id: 1,
+            data: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+        },
+        Request::LoopbackData {
+            conn_id: 2,
+            data: vec![0xA5; MAX_LOOPBACK_CHUNK_BYTES],
+        },
+        Request::LoopbackClose {
+            conn_id: 1,
+            write_eof: true,
+        },
+        Request::LoopbackClose {
+            conn_id: 2,
+            write_eof: false,
+        },
+    ];
+    for req in &requests {
+        let bytes = rkyv::to_bytes::<RancorError>(req).unwrap();
+        let decoded = rkyv::from_bytes::<Request, RancorError>(&bytes).unwrap();
+        assert_eq!(&decoded, req);
+    }
+
+    let events = [
+        Event::LoopbackOpen {
+            conn_id: 1,
+            port: 8443,
+            prefer_ipv6: false,
+        },
+        Event::LoopbackOpen {
+            conn_id: 2,
+            port: 18080,
+            prefer_ipv6: true,
+        },
+        Event::LoopbackData {
+            conn_id: 1,
+            data: b"GET /callback?code=abc HTTP/1.1\r\n\r\n".to_vec(),
+        },
+        Event::LoopbackClose {
+            conn_id: 1,
+            write_eof: true,
+        },
+        Event::LoopbackClose {
+            conn_id: 2,
+            write_eof: false,
+        },
+    ];
+    for ev in &events {
+        let bytes = rkyv::to_bytes::<RancorError>(ev).unwrap();
+        let decoded = rkyv::from_bytes::<Event, RancorError>(&bytes).unwrap();
+        assert_eq!(&decoded, ev);
+    }
+
+    let mut first_data = Event::LoopbackData {
+        conn_id: 1,
+        data: vec![1, 2],
+    };
+    let second_data = Event::LoopbackData {
+        conn_id: 1,
+        data: vec![3, 4],
+    };
+    assert_eq!(
+        first_data.try_coalesce(second_data.clone()),
+        CoalesceOutcome::KeepSeparate(second_data)
+    );
+
+    let mut first_open = Event::LoopbackOpen {
+        conn_id: 1,
+        port: 8080,
+        prefer_ipv6: false,
+    };
+    let second_open = Event::LoopbackOpen {
+        conn_id: 2,
+        port: 8080,
+        prefer_ipv6: false,
+    };
+    assert_eq!(
+        first_open.try_coalesce(second_open.clone()),
+        CoalesceOutcome::KeepSeparate(second_open)
+    );
+
+    let mut first_close = Event::LoopbackClose {
+        conn_id: 1,
+        write_eof: true,
+    };
+    let second_close = Event::LoopbackClose {
+        conn_id: 1,
+        write_eof: false,
+    };
+    assert_eq!(
+        first_close.try_coalesce(second_close.clone()),
+        CoalesceOutcome::KeepSeparate(second_close)
     );
 }
 

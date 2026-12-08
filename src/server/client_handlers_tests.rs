@@ -3023,3 +3023,91 @@ fn test_server_open_url_control_lifecycle_caps_and_disconnect_fail_fast() {
         );
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_open_url_loopback_authorization_revocation_and_disconnect() {
+    use crate::serialization::OpenUrlResult;
+    use crate::server::open_url_reply_channel;
+
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        None,
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+    let (conn1, rx1) = state.serializer.connect_test_client();
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+    while rx1.try_recv().is_ok() {}
+
+    // 1. OAuth redirect_uri URL authorizes the single unprivileged port on wprsd.
+    let (tx_oauth, rx_oauth) = open_url_reply_channel();
+    state.handle_open_url_control_request(
+        "https://auth.example.com/login?redirect_uri=http%3A%2F%2F127.0.0.1%3A18443%2Fcb"
+            .to_string(),
+        tx_oauth,
+    );
+    let req_oauth = match rx1.try_recv().unwrap() {
+        SendType::Object(Request::OpenUrl(req)) => req,
+        other => panic!("expected Request::OpenUrl, got {other:?}"),
+    };
+    assert!(state.is_loopback_port_authorized(18443));
+
+    // 2. Error reply from wprsc immediately revokes the unconfirmed port.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::OpenUrlResult(OpenUrlResult {
+            request_id: req_oauth.request_id,
+            error: Some("local port already in use".to_string()),
+        })),
+    );
+    assert!(rx_oauth.try_recv().unwrap().is_err());
+    assert!(!state.is_loopback_port_authorized(18443));
+
+    // 3. LoopbackOpen for a revoked/unauthorized port is immediately rejected.
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::LoopbackOpen {
+            conn_id: 9,
+            port: 18443,
+            prefer_ipv6: false,
+        }),
+    );
+    let close_req = rx1.try_recv().unwrap();
+    assert_matches!(
+        close_req,
+        SendType::Object(Request::LoopbackClose {
+            conn_id: 9,
+            write_eof: false
+        })
+    );
+
+    // 4. Successful OpenUrlResult confirms authorization; disconnect clears it.
+    let (tx_direct, rx_direct) = open_url_reply_channel();
+    state.handle_open_url_control_request("http://localhost:18444/app".to_string(), tx_direct);
+    let req_direct = match rx1.try_recv().unwrap() {
+        SendType::Object(Request::OpenUrl(req)) => req,
+        other => panic!("expected Request::OpenUrl, got {other:?}"),
+    };
+    assert!(state.is_loopback_port_authorized(18444));
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::OpenUrlResult(OpenUrlResult {
+            request_id: req_direct.request_id,
+            error: None,
+        })),
+    );
+    rx_direct.try_recv().unwrap().unwrap();
+    assert!(state.is_loopback_port_authorized(18444));
+
+    state.handle_event(conn1, RecvType::Disconnected);
+    assert!(!state.is_loopback_port_authorized(18444));
+    assert_eq!(state.authorized_loopback_port_count(), 0);
+}
