@@ -244,12 +244,30 @@ class SshArgsAndHashingTest(_WprsTestCase):
     )
 
   def test_start_ssh_tunnel_keeps_tty_attached_for_initial_auth(self) -> None:
+    self.enter_context(
+        mock.patch.object(
+            socket, 'gethostname', autospec=True, return_value='localbox'
+        )
+    )
+    ssh_g_stdout = (
+        'hostname remote.example.com\n'
+        'port 2222\n'
+        'user alice\n'
+        'serveraliveinterval 0\n'
+        'serveralivecountmax 3\n'
+        'tcpkeepalive true\n'
+    )
     mock_run = self.enter_context(
         mock.patch.object(
             subprocess,
             'run',
             autospec=True,
-            return_value=subprocess.CompletedProcess(args=['ssh'], returncode=0),
+            side_effect=[
+                subprocess.CompletedProcess(
+                    args=['ssh'], returncode=0, stdout=ssh_g_stdout
+                ),
+                subprocess.CompletedProcess(args=['ssh'], returncode=0),
+            ],
         )
     )
     args = self.parse_args(
@@ -263,11 +281,289 @@ class SshArgsAndHashingTest(_WprsTestCase):
         mock_run.mock_calls,
         [
             mock.call(
-                wprs.ssh_common_args()
-                + ['-p', '2222', '-f', '-N', '-T', '--', 'myhost'],
+                wprs.ssh_common_args(persist=False)
+                + ['-p', '2222', '-G', '--', 'myhost'],
                 env=os.environ,
                 check=True,
-            )
+                start_new_session=True,
+                capture_output=True,
+                encoding='utf-8',
+                errors='replace',
+            ),
+            mock.call(
+                wprs.ssh_common_args()
+                + [
+                    '-p',
+                    '2222',
+                    '-f',
+                    '-N',
+                    '-T',
+                    '-o',
+                    'ServerAliveInterval=15',
+                    '-o',
+                    'ServerAliveCountMax=3',
+                    '-o',
+                    'TCPKeepAlive=yes',
+                    '--',
+                    'myhost',
+                ],
+                env=os.environ,
+                check=True,
+            ),
+        ],
+    )
+
+  def test_keepalive_args_defaults_and_preserves_user_ssh_config(self) -> None:
+    self.enter_context(
+        mock.patch.object(
+            socket, 'gethostname', autospec=True, return_value='localbox'
+        )
+    )
+    cases: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (
+            'serveraliveinterval 0\nserveralivecountmax 3\ntcpkeepalive true\n',
+            (
+                '-o',
+                'ServerAliveInterval=15',
+                '-o',
+                'ServerAliveCountMax=3',
+                '-o',
+                'TCPKeepAlive=yes',
+            ),
+        ),
+        (
+            'serveraliveinterval 0\nserveralivecountmax 3\ntcpkeepalive yes\n',
+            (
+                '-o',
+                'ServerAliveInterval=15',
+                '-o',
+                'ServerAliveCountMax=3',
+                '-o',
+                'TCPKeepAlive=yes',
+            ),
+        ),
+        (
+            'serveraliveinterval 30\nserveralivecountmax 3\ntcpkeepalive true\n',
+            ('-o', 'TCPKeepAlive=yes'),
+        ),
+        (
+            'serveraliveinterval 0\nserveralivecountmax 5\ntcpkeepalive true\n',
+            ('-o', 'ServerAliveInterval=15', '-o', 'TCPKeepAlive=yes'),
+        ),
+        (
+            'serveraliveinterval 0\nserveralivecountmax 3\ntcpkeepalive false\n',
+            ('-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3'),
+        ),
+        (
+            'serveraliveinterval 0\nserveralivecountmax 3\ntcpkeepalive no\n',
+            ('-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3'),
+        ),
+        (
+            'serveraliveinterval 0\nserveralivecountmax 3\ntcpkeepalive all\n',
+            ('-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3'),
+        ),
+        (
+            'serveraliveinterval 60\nserveralivecountmax 10\ntcpkeepalive false\n',
+            (),
+        ),
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+    for idx, (extra_cfg, expected) in enumerate(cases):
+      with self.subTest(case=idx, extra_cfg=extra_cfg):
+        wprs.clear_caches()
+        mock_run.reset_mock()
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=['ssh'],
+            returncode=0,
+            stdout=(
+                'hostname remote.example.com\nport 22\nuser alice\n'
+                + extra_cfg
+            ),
+        )
+        args = self.parse_args(['myhost', 'attach'])
+        # Both hash and keepalive args share one cached `ssh -G` call.
+        wprs.get_hashed_destination_params(args)
+        self.assertEqual(wprs.ssh_keepalive_args(args), expected)
+        self.assertEqual(len(mock_run.mock_calls), 1)
+
+  def test_keepalive_real_ssh_g_respects_config_and_cli_overrides(self) -> None:
+    if shutil.which('ssh') is None:
+      self.skipTest('ssh binary is not installed on this host.')
+
+    def resolve_effective_ssh_options(cmd: Sequence[str]) -> dict[str, str]:
+      proc = subprocess.run(
+          list(cmd),
+          env=os.environ,
+          check=True,
+          capture_output=True,
+          text=True,
+      )
+      parsed = {}
+      for line in proc.stdout.splitlines():
+        parts = line.split(maxsplit=1)
+        if len(parts) == 2:
+          parsed[parts[0].lower()] = parts[1].lower()
+
+      return parsed
+
+    # 1. Empty config enables ServerAliveInterval=15, CountMax=3, TCPKeepAlive.
+    default_args = self.parse_args([
+        '--additional-ssh-tunnel-args=-F /dev/null',
+        'example-host',
+        'attach',
+    ])
+    default_keepalives = wprs.ssh_keepalive_args(default_args)
+    self.assertEqual(
+        default_keepalives,
+        (
+            '-o',
+            'ServerAliveInterval=15',
+            '-o',
+            'ServerAliveCountMax=3',
+            '-o',
+            'TCPKeepAlive=yes',
+        ),
+    )
+    effective_default = resolve_effective_ssh_options(
+        wprs.ssh_common_args()
+        + list(default_args.additional_ssh_tunnel_args)
+        + list(default_keepalives)
+        + ['-G', 'example-host']
+    )
+    self.assertEqual(effective_default['serveraliveinterval'], '15')
+    self.assertEqual(effective_default['serveralivecountmax'], '3')
+    self.assertIn(effective_default['tcpkeepalive'], ('yes', 'true'))
+
+    # 2. Explicit ~/.ssh/config settings are preserved untouched.
+    cfg_dir = self.enter_context(tempfile.TemporaryDirectory())
+    cfg_path = os.path.join(cfg_dir, 'ssh_config')
+    with open(cfg_path, 'w', encoding='utf-8') as f:
+      f.write(
+          'Host example-host\n'
+          '  ServerAliveInterval 42\n'
+          '  ServerAliveCountMax 7\n'
+          '  TCPKeepAlive no\n'
+      )
+
+    cfg_args = self.parse_args([
+        f'--additional-ssh-tunnel-args=-F {shlex.quote(cfg_path)}',
+        'example-host',
+        'attach',
+    ])
+    self.assertEqual(wprs.ssh_keepalive_args(cfg_args), ())
+    effective_cfg = resolve_effective_ssh_options(
+        wprs.ssh_common_args()
+        + list(cfg_args.additional_ssh_tunnel_args)
+        + list(wprs.ssh_keepalive_args(cfg_args))
+        + ['-G', 'example-host']
+    )
+    self.assertEqual(effective_cfg['serveraliveinterval'], '42')
+    self.assertEqual(effective_cfg['serveralivecountmax'], '7')
+    self.assertIn(effective_cfg['tcpkeepalive'], ('no', 'false'))
+
+    # 3. Explicit CLI opt-out (-o ServerAliveInterval=0) wins via first-match.
+    opt_out_args = self.parse_args([
+        '--additional-ssh-tunnel-args=-F /dev/null -o ServerAliveInterval=0',
+        'example-host',
+        'attach',
+    ])
+    effective_opt_out = resolve_effective_ssh_options(
+        wprs.ssh_common_args()
+        + list(opt_out_args.additional_ssh_tunnel_args)
+        + list(wprs.ssh_keepalive_args(opt_out_args))
+        + ['-G', 'example-host']
+    )
+    self.assertEqual(effective_opt_out['serveraliveinterval'], '0')
+
+    # 4. Command-arg overrides win on ControlMaster=auto command paths.
+    cmd_override_args = self.parse_args([
+        '--additional-ssh-tunnel-args=-F /dev/null',
+        '--additional-ssh-command-args=-o ServerAliveInterval=0 -o TCPKeepAlive=no',
+        'example-host',
+        'attach',
+    ])
+    effective_cmd_override = resolve_effective_ssh_options(
+        wprs._ssh_command_prefix(cmd_override_args)
+        + ['-F', '/dev/null', '-G', 'example-host']
+    )
+    self.assertEqual(effective_cmd_override['serveraliveinterval'], '0')
+    self.assertIn(effective_cmd_override['tcpkeepalive'], ('no', 'false'))
+
+  def test_remote_command_paths_include_keepalive_args_after_command_args(
+      self,
+  ) -> None:
+    keepalive = (
+        '-o',
+        'ServerAliveInterval=15',
+        '-o',
+        'ServerAliveCountMax=3',
+        '-o',
+        'TCPKeepAlive=yes',
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=keepalive
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'remote_socket_dir', autospec=True, return_value='/tmp/my dir'
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            side_effect=[
+                subprocess.CompletedProcess(args=['ssh'], returncode=0),
+                subprocess.CompletedProcess(
+                    args=['ssh'], returncode=0, stdout='ok\n'
+                ),
+                subprocess.CompletedProcess(args=['ssh'], returncode=0),
+            ],
+        )
+    )
+    args = self.parse_args([
+        '--additional-ssh-command-args=-o ForwardAgent=yes',
+        'myhost',
+        'attach',
+    ])
+    self.assertEqual(wprs.run_remote_command(args, ['true'], {}), 0)
+    self.assertEqual(
+        wprs.run_remote_command_with_stdout(args, ['echo', 'ok']), 'ok'
+    )
+    wprs._remove_remote_pulse_socket(args)
+    expected_prefix = (
+        wprs.ssh_common_args() + ['-o', 'ForwardAgent=yes'] + list(keepalive)
+    )
+    expected_oneshot_prefix = (
+        wprs.ssh_common_args(persist=False)
+        + ['-o', 'ForwardAgent=yes']
+        + list(keepalive)
+    )
+    self.assertEqual(
+        mock_run.mock_calls,
+        [
+            mock.call(
+                expected_prefix + ['--', 'myhost', 'true'],
+                env=os.environ,
+            ),
+            mock.call(
+                expected_oneshot_prefix + ['--', 'myhost', 'echo ok'],
+                env=os.environ,
+                check=True,
+                stdout=subprocess.PIPE,
+                encoding='utf-8',
+                errors='replace',
+            ),
+            mock.call(
+                expected_oneshot_prefix
+                + ['--', 'myhost', shlex.join(['rm', '-f', '/tmp/my dir/wprs-pulse'])],
+                env=os.environ,
+            ),
         ],
     )
 
@@ -285,6 +581,11 @@ class RemoteSocketDirTest(_WprsTestCase):
 
   def _run_probe_locally(self, env: dict[str, str]) -> str:
     args = self.parse_args(['myhost', 'attach'])
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
     real_run = subprocess.run
 
     def fake_run(
@@ -364,6 +665,11 @@ class RemoteSocketDirTest(_WprsTestCase):
       })
 
   def test_remote_socket_dir_caches_and_rejects_invalid_paths(self) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
     mock_run = self.enter_context(
         mock.patch.object(
             subprocess,
@@ -396,6 +702,314 @@ class RemoteSocketDirTest(_WprsTestCase):
 
     # Exactly 3 SSH calls total across 4 lookups (host-a was cached).
     self.assertEqual(len(mock_run.mock_calls), 3)
+
+
+class PrepareRemoteAttachTest(_WprsTestCase):
+
+  def setUp(self) -> None:
+    super().setUp()
+    self._real_run = subprocess.run
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
+    self._mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+
+  def _available_shells(self) -> list[tuple[str, str]]:
+    shells = [('/bin/sh', '/bin/sh')]
+    for name in ('dash', 'bash'):
+      resolved = shutil.which(name)
+      if resolved is not None:
+        shells.append((name, resolved))
+
+    return shells
+
+  def _make_fake_bin(self, scripts: dict[str, str]) -> str:
+    bin_dir = self.enter_context(tempfile.TemporaryDirectory())
+    for name, body in scripts.items():
+      path = os.path.join(bin_dir, name)
+      with open(path, 'w', encoding='utf-8') as f:
+        f.write(body)
+
+      os.chmod(path, stat.S_IRWXU)
+
+    return bin_dir
+
+  def _run_prepare_locally(
+      self,
+      args: argparse.Namespace,
+      env: dict[str, str],
+      *,
+      shell_path: str = '/bin/sh',
+  ) -> tuple[str, list[list[str]]]:
+    captured_cmds: list[list[str]] = []
+    real_run = self._real_run
+
+    def fake_run(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+      captured_cmds.append(cmd)
+      return real_run(
+          [shell_path, '-c', cmd[-1]],
+          env=env,
+          check=True,
+          capture_output=True,
+          text=True,
+      )
+
+    self._mock_run.reset_mock()
+    self._mock_run.side_effect = fake_run
+    remote_dir = wprs.prepare_remote_attach(args)
+    return remote_dir, captured_cmds
+
+  def test_prepare_remote_attach_posix_shells_spaces_agent_pulse_and_hostnames(
+      self,
+  ) -> None:
+    fake_bin = self._make_fake_bin({
+        'hostname': (
+            '#!/bin/sh\n'
+            'if [ "$1" = -s ]; then printf "shortbox\\n";'
+            ' elif [ "$1" = -f ]; then printf "shortbox.example.com\\n";'
+            ' else exit 2; fi\n'
+        ),
+    })
+    test_path = f'{fake_bin}:{os.environ["PATH"]}'
+
+    for shell_name, shell_path in self._available_shells():
+      with self.subTest(shell=shell_name):
+        wprs.clear_caches()
+        remote_dir = self.enter_context(
+            tempfile.TemporaryDirectory(prefix='wprs remote dir ')
+        )
+        pulse_path = os.path.join(remote_dir, 'wprs-pulse')
+        with open(pulse_path, 'w', encoding='utf-8') as f:
+          f.write('stale')
+
+        symlink_path = os.path.join(remote_dir, 'wprs-ssh-auth.sock')
+        os.symlink('/tmp/old-agent.sock', symlink_path)
+
+        # 1. With spaces, SSH_AUTH_SOCK, pulse forwarding, and hostname -s.
+        args_short = self.parse_args(
+            ['--title-prefix-hostname=true', 'myhost', 'attach']
+        )
+        resolved, cmds = self._run_prepare_locally(
+            args_short,
+            {
+                'PATH': test_path,
+                'XDG_RUNTIME_DIR': remote_dir,
+                'SSH_AUTH_SOCK': '/tmp/ssh agent/agent.42',
+            },
+            shell_path=shell_path,
+        )
+        self.assertEqual(resolved, remote_dir)
+        self.assertEqual(len(cmds), 1)
+        self.assertFalse(os.path.exists(pulse_path))
+        self.assertTrue(os.path.islink(symlink_path))
+        self.assertEqual(os.readlink(symlink_path), '/tmp/ssh agent/agent.42')
+
+        # Both remote_socket_dir and get_title_prefix hit caches (0 SSH calls).
+        self._mock_run.reset_mock()
+        self.assertEqual(wprs.remote_socket_dir(args_short), remote_dir)
+        self.assertEqual(
+            wprs.get_title_prefix(args_short), ['--title-prefix=shortbox: ']
+        )
+        self.assertEqual(self._mock_run.mock_calls, [])
+
+        # 2. Empty SSH_AUTH_SOCK, pulseaudio disabled, and hostname -f.
+        with open(pulse_path, 'w', encoding='utf-8') as f:
+          f.write('keep-me')
+
+        os.unlink(symlink_path)
+        args_fqdn = self.parse_args([
+            '--pulseaudio-forwarding=false',
+            '--title-prefix-fqdn=true',
+            'myhost',
+            'attach',
+        ])
+        resolved_fqdn, cmds_fqdn = self._run_prepare_locally(
+            args_fqdn,
+            {
+                'PATH': test_path,
+                'XDG_RUNTIME_DIR': remote_dir,
+                'SSH_AUTH_SOCK': '',
+            },
+            shell_path=shell_path,
+        )
+        self.assertEqual(resolved_fqdn, remote_dir)
+        self.assertEqual(len(cmds_fqdn), 1)
+        self.assertTrue(os.path.exists(pulse_path))
+        self.assertFalse(os.path.lexists(symlink_path))
+        self._mock_run.reset_mock()
+        self.assertEqual(
+            wprs.get_title_prefix(args_fqdn),
+            ['--title-prefix=shortbox.example.com: '],
+        )
+        self.assertEqual(self._mock_run.mock_calls, [])
+
+        # 3. Unset SSH_AUTH_SOCK, literal title prefix (skips hostname), and
+        # private 0700 TMPDIR/wprs-<uid> fallback when /run/user/<uid> is
+        # missing; failing `id` fails closed instead of using shared TMPDIR,
+        # while XDG_RUNTIME_DIR still works when `id` fails under `set -e`.
+        missing_uid_bin = self._make_fake_bin({
+            'id': '#!/bin/sh\nprintf "999999997\\n"\n',
+            'hostname': '#!/bin/sh\nexit 99\n',
+        })
+        expected_private_dir = os.path.join(remote_dir, 'wprs-999999997')
+        os.makedirs(expected_private_dir, mode=0o700, exist_ok=True)
+        os.chmod(expected_private_dir, 0o700)
+        private_pulse = os.path.join(expected_private_dir, 'wprs-pulse')
+        with open(private_pulse, 'w', encoding='utf-8') as f:
+          f.write('')
+
+        args_literal = self.parse_args(
+            ['--title-prefix=custom', 'myhost', 'attach']
+        )
+        resolved_tmp, _ = self._run_prepare_locally(
+            args_literal,
+            {
+                'PATH': f'{missing_uid_bin}:{os.environ["PATH"]}',
+                'TMPDIR': remote_dir,
+            },
+            shell_path=shell_path,
+        )
+        self.assertEqual(resolved_tmp, expected_private_dir)
+        self.assertEqual(stat.S_IMODE(os.lstat(expected_private_dir).st_mode), 0o700)
+        self.assertFalse(os.path.exists(private_pulse))
+        self.assertFalse(os.path.lexists(symlink_path))
+
+        fail_id_bin = self._make_fake_bin({
+            'id': '#!/bin/sh\nexit 1\n',
+            'hostname': '#!/bin/sh\nexit 99\n',
+        })
+        with self.assertRaises(subprocess.CalledProcessError):
+          self._run_prepare_locally(
+              args_literal,
+              {
+                  'PATH': f'{fail_id_bin}:{os.environ["PATH"]}',
+                  'TMPDIR': remote_dir,
+              },
+              shell_path=shell_path,
+          )
+
+        resolved_xdg, _ = self._run_prepare_locally(
+            args_literal,
+            {
+                'PATH': f'{fail_id_bin}:{os.environ["PATH"]}',
+                'XDG_RUNTIME_DIR': remote_dir,
+            },
+            shell_path=shell_path,
+        )
+        self.assertEqual(resolved_xdg, remote_dir)
+
+        # 4. SSH_AUTH_SOCK already equal to symlink path does not fail.
+        args_self = self.parse_args(['myhost', 'attach'])
+        resolved_self, _ = self._run_prepare_locally(
+            args_self,
+            {
+                'PATH': test_path,
+                'XDG_RUNTIME_DIR': remote_dir,
+                'SSH_AUTH_SOCK': symlink_path,
+            },
+            shell_path=shell_path,
+        )
+        self.assertEqual(resolved_self, remote_dir)
+        self.assertFalse(os.path.lexists(symlink_path))
+
+  def test_prepare_remote_attach_fails_loudly_when_hostname_fails_or_empty(
+      self,
+  ) -> None:
+    remote_dir = self.enter_context(tempfile.TemporaryDirectory())
+    for label, script in (
+        ('nonzero', '#!/bin/sh\nexit 1\n'),
+        ('empty', '#!/bin/sh\nprintf "\\n"\n'),
+    ):
+      with self.subTest(case=label):
+        fake_bin = self._make_fake_bin({'hostname': script})
+        args = self.parse_args(['--title-prefix-fqdn=true', 'myhost', 'attach'])
+        with self.assertRaises(subprocess.CalledProcessError):
+          self._run_prepare_locally(
+              args,
+              {
+                  'PATH': f'{fake_bin}:{os.environ["PATH"]}',
+                  'XDG_RUNTIME_DIR': remote_dir,
+              },
+          )
+
+  def test_parse_remote_attach_output_validates_and_rejects_malformed(
+      self,
+  ) -> None:
+    self.assertEqual(
+        wprs._parse_remote_attach_output(
+            'DIR=/run/user/1000/\n', expect_host=False
+        ),
+        ('/run/user/1000', None),
+    )
+    self.assertEqual(
+        wprs._parse_remote_attach_output('DIR=/\n', expect_host=False),
+        ('/', None),
+    )
+    self.assertEqual(
+        wprs._parse_remote_attach_output(
+            'DIR=/tmp/my dir \n', expect_host=False
+        ),
+        ('/tmp/my dir ', None),
+    )
+    self.assertEqual(
+        wprs._parse_remote_attach_output(
+            'DIR=/tmp/my dir\nHOST=devbox.example.com\n', expect_host=True
+        ),
+        ('/tmp/my dir', 'devbox.example.com'),
+    )
+
+    bad_cases: tuple[tuple[str, bool], ...] = (
+        ('', False),
+        ('/run/user/1000\n', False),
+        ('DIR=relative/path\n', False),
+        ('DIR=\n', False),
+        ('DIR=/run/user/1000\n', True),
+        ('HOST=devbox\nDIR=/run/user/1000\n', True),
+        ('DIR=/run/user/1000\nNOTHOST=devbox\n', True),
+        ('DIR=/run/user/1000\nHOST=\n', True),
+        ('DIR=/run/user/1000\nHOST=   \n', True),
+    )
+    for raw_output, expect_host in bad_cases:
+      with self.subTest(raw_output=raw_output, expect_host=expect_host):
+        with self.assertRaises(RuntimeError):
+          wprs._parse_remote_attach_output(raw_output, expect_host=expect_host)
+
+  def test_parse_remote_attach_output_tolerates_stdout_noise_and_multiline_text(
+      self,
+  ) -> None:
+    self.assertEqual(
+        wprs._parse_remote_attach_output(
+            'Welcome banner\nWarning line 2\nDIR=/run/user/1000\n',
+            expect_host=False,
+        ),
+        ('/run/user/1000', None),
+    )
+    self.assertEqual(
+        wprs._parse_remote_attach_output(
+            'DIR=/tmp/a\nError:\nline 2\n\n', expect_host=False
+        ),
+        ('/tmp/a', None),
+    )
+    self.assertEqual(
+        wprs._parse_remote_attach_output(
+            'banner\nDIR=/tmp/a\nHOST=stale\nHOST=real\ntrailing warning\n',
+            expect_host=True,
+        ),
+        ('/tmp/a', 'real'),
+    )
+
+  def test_prepare_remote_attach_local_destination_never_calls_ssh(
+      self,
+  ) -> None:
+    args = self.parse_args(['localhost', 'attach'])
+    self.assertEqual(wprs.prepare_remote_attach(args), self.runtime_dir)
+    self.assertEqual(self._mock_run.mock_calls, [])
 
 
 class TitlePrefixTest(_WprsTestCase):
@@ -445,6 +1059,45 @@ class TitlePrefixTest(_WprsTestCase):
   def test_title_prefix_default_empty(self) -> None:
     args = self.parse_args(['myhost', 'attach'])
     self.assertEqual(wprs.get_title_prefix(args), [])
+
+  def test_title_prefix_caches_per_flag_and_clears_on_clear_caches(
+      self,
+  ) -> None:
+    mock_remote = self.enter_context(
+        mock.patch.object(
+            wprs,
+            'run_remote_command_with_stdout',
+            autospec=True,
+            side_effect=['shortbox', 'shortbox.example.com', 'newbox'],
+        )
+    )
+    short_args = self.parse_args(
+        ['--title-prefix-hostname=true', 'myhost', 'attach']
+    )
+    fqdn_args = self.parse_args(['--title-prefix-fqdn=true', 'myhost', 'attach'])
+
+    self.assertEqual(
+        wprs.get_title_prefix(short_args), ['--title-prefix=shortbox: ']
+    )
+    self.assertEqual(
+        wprs.get_title_prefix(short_args), ['--title-prefix=shortbox: ']
+    )
+    self.assertEqual(
+        wprs.get_title_prefix(fqdn_args),
+        ['--title-prefix=shortbox.example.com: '],
+    )
+    wprs.clear_caches()
+    self.assertEqual(
+        wprs.get_title_prefix(short_args), ['--title-prefix=newbox: ']
+    )
+    self.assertEqual(
+        mock_remote.mock_calls,
+        [
+            mock.call(short_args, ['hostname', '-s']),
+            mock.call(fqdn_args, ['hostname', '-f']),
+            mock.call(short_args, ['hostname', '-s']),
+        ],
+    )
 
 
 class ExceptionHandlerAndMainTest(_WprsTestCase):
@@ -508,6 +1161,19 @@ class StartRemoteCommandAndQuotingTest(_WprsTestCase):
       self,
   ) -> None:
     remote_dir = self.enter_context(tempfile.TemporaryDirectory())
+    keepalive = (
+        '-o',
+        'ServerAliveInterval=15',
+        '-o',
+        'ServerAliveCountMax=3',
+        '-o',
+        'TCPKeepAlive=yes',
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=keepalive
+        )
+    )
     self.enter_context(
         mock.patch.object(
             wprs, 'remote_socket_dir', autospec=True, return_value=remote_dir
@@ -556,7 +1222,8 @@ class StartRemoteCommandAndQuotingTest(_WprsTestCase):
     self.assertEqual(len(captured_ssh_cmds), 1)
     ssh_cmd = captured_ssh_cmds[0]
     self.assertEqual(
-        ssh_cmd[:-1], wprs.ssh_common_args(persist=False) + ['--', 'myhost']
+        ssh_cmd[:-1],
+        wprs.ssh_common_args(persist=False) + list(keepalive) + ['--', 'myhost'],
     )
 
     with open(os.path.join(remote_dir, 'out.txt'), 'r', encoding='utf-8') as f:
@@ -573,6 +1240,11 @@ class StartRemoteCommandAndQuotingTest(_WprsTestCase):
   def test_start_remote_command_ctrl_c_sends_sigint_and_exits_130(
       self,
   ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
     self.enter_context(
         mock.patch.object(
             wprs, 'remote_socket_dir', autospec=True, return_value='/run/user/42'
@@ -623,6 +1295,11 @@ class StartRemoteCommandAndQuotingTest(_WprsTestCase):
   def test_start_remote_command_ctrl_c_escalates_to_sigterm_and_kill_on_timeout(
       self,
   ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
     self.enter_context(
         mock.patch.object(
             wprs, 'remote_socket_dir', autospec=True, return_value='/run/user/42'
@@ -678,6 +1355,11 @@ class StartRemoteCommandAndQuotingTest(_WprsTestCase):
       self,
   ) -> None:
     remote_dir = self.enter_context(tempfile.TemporaryDirectory())
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
     self.enter_context(
         mock.patch.object(
             wprs, 'remote_socket_dir', autospec=True, return_value=remote_dir
@@ -757,7 +1439,17 @@ class StartRemoteCommandAndQuotingTest(_WprsTestCase):
     self.assertEqual(real_procs[0].poll(), 130)
     self.assertFalse(os.path.exists(expected_pidfile))
 
-  def test_forward_pulse_sock_quotes_remote_path_with_spaces(self) -> None:
+  def test_forward_sockets_combines_wprs_and_pulse_in_single_ssh_call(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value='deadbeef',
+        )
+    )
     self.enter_context(
         mock.patch.object(
             wprs, 'remote_socket_dir', autospec=True, return_value='/tmp/my dir'
@@ -778,32 +1470,33 @@ class StartRemoteCommandAndQuotingTest(_WprsTestCase):
     )
 
     args = self.parse_args(['myhost', 'attach'])
-    wprs.forward_pulse_sock(args)
+    wprs.forward_sockets(args)
 
-    expected_rm_remote = shlex.join(['rm', '-fv', '/tmp/my dir/wprs-pulse'])
     self.assertEqual(
         mock_run.mock_calls,
         [
             mock.call(
                 wprs.ssh_common_args(persist=False)
-                + ['--', 'myhost', expected_rm_remote],
-                env=os.environ,
-            ),
-            mock.call(
-                wprs.ssh_common_args(persist=False)
                 + [
-                    '-O', 'forward',
-                    '-R', '/tmp/my dir/wprs-pulse:/run/pulse/native',
-                    '--', 'myhost',
+                    '-O',
+                    'forward',
+                    '-L',
+                    f'{wprs.get_wprs_socket_path(args)}:/tmp/my dir/wprs.sock',
+                    '-R',
+                    '/tmp/my dir/wprs-pulse:/run/pulse/native',
+                    '--',
+                    'myhost',
                 ],
                 env=os.environ,
                 check=True,
                 timeout=wprs._SSH_MUX_TIMEOUT_S,
-            ),
+            )
         ],
     )
 
-  def test_forward_wprs_sock_forwards_only_wprs_socket(self) -> None:
+  def test_forward_sockets_without_pulseaudio_forwards_only_wprs_socket(
+      self,
+  ) -> None:
     self.enter_context(
         mock.patch.object(
             wprs,
@@ -817,6 +1510,9 @@ class StartRemoteCommandAndQuotingTest(_WprsTestCase):
             wprs, 'remote_socket_dir', autospec=True, return_value='/run/user/7'
         )
     )
+    mock_pulse = self.enter_context(
+        mock.patch.object(wprs, 'pulse_socket', autospec=True)
+    )
     mock_run = self.enter_context(
         mock.patch.object(
             subprocess,
@@ -826,18 +1522,22 @@ class StartRemoteCommandAndQuotingTest(_WprsTestCase):
         )
     )
 
-    args = self.parse_args(['myhost', 'attach'])
-    wprs.forward_wprs_sock(args)
+    args = self.parse_args(['--pulseaudio-forwarding=false', 'myhost', 'attach'])
+    wprs.forward_sockets(args)
 
+    self.assertEqual(mock_pulse.mock_calls, [])
     self.assertEqual(
         mock_run.mock_calls,
         [
             mock.call(
                 wprs.ssh_common_args(persist=False)
                 + [
-                    '-O', 'forward',
-                    '-L', f'{wprs.get_wprs_socket_path(args)}:/run/user/7/wprs.sock',
-                    '--', 'myhost',
+                    '-O',
+                    'forward',
+                    '-L',
+                    f'{wprs.get_wprs_socket_path(args)}:/run/user/7/wprs.sock',
+                    '--',
+                    'myhost',
                 ],
                 env=os.environ,
                 check=True,
@@ -895,35 +1595,6 @@ class StartRemoteCommandAndQuotingTest(_WprsTestCase):
             )
         ],
     )
-
-  def test_create_ssh_auth_sock_symlink_quotes_remote_path(self) -> None:
-    remote_dir = self.enter_context(tempfile.TemporaryDirectory(prefix='wprs dir '))
-    self.enter_context(
-        mock.patch.object(
-            wprs, 'remote_socket_dir', autospec=True, return_value=remote_dir
-        )
-    )
-    real_run = subprocess.run
-
-    def fake_run(
-        cmd: list[str], **_kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
-      return real_run(
-          ['sh', '-c', cmd[-1]],
-          env={'PATH': os.environ['PATH'], 'SSH_AUTH_SOCK': '/tmp/agent.sock'},
-          check=True,
-          text=True,
-      )
-
-    self.enter_context(
-        mock.patch.object(subprocess, 'run', autospec=True, side_effect=fake_run)
-    )
-    args = self.parse_args(['myhost', 'attach'])
-    wprs.create_ssh_auth_sock_symlink(args)
-
-    symlink_path = os.path.join(remote_dir, 'wprs-ssh-auth.sock')
-    self.assertTrue(os.path.islink(symlink_path))
-    self.assertEqual(os.readlink(symlink_path), '/tmp/agent.sock')
 
 
 class AttachAndRetryTest(_WprsTestCase):
@@ -1029,17 +1700,18 @@ class AttachAndRetryTest(_WprsTestCase):
     self.enter_context(
         mock.patch.object(
             wprs,
-            'forward_sockets',
+            'prepare_remote_attach',
             autospec=True,
-            side_effect=lambda _args: events.append('forward_sockets'),
+            side_effect=lambda _args: events.append('prepare_remote_attach')
+            or '/run/user/1000',
         )
     )
     self.enter_context(
         mock.patch.object(
             wprs,
-            'create_ssh_auth_sock_symlink',
+            'forward_sockets',
             autospec=True,
-            side_effect=lambda _args: events.append('symlink'),
+            side_effect=lambda _args: events.append('forward_sockets'),
         )
     )
     expected_caps = wprs.Capabilities(xwayland=True)
@@ -1054,7 +1726,12 @@ class AttachAndRetryTest(_WprsTestCase):
     self.assertEqual(caps, expected_caps)
     self.assertEqual(
         events,
-        ['start_ssh_tunnel', 'wait_for_ssh_tunnel', 'forward_sockets', 'symlink'],
+        [
+            'start_ssh_tunnel',
+            'wait_for_ssh_tunnel',
+            'prepare_remote_attach',
+            'forward_sockets',
+        ],
     )
 
   def test_attach_retries_forward_without_detach_when_tunnel_healthy(
@@ -1083,8 +1760,19 @@ class AttachAndRetryTest(_WprsTestCase):
     mock_sleep = self.enter_context(
         mock.patch.object(time, 'sleep', autospec=True)
     )
+    mock_prepare = self.enter_context(
+        mock.patch.object(
+            wprs,
+            'prepare_remote_attach',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
     mock_cancel = self.enter_context(
         mock.patch.object(wprs, 'cancel_socket_forwards', autospec=True)
+    )
+    mock_rm_pulse = self.enter_context(
+        mock.patch.object(wprs, '_remove_remote_pulse_socket', autospec=True)
     )
     mock_forward = self.enter_context(
         mock.patch.object(
@@ -1100,9 +1788,6 @@ class AttachAndRetryTest(_WprsTestCase):
     mock_start = self.enter_context(
         mock.patch.object(wprs, 'start_ssh_tunnel', autospec=True)
     )
-    self.enter_context(
-        mock.patch.object(wprs, 'create_ssh_auth_sock_symlink', autospec=True)
-    )
     expected_caps = wprs.Capabilities(xwayland=True)
     self.enter_context(
         mock.patch.object(
@@ -1116,12 +1801,26 @@ class AttachAndRetryTest(_WprsTestCase):
     self.assertFalse(os.path.exists(wprs_sock))
     self.assertTrue(os.path.exists(ctrl_sock))
     self.assertEqual(mock_sleep.mock_calls, [mock.call(0.25)])
+    self.assertEqual(mock_prepare.mock_calls, [mock.call(args)])
     self.assertEqual(mock_cancel.mock_calls, [mock.call(args)])
+    self.assertEqual(mock_rm_pulse.mock_calls, [mock.call(args)])
     self.assertEqual(
         mock_forward.mock_calls, [mock.call(args), mock.call(args)]
     )
     self.assertEqual(mock_detach.mock_calls, [])
     self.assertEqual(mock_start.mock_calls, [])
+
+    # Without pulseaudio forwarding, retry skips removing remote wprs-pulse.
+    mock_rm_pulse.reset_mock()
+    mock_forward.side_effect = [
+        subprocess.CalledProcessError(255, ['ssh']),
+        None,
+    ]
+    args_no_pulse = self.parse_args(
+        ['--pulseaudio-forwarding=false', 'myhost', 'attach']
+    )
+    wprs.attach(args_no_pulse)
+    self.assertEqual(mock_rm_pulse.mock_calls, [])
 
   def test_attach_falls_back_to_full_detach_and_restart_when_retry_fails(
       self,
@@ -1140,8 +1839,19 @@ class AttachAndRetryTest(_WprsTestCase):
         )
     )
     self.enter_context(mock.patch.object(time, 'sleep', autospec=True))
+    mock_prepare = self.enter_context(
+        mock.patch.object(
+            wprs,
+            'prepare_remote_attach',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
     mock_cancel = self.enter_context(
         mock.patch.object(wprs, 'cancel_socket_forwards', autospec=True)
+    )
+    mock_rm_pulse = self.enter_context(
+        mock.patch.object(wprs, '_remove_remote_pulse_socket', autospec=True)
     )
     mock_forward = self.enter_context(
         mock.patch.object(
@@ -1164,9 +1874,6 @@ class AttachAndRetryTest(_WprsTestCase):
     mock_wait = self.enter_context(
         mock.patch.object(wprs, 'wait_for_ssh_tunnel', autospec=True)
     )
-    self.enter_context(
-        mock.patch.object(wprs, 'create_ssh_auth_sock_symlink', autospec=True)
-    )
     expected_caps = wprs.Capabilities(xwayland=False)
     self.enter_context(
         mock.patch.object(
@@ -1179,9 +1886,13 @@ class AttachAndRetryTest(_WprsTestCase):
 
     self.assertEqual(caps, expected_caps)
     self.assertEqual(mock_cancel.mock_calls, [mock.call(args)])
+    self.assertEqual(mock_rm_pulse.mock_calls, [mock.call(args)])
     self.assertEqual(mock_detach.mock_calls, [mock.call(args)])
     self.assertEqual(mock_start.mock_calls, [mock.call(args)])
     self.assertEqual(mock_wait.mock_calls, [mock.call(args)])
+    self.assertEqual(
+        mock_prepare.mock_calls, [mock.call(args), mock.call(args)]
+    )
     self.assertEqual(
         mock_forward.mock_calls,
         [mock.call(args), mock.call(args), mock.call(args)],
@@ -1204,8 +1915,19 @@ class AttachAndRetryTest(_WprsTestCase):
             side_effect=[True, False],
         )
     )
+    mock_prepare = self.enter_context(
+        mock.patch.object(
+            wprs,
+            'prepare_remote_attach',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
     mock_cancel = self.enter_context(
         mock.patch.object(wprs, 'cancel_socket_forwards', autospec=True)
+    )
+    mock_rm_pulse = self.enter_context(
+        mock.patch.object(wprs, '_remove_remote_pulse_socket', autospec=True)
     )
     mock_forward = self.enter_context(
         mock.patch.object(
@@ -1225,7 +1947,71 @@ class AttachAndRetryTest(_WprsTestCase):
         mock.patch.object(wprs, 'wait_for_ssh_tunnel', autospec=True)
     )
     self.enter_context(
-        mock.patch.object(wprs, 'create_ssh_auth_sock_symlink', autospec=True)
+        mock.patch.object(
+            wprs, 'maybe_start_wprsc', autospec=True, return_value=None
+        )
+    )
+
+    args = self.parse_args(['myhost', 'attach'])
+    wprs.attach(args)
+
+    self.assertEqual(mock_cancel.mock_calls, [])
+    self.assertEqual(mock_rm_pulse.mock_calls, [])
+    self.assertEqual(mock_detach.mock_calls, [mock.call(args)])
+    self.assertEqual(mock_start.mock_calls, [mock.call(args)])
+    self.assertEqual(mock_wait.mock_calls, [mock.call(args)])
+    self.assertEqual(
+        mock_prepare.mock_calls, [mock.call(args), mock.call(args)]
+    )
+    self.assertEqual(
+        mock_forward.mock_calls, [mock.call(args), mock.call(args)]
+    )
+
+  def test_attach_recovers_dead_tunnel_on_prepare_failure_and_raises_when_alive(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value='hash5',
+        )
+    )
+    # 1. Half-open tunnel died during prepare_remote_attach -> full restart.
+    mock_check = self.enter_context(
+        mock.patch.object(
+            wprs,
+            'check_ssh_tunnel',
+            autospec=True,
+            side_effect=[True, False],
+        )
+    )
+    mock_prepare = self.enter_context(
+        mock.patch.object(
+            wprs,
+            'prepare_remote_attach',
+            autospec=True,
+            side_effect=[
+                subprocess.CalledProcessError(255, ['ssh']),
+                '/run/user/1000',
+            ],
+        )
+    )
+    mock_forward = self.enter_context(
+        mock.patch.object(wprs, 'forward_sockets', autospec=True)
+    )
+    mock_cancel = self.enter_context(
+        mock.patch.object(wprs, 'cancel_socket_forwards', autospec=True)
+    )
+    mock_detach = self.enter_context(
+        mock.patch.object(wprs, 'detach', autospec=True)
+    )
+    mock_start = self.enter_context(
+        mock.patch.object(wprs, 'start_ssh_tunnel', autospec=True)
+    )
+    mock_wait = self.enter_context(
+        mock.patch.object(wprs, 'wait_for_ssh_tunnel', autospec=True)
     )
     self.enter_context(
         mock.patch.object(
@@ -1241,8 +2027,206 @@ class AttachAndRetryTest(_WprsTestCase):
     self.assertEqual(mock_start.mock_calls, [mock.call(args)])
     self.assertEqual(mock_wait.mock_calls, [mock.call(args)])
     self.assertEqual(
-        mock_forward.mock_calls, [mock.call(args), mock.call(args)]
+        mock_prepare.mock_calls, [mock.call(args), mock.call(args)]
     )
+    self.assertEqual(mock_forward.mock_calls, [mock.call(args)])
+
+    # 2. Tunnel still healthy when prepare_remote_attach fails (e.g. broken
+    # `hostname -f`) -> re-raise without tearing down the healthy tunnel.
+    mock_check.side_effect = [True, True]
+    mock_prepare.reset_mock()
+    mock_prepare.side_effect = subprocess.CalledProcessError(1, ['ssh'])
+    mock_detach.reset_mock()
+    mock_start.reset_mock()
+    mock_forward.reset_mock()
+
+    with self.assertRaises(subprocess.CalledProcessError):
+      wprs.attach(args)
+
+    self.assertEqual(mock_detach.mock_calls, [])
+    self.assertEqual(mock_start.mock_calls, [])
+    self.assertEqual(mock_forward.mock_calls, [])
+
+  def test_attach_and_run_use_single_remote_setup_exec_and_single_forward(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            socket, 'gethostname', autospec=True, return_value='localbox'
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'has_systemd_user', autospec=True, return_value=False
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'query_capabilities',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=True, xwayland_display=101),
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs.secrets,
+            'token_hex',
+            autospec=True,
+            return_value='0123456789abcdef',
+        )
+    )
+    ssh_g_stdout = (
+        'hostname remote.example.com\n'
+        'port 22\n'
+        'user alice\n'
+        'serveraliveinterval 0\n'
+        'serveralivecountmax 3\n'
+        'tcpkeepalive true\n'
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            side_effect=[
+                # 1. ssh -G (cached for lock hash + keepalives)
+                subprocess.CompletedProcess(
+                    args=['ssh'], returncode=0, stdout=ssh_g_stdout
+                ),
+                # 2. check_ssh_tunnel -> not running
+                subprocess.CompletedProcess(args=['ssh'], returncode=255),
+                # 3. start_ssh_tunnel (-f -N -T + keepalives)
+                subprocess.CompletedProcess(args=['ssh'], returncode=0),
+                # 4. wait_for_ssh_tunnel -> ready
+                subprocess.CompletedProcess(args=['ssh'], returncode=0),
+                # 5. prepare_remote_attach -> ONE remote SSH exec
+                subprocess.CompletedProcess(
+                    args=['ssh'],
+                    returncode=0,
+                    stdout='DIR=/run/user/1000\nHOST=remote.example.com\n',
+                ),
+                # 6. forward_sockets -> ONE ssh -O forward (-L + -R)
+                subprocess.CompletedProcess(args=['ssh'], returncode=0),
+            ],
+        )
+    )
+    wprsc_proc = mock.create_autospec(subprocess.Popen, instance=True)
+    wprsc_proc.pid = 4242
+    app_proc = mock.create_autospec(subprocess.Popen, instance=True)
+    app_proc.wait.return_value = 0
+    mock_popen = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'Popen',
+            autospec=True,
+            side_effect=[wprsc_proc, app_proc],
+        )
+    )
+
+    args = self.parse_args(
+        ['--title-prefix-fqdn=true', 'myhost', 'run', '--', 'myapp', '--flag']
+    )
+    rc = wprs.run(args)
+
+    self.assertEqual(rc, 0)
+    expected_hash = hashlib.sha256(
+        'localboxremote.example.com22alice'.encode()
+    ).hexdigest()
+    expected_local_sock = os.path.join(
+        self.runtime_dir, f'wprs_{expected_hash}.sock'
+    )
+    expected_ctrl_sock = os.path.join(
+        self.runtime_dir, f'wprsc-ctrl_{expected_hash}.sock'
+    )
+    expected_keepalive = [
+        '-o',
+        'ServerAliveInterval=15',
+        '-o',
+        'ServerAliveCountMax=3',
+        '-o',
+        'TCPKeepAlive=yes',
+    ]
+    expected_prepare_cmd = shlex.join(
+        ['sh', '-c', wprs._REMOTE_ATTACH_PREPARE, '_', '1', '-f']
+    )
+    self.assertEqual(
+        mock_run.mock_calls,
+        [
+            mock.call(
+                wprs.ssh_common_args(persist=False) + ['-G', '--', 'myhost'],
+                env=os.environ,
+                check=True,
+                start_new_session=True,
+                capture_output=True,
+                encoding='utf-8',
+                errors='replace',
+            ),
+            mock.call(
+                wprs.ssh_common_args(persist=False)
+                + ['-O', 'check', '--', 'myhost'],
+                env=os.environ,
+                timeout=wprs._SSH_MUX_TIMEOUT_S,
+            ),
+            mock.call(
+                wprs.ssh_common_args()
+                + ['-f', '-N', '-T']
+                + expected_keepalive
+                + ['--', 'myhost'],
+                env=os.environ,
+                check=True,
+            ),
+            mock.call(
+                wprs.ssh_common_args(persist=False)
+                + ['-O', 'check', '--', 'myhost'],
+                env=os.environ,
+                timeout=wprs._SSH_MUX_TIMEOUT_S,
+            ),
+            mock.call(
+                wprs.ssh_common_args(persist=False)
+                + expected_keepalive
+                + ['--', 'myhost', expected_prepare_cmd],
+                env=os.environ,
+                check=True,
+                stdout=subprocess.PIPE,
+                encoding='utf-8',
+                errors='replace',
+            ),
+            mock.call(
+                wprs.ssh_common_args(persist=False)
+                + [
+                    '-O',
+                    'forward',
+                    '-L',
+                    f'{expected_local_sock}:/run/user/1000/wprs.sock',
+                    '-R',
+                    f'/run/user/1000/wprs-pulse:{self.runtime_dir}/pulse/native',
+                    '--',
+                    'myhost',
+                ],
+                env=os.environ,
+                check=True,
+                timeout=wprs._SSH_MUX_TIMEOUT_S,
+            ),
+        ],
+    )
+    self.assertEqual(len(mock_popen.mock_calls), 2)
+    self.assertEqual(
+        mock_popen.mock_calls[0].args[0],
+        [
+            'wprsc',
+            '--title-prefix=remote.example.com: ',
+            f'--socket={expected_local_sock}',
+            f'--control-socket={expected_ctrl_sock}',
+        ],
+    )
+    app_ssh_cmd = mock_popen.mock_calls[1].args[0]
+    self.assertEqual(
+        app_ssh_cmd[:-1],
+        wprs.ssh_common_args(persist=False) + expected_keepalive + ['--', 'myhost'],
+    )
+    self.assertIn('XDG_RUNTIME_DIR=/run/user/1000', app_ssh_cmd[-1])
+    self.assertIn('myapp --flag', app_ssh_cmd[-1])
 
 
 class SecurityAndHardeningRegressionTest(_WprsTestCase):
@@ -1284,13 +2268,18 @@ class SecurityAndHardeningRegressionTest(_WprsTestCase):
             wprs, 'pulse_socket', autospec=True, return_value='/run/pulse/native'
         )
     )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
     mock_run = self.enter_context(
         mock.patch.object(
             subprocess,
             'run',
             autospec=True,
             return_value=subprocess.CompletedProcess(
-                args=['ssh'], returncode=0, stdout='/run/user/1\n'
+                args=['ssh'], returncode=0, stdout='DIR=/run/user/1\n'
             ),
         )
     )
@@ -1301,9 +2290,10 @@ class SecurityAndHardeningRegressionTest(_WprsTestCase):
     ])
     wprs.start_ssh_tunnel(args)
     wprs.check_ssh_tunnel(args)
+    wprs.prepare_remote_attach(args)
     wprs.forward_sockets(args)
     wprs.cancel_socket_forwards(args)
-    wprs.create_ssh_auth_sock_symlink(args)
+    wprs._remove_remote_pulse_socket(args)
     wprs.run_remote_command(args, ['true'], {})
     wprs.run_remote_command_with_stdout(args, ['hostname', '-s'])
     wprs._signal_remote_pid(args, '/run/user/1/x.pid', 'INT')
@@ -1381,6 +2371,11 @@ class SecurityAndHardeningRegressionTest(_WprsTestCase):
   def test_one_shot_ssh_helpers_disable_control_persist_and_handle_mux_timeout(
       self,
   ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
     mock_run = self.enter_context(
         mock.patch.object(
             subprocess,
@@ -1517,7 +2512,7 @@ class SecurityAndHardeningRegressionTest(_WprsTestCase):
         )
 
       proc = subprocess.Popen(
-          [sys.executable, driver],
+          [sys.executable, '-B', driver],
           start_new_session=True,
           stdout=subprocess.PIPE,
           stderr=subprocess.PIPE,
@@ -1565,7 +2560,7 @@ class SecurityAndHardeningRegressionTest(_WprsTestCase):
         'print(len(m.get_hashed_destination_params(args)))\n'
     )
     proc = subprocess.run(
-        [sys.executable, '-c', code],
+        [sys.executable, '-B', '-c', code],
         env={
             'PATH': f'{bin_dir}:{os.environ["PATH"]}',
             'XDG_RUNTIME_DIR': self.runtime_dir,
@@ -4422,6 +5417,11 @@ class GtkPortalsTest(_WprsTestCase):
   ) -> None:
     self.enter_context(
         mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
             wprs, 'remote_socket_dir', autospec=True, return_value='/run/user/42'
         )
     )
@@ -4560,6 +5560,11 @@ class GtkPortalsTest(_WprsTestCase):
     remote_dir = self.enter_context(tempfile.TemporaryDirectory())
     out_file = os.path.join(remote_dir, 'gtk_remote_env.txt')
     pidfile = f'{remote_dir}/wprs-cmd-abcdef0123456789.pid'
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
     self.enter_context(
         mock.patch.object(
             wprs, 'remote_socket_dir', autospec=True, return_value=remote_dir
@@ -4846,6 +5851,11 @@ class CapabilitiesAndXwaylandDisplayTest(_WprsTestCase):
   ) -> None:
     remote_dir = self.enter_context(tempfile.TemporaryDirectory())
     out_file = os.path.join(remote_dir, 'remote_xwayland_display.txt')
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'ssh_keepalive_args', autospec=True, return_value=()
+        )
+    )
     self.enter_context(
         mock.patch.object(
             wprs, 'remote_socket_dir', autospec=True, return_value=remote_dir
