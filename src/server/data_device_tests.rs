@@ -4044,3 +4044,204 @@ fn test_same_host_dnd_short_circuits_receive_locally_wire() {
         "Mismatched local_source_id must fall back to host DnDRequestDataTransfer: {fallback_reqs:?}",
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_c4_pre_drop_file_uri_receive_stages_until_drop_and_closes_on_leave_or_destroy() {
+    use nix::fcntl::FcntlArg;
+    use nix::fcntl::fcntl;
+
+    let mut h = DndHarness::new(true);
+    h.state.session_mut().file_dnd_enabled = true;
+    let mut dst_client = h.add_client();
+    let dst_surface_id = dst_client.surface_id;
+
+    let set_nonblocking = |fd: &OwnedFd| {
+        let flags = fcntl(fd, FcntlArg::F_GETFL).unwrap();
+        let mut oflags = OFlag::from_bits_truncate(flags);
+        oflags.insert(OFlag::O_NONBLOCK);
+        fcntl(fd, FcntlArg::F_SETFL(oflags)).unwrap();
+    };
+
+    // Subcase A: Chromium/Electron hover `receive("text/uri-list", fd)` ->
+    // zero wire requests before drop -> duplicate hover receive closes old fd ->
+    // `DnDDrop` fulfills the latest held fd.
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::DnDEnter(DragEnter {
+            offer_id: 70,
+            serial: 700,
+            surface: dst_surface_id,
+            loc: (10.0, 10.0).into(),
+            source_actions: DndAction::Copy.into(),
+            selected_action: DndAction::Copy.into(),
+            mime_types: vec![
+                "text/uri-list".to_string(),
+                "x-special/gnome-copied-files".to_string(),
+            ],
+            local_source_id: None,
+        }),
+    )));
+    h.roundtrip(&mut dst_client);
+    h.drain_requests();
+
+    let offer_a = dst_client.data.last_offer.clone().unwrap();
+    let (r_old, w_old) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    set_nonblocking(&r_old);
+    offer_a.receive("text/uri-list".to_string(), w_old.as_fd());
+    drop(w_old);
+    h.roundtrip(&mut dst_client);
+
+    // Zero wire transfer requests must leave `wprsd` before `DnDDrop`.
+    assert!(
+        h.drain_requests().is_empty(),
+        "C4: pre-drop text/uri-list receive must not initiate host transfer before drop"
+    );
+    let mut probe = [0u8; 16];
+    let mut r_old_file = File::from(r_old);
+    assert_eq!(
+        r_old_file.read(&mut probe).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "C4: pre-drop text/uri-list pipe must stay open (pending) before drop"
+    );
+
+    // Second pre-drop receive for the same MIME replaces the slot (cap 1/MIME)
+    // and closes the superseded pipe cleanly with 0-byte EOF.
+    let (r_held, w_held) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    set_nonblocking(&r_held);
+    offer_a.receive("text/uri-list".to_string(), w_held.as_fd());
+    drop(w_held);
+    h.roundtrip(&mut dst_client);
+    assert!(h.drain_requests().is_empty());
+    assert_eq!(
+        r_old_file.read(&mut probe).unwrap(),
+        0,
+        "C4: superseded pre-drop pipe must receive clean 0-byte EOF"
+    );
+    let mut r_held_file = File::from(r_held);
+    assert_eq!(
+        r_held_file.read(&mut probe).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    // Explicit `DnDDrop` emits `DnDRequestDataTransfer` and delivers host data onto `r_held`.
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::DnDDrop { offer_id: 70 },
+    )));
+    h.roundtrip(&mut dst_client);
+    let reqs = h.drain_requests();
+    let transfer_id = reqs
+        .iter()
+        .find_map(|req| match req {
+            Request::Data(DataRequest::DestinationRequest(
+                DataDestinationRequest::DnDRequestDataTransfer {
+                    offer_id: 70,
+                    mime_type,
+                    transfer_id,
+                },
+            )) if mime_type == "text/uri-list" => Some(*transfer_id),
+            _ => None,
+        })
+        .expect("C4: DnDDrop must emit DnDRequestDataTransfer for deferred pre-drop receive");
+
+    let expected = b"file:///tmp/staged.txt\r\n";
+    h.send_event(Event::Data(DataEvent::TransferData(
+        transfer_id,
+        DataToTransfer::final_chunk(expected.to_vec()),
+    )));
+    h.event_loop
+        .dispatch(Some(Duration::from_millis(10)), &mut h.state)
+        .unwrap();
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match r_held_file.read(&mut probe) {
+            Ok(0) => break,
+            Ok(n) => received.extend_from_slice(&probe[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "timed out reading deferred pipe");
+                h.event_loop
+                    .dispatch(Some(Duration::from_millis(10)), &mut h.state)
+                    .unwrap();
+            },
+            Err(err) => panic!("unexpected read error: {err}"),
+        }
+    }
+    assert_eq!(received, expected);
+    offer_a.destroy();
+    h.roundtrip(&mut dst_client);
+    h.drain_requests();
+
+    // Subcase B: Hover `receive("text/uri-list", fd)` followed by `DnDLeave`
+    // without drop closes `fd` cleanly with 0-byte EOF and zero host requests.
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::DnDEnter(DragEnter {
+            offer_id: 71,
+            serial: 701,
+            surface: dst_surface_id,
+            loc: (12.0, 12.0).into(),
+            source_actions: DndAction::Copy.into(),
+            selected_action: DndAction::Copy.into(),
+            mime_types: vec!["text/uri-list".to_string()],
+            local_source_id: None,
+        }),
+    )));
+    h.roundtrip(&mut dst_client);
+    h.drain_requests();
+
+    let offer_b = dst_client.data.last_offer.clone().unwrap();
+    let (r_leave, w_leave) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    set_nonblocking(&r_leave);
+    offer_b.receive("text/uri-list".to_string(), w_leave.as_fd());
+    drop(w_leave);
+    h.roundtrip(&mut dst_client);
+    assert!(h.drain_requests().is_empty());
+
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::DnDLeave { offer_id: 71 },
+    )));
+    h.roundtrip(&mut dst_client);
+    assert!(
+        h.drain_requests().is_empty(),
+        "C4: DnDLeave must never trigger host file transfer"
+    );
+    let mut r_leave_file = File::from(r_leave);
+    assert_eq!(
+        r_leave_file.read(&mut probe).unwrap(),
+        0,
+        "C4: DnDLeave must close deferred pre-drop pipe with 0-byte EOF"
+    );
+    offer_b.destroy();
+    h.roundtrip(&mut dst_client);
+    h.drain_requests();
+
+    // Subcase C: Destroying the offer before drop also closes deferred fd cleanly.
+    h.send_event(Event::Data(DataEvent::DestinationEvent(
+        DataDestinationEvent::DnDEnter(DragEnter {
+            offer_id: 72,
+            serial: 702,
+            surface: dst_surface_id,
+            loc: (14.0, 14.0).into(),
+            source_actions: DndAction::Copy.into(),
+            selected_action: DndAction::Copy.into(),
+            mime_types: vec!["text/uri-list".to_string()],
+            local_source_id: None,
+        }),
+    )));
+    h.roundtrip(&mut dst_client);
+    h.drain_requests();
+
+    let offer_c = dst_client.data.last_offer.clone().unwrap();
+    let (r_destroy, w_destroy) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    set_nonblocking(&r_destroy);
+    offer_c.receive("text/uri-list".to_string(), w_destroy.as_fd());
+    drop(w_destroy);
+    offer_c.destroy();
+    h.roundtrip(&mut dst_client);
+    assert!(h.drain_requests().is_empty());
+    let mut r_destroy_file = File::from(r_destroy);
+    assert_eq!(
+        r_destroy_file.read(&mut probe).unwrap(),
+        0,
+        "C4: wl_data_offer.destroy must close deferred pre-drop pipe with 0-byte EOF"
+    );
+}

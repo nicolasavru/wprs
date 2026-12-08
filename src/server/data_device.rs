@@ -107,6 +107,7 @@ use smithay::wayland::compositor;
 use smithay::wayland::selection::data_device::DND_ICON_ROLE;
 use smithay::wayland::selection::data_device::default_action_chooser;
 
+use crate::file_dnd;
 use crate::prelude::*;
 use crate::selection;
 use crate::selection::ApplyPeerOutcome;
@@ -585,6 +586,44 @@ struct ActiveDndSource {
     mime_types: Vec<String>,
     /// Set once `DnDDropPerformed` arrives and the pointer drag grab has ended.
     dropped: bool,
+    has_file_uri_mime: bool,
+}
+
+/// Bounded per-MIME staging slot for pre-drop `wl_data_offer.receive` pipes
+/// requested during hover (e.g., Chromium/Electron Ozone-Wayland `OnDragEnter`
+/// prefetch) when `--allow-file-dnd` is enabled. Holds at most one `OwnedFd`
+/// per [`file_dnd::FileDropMimeKind`] so zero host files are read or disclosed
+/// before an explicit `wl_data_device.drop`.
+#[derive(Debug, Default)]
+struct PendingPreDropFileReceives {
+    uri_list: Option<OwnedFd>,
+    gnome_copied_files: Option<OwnedFd>,
+}
+
+impl PendingPreDropFileReceives {
+    fn stage(&mut self, kind: file_dnd::FileDropMimeKind, fd: OwnedFd) -> bool {
+        let slot = match kind {
+            file_dnd::FileDropMimeKind::UriList => &mut self.uri_list,
+            file_dnd::FileDropMimeKind::GnomeCopiedFiles => &mut self.gnome_copied_files,
+        };
+        slot.replace(fd).is_some()
+    }
+
+    fn take_all(&mut self) -> Vec<(&'static str, OwnedFd)> {
+        let mut out = Vec::new();
+        if let Some(fd) = self.uri_list.take() {
+            out.push((file_dnd::MIME_URI_LIST, fd));
+        }
+        if let Some(fd) = self.gnome_copied_files.take() {
+            out.push((file_dnd::MIME_GNOME_COPIED_FILES, fd));
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.uri_list = None;
+        self.gnome_copied_files = None;
+    }
 }
 
 #[derive(Debug)]
@@ -602,6 +641,7 @@ struct DndOfferState {
     accepted: bool,
     finished: bool,
     live_offer_count: usize,
+    pending_pre_drop_file_receives: PendingPreDropFileReceives,
 }
 
 #[derive(Debug)]
@@ -631,6 +671,9 @@ impl DndOfferObjectData {
         let cancel_offer_id = {
             let mut offer_state = self.offer_state.lock().unwrap();
             offer_state.live_offer_count = offer_state.live_offer_count.saturating_sub(1);
+            if offer_state.live_offer_count == 0 {
+                offer_state.pending_pre_drop_file_receives.clear();
+            }
             if offer_state.live_offer_count == 0
                 && offer_state.dropped
                 && !offer_state.finished
@@ -693,17 +736,51 @@ impl ObjectData<WprsServerState> for DndOfferObjectData {
                 }
             },
             wl_data_offer::Request::Receive { mime_type, fd } => {
+                let file_dnd_enabled = state
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.file_dnd_enabled);
+                let file_mime_kind = file_dnd_enabled
+                    .then(|| file_dnd::file_dnd_mime_kind(&mime_type))
+                    .flatten();
+                let active_local_source_id = state
+                    .data_device_state
+                    .active_dnd_source
+                    .as_ref()
+                    .filter(|active| {
+                        source_is_alive(&active.source) && active.mime_types.contains(&mime_type)
+                    })
+                    .map(|active| active.id);
+                let mut fd = Some(fd);
                 let target = {
-                    let offer_state = self.offer_state.lock().unwrap();
-                    (offer_state.active && offer_state.mime_types.contains(&mime_type))
-                        .then_some((offer_state.offer_id, offer_state.local_source_id))
+                    let mut offer_state = self.offer_state.lock().unwrap();
+                    if offer_state.active && offer_state.mime_types.contains(&mime_type) {
+                        let same_host_short_circuit = offer_state.local_source_id.is_some()
+                            && offer_state.local_source_id == active_local_source_id;
+                        if !same_host_short_circuit
+                            && let Some(mime_kind) = file_mime_kind
+                            && !offer_state.dropped
+                        {
+                            let replaced = offer_state
+                                .pending_pre_drop_file_receives
+                                .stage(mime_kind, fd.take().expect("fd present"));
+                            debug!(
+                                offer_id = offer_state.offer_id,
+                                %mime_type,
+                                replaced,
+                                "Deferring pre-drop file-URI wl_data_offer.receive until drop."
+                            );
+                            None
+                        } else {
+                            Some((offer_state.offer_id, same_host_short_circuit))
+                        }
+                    } else {
+                        None
+                    }
                 };
-                if let Some((offer_id, local_source_id)) = target {
-                    if let Some(source_id) = local_source_id
+                if let (Some((offer_id, same_host_short_circuit)), Some(fd)) = (target, fd) {
+                    if same_host_short_circuit
                         && let Some(active) = &state.data_device_state.active_dnd_source
-                        && active.id == source_id
-                        && source_is_alive(&active.source)
-                        && active.mime_types.contains(&mime_type)
                     {
                         active.source.send(mime_type, fd.as_fd());
                     } else {
@@ -1345,6 +1422,19 @@ impl WprsDataDeviceState {
         }
     }
 
+    pub fn is_active_dnd_source_dropped(&self, source_id: u64) -> bool {
+        self.active_dnd_source
+            .as_ref()
+            .is_some_and(|active| active.id == source_id && active.dropped)
+    }
+
+    pub fn active_dnd_source_client(&self, source_id: u64) -> Option<Client> {
+        self.active_dnd_source
+            .as_ref()
+            .filter(|active| active.id == source_id)
+            .and_then(|active| active.source.client())
+    }
+
     pub fn request_client_dnd_send(
         &self,
         source_id: u64,
@@ -1431,7 +1521,11 @@ impl WprsServerState {
 
     fn leave_active_incoming_dnd(&mut self) {
         if let Some(active) = self.data_device_state.active_incoming_dnd.take() {
-            active.offer_state.lock().unwrap().active = false;
+            {
+                let mut offer_state = active.offer_state.lock().unwrap();
+                offer_state.active = false;
+                offer_state.pending_pre_drop_file_receives.clear();
+            }
             self.data_device_state
                 .for_client_devices(&active.surface.id(), WlDataDevice::leave);
         }
@@ -1848,7 +1942,16 @@ impl WprsServerState {
             return;
         };
 
-        let metadata = source_metadata(&source);
+        let mut metadata = source_metadata(&source);
+        let has_file_uri_mime = file_dnd::mime_list_has_file_dnd(&metadata.mime_types);
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.file_dnd_enabled)
+            && has_file_uri_mime
+        {
+            metadata.dnd_actions = file_dnd::clamp_file_dnd_actions(metadata.dnd_actions);
+        }
         if let Some(old) = self.data_device_state.active_dnd_source.take() {
             self.on_xdg_toplevel_drag_ended_by_source_id(old.id);
             if old.source != source && source_is_alive(&old.source) {
@@ -1868,6 +1971,7 @@ impl WprsServerState {
             source,
             mime_types: metadata.mime_types.clone(),
             dropped: false,
+            has_file_uri_mime,
         });
 
         let start_data = pointer_grab_start.unwrap_or_else(|| GrabStartData {
@@ -1950,6 +2054,7 @@ impl WprsServerState {
             accepted: false,
             finished: false,
             live_offer_count: 0,
+            pending_pre_drop_file_receives: PendingPreDropFileReceives::default(),
         }));
 
         let mut offers = Vec::new();
@@ -2048,7 +2153,11 @@ impl WprsServerState {
             return;
         }
         let active = self.data_device_state.active_incoming_dnd.take().unwrap();
-        active.offer_state.lock().unwrap().dropped = true;
+        let pending_receives = {
+            let mut offer_state = active.offer_state.lock().unwrap();
+            offer_state.dropped = true;
+            offer_state.pending_pre_drop_file_receives.take_all()
+        };
 
         self.data_device_state
             .for_client_devices(&active.surface.id(), |device| {
@@ -2069,6 +2178,15 @@ impl WprsServerState {
             active_source.dropped = true;
         }
         self.release_pressed_buttons_and_unset_dnd_grab();
+
+        for (mime_type, fd) in pending_receives {
+            debug!(
+                offer_id,
+                %mime_type,
+                "Fulfilling deferred pre-drop file-URI wl_data_offer.receive after drop."
+            );
+            self.request_host_dnd_transfer(offer_id, mime_type.to_string(), fd);
+        }
     }
 
     pub(crate) fn handle_dnd_offer_source_actions(
@@ -2137,6 +2255,17 @@ impl WprsServerState {
             && source_is_alive(&active.source)
             && active.source.version() >= wl_data_source::EVT_ACTION_SINCE
         {
+            let action = if self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.file_dnd_enabled)
+                && active.has_file_uri_mime
+            {
+                DndAction::try_from(file_dnd::clamp_file_dnd_actions(action.into()))
+                    .expect("clamped DndAction bitmask is valid")
+            } else {
+                action
+            };
             active.source.action(action);
         }
         Ok(())
@@ -2213,7 +2342,9 @@ impl WprsServerState {
         self.data_device_state.active_internal_dnd_client = None;
         self.leave_active_incoming_dnd();
         for (_, dropped) in self.data_device_state.dropped_dnd_offers.drain() {
-            dropped.offer_state.lock().unwrap().active = false;
+            let mut offer_state = dropped.offer_state.lock().unwrap();
+            offer_state.active = false;
+            offer_state.pending_pre_drop_file_receives.clear();
         }
         self.release_pressed_buttons_and_unset_dnd_grab();
     }

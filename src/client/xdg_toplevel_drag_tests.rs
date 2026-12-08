@@ -49,6 +49,7 @@ fn test_host_dnd_drag_slot_drop_order_normal_vs_forced_teardown() {
         recorder("source_1", &log),
         Some(recorder("drag_1", &log)),
         None,
+        false,
     );
     assert!(slot.is_active());
     assert_eq!(slot.mark_dropped(|s| s.label == "source_1"), Some(1));
@@ -67,6 +68,7 @@ fn test_host_dnd_drag_slot_drop_order_normal_vs_forced_teardown() {
         recorder("source_2", &log),
         Some(recorder("drag_2", &log)),
         None,
+        false,
     );
     assert_eq!(slot.finish_matching(|s| s.label == "source_2"), Some(2));
     assert_eq!(*log.borrow(), vec!["drag_2", "source_2"]);
@@ -79,6 +81,7 @@ fn test_host_dnd_drag_slot_drop_order_normal_vs_forced_teardown() {
         recorder("source_3", &log),
         Some(recorder("drag_3", &log)),
         None,
+        false,
     );
     assert!(!slot.cancel_by_id(999));
     assert!(slot.cancel_by_id(3));
@@ -92,6 +95,7 @@ fn test_host_dnd_drag_slot_drop_order_normal_vs_forced_teardown() {
         recorder("source_4", &log),
         Some(recorder("drag_4", &log)),
         None,
+        false,
     );
     assert_eq!(slot.take_undropped(), Some(4));
     assert_eq!(*log.borrow(), vec!["source_4", "drag_4"]);
@@ -102,6 +106,7 @@ fn test_host_dnd_drag_slot_drop_order_normal_vs_forced_teardown() {
         recorder("source_5", &log),
         Some(recorder("drag_5", &log)),
         None,
+        false,
     );
     slot.clear();
     assert_eq!(*log.borrow(), vec!["source_5", "drag_5"]);
@@ -127,7 +132,7 @@ fn test_host_dnd_drag_slot_pending_attach_lifecycle() {
         offset: Point { x: 15, y: 25 },
     };
 
-    slot.set(7, 100, Some(200), None);
+    slot.set(7, 100, Some(200), None, false);
 
     // Wrong source_id is ignored.
     let mut applied = Vec::new();
