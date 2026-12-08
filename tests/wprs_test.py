@@ -6605,6 +6605,178 @@ class CtlCommandTest(_WprsTestCase):
     self.assertEqual(rc_missing, 1)
     self.assertIn('wprs attach myhost', err_missing.getvalue())
 
+  def test_ctl_record_wire_cli_parsing_both_orders_and_validation(self) -> None:
+    p_start = self.parse_args(
+        ['ctl', 'myhost', 'record-wire', 'start', '/tmp/session.wprst']
+    )
+    self.assertEqual(p_start.subcommands, 'ctl')
+    self.assertEqual(p_start.destination, 'myhost')
+    self.assertEqual(p_start.ctl_action, 'record-wire')
+    self.assertEqual(p_start.record_wire_action, 'start')
+    self.assertEqual(p_start.record_wire_path, '/tmp/session.wprst')
+
+    p_start_dest_first = self.parse_args(
+        ['myhost', 'ctl', 'record-wire', 'start', '/tmp/s2.wprst']
+    )
+    self.assertEqual(p_start_dest_first.destination, 'myhost')
+    self.assertEqual(p_start_dest_first.record_wire_action, 'start')
+    self.assertEqual(p_start_dest_first.record_wire_path, '/tmp/s2.wprst')
+
+    p_stop = self.parse_args(['ctl', 'myhost', 'record-wire', 'stop'])
+    self.assertEqual(p_stop.record_wire_action, 'stop')
+
+    p_status = self.parse_args(['myhost', 'ctl', 'record-wire', 'status'])
+    self.assertEqual(p_status.record_wire_action, 'status')
+
+    for bad_argv in (
+        ['ctl', 'myhost', 'record-wire'],
+        ['ctl', 'myhost', 'record-wire', 'start'],
+        ['ctl', 'myhost', 'record-wire', 'start', ''],
+        ['ctl', 'myhost', 'record-wire', 'start', '   '],
+        ['ctl', 'myhost', 'record-wire', 'start', '/tmp/bad\x00.wprst'],
+        ['ctl', 'myhost', 'record-wire', 'bogus'],
+    ):
+      with self.subTest(argv=bad_argv):
+        with contextlib.redirect_stderr(io.StringIO()):
+          with self.assertRaises(SystemExit):
+            self.parse_args(bad_argv)
+
+  def test_ctl_record_wire_sends_requests_and_info_formats_active(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value='ctlrecordwirehash123',
+        )
+    )
+    args = self.parse_args(['ctl', 'myhost', 'record-wire', 'status'])
+    ctrl_sock = wprs.get_wprs_control_socket_path(args)
+
+    active_status = {
+        'active': True,
+        'path': '/tmp/cap.wprst',
+        'frames_recorded': 12,
+        'video_frames_recorded': 2,
+        'bytes_written': 4096,
+        'dropped_frames': 0,
+        'awaiting_sync': False,
+        'last_error': None,
+    }
+    stopped_status = {
+        'active': False,
+        'path': '/tmp/cap.wprst',
+        'frames_recorded': 20,
+        'video_frames_recorded': 2,
+        'bytes_written': 8192,
+        'dropped_frames': 0,
+        'awaiting_sync': False,
+        'last_error': None,
+    }
+    received: list[dict[str, Any]] = []
+    replies = [
+        {'status': 'Ok', 'payload': json.dumps(active_status)},
+        {'status': 'Ok', 'payload': json.dumps({'wire_record': active_status})},
+        {'status': 'Ok', 'payload': json.dumps(stopped_status)},
+        {'status': 'Ok', 'payload': json.dumps({'wire_record': None})},
+        {'status': 'Err', 'payload': 'Wire recording is not active.'},
+    ]
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(ctrl_sock)
+    srv.listen(len(replies))
+    self.addCleanup(srv.close)
+
+    def serve() -> None:
+      for reply in replies:
+        conn, _ = srv.accept()
+        with conn:
+          with conn.makefile('rw', encoding='utf-8') as fp:
+            received.append(json.loads(fp.readline()))
+            fp.write(json.dumps(reply) + '\n')
+            fp.flush()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    self.addCleanup(thread.join, 5.0)
+
+    out1 = io.StringIO()
+    with contextlib.redirect_stdout(out1):
+      rc1 = wprs.main(
+          ['ctl', 'myhost', 'record-wire', 'start', '/tmp/cap.wprst']
+      )
+
+    out2 = io.StringIO()
+    with contextlib.redirect_stdout(out2):
+      rc2 = wprs.main(['myhost', 'ctl', 'record-wire', 'status'])
+
+    out3 = io.StringIO()
+    with contextlib.redirect_stdout(out3):
+      rc3 = wprs.main(['ctl', 'myhost', 'record-wire', 'stop'])
+
+    out4 = io.StringIO()
+    with contextlib.redirect_stdout(out4):
+      rc4 = wprs.main(['ctl', 'myhost', 'record-wire', 'status'])
+
+    err5 = io.StringIO()
+    with contextlib.redirect_stderr(err5):
+      rc5 = wprs.main(['ctl', 'myhost', 'record-wire', 'stop'])
+
+    thread.join(timeout=5)
+    self.assertEqual((rc1, rc2, rc3, rc4, rc5), (0, 0, 0, 0, 1))
+    self.assertEqual(
+        received,
+        [
+            {'cmd': 'start_wire_record', 'path': '/tmp/cap.wprst'},
+            {'cmd': 'info', 'include_server': False},
+            {'cmd': 'stop_wire_record'},
+            {'cmd': 'info', 'include_server': False},
+            {'cmd': 'stop_wire_record'},
+        ],
+    )
+    self.assertIn('active', out1.getvalue())
+    self.assertIn('path=/tmp/cap.wprst', out1.getvalue())
+    self.assertIn('frames=12', out2.getvalue())
+    self.assertIn('stopped', out3.getvalue())
+    self.assertIn('frames=20', out3.getvalue())
+    self.assertEqual(out4.getvalue().strip(), 'wire-record: inactive')
+    self.assertIn('not active', err5.getvalue())
+
+    # format_info_human surfaces active wire recording and omits stopped/None.
+    base_snapshot = {
+        'destination': 'myhost',
+        'transport': 'ssh',
+        'client_info': {
+            'pid': 100,
+            'connected': True,
+            'transport_closed': False,
+            'local_fd_channel_active': False,
+            'session_locked': False,
+            'compression_mode': 'Lossless',
+            'debug_overlay': False,
+            'wire_record': active_status,
+        },
+        'server_info': None,
+        'doctor': {},
+    }
+    rendered_active = wprs.format_info_human(base_snapshot)
+    self.assertIn('wire_record: active', rendered_active)
+    self.assertIn('path=/tmp/cap.wprst', rendered_active)
+
+    base_snapshot['client_info']['wire_record'] = stopped_status
+    rendered_stopped = wprs.format_info_human(base_snapshot)
+    self.assertNotIn('wire_record:', rendered_stopped)
+
+    # Missing control socket returns exit code 1 with an actionable attach hint.
+    os.unlink(ctrl_sock)
+    err_missing = io.StringIO()
+    with contextlib.redirect_stderr(err_missing):
+      rc_missing = wprs.main(['ctl', 'myhost', 'record-wire', 'status'])
+
+    self.assertEqual(rc_missing, 1)
+    self.assertIn('wprs attach myhost', err_missing.getvalue())
+
 
 if __name__ == '__main__':
   unittest.main()

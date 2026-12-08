@@ -22734,3 +22734,305 @@ fn e2e_debug_overlay_heatmap_live_toggle_and_cursor_exemption() {
         |h| h.host.toplevel_count() == 0,
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wire_recorder_startup_live_toggle_and_offline_replay() {
+    use std::fs;
+    use std::fs::File;
+    use std::io::BufReader;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    use wprs::control_server::WireRecordStatus;
+    use wprs::control_server::WprscControlRequest;
+    use wprs::control_server::WprscInfo;
+    use wprs::wire_trace;
+    use wprs::wire_trace::ReencodeConfig;
+    use wprs::wire_trace::ReplayConfig;
+    use wprs::wire_trace::WireTraceReader;
+    use wprs::wire_trace::WireTraceReplayer;
+
+    static NEXT_TRACE_ID: AtomicU64 = AtomicU64::new(1);
+    let trace_id = NEXT_TRACE_ID.fetch_add(1, Ordering::Relaxed);
+    let startup_trace = std::env::temp_dir().join(format!(
+        "wprs_e2e_startup_rec_{}_{trace_id}.wprst",
+        std::process::id(),
+    ));
+    let _ = fs::remove_file(&startup_trace);
+
+    let options = ClientOptions {
+        compression_mode: CompressionMode::Lossless,
+        tile_cache_l2: TileCacheConfig::DEFAULT,
+        record_wire: Some(startup_trace.clone()),
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::new("wire-record", options);
+    let wprsc_ctrl = h.temp_dir_path().join("wprsc-ctrl.sock");
+    let _wprsc_ctrl_guard = h
+        .client
+        .as_ref()
+        .expect("client must be connected")
+        .start_control_socket(&wprsc_ctrl);
+
+    let (w, h_px) = (512usize, 512usize);
+
+    // Part A: startup `--record-wire` capture across full + scroll CopyRect + CacheHit frames.
+    let frame1 = make_mixed_frame(w, h_px, 256, 11);
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Wire Record E2E",
+        "org.wprs.e2e.wire-record",
+        Some(ClientDecoMode::ServerSide),
+        w as i32,
+        h_px as i32,
+        &frame1,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, frame1);
+
+    let scroll_dy = 48usize;
+    let exposed = make_mixed_frame(w, scroll_dy, 256, 91);
+    let frame2 = scroll_frame_up(&frame1, &exposed, w, h_px, scroll_dy);
+    let _buf2 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (0, 0, w as i32, h_px as i32),
+        &frame2,
+        2,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, frame2);
+
+    // Restore `frame1` to exercise L2 `CacheHit` tiles.
+    let _buf3 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (0, 0, w as i32, h_px as i32),
+        &frame1,
+        3,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, frame1);
+
+    // Stop startup recording cleanly via control socket.
+    let stop_a_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::StopWireRecord).unwrap(),
+    )
+    .expect("StopWireRecord for startup trace must succeed");
+    let stop_a: WireRecordStatus = serde_json::from_str(&stop_a_json).unwrap();
+    assert!(!stop_a.active);
+    assert_eq!(stop_a.frames_recorded, 3);
+    assert_eq!(stop_a.dropped_frames, 0);
+    assert_eq!(stop_a.last_error, None);
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&startup_trace).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "startup trace must be 0600");
+    }
+
+    // Replay startup trace offline and verify exact bit-for-bit pixel parity.
+    let expected_a = [&frame1, &frame2, &frame1];
+    let mut reader_a =
+        WireTraceReader::new(BufReader::new(File::open(&startup_trace).unwrap())).unwrap();
+    let mut replayer_a = WireTraceReplayer::new(
+        reader_a.header().clone(),
+        ReplayConfig {
+            threads: Some(2),
+            tile_cache_l1_bytes: None,
+        },
+    )
+    .unwrap();
+    let mut replayed_a = Vec::new();
+    let stats_a = replayer_a
+        .replay_frames(&mut reader_a, |rf| {
+            replayed_a.push(rf.pixels.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(stats_a.tile_frames, 3);
+    assert!(
+        stats_a.per_tile_counts.copy_rect > 0,
+        "startup trace must capture CopyRect scroll"
+    );
+    assert!(
+        stats_a.per_tile_counts.cache_hit > 0,
+        "startup trace must capture CacheHit tiles"
+    );
+    assert_eq!(replayed_a.len(), expected_a.len());
+    for (idx, (got, exp)) in replayed_a.iter().zip(expected_a.iter()).enumerate() {
+        assert_eq!(got, *exp, "startup trace frame {idx} pixel mismatch");
+    }
+
+    // Run offline A/B re-encode on startup trace and verify lossless parity.
+    let mut reenc_reader_a =
+        WireTraceReader::new(BufReader::new(File::open(&startup_trace).unwrap())).unwrap();
+    let reenc_a = wire_trace::reencode_trace(
+        &mut reenc_reader_a,
+        ReencodeConfig {
+            mode: CompressionMode::Lossless,
+            tile_cache_l2_config: TileCacheConfig::DEFAULT,
+            tile_cache_l1_bytes: None,
+            threads: Some(2),
+        },
+    )
+    .unwrap();
+    assert_eq!(reenc_a.frames, 3);
+    assert!(reenc_a.lossless_parity_ok);
+    assert!(reenc_a.tile_cache_hits > 0);
+
+    // Part B: live mid-session `StartWireRecord` while tile cache is warm and
+    // toplevel is already mapped -> `BufferResyncRequested` without dropping
+    // local buffer -> incremental updates -> `SurfaceDestroyed` -> `StopWireRecord`.
+    let live_trace = h.temp_dir_path().join("live-session.wprst");
+    let start_b_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::StartWireRecord {
+            path: live_trace.to_string_lossy().into_owned(),
+        })
+        .unwrap(),
+    )
+    .expect("live StartWireRecord must succeed");
+    let start_b: WireRecordStatus = serde_json::from_str(&start_b_json).unwrap();
+    assert!(start_b.active);
+    assert!(
+        start_b.awaiting_sync,
+        "mid-session start with warm tile cache must arm awaiting_sync"
+    );
+    assert_eq!(start_b.last_error, None);
+
+    // Host window keeps displaying `frame1` with zero flicker.
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, frame1);
+
+    let info_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::Info {
+            include_server: false,
+        })
+        .unwrap(),
+    )
+    .expect("Info while recording must succeed");
+    let info: WprscInfo = serde_json::from_str(&info_json).unwrap();
+    assert!(info.wire_record.as_ref().is_some_and(|wr| wr.active));
+
+    let mut frame4 = frame1.clone();
+    patch_ui_rect(
+        &mut frame4,
+        w,
+        32,
+        32,
+        96,
+        64,
+        [0x10, 0xA0, 0xE0, 0xFF],
+        [0xF0, 0xF0, 0xF0, 0xFF],
+    );
+    let _buf4 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (32, 32, 96, 64),
+        &frame4,
+        4,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, frame4);
+
+    let mut frame5 = frame4.clone();
+    patch_ui_rect(
+        &mut frame5,
+        w,
+        160,
+        160,
+        80,
+        48,
+        [0xCC, 0x33, 0x55, 0xFF],
+        [0x11, 0x11, 0x11, 0xFF],
+    );
+    let _buf5 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (160, 160, 80, 48),
+        &frame5,
+        5,
+    );
+    assert_eq!(h.host.toplevel_buffer(0).unwrap().pixels, frame5);
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(DEFAULT_TIMEOUT, "host tears down wire-record window", |h| {
+        h.host.toplevel_count() == 0
+    });
+
+    let stop_b_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::StopWireRecord).unwrap(),
+    )
+    .expect("StopWireRecord for live trace must succeed");
+    let stop_b: WireRecordStatus = serde_json::from_str(&stop_b_json).unwrap();
+    assert!(!stop_b.active);
+    assert!(!stop_b.awaiting_sync);
+    assert_eq!(stop_b.frames_recorded, 2);
+    assert_eq!(stop_b.dropped_frames, 0);
+    assert_eq!(stop_b.last_error, None);
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&live_trace).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "live trace must be 0600");
+    }
+
+    // Replay live trace offline and verify exact bit-for-bit pixel parity.
+    let expected_b = [&frame4, &frame5];
+    let mut reader_b =
+        WireTraceReader::new(BufReader::new(File::open(&live_trace).unwrap())).unwrap();
+    let mut replayer_b = WireTraceReplayer::new(
+        reader_b.header().clone(),
+        ReplayConfig {
+            threads: Some(2),
+            tile_cache_l1_bytes: None,
+        },
+    )
+    .unwrap();
+    let mut replayed_b = Vec::new();
+    let stats_b = replayer_b
+        .replay_frames(&mut reader_b, |rf| {
+            replayed_b.push(rf.pixels.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(stats_b.tile_frames, 2);
+    assert!(
+        stats_b.surfaces_destroyed >= 1,
+        "live trace must record SurfaceDestroyed on window teardown"
+    );
+    assert_eq!(replayed_b.len(), expected_b.len());
+    for (idx, (got, exp)) in replayed_b.iter().zip(expected_b.iter()).enumerate() {
+        assert_eq!(got, *exp, "live trace frame {idx} pixel mismatch");
+    }
+
+    let mut reenc_reader_b =
+        WireTraceReader::new(BufReader::new(File::open(&live_trace).unwrap())).unwrap();
+    let reenc_b = wire_trace::reencode_trace(
+        &mut reenc_reader_b,
+        ReencodeConfig {
+            mode: CompressionMode::Lossless,
+            tile_cache_l2_config: TileCacheConfig::DEFAULT,
+            tile_cache_l1_bytes: None,
+            threads: Some(2),
+        },
+    )
+    .unwrap();
+    assert_eq!(reenc_b.frames, 2);
+    assert!(reenc_b.lossless_parity_ok);
+
+    let _ = fs::remove_file(&startup_trace);
+}

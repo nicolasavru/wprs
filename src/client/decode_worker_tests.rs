@@ -49,6 +49,7 @@ fn test_decode_worker_lazy_reclaim_wake_and_clean_shutdown() {
         ShardingDecompressor::new(NonZeroUsize::MIN).unwrap(),
         filtering::ClientTileCache::default(),
         false,
+        None,
     )
     .unwrap();
 
@@ -177,6 +178,7 @@ fn test_decode_worker_debug_overlay_clean_backing_cache_isolation_and_toggle() {
         ShardingDecompressor::new(NonZeroUsize::MIN).unwrap(),
         tile_cache,
         true,
+        None,
     )
     .unwrap();
 
@@ -532,6 +534,244 @@ fn test_decode_worker_debug_overlay_clean_backing_cache_isolation_and_toggle() {
         overlay_tint_bgr(TileOverlayKind::Solid)
     );
 
+    env.sync();
+    drop(pipeline);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_decode_worker_mid_session_wire_record_sync_seed_and_replay_parity() {
+    use std::fs;
+    use std::fs::File;
+    use std::io::BufReader;
+
+    use crossbeam_channel::bounded;
+
+    use crate::serialization::framing::CacheHitRef;
+    use crate::serialization::framing::CacheHitRegion;
+    use crate::serialization::framing::CachePut;
+    use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::CompressedTileStream;
+    use crate::serialization::framing::LeafPayload;
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::TileCacheConfig;
+    use crate::serialization::framing::TilePayload;
+    use crate::serialization::framing::TileRect;
+    use crate::wire_trace::ReplayConfig;
+    use crate::wire_trace::WireTraceReader;
+    use crate::wire_trace::WireTraceReplayer;
+
+    let mut env = TestShmEnv::new();
+    let pool = ShmSlotPool::new(1024 * 1024, &env.client.shm).unwrap();
+    let cache_cfg = TileCacheConfig::from_l2_bytes(4 * 1024 * 1024);
+    let tile_cache = filtering::ClientTileCache::with_budgets(1024 * 1024, cache_cfg);
+    // Start with debug overlay ON to verify SurfaceSeed always captures clean
+    // un-tinted pixels rather than overlay-tinted presentation pixels!
+    let mut pipeline = DecodePipeline::new(
+        pool,
+        ShardingDecompressor::new(NonZeroUsize::MIN).unwrap(),
+        tile_cache,
+        true,
+        None,
+    )
+    .unwrap();
+
+    let meta = BufferMetadata {
+        width: 32,
+        height: 16,
+        stride: 32 * 4,
+        format: BufferFormat::Argb8888,
+    };
+    let left = TileRect {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 16,
+    };
+    let right = TileRect {
+        x: 16,
+        y: 0,
+        w: 16,
+        h: 16,
+    };
+    let c_left = [40, 80, 120, 255];
+    let c_right = [10, 200, 60, 255];
+    let c_updated = [220, 30, 90, 255];
+
+    // Pre-recording Frame 1 populates tile cache slot 0 so `occupied_slots() > 0`.
+    let (tx1, rx1) = bounded(2);
+    tx1.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut::small(0)),
+        payload: TilePayload::Leaf(LeafPayload::Solid(c_left)),
+    }))
+    .unwrap();
+    tx1.send(Ok(CompressedTile {
+        tile_idx: 1,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::Solid(c_right)),
+    }))
+    .unwrap();
+    drop(tx1);
+    pipeline
+        .decode_frame(
+            ClientId(1),
+            WlSurfaceId(1),
+            1,
+            CompressedTileStream {
+                header: RawBufferHeader {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(1),
+                    frame_seq: 1,
+                    metadata: meta,
+                    incremental: false,
+                    cache_seq: 1,
+                    reset_tile_cache: Some(cache_cfg),
+                    copy_rects: Vec::new(),
+                    tile_rects: vec![left, right],
+                },
+                tiles: rx1,
+            },
+            None,
+            true,
+        )
+        .unwrap();
+    let res1 = pipeline.recv_result_for_test().unwrap();
+    assert!(pipeline.finish_in_flight(res1.session_gen));
+    let buf1 = res1.outcome.unwrap().buffer;
+
+    // Start recording mid-session: `occupied_slots() > 0` must arm `awaiting_sync`.
+    let trace_path = std::env::temp_dir().join(format!(
+        "wprs_decode_worker_rec_{}.wprst",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&trace_path);
+    let started = pipeline.start_wire_record(trace_path.clone()).unwrap();
+    assert!(started.active);
+    assert!(started.awaiting_sync);
+
+    // Frame 2: stale pre-reset incremental CacheHit frame -> MUST be skipped!
+    let (tx2, rx2) = bounded(1);
+    tx2.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::CacheHit(CacheHitRef {
+            slot_id: 0,
+            region: CacheHitRegion::Full,
+        }),
+    }))
+    .unwrap();
+    drop(tx2);
+    pipeline
+        .decode_frame(
+            ClientId(1),
+            WlSurfaceId(1),
+            2,
+            CompressedTileStream {
+                header: RawBufferHeader {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(1),
+                    frame_seq: 2,
+                    metadata: meta,
+                    incremental: true,
+                    cache_seq: 2,
+                    reset_tile_cache: None,
+                    copy_rects: Vec::new(),
+                    tile_rects: vec![right],
+                },
+                tiles: rx2,
+            },
+            Some(buf1),
+            true,
+        )
+        .unwrap();
+    let res2 = pipeline.recv_result_for_test().unwrap();
+    assert!(pipeline.finish_in_flight(res2.session_gen));
+    let buf2 = res2.outcome.unwrap().buffer;
+    assert!(pipeline.wire_record_status().unwrap().awaiting_sync);
+
+    // Frame 3: in-band `reset_tile_cache` arrives on an incremental update for
+    // surface 1 -> flips `awaiting_sync = false` AND emits clean `SurfaceSeed`
+    // (un-tinted!) before the incremental delta!
+    let (tx3, rx3) = bounded(1);
+    tx3.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut::small(0)),
+        payload: TilePayload::Leaf(LeafPayload::Solid(c_updated)),
+    }))
+    .unwrap();
+    drop(tx3);
+    pipeline
+        .decode_frame(
+            ClientId(1),
+            WlSurfaceId(1),
+            3,
+            CompressedTileStream {
+                header: RawBufferHeader {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(1),
+                    frame_seq: 3,
+                    metadata: meta,
+                    incremental: true,
+                    cache_seq: 3,
+                    reset_tile_cache: Some(cache_cfg),
+                    copy_rects: Vec::new(),
+                    tile_rects: vec![right],
+                },
+                tiles: rx3,
+            },
+            Some(buf2),
+            true,
+        )
+        .unwrap();
+    let res3 = pipeline.recv_result_for_test().unwrap();
+    assert!(pipeline.finish_in_flight(res3.session_gen));
+    let _buf3 = res3.outcome.unwrap().buffer;
+    assert!(!pipeline.wire_record_status().unwrap().awaiting_sync);
+
+    // Emit ResetTileCache and SurfaceDestroyed before stopping.
+    pipeline.clear_tile_cache().unwrap();
+    pipeline
+        .record_surface_destroyed(ClientId(1), WlSurfaceId(1))
+        .unwrap();
+    let stopped = pipeline.stop_wire_record().unwrap();
+    assert!(!stopped.active);
+    assert_eq!(stopped.frames_recorded, 1);
+    assert_eq!(stopped.dropped_frames, 0);
+    assert_eq!(stopped.last_error, None);
+
+    // Replay the recorded trace offline and verify exact clean pixels:
+    // left half = `c_left` (from clean SurfaceSeed, NOT overlay-tinted!),
+    // right half = `c_updated` (from recorded incremental delta).
+    let mut reader =
+        WireTraceReader::new(BufReader::new(File::open(&trace_path).unwrap())).unwrap();
+    let mut replayer = WireTraceReplayer::new(
+        reader.header().clone(),
+        ReplayConfig {
+            threads: Some(1),
+            tile_cache_l1_bytes: None,
+        },
+    )
+    .unwrap();
+    let mut seen_pixels = Vec::new();
+    let stats = replayer
+        .replay_frames(&mut reader, |frame| {
+            seen_pixels.push(frame.pixels.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(stats.tile_frames, 1);
+    assert_eq!(stats.surface_seeds, 1);
+    assert_eq!(stats.cache_resets, 1);
+    assert_eq!(stats.surfaces_destroyed, 1);
+    assert_eq!(seen_pixels.len(), 1);
+    let px = &seen_pixels[0];
+    // Top-left (0, 0) in left half must be exact clean `c_left`.
+    assert_eq!(&px[0..4], &c_left);
+    // Top-right (16, 0) in right half must be exact clean `c_updated`.
+    assert_eq!(&px[16 * 4..16 * 4 + 4], &c_updated);
+
+    let _ = fs::remove_file(&trace_path);
     env.sync();
     drop(pipeline);
 }

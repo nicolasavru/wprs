@@ -768,6 +768,9 @@ impl WprsClientState {
         self.decode_pipeline
             .drop_video_decoder(surface.client, surface.surface)
             .log_and_ignore(loc!());
+        self.decode_pipeline
+            .record_surface_destroyed(surface.client, surface.surface)
+            .log_and_ignore(loc!());
         self.cancel_pointer_gestures_for_surface(surface.client, surface.surface);
         self.on_touch_surface_destroyed(surface.client, surface.surface);
         self.on_tablet_surface_destroyed(surface.client, surface.surface);

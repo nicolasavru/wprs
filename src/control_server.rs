@@ -157,6 +157,21 @@ pub struct SetDebugOverlayResponse {
     pub enabled: bool,
 }
 
+/// Live or final status snapshot of `wprsc`'s opt-in wire-stream recorder.
+#[derive(
+    Debug, Clone, Default, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
+)]
+pub struct WireRecordStatus {
+    pub active: bool,
+    pub path: Option<String>,
+    pub frames_recorded: u64,
+    pub video_frames_recorded: u64,
+    pub bytes_written: u64,
+    pub dropped_frames: u64,
+    pub awaiting_sync: bool,
+    pub last_error: Option<String>,
+}
+
 /// Typed newline-delimited JSON requests accepted on `wprsc`'s control socket.
 #[derive(Debug, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -183,6 +198,10 @@ pub enum WprscControlRequest {
         #[serde(default)]
         action: DebugOverlayAction,
     },
+    StartWireRecord {
+        path: String,
+    },
+    StopWireRecord,
 }
 
 /// Typed newline-delimited JSON requests accepted on `wprsd`'s control socket.
@@ -362,6 +381,8 @@ pub struct WprscInfo {
     pub debug_overlay: bool,
     #[serde(default)]
     pub adaptive_hybrid_override: Option<bool>,
+    #[serde(default)]
+    pub wire_record: Option<WireRecordStatus>,
 }
 
 struct ControlReplySlot<T> {

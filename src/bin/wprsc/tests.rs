@@ -581,3 +581,62 @@ fn test_wprsc_config_debug_overlay_ron_and_cli() {
             .is_err()
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_config_record_wire_ron_and_cli() {
+    let default_cfg = WprscConfig::default();
+    assert_eq!(default_cfg.record_wire, None);
+
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    assert!(printed.contains("record_wire: None"));
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let parsed_default: OptionalWprscConfig = opts.from_str(&printed).unwrap();
+    let mut applied = WprscConfig::default();
+    parsed_default.apply_to(&mut applied);
+    assert_eq!(applied, default_cfg);
+
+    // RON `record_wire: Some("/tmp/ron.wprst")` applies and survives omitted CLI flags.
+    let ron_cfg: OptionalWprscConfig = opts
+        .from_str(r#"(record_wire: Some("/tmp/ron.wprst"))"#)
+        .unwrap();
+    let mut cfg = WprscConfig::default();
+    ron_cfg.apply_to(&mut cfg);
+    let empty: &[&str] = &[];
+    let empty_cli = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(empty)
+        .unwrap();
+    assert_eq!(empty_cli.record_wire, None);
+    empty_cli.apply_to(&mut cfg);
+    assert_eq!(cfg.record_wire, Some(PathBuf::from("/tmp/ron.wprst")));
+
+    // CLI `--record-wire` overrides RON.
+    let cli_cfg = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--record-wire", "/tmp/cli.wprst"][..])
+        .unwrap();
+    cli_cfg.apply_to(&mut cfg);
+    assert_eq!(cfg.record_wire, Some(PathBuf::from("/tmp/cli.wprst")));
+
+    // Empty / whitespace-only / NUL paths are rejected by CLI parser.
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--record-wire", ""][..])
+            .is_err()
+    );
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--record-wire", "   "][..])
+            .is_err()
+    );
+    assert!(
+        OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(&["--record-wire", "/tmp/bad\0.wprst"][..])
+            .is_err()
+    );
+}

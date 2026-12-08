@@ -470,3 +470,67 @@ fn send_request_times_out_when_handler_stalls() {
 
     drop(guard);
 }
+
+#[test]
+fn wire_record_control_requests_and_info_roundtrip() {
+    let start_req = WprscControlRequest::StartWireRecord {
+        path: "/tmp/session.wprst".to_string(),
+    };
+    let start_json = serde_json::to_string(&start_req).unwrap();
+    assert!(start_json.contains(r#""cmd":"start_wire_record""#));
+    assert_eq!(
+        serde_json::from_str::<WprscControlRequest>(&start_json).unwrap(),
+        start_req
+    );
+
+    let stop_req = WprscControlRequest::StopWireRecord;
+    let stop_json = serde_json::to_string(&stop_req).unwrap();
+    assert_eq!(stop_json, r#"{"cmd":"stop_wire_record"}"#);
+    assert_eq!(
+        serde_json::from_str::<WprscControlRequest>(&stop_json).unwrap(),
+        stop_req
+    );
+
+    let status = WireRecordStatus {
+        active: true,
+        path: Some("/tmp/session.wprst".to_string()),
+        frames_recorded: 12,
+        video_frames_recorded: 3,
+        bytes_written: 65_536,
+        dropped_frames: 1,
+        awaiting_sync: false,
+        last_error: None,
+    };
+    let status_json = serde_json::to_string(&status).unwrap();
+    assert_eq!(
+        serde_json::from_str::<WireRecordStatus>(&status_json).unwrap(),
+        status
+    );
+
+    // Backwards compatibility: WprscInfo JSON without `wire_record` defaults to None.
+    let info_without_record = serde_json::json!({
+        "build": BuildInfo::current(),
+        "pid": 123,
+        "connected": true,
+        "transport_closed": false,
+        "local_fd_channel_active": false,
+        "session_locked": false,
+        "compression_mode": CompressionMode::Lossless,
+        "capabilities": null,
+        "tile_cache": ClientTileCacheSummary::default(),
+        "local_shm_pools": 0,
+        "local_dmabuf_buffers": 0,
+        "local_dmabuf_timelines": 0,
+        "surfaces": [],
+        "server_info": null,
+        "server_info_error": null,
+    });
+    let parsed_without: WprscInfo = serde_json::from_value(info_without_record).unwrap();
+    assert_eq!(parsed_without.wire_record, None);
+
+    let mut info_with_record = parsed_without;
+    info_with_record.wire_record = Some(status.clone());
+    let roundtripped: WprscInfo =
+        serde_json::from_str(&serde_json::to_string(&info_with_record).unwrap()).unwrap();
+    assert_eq!(roundtripped.wire_record, Some(status));
+}

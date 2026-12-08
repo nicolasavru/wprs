@@ -1618,3 +1618,183 @@ fn test_decompress_streaming_with_overlay_records_leaf_split_and_cache_hit_spans
     // Cache hit wrote exact clean solid pixels into `out`.
     assert_eq!(&out[0..4], &[10, 20, 30, 0xFF]);
 }
+
+#[test]
+fn streaming_decode_observed_captures_tiles_pre_normalization_and_replays_identically() {
+    use crossbeam_channel::bounded;
+
+    use crate::filtering::decompress_and_unfilter_streaming_with_stride_observed;
+    use crate::filtering::decompress_and_unfilter_tiles_with_stride;
+    use crate::serialization::framing::CacheHitRef;
+    use crate::serialization::framing::CacheHitRegion;
+    use crate::serialization::framing::CachePut;
+    use crate::serialization::framing::TileCacheConfig;
+
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::MIN).unwrap();
+    let cache_cfg = TileCacheConfig::from_l2_bytes(4 * 1024 * 1024);
+    let mut live_cache = ClientTileCache::with_budgets(1024 * 1024, cache_cfg);
+    let mut replay_cache = ClientTileCache::with_budgets(1024 * 1024, cache_cfg);
+
+    let meta = BufferMetadata {
+        width: 136,
+        height: 4,
+        stride: 136 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    let rect0 = TileRect {
+        x: 0,
+        y: 0,
+        w: 4,
+        h: 4,
+    };
+    let rect1 = TileRect {
+        x: 4,
+        y: 0,
+        w: 132,
+        h: 4,
+    };
+    let sub_pal = TileRect {
+        x: 4,
+        y: 0,
+        w: 128,
+        h: 4,
+    };
+    let sub_aos = TileRect {
+        x: 132,
+        y: 0,
+        w: 4,
+        h: 4,
+    };
+
+    let tile0 = CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut::small(0)),
+        payload: TilePayload::Leaf(LeafPayload::Solid([10, 20, 30, 0xFF])),
+    };
+    let tile1 = CompressedTile {
+        tile_idx: 1,
+        cache_put: None,
+        payload: TilePayload::Split(vec![
+            SubTile {
+                rect: sub_pal,
+                payload: LeafPayload::Palette {
+                    has_alpha: false,
+                    palette: vec![1, 2, 3, 4, 5, 6],
+                    data: EncodedBytes::Uncompressed(vec![0xAA; 64]),
+                },
+            },
+            SubTile {
+                rect: sub_aos,
+                payload: LeafPayload::AosZstd {
+                    predictors: vec![0u8; 1],
+                    color: EncodedBytes::Uncompressed(vec![0x22; 48]),
+                    alpha: AlphaChannel::Omitted,
+                },
+            },
+        ]),
+    };
+
+    let (tx0, rx0) = bounded(2);
+    tx0.send(Ok(tile0.clone())).unwrap();
+    tx0.send(Ok(tile1.clone())).unwrap();
+    drop(tx0);
+    let header0 = RawBufferHeader {
+        client: ClientId(1),
+        surface: WlSurfaceId(1),
+        frame_seq: 1,
+        metadata: meta,
+        incremental: false,
+        cache_seq: 1,
+        reset_tile_cache: Some(cache_cfg),
+        copy_rects: Vec::new(),
+        tile_rects: vec![rect0, rect1],
+    };
+    let val0 = ValidatedTileStream::new(CompressedTileStream {
+        header: header0.clone(),
+        tiles: rx0,
+    })
+    .unwrap();
+    let mut live_out = vec![0u8; 136 * 4 * 4];
+    let capture = decompress_and_unfilter_streaming_with_stride_observed(
+        val0,
+        &mut decomp,
+        &mut live_out,
+        136 * 4,
+        Some(&mut live_cache),
+        true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(capture.overlay_spans.len(), 3);
+    assert_eq!(capture.recorded_tiles.len(), 2);
+
+    // Captured Split sub-tiles keep frame-space origin (not normalized to 0,0)
+    // and replay bit-identically with `decompress_and_unfilter_tiles_with_stride`.
+    let mut captured_sorted = capture.recorded_tiles.clone();
+    captured_sorted.sort_by_key(|t| t.tile_idx);
+    assert_eq!(captured_sorted, vec![tile0, tile1]);
+
+    let mut replay_out = vec![0u8; 136 * 4 * 4];
+    decompress_and_unfilter_tiles_with_stride(
+        &header0,
+        &capture.recorded_tiles,
+        &mut decomp,
+        &mut replay_out,
+        136 * 4,
+        Some(&mut replay_cache),
+    )
+    .unwrap();
+    assert_eq!(replay_out, live_out);
+    assert_eq!(replay_cache.occupied_slots(), live_cache.occupied_slots());
+
+    // Capture tiles without overlay leaves overlay_spans empty.
+    let (tx1, rx1) = bounded(1);
+    tx1.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::CacheHit(CacheHitRef {
+            slot_id: 0,
+            region: CacheHitRegion::Full,
+        }),
+    }))
+    .unwrap();
+    drop(tx1);
+    let header1 = RawBufferHeader {
+        client: ClientId(1),
+        surface: WlSurfaceId(1),
+        frame_seq: 2,
+        metadata: meta,
+        incremental: true,
+        cache_seq: 2,
+        reset_tile_cache: None,
+        copy_rects: Vec::new(),
+        tile_rects: vec![rect0],
+    };
+    let val1 = ValidatedTileStream::new(CompressedTileStream {
+        header: header1.clone(),
+        tiles: rx1,
+    })
+    .unwrap();
+    let capture1 = decompress_and_unfilter_streaming_with_stride_observed(
+        val1,
+        &mut decomp,
+        &mut live_out,
+        136 * 4,
+        Some(&mut live_cache),
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(capture1.overlay_spans.is_empty());
+    assert_eq!(capture1.recorded_tiles.len(), 1);
+    decompress_and_unfilter_tiles_with_stride(
+        &header1,
+        &capture1.recorded_tiles,
+        &mut decomp,
+        &mut replay_out,
+        136 * 4,
+        Some(&mut replay_cache),
+    )
+    .unwrap();
+    assert_eq!(replay_out, live_out);
+}

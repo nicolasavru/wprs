@@ -41,6 +41,7 @@ pub mod url_open;
 pub mod utils;
 pub mod vec4u8;
 pub mod video;
+pub mod wire_trace;
 pub mod xdg_session_protocol;
 pub mod xwayland_xdg_shell;
 

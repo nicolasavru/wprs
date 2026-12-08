@@ -61,6 +61,7 @@ package() {
 	cd "$srcdir/wprs"
 	install -Dm755 wprs "$pkgdir/usr/bin/wprs"
 	install -Dm755 target/release-lto/wprs-open "$pkgdir/usr/bin/wprs-open"
+	install -Dm755 target/release-lto/wprs-replay "$pkgdir/usr/bin/wprs-replay"
 	install -Dm755 target/release-lto/wprs-tray "$pkgdir/usr/bin/wprs-tray"
 	install -Dm755 target/release-lto/wprsc "$pkgdir/usr/bin/wprsc"
 	install -Dm755 target/release-lto/wprsd "$pkgdir/usr/bin/wprsd"
