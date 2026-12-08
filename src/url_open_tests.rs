@@ -181,3 +181,192 @@ fn sanitize_open_url_error_strips_controls_and_bounds_utf8() {
     assert!(bounded.len() <= MAX_OPEN_URL_ERROR_LEN);
     assert_eq!(bounded.len() % "é".len(), 0);
 }
+
+#[test]
+fn detect_loopback_target_direct_urls() {
+    let cases = [
+        (
+            "http://localhost:8080/app",
+            Some(LoopbackTarget {
+                port: 8080,
+                host_kind: LoopbackHostKind::Localhost,
+                kind: LoopbackKind::Direct,
+            }),
+        ),
+        (
+            "https://LOCALHOST.:8443/dashboard",
+            Some(LoopbackTarget {
+                port: 8443,
+                host_kind: LoopbackHostKind::Localhost,
+                kind: LoopbackKind::Direct,
+            }),
+        ),
+        (
+            "http://127.0.0.1:1024/",
+            Some(LoopbackTarget {
+                port: 1024,
+                host_kind: LoopbackHostKind::Ipv4,
+                kind: LoopbackKind::Direct,
+            }),
+        ),
+        (
+            "https://127.0.0.1:65535/secure",
+            Some(LoopbackTarget {
+                port: 65535,
+                host_kind: LoopbackHostKind::Ipv4,
+                kind: LoopbackKind::Direct,
+            }),
+        ),
+        (
+            "http://[::1]:3000/dev",
+            Some(LoopbackTarget {
+                port: 3000,
+                host_kind: LoopbackHostKind::Ipv6,
+                kind: LoopbackKind::Direct,
+            }),
+        ),
+        (
+            "https://[::1]:9443/dev",
+            Some(LoopbackTarget {
+                port: 9443,
+                host_kind: LoopbackHostKind::Ipv6,
+                kind: LoopbackKind::Direct,
+            }),
+        ),
+        // Top-level loopback takes precedence over loopback query parameters.
+        (
+            "http://127.0.0.1:8080/start?redirect_uri=http%3A%2F%2F127.0.0.1%3A9090%2Fcb",
+            Some(LoopbackTarget {
+                port: 8080,
+                host_kind: LoopbackHostKind::Ipv4,
+                kind: LoopbackKind::Direct,
+            }),
+        ),
+    ];
+
+    for (raw, expected) in cases {
+        let validated = validate_open_url(raw).unwrap();
+        assert_eq!(
+            detect_loopback_target(&validated),
+            expected,
+            "direct case {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn detect_loopback_target_oauth_redirect_params() {
+    let cases = [
+        (
+            "https://accounts.example.com/oauth2/auth?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A8085%2Fcallback&response_type=code",
+            Some(LoopbackTarget {
+                port: 8085,
+                host_kind: LoopbackHostKind::Ipv4,
+                kind: LoopbackKind::OAuthRedirect,
+            }),
+        ),
+        (
+            "https://auth.example.org/login?REDIRECT_URL=http%3A%2F%2Flocalhost%3A4200%2Fdone",
+            Some(LoopbackTarget {
+                port: 4200,
+                host_kind: LoopbackHostKind::Localhost,
+                kind: LoopbackKind::OAuthRedirect,
+            }),
+        ),
+        (
+            "https://idp.example.net/v1?callback=https%3A%2F%2F%5B%3A%3A1%5D%3A9443%2Fcb",
+            Some(LoopbackTarget {
+                port: 9443,
+                host_kind: LoopbackHostKind::Ipv6,
+                kind: LoopbackKind::OAuthRedirect,
+            }),
+        ),
+        (
+            "https://idp.example.net/v1?Callback=http%3A%2F%2FLOCALHOST.%3A5173%2Fcb",
+            Some(LoopbackTarget {
+                port: 5173,
+                host_kind: LoopbackHostKind::Localhost,
+                kind: LoopbackKind::OAuthRedirect,
+            }),
+        ),
+        // Invalid first redirect_uri is skipped cleanly; valid subsequent callback matches.
+        (
+            "https://idp.example.net/v1?redirect_uri=file%3A%2F%2F%2Fetc%2Fpasswd&callback=http%3A%2F%2F127.0.0.1%3A7070%2Fok",
+            Some(LoopbackTarget {
+                port: 7070,
+                host_kind: LoopbackHostKind::Ipv4,
+                kind: LoopbackKind::OAuthRedirect,
+            }),
+        ),
+        // First valid loopback redirect parameter wins.
+        (
+            "https://idp.example.net/v1?redirect_uri=http%3A%2F%2F127.0.0.1%3A7001%2Fa&callback=http%3A%2F%2F127.0.0.1%3A7002%2Fb",
+            Some(LoopbackTarget {
+                port: 7001,
+                host_kind: LoopbackHostKind::Ipv4,
+                kind: LoopbackKind::OAuthRedirect,
+            }),
+        ),
+    ];
+
+    for (raw, expected) in cases {
+        let validated = validate_open_url(raw).unwrap();
+        assert_eq!(
+            detect_loopback_target(&validated),
+            expected,
+            "oauth case {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn detect_loopback_target_rejects_privileged_ports_non_loopback_and_malformed_params() {
+    let rejected = [
+        // Missing explicit port.
+        "http://localhost/foo",
+        "https://localhost/foo",
+        "http://127.0.0.1/foo",
+        "https://[::1]/foo",
+        // Privileged ports (< 1024), including explicit default ports 80/443.
+        "http://localhost:80/foo",
+        "https://localhost:443/foo",
+        "http://127.0.0.1:443/foo",
+        "https://127.0.0.1:80/foo",
+        "http://127.0.0.1:22/",
+        "http://127.0.0.1:0/",
+        "http://127.0.0.1:1023/",
+        "http://[::1]:1023/",
+        // Non-loopback hosts and lookalike domains.
+        "http://127.0.0.2:8080/",
+        "http://127.0.1.1:8080/",
+        "http://0.0.0.0:8080/",
+        "http://[::]:8080/",
+        "http://[::ffff:127.0.0.1]:8080/",
+        "http://localhost.evil.com:8080/",
+        "http://evil-localhost.com:8080/",
+        "http://sub.localhost:8080/",
+        "http://localhost..:8080/",
+        "https://example.com:8080/",
+        // Unrelated query parameter names.
+        "https://example.com/auth?next=http%3A%2F%2F127.0.0.1%3A8080%2Fcb",
+        "https://example.com/auth?return_to=http%3A%2F%2Flocalhost%3A8080%2Fcb",
+        // Disallowed schemes, userinfo, control chars, or privileged ports inside redirect_uri.
+        "https://example.com/auth?redirect_uri=javascript%3Aalert(1)",
+        "https://example.com/auth?redirect_uri=file%3A%2F%2F%2Fetc%2Fpasswd",
+        "https://example.com/auth?redirect_uri=http%3A%2F%2Fuser%3Apass%40127.0.0.1%3A8080%2Fcb",
+        "https://example.com/auth?redirect_uri=http%3A%2F%2F127.0.0.1%3A1023%2Fcb",
+        "https://example.com/auth?redirect_uri=http%3A%2F%2Flocalhost%2Fcb",
+        "https://example.com/auth?redirect_uri=http%3A%2F%2F127.0.0.2%3A8080%2Fcb",
+        "https://example.com/auth?redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb%0Aevil",
+    ];
+
+    for raw in rejected {
+        let validated = validate_open_url(raw)
+            .unwrap_or_else(|err| panic!("outer URL {raw:?} should be valid: {err}"));
+        assert_eq!(
+            detect_loopback_target(&validated),
+            None,
+            "expected None for {raw:?}"
+        );
+    }
+}

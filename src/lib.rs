@@ -25,6 +25,7 @@ pub mod fallible_entry;
 pub mod filtering;
 pub mod local_dmabuf;
 pub mod local_shm;
+pub mod loopback_forward;
 pub mod pipe_pump;
 pub mod prelude;
 pub mod selection;
