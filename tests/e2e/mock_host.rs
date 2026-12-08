@@ -358,6 +358,7 @@ pub struct HostSurfaceRecord {
     pub window_geometry_on_bufferless_commit: Option<Rectangle<i32, Logical>>,
     pub viewport_src: Option<Rectangle<f64, Logical>>,
     pub viewport_dst: Option<Size<i32, Logical>>,
+    pub input_region: Option<Region>,
     pub buffer_scale: i32,
     pub content_type: ContentType,
     pub has_content_type_state: bool,
@@ -1086,6 +1087,7 @@ impl MockHostState {
 
                 let mut attrs_guard = surface_data.cached_state.get::<SurfaceAttributes>();
                 let attrs = attrs_guard.current();
+                record.input_region = attrs.input_region.as_ref().map(Region::from_smithay);
                 record.buffer_scale = attrs.buffer_scale;
 
                 match attrs.buffer.take() {

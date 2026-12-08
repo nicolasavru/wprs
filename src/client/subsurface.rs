@@ -501,11 +501,19 @@ pub(crate) fn reorder_subsurfaces(
         })
         .collect();
 
-    for mv in moves.location(loc!())? {
+    let moves = moves.location(loc!())?;
+    let moved = !moves.is_empty();
+    for mv in moves {
         match mv {
             ResolvedZOrderMove::PlaceAbove(sub, sibling) => sub.place_above(sibling),
             ResolvedZOrderMove::PlaceBelow(sub, sibling) => sub.place_below(sibling),
         }
+    }
+    if moved
+        && let Some(Role::XdgToplevel(toplevel)) =
+            surfaces.get_mut(&surface_id).and_then(|s| s.role.as_mut())
+    {
+        toplevel.mark_border_z_order_dirty();
     }
 
     let children = surfaces
@@ -582,11 +590,11 @@ impl RemoteSubSurface {
         subcompositor: &WlSubcompositor,
         qh: &QueueHandle<WprsClientState>,
     ) -> Result<()> {
-        let parent = surfaces
-            .get(&parent_id)
-            .location(loc!())?
-            .wl_surface()
-            .clone();
+        let parent = surfaces.get_mut(&parent_id).location(loc!())?;
+        if let Some(Role::XdgToplevel(toplevel)) = &mut parent.role {
+            toplevel.mark_border_z_order_dirty();
+        }
+        let parent = parent.wl_surface().clone();
         let surface = surfaces.get_mut(&surface_id).location(loc!())?;
         let local_surface = surface.local_surface.take().location(loc!())?;
         let local_subsurface =

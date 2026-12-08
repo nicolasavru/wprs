@@ -146,6 +146,7 @@ use crate::serialization::framing::CopyRect;
 use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_BYTES;
 use crate::serialization::framing::TileRect;
 use crate::serialization::geometry::Point;
+use crate::serialization::geometry::Size;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
@@ -198,6 +199,7 @@ mod alpha_modifier;
 mod background_effect;
 mod data_control;
 mod decode_worker;
+pub mod host_color;
 mod idle_inhibit;
 mod idle_notify;
 mod keyboard_shortcuts_inhibit;
@@ -219,6 +221,7 @@ mod tests;
 mod text_input;
 mod toplevel_tag;
 mod touch;
+mod window_border;
 pub(crate) mod xdg_dialog;
 mod xdg_session;
 mod xdg_shell;
@@ -240,6 +243,9 @@ use data_control::HostDataControlOffer;
 use data_control::HostDataControlSource;
 use decode_worker::DecodePipeline;
 pub use decode_worker::DecodeResult;
+pub use host_color::BorderColor;
+pub use host_color::BorderWidth;
+pub use host_color::Rgba8;
 use idle_inhibit::ClientIdleInhibitState;
 use idle_inhibit::HostIdleInhibitManager;
 use idle_inhibit::HostIdleInhibitor;
@@ -282,6 +288,9 @@ use text_input::HostTextInputManager;
 use toplevel_tag::HostToplevelTagManager;
 use touch::HostTouch;
 use touch::TouchTracker;
+use window_border::BorderSyncContext;
+use window_border::effective_toplevel_border_rect;
+use window_border::find_toplevel_border_z_anchor;
 use xdg_dialog::HostXdgDialog;
 use xdg_dialog::HostXdgWmDialog;
 use xdg_session::HostSessionKey;
@@ -364,6 +373,8 @@ impl SurfacePauseTracker {
 
 pub struct ClientOptions {
     pub title_prefix: String,
+    pub border_color: BorderColor,
+    pub border_width: BorderWidth,
     pub compression_mode: CompressionMode,
     pub tile_cache_l1_bytes: usize,
     pub tile_cache_l2: TileCacheConfig,
@@ -375,6 +386,8 @@ impl Default for ClientOptions {
     fn default() -> Self {
         Self {
             title_prefix: String::new(),
+            border_color: BorderColor::default(),
+            border_width: BorderWidth::default(),
             compression_mode: CompressionMode::default(),
             tile_cache_l1_bytes: DEFAULT_TILE_CACHE_L1_BYTES,
             tile_cache_l2: TileCacheConfig::DEFAULT,
@@ -735,10 +748,34 @@ impl WaylandGlobals {
             .and_then(|global| global.get().ok())
     }
 
+    pub(crate) fn viewporter(&self) -> Option<&WpViewporter> {
+        self.wp_viewporter
+            .as_ref()
+            .and_then(|global| global.get().ok())
+    }
+
     pub(crate) fn single_pixel_buffer_manager(&self) -> Option<&WpSinglePixelBufferManagerV1> {
         self.wp_single_pixel_buffer_manager
             .as_ref()
             .and_then(|global| global.get().ok())
+    }
+
+    pub(crate) fn border_sync_context<'a>(
+        &'a self,
+        color: Option<Rgba8>,
+        width: u32,
+        qh: &'a QueueHandle<WprsClientState>,
+    ) -> BorderSyncContext<'a> {
+        BorderSyncContext {
+            color,
+            width,
+            compositor: &self.compositor_state,
+            subcompositor: &self.subcompositor,
+            shm: &self.shm_state,
+            viewporter: self.viewporter(),
+            single_pixel_manager: self.single_pixel_buffer_manager(),
+            qh,
+        }
     }
 
     pub(crate) fn toplevel_icon_manager(&self) -> Option<&XdgToplevelIconManagerV1> {
@@ -1815,6 +1852,9 @@ pub struct WprsClientState {
     pub(crate) preserved_surfaces: HashSet<ClientSurface>,
     pub(crate) preserved_live_children: HashSet<ClientSurface>,
     initial_sync_completed_sessions: u64,
+    border_color: BorderColor,
+    border_width: BorderWidth,
+    resolved_border_color: Option<Rgba8>,
     pub(crate) compression_mode: CompressionMode,
     pub(crate) tile_cache_l2: TileCacheConfig,
     pub(crate) tile_cache_session_id: [u8; 16],
@@ -1877,6 +1917,10 @@ impl WprsClientState {
         let initially_connected = serializer.other_end_connected();
         let desktop_env = normalize_desktop_env(&options.desktop_env);
         let host_session_store = HostSessionStore::load_from_dir(options.state_dir.as_deref());
+        let resolved_border_color =
+            options
+                .border_color
+                .resolve([0u8; 16], [0u8; 16], &options.title_prefix);
 
         let mut state = Self {
             qh,
@@ -1916,6 +1960,9 @@ impl WprsClientState {
             preserved_surfaces: HashSet::new(),
             preserved_live_children: HashSet::new(),
             initial_sync_completed_sessions: 0,
+            border_color: options.border_color,
+            border_width: options.border_width,
+            resolved_border_color,
             compression_mode: options.compression_mode,
             tile_cache_l2: options.tile_cache_l2,
             tile_cache_session_id: [0u8; 16],
@@ -2050,6 +2097,7 @@ impl WprsClientState {
         self.preserved_live_children.clear();
         self.preserved_server_instance_id = None;
         self.input.clear_all_host_focus();
+        self.clear_all_host_window_borders();
         self.clear_all_host_alpha_modifiers();
         self.clear_all_host_background_effects();
         self.clear_all_host_syncobj_surfaces();
@@ -2061,6 +2109,65 @@ impl WprsClientState {
         self.clear_all_host_xdg_dialogs();
         clear_remote_display_ordered(&mut self.remote_display, &mut self.object_bimap);
         let _ = self.conn.flush();
+    }
+
+    fn clear_all_host_window_borders(&mut self) {
+        for client in self.remote_display.clients.values_mut() {
+            for surface in client.surfaces.values_mut() {
+                if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                    toplevel.clear_window_border();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn update_border_color_for_capabilities(
+        &mut self,
+        remote_host_id: [u8; 16],
+        server_instance_id: [u8; 16],
+    ) {
+        let new_color =
+            self.border_color
+                .resolve(remote_host_id, server_instance_id, &self.title_prefix);
+        if self.resolved_border_color == new_color {
+            return;
+        }
+        self.resolved_border_color = new_color;
+        self.refresh_all_toplevel_borders();
+    }
+
+    fn refresh_all_toplevel_borders(&mut self) {
+        if self.resolved_border_color.is_none() {
+            return;
+        }
+        let border_ctx = self.globals.border_sync_context(
+            self.resolved_border_color,
+            self.border_width.get(),
+            &self.qh,
+        );
+        let mut client_ids: Vec<ClientId> = self.remote_display.clients.keys().copied().collect();
+        client_ids.sort_unstable_by_key(|id| id.0);
+        let mut any_committed = false;
+        for client_id in client_ids {
+            let Some(client) = self.remote_display.clients.get_mut(&client_id) else {
+                continue;
+            };
+            let mut toplevel_ids: Vec<WlSurfaceId> = client
+                .surfaces
+                .iter()
+                .filter(|(_, s)| matches!(s.role, Some(Role::XdgToplevel(_))))
+                .map(|(&id, _)| id)
+                .collect();
+            toplevel_ids.sort_unstable_by_key(|id| id.0);
+            for surface_id in toplevel_ids {
+                if sync_and_commit_toplevel_border_if_changed(client, surface_id, &border_ctx) {
+                    any_committed = true;
+                }
+            }
+        }
+        if any_committed {
+            let _ = self.conn.flush();
+        }
     }
 
     /// Returns the 24-byte tile-cache resume token advertising `wprsc`'s
@@ -4760,9 +4867,10 @@ impl Drop for WprsClientState {
         self.clear_all_host_tablet_seats();
         // Destroy host `wp_alpha_modifier_surface_v1`,
         // `ext_background_effect_surface_v1`, `xdg_toplevel_session_v1`,
-        // `xdg_session_v1`, and `xdg_dialog_v1` proxies strictly before
-        // `globals` destroys manager globals and before `remote_display`
-        // destroys host `xdg_toplevel`s and `wl_surface`s.
+        // `xdg_session_v1`, `xdg_dialog_v1`, and border overlay proxies
+        // strictly before `globals` destroys manager globals and before
+        // `remote_display` destroys host `xdg_toplevel`s and `wl_surface`s.
+        self.clear_all_host_window_borders();
         self.clear_all_host_alpha_modifiers();
         self.clear_all_host_background_effects();
         self.clear_all_host_syncobj_surfaces();
@@ -4809,6 +4917,10 @@ impl SinglePixelBufferData {
         Self {
             state: AtomicU8::new(Self::INACTIVE),
         }
+    }
+
+    pub(crate) fn is_inactive(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::INACTIVE
     }
 
     pub(crate) fn mark_active(&self) {
@@ -5446,6 +5558,7 @@ fn reorder_children_list(
 #[derive(Debug)]
 pub(crate) struct LocalShmSurfaceBuffer {
     buffer: LocalShmBuffer,
+    size: Size<i32>,
     dirty: bool,
 }
 
@@ -5456,6 +5569,11 @@ pub struct RemoteSurface {
     pub buffer: Option<RemoteBuffer>,
     pub(crate) local_shm_buffer: Option<LocalShmSurfaceBuffer>,
     pub(crate) local_dmabuf_buffer: Option<LocalDmabufSurfaceBuffer>,
+    /// Last buffer pixel dimensions attached and committed to this host
+    /// `wl_surface` (`None` before first buffer commit or after
+    /// `BufferAssignment::Removed`). Preserved across async decode checkouts
+    /// and disconnect/reconnect preservation.
+    pub(crate) committed_buffer_size: Option<Size<i32>>,
     /// True while this surface's `RemoteBuffer` is checked out to the
     /// `"wprsc-decode"` worker thread for an in-flight `RawBuffer`.
     pub(crate) decoding: bool,
@@ -5536,6 +5654,7 @@ impl RemoteSurface {
             buffer: None,
             local_shm_buffer: None,
             local_dmabuf_buffer: None,
+            committed_buffer_size: None,
             decoding: false,
             single_pixel_buffer: None,
             alpha_modifier_surface: None,
@@ -5638,6 +5757,7 @@ impl RemoteSurface {
         self.pending_decoded_damage = None;
         self.pending_buffer_delta = None;
         self.has_committed_buffer = false;
+        self.committed_buffer_size = None;
         wl_surface.attach(None, 0, 0);
         // Unmapping a surface (`attach(NULL)`) can prevent a pending frame
         // callback on the prior frame from ever firing; unblock future commits
@@ -5762,7 +5882,7 @@ impl RemoteSurface {
                 self.syncobj_surface = None;
                 Ok(None)
             },
-            Some(BufferAssignment::LocalShm(_)) => {
+            Some(BufferAssignment::LocalShm(buf_ref)) => {
                 let buffer = local_shm_buffer
                     .context(loc!(), "LocalShm commit missing imported host wl_buffer.")?;
                 if self.buffer.take().is_some()
@@ -5777,6 +5897,10 @@ impl RemoteSurface {
                 self.pending_decoded_damage = None;
                 self.local_shm_buffer = Some(LocalShmSurfaceBuffer {
                     buffer,
+                    size: Size {
+                        w: buf_ref.metadata.width,
+                        h: buf_ref.metadata.height,
+                    },
                     dirty: true,
                 });
                 Ok(None)
@@ -5832,7 +5956,35 @@ impl RemoteSurface {
         }
     }
 
-    fn draw_buffer_impl(&mut self, frame_qh: Option<&QueueHandle<WprsClientState>>) -> Result<()> {
+    pub(crate) fn sync_window_border_if_toplevel(
+        &mut self,
+        top_anchor: &WlSurface,
+        ctx: &BorderSyncContext<'_>,
+    ) -> bool {
+        let has_committed_buffer = self.has_committed_buffer;
+        let committed_buffer_size = self.committed_buffer_size;
+        let viewport_state = self.current_viewport_state;
+        let buffer_scale = self.buffer_scale;
+        let buffer_transform = self.buffer_transform;
+        let Some(Role::XdgToplevel(toplevel)) = &mut self.role else {
+            return false;
+        };
+        let border_rect = effective_toplevel_border_rect(
+            has_committed_buffer,
+            toplevel.current_window_geometry(),
+            committed_buffer_size,
+            viewport_state,
+            buffer_scale,
+            buffer_transform,
+        );
+        toplevel.sync_window_border(border_rect, top_anchor, ctx)
+    }
+
+    fn draw_buffer_impl(
+        &mut self,
+        frame_qh: Option<&QueueHandle<WprsClientState>>,
+        border_sync: Option<(&BorderSyncContext<'_>, &WlSurface)>,
+    ) -> Result<()> {
         // Don't commit while a `RawBuffer` is decoding or a decoded `Prepared`
         // buffer awaits its `Request::Surface(Commit)`: a bare commit would
         // consume `pending_buffer_delta` or apply pending state on top of the
@@ -5846,7 +5998,7 @@ impl RemoteSurface {
             .take()
             .filter(|delta| delta.x != 0 || delta.y != 0);
         let use_surface_offset = wl_surface.version() >= 5;
-        let attached = if let Some(buffer) = &mut self.buffer
+        let attached_size = if let Some(buffer) = &mut self.buffer
             && buffer.state == RemoteBufferState::Dirty
         {
             if let Some(delta) = (!use_surface_offset).then_some(buffer_delta).flatten() {
@@ -5863,7 +6015,10 @@ impl RemoteSurface {
             }
             self.frame_damage.apply_and_clear(wl_surface);
             buffer.state = RemoteBufferState::Clean;
-            true
+            Some(Size {
+                w: buffer.metadata.width,
+                h: buffer.metadata.height,
+            })
         } else if let Some(local_buf) = &mut self.local_shm_buffer
             && local_buf.dirty
         {
@@ -5880,14 +6035,14 @@ impl RemoteSurface {
             }
             self.frame_damage.apply_and_clear(wl_surface);
             local_buf.dirty = false;
-            true
+            Some(local_buf.size)
         } else if let Some(dmabuf_buf) = &mut self.local_dmabuf_buffer
             && dmabuf_buf.dirty
         {
             dmabuf_buf.dirty = false;
             if !dmabuf_buf.buffer.is_alive() {
                 dmabuf_buf.buffer_data.send_released(dmabuf_buf.commit_seq);
-                false
+                None
             } else {
                 let (dx, dy) = if use_surface_offset {
                     (0, 0)
@@ -5913,7 +6068,7 @@ impl RemoteSurface {
                     // `wp_linux_drm_syncobj_surface_v1::Error::NoAcquirePoint`.
                     self.syncobj_surface = None;
                 }
-                true
+                Some(dmabuf_buf.size)
             }
         } else if let Some(spb_buf) = &mut self.single_pixel_buffer
             && spb_buf.dirty
@@ -5927,10 +6082,11 @@ impl RemoteSurface {
             self.frame_damage = FrameDamage::Empty;
             wl_surface.damage_buffer(0, 0, 1, 1);
             spb_buf.dirty = false;
-            true
+            Some(Size { w: 1, h: 1 })
         } else {
-            false
+            None
         };
+        let attached = attached_size.is_some();
         if let Some(delta) = buffer_delta {
             if use_surface_offset {
                 wl_surface.offset(delta.x, delta.y);
@@ -5944,10 +6100,14 @@ impl RemoteSurface {
                 }
             }
         }
-        if attached {
+        if let Some(size) = attached_size {
             self.has_committed_buffer = true;
+            self.committed_buffer_size = Some(size);
         }
         self.flush_pending_window_geometry();
+        if let Some((ctx, top_anchor)) = border_sync {
+            self.sync_window_border_if_toplevel(top_anchor, ctx);
+        }
         if attached && let Some(qh) = frame_qh {
             self.frame(qh);
             self.frame_callback_completed = false;
@@ -5958,11 +6118,15 @@ impl RemoteSurface {
     }
 
     pub fn draw_buffer(&mut self) -> Result<()> {
-        self.draw_buffer_impl(None)
+        self.draw_buffer_impl(None, None)
     }
 
-    pub fn draw_buffer_send_frame(&mut self, qh: &QueueHandle<WprsClientState>) -> Result<()> {
-        self.draw_buffer_impl(Some(qh))
+    pub(crate) fn draw_buffer_send_frame_with_border(
+        &mut self,
+        qh: &QueueHandle<WprsClientState>,
+        border_sync: Option<(&BorderSyncContext<'_>, &WlSurface)>,
+    ) -> Result<()> {
+        self.draw_buffer_impl(Some(qh), border_sync)
     }
 
     pub fn set_transformation(&mut self, scale: i32, transform: Option<Transform>) {
@@ -6326,6 +6490,67 @@ impl RemoteClient {
             .get_mut(id)
             .with_context(loc!(), || format!("Unknown surface id: {id:?}"))
     }
+}
+
+pub(crate) fn sync_toplevel_border_before_commit(
+    surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
+    surface_id: WlSurfaceId,
+    border_ctx: &BorderSyncContext<'_>,
+) -> bool {
+    if border_ctx.color.is_none() {
+        return false;
+    }
+    let Some(top_anchor) = find_toplevel_border_z_anchor(surface_id, surfaces) else {
+        return false;
+    };
+    let Some(surface) = surfaces.get_mut(&surface_id) else {
+        return false;
+    };
+    surface.sync_window_border_if_toplevel(&top_anchor, border_ctx)
+}
+
+pub(crate) fn draw_surface_with_border(
+    surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
+    surface_id: WlSurfaceId,
+    qh: &QueueHandle<WprsClientState>,
+    border_ctx: &BorderSyncContext<'_>,
+) -> Result<()> {
+    let top_anchor = border_ctx
+        .color
+        .is_some()
+        .then(|| find_toplevel_border_z_anchor(surface_id, surfaces))
+        .flatten();
+    let surface = surfaces
+        .get_mut(&surface_id)
+        .with_context(loc!(), || format!("Unknown surface id: {surface_id:?}"))?;
+    let border_sync = top_anchor.as_ref().map(|anchor| (border_ctx, anchor));
+    surface.draw_buffer_send_frame_with_border(qh, border_sync)
+}
+
+pub(crate) fn sync_and_commit_toplevel_border_if_changed(
+    client: &mut RemoteClient,
+    surface_id: WlSurfaceId,
+    border_ctx: &BorderSyncContext<'_>,
+) -> bool {
+    if border_ctx.color.is_none() {
+        return false;
+    }
+    let can_commit = client
+        .surfaces
+        .get(&surface_id)
+        .is_some_and(RemoteSurface::can_commit_surface_extension_update);
+    if !can_commit {
+        return false;
+    }
+    if !sync_toplevel_border_before_commit(&mut client.surfaces, surface_id, border_ctx) {
+        return false;
+    }
+    if let Some(surface) = client.surfaces.get_mut(&surface_id) {
+        surface.flush_pending_window_geometry();
+        surface.commit();
+        return true;
+    }
+    false
 }
 
 #[derive(Debug)]

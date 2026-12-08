@@ -21,10 +21,12 @@ use smithay_client_toolkit::output::OutputState;
 use smithay_client_toolkit::reexports::client::QueueHandle;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer::WlBuffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
+use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_positioner;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 use smithay_client_toolkit::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1;
+use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg;
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::XdgSurface;
@@ -48,6 +50,9 @@ use crate::client::find_output;
 use crate::client::proto_conv::IntoSctk;
 use crate::client::toplevel_tag::ToplevelTagAction;
 use crate::client::toplevel_tag::plan_toplevel_tag_update;
+use crate::client::window_border::BorderSyncContext;
+use crate::client::window_border::WindowBorder;
+use crate::client::window_border::plan_border_strips;
 use crate::client::xdg_dialog::XdgDialogAction;
 use crate::client::xdg_dialog::plan_xdg_dialog_update;
 use crate::client::xdg_session::format_surface_session_key;
@@ -185,6 +190,10 @@ impl WindowGeometryTracker {
         self.applied = None;
         self.pending = None;
     }
+
+    fn current(&self) -> Option<Rectangle<i32>> {
+        self.pending.or(self.applied)
+    }
 }
 
 /// Owned host `xdg_toplevel_icon_v1` and its immutable `wl_shm` backing
@@ -293,10 +302,13 @@ pub(crate) fn format_toplevel_title(
 
 #[derive(Debug)]
 pub struct RemoteXdgToplevel {
-    // Declared ahead of `local_window` so `HostXdgToplevelSession::drop` and
-    // `HostXdgDialog::drop` send `xdg_toplevel_session_v1.destroy` and
-    // `xdg_dialog_v1.destroy` strictly before `Window` drops and sends
-    // `xdg_toplevel.destroy` / `xdg_surface.destroy` / `wl_surface.destroy`.
+    // Declared ahead of `local_window` so `WindowBorder::drop`,
+    // `HostXdgToplevelSession::drop`, and `HostXdgDialog::drop` send
+    // border `wp_viewport`/`wl_subsurface`/`wl_surface.destroy`,
+    // `xdg_toplevel_session_v1.destroy`, and `xdg_dialog_v1.destroy` strictly
+    // before `Window` drops and sends `xdg_toplevel.destroy` /
+    // `xdg_surface.destroy` / `wl_surface.destroy`.
+    window_border: Option<WindowBorder>,
     host_toplevel_session: Option<HostXdgToplevelSession>,
     host_dialog: Option<HostXdgDialog>,
     pub local_window: Window,
@@ -309,6 +321,7 @@ pub struct RemoteXdgToplevel {
     pub(crate) pending_close: bool,
     pub(crate) maximized: Option<bool>,
     pub(crate) fullscreen: Option<FullscreenState>,
+    pending_fullscreen_request: Option<bool>,
     pub(crate) resize_pacer: DragResizePacer,
     pub(crate) desired_parent: Option<ClientSurface>,
     pub(crate) applied_parent: Option<ClientSurface>,
@@ -447,7 +460,14 @@ impl RemoteXdgToplevel {
             None => {},
         }
 
+        let pending_fullscreen_request = match toplevel_state.fullscreen {
+            Some(FullscreenState::Set(_)) => Some(true),
+            Some(FullscreenState::Unset) => Some(false),
+            None => None,
+        };
+
         let new_toplevel = Self {
+            window_border: None,
             host_toplevel_session,
             host_dialog: None,
             local_window,
@@ -460,6 +480,7 @@ impl RemoteXdgToplevel {
             pending_close: false,
             maximized: toplevel_state.maximized,
             fullscreen: toplevel_state.fullscreen,
+            pending_fullscreen_request,
             resize_pacer: DragResizePacer::default(),
             desired_parent,
             applied_parent,
@@ -551,10 +572,12 @@ impl RemoteXdgToplevel {
             self.fullscreen = fullscreen;
             match fullscreen {
                 Some(FullscreenState::Set(output_id)) => {
+                    self.pending_fullscreen_request = Some(true);
                     let output = output_id.and_then(|id| find_output(output_state, id));
                     self.local_window.set_fullscreen(output.as_ref());
                 },
                 Some(FullscreenState::Unset) => {
+                    self.pending_fullscreen_request = Some(false);
                     self.local_window.unset_fullscreen();
                 },
                 None => {},
@@ -683,6 +706,96 @@ impl RemoteXdgToplevel {
     pub(crate) fn clear_host_dialog(&mut self) {
         self.host_dialog = None;
         self.applied_dialog_hint = DialogHint::None;
+    }
+
+    pub(crate) fn current_window_geometry(&self) -> Option<Rectangle<i32>> {
+        self.window_geometry.current()
+    }
+
+    pub(crate) fn is_fullscreen(&self) -> bool {
+        self.last_host_configure
+            .is_some_and(|configure| configure.state.is_fullscreen())
+            || self.pending_fullscreen_request == Some(true)
+    }
+
+    pub(crate) fn on_fullscreen_request(&mut self, fullscreen: bool) {
+        self.pending_fullscreen_request = Some(fullscreen);
+    }
+
+    pub(crate) fn record_host_configure(
+        &mut self,
+        configure: ToplevelConfigure,
+        is_suspended: bool,
+    ) {
+        let was_host_fullscreen = self
+            .last_host_configure
+            .is_some_and(|prev| prev.state.is_fullscreen());
+        let now_host_fullscreen = configure.state.is_fullscreen();
+        if was_host_fullscreen != now_host_fullscreen
+            || self.pending_fullscreen_request == Some(now_host_fullscreen)
+        {
+            self.pending_fullscreen_request = None;
+        }
+        self.last_host_configure = Some(configure);
+        self.last_host_suspended = is_suspended;
+    }
+
+    pub(crate) fn has_window_border(&self) -> bool {
+        self.window_border.is_some()
+    }
+
+    pub(crate) fn mark_border_z_order_dirty(&mut self) {
+        if let Some(border) = self.window_border.as_mut() {
+            border.mark_z_order_dirty();
+        }
+    }
+
+    pub(crate) fn clear_window_border(&mut self) {
+        self.window_border = None;
+    }
+
+    pub(crate) fn ensure_border_above_anchor(&mut self, anchor: &WlSurface) {
+        if let Some(border) = self.window_border.as_mut() {
+            border.ensure_above_anchor(anchor);
+        }
+    }
+
+    pub(crate) fn sync_window_border(
+        &mut self,
+        border_rect: Option<Rectangle<i32>>,
+        top_anchor: &WlSurface,
+        ctx: &BorderSyncContext<'_>,
+    ) -> bool {
+        let Some(color) = ctx.color else {
+            return false;
+        };
+        let desired_strips = if self.is_fullscreen() {
+            [None; 4]
+        } else {
+            border_rect
+                .map(|rect| plan_border_strips(rect, ctx.width))
+                .unwrap_or([None; 4])
+        };
+        let any_visible = desired_strips.iter().any(Option::is_some);
+        if !any_visible && self.window_border.is_none() {
+            return false;
+        }
+        let border = match self.window_border.as_mut() {
+            Some(border) => border,
+            None => match WindowBorder::new(self.local_window.wl_surface(), color, ctx) {
+                Ok(border) => self.window_border.insert(border),
+                Err(err) => {
+                    warn!("Failed to initialize window border overlay: {err:#}");
+                    return false;
+                },
+            },
+        };
+        border.sync(
+            color,
+            desired_strips,
+            any_visible.then_some(top_anchor),
+            ctx,
+        )
     }
 
     fn set_decoration_mode(&mut self, mode: Option<DecorationMode>) {

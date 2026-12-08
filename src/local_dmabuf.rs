@@ -61,6 +61,7 @@ use crate::prelude::*;
 use crate::serialization::Event;
 use crate::serialization::SendType;
 use crate::serialization::SerializerWriter;
+use crate::serialization::geometry::Size;
 use crate::serialization::wayland::BufferFormat;
 use crate::serialization::wayland::BufferMetadata;
 use crate::serialization::wayland::LocalDmabufFormat;
@@ -851,6 +852,7 @@ pub(crate) struct LocalDmabufSurfaceBuffer {
     pub(crate) buffer: wl_buffer::WlBuffer,
     pub(crate) buffer_data: Arc<LocalDmabufBufferData>,
     pub(crate) commit_seq: u64,
+    pub(crate) size: Size<i32>,
     pub(crate) acquire_sync: Option<(WpLinuxDrmSyncobjTimelineV1, u64)>,
     pub(crate) release_sync: Option<(WpLinuxDrmSyncobjTimelineV1, u64)>,
     pub(crate) dirty: bool,

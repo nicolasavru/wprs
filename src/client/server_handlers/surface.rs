@@ -24,9 +24,12 @@ use crate::client::RemoteXdgPopup;
 use crate::client::RemoteXdgToplevel;
 use crate::client::Role;
 use crate::client::WprsClientState;
+use crate::client::draw_surface_with_border;
 use crate::client::proto_conv::IntoSctk;
 use crate::client::subsurface;
 use crate::client::subsurface::RemoteSubSurface;
+use crate::client::sync_toplevel_border_before_commit;
+use crate::client::window_border;
 use crate::client::xdg_session::HostXdgToplevelSession;
 use crate::fallible_entry::FallibleEntryExt;
 use crate::local_dmabuf::LocalDmabufSurfaceBuffer;
@@ -34,6 +37,7 @@ use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::Event;
 use crate::serialization::SendType;
+use crate::serialization::geometry::Size;
 use crate::serialization::wayland;
 use crate::serialization::wayland::BufferAssignment;
 use crate::serialization::wayland::ClientSurface;
@@ -321,6 +325,10 @@ impl WprsClientState {
                 buffer,
                 buffer_data,
                 commit_seq: commit.commit_seq,
+                size: Size {
+                    w: commit.width,
+                    h: commit.height,
+                },
                 acquire_sync,
                 release_sync,
                 dirty: true,
@@ -524,18 +532,22 @@ impl WprsClientState {
         let mut registered_session_key = None;
         match &surface_state.role {
             Some(wayland::Role::Cursor(_)) => {},
-            Some(wayland::Role::SubSurface(_)) => RemoteSubSurface::apply(
-                client.id,
-                surface_state,
-                surface_id,
-                surfaces,
-                &self.globals.compositor_state,
-                &self.globals.subcompositor,
-                self.globals.fractional_scale_manager(),
-                &self.qh,
-                &mut self.object_bimap,
-            )
-            .location(loc!())?,
+            Some(wayland::Role::SubSurface(subsurface_state)) => {
+                let parent_id = subsurface_state.parent;
+                RemoteSubSurface::apply(
+                    client.id,
+                    surface_state,
+                    surface_id,
+                    surfaces,
+                    &self.globals.compositor_state,
+                    &self.globals.subcompositor,
+                    self.globals.fractional_scale_manager(),
+                    &self.qh,
+                    &mut self.object_bimap,
+                )
+                .location(loc!())?;
+                window_border::ensure_parent_border_above_children(parent_id, surfaces);
+            },
             Some(wayland::Role::XdgToplevel(_)) => {
                 let (icon_updated, session_key) = RemoteXdgToplevel::apply(
                     client.id,
@@ -596,26 +608,55 @@ impl WprsClientState {
             }
         }
 
+        let border_ctx = self.globals.border_sync_context(
+            self.resolved_border_color,
+            self.border_width.get(),
+            &self.qh,
+        );
         if frame_callback_completed {
             subsurface::commit_sync_children(surface_id, surfaces).location(loc!())?;
-            let remote_surface = surfaces.get_mut(&surface_id).location(loc!())?;
-            match &remote_surface.role {
-                Some(Role::SubSurface(subsurface)) if subsurface.sync => {},
+            enum CommitAction {
+                SkipSyncSubsurface,
+                CommitUnconfiguredToplevel,
+                CommitUnconfiguredPopup,
+                Draw,
+            }
+            let action = match &surfaces.get(&surface_id).location(loc!())?.role {
+                Some(Role::SubSurface(subsurface)) if subsurface.sync => {
+                    CommitAction::SkipSyncSubsurface
+                },
                 Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => {
-                    toplevel.commit();
+                    CommitAction::CommitUnconfiguredToplevel
                 },
                 Some(Role::XdgPopup(popup)) if !popup.configured => {
-                    popup.commit();
+                    CommitAction::CommitUnconfiguredPopup
                 },
-                _ => remote_surface
-                    .draw_buffer_send_frame(&self.qh)
-                    .location(loc!())?,
+                _ => CommitAction::Draw,
+            };
+            match action {
+                CommitAction::SkipSyncSubsurface => {},
+                CommitAction::CommitUnconfiguredToplevel => {
+                    sync_toplevel_border_before_commit(surfaces, surface_id, &border_ctx);
+                    surfaces.get_mut(&surface_id).location(loc!())?.commit();
+                },
+                CommitAction::CommitUnconfiguredPopup => {
+                    surfaces.get_mut(&surface_id).location(loc!())?.commit();
+                },
+                CommitAction::Draw => {
+                    draw_surface_with_border(surfaces, surface_id, &self.qh, &border_ctx)
+                        .location(loc!())?;
+                },
             }
         } else if toplevel_icon_updated
-            && let Some(remote_surface) = surfaces.get_mut(&surface_id)
-            && !remote_surface.has_dirty_buffer()
+            && surfaces.get(&surface_id).is_some_and(|remote_surface| {
+                !remote_surface.has_in_flight_buffer() && !remote_surface.has_dirty_buffer()
+            })
         {
-            remote_surface.commit();
+            sync_toplevel_border_before_commit(surfaces, surface_id, &border_ctx);
+            if let Some(remote_surface) = surfaces.get_mut(&surface_id) {
+                remote_surface.flush_pending_window_geometry();
+                remote_surface.commit();
+            }
         }
 
         let now = Instant::now();

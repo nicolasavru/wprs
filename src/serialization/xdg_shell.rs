@@ -188,6 +188,11 @@ impl WindowState {
     pub const fn is_suspended(self) -> bool {
         self.contains(Self::SUSPENDED)
     }
+
+    #[inline]
+    pub const fn is_fullscreen(self) -> bool {
+        self.contains(Self::FULLSCREEN)
+    }
 }
 
 impl BitOr for WindowState {
