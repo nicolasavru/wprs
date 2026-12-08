@@ -22,9 +22,9 @@ use std::io::Read;
 use std::io::Write;
 use std::mem;
 use std::net::Shutdown;
-use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
+#[cfg(test)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
@@ -53,9 +53,6 @@ use crossbeam_channel::RecvTimeoutError;
 use crossbeam_channel::Sender;
 #[cfg(test)]
 use crossbeam_channel::TryRecvError;
-use nix::sys::socket;
-use nix::sys::socket::sockopt::RcvBuf;
-use nix::sys::socket::sockopt::SndBuf;
 use num_enum::IntoPrimitive;
 use num_enum::TryFromPrimitive;
 use rkyv::Archive;
@@ -68,12 +65,15 @@ use rkyv::bytecheck;
 use rkyv::rancor::Error as RancorError;
 use rkyv::ser::allocator::ArenaHandle;
 use rkyv::util::AlignedVec;
-use sysctl::Ctl;
-use sysctl::Sysctl;
 
 use crate::local_shm;
 use crate::prelude::*;
+use crate::transport;
+use crate::transport::TransportEndpoint;
+use crate::transport::TransportListener;
+use crate::transport::TransportStream;
 use crate::utils;
+use crate::utils::OwnedSocketPath;
 
 pub mod framing;
 pub mod geometry;
@@ -562,29 +562,6 @@ impl Serializable for u32 {
     fn priority(&self) -> OutboundPriority {
         OutboundPriority::Normal
     }
-}
-
-fn socket_buffer_limits() -> Result<(usize, usize)> {
-    let rmem_max: usize = Ctl::new("net.core.rmem_max")
-        .location(loc!())?
-        .value_string()
-        .location(loc!())?
-        .parse()
-        .location(loc!())?;
-    let wmem_max: usize = Ctl::new("net.core.wmem_max")
-        .location(loc!())?
-        .value_string()
-        .location(loc!())?
-        .parse()
-        .location(loc!())?;
-    Ok((rmem_max, wmem_max))
-}
-
-fn enlarge_socket_buffer<F: AsFd>(fd: &F) {
-    let (rmem_max, wmem_max) = warn_and_return!(socket_buffer_limits());
-
-    socket::setsockopt(fd, RcvBuf, &rmem_max).warn_and_ignore(loc!());
-    socket::setsockopt(fd, SndBuf, &wmem_max).warn_and_ignore(loc!());
 }
 
 /// Returns the build-time schema hash covering all wire serialization types.
@@ -1103,12 +1080,12 @@ enum ConnectionSession<T> {
     Pending {
         conn_id: u64,
         sender: PrioritySender<T>,
-        stream: Option<UnixStream>,
+        stream: Option<TransportStream>,
     },
     Active {
         conn_id: u64,
         sender: PrioritySender<T>,
-        stream: Option<UnixStream>,
+        stream: Option<TransportStream>,
     },
 }
 
@@ -1137,7 +1114,7 @@ impl<T> ConnectionSlot<T> {
         Self::new_disconnected()
     }
 
-    fn new_client(sender: PrioritySender<T>, stream: Option<UnixStream>) -> Arc<Self> {
+    fn new_client(sender: PrioritySender<T>, stream: Option<TransportStream>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ConnectionState {
                 next_conn_id: 1,
@@ -1151,7 +1128,7 @@ impl<T> ConnectionSlot<T> {
         })
     }
 
-    fn begin_connection(&self, sender: PrioritySender<T>, stream: Option<UnixStream>) -> u64 {
+    fn begin_connection(&self, sender: PrioritySender<T>, stream: Option<TransportStream>) -> u64 {
         let (conn_id, _old_session) = {
             let mut guard = self.state.lock().unwrap();
             guard.next_conn_id += 1;
@@ -1720,11 +1697,7 @@ where
     ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
 {
-    let (_, wmem_max) = socket_buffer_limits().location(loc!())?;
-    let mut stream = BufWriter::with_capacity(
-        wmem_max, // match the socket's buffer size
-        stream,
-    );
+    let mut stream = BufWriter::with_capacity(transport::write_buffer_capacity(), stream);
 
     let mut object_compressor = ObjectCompressor::new(1).location(loc!())?;
     let mut serialize_buf = AlignedVec::new();
@@ -1910,7 +1883,7 @@ where
 
 enum ServerControlMsg {
     IncomingClient {
-        stream: UnixStream,
+        stream: TransportStream,
         handshake: ClientHandshake,
     },
     PeerReadEnded {
@@ -1921,7 +1894,7 @@ enum ServerControlMsg {
 
 struct ActivePeer {
     conn_id: u64,
-    stream: UnixStream,
+    stream: TransportStream,
     cancelled: Arc<AtomicBool>,
     read_thread: thread::JoinHandle<ReadLoopExit>,
     write_thread: thread::JoinHandle<Result<()>>,
@@ -1962,7 +1935,7 @@ impl Drop for PendingHandshakeGuard {
     }
 }
 
-fn drain_and_drop_stream(mut stream: UnixStream) {
+fn drain_and_drop_stream(mut stream: TransportStream) {
     // Drain any unread bytes queued from the displaced peer before closing the
     // socket so Linux AF_UNIX delivers clean EOF instead of ECONNRESET after
     // our `MessageType::Displaced` control frame.
@@ -1980,7 +1953,7 @@ fn drain_and_drop_stream(mut stream: UnixStream) {
 
 #[instrument(skip(stream, control_tx, shutdown, server_version), level = "debug")]
 fn handle_incoming_handshake(
-    mut stream: UnixStream,
+    mut stream: TransportStream,
     server_version: &str,
     control_tx: &Sender<ServerControlMsg>,
     shutdown: &AtomicBool,
@@ -2026,7 +1999,7 @@ fn handle_incoming_handshake(
 }
 
 fn server_accept_loop(
-    listener: UnixListener,
+    listener: TransportListener,
     control_tx: Sender<ServerControlMsg>,
     shutdown: Arc<AtomicBool>,
     server_version: Arc<str>,
@@ -2054,7 +2027,7 @@ fn server_accept_loop(
                         return Ok(PostAction::Remove);
                     }
                     match listener.accept() {
-                        Ok((stream, _)) => {
+                        Ok(stream) => {
                             if cb_shutdown.load(Ordering::Acquire) {
                                 _ = stream.shutdown(Shutdown::Both);
                                 return Ok(PostAction::Remove);
@@ -2104,7 +2077,7 @@ fn server_accept_loop(
                         },
                         Err(err) => {
                             if !cb_shutdown.load(Ordering::Acquire) {
-                                warn!("UnixListener accept failed: {err}; stopping accept loop.");
+                                warn!("TransportListener accept failed: {err}; stopping accept loop.");
                                 cb_shutdown.store(true, Ordering::Release);
                             }
                             return Ok(PostAction::Remove);
@@ -2315,7 +2288,10 @@ fn server_coordinator_loop<ST, RT>(
                             }
                         }
                         _ = stream.set_write_timeout(Some(SERVER_CONTROL_WRITE_TIMEOUT));
-                        let prepared_probe = if options.allow_local_shm && handshake.local_shm {
+                        let prepared_probe = if options.allow_local_shm
+                            && handshake.local_shm
+                            && stream.supports_local_fd_passing()
+                        {
                             local_shm::prepare_server_local_shm_probe()
                         } else {
                             None
@@ -2334,8 +2310,11 @@ fn server_coordinator_loop<ST, RT>(
                             continue;
                         }
                         let local_fd_channel = if let Some(probe) = prepared_probe {
+                            let unix_stream = stream
+                                .as_unix_mut()
+                                .expect("supports_local_fd_passing holds only for Unix streams");
                             match local_shm::run_server_local_shm_probe(
-                                &mut stream,
+                                unix_stream,
                                 probe,
                                 SERVER_HANDSHAKE_READ_TIMEOUT,
                             ) {
@@ -2357,7 +2336,6 @@ fn server_coordinator_loop<ST, RT>(
                             _ = stream.shutdown(Shutdown::Both);
                             continue;
                         }
-                        enlarge_socket_buffer(&stream);
                         let (slot_stream, read_stream, write_stream) =
                             match (stream.try_clone(), stream.try_clone(), stream.try_clone()) {
                                 (Ok(s), Ok(r), Ok(w)) => (s, r, w),
@@ -2442,7 +2420,7 @@ impl Drop for ServerShutdown {
 }
 
 fn client_loop<ST, RT>(
-    stream: UnixStream,
+    stream: TransportStream,
     read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
     write_channel_rx: PriorityReceiver<SendType<ST>>,
     slot: Arc<ConnectionSlot<SendType<ST>>>,
@@ -2517,6 +2495,7 @@ where
     slot: Arc<ConnectionSlot<SendType<ST>>>,
     server_shutdown: Option<ServerShutdown>,
     local_fd_channel: Option<OwnedFd>,
+    local_endpoint: Option<TransportEndpoint>,
 }
 
 impl<ST, RT> Drop for Serializer<ST, RT>
@@ -2562,12 +2541,39 @@ where
     /// Starts a server [`Serializer`] on a pre-bound [`UnixListener`] (such as
     /// a systemd socket-activated descriptor) without unlinking or rebinding
     /// the socket path on startup or shutdown.
-    #[instrument(skip(listener), fields(allow_force_disconnect = options.allow_force_disconnect), level = "debug")]
     pub fn new_server_from_listener(
         listener: UnixListener,
         options: ServerOptions,
     ) -> Result<Self> {
-        enlarge_socket_buffer(&listener);
+        Self::new_server_from_transport_listener(
+            TransportListener::from_unix_listener(listener),
+            options,
+        )
+    }
+
+    /// Binds a [`TransportListener`] for `endpoint` and starts a server
+    /// [`Serializer`], returning an inode-safe [`OwnedSocketPath`] guard for
+    /// Unix socket endpoints.
+    pub fn new_server_at_endpoint(
+        endpoint: &TransportEndpoint,
+        allow_insecure_tcp: bool,
+        options: ServerOptions,
+    ) -> Result<(Self, Option<OwnedSocketPath>)> {
+        let (listener, guard) =
+            TransportListener::bind(endpoint, allow_insecure_tcp).location(loc!())?;
+        let serializer =
+            Self::new_server_from_transport_listener(listener, options).location(loc!())?;
+        Ok((serializer, guard))
+    }
+
+    /// Starts a server [`Serializer`] on a pre-bound [`TransportListener`].
+    #[instrument(skip(listener), fields(allow_force_disconnect = options.allow_force_disconnect), level = "debug")]
+    pub fn new_server_from_transport_listener(
+        listener: TransportListener,
+        options: ServerOptions,
+    ) -> Result<Self> {
+        let local_endpoint = listener.local_endpoint().ok();
+        transport::enlarge_socket_buffer(&listener);
         listener.set_nonblocking(true).location(loc!())?;
 
         let (reader_tx, reader_rx): (
@@ -2634,6 +2640,7 @@ where
                 coordinator_thread: Some(coordinator_thread),
             }),
             local_fd_channel: None,
+            local_endpoint,
         })
     }
 
@@ -2645,6 +2652,7 @@ where
             slot: ConnectionSlot::new_disconnected(),
             server_shutdown: None,
             local_fd_channel: None,
+            local_endpoint: None,
         }
     }
 
@@ -2653,17 +2661,24 @@ where
             .map_err(anyhow::Error::new)
     }
 
-    #[instrument(skip(sock_path), fields(force = options.force, allow_local_shm = options.allow_local_shm), level = "debug")]
     pub fn new_client_with_options<P: AsRef<Path>>(
         sock_path: P,
         options: ClientConnectOptions,
     ) -> std::result::Result<Self, DisconnectReason> {
-        let sock_path = sock_path.as_ref();
-        let mut stream = UnixStream::connect(sock_path).map_err(|err| {
-            DisconnectReason::TransportError(format!(
-                "Failed to connect to socket {}: {err}",
-                sock_path.display()
-            ))
+        let endpoint = TransportEndpoint::Unix(sock_path.as_ref().to_path_buf());
+        Self::new_client_at_endpoint(&endpoint, false, options)
+    }
+
+    /// Connects a client [`Serializer`] to `endpoint` (`unix://`, `tcp://`, or
+    /// `vsock://`) and completes the `wprs` wire handshake.
+    #[instrument(skip(endpoint), fields(force = options.force, allow_local_shm = options.allow_local_shm, allow_insecure_tcp), level = "debug")]
+    pub fn new_client_at_endpoint(
+        endpoint: &TransportEndpoint,
+        allow_insecure_tcp: bool,
+        options: ClientConnectOptions,
+    ) -> std::result::Result<Self, DisconnectReason> {
+        let mut stream = TransportStream::connect(endpoint, allow_insecure_tcp).map_err(|err| {
+            DisconnectReason::TransportError(format!("Failed to connect to {endpoint}: {err:#}"))
         })?;
         stream
             .set_read_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT))
@@ -2675,7 +2690,9 @@ where
             })?;
 
         let client_version = serialization_version();
-        let request_local_shm = cfg!(target_os = "linux") && options.allow_local_shm;
+        let request_local_shm = cfg!(target_os = "linux")
+            && options.allow_local_shm
+            && stream.supports_local_fd_passing();
         ClientHandshake::new(
             options.force,
             request_local_shm,
@@ -2716,7 +2733,12 @@ where
                     "Server initiated local SHM probe without client request.".to_string(),
                 ));
             }
-            local_shm::run_client_local_shm_probe(&mut stream).map_err(|err| {
+            let unix_stream = stream.as_unix_mut().ok_or_else(|| {
+                DisconnectReason::TransportError(
+                    "Local SHM probe is only supported on Unix domain sockets.".to_string(),
+                )
+            })?;
+            local_shm::run_client_local_shm_probe(unix_stream).map_err(|err| {
                 DisconnectReason::TransportError(format!(
                     "Local SHM probe failed during client handshake: {err:#}"
                 ))
@@ -2733,7 +2755,6 @@ where
                     "Failed to clear client handshake timeout: {err}"
                 ))
             })?;
-        enlarge_socket_buffer(&stream);
 
         let (reader_tx, reader_rx): (
             channel::SyncSender<(u64, RecvType<RT>)>,
@@ -2755,7 +2776,14 @@ where
             slot,
             server_shutdown: None,
             local_fd_channel,
+            local_endpoint: None,
         })
+    }
+
+    /// Returns the actual bound listening endpoint for a server [`Serializer`],
+    /// if available.
+    pub fn local_endpoint(&self) -> Option<&TransportEndpoint> {
+        self.local_endpoint.as_ref()
     }
 
     /// Takes the dedicated non-blocking `SOCK_SEQPACKET` descriptor side-channel
@@ -2816,6 +2844,7 @@ where
             slot: ConnectionSlot::new_server(),
             server_shutdown: None,
             local_fd_channel: None,
+            local_endpoint: None,
         }
     }
 
@@ -2827,6 +2856,7 @@ where
                 slot: ConnectionSlot::new_client(tx, None),
                 server_shutdown: None,
                 local_fd_channel: None,
+                local_endpoint: None,
             },
             rx,
         )

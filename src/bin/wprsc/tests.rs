@@ -640,3 +640,55 @@ fn test_wprsc_config_record_wire_ron_and_cli() {
             .is_err()
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_config_transport_endpoint_and_allow_insecure_tcp_ron_and_cli() {
+    let default_cfg = WprscConfig::default();
+    assert!(default_cfg.socket.is_unix());
+    assert!(!default_cfg.allow_insecure_tcp);
+
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    assert!(printed.contains("allow_insecure_tcp: false"));
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let parsed_default: OptionalWprscConfig = opts.from_str(&printed).unwrap();
+    let mut applied = WprscConfig::default();
+    parsed_default.apply_to(&mut applied);
+    assert_eq!(applied, default_cfg);
+
+    let ron_cfg: OptionalWprscConfig = opts
+        .from_str(r#"(socket: "tcp://127.0.0.1:4444", allow_insecure_tcp: true)"#)
+        .unwrap();
+    let mut cfg = WprscConfig::default();
+    ron_cfg.apply_to(&mut cfg);
+    assert_eq!(
+        cfg.socket,
+        TransportEndpoint::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 4444,
+        }
+    );
+    assert!(cfg.allow_insecure_tcp);
+
+    let cli_override = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--socket", "tcp://[::1]:4567", "--no-allow-insecure-tcp"][..])
+        .unwrap();
+    cli_override.apply_to(&mut cfg);
+    assert_eq!(
+        cfg.socket,
+        TransportEndpoint::Tcp {
+            host: "::1".to_string(),
+            port: 4567,
+        }
+    );
+    assert!(!cfg.allow_insecure_tcp);
+
+    let cli_enable = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--allow-insecure-tcp"][..])
+        .unwrap();
+    cli_enable.apply_to(&mut cfg);
+    assert!(cfg.allow_insecure_tcp);
+}

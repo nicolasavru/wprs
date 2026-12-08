@@ -2470,7 +2470,7 @@ fn test_displacement_wedged_non_reading_client_completes_promptly() {
 
     // Fill the server -> wedged kernel socket send buffer with incompressible
     // pseudo-random payload so server `write_loop` blocks inside `write()`.
-    let (_, wmem_max) = socket_buffer_limits().unwrap_or((256 * 1024, 256 * 1024));
+    let wmem_max = transport::write_buffer_capacity();
     let target_bytes = (wmem_max * 2).clamp(2 * 1024 * 1024, 16 * 1024 * 1024);
     let chunk_size = 64 * 1024;
     let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;

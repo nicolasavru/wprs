@@ -569,3 +569,73 @@ fn test_wprsd_build_info_flag_parses_and_skips_ron_serialization() {
         .unwrap();
     assert_eq!(parsed_empty.build_info(), None);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_config_transport_endpoint_and_allow_insecure_tcp_ron_and_cli() {
+    let default_cfg = WprsdConfig::default();
+    assert!(default_cfg.socket.is_unix());
+    assert!(!default_cfg.allow_insecure_tcp);
+
+    // Default RON serializes `socket` as a plain path string and roundtrips cleanly.
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    assert!(printed.contains("allow_insecure_tcp: false"));
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let parsed_default: OptionalWprsdConfig = opts.from_str(&printed).unwrap();
+    let mut applied = WprsdConfig::default();
+    parsed_default.apply_to(&mut applied);
+    assert_eq!(applied, default_cfg);
+
+    // Legacy Unix path and direct TCP/vsock URIs parse cleanly from RON.
+    let ron_legacy: OptionalWprsdConfig = opts
+        .from_str(r#"(socket: "/run/user/1000/legacy.sock")"#)
+        .unwrap();
+    let mut cfg = WprsdConfig::default();
+    ron_legacy.apply_to(&mut cfg);
+    assert_eq!(
+        cfg.socket,
+        TransportEndpoint::Unix(PathBuf::from("/run/user/1000/legacy.sock"))
+    );
+
+    let ron_tcp: OptionalWprsdConfig = opts
+        .from_str(r#"(socket: "tcp://0.0.0.0:4444", allow_insecure_tcp: true)"#)
+        .unwrap();
+    ron_tcp.apply_to(&mut cfg);
+    assert_eq!(
+        cfg.socket,
+        TransportEndpoint::Tcp {
+            host: "0.0.0.0".to_string(),
+            port: 4444,
+        }
+    );
+    assert!(cfg.allow_insecure_tcp);
+
+    let cli_override = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(&["--socket", "vsock://any:5000", "--no-allow-insecure-tcp"][..])
+        .unwrap();
+    cli_override.apply_to(&mut cfg);
+    assert_eq!(
+        cfg.socket,
+        TransportEndpoint::Vsock {
+            cid: vsock::VMADDR_CID_ANY,
+            port: 5000,
+        }
+    );
+    assert!(!cfg.allow_insecure_tcp);
+
+    let cli_enable = OptionalWprsdConfig::args_parser()
+        .to_options()
+        .run_inner(&["--allow-insecure-tcp"][..])
+        .unwrap();
+    cli_enable.apply_to(&mut cfg);
+    assert!(cfg.allow_insecure_tcp);
+
+    assert!(
+        OptionalWprsdConfig::args_parser()
+            .to_options()
+            .run_inner(&["--allow-insecure-tcp", "--no-allow-insecure-tcp"][..])
+            .is_err()
+    );
+}

@@ -8107,5 +8107,515 @@ class ExportAppsTest(_WprsTestCase):
     )
 
 
+class DirectTransportTest(_WprsTestCase):
+
+  def test_is_direct_transport_destination_and_hashing(self) -> None:
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+
+    for valid in (
+        'unix:///tmp/wprs.sock',
+        'UNIX:///tmp/Foo.sock',
+        'tcp://127.0.0.1:4444',
+        'TCP://[::1]:4444',
+        'vsock://3:4444',
+        'VSOCK://host:4444',
+    ):
+      args = self.parse_args([valid, 'attach'])
+      self.assertTrue(wprs.is_direct_transport_destination(args), valid)
+      self.assertFalse(wprs.is_local_destination(args), valid)
+
+    for invalid in (
+        'localhost',
+        '127.0.0.1',
+        'devbox.example',
+        'alice@devbox',
+        'http://example.com:80',
+        'unix://',
+        'tcp://',
+        'vsock://',
+        'tcp://127.0.0.1:4444\n',
+        'tcp://127.0.0.1 4444',
+        'unix:///tmp/\x00wprs.sock',
+    ):
+      args = argparse.Namespace(
+          destination=invalid,
+          additional_ssh_tunnel_args=[],
+          additional_ssh_command_args=[],
+      )
+      self.assertFalse(wprs.is_direct_transport_destination(args), invalid)
+
+    none_args = argparse.Namespace(
+        destination=None,
+        additional_ssh_tunnel_args=[],
+        additional_ssh_command_args=[],
+    )
+    self.assertFalse(wprs.is_direct_transport_destination(none_args))
+
+    tcp_lower = self.parse_args(['tcp://127.0.0.1:4444', 'attach'])
+    tcp_upper = self.parse_args(['TCP://127.0.0.1:4444', 'attach'])
+    self.assertEqual(
+        wprs.get_hashed_destination_params(tcp_lower),
+        wprs.get_hashed_destination_params(tcp_upper),
+    )
+    self.assertEqual(
+        wprs.get_wprs_socket_path(tcp_upper), 'tcp://127.0.0.1:4444'
+    )
+
+    unix_upper_path = self.parse_args(['UNIX:///tmp/Foo.sock', 'attach'])
+    unix_lower_path = self.parse_args(['unix:///tmp/foo.sock', 'attach'])
+    self.assertNotEqual(
+        wprs.get_hashed_destination_params(unix_upper_path),
+        wprs.get_hashed_destination_params(unix_lower_path),
+    )
+    self.assertEqual(
+        wprs.get_wprs_socket_path(unix_upper_path), 'unix:///tmp/Foo.sock'
+    )
+    self.assertEqual(mock_run.mock_calls, [])
+
+  def test_allow_insecure_tcp_cli_parsing_and_forwarding(self) -> None:
+    default_args = self.parse_args(['tcp://127.0.0.1:4444', 'attach'])
+    self.assertFalse(default_args.allow_insecure_tcp)
+
+    for argv in (
+        ['--allow-insecure-tcp=true', 'tcp://10.0.0.2:4444', 'attach'],
+        ['--allow-insecure-tcp', 'true', 'attach', 'tcp://10.0.0.2:4444'],
+    ):
+      parsed = self.parse_args(argv)
+      self.assertTrue(parsed.allow_insecure_tcp)
+      self.assertEqual(parsed.subcommands, 'attach')
+      self.assertEqual(parsed.destination, 'tcp://10.0.0.2:4444')
+
+    disabled = self.parse_args(
+        ['--allow-insecure-tcp=false', 'tcp://10.0.0.2:4444', 'attach']
+    )
+    self.assertFalse(disabled.allow_insecure_tcp)
+
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'has_systemd_user', autospec=True, return_value=False
+        )
+    )
+    fake_proc = mock.create_autospec(subprocess.Popen, instance=True)
+    fake_proc.pid = 81234
+    mock_popen = self.enter_context(
+        mock.patch.object(
+            subprocess, 'Popen', autospec=True, return_value=fake_proc
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'query_capabilities',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=False),
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'is_session_alive', autospec=True, return_value=True
+        )
+    )
+
+    wprs.attach(
+        self.parse_args(
+            ['--allow-insecure-tcp=true', 'tcp://10.0.0.2:4444', 'attach']
+        )
+    )
+    self.assertEqual(mock_run.mock_calls, [])
+    self.assertEqual(len(mock_popen.mock_calls), 1)
+    cmd = mock_popen.call_args.args[0]
+    self.assertIn('--socket=tcp://10.0.0.2:4444', cmd)
+    self.assertIn('--allow-insecure-tcp', cmd)
+
+  def test_direct_attach_tcp_and_vsock_skips_ssh_and_records_direct(
+      self,
+  ) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'has_systemd_user', autospec=True, return_value=False
+        )
+    )
+    fake_proc = mock.create_autospec(subprocess.Popen, instance=True)
+    fake_proc.pid = 82345
+    mock_popen = self.enter_context(
+        mock.patch.object(
+            subprocess, 'Popen', autospec=True, return_value=fake_proc
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+    expected_caps = wprs.Capabilities(xwayland=True, xwayland_display=100)
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'query_capabilities', autospec=True, return_value=expected_caps
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'is_session_alive', autospec=True, return_value=True
+        )
+    )
+
+    for dest in ('tcp://127.0.0.1:4444', 'vsock://3:4444'):
+      args = self.parse_args(['--title-prefix=vm1', dest, 'attach'])
+      caps = wprs.attach(args)
+      self.assertEqual(caps, expected_caps)
+      dest_hash = wprs.get_hashed_destination_params(args)
+      expected_ctrl = os.path.join(
+          self.runtime_dir, f'wprsc-ctrl_{dest_hash}.sock'
+      )
+      self.assertEqual(
+          mock_popen.call_args.args[0],
+          [
+              'wprsc',
+              '--title-prefix=vm1: ',
+              f'--socket={dest}',
+              f'--control-socket={expected_ctrl}',
+          ],
+      )
+
+    self.assertEqual(mock_run.mock_calls, [])
+    sessions = wprs.load_all_sessions()
+    self.assertEqual(len(sessions), 2)
+    by_dest = {rec.destination: rec for _, rec in sessions}
+    for dest in ('tcp://127.0.0.1:4444', 'vsock://3:4444'):
+      record = by_dest[dest]
+      self.assertEqual(record.transport, 'direct')
+      self.assertEqual(record.ssh_tunnel_args, [])
+      self.assertEqual(record.socket_path, dest)
+
+    for flag in ('--title-prefix-hostname=true', '--title-prefix-fqdn=true'):
+      bad_args = self.parse_args([flag, 'tcp://127.0.0.1:4444', 'attach'])
+      with self.assertRaisesRegex(
+          RuntimeError,
+          re.escape(
+              '--title-prefix-hostname and --title-prefix-fqdn are not'
+              ' supported for direct transport'
+          ),
+      ):
+        wprs.attach(bad_args)
+
+    self.assertEqual(mock_run.mock_calls, [])
+
+  def test_direct_attach_unix_validates_socket_existence(self) -> None:
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+    missing_path = os.path.join(self.runtime_dir, 'missing-direct.sock')
+    args_missing = self.parse_args([f'unix://{missing_path}', 'attach'])
+    with self.assertRaisesRegex(
+        FileNotFoundError,
+        re.escape(f'Direct Unix socket not found at {missing_path}.'),
+    ):
+      wprs.attach(args_missing)
+
+    self.assertEqual(mock_run.mock_calls, [])
+
+    existing_path = os.path.join(self.runtime_dir, 'direct-wprs.sock')
+    with open(existing_path, 'w', encoding='utf-8') as fp:
+      fp.write('')
+
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'has_systemd_user', autospec=True, return_value=False
+        )
+    )
+    fake_proc = mock.create_autospec(subprocess.Popen, instance=True)
+    fake_proc.pid = 83456
+    mock_popen = self.enter_context(
+        mock.patch.object(
+            subprocess, 'Popen', autospec=True, return_value=fake_proc
+        )
+    )
+    expected_caps = wprs.Capabilities(xwayland=False)
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'query_capabilities', autospec=True, return_value=expected_caps
+        )
+    )
+
+    args_ok = self.parse_args([f'unix://{existing_path}', 'attach'])
+    self.assertEqual(wprs.attach(args_ok), expected_caps)
+    self.assertEqual(mock_run.mock_calls, [])
+    self.assertIn(
+        f'--socket=unix://{existing_path}', mock_popen.call_args.args[0]
+    )
+
+  def test_direct_detach_and_detach_all_skip_ssh_and_preserve_target_socket(
+      self,
+  ) -> None:
+    unix_sock = os.path.join(self.runtime_dir, 'direct-target.sock')
+    with open(unix_sock, 'w', encoding='utf-8') as fp:
+      fp.write('')
+
+    unix_dest = f'unix://{unix_sock}'
+    unix_args = self.parse_args([unix_dest, 'detach'])
+    unix_hash = wprs.get_hashed_destination_params(unix_args)
+    unix_ctrl = wprs.get_wprs_control_socket_path(unix_args)
+    with open(unix_ctrl, 'w', encoding='utf-8') as fp:
+      fp.write('')
+
+    wprs.save_session_record(
+        wprs.SessionRecord(
+            version=1,
+            destination=unix_dest,
+            destination_hash=unix_hash,
+            supervisor='detached',
+            unit_name=None,
+            pid=91001,
+            log_file=None,
+            socket_path=unix_dest,
+            control_socket_path=unix_ctrl,
+            wprsc_cmd=['wprsc', f'--socket={unix_dest}'],
+            wprsc_env={},
+            ssh_tunnel_args=[],
+            started_at='2026-12-08T00:00:00Z',
+            transport='direct',
+        )
+    )
+
+    mock_stop_wprsc = self.enter_context(
+        mock.patch.object(wprs, 'stop_session_wprsc', autospec=True)
+    )
+    mock_stop_ssh = self.enter_context(
+        mock.patch.object(wprs, 'stop_ssh_tunnel', autospec=True)
+    )
+    mock_stop_ssh_for = self.enter_context(
+        mock.patch.object(wprs, '_stop_ssh_tunnel_for', autospec=True)
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+
+    wprs.detach(unix_args)
+    self.assertEqual(len(mock_stop_wprsc.mock_calls), 1)
+    self.assertEqual(mock_stop_ssh.mock_calls, [])
+    self.assertEqual(mock_run.mock_calls, [])
+    self.assertTrue(os.path.exists(unix_sock))
+    self.assertFalse(os.path.exists(unix_ctrl))
+    self.assertEqual(wprs.load_all_sessions(), [])
+
+    # Now test `detach_all()` with direct TCP, direct Unix, and SSH sessions.
+    tcp_ctrl = os.path.join(self.runtime_dir, 'wprsc-ctrl-tcp.sock')
+    unix_ctrl2 = os.path.join(self.runtime_dir, 'wprsc-ctrl-unix2.sock')
+    ssh_sock = os.path.join(self.runtime_dir, 'wprs-ssh.sock')
+    ssh_ctrl = os.path.join(self.runtime_dir, 'wprsc-ctrl-ssh.sock')
+    for path in (tcp_ctrl, unix_ctrl2, ssh_sock, ssh_ctrl):
+      with open(path, 'w', encoding='utf-8') as fp:
+        fp.write('')
+
+    wprs.save_session_record(
+        wprs.SessionRecord(
+            version=1,
+            destination='tcp://127.0.0.1:4444',
+            destination_hash='tcp111',
+            supervisor='detached',
+            unit_name=None,
+            pid=91002,
+            log_file=None,
+            socket_path='tcp://127.0.0.1:4444',
+            control_socket_path=tcp_ctrl,
+            wprsc_cmd=['wprsc', '--socket=tcp://127.0.0.1:4444'],
+            wprsc_env={},
+            ssh_tunnel_args=[],
+            started_at='2026-12-08T00:00:00Z',
+            transport='direct',
+        )
+    )
+    wprs.save_session_record(
+        wprs.SessionRecord(
+            version=1,
+            destination=unix_dest,
+            destination_hash='unix222',
+            supervisor='detached',
+            unit_name=None,
+            pid=91003,
+            log_file=None,
+            socket_path=unix_dest,
+            control_socket_path=unix_ctrl2,
+            wprsc_cmd=['wprsc', f'--socket={unix_dest}'],
+            wprsc_env={},
+            ssh_tunnel_args=[],
+            started_at='2026-12-08T00:00:00Z',
+            transport='direct',
+        )
+    )
+    wprs.save_session_record(
+        wprs.SessionRecord(
+            version=1,
+            destination='remote.example',
+            destination_hash='ssh333',
+            supervisor='detached',
+            unit_name=None,
+            pid=91004,
+            log_file=None,
+            socket_path=ssh_sock,
+            control_socket_path=ssh_ctrl,
+            wprsc_cmd=['wprsc', f'--socket={ssh_sock}'],
+            wprsc_env={},
+            ssh_tunnel_args=['-p', '2222'],
+            started_at='2026-12-08T00:00:00Z',
+            transport='ssh',
+        )
+    )
+
+    self.assertEqual(wprs.detach_all(), 0)
+    self.assertEqual(
+        mock_stop_ssh_for.mock_calls,
+        [mock.call('remote.example', ssh_sock, ['-p', '2222'])],
+    )
+    self.assertTrue(os.path.exists(unix_sock))
+    self.assertFalse(os.path.exists(tcp_ctrl))
+    self.assertFalse(os.path.exists(unix_ctrl2))
+    self.assertFalse(os.path.exists(ssh_sock))
+    self.assertFalse(os.path.exists(ssh_ctrl))
+    self.assertEqual(wprs.load_all_sessions(), [])
+
+  def test_direct_info_queries_local_control_socket_without_ssh(self) -> None:
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_binary',
+            autospec=True,
+            return_value={
+                'path': '/usr/bin/wprsc',
+                'build_info': {
+                    'version': '0.1.0',
+                    'schema_hash': 'abcd1234',
+                },
+                'error': None,
+            },
+        )
+    )
+    mock_ssh_check = self.enter_context(
+        mock.patch.object(wprs, '_check_ssh_control_master_silent', autospec=True)
+    )
+    mock_remote_probe = self.enter_context(
+        mock.patch.object(wprs, '_probe_remote_doctor', autospec=True)
+    )
+
+    tcp_args = self.parse_args(['info', 'tcp://127.0.0.1:4444'])
+    ctrl_sock = wprs.get_wprs_control_socket_path(tcp_args)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.settimeout(5.0)
+    server.bind(ctrl_sock)
+    server.listen(1)
+    self.addCleanup(server.close)
+
+    def serve_info() -> None:
+      conn, _ = server.accept()
+      with conn:
+        with conn.makefile('rw', encoding='utf-8') as fp:
+          _ = fp.readline()
+          info_payload = {
+              'pid': 4242,
+              'connected': True,
+              'transport_closed': False,
+              'build': {'version': '0.1.0', 'schema_hash': 'abcd1234'},
+              'server_info': {
+                  'pid': 5353,
+                  'build': {
+                      'version': '0.1.0',
+                      'schema_hash': 'abcd1234',
+                  },
+              },
+              'server_info_error': None,
+          }
+          resp = {
+              'status': 'Ok',
+              'payload': json.dumps(info_payload),
+          }
+          fp.write(f'{json.dumps(resp)}\n')
+          fp.flush()
+
+    worker = threading.Thread(target=serve_info, daemon=True)
+    worker.start()
+
+    snapshot, remote = wprs.collect_info_snapshot(tcp_args)
+    worker.join(timeout=5)
+    self.assertFalse(worker.is_alive())
+
+    self.assertIsNone(remote)
+    self.assertEqual(snapshot['transport'], 'direct')
+    self.assertIsNone(snapshot['remote'])
+    self.assertTrue(snapshot['schema_match'])
+    self.assertEqual(snapshot['client_info']['pid'], 4242)
+    self.assertEqual(snapshot['server_info']['pid'], 5353)
+    self.assertNotIn('wprs.sock', snapshot['local']['sockets'])
+    self.assertEqual(
+        snapshot['local']['sockets']['wprsc-ctrl.sock']['kind'], 'socket'
+    )
+    self.assertEqual(mock_ssh_check.mock_calls, [])
+    self.assertEqual(mock_remote_probe.mock_calls, [])
+
+    # For `unix://`, `wprs.sock` is inspected on the local filesystem without SSH.
+    direct_unix_path = os.path.join(self.runtime_dir, 'info-direct.sock')
+    unix_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    unix_srv.bind(direct_unix_path)
+    self.addCleanup(unix_srv.close)
+
+    unix_args = self.parse_args(['info', f'unix://{direct_unix_path}'])
+    unix_snapshot, unix_remote = wprs.collect_info_snapshot(unix_args)
+    self.assertIsNone(unix_remote)
+    self.assertEqual(unix_snapshot['transport'], 'direct')
+    self.assertEqual(
+        unix_snapshot['local']['sockets']['wprs.sock']['kind'], 'socket'
+    )
+    self.assertEqual(
+        unix_snapshot['local']['sockets']['wprs.sock']['path'], direct_unix_path
+    )
+    self.assertEqual(mock_ssh_check.mock_calls, [])
+    self.assertEqual(mock_remote_probe.mock_calls, [])
+
+  def test_direct_transport_rejected_on_ssh_subcommands(self) -> None:
+    mock_run = self.enter_context(
+        mock.patch.object(subprocess, 'run', autospec=True)
+    )
+    mock_popen = self.enter_context(
+        mock.patch.object(subprocess, 'Popen', autospec=True)
+    )
+
+    for dest in (
+        'tcp://127.0.0.1:4444',
+        'unix:///tmp/wprs.sock',
+        'vsock://3:4444',
+    ):
+      run_args = self.parse_args([dest, 'run', 'foot'])
+      with self.assertRaisesRegex(
+          RuntimeError,
+          re.escape("Subcommand 'run' is not supported for direct transport"),
+      ):
+        wprs.run(run_args)
+
+      restart_args = self.parse_args([dest, 'restart-wprsd'])
+      with self.assertRaisesRegex(
+          RuntimeError,
+          re.escape(
+              "Subcommand 'restart-wprsd' is not supported for direct transport"
+          ),
+      ):
+        wprs.restart_wprsd(restart_args)
+
+      for extra in (['--list'], ['--remove-all']):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+          rc = wprs.main([dest, 'export-apps', *extra])
+
+        self.assertEqual(rc, 1)
+        self.assertIn(
+            "Subcommand 'export-apps' is not supported for direct transport",
+            err.getvalue(),
+        )
+
+    self.assertEqual(mock_run.mock_calls, [])
+    self.assertEqual(mock_popen.mock_calls, [])
+
+
 if __name__ == '__main__':
   unittest.main()

@@ -15,7 +15,6 @@
 //! Non-blocking automatic reconnection policy, exponential backoff state
 //! machine, and `calloop` transport driver for `wprsc`.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -39,6 +38,7 @@ use crate::serialization::Event;
 use crate::serialization::Request;
 use crate::serialization::Serializer;
 use crate::time::BootTime;
+use crate::transport::TransportEndpoint;
 
 /// Default initial reconnect backoff after a retryable disconnect or startup
 /// connect failure.
@@ -196,7 +196,8 @@ impl ReconnectBackoff {
 /// Configuration for `wprsc`'s `calloop` transport and auto-reconnect driver.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ReconnectConfig {
-    pub socket_path: PathBuf,
+    pub endpoint: TransportEndpoint,
+    pub allow_insecure_tcp: bool,
     pub connect_options: ClientConnectOptions,
     pub auto_reconnect: bool,
     pub initial_backoff: Duration,
@@ -207,12 +208,13 @@ pub struct ReconnectConfig {
 
 impl ReconnectConfig {
     pub fn new(
-        socket_path: PathBuf,
+        endpoint: impl Into<TransportEndpoint>,
         connect_options: ClientConnectOptions,
         auto_reconnect: bool,
     ) -> Self {
         Self {
-            socket_path,
+            endpoint: endpoint.into(),
+            allow_insecure_tcp: false,
             connect_options,
             auto_reconnect,
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
@@ -220,6 +222,11 @@ impl ReconnectConfig {
             stability_window: DEFAULT_STABILITY_WINDOW,
             heartbeat_interval: constants::HEARTBEAT_INTERVAL,
         }
+    }
+
+    pub const fn with_allow_insecure_tcp(mut self, allow_insecure_tcp: bool) -> Self {
+        self.allow_insecure_tcp = allow_insecure_tcp;
+        self
     }
 }
 
@@ -423,7 +430,7 @@ impl WprsClientState {
         if is_reconnect {
             info!(
                 session = driver.connected_sessions,
-                socket = %driver.config.socket_path.display(),
+                endpoint = %driver.config.endpoint,
                 "Reconnected to wprsd.",
             );
         }
@@ -432,24 +439,19 @@ impl WprsClientState {
 
     #[instrument(skip(self, now, reason), level = "debug")]
     fn schedule_reconnect_backoff(&mut self, now: BootTime, reason: &DisconnectReason) {
-        let (delay, attempt, backoff_id, socket_path) = {
+        let (delay, attempt, backoff_id, endpoint) = {
             let Some(driver) = self.transport_driver.as_mut() else {
                 return;
             };
             let delay = driver.backoff.on_disconnect_or_failure(now);
             let attempt = driver.backoff.attempts();
             let backoff_id = driver.next_generation();
-            (
-                delay,
-                attempt,
-                backoff_id,
-                driver.config.socket_path.clone(),
-            )
+            (delay, attempt, backoff_id, driver.config.endpoint.clone())
         };
         if attempt == 1 {
             info!(
                 delay = ?delay,
-                socket = %socket_path.display(),
+                %endpoint,
                 %reason,
                 "Connection to wprsd unavailable; scheduling automatic reconnect.",
             );
@@ -457,7 +459,7 @@ impl WprsClientState {
             debug!(
                 attempt,
                 delay = ?delay,
-                socket = %socket_path.display(),
+                %endpoint,
                 %reason,
                 "Reconnect attempt failed; scheduling retry.",
             );
@@ -487,7 +489,7 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     fn on_backoff_timer_fired(&mut self, expected_backoff_id: u64) {
-        let Some((attempt_id, socket_path, mut connect_options)) =
+        let Some((attempt_id, endpoint, allow_insecure_tcp, mut connect_options)) =
             self.transport_driver.as_mut().and_then(|driver| {
                 if !matches!(
                     driver.phase,
@@ -506,7 +508,8 @@ impl WprsClientState {
                 let attempt_id = driver.next_generation();
                 Some((
                     attempt_id,
-                    driver.config.socket_path.clone(),
+                    driver.config.endpoint.clone(),
+                    driver.config.allow_insecure_tcp,
                     driver.config.connect_options.clone(),
                 ))
             })
@@ -522,7 +525,11 @@ impl WprsClientState {
         if let Err(err) = thread::Builder::new()
             .name("wprsc-reconnect".to_string())
             .spawn(move || {
-                let outcome = Serializer::new_client_with_options(&socket_path, connect_options);
+                let outcome = Serializer::new_client_at_endpoint(
+                    &endpoint,
+                    allow_insecure_tcp,
+                    connect_options,
+                );
                 if worker_cancelled.load(Ordering::Acquire) {
                     if let Ok(serializer) = outcome {
                         serializer.disconnect_active_connection();

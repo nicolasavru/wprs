@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::env;
-use std::fs;
 use std::os::fd::RawFd;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -56,6 +55,8 @@ use wprs::state_dir;
 use wprs::systemd;
 use wprs::systemd::InheritedSocketSource;
 use wprs::systemd::TerminationSignalSource;
+use wprs::transport::TransportEndpoint;
+use wprs::transport::TransportListener;
 use wprs::utils;
 
 fn xwayland_display() -> impl Parser<Option<u32>> {
@@ -103,7 +104,8 @@ wprs::define_bin_config! {
         wayland_display: String = "wprs-0".to_string() => args::wayland_display(),
         #[serde(skip_serializing)]
         wayland_fd: Option<RawFd> = None => args::wayland_fd(),
-        socket: PathBuf = args::default_socket_path() => args::socket(),
+        socket: TransportEndpoint = args::default_socket_endpoint() => args::socket(),
+        allow_insecure_tcp: bool = false => args::allow_insecure_tcp(),
         control_socket: PathBuf = args::default_control_socket_path("wprsd") => args::control_socket(),
         framerate: FramerateSetting = FramerateSetting::default() => args::framerate(),
         adaptive_hybrid: AdaptiveHybridConfig = AdaptiveHybridConfig::default() => bpaf::pure(None),
@@ -291,12 +293,20 @@ pub fn main() -> Result<()> {
             (serializer, None)
         },
         None => {
-            fs::create_dir_all(config.socket.parent().location(loc!())?).location(loc!())?;
             let (listener, socket_guard) =
-                utils::bind_user_socket_owned(&config.socket).location(loc!())?;
+                TransportListener::bind(&config.socket, config.allow_insecure_tcp)
+                    .location(loc!())?;
+            let bound_endpoint = listener
+                .local_endpoint()
+                .unwrap_or_else(|_| config.socket.clone());
+            info!(
+                endpoint = %bound_endpoint,
+                "Listening for wprsc transport connections.",
+            );
             let serializer =
-                Serializer::new_server_from_listener(listener, server_options).location(loc!())?;
-            (serializer, Some(socket_guard))
+                Serializer::new_server_from_transport_listener(listener, server_options)
+                    .location(loc!())?;
+            (serializer, socket_guard)
         },
     };
     let reader = serializer.reader().location(loc!())?;

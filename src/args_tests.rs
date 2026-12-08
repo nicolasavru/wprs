@@ -796,6 +796,56 @@ fn test_force_and_allow_force_disconnect_cli_parsing() {
             .run_inner(&["--auto-reconnect", "--no-auto-reconnect"][..])
             .is_err()
     );
+
+    let tcp_opts = allow_insecure_tcp().to_options();
+    assert_eq!(tcp_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        tcp_opts.run_inner(&["--allow-insecure-tcp"][..]).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        tcp_opts
+            .run_inner(&["--no-allow-insecure-tcp"][..])
+            .unwrap(),
+        Some(false)
+    );
+    assert!(
+        tcp_opts
+            .run_inner(&["--allow-insecure-tcp", "--no-allow-insecure-tcp"][..])
+            .is_err()
+    );
+
+    let sock_opts = socket().to_options();
+    assert_eq!(sock_opts.run_inner(empty).unwrap(), None);
+    assert_eq!(
+        sock_opts
+            .run_inner(&["--socket", "/tmp/custom.sock"][..])
+            .unwrap(),
+        Some(TransportEndpoint::Unix(PathBuf::from("/tmp/custom.sock")))
+    );
+    assert_eq!(
+        sock_opts
+            .run_inner(&["--socket", "tcp://127.0.0.1:4444"][..])
+            .unwrap(),
+        Some(TransportEndpoint::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 4444,
+        })
+    );
+    assert_eq!(
+        sock_opts
+            .run_inner(&["--socket", "vsock://host:5000"][..])
+            .unwrap(),
+        Some(TransportEndpoint::Vsock {
+            cid: vsock::VMADDR_CID_HOST,
+            port: 5000,
+        })
+    );
+    assert!(
+        sock_opts
+            .run_inner(&["--socket", "http://127.0.0.1:80"][..])
+            .is_err()
+    );
 }
 
 #[test]

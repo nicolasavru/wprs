@@ -121,6 +121,7 @@ use wprs::serialization::wayland::ToplevelIcon;
 use wprs::serialization::wayland::ToplevelIconBuffer;
 use wprs::state_dir;
 use wprs::time::BootTime;
+use wprs::transport::TransportEndpoint;
 #[cfg(feature = "av1")]
 use wprs::video::tracker::ActiveVideoRegion;
 #[cfg(feature = "av1")]
@@ -15680,7 +15681,8 @@ fn e2e_wprsc_auto_reconnect_stops_on_displaced_and_no_force() {
     //    `DisconnectReason::AlreadyConnected` without entering backoff.
     let mut rejected_host = MockHost::new();
     let no_force_config = ReconnectConfig {
-        socket_path: h.socket_path(),
+        endpoint: TransportEndpoint::Unix(h.socket_path()),
+        allow_insecure_tcp: false,
         connect_options: ClientConnectOptions {
             force: false,
             ..Default::default()
@@ -15788,7 +15790,8 @@ fn e2e_wprsc_auto_reconnect_waits_for_wprsd_startup() {
     // With auto_reconnect disabled, connecting before wprsd exists fails immediately.
     let mut fail_host = MockHost::new();
     let fail_cfg = ReconnectConfig {
-        socket_path: socket_path.clone(),
+        endpoint: TransportEndpoint::Unix(socket_path.clone()),
+        allow_insecure_tcp: false,
         connect_options: ClientConnectOptions::default(),
         auto_reconnect: false,
         initial_backoff: Duration::from_millis(20),
@@ -15810,7 +15813,8 @@ fn e2e_wprsc_auto_reconnect_waits_for_wprsd_startup() {
     // once wprsd starts.
     let mut host = MockHost::new();
     let cfg = ReconnectConfig {
-        socket_path: socket_path.clone(),
+        endpoint: TransportEndpoint::Unix(socket_path.clone()),
+        allow_insecure_tcp: false,
         connect_options: ClientConnectOptions::default(),
         auto_reconnect: true,
         initial_backoff: Duration::from_millis(20),
@@ -23035,4 +23039,151 @@ fn e2e_wire_recorder_startup_live_toggle_and_offline_replay() {
     assert!(reenc_b.lossless_parity_ok);
 
     let _ = fs::remove_file(&startup_trace);
+}
+
+#[test]
+#[cfg(not(miri))]
+fn e2e_direct_tcp_loopback_session_reconnect_and_displacement() {
+    let mut h = E2eHarness::with_tcp_loopback_auto_reconnect(
+        "direct-tcp-e2e",
+        ClientOptions::default(),
+        true,
+        E2eConfig {
+            allow_local_shm: true,
+            ..E2eConfig::default()
+        },
+    );
+    assert!(
+        matches!(
+            h.endpoint(),
+            TransportEndpoint::Tcp { host, port } if host == "127.0.0.1" && *port != 0
+        ),
+        "expected bound loopback TCP endpoint, got {}",
+        h.endpoint()
+    );
+
+    // Even when both sides enable `allow_local_shm`, TCP streams never probe or
+    // negotiate `SCM_RIGHTS` local SHM.
+    let initial_caps = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .capabilities
+        .get(Duration::ZERO)
+        .expect("TCP session must negotiate capabilities.");
+    assert!(!initial_caps.local_shm);
+
+    // 1. Surface commit + exact pixel roundtrip over TCP.
+    let pixels_v1 = make_pattern_frame(128, 96, 61);
+    let (_toplevel_v1, _buf_v1) = map_initial_toplevel(
+        &mut h,
+        "TCP Direct v1",
+        "org.wprs.e2e.tcp",
+        None,
+        128,
+        96,
+        &pixels_v1,
+    );
+    assert_eq!(h.host.toplevel_count(), 1);
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("TCP toplevel buffer missing.")
+            .pixels,
+        pixels_v1,
+    );
+
+    // 2. Auto-reconnect over TCP after stopping and restarting wprsd on the
+    //    same bound loopback port.
+    h.stop_server();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "TCP wprsc detects server stop and enters reconnecting mode",
+        |h| {
+            let state = &h.client.as_ref().unwrap().state;
+            state.is_transport_closed() && !state.is_transport_stopped()
+        },
+    );
+
+    h.start_restarted_server(ServerOptions {
+        allow_local_shm: true,
+        ..ServerOptions::default()
+    });
+    h.wait_for_reconnected_session(CompressionMode::Lossless, TileCacheConfig::DEFAULT);
+    assert_eq!(h.client.as_ref().unwrap().state.connected_sessions(), 2);
+    let reconnected_caps = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .capabilities
+        .get(Duration::ZERO)
+        .expect("reconnected TCP session must negotiate capabilities.");
+    assert!(!reconnected_caps.local_shm);
+
+    let pixels_v2 = make_pattern_frame(160, 120, 73);
+    let (_toplevel_v2, _buf_v2) = map_initial_toplevel(
+        &mut h,
+        "TCP Direct v2",
+        "org.wprs.e2e.tcp",
+        None,
+        160,
+        120,
+        &pixels_v2,
+    );
+    assert_eq!(h.host.toplevel_count(), 1);
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("reconnected TCP toplevel buffer missing.")
+            .pixels,
+        pixels_v2,
+    );
+
+    // 3. Client displacement over TCP: client #1 stops permanently with
+    //    `Displaced` and client #2 receives the resynced toplevel with exact
+    //    pixels and `local_shm == false`.
+    let (mut old_client, mut old_host, _old_host_client) =
+        h.displace_client_on_fresh_host_with_local_shm(ClientOptions::default(), true);
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !old_client.state.is_transport_stopped() || old_host.toplevel_count() > 0 {
+        old_client.pump();
+        old_host.dispatch();
+        h.pump_once();
+        assert!(
+            Instant::now() < deadline,
+            "Timed out waiting for displaced TCP wprsc #1 to stop and tear down windows.",
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        old_client.state.disconnect_reason(),
+        Some(DisconnectReason::Displaced),
+    );
+    assert!(old_client.state.is_transport_closed());
+    assert_eq!(old_host.toplevel_count(), 0);
+    old_client.close();
+
+    let displaced_caps = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .capabilities
+        .get(Duration::ZERO)
+        .expect("displacing TCP wprsc #2 must negotiate capabilities.");
+    assert!(!displaced_caps.local_shm);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "displacing TCP wprsc #2 receives resynced toplevel",
+        |h| h.host.toplevel_count() == 1 && h.host.toplevel_buffer(0).is_some(),
+    );
+    assert_eq!(
+        h.host
+            .toplevel_buffer(0)
+            .expect("displacing TCP wprsc #2 toplevel buffer missing.")
+            .pixels,
+        pixels_v2,
+    );
 }
