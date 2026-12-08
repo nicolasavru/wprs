@@ -616,6 +616,7 @@ class SessionRecord:
   shellfwd_unit_name: str | None = None
   shellfwd_pid: int | None = None
   shellfwd_log_file: str | None = None
+  shellfwd_tray: bool | None = None
 
   def __post_init__(self) -> None:
     if self.transport not in _VALID_TRANSPORTS:
@@ -672,6 +673,7 @@ class SessionRecord:
         shellfwd_unit_name=_require_optional_str(data, 'shellfwd_unit_name'),
         shellfwd_pid=_require_optional_int(data, 'shellfwd_pid'),
         shellfwd_log_file=_require_optional_str(data, 'shellfwd_log_file'),
+        shellfwd_tray=_require_optional_bool(data, 'shellfwd_tray'),
     )
 
 
@@ -1662,10 +1664,22 @@ _SHELLFWD_INSTALL_HINT = (
 )
 
 
+def _build_shellfwd_cmd(
+    args: argparse.Namespace, shellfwd_socket: str
+) -> list[str]:
+  cmd = [args.shellfwd_path, '--socket', shellfwd_socket]
+  if getattr(args, 'shell_tray', False):
+    cmd.append('--tray')
+
+  cmd.extend(args.shellfwd_args)
+  return cmd
+
+
 def maybe_start_shellfwd(args: argparse.Namespace) -> None:
   if not getattr(args, 'shell_forwarding', False):
     return
 
+  shell_tray = bool(getattr(args, 'shell_tray', False))
   dest_hash = get_hashed_destination_params(args)
   shellfwd_socket = get_shellfwd_socket_path(args)
   session_entry = find_session_by_hash(dest_hash)
@@ -1673,6 +1687,7 @@ def maybe_start_shellfwd(args: argparse.Namespace) -> None:
   if (
       record is not None
       and record.shellfwd_socket_path == shellfwd_socket
+      and bool(record.shellfwd_tray) == shell_tray
       and is_shellfwd_alive(record)
   ):
     return
@@ -1686,7 +1701,7 @@ def maybe_start_shellfwd(args: argparse.Namespace) -> None:
   if record is not None:
     stop_session_shellfwd(record)
 
-  cmd = [args.shellfwd_path, '--socket', shellfwd_socket, *args.shellfwd_args]
+  cmd = _build_shellfwd_cmd(args, shellfwd_socket)
   shellfwd_unit_name, shellfwd_pid, shellfwd_log_file = _start_helper(
       args.destination,
       dest_hash,
@@ -1701,6 +1716,7 @@ def maybe_start_shellfwd(args: argparse.Namespace) -> None:
     record.shellfwd_unit_name = shellfwd_unit_name
     record.shellfwd_pid = shellfwd_pid
     record.shellfwd_log_file = shellfwd_log_file
+    record.shellfwd_tray = shell_tray
     save_session_record(record)
 
 
@@ -3736,6 +3752,9 @@ def _session_record_summary(record: SessionRecord) -> dict[str, Any]:
       log_file=record.shellfwd_log_file,
   )
   if shellfwd_summary is not None:
+    if record.shellfwd_tray is not None:
+      shellfwd_summary['tray'] = record.shellfwd_tray
+
     summary['shellfwd'] = shellfwd_summary
 
   return summary
@@ -4203,17 +4222,21 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
             if helper_sup == 'systemd' and helper.get('unit_name')
             else (f'pid={helper.get("pid")}' if helper.get('pid') else '-')
         )
-        mic_suffix = ''
+        feature_suffix = ''
         if helper_name == 'audiofwd' and isinstance(
             helper.get('mic_forwarding'), bool
         ):
-          mic_suffix = (
+          feature_suffix = (
               f'  mic={"enabled" if helper["mic_forwarding"] else "disabled"}'
+          )
+        elif helper_name == 'shellfwd' and isinstance(helper.get('tray'), bool):
+          feature_suffix = (
+              f'  tray={"enabled" if helper["tray"] else "disabled"}'
           )
 
         lines.append(
             f'  {helper_name + ":":<10} {helper_status}'
-            f'  supervisor={helper_sup}  target={helper_target}{mic_suffix}'
+            f'  supervisor={helper_sup}  target={helper_target}{feature_suffix}'
         )
 
   for name, sock in (local.get('sockets') or {}).items():
@@ -4248,6 +4271,8 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
             helper_st = 'active' if helper.get('alive') else 'stopped'
             if name == 'audiofwd' and helper.get('mic_forwarding') is True:
               helper_st = f'{helper_st}+mic'
+            elif name == 'shellfwd' and helper.get('tray') is True:
+              helper_st = f'{helper_st}+tray'
 
             helper_parts.append(f'{name}={helper_st}')
 
@@ -6591,6 +6616,7 @@ _LAUNCHER_CONFIG_SPECS: Mapping[str, _LauncherOptionSpec] = {
         'shellfwd_remote_socket', 'optional_non_empty_str', None
     ),
     'shellfwd_args': _LauncherOptionSpec('shellfwd_args', 'args_list', ()),
+    'shell_tray': _LauncherOptionSpec('shell_tray', 'bool', False),
     'wprsc_path': _LauncherOptionSpec('wprsc_path', 'non_empty_str', 'wprsc'),
     'wprsc_wayland_debug': _LauncherOptionSpec(
         'wprsc_wayland_debug', 'bool', False
@@ -6866,6 +6892,15 @@ def load_launcher_config(
         ' audio_forwarding is false.'
     )
 
+  if (
+      resolved.get('shell_tray') is True
+      and resolved.get('shell_forwarding') is False
+  ):
+    raise ValueError(
+        f'Invalid config file {path!r}: shell_tray cannot be true when'
+        ' shell_forwarding is false.'
+    )
+
   return resolved
 
 
@@ -7001,6 +7036,14 @@ class _WprsArgumentParser(argparse.ArgumentParser):
       self.error(
           '--mic-forwarding requires --audio-forwarding=True (cannot enable'
           ' mic forwarding while audio forwarding is disabled).'
+      )
+
+    if getattr(parsed, 'shell_tray', False) and not getattr(
+        parsed, 'shell_forwarding', False
+    ):
+      self.error(
+          '--shell-tray requires --shell-forwarding=True (cannot enable'
+          ' shell tray proxying while shell forwarding is disabled).'
       )
 
     if subcmd == 'detach':
@@ -7240,6 +7283,17 @@ def build_parser() -> argparse.ArgumentParser:
       default=argparse.SUPPRESS,
       metavar='ARGS',
       help='Extra arguments passed to local shellfwd.',
+  )
+  parser.add_argument(
+      '--shell-tray',
+      type=boolean,
+      choices=[True, False],
+      default=argparse.SUPPRESS,
+      help=(
+          'Opt in to org.kde.StatusNotifierItem / com.canonical.dbusmenu'
+          ' system-tray proxying over the shellfwd tunnel (default False;'
+          ' requires --shell-forwarding=True).'
+      ),
   )
   parser.add_argument(
       '--wprsc-path',

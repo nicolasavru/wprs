@@ -32,6 +32,7 @@ use shellfwd::client::run_client;
 use shellfwd::dbus::ZbusLocalNotifications;
 use shellfwd::notifications::validate_prefix;
 use shellfwd::systemd::default_socket_path;
+use shellfwd::tray_dbus::ZbusLocalTray;
 use tracing_subscriber::EnvFilter;
 
 #[cfg(test)]
@@ -46,7 +47,7 @@ fn parse_prefix(raw: &str) -> Result<String, String> {
 #[command(
     name = "shellfwd",
     version,
-    about = "Forward remote shellfwdd D-Bus notifications to the local desktop notification daemon"
+    about = "Forward remote shellfwdd notifications and optional StatusNotifierItem tray icons to the local desktop"
 )]
 struct Args {
     /// Unix socket path connected (locally or via SSH `-L`) to `shellfwdd`
@@ -60,9 +61,22 @@ struct Args {
     dbus_address: Option<String>,
 
     /// Optional display prefix prepended to forwarded notification summaries
-    /// (for example `"[host] "`; disabled by default).
+    /// and tray item titles/tooltips (for example `"[host] "`; disabled by
+    /// default).
     #[arg(long, value_parser = parse_prefix)]
     prefix: Option<String>,
+
+    /// Opt in to proxying remote `org.kde.StatusNotifierItem` /
+    /// `com.canonical.dbusmenu` system-tray icons locally (`false` by default).
+    #[arg(
+        long,
+        env = "SHELLFWD_TRAY",
+        default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set,
+    )]
+    tray: bool,
 
     /// Automatically reconnect with bounded backoff (`200ms..5s`) on disconnect.
     #[arg(
@@ -106,12 +120,18 @@ fn main() -> Result<()> {
     // and our signal listener thread inherit the blocked mask.
     let signal_fd = setup_shutdown_signalfd()?;
     let mut bus = ZbusLocalNotifications::connect(args.dbus_address.as_deref())?;
+    let mut tray = if args.tray {
+        Some(ZbusLocalTray::connect(args.dbus_address.as_deref())?)
+    } else {
+        None
+    };
 
     let config = ClientConfig {
         prefix: args.prefix,
         reconnect: args.reconnect,
+        tray: args.tray,
         ..ClientConfig::default()
     };
 
-    run_client(&socket_path, config, &mut bus, signal_fd.as_fd())
+    run_client(&socket_path, config, &mut bus, &mut tray, signal_fd.as_fd())
 }

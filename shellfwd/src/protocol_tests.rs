@@ -74,14 +74,79 @@ fn header_roundtrip_and_invalid_magic() {
     assert!(matches!(err, ProtocolError::InvalidMagic(_)));
 }
 
+fn sample_tray_pixmap(width: i32, height: i32, fill: u8) -> TrayPixmap {
+    TrayPixmap {
+        width,
+        height,
+        argb32: vec![fill; (width * height * 4) as usize],
+    }
+}
+
+fn sample_tray_item_snapshot(item_id: u32) -> TrayItemSnapshot {
+    TrayItemSnapshot {
+        item_id,
+        id: "slack".to_string(),
+        category: "Communications".to_string(),
+        title: "Slack".to_string(),
+        status: "Active".to_string(),
+        icon_name: "slack".to_string(),
+        icon_pixmap: vec![sample_tray_pixmap(16, 16, 0xCC)],
+        attention_icon_name: "mail-unread".to_string(),
+        attention_icon_pixmap: vec![sample_tray_pixmap(8, 8, 0xEE)],
+        overlay_icon_name: String::new(),
+        overlay_icon_pixmap: Vec::new(),
+        tool_tip: Some(TrayToolTip {
+            icon_name: "slack".to_string(),
+            icon_pixmap: vec![sample_tray_pixmap(4, 4, 0x55)],
+            title: "Slack".to_string(),
+            description: "2 unread messages".to_string(),
+        }),
+        item_is_menu: false,
+        has_menu: true,
+    }
+}
+
+fn sample_tray_menu_snapshot(item_id: u32) -> TrayMenuSnapshot {
+    TrayMenuSnapshot {
+        item_id,
+        revision: 3,
+        root: TrayMenuItem {
+            id: 0,
+            children_display: "submenu".to_string(),
+            children: vec![
+                TrayMenuItem {
+                    id: 1,
+                    label: "Open".to_string(),
+                    icon_name: "window-new".to_string(),
+                    icon_data: Some(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+                    ..TrayMenuItem::default()
+                },
+                TrayMenuItem {
+                    id: 2,
+                    item_type: "separator".to_string(),
+                    ..TrayMenuItem::default()
+                },
+                TrayMenuItem {
+                    id: 3,
+                    label: "Notifications".to_string(),
+                    toggle_type: "checkmark".to_string(),
+                    toggle_state: 1,
+                    ..TrayMenuItem::default()
+                },
+            ],
+            ..TrayMenuItem::default()
+        },
+    }
+}
+
 #[test]
 fn all_frame_variants_roundtrip() {
     let frames = [
         Frame::ClientHello {
-            capabilities: CAP_NOTIFICATIONS,
+            capabilities: CAP_NOTIFICATIONS | CAP_TRAY,
         },
         Frame::ServerHello {
-            capabilities: CAP_NOTIFICATIONS,
+            capabilities: CAP_NOTIFICATIONS | CAP_TRAY,
         },
         Frame::Notify(sample_notify_request()),
         Frame::CloseNotification { remote_id: 42 },
@@ -100,6 +165,38 @@ fn all_frame_variants_roundtrip() {
                 "icon-static".to_string(),
             ],
         },
+        Frame::TrayItemUpsert(sample_tray_item_snapshot(1)),
+        Frame::TrayItemRemoved { item_id: 1 },
+        Frame::TrayMenuUpdate(sample_tray_menu_snapshot(1)),
+        Frame::TrayMenuRefreshRequest {
+            item_id: 1,
+            parent_id: 0,
+        },
+        Frame::TrayItemAction {
+            item_id: 1,
+            action: TrayActionKind::Activate { x: 120, y: 24 },
+        },
+        Frame::TrayItemAction {
+            item_id: 1,
+            action: TrayActionKind::SecondaryActivate { x: 10, y: 20 },
+        },
+        Frame::TrayItemAction {
+            item_id: 1,
+            action: TrayActionKind::ContextMenu { x: 30, y: 40 },
+        },
+        Frame::TrayItemAction {
+            item_id: 1,
+            action: TrayActionKind::Scroll {
+                delta: -120,
+                orientation: "vertical".to_string(),
+            },
+        },
+        Frame::TrayMenuEvent(TrayMenuEvent {
+            item_id: 1,
+            menu_item_id: 3,
+            event_id: "clicked".to_string(),
+            timestamp: 99,
+        }),
         Frame::Ping,
         Frame::Pong,
         Frame::Error("Something went wrong".to_string()),
@@ -332,6 +429,174 @@ fn frame_validation_rejects_invalid_fields() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn tray_pixmap_and_menu_icon_use_native_cbor_bytes_and_enforce_bounds() {
+    // 256x256 ARGB32 pixmap is exactly 256 KiB and encodes with tiny overhead.
+    let max_pm = sample_tray_pixmap(256, 256, 0xAB);
+    assert_eq!(max_pm.argb32.len(), MAX_TRAY_PIXMAP_BYTES);
+    max_pm.validate().unwrap();
+
+    let mut snap = sample_tray_item_snapshot(1);
+    snap.icon_pixmap = vec![max_pm];
+    snap.attention_icon_pixmap.clear();
+    snap.tool_tip = None;
+    let encoded = encode_frame_vec(&Frame::TrayItemUpsert(snap.clone())).unwrap();
+    let payload_len = encoded.len() - FRAME_HEADER_LEN;
+    assert!(
+        payload_len < MAX_TRAY_PIXMAP_BYTES + 2048,
+        "TrayPixmap CBOR overhead too high: {payload_len} bytes",
+    );
+    assert_eq!(
+        read_frame(&mut Cursor::new(&encoded)).unwrap(),
+        Frame::TrayItemUpsert(snap),
+    );
+
+    // 64 KiB PNG icon_data encodes with tiny overhead as native CBOR byte string.
+    let mut menu = sample_tray_menu_snapshot(1);
+    menu.root.children[0].icon_data = Some(vec![0x42; MAX_MENU_ICON_BYTES]);
+    let encoded_menu = encode_frame_vec(&Frame::TrayMenuUpdate(menu.clone())).unwrap();
+    let menu_payload_len = encoded_menu.len() - FRAME_HEADER_LEN;
+    assert!(
+        menu_payload_len < MAX_MENU_ICON_BYTES + 2048,
+        "TrayMenuItem icon_data CBOR overhead too high: {menu_payload_len} bytes",
+    );
+    assert_eq!(
+        read_frame(&mut Cursor::new(&encoded_menu)).unwrap(),
+        Frame::TrayMenuUpdate(menu),
+    );
+
+    // Pixmap validation rejects invalid dims and mismatched byte length.
+    let mut zero_w = sample_tray_pixmap(1, 1, 0);
+    zero_w.width = 0;
+    assert!(zero_w.validate().is_err());
+
+    let mut neg_h = sample_tray_pixmap(1, 1, 0);
+    neg_h.height = -1;
+    assert!(neg_h.validate().is_err());
+
+    let mut over_dim = sample_tray_pixmap(1, 1, 0);
+    over_dim.width = MAX_TRAY_PIXMAP_DIM + 1;
+    assert!(over_dim.validate().is_err());
+
+    let mut bad_len = sample_tray_pixmap(2, 2, 0);
+    bad_len.argb32.pop();
+    assert!(bad_len.validate().is_err());
+}
+
+#[test]
+fn tray_frame_validation_rejects_oversized_depth_nodes_paths_and_zero_ids() {
+    let mut zero_item = sample_tray_item_snapshot(0);
+    assert!(validate_frame(&Frame::TrayItemUpsert(zero_item.clone())).is_err());
+    zero_item.item_id = 1;
+
+    // Unsafe filesystem path in icon_name / tooltip icon_name rejected.
+    let mut path_icon = zero_item.clone();
+    path_icon.icon_name = "/usr/share/pixmaps/app.png".to_string();
+    assert!(validate_frame(&Frame::TrayItemUpsert(path_icon)).is_err());
+
+    let mut tt_uri = zero_item.clone();
+    tt_uri.tool_tip.as_mut().unwrap().icon_name = "file:///tmp/x.png".to_string();
+    assert!(validate_frame(&Frame::TrayItemUpsert(tt_uri)).is_err());
+
+    // > 4 pixmaps in one icon set rejected.
+    let mut too_many_pm = zero_item;
+    too_many_pm.icon_pixmap = vec![sample_tray_pixmap(2, 2, 1); MAX_TRAY_PIXMAPS_PER_SET + 1];
+    assert!(validate_frame(&Frame::TrayItemUpsert(too_many_pm)).is_err());
+
+    // Zero item_id rejected across all tray frames.
+    assert!(validate_frame(&Frame::TrayItemRemoved { item_id: 0 }).is_err());
+    assert!(
+        validate_frame(&Frame::TrayMenuRefreshRequest {
+            item_id: 0,
+            parent_id: 0,
+        })
+        .is_err()
+    );
+    assert!(
+        validate_frame(&Frame::TrayItemAction {
+            item_id: 0,
+            action: TrayActionKind::Activate { x: 0, y: 0 },
+        })
+        .is_err()
+    );
+    assert!(
+        validate_frame(&Frame::TrayItemAction {
+            item_id: 1,
+            action: TrayActionKind::Scroll {
+                delta: 1,
+                orientation: String::new(),
+            },
+        })
+        .is_err()
+    );
+    assert!(
+        validate_frame(&Frame::TrayMenuEvent(TrayMenuEvent {
+            item_id: 1,
+            menu_item_id: 1,
+            event_id: "bad\nevent".to_string(),
+            timestamp: 0,
+        }))
+        .is_err()
+    );
+
+    // Menu depth boundary: depth == MAX_MENU_DEPTH passes, depth == MAX_MENU_DEPTH + 1 fails.
+    let make_nested = |depth: usize| {
+        let mut node = TrayMenuItem {
+            id: depth as i32,
+            label: "Leaf".to_string(),
+            ..TrayMenuItem::default()
+        };
+        for d in (0..depth).rev() {
+            node = TrayMenuItem {
+                id: d as i32,
+                label: format!("L{d}"),
+                children_display: "submenu".to_string(),
+                children: vec![node],
+                ..TrayMenuItem::default()
+            };
+        }
+        TrayMenuSnapshot {
+            item_id: 1,
+            revision: 1,
+            root: node,
+        }
+    };
+    validate_frame(&Frame::TrayMenuUpdate(make_nested(MAX_MENU_DEPTH))).unwrap();
+    assert!(validate_frame(&Frame::TrayMenuUpdate(make_nested(MAX_MENU_DEPTH + 1))).is_err());
+
+    // Menu node count boundary: MAX_MENU_ITEMS passes, MAX_MENU_ITEMS + 1 fails.
+    let make_wide = |total_nodes: usize| {
+        let children = (1..total_nodes)
+            .map(|i| TrayMenuItem {
+                id: i as i32,
+                label: format!("Item {i}"),
+                ..TrayMenuItem::default()
+            })
+            .collect();
+        TrayMenuSnapshot {
+            item_id: 1,
+            revision: 1,
+            root: TrayMenuItem {
+                id: 0,
+                children,
+                ..TrayMenuItem::default()
+            },
+        }
+    };
+    validate_frame(&Frame::TrayMenuUpdate(make_wide(MAX_MENU_ITEMS))).unwrap();
+    assert!(validate_frame(&Frame::TrayMenuUpdate(make_wide(MAX_MENU_ITEMS + 1))).is_err());
+
+    // Oversized icon_data (> 64 KiB) rejected.
+    let mut big_icon_menu = sample_tray_menu_snapshot(1);
+    big_icon_menu.root.children[0].icon_data = Some(vec![0u8; MAX_MENU_ICON_BYTES + 1]);
+    assert!(validate_frame(&Frame::TrayMenuUpdate(big_icon_menu)).is_err());
+
+    // Invalid toggle_state rejected.
+    let mut bad_toggle = sample_tray_menu_snapshot(1);
+    bad_toggle.root.children[0].toggle_state = 2;
+    assert!(validate_frame(&Frame::TrayMenuUpdate(bad_toggle)).is_err());
 }
 
 #[test]
