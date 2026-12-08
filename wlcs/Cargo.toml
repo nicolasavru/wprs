@@ -1,0 +1,67 @@
+[package]
+name = "wprs-wlcs"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace]
+members = ["."]
+
+[lib]
+name = "wprs_wlcs"
+crate-type = ["cdylib"]
+
+[profile.release]
+# Keep unwind enabled so FFI entry points can catch Rust panics with
+# `std::panic::catch_unwind` instead of aborting the `wlcs` runner process.
+panic = "unwind"
+debug = "limited"
+
+[dependencies]
+nix = { version = "0.31.3", features = ["fs", "poll"] }
+smithay = { git = "https://github.com/Smithay/smithay.git", rev = "57e69728632a5bff49a1f278d5fc1559e847e57e", default-features = false, features = [
+    "desktop",
+    "wayland_frontend",
+] }
+smithay-client-toolkit = "0.21.1"
+tracing = "0.1.44"
+wprs-proto = { path = "../crates/wprs-proto", default-features = false }
+wprsc = { path = "../crates/wprsc", default-features = false }
+wprsd = { path = "../crates/wprsd", default-features = false }
+
+[lints.clippy]
+enum_glob_use = "deny"
+
+derive_partial_eq_without_eq = "warn"
+implicit_clone = "warn"
+inconsistent_struct_constructor = "warn"
+inefficient_to_string = "warn"
+iter_with_drain = "warn"
+manual_instant_elapsed = "warn"
+needless_collect = "warn"
+ptr_as_ptr = "warn"
+ptr_cast_constness = "warn"
+redundant_clone = "warn"
+redundant_closure_for_method_calls = "warn"
+ref_patterns = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+tests_outside_test_module = "warn"
+trait_duplication_in_bounds = "warn"
+type_repetition_in_bounds = "warn"
+unnested_or_patterns = "warn"
+unused_async = "warn"
+unused_peekable = "warn"
+unused_rounding = "warn"
+use_self = "warn"
+used_underscore_binding = "warn"
+verbose_file_reads = "warn"
+wildcard_imports = "warn"
+
+blocks_in_conditions = "allow"
+large_enum_variant = "allow"
+let_unit_value = "allow"
+option_map_unit_fn = "allow"
+println_empty_string = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"

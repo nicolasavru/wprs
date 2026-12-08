@@ -1598,6 +1598,10 @@ impl HeldBufferRelease {
         }
     }
 
+    pub(crate) fn wl_buffer(&self) -> Option<&WlBuffer> {
+        self.wl_buffer.as_ref()
+    }
+
     /// Disarms `wl_buffer.release()` while keeping any explicit `release_point`
     /// armed to signal on drop (used when a rejected commit attached the same
     /// `WlBuffer` that remains committed on the surface, or when the client

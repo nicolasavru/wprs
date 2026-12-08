@@ -47,6 +47,7 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::alpha_modifier::AlphaModifierState;
@@ -318,6 +319,10 @@ pub(crate) struct TrackedSurfaceState {
     /// Latest committed `xdg_toplevel_icon_v1` for reconnect resync without
     /// cloning pixel buffers on every per-frame `SurfaceState`.
     pub(crate) toplevel_icon: Option<ToplevelIcon>,
+    /// Latest committed `wl_shm` `WlBuffer` retained for reconnect sync and
+    /// deferred backpressure flushes, released when replaced, detached, or
+    /// destroyed.
+    pub(crate) committed_wl_buffer: Option<WlBuffer>,
     /// Per-surface DMA-BUF CPU backing, generation counter, and unread pending
     /// dmabuf commit state.
     pub(crate) dmabuf: SurfaceDmabufState,
@@ -328,6 +333,15 @@ pub(crate) struct TrackedSurfaceState {
 }
 
 impl TrackedSurfaceState {
+    pub(crate) fn set_committed_wl_buffer(&mut self, next: Option<WlBuffer>) {
+        if self.committed_wl_buffer.as_ref() == next.as_ref() {
+            return;
+        }
+        if let Some(prev) = mem::replace(&mut self.committed_wl_buffer, next) {
+            prev.release();
+        }
+    }
+
     pub(crate) fn pending_damage_area_px(&self) -> u64 {
         let dims = match self.state.buffer {
             Some(BufferAssignment::New(meta)) => Some((meta.width, meta.height)),
@@ -1693,6 +1707,7 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             .0
             .lock()
             .unwrap();
+        tracked.set_committed_wl_buffer(None);
         if tracked.dmabuf.clear() {
             state.notify_dmabuf_surface_cleared(tracked.state.id);
         }
@@ -4231,6 +4246,7 @@ impl WprsServerState {
                     pending_damage: PendingDamage::None,
                     pending_toplevel_icon: None,
                     toplevel_icon: None,
+                    committed_wl_buffer: None,
                     dmabuf: SurfaceDmabufState::default(),
                     preserved_fullscreen_output_id: None,
                 }))

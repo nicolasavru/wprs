@@ -26,7 +26,6 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::input::ButtonState;
 use smithay::backend::input::InputTime;
 use smithay::backend::input::KeyState as SmithayKeyState;
-use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::input::keyboard::FilterResult;
 use smithay::input::pointer::ButtonEvent;
 use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
@@ -54,15 +53,11 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::backend::ObjectId;
-use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Rectangle;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::Serial;
 use smithay::wayland::compositor;
-use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
-use smithay::wayland::compositor::SubsurfaceCachedState;
-use smithay::wayland::compositor::SurfaceAttributes;
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::TraversalAction;
 use smithay::wayland::dmabuf::DmabufFeedback;
@@ -170,6 +165,7 @@ use crate::proto_conv::IntoSmithay;
 use crate::proto_conv::WlSurfaceIdExt;
 use crate::server::smithay_handlers::EncodeBufferOutcome;
 use crate::server::smithay_handlers::ScanDamage;
+use crate::server::smithay_handlers::committed_subsurface_location;
 use crate::server::smithay_handlers::get_surface_z_order;
 use crate::server::smithay_handlers::sync_subsurface_role;
 use crate::server::touch::ServerTouchState;
@@ -178,28 +174,6 @@ use wprs_proto::time::BootTime;
 use wprs_proto::url_open;
 #[cfg(any(feature = "av1", feature = "vulkan"))]
 use crate::video::tracker::PendingVideoRefresh;
-
-fn committed_wl_buffer(surface_data: &SurfaceData) -> Option<WlBuffer> {
-    if let Some(SmithayBufferAssignment::NewBuffer(buffer)) = &surface_data
-        .cached_state
-        .get::<SurfaceAttributes>()
-        .current()
-        .buffer
-    {
-        return Some(buffer.clone());
-    }
-
-    surface_data
-        .data_map
-        .get::<RendererSurfaceStateUserData>()
-        .and_then(|state| {
-            state
-                .lock()
-                .unwrap()
-                .buffer()
-                .map(|buffer| WlBuffer::clone(buffer))
-        })
-}
 
 /// Orders toplevel indices so every parent toplevel appears before its children
 /// (including cross-client `xdg_foreign` parents), preserving input order among
@@ -985,7 +959,7 @@ impl WprsServerState {
             })
             .unwrap_or_default();
         if let Some(pointer) = self.seat.get_pointer()
-            && plan.left_pointer
+            && (plan.left_pointer || pointer.current_focus().as_ref() == Some(surface))
         {
             let serial = SERIAL_COUNTER.next_serial();
             let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
@@ -1945,6 +1919,7 @@ impl WprsServerState {
         let surface_order = get_surface_z_order(&surface);
         let parent = compositor::get_parent(&surface);
         let sync = parent.is_some() && compositor::is_sync_subsurface(&surface);
+        let subsurface_location = committed_subsurface_location(surface_id, parent.as_ref());
         let drained_dirty = if sync {
             DrainedDirtySync::empty()
         } else if let Some(session) = self.session.as_mut() {
@@ -1982,19 +1957,13 @@ impl WprsServerState {
                 );
                 if let Some(Role::SubSurface(subsurface_state)) = &mut tracked.state.role {
                     subsurface_state.sync = sync;
-                    subsurface_state.location = Point::from_smithay(
-                        surface_data
-                            .cached_state
-                            .get::<SubsurfaceCachedState>()
-                            .pending()
-                            .location,
-                    );
+                    subsurface_state.location = subsurface_location;
                 }
                 tracked.state.z_ordered_children = surface_order;
 
                 let mut local_dmabuf_commit_to_send = None;
                 if let Some(BufferAssignment::New(buffer_meta)) = tracked.state.buffer
-                    && committed_wl_buffer(surface_data).is_none()
+                    && tracked.committed_wl_buffer.is_none()
                 {
                     if tracked.dmabuf.readback_in_flight.is_some() {
                         #[cfg(feature = "dmabuf")]
@@ -2128,7 +2097,7 @@ impl WprsServerState {
                                 None => ScanDamage::Full,
                             };
                             #[cfg(feature = "dmabuf")]
-                            let encoded = if committed_wl_buffer(surface_data).is_none()
+                            let encoded = if tracked.committed_wl_buffer.is_none()
                                 && let Some(backing) = tracked.dmabuf.cpu_backing.as_ref()
                             {
                                 Some(self.encode_and_send_cpu_buffer(
@@ -2138,7 +2107,7 @@ impl WprsServerState {
                                     scan_damage,
                                 ))
                             } else {
-                                committed_wl_buffer(surface_data).map(|wl_buffer| {
+                                tracked.committed_wl_buffer.clone().map(|wl_buffer| {
                                     self.encode_and_send_buffer(
                                         &wl_buffer,
                                         &mut tracked.state,
@@ -2147,7 +2116,7 @@ impl WprsServerState {
                                 })
                             };
                             #[cfg(not(feature = "dmabuf"))]
-                            let encoded = committed_wl_buffer(surface_data).map(|wl_buffer| {
+                            let encoded = tracked.committed_wl_buffer.clone().map(|wl_buffer| {
                                 self.encode_and_send_buffer(
                                     &wl_buffer,
                                     &mut tracked.state,
@@ -2418,6 +2387,7 @@ impl WprsServerState {
         let parent = compositor::get_parent(&surface);
         let sync = parent.is_some() && compositor::is_sync_subsurface(&surface);
         let parent_id = parent.as_ref().map(WlSurfaceId::from_surface);
+        let subsurface_location = committed_subsurface_location(surface_id, parent.as_ref());
 
         enum RefreshSurfaceCheck {
             Ready(SurfaceState),
@@ -2446,13 +2416,7 @@ impl WprsServerState {
             );
             if let Some(Role::SubSurface(subsurface_state)) = &mut surface_state.role {
                 subsurface_state.sync = sync;
-                subsurface_state.location = Point::from_smithay(
-                    surface_data
-                        .cached_state
-                        .get::<SubsurfaceCachedState>()
-                        .pending()
-                        .location,
-                );
+                subsurface_state.location = subsurface_location;
             }
             if let Some(Role::XdgPopup(popup_state)) = &mut surface_state.role {
                 popup_state.grab_serial = None;
@@ -2596,6 +2560,7 @@ impl WprsServerState {
         let parent = compositor::get_parent(&surface);
         let sync = parent.is_some() && compositor::is_sync_subsurface(&surface);
         let parent_id = parent.as_ref().map(WlSurfaceId::from_surface);
+        let subsurface_location = committed_subsurface_location(surface_id, parent.as_ref());
 
         enum RefreshSurfaceCheck {
             Ready(SurfaceState),
@@ -2672,13 +2637,7 @@ impl WprsServerState {
             );
             if let Some(Role::SubSurface(subsurface_state)) = &mut surface_state.role {
                 subsurface_state.sync = sync;
-                subsurface_state.location = Point::from_smithay(
-                    surface_data
-                        .cached_state
-                        .get::<SubsurfaceCachedState>()
-                        .pending()
-                        .location,
-                );
+                subsurface_state.location = subsurface_location;
             }
             if let Some(Role::XdgPopup(popup_state)) = &mut surface_state.role {
                 popup_state.grab_serial = None;
@@ -3009,10 +2968,11 @@ impl WprsServerState {
             |_, _, _| true,
         );
         for surface in &surfaces {
-            let parent_id = compositor::get_parent(surface)
-                .as_ref()
-                .map(WlSurfaceId::from_surface);
+            let parent = compositor::get_parent(surface);
+            let parent_id = parent.as_ref().map(WlSurfaceId::from_surface);
             let sync = parent_id.is_some() && compositor::is_sync_subsurface(surface);
+            let subsurface_location =
+                committed_subsurface_location(WlSurfaceId::from_surface(surface), parent.as_ref());
             let z_ordered_children = get_surface_z_order(surface);
             compositor::with_states(surface, |surface_data| {
                 let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
@@ -3031,13 +2991,7 @@ impl WprsServerState {
                 );
                 if let Some(Role::SubSurface(subsurface_state)) = &mut surface_state.role {
                     subsurface_state.sync = sync;
-                    subsurface_state.location = Point::from_smithay(
-                        surface_data
-                            .cached_state
-                            .get::<SubsurfaceCachedState>()
-                            .pending()
-                            .location,
-                    );
+                    subsurface_state.location = subsurface_location;
                 }
                 if let Some(Role::XdgPopup(popup_state)) = &mut surface_state.role {
                     // Never replay an explicit grab serial from a prior connection on sync.
@@ -3058,7 +3012,7 @@ impl WprsServerState {
                         let has_vram_shadow = tracked.dmabuf.vram_shadow_authoritative;
                         #[cfg(not(feature = "vulkan"))]
                         let has_vram_shadow = false;
-                        if committed_wl_buffer(surface_data).is_none()
+                        if tracked.committed_wl_buffer.is_none()
                             && (tracked.dmabuf.pending_dmabuf.is_some()
                                 || tracked.dmabuf.readback_in_flight.is_some()
                                 || tracked.dmabuf.cpu_backing.is_some()
@@ -3311,7 +3265,7 @@ impl WprsServerState {
                                 self.session_mut().record_initial_sync_deferred(surface_id);
                                 return;
                             }
-                            match committed_wl_buffer(surface_data) {
+                            match tracked.committed_wl_buffer.clone() {
                                 Some(wl_buffer) => {
                                     match self.encode_and_send_buffer(
                                         &wl_buffer,

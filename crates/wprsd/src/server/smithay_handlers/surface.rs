@@ -14,23 +14,28 @@
 
 //! Compositor surface commit and subsurface handlers.
 
+use std::collections::HashMap;
 use std::mem;
 use std::time::Instant;
 
 use smithay::backend::allocator::Buffer;
 use smithay::backend::allocator::dmabuf::Dmabuf;
-use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_buffer;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_callback::WlCallback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Buffer as BufferCoord;
+use smithay::utils::Size;
 use smithay::utils::Transform as SmithayTransform;
 use smithay::wayland::alpha_modifier::AlphaModifierSurfaceCachedState;
 use smithay::wayland::background_effect::BackgroundEffectSurfaceCachedState;
 use smithay::wayland::background_effect::ExtBackgroundEffectHandler;
 use smithay::wayland::compositor;
 use smithay::wayland::compositor::BufferAssignment as SmithayBufferAssignment;
+use smithay::wayland::compositor::Cacheable;
 use smithay::wayland::compositor::CompositorClientState;
 use smithay::wayland::compositor::CompositorHandler;
 use smithay::wayland::compositor::CompositorState;
@@ -45,6 +50,7 @@ use smithay::wayland::fractional_scale;
 use smithay::wayland::fractional_scale::FractionalScaleHandler;
 use smithay::wayland::presentation::PresentationFeedbackCachedState;
 use smithay::wayland::single_pixel_buffer;
+use smithay::wayland::viewporter;
 use smithay::wayland::viewporter::ViewportCachedState;
 use speshka::buffer_pointer::BufferPointer;
 use speshka::filtering;
@@ -244,6 +250,7 @@ impl CompositorHandler for WprsServerState {
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
+        compositor::add_pre_commit_hook::<Self, _>(surface, latch_subsurface_child_positions);
         compositor::add_destruction_hook(surface, discard_cached_presentation_feedbacks);
         if self.dmabuf_mode != DmabufMode::Off {
             compositor::add_pre_commit_hook::<Self, _>(
@@ -287,8 +294,90 @@ impl FractionalScaleHandler for WprsServerState {
     }
 }
 
+// TODO(smithay): Drop `CommittedChildPositions` once Smithay double-buffers
+// `wl_subsurface.set_position` on the parent surface's explicit commit rather
+// than on the child surface's `SubsurfaceCachedState`.
+#[derive(Debug, Default, Clone)]
+struct CommittedChildPositions {
+    positions: HashMap<WlSurfaceId, Point<i32>>,
+}
+
+impl Cacheable for CommittedChildPositions {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        self.clone()
+    }
+
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        *into = self;
+    }
+}
+
+fn latch_subsurface_child_positions(
+    _state: &mut WprsServerState,
+    _dh: &DisplayHandle,
+    surface: &WlSurface,
+) {
+    let children = compositor::get_children(surface);
+    let mut positions = HashMap::with_capacity(children.len());
+    for child in children {
+        compositor::with_states(&child, |child_data| {
+            let location = child_data
+                .cached_state
+                .get::<SubsurfaceCachedState>()
+                .pending()
+                .location;
+            positions.insert(
+                WlSurfaceId::from_surface_data(child_data),
+                Point::from_smithay(location),
+            );
+        });
+    }
+    compositor::with_states(surface, |surface_data| {
+        surface_data
+            .cached_state
+            .get::<CommittedChildPositions>()
+            .pending()
+            .positions = positions;
+    });
+}
+
+pub(crate) fn committed_subsurface_location(
+    surface_id: WlSurfaceId,
+    parent: Option<&WlSurface>,
+) -> Point<i32> {
+    let Some(parent) = parent else {
+        return (0, 0).into();
+    };
+    compositor::with_states(parent, |parent_data| {
+        if parent_data.cached_state.has::<CommittedChildPositions>() {
+            parent_data
+                .cached_state
+                .get::<CommittedChildPositions>()
+                .current()
+                .positions
+                .get(&surface_id)
+                .copied()
+                .unwrap_or_else(|| (0, 0).into())
+        } else {
+            (0, 0).into()
+        }
+    })
+}
+
 #[instrument(ret, level = "debug")]
 pub(crate) fn get_surface_z_order(surface: &WlSurface) -> Vec<SubsurfacePosition> {
+    let committed_positions = compositor::with_states(surface, |surface_data| {
+        if surface_data.cached_state.has::<CommittedChildPositions>() {
+            surface_data
+                .cached_state
+                .get::<CommittedChildPositions>()
+                .current()
+                .positions
+                .clone()
+        } else {
+            HashMap::new()
+        }
+    });
     let mut surface_order = Vec::new();
     // `with_surface_tree_upward` iterates `PrivateSurfaceData::children`
     // bottom-to-top (deepest to topmost), including `surface` itself in its
@@ -306,21 +395,16 @@ pub(crate) fn get_surface_z_order(surface: &WlSurface) -> Vec<SubsurfacePosition
             }
         },
         |_s, surface_data, &is_root| {
+            let id = WlSurfaceId::from_surface_data(surface_data);
             let position = if is_root {
                 (0, 0).into()
             } else {
-                Point::from_smithay(
-                    surface_data
-                        .cached_state
-                        .get::<SubsurfaceCachedState>()
-                        .pending()
-                        .location,
-                )
+                committed_positions
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| (0, 0).into())
             };
-            surface_order.push(SubsurfacePosition {
-                id: WlSurfaceId::from_surface_data(surface_data),
-                position,
-            });
+            surface_order.push(SubsurfacePosition { id, position });
         },
         |_, _, _| true,
     );
@@ -420,6 +504,7 @@ fn commit_dmabuf_buffer(
         ))
     };
     surface_attributes.damage.clear();
+    tracked.set_committed_wl_buffer(None);
     tracked.state.buffer = Some(BufferAssignment::New(metadata));
 
     if !connected {
@@ -684,6 +769,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
     let sync = parent.is_some() && compositor::is_sync_subsurface(surface);
     let parent_id = parent.as_ref().map(WlSurfaceId::from_surface);
     let surface_id = WlSurfaceId::from_surface(surface);
+    let subsurface_location = committed_subsurface_location(surface_id, parent.as_ref());
 
     // Smithay's `Transaction::apply` commits synchronized descendants before
     // their desynchronized parent: each sync descendant sends its buffer/Commit
@@ -712,6 +798,7 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
                     state,
                     sync,
                     parent_id,
+                    subsurface_location,
                     surface_order,
                     children_dirty,
                 )
@@ -744,7 +831,6 @@ pub fn commit(surface: &WlSurface, state: &mut WprsServerState) -> Result<()> {
         state.on_xdg_foreign_child_unmapped(surface_id);
         state.on_xdg_toplevel_drag_surface_unmapped(surface_id);
     }
-    on_commit_buffer_handler::<WprsServerState>(surface);
     if was_deferred_before
         && !state
             .active_session()
@@ -2462,6 +2548,7 @@ impl WprsServerState {
         let parent = compositor::get_parent(&surface);
         let sync = parent.is_some() && compositor::is_sync_subsurface(&surface);
         let parent_id = parent.as_ref().map(WlSurfaceId::from_surface);
+        let subsurface_location = committed_subsurface_location(surface_id, parent.as_ref());
         let drained_dirty = if sync {
             DrainedDirtySync::empty()
         } else if let Some(session) = self.session.as_mut() {
@@ -2672,13 +2759,7 @@ impl WprsServerState {
                                 &mut tracked.state.role
                             {
                                 subsurface_state.sync = sync;
-                                subsurface_state.location = Point::from_smithay(
-                                    surface_data
-                                        .cached_state
-                                        .get::<SubsurfaceCachedState>()
-                                        .pending()
-                                        .location,
-                                );
+                                subsurface_state.location = subsurface_location;
                             }
                             tracked.state.z_ordered_children = surface_order;
 
@@ -3032,13 +3113,7 @@ impl WprsServerState {
                                         &mut tracked.state.role
                                     {
                                         subsurface_state.sync = sync;
-                                        subsurface_state.location = Point::from_smithay(
-                                            surface_data
-                                                .cached_state
-                                                .get::<SubsurfaceCachedState>()
-                                                .pending()
-                                                .location,
-                                        );
+                                        subsurface_state.location = subsurface_location;
                                     }
                                     tracked.state.z_ordered_children = surface_order;
 
@@ -3340,13 +3415,7 @@ impl WprsServerState {
             );
             if let Some(Role::SubSurface(subsurface_state)) = &mut tracked.state.role {
                 subsurface_state.sync = sync;
-                subsurface_state.location = Point::from_smithay(
-                    surface_data
-                        .cached_state
-                        .get::<SubsurfaceCachedState>()
-                        .pending()
-                        .location,
-                );
+                subsurface_state.location = subsurface_location;
             }
             tracked.state.z_ordered_children = surface_order;
 
@@ -3507,10 +3576,29 @@ enum SinglePixelCommitOutcome {
     Deferred,
 }
 
+fn release_rejected_buffer(
+    incoming_buffer: Option<SmithayBufferAssignment>,
+    committed_wl_buffer: Option<&WlBuffer>,
+    release_point: Option<WprsSyncobjPoint>,
+) {
+    if let Some(SmithayBufferAssignment::NewBuffer(buffer)) = incoming_buffer {
+        let mut release = HeldBufferRelease::new(buffer, release_point);
+        if release.wl_buffer() == committed_wl_buffer {
+            release.disarm_wl_buffer();
+        }
+        release.release_now();
+    } else if let Some(rp) = release_point
+        && let Err(err) = rp.signal()
+    {
+        warn!(?err, "Failed to signal rejected DRM syncobj release point.");
+    }
+}
+
 #[instrument(skip_all, level = "debug")]
 fn commit_single_pixel_buffer(
     surface: &WlSurface,
     surface_id: WlSurfaceId,
+    buffer: WlBuffer,
     spb: SinglePixelBuffer,
     tracked: &mut TrackedSurfaceState,
     surface_attributes: &mut SurfaceAttributes,
@@ -3522,16 +3610,10 @@ fn commit_single_pixel_buffer(
     frame_ready_at: Instant,
 ) -> SinglePixelCommitOutcome {
     // Release the remote app's single-pixel `wl_buffer` immediately after
-    // copying its 4x `u32` RGBA channels, and mark `surface_attributes.buffer`
-    // as `Removed` so `on_commit_buffer_handler` drops/releases any prior
-    // `wl_shm` buffer held in `RendererSurfaceState` without retaining or
-    // double-releasing this single-pixel `wl_buffer`.
-    if let Some(SmithayBufferAssignment::NewBuffer(buffer)) = surface_attributes
-        .buffer
-        .replace(SmithayBufferAssignment::Removed)
-    {
-        buffer.release();
-    }
+    // copying its 4x `u32` RGBA channels, and drop/release any prior `wl_shm`
+    // buffer retained for resync or deferred flushes.
+    tracked.set_committed_wl_buffer(None);
+    buffer.release();
     if tracked.dmabuf.clear() {
         state.notify_dmabuf_surface_cleared(surface_id);
     }
@@ -3597,6 +3679,7 @@ pub fn commit_impl(
     state: &mut WprsServerState,
     sync: bool,
     parent_id: Option<WlSurfaceId>,
+    subsurface_location: Point<i32>,
     surface_order: Vec<SubsurfacePosition>,
     children_dirty: bool,
 ) -> Result<CommitOutcome> {
@@ -3624,8 +3707,13 @@ pub fn commit_impl(
 
     tracked.state.z_ordered_children = surface_order;
 
-    let mut guard = surface_data.cached_state.get::<ViewportCachedState>();
-    let viewport_state = guard.current();
+    let has_viewport = surface_data.cached_state.has::<ViewportCachedState>();
+    let viewport_state = has_viewport.then(|| {
+        *surface_data
+            .cached_state
+            .get::<ViewportCachedState>()
+            .current()
+    });
 
     let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
     let surface_attributes = guard.current();
@@ -3661,7 +3749,11 @@ pub fn commit_impl(
 
     set_regions(surface_attributes, &mut tracked.state);
     set_transformation(surface_attributes, &mut tracked.state);
-    set_viewport_state(viewport_state, &mut tracked.state);
+    if let Some(viewport_state) = &viewport_state {
+        set_viewport_state(viewport_state, &mut tracked.state);
+    } else {
+        tracked.state.viewport_state = None;
+    }
     set_content_type(surface_data, &mut tracked.state);
     set_alpha_multiplier(surface_data, &mut tracked.state);
     set_blur_region(surface_data, &mut tracked.state);
@@ -3671,13 +3763,7 @@ pub fn commit_impl(
         Some(Role::Cursor(_)) => {},
         Some(Role::SubSurface(subsurface_state)) => {
             subsurface_state.sync = sync;
-            subsurface_state.location = Point::from_smithay(
-                surface_data
-                    .cached_state
-                    .get::<SubsurfaceCachedState>()
-                    .pending()
-                    .location,
-            );
+            subsurface_state.location = subsurface_location;
         },
         Some(Role::XdgToplevel(toplevel_state)) => {
             set_xdg_toplevel_attributes(surface_data, toplevel_state).location(loc!())?;
@@ -3697,16 +3783,17 @@ pub fn commit_impl(
     }
 
     // TODO: make a function and dedupe with compositor.rs.
+    let incoming_buffer = surface_attributes.buffer.take();
     let (incoming_acquire_point, incoming_release_point) =
         dmabuf::take_committed_syncobj_points(surface_data);
-    debug!("buffer assignment: {:?}", &surface_attributes.buffer);
+    debug!("buffer assignment: {:?}", &incoming_buffer);
     let mut has_new_buffer = false;
     let mut buffer_removed = false;
     let mut raw_buffer_sent = false;
     let mut encoded_damage: Option<Option<Vec<Rectangle<i32>>>> = None;
     let mut local_shm_buffer_to_send: Option<LocalShmBufferRef> = None;
     let mut local_dmabuf_commit_to_send: Option<LocalDmabufCommit> = None;
-    let single_pixel = match &surface_attributes.buffer {
+    let single_pixel = match &incoming_buffer {
         Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
             single_pixel_buffer::get_single_pixel_buffer(buffer)
                 .ok()
@@ -3714,13 +3801,87 @@ pub fn commit_impl(
         },
         _ => None,
     };
-    let incoming_dmabuf = match &surface_attributes.buffer {
+    let incoming_dmabuf = match &incoming_buffer {
         Some(SmithayBufferAssignment::NewBuffer(buffer)) if single_pixel.is_none() => {
             get_dmabuf(buffer).cloned().ok()
         },
         _ => None,
     };
-    if let Some(spb) = single_pixel {
+
+    // Reject commits whose `wp_viewport` violates `bad_size` (`src_width` or
+    // `src_height` non-integer with no destination size, already reported by
+    // Smithay's `viewport_pre_commit_hook`) or `out_of_buffer` so `wprsd`
+    // never forwards invalid viewport state that would kill `wprsc`'s host
+    // Wayland connection.
+    // TODO(smithay): Drop the `ensure_viewport_valid` call once Smithay's
+    // `on_commit_buffer_handler` stops inserting `ViewporterSurfaceState(None)`
+    // before `get_viewport` (which skips registering `viewport_pre_commit_hook`
+    // / `BadSize`) and recomputes logical buffer size on bufferless
+    // `set_buffer_scale`/`set_buffer_transform` commits.
+    if has_viewport {
+        let bad_size = viewport_state.as_ref().is_some_and(|vp| {
+            vp.dst.is_none()
+                && vp
+                    .src
+                    .is_some_and(|src| src.size.w.fract() != 0.0 || src.size.h.fract() != 0.0)
+        });
+        if bad_size {
+            release_rejected_buffer(
+                incoming_buffer,
+                tracked.committed_wl_buffer.as_ref(),
+                incoming_release_point,
+            );
+            return Ok(CommitOutcome {
+                sent: false,
+                unmapped_xdg_surface: false,
+            });
+        }
+        let buffer_dims = match &incoming_buffer {
+            Some(SmithayBufferAssignment::NewBuffer(_)) if single_pixel.is_some() => Some((1, 1)),
+            Some(SmithayBufferAssignment::NewBuffer(_)) if incoming_dmabuf.is_some() => {
+                let sz = incoming_dmabuf
+                    .as_ref()
+                    .expect("checked incoming_dmabuf.is_some()")
+                    .size();
+                Some((sz.w, sz.h))
+            },
+            Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
+                compositor_utils::with_buffer_contents(buffer, |_, spec| (spec.width, spec.height))
+                    .ok()
+            },
+            Some(SmithayBufferAssignment::Removed) => None,
+            None => match tracked.state.buffer {
+                Some(BufferAssignment::New(meta)) => Some((meta.width, meta.height)),
+                Some(BufferAssignment::LocalShm(buf_ref)) => {
+                    Some((buf_ref.metadata.width, buf_ref.metadata.height))
+                },
+                Some(BufferAssignment::LocalDmabuf(commit)) => Some((commit.width, commit.height)),
+                Some(BufferAssignment::SinglePixel(_)) => Some((1, 1)),
+                Some(BufferAssignment::Removed) | None => None,
+            },
+        };
+        if let Some((w, h)) = buffer_dims {
+            let logical_size = Size::<i32, BufferCoord>::from((w, h)).to_logical(
+                surface_attributes.buffer_scale,
+                surface_attributes.buffer_transform.into(),
+            );
+            if !viewporter::ensure_viewport_valid(surface_data, logical_size) {
+                release_rejected_buffer(
+                    incoming_buffer,
+                    tracked.committed_wl_buffer.as_ref(),
+                    incoming_release_point,
+                );
+                return Ok(CommitOutcome {
+                    sent: false,
+                    unmapped_xdg_surface: false,
+                });
+            }
+        }
+    }
+
+    if let (Some(SmithayBufferAssignment::NewBuffer(buffer)), Some(spb)) =
+        (&incoming_buffer, single_pixel)
+    {
         if let Some(rp) = incoming_release_point
             && let Err(err) = rp.signal()
         {
@@ -3729,6 +3890,7 @@ pub fn commit_impl(
         match commit_single_pixel_buffer(
             surface,
             surface_id,
+            buffer.clone(),
             spb,
             tracked,
             surface_attributes,
@@ -3750,53 +3912,47 @@ pub fn commit_impl(
             },
         }
     } else {
-        if let Some(dmabuf) = incoming_dmabuf {
-            let Some(SmithayBufferAssignment::NewBuffer(buffer)) = surface_attributes
-                .buffer
-                .replace(SmithayBufferAssignment::Removed)
-            else {
-                unreachable!("incoming_dmabuf requires SmithayBufferAssignment::NewBuffer");
-            };
-            let non_buffer_dirty = !was_committed
-                || was_dirty
-                || prev_without_buffer
-                    .as_ref()
-                    .is_none_or(|prev| tracked.state.clone_without_buffer() != *prev);
-            let release = HeldBufferRelease::new(buffer, incoming_release_point);
-            match commit_dmabuf_buffer(
-                surface,
-                surface_id,
-                dmabuf,
-                release,
-                incoming_acquire_point,
-                tracked,
-                surface_attributes,
-                state,
-                connected,
-                is_paused,
-                non_buffer_dirty,
-                frame_callbacks,
-                presentation_feedback,
-                frame_ready_at,
-            )? {
-                DmabufCommitOutcome::SendLocalDmabuf { commit, damage } => {
-                    has_new_buffer = true;
-                    raw_buffer_sent = true;
-                    encoded_damage = Some(damage);
-                    local_dmabuf_commit_to_send = Some(commit);
-                },
-                DmabufCommitOutcome::Handled(outcome) => return Ok(outcome),
-            }
-        } else {
-            if let Some(rp) = incoming_release_point
-                && let Err(err) = rp.signal()
-            {
-                warn!(?err, "Failed to signal unexpected syncobj release point.");
-            }
-            match &surface_attributes.buffer {
-                Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
+        match incoming_buffer {
+            Some(SmithayBufferAssignment::NewBuffer(buffer)) => {
+                if let Some(dmabuf) = incoming_dmabuf {
+                    let non_buffer_dirty = !was_committed
+                        || was_dirty
+                        || prev_without_buffer
+                            .as_ref()
+                            .is_none_or(|prev| tracked.state.clone_without_buffer() != *prev);
+                    let release = HeldBufferRelease::new(buffer, incoming_release_point);
+                    match commit_dmabuf_buffer(
+                        surface,
+                        surface_id,
+                        dmabuf,
+                        release,
+                        incoming_acquire_point,
+                        tracked,
+                        surface_attributes,
+                        state,
+                        connected,
+                        is_paused,
+                        non_buffer_dirty,
+                        frame_callbacks,
+                        presentation_feedback,
+                        frame_ready_at,
+                    )? {
+                        DmabufCommitOutcome::SendLocalDmabuf { commit, damage } => {
+                            has_new_buffer = true;
+                            raw_buffer_sent = true;
+                            encoded_damage = Some(damage);
+                            local_dmabuf_commit_to_send = Some(commit);
+                        },
+                        DmabufCommitOutcome::Handled(outcome) => return Ok(outcome),
+                    }
+                } else {
+                    if let Some(rp) = incoming_release_point
+                        && let Err(err) = rp.signal()
+                    {
+                        warn!(?err, "Failed to signal unexpected syncobj release point.");
+                    }
                     if !connected {
-                        let res = compositor_utils::with_buffer_contents(buffer, |_data, spec| {
+                        let res = compositor_utils::with_buffer_contents(&buffer, |_data, spec| {
                             tracked.state.set_smithay_external_buffer(&spec)
                         });
                         drop(presentation_feedback);
@@ -3806,11 +3962,28 @@ pub fn commit_impl(
                             frame_callbacks,
                             frame_ready_at,
                         );
-                        res.location(loc!())?.location(loc!())?;
-                        if tracked.dmabuf.clear() {
-                            state.notify_dmabuf_surface_cleared(surface_id);
+                        match res {
+                            Ok(Ok(_)) => {
+                                surface_attributes.damage.clear();
+                                tracked.set_committed_wl_buffer(Some(buffer));
+                                if tracked.dmabuf.clear() {
+                                    state.notify_dmabuf_surface_cleared(surface_id);
+                                }
+                                has_new_buffer = true;
+                            },
+                            Ok(Err(err)) => {
+                                if tracked.committed_wl_buffer.as_ref() != Some(&buffer) {
+                                    buffer.release();
+                                }
+                                return Err(err).location(loc!());
+                            },
+                            Err(err) => {
+                                if tracked.committed_wl_buffer.as_ref() != Some(&buffer) {
+                                    buffer.release();
+                                }
+                                return Err(err).location(loc!());
+                            },
                         }
-                        has_new_buffer = true;
                     } else if is_paused
                         || !state.can_start_encode()
                         || state
@@ -3822,7 +3995,7 @@ pub fn commit_impl(
                             Some(BufferAssignment::New(metadata)) => Some(*metadata),
                             _ => None,
                         };
-                        let res = compositor_utils::with_buffer_contents(buffer, |_data, spec| {
+                        let res = compositor_utils::with_buffer_contents(&buffer, |_data, spec| {
                             tracked.state.set_smithay_external_buffer(&spec)
                         })
                         .location(loc!())
@@ -3830,6 +4003,9 @@ pub fn commit_impl(
                         let metadata = match res {
                             Ok(metadata) => metadata,
                             Err(err) => {
+                                if tracked.committed_wl_buffer.as_ref() != Some(&buffer) {
+                                    buffer.release();
+                                }
                                 drop(presentation_feedback);
                                 state.schedule_or_fire_frame_callbacks(
                                     surface.clone(),
@@ -3857,6 +4033,7 @@ pub fn commit_impl(
                             tracked.pending_damage.merge(rects);
                         }
                         surface_attributes.damage.clear();
+                        tracked.set_committed_wl_buffer(Some(buffer));
                         if tracked.dmabuf.clear() {
                             state.notify_dmabuf_surface_cleared(surface_id);
                         }
@@ -3883,7 +4060,7 @@ pub fn commit_impl(
                         });
                     } else {
                         match state.encode_and_send_buffer(
-                            buffer,
+                            &buffer,
                             &mut tracked.state,
                             ScanDamage::Raw(&surface_attributes.damage),
                         ) {
@@ -3892,6 +4069,7 @@ pub fn commit_impl(
                                 damage,
                             } => {
                                 surface_attributes.damage.clear();
+                                tracked.set_committed_wl_buffer(Some(buffer));
                                 if tracked.dmabuf.clear() {
                                     state.notify_dmabuf_surface_cleared(surface_id);
                                 }
@@ -3908,6 +4086,7 @@ pub fn commit_impl(
                             },
                             EncodeBufferOutcome::SentLocalShm { local_ref, damage } => {
                                 surface_attributes.damage.clear();
+                                tracked.set_committed_wl_buffer(Some(buffer));
                                 if tracked.dmabuf.clear() {
                                     state.notify_dmabuf_surface_cleared(surface_id);
                                 }
@@ -3926,6 +4105,7 @@ pub fn commit_impl(
                             },
                             EncodeBufferOutcome::Unchanged => {
                                 surface_attributes.damage.clear();
+                                tracked.set_committed_wl_buffer(Some(buffer));
                                 if tracked.dmabuf.clear() {
                                     state.notify_dmabuf_surface_cleared(surface_id);
                                 }
@@ -3940,6 +4120,9 @@ pub fn commit_impl(
                                 );
                             },
                             EncodeBufferOutcome::Failed(err) => {
+                                if tracked.committed_wl_buffer.as_ref() != Some(&buffer) {
+                                    buffer.release();
+                                }
                                 drop(presentation_feedback);
                                 state.schedule_or_fire_frame_callbacks(
                                     surface.clone(),
@@ -3951,123 +4134,134 @@ pub fn commit_impl(
                             },
                         }
                     }
-                },
-                Some(SmithayBufferAssignment::Removed) => {
-                    drop(presentation_feedback);
-                    surface_attributes.damage.clear();
-                    if tracked.dmabuf.clear() {
-                        state.notify_dmabuf_surface_cleared(surface_id);
+                }
+            },
+            Some(SmithayBufferAssignment::Removed) => {
+                if let Some(rp) = incoming_release_point
+                    && let Err(err) = rp.signal()
+                {
+                    warn!(?err, "Failed to signal unexpected syncobj release point.");
+                }
+                drop(presentation_feedback);
+                surface_attributes.damage.clear();
+                tracked.set_committed_wl_buffer(None);
+                if tracked.dmabuf.clear() {
+                    state.notify_dmabuf_surface_cleared(surface_id);
+                }
+                tracked.pending_damage = PendingDamage::None;
+                tracked.pending_buffer_delta = None;
+                tracked.state.buffer = None;
+                let released = state.session.as_mut().and_then(|session| {
+                    session.clear_synced_buffer(surface_id);
+                    if let Some(pool) = session.local_shm.as_mut() {
+                        pool.invalidate_surface(surface_id);
                     }
-                    tracked.pending_damage = PendingDamage::None;
-                    tracked.pending_buffer_delta = None;
-                    tracked.state.buffer = None;
-                    let released = state.session.as_mut().and_then(|session| {
-                        session.clear_synced_buffer(surface_id);
-                        if let Some(pool) = session.local_shm.as_mut() {
-                            pool.invalidate_surface(surface_id);
-                        }
-                        if let Some(local_dmabuf) = session.local_dmabuf.as_mut() {
-                            local_dmabuf.invalidate_surface(surface_id);
-                        }
-                        session.frame_backpressure.remove_deferred(surface_id);
-                        session.take_held_frame_callbacks(surface_id)
-                    });
-                    state.discard_in_flight_shadow_for(surface_id);
-                    state.discard_surface_presentation_feedbacks(surface_id);
-                    if is_paused {
-                        if let Some(held) = released {
-                            state.fire_frame_callbacks(&held.surface, held.callbacks);
-                        }
-                        state.fire_frame_callbacks(surface, frame_callbacks);
-                    } else {
-                        if let Some(held) = released {
-                            state.schedule_or_fire_frame_callbacks(
-                                held.surface,
-                                surface_id,
-                                held.callbacks,
-                                held.ready_at,
-                            );
-                        }
+                    if let Some(local_dmabuf) = session.local_dmabuf.as_mut() {
+                        local_dmabuf.invalidate_surface(surface_id);
+                    }
+                    session.frame_backpressure.remove_deferred(surface_id);
+                    session.take_held_frame_callbacks(surface_id)
+                });
+                state.discard_in_flight_shadow_for(surface_id);
+                state.discard_surface_presentation_feedbacks(surface_id);
+                if is_paused {
+                    if let Some(held) = released {
+                        state.fire_frame_callbacks(&held.surface, held.callbacks);
+                    }
+                    state.fire_frame_callbacks(surface, frame_callbacks);
+                } else {
+                    if let Some(held) = released {
                         state.schedule_or_fire_frame_callbacks(
-                            surface.clone(),
+                            held.surface,
                             surface_id,
-                            frame_callbacks,
-                            frame_ready_at,
+                            held.callbacks,
+                            held.ready_at,
                         );
                     }
-                    buffer_removed = true;
-                },
-                None => {
-                    let defer_bufferless = connected
-                        && (state
-                            .session_ref()
-                            .frame_backpressure
-                            .is_deferred(surface_id)
-                            || tracked.dmabuf.readback_in_flight.is_some()
-                            || (is_paused && tracked.state.buffer.is_some()));
-                    if defer_bufferless {
-                        if !surface_attributes.damage.is_empty() {
-                            if let Some(BufferAssignment::New(metadata)) = &tracked.state.buffer {
-                                let rects = compositor_utils::damage_to_buffer_rects(
-                                    &surface_attributes.damage,
-                                    tracked.state.buffer_scale,
-                                    tracked
-                                        .state
-                                        .buffer_transform
-                                        .unwrap_or(Transform::Normal)
-                                        .into_smithay(),
-                                    tracked.state.viewport_state.as_ref(),
-                                    Some((metadata.width, metadata.height)),
-                                );
-                                tracked.pending_damage.merge(rects);
-                            } else {
-                                tracked.pending_damage.mark_full();
-                            }
-                            surface_attributes.damage.clear();
-                        }
-                        tracked.has_committed = true;
-                        tracked.dirty = true;
-                        state
-                            .session_mut()
-                            .update_deferred_presentation_feedback_bufferless(
-                                surface_id,
-                                presentation_feedback,
-                                frame_ready_at,
-                            );
-                        state.hold_frame_callbacks(
-                            surface,
-                            surface_id,
-                            frame_callbacks,
-                            frame_ready_at,
-                        );
-                        return Ok(CommitOutcome {
-                            sent: false,
-                            unmapped_xdg_surface: false,
-                        });
-                    }
-                    let surface_mapped = connected
-                        && (tracked.state.buffer.is_some()
-                            || tracked
-                                .state
-                                .z_ordered_children
-                                .iter()
-                                .any(|child| child.id != surface_id));
-                    let presentation_to_deliver = if surface_mapped {
-                        presentation_feedback
-                    } else {
-                        drop(presentation_feedback);
-                        None
-                    };
-                    state.schedule_or_fire_callbacks_and_presentation(
+                    state.schedule_or_fire_frame_callbacks(
                         surface.clone(),
                         surface_id,
-                        &tracked.state.output_ids,
                         frame_callbacks,
-                        presentation_to_deliver,
                         frame_ready_at,
                     );
-                },
-            }
+                }
+                buffer_removed = true;
+            },
+            None => {
+                if let Some(rp) = incoming_release_point
+                    && let Err(err) = rp.signal()
+                {
+                    warn!(?err, "Failed to signal unexpected syncobj release point.");
+                }
+                let defer_bufferless = connected
+                    && (state
+                        .session_ref()
+                        .frame_backpressure
+                        .is_deferred(surface_id)
+                        || tracked.dmabuf.readback_in_flight.is_some()
+                        || (is_paused && tracked.state.buffer.is_some()));
+                if defer_bufferless {
+                    if !surface_attributes.damage.is_empty() {
+                        if let Some(BufferAssignment::New(metadata)) = &tracked.state.buffer {
+                            let rects = compositor_utils::damage_to_buffer_rects(
+                                &surface_attributes.damage,
+                                tracked.state.buffer_scale,
+                                tracked
+                                    .state
+                                    .buffer_transform
+                                    .unwrap_or(Transform::Normal)
+                                    .into_smithay(),
+                                tracked.state.viewport_state.as_ref(),
+                                Some((metadata.width, metadata.height)),
+                            );
+                            tracked.pending_damage.merge(rects);
+                        } else {
+                            tracked.pending_damage.mark_full();
+                        }
+                        surface_attributes.damage.clear();
+                    }
+                    tracked.has_committed = true;
+                    tracked.dirty = true;
+                    state
+                        .session_mut()
+                        .update_deferred_presentation_feedback_bufferless(
+                            surface_id,
+                            presentation_feedback,
+                            frame_ready_at,
+                        );
+                    state.hold_frame_callbacks(
+                        surface,
+                        surface_id,
+                        frame_callbacks,
+                        frame_ready_at,
+                    );
+                    return Ok(CommitOutcome {
+                        sent: false,
+                        unmapped_xdg_surface: false,
+                    });
+                }
+                let surface_mapped = connected
+                    && (tracked.state.buffer.is_some()
+                        || tracked
+                            .state
+                            .z_ordered_children
+                            .iter()
+                            .any(|child| child.id != surface_id));
+                let presentation_to_deliver = if surface_mapped {
+                    presentation_feedback
+                } else {
+                    drop(presentation_feedback);
+                    None
+                };
+                state.schedule_or_fire_callbacks_and_presentation(
+                    surface.clone(),
+                    surface_id,
+                    &tracked.state.output_ids,
+                    frame_callbacks,
+                    presentation_to_deliver,
+                    frame_ready_at,
+                );
+            },
         }
     }
 

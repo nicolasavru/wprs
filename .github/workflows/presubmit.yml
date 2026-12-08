@@ -124,6 +124,21 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm binutils
       - run: cargo test --workspace --locked --release --test asm_invariants
 
+  wlcs:
+    name: WLCS Wayland conformance suite
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          workspaces: wlcs
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm wlcs
+      - run: cargo build --manifest-path wlcs/Cargo.toml --locked --release
+      - run: ./wlcs/run_wlcs.sh
+
   asan-ubsan:
     name: ASan + UBSan (--lib & e2e)
     runs-on: ubuntu-26.04
@@ -348,6 +363,7 @@ jobs:
           components: rustfmt
       - run: cargo +nightly fmt --all -- --check
       - run: cargo +nightly fmt --manifest-path fuzz/Cargo.toml --all -- --check
+      - run: cargo +nightly fmt --manifest-path wlcs/Cargo.toml --all -- --check
       - run: cargo +nightly fmt --manifest-path fidofwd/Cargo.toml --all -- --check
       - run: cargo +nightly fmt --manifest-path audiofwd/Cargo.toml --all -- --check
       - run: cargo +nightly fmt --manifest-path shellfwd/Cargo.toml --all -- --check
@@ -370,6 +386,7 @@ jobs:
       - run: cargo +nightly clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --workspace --locked --all-targets --all-features -- -D warnings
       - run: cargo +nightly clippy --manifest-path fuzz/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo +nightly clippy --manifest-path wlcs/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path fidofwd/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path shellfwd/Cargo.toml --locked --all-targets -- -D warnings
@@ -483,6 +500,7 @@ jobs:
         with:
           tool: cargo-deny
       - run: cargo deny --workspace --locked --all-features check licenses bans sources
+      - run: cargo deny --manifest-path wlcs/Cargo.toml --config deny.toml --locked check licenses bans sources
       - run: cargo deny --manifest-path fidofwd/Cargo.toml --config deny.toml --locked check licenses bans sources
       - run: cargo deny --manifest-path audiofwd/Cargo.toml --config deny.toml --locked check licenses bans sources
       - run: cargo deny --manifest-path shellfwd/Cargo.toml --config deny.toml --locked check licenses bans sources
