@@ -127,6 +127,25 @@ pub struct SetLogLevelResponse {
     pub server: Option<LogLevels>,
 }
 
+/// Action requested by [`WprscControlRequest::SetDebugOverlay`].
+#[derive(
+    Debug, Copy, Clone, Default, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugOverlayAction {
+    On,
+    Off,
+    #[default]
+    Toggle,
+}
+
+/// Response payload returned by `wprsc` for
+/// [`WprscControlRequest::SetDebugOverlay`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
+pub struct SetDebugOverlayResponse {
+    pub enabled: bool,
+}
+
 /// Typed newline-delimited JSON requests accepted on `wprsc`'s control socket.
 #[derive(Debug, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -145,6 +164,10 @@ pub enum WprscControlRequest {
         target: LogTarget,
         #[serde(default)]
         scope: LogScope,
+    },
+    SetDebugOverlay {
+        #[serde(default)]
+        action: DebugOverlayAction,
     },
 }
 
@@ -318,6 +341,8 @@ pub struct WprscInfo {
     pub server_info_error: Option<String>,
     #[serde(default)]
     pub log_levels: Option<LogLevels>,
+    #[serde(default)]
+    pub debug_overlay: bool,
 }
 
 struct ControlReplySlot<T> {

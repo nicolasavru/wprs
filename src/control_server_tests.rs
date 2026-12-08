@@ -244,6 +244,75 @@ fn wprsc_and_wprsd_control_request_json_roundtrip() {
         serde_json::from_str::<SetLogLevelResponse>(&resp_json).unwrap(),
         resp
     );
+
+    // `SetDebugOverlay` defaults omitted `action` to `Toggle`, round-trips all
+    // actions, and rejects invalid action strings loudly.
+    let default_overlay: WprscControlRequest =
+        serde_json::from_str(r#"{"cmd":"set_debug_overlay"}"#).unwrap();
+    assert_eq!(
+        default_overlay,
+        WprscControlRequest::SetDebugOverlay {
+            action: DebugOverlayAction::Toggle,
+        }
+    );
+    for (action, expected_json) in [
+        (
+            DebugOverlayAction::On,
+            r#"{"cmd":"set_debug_overlay","action":"on"}"#,
+        ),
+        (
+            DebugOverlayAction::Off,
+            r#"{"cmd":"set_debug_overlay","action":"off"}"#,
+        ),
+        (
+            DebugOverlayAction::Toggle,
+            r#"{"cmd":"set_debug_overlay","action":"toggle"}"#,
+        ),
+    ] {
+        let req = WprscControlRequest::SetDebugOverlay { action };
+        let encoded = serde_json::to_string(&req).unwrap();
+        assert_eq!(encoded, expected_json);
+        assert_eq!(
+            serde_json::from_str::<WprscControlRequest>(&encoded).unwrap(),
+            req
+        );
+    }
+    assert!(
+        serde_json::from_str::<WprscControlRequest>(
+            r#"{"cmd":"set_debug_overlay","action":"maybe"}"#,
+        )
+        .is_err()
+    );
+
+    for enabled in [false, true] {
+        let overlay_resp = SetDebugOverlayResponse { enabled };
+        let encoded = serde_json::to_string(&overlay_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SetDebugOverlayResponse>(&encoded).unwrap(),
+            overlay_resp
+        );
+    }
+
+    // `WprscInfo` backwards-compatibly defaults omitted `debug_overlay` to `false`.
+    let info_without_overlay = serde_json::json!({
+        "build": BuildInfo::current(),
+        "pid": 123,
+        "connected": true,
+        "transport_closed": false,
+        "local_fd_channel_active": false,
+        "session_locked": false,
+        "compression_mode": CompressionMode::Lossless,
+        "capabilities": null,
+        "tile_cache": ClientTileCacheSummary::default(),
+        "local_shm_pools": 0,
+        "local_dmabuf_buffers": 0,
+        "local_dmabuf_timelines": 0,
+        "surfaces": [],
+        "server_info": null,
+        "server_info_error": null,
+    });
+    let parsed_info: WprscInfo = serde_json::from_value(info_without_overlay).unwrap();
+    assert!(!parsed_info.debug_overlay);
 }
 
 #[test]

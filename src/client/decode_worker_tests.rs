@@ -48,6 +48,7 @@ fn test_decode_worker_lazy_reclaim_wake_and_clean_shutdown() {
         pool,
         ShardingDecompressor::new(NonZeroUsize::MIN).unwrap(),
         filtering::ClientTileCache::default(),
+        false,
     )
     .unwrap();
 
@@ -146,4 +147,391 @@ fn test_decode_worker_lazy_reclaim_wake_and_clean_shutdown() {
         "DecodePipeline::drop hung waiting on reclaim deadline: {:?}",
         shutdown_start.elapsed(),
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_decode_worker_debug_overlay_clean_backing_cache_isolation_and_toggle() {
+    use crossbeam_channel::bounded;
+
+    use crate::client::debug_overlay::overlay_tint_bgr;
+    use crate::filtering::TileOverlayKind;
+    use crate::serialization::framing::CacheHitRef;
+    use crate::serialization::framing::CacheHitRegion;
+    use crate::serialization::framing::CachePut;
+    use crate::serialization::framing::CompressedTile;
+    use crate::serialization::framing::CopyRect;
+    use crate::serialization::framing::LeafPayload;
+    use crate::serialization::framing::RawBufferHeader;
+    use crate::serialization::framing::TileCacheConfig;
+    use crate::serialization::framing::TilePayload;
+    use crate::serialization::framing::TileRect;
+    use crate::serialization::wayland::BufferMetadata;
+
+    let mut env = TestShmEnv::new();
+    let pool = ShmSlotPool::new(1024 * 1024, &env.client.shm).unwrap();
+    let cache_cfg = TileCacheConfig::from_l2_bytes(4 * 1024 * 1024);
+    let tile_cache = filtering::ClientTileCache::with_budgets(1024 * 1024, cache_cfg);
+    let mut pipeline = DecodePipeline::new(
+        pool,
+        ShardingDecompressor::new(NonZeroUsize::MIN).unwrap(),
+        tile_cache,
+        true,
+    )
+    .unwrap();
+
+    let meta = BufferMetadata {
+        width: 32,
+        height: 16,
+        stride: 32 * 4,
+        format: BufferFormat::Argb8888,
+    };
+    let left = TileRect {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 16,
+    };
+    let right = TileRect {
+        x: 16,
+        y: 0,
+        w: 16,
+        h: 16,
+    };
+    let c_left = [40, 80, 120, 0xFF];
+    let c_right = [100, 140, 180, 0xFF];
+
+    // Frame 1 (overlay ON): full frame with two Solid tiles, left cached in slot 0.
+    let (tx1, rx1) = bounded(2);
+    tx1.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut::main(0)),
+        payload: TilePayload::Leaf(LeafPayload::Solid(c_left)),
+    }))
+    .unwrap();
+    tx1.send(Ok(CompressedTile {
+        tile_idx: 1,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::Solid(c_right)),
+    }))
+    .unwrap();
+    drop(tx1);
+    pipeline
+        .decode_frame(
+            ClientId(1),
+            WlSurfaceId(1),
+            1,
+            CompressedTileStream {
+                header: RawBufferHeader {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(1),
+                    frame_seq: 1,
+                    metadata: meta,
+                    incremental: false,
+                    cache_seq: 1,
+                    reset_tile_cache: Some(cache_cfg),
+                    copy_rects: Vec::new(),
+                    tile_rects: vec![left, right],
+                },
+                tiles: rx1,
+            },
+            None,
+            true,
+        )
+        .unwrap();
+    let res1 = pipeline.recv_result_for_test().unwrap();
+    assert!(pipeline.finish_in_flight(res1.session_gen));
+    let frame1 = res1.outcome.unwrap();
+    assert_eq!(frame1.damage, DecodedDamage::full());
+    assert!(frame1.buffer.has_clean_pixels());
+    let stride = frame1.buffer.active_buffer.stride() as usize;
+
+    let clean1 = frame1.buffer.clean_pixels.as_ref().unwrap();
+    assert_eq!(clean1[4 * (stride / 4) + 4], Vec4u8(40, 80, 120, 0xFF));
+    assert_eq!(clean1[4 * (stride / 4) + 20], Vec4u8(100, 140, 180, 0xFF));
+
+    // Read active buffer pixels helper (takes `&mut RemoteBuffer` by moving it
+    // through `Inspect` and returning it untouched).
+    let read_active_bytes =
+        |pipeline: &DecodePipeline, buf: RemoteBuffer| -> (RemoteBuffer, Vec<u8>) {
+            pipeline.with_pool_for_test(move |pool| {
+                let bytes = pool.raw_data(&buf.active_buffer).unwrap().to_vec();
+                (buf, bytes)
+            })
+        };
+    let (buf1, active1) = read_active_bytes(&pipeline, frame1.buffer);
+    let px1_left = &active1[4 * stride + 4 * 4..4 * stride + 4 * 4 + 4];
+    assert_ne!(px1_left, &c_left, "overlay ON must tint Solid tile pixels");
+
+    // Frame 2 (overlay ON): incremental update touching ONLY `right` via CacheHit
+    // on slot 0 (which stored `c_left`). `left` is unchanged so it must be dimmed
+    // ONCE, and `right` must get CacheHit yellow/gold tint over exact clean
+    // `c_left` (proving ClientTileCache was never polluted).
+    let (tx2, rx2) = bounded(1);
+    tx2.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::CacheHit(CacheHitRef {
+            slot_id: 0,
+            region: CacheHitRegion::Full,
+        }),
+    }))
+    .unwrap();
+    drop(tx2);
+    pipeline
+        .decode_frame(
+            ClientId(1),
+            WlSurfaceId(1),
+            2,
+            CompressedTileStream {
+                header: RawBufferHeader {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(1),
+                    frame_seq: 2,
+                    metadata: meta,
+                    incremental: true,
+                    cache_seq: 2,
+                    reset_tile_cache: None,
+                    copy_rects: Vec::new(),
+                    tile_rects: vec![right],
+                },
+                tiles: rx2,
+            },
+            Some(buf1),
+            true,
+        )
+        .unwrap();
+    let res2 = pipeline.recv_result_for_test().unwrap();
+    assert!(pipeline.finish_in_flight(res2.session_gen));
+    let frame2 = res2.outcome.unwrap();
+    assert_eq!(frame2.damage, DecodedDamage::full());
+    let clean2 = frame2.buffer.clean_pixels.as_ref().unwrap();
+    assert_eq!(
+        clean2[4 * (stride / 4) + 20],
+        Vec4u8(40, 80, 120, 0xFF),
+        "CacheHit must decode untinted clean pixels into clean_pixels",
+    );
+    let (buf2, active2) = read_active_bytes(&pipeline, frame2.buffer);
+    let px2_left = active2[4 * stride + 4 * 4..4 * stride + 4 * 4 + 4].to_vec();
+    let px2_right = active2[4 * stride + 20 * 4..4 * stride + 20 * 4 + 4].to_vec();
+    // Unchanged `left` is dimmed; `right` has distinct CacheHit tint.
+    assert!(px2_left[0] < c_left[0] && px2_left[1] < c_left[1] && px2_left[2] < c_left[2]);
+    assert_ne!(px2_right.as_slice(), &c_left);
+    assert_ne!(px2_right.as_slice(), px1_left);
+
+    // Frame 3 (overlay ON): incremental CopyRect copying `left` onto `right`.
+    // Unchanged `left` dimming must equal Frame 2 exactly (never compounding!),
+    // while `right` interior is un-dimmed `c_left`.
+    let (tx3, rx3) = bounded(0);
+    drop(tx3);
+    pipeline
+        .decode_frame(
+            ClientId(1),
+            WlSurfaceId(1),
+            3,
+            CompressedTileStream {
+                header: RawBufferHeader {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(1),
+                    frame_seq: 3,
+                    metadata: meta,
+                    incremental: true,
+                    cache_seq: 3,
+                    reset_tile_cache: None,
+                    copy_rects: vec![CopyRect {
+                        src_x: 0,
+                        src_y: 0,
+                        dst_x: 16,
+                        dst_y: 0,
+                        w: 16,
+                        h: 16,
+                    }],
+                    tile_rects: Vec::new(),
+                },
+                tiles: rx3,
+            },
+            Some(buf2),
+            true,
+        )
+        .unwrap();
+    let res3 = pipeline.recv_result_for_test().unwrap();
+    assert!(pipeline.finish_in_flight(res3.session_gen));
+    let (buf3, active3) = read_active_bytes(&pipeline, res3.outcome.unwrap().buffer);
+    assert_eq!(
+        &active3[4 * stride + 4 * 4..4 * stride + 4 * 4 + 4],
+        px2_left.as_slice(),
+        "incremental overlay frames must never compound dimming on unchanged pixels",
+    );
+    assert_eq!(
+        &active3[4 * stride + 20 * 4..4 * stride + 20 * 4 + 4],
+        &c_left,
+        "CopyRect interior must remain un-dimmed",
+    );
+
+    // Mark `active_buffer` as compositor-held before toggling OFF to prove
+    // `refresh_debug_overlay_buffers` never mutates a compositor-held buffer,
+    // restores bit-exact clean pixels, drops `clean_pixels`, and clears `back_buffer`.
+    buf3.active_buffer.activate().unwrap();
+    let mut refreshed_off = pipeline
+        .refresh_debug_overlay_buffers(vec![(
+            ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(1),
+            },
+            buf3,
+            false,
+        )])
+        .unwrap();
+    let (_, buf_off, res_off) = refreshed_off.pop().unwrap();
+    assert!(res_off.unwrap());
+    assert!(!buf_off.has_clean_pixels());
+    assert!(
+        !buf_off.has_back_buffer(),
+        "toggle OFF must clear back_buffer so overlay pixels cannot leak into future frames",
+    );
+    let (buf_off, restored_bytes) = read_active_bytes(&pipeline, buf_off);
+    for y in 0..16 {
+        for x in 0..32 {
+            let off = y * stride + x * 4;
+            assert_eq!(
+                &restored_bytes[off..off + 4],
+                &c_left,
+                "toggle OFF must restore exact clean pixel at ({x}, {y})",
+            );
+        }
+    }
+
+    // Toggle ON via `refresh_debug_overlay_buffers`, then disable via
+    // `set_debug_overlay(false)` without refreshing and decode an incremental
+    // frame: `decode_frame` must transition cleanly out of overlay mode,
+    // returning `DecodedDamage::full()`, dropping `clean_pixels` and `back_buffer`.
+    let mut refreshed_on = pipeline
+        .refresh_debug_overlay_buffers(vec![(
+            ClientSurface {
+                client: ClientId(1),
+                surface: WlSurfaceId(1),
+            },
+            buf_off,
+            true,
+        )])
+        .unwrap();
+    let (_, buf_on, res_on) = refreshed_on.pop().unwrap();
+    assert!(res_on.unwrap());
+    assert!(buf_on.has_clean_pixels());
+    buf_on.active_buffer.activate().unwrap();
+
+    pipeline.set_debug_overlay(false).unwrap();
+    let c_new = [10, 200, 50, 0xFF];
+    let (tx4, rx4) = bounded(1);
+    tx4.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::Leaf(LeafPayload::Solid(c_new)),
+    }))
+    .unwrap();
+    drop(tx4);
+    pipeline
+        .decode_frame(
+            ClientId(1),
+            WlSurfaceId(1),
+            4,
+            CompressedTileStream {
+                header: RawBufferHeader {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(1),
+                    frame_seq: 4,
+                    metadata: meta,
+                    incremental: true,
+                    cache_seq: 4,
+                    reset_tile_cache: None,
+                    copy_rects: Vec::new(),
+                    tile_rects: vec![right],
+                },
+                tiles: rx4,
+            },
+            Some(buf_on),
+            true,
+        )
+        .unwrap();
+    let res4 = pipeline.recv_result_for_test().unwrap();
+    assert!(pipeline.finish_in_flight(res4.session_gen));
+    let frame4 = res4.outcome.unwrap();
+    assert_eq!(frame4.damage, DecodedDamage::full());
+    assert!(!frame4.buffer.has_clean_pixels());
+    assert!(!frame4.buffer.has_back_buffer());
+    let (buf4, active4) = read_active_bytes(&pipeline, frame4.buffer);
+    assert_eq!(
+        &active4[4 * stride + 4 * 4..4 * stride + 4 * 4 + 4],
+        &c_left
+    );
+    assert_eq!(
+        &active4[4 * stride + 20 * 4..4 * stride + 20 * 4 + 4],
+        &c_new
+    );
+    drop(buf4);
+
+    // Re-enable overlay and verify `overlay_eligible = false` (cursor) skips
+    // overlay completely.
+    pipeline.set_debug_overlay(true).unwrap();
+    let (tx_cur, rx_cur) = bounded(1);
+    tx_cur
+        .send(Ok(CompressedTile {
+            tile_idx: 0,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::Solid(c_right)),
+        }))
+        .unwrap();
+    drop(tx_cur);
+    let cur_meta = BufferMetadata {
+        width: 16,
+        height: 16,
+        stride: 16 * 4,
+        format: BufferFormat::Argb8888,
+    };
+    pipeline
+        .decode_frame(
+            ClientId(1),
+            WlSurfaceId(2),
+            5,
+            CompressedTileStream {
+                header: RawBufferHeader {
+                    client: ClientId(1),
+                    surface: WlSurfaceId(2),
+                    frame_seq: 5,
+                    metadata: cur_meta,
+                    incremental: false,
+                    cache_seq: 5,
+                    reset_tile_cache: None,
+                    copy_rects: Vec::new(),
+                    tile_rects: vec![left],
+                },
+                tiles: rx_cur,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    let res_cur = pipeline.recv_result_for_test().unwrap();
+    assert!(pipeline.finish_in_flight(res_cur.session_gen));
+    let frame_cur = res_cur.outcome.unwrap();
+    assert!(
+        !frame_cur.buffer.has_clean_pixels(),
+        "cursor buffer must never allocate clean_pixels",
+    );
+    let cur_stride = frame_cur.buffer.active_buffer.stride() as usize;
+    let (buf_cur, cur_bytes) = read_active_bytes(&pipeline, frame_cur.buffer);
+    assert_eq!(&cur_bytes[0..4], &c_right);
+    assert_eq!(
+        &cur_bytes[4 * cur_stride + 4 * 4..4 * cur_stride + 4 * 4 + 4],
+        &c_right
+    );
+    drop(buf_cur);
+
+    assert_ne!(
+        overlay_tint_bgr(TileOverlayKind::CacheHit),
+        overlay_tint_bgr(TileOverlayKind::Solid)
+    );
+
+    env.sync();
+    drop(pipeline);
 }

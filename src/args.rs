@@ -1638,6 +1638,16 @@ pub fn allow_file_dnd() -> impl Parser<Option<bool>> {
         .optional()
 }
 
+pub fn debug_overlay() -> impl Parser<Option<bool>> {
+    let enable = bpaf::long("debug-overlay")
+        .help("Render a translucent per-tile codec and scroll-copy debug heatmap overlay on remote surfaces (default false).")
+        .req_flag(true);
+    let disable = bpaf::long("no-debug-overlay")
+        .help("Disable the per-tile codec and scroll-copy debug heatmap overlay.")
+        .req_flag(false);
+    bpaf::construct!([enable, disable]).optional()
+}
+
 #[cfg(test)]
 #[path = "args_tests.rs"]
 mod tests;

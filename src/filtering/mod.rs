@@ -158,10 +158,13 @@ use std::mem::MaybeUninit;
 
 #[cfg(test)]
 pub(crate) use arch::ScalarKernel;
+pub use decode::TileOverlayKind;
+pub use decode::TileOverlaySpan;
 pub use decode::ValidatedTileStream;
 pub use decode::decompress_and_unfilter;
 pub use decode::decompress_and_unfilter_streaming;
 pub use decode::decompress_and_unfilter_streaming_with_stride;
+pub use decode::decompress_and_unfilter_streaming_with_stride_and_overlay;
 pub use decode::decompress_cache_puts_only;
 pub use decode::padded_shm_stride;
 pub use decode::padded_stride_bytes;

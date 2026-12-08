@@ -22665,3 +22665,456 @@ fn e2e_dynamic_log_level_reload_over_control_sockets_and_wire() {
     let disc_cli_resp: SetLogLevelResponse = serde_json::from_str(&disc_cli_json).unwrap();
     assert_eq!(disc_cli_resp.client.unwrap().stderr, "warn");
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_debug_overlay_heatmap_live_toggle_and_cursor_exemption() {
+    use wprs::control_server::DebugOverlayAction;
+    use wprs::control_server::SetDebugOverlayResponse;
+    use wprs::control_server::WprscControlRequest;
+    use wprs::control_server::WprscInfo;
+
+    let options = ClientOptions {
+        compression_mode: CompressionMode::hybrid_default(),
+        tile_cache_l2: TileCacheConfig::DEFAULT,
+        debug_overlay: false,
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::new("debug-overlay", options);
+    let wprsc_ctrl = h.temp_dir_path().join("wprsc-ctrl.sock");
+    let _wprsc_ctrl_guard = h
+        .client
+        .as_ref()
+        .expect("client must be connected")
+        .start_control_socket(&wprsc_ctrl);
+
+    let (w, h_px) = (512usize, 512usize);
+    let pixel_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let off = (y * w + x) * 4;
+        [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+    };
+    let fill_solid_tile = |buf: &mut [u8], x0: usize, y0: usize, bgra: [u8; 4]| {
+        for y in y0..y0 + 256 {
+            for x in x0..x0 + 256 {
+                let off = (y * w + x) * 4;
+                buf[off..off + 4].copy_from_slice(&bgra);
+            }
+        }
+    };
+    let fill_palette_tile = |buf: &mut [u8], x0: usize, y0: usize, bg: [u8; 4], fg: [u8; 4]| {
+        for y in y0..y0 + 256 {
+            for x in x0..x0 + 256 {
+                let is_fg = (y % 16 == 4 || y % 16 == 5) && ((x / 8) % 2 == 0);
+                let px = if is_fg { fg } else { bg };
+                let off = (y * w + x) * 4;
+                buf[off..off + 4].copy_from_slice(&px);
+            }
+        }
+    };
+    let fill_photo_tile = |buf: &mut [u8], x0: usize, y0: usize, seed: usize| {
+        for y in 0..256 {
+            for x in 0..256 {
+                // Smooth low-gradient continuous-tone photo so Hybrid chooses JPEG
+                // while Lossless chooses AosZstd (> 256 unique colors).
+                let v_b = (60 + ((x * 2 + y + seed * 17) % 140)) as u8;
+                let v_g = (70 + ((x + y * 2 + seed * 29) % 130)) as u8;
+                let v_r = (65 + (((x + y) * 3 / 2 + seed * 41) % 135)) as u8;
+                let off = ((y0 + y) * w + (x0 + x)) * 4;
+                buf[off..off + 4].copy_from_slice(&[v_b, v_g, v_r, 0xFF]);
+            }
+        }
+    };
+
+    // Frame 1 (debug_overlay = false):
+    // - (0, 0): Solid gray [128, 128, 128, 0xFF]
+    // - (256, 0): 2-color Palette UI
+    // - (0, 256): Continuous-tone photo (JPEG in Hybrid, cached in L2)
+    // - (256, 256): Continuous-tone photo (cached in L2)
+    let mut frame1 = vec![0u8; w * h_px * 4];
+    let neutral_gray = [128u8, 128, 128, 0xFF];
+    fill_solid_tile(&mut frame1, 0, 0, neutral_gray);
+    fill_palette_tile(
+        &mut frame1,
+        256,
+        0,
+        [128, 128, 128, 0xFF],
+        [140, 140, 140, 0xFF],
+    );
+    fill_photo_tile(&mut frame1, 0, 256, 1);
+    fill_photo_tile(&mut frame1, 256, 256, 2);
+
+    let (toplevel, _buf1) = map_initial_toplevel(
+        &mut h,
+        "Debug Overlay E2E",
+        "org.wprs.e2e.debug-overlay",
+        Some(ClientDecoMode::ServerSide),
+        w as i32,
+        h_px as i32,
+        &frame1,
+    );
+
+    let info_off_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::Info {
+            include_server: false,
+        })
+        .unwrap(),
+    )
+    .expect("initial info must succeed");
+    let info_off: WprscInfo = serde_json::from_str(&info_off_json).unwrap();
+    assert!(!info_off.debug_overlay);
+
+    let snap1 = h.host.toplevel_buffer(0).expect("Host frame 1 missing.");
+    assert_eq!(pixel_at(&snap1.pixels, 128, 128), neutral_gray);
+    assert_eq!(snap1.commit_count, 1);
+
+    // Live toggle ON while the toplevel is idle: host immediately receives a
+    // repainted frame with dimmed unchanged pixels.
+    let on_reply_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetDebugOverlay {
+            action: DebugOverlayAction::On,
+        })
+        .unwrap(),
+    )
+    .expect("SetDebugOverlay On must succeed");
+    assert_eq!(
+        serde_json::from_str::<SetDebugOverlayResponse>(&on_reply_json).unwrap(),
+        SetDebugOverlayResponse { enabled: true }
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "idle toplevel repaints on overlay ON",
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|snap| snap.commit_count >= 2)
+        },
+    );
+    let idle_on_snap = h.host.toplevel_buffer(0).unwrap();
+    let dimmed_gray = pixel_at(&idle_on_snap.pixels, 128, 128);
+    assert!(
+        dimmed_gray[0] < neutral_gray[0]
+            && dimmed_gray[1] < neutral_gray[1]
+            && dimmed_gray[2] < neutral_gray[2]
+            && dimmed_gray[3] == 0xFF,
+        "idle toggle ON must dim static pixels: got {dimmed_gray:?}",
+    );
+
+    let info_on_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::Info {
+            include_server: false,
+        })
+        .unwrap(),
+    )
+    .expect("info with overlay ON must succeed");
+    assert!(
+        serde_json::from_str::<WprscInfo>(&info_on_json)
+            .unwrap()
+            .debug_overlay
+    );
+
+    // Frame 2 (Hybrid + overlay ON):
+    // - (0, 0) stays unchanged -> dimmed ONCE (exact same dimmed_gray, never compounded)
+    // - (256, 0) changes to Solid [120, 120, 120, 0xFF] -> Solid cyan/teal tint + 1-px border
+    // - (0, 256) changes to Palette UI -> Palette green tint
+    // - (256, 256) changes to fresh smooth photo -> Jpeg warm orange/amber tint
+    let mut frame2 = frame1.clone();
+    fill_solid_tile(&mut frame2, 256, 0, [120, 120, 120, 0xFF]);
+    fill_palette_tile(
+        &mut frame2,
+        0,
+        256,
+        [120, 120, 120, 0xFF],
+        [160, 160, 160, 0xFF],
+    );
+    fill_photo_tile(&mut frame2, 256, 256, 9);
+    let _buf2 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (0, 0, w as i32, h_px as i32),
+        &frame2,
+        3,
+    );
+    let snap2 = h.host.toplevel_buffer(0).unwrap();
+    assert_eq!(
+        pixel_at(&snap2.pixels, 128, 128),
+        dimmed_gray,
+        "unchanged pixels must not compound dimming across frames",
+    );
+    let solid_interior = pixel_at(&snap2.pixels, 256 + 64, 64);
+    let solid_border = pixel_at(&snap2.pixels, 256, 0);
+    assert!(
+        solid_interior[0] > solid_interior[2] && solid_interior[1] > solid_interior[2],
+        "Solid tile must receive cyan/teal tint: got {solid_interior:?}",
+    );
+    assert!(
+        solid_border[0] > solid_interior[0] && solid_border[2] < solid_interior[2],
+        "Solid tile 1-px border must have higher opacity than fill: border={solid_border:?} fill={solid_interior:?}",
+    );
+    let pal_interior = pixel_at(&snap2.pixels, 64, 256 + 64);
+    assert!(
+        pal_interior[1] > pal_interior[0] && pal_interior[1] > pal_interior[2],
+        "Palette tile must receive green tint: got {pal_interior:?}",
+    );
+    // Average across the JPEG tile interior to verify warm orange/amber shift (R > B).
+    let (mut jpeg_r, mut jpeg_b) = (0u64, 0u64);
+    let (mut clean_r, mut clean_b) = (0u64, 0u64);
+    for y in 256 + 16..512 - 16 {
+        for x in 256 + 16..512 - 16 {
+            let obs = pixel_at(&snap2.pixels, x, y);
+            let cln = pixel_at(&frame2, x, y);
+            jpeg_r += u64::from(obs[2]);
+            jpeg_b += u64::from(obs[0]);
+            clean_r += u64::from(cln[2]);
+            clean_b += u64::from(cln[0]);
+        }
+    }
+    let obs_rb_delta = jpeg_r as i64 - jpeg_b as i64;
+    let clean_rb_delta = clean_r as i64 - clean_b as i64;
+    assert!(
+        obs_rb_delta > clean_rb_delta + 1_000_000,
+        "Jpeg tile must shift strongly toward orange/amber (R > B): obs_delta={obs_rb_delta}, clean_delta={clean_rb_delta}",
+    );
+
+    // Switch live to Lossless mode so Frame 3 exercises both `AosZstd` (blue tint)
+    // and `CacheHit` (yellow/gold tint on cached tile from Frame 1).
+    let _ = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetCompressionMode {
+            mode: CompressionMode::Lossless,
+        })
+        .unwrap(),
+    )
+    .expect("SetCompressionMode Lossless must succeed");
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd switches to Lossless", |h| {
+        h.server.state().compression_mode == CompressionMode::Lossless
+    });
+
+    // Frame 3 (Lossless):
+    // - (0, 256) gets a brand-new high-color tile -> Lossless `AosZstd` (blue tint: B > R)
+    //   and admits it into the lossless L2 tile cache.
+    let mut frame3 = frame2.clone();
+    fill_photo_tile(&mut frame3, 0, 256, 23);
+    let _buf3 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (0, 0, w as i32, h_px as i32),
+        &frame3,
+        4,
+    );
+    let snap3 = h.host.toplevel_buffer(0).unwrap();
+    let (mut aos_b, mut aos_r, mut aos_clean_b, mut aos_clean_r) = (0u64, 0u64, 0u64, 0u64);
+    for y in 256 + 16..512 - 16 {
+        for x in 16..256 - 16 {
+            let obs = pixel_at(&snap3.pixels, x, y);
+            let cln = pixel_at(&frame3, x, y);
+            aos_b += u64::from(obs[0]);
+            aos_r += u64::from(obs[2]);
+            aos_clean_b += u64::from(cln[0]);
+            aos_clean_r += u64::from(cln[2]);
+        }
+    }
+    assert!(
+        (aos_b as i64 - aos_r as i64) > (aos_clean_b as i64 - aos_clean_r as i64) + 1_000_000,
+        "AosZstd tile must shift strongly toward blue",
+    );
+
+    // Frame 4 changes `(0, 256)` to a different high-color tile, then Frame 5
+    // reverts `(0, 256)` back to seed 23 so `wprsd` emits `CacheHit`
+    // (yellow/gold tint: R,G > B).
+    let mut frame4_alt = frame3.clone();
+    fill_photo_tile(&mut frame4_alt, 0, 256, 31);
+    let _buf4_alt = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (0, 256, 256, 256),
+        &frame4_alt,
+        5,
+    );
+    let _buf5_hit = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (0, 256, 256, 256),
+        &frame3,
+        6,
+    );
+    let snap5_hit = h.host.toplevel_buffer(0).unwrap();
+    let (mut hit_r, mut hit_b, mut hit_clean_r, mut hit_clean_b) = (0u64, 0u64, 0u64, 0u64);
+    for y in 256 + 16..512 - 16 {
+        for x in 16..256 - 16 {
+            let obs = pixel_at(&snap5_hit.pixels, x, y);
+            let cln = pixel_at(&frame3, x, y);
+            hit_r += u64::from(obs[2]);
+            hit_b += u64::from(obs[0]);
+            hit_clean_r += u64::from(cln[2]);
+            hit_clean_b += u64::from(cln[0]);
+        }
+    }
+    assert!(
+        (hit_r as i64 - hit_b as i64) > (hit_clean_r as i64 - hit_clean_b as i64) + 1_000_000,
+        "CacheHit tile must shift strongly toward yellow/gold",
+    );
+
+    // Frame 6: rich frame followed by Frame 7 vertical scroll by 48 px to verify
+    // CopyRect destination keeps un-dimmed interior pixels.
+    let frame6_base = make_mixed_frame(w, h_px, 256, 11);
+    let _buf6_base = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (0, 0, w as i32, h_px as i32),
+        &frame6_base,
+        7,
+    );
+    let scroll_dy = 48usize;
+    let exposed = make_mixed_frame(w, scroll_dy, 256, 91);
+    let frame7_scroll = scroll_frame_up(&frame6_base, &exposed, w, h_px, scroll_dy);
+    let _buf7_scroll = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (0, 0, w as i32, h_px as i32),
+        &frame7_scroll,
+        8,
+    );
+    let snap7_scroll = h.host.toplevel_buffer(0).unwrap();
+    // Inside the scrolled CopyRect interior (away from the 2-px aqua border and
+    // newly exposed bottom strip), clean pixels remain un-dimmed.
+    assert_eq!(
+        pixel_at(&snap7_scroll.pixels, 128, 128),
+        pixel_at(&frame7_scroll, 128, 128),
+        "CopyRect interior must remain un-dimmed",
+    );
+
+    // Custom cursor surface committed while debug_overlay == true must remain
+    // bit-exact clean (never tinted).
+    let host_surface = h.host.state.toplevels[0].wl_surface().clone();
+    h.host.clear_cursor_events();
+    h.host.pointer_motion(&host_surface, 40.0, 40.0);
+    h.pump_until(DEFAULT_TIMEOUT, "app receives pointer enter", |h| {
+        h.app.last_pointer_enter_serial().is_some()
+    });
+    let enter_serial = h
+        .app
+        .last_pointer_enter_serial()
+        .expect("Missing remote app pointer enter serial.");
+    let cursor_surface = h.app.create_surface();
+    let cursor_pixels = make_pattern_frame(16, 16, 42);
+    let cursor_buf = h
+        .app
+        .create_shm_buffer(16, 16, wl_shm::Format::Argb8888, &cursor_pixels);
+    cursor_surface.attach(Some(&cursor_buf.wl_buffer), 0, 0);
+    cursor_surface.damage_buffer(0, 0, 16, 16);
+    cursor_surface.commit();
+    h.app
+        .set_cursor_surface(enter_serial, Some(&cursor_surface), 1, 2);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives custom cursor surface",
+        |h| {
+            h.host
+                .cursor_events()
+                .iter()
+                .any(|ev| matches!(ev, HostCursorEvent::Surface { .. }))
+        },
+    );
+    let HostCursorEvent::Surface {
+        surface_id: cursor_host_id,
+        ..
+    } = h.host.cursor_events().last().unwrap().clone()
+    else {
+        unreachable!();
+    };
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "custom cursor pixels remain clean without overlay",
+        |h| {
+            h.host
+                .surface_record(&cursor_host_id)
+                .and_then(|rec| rec.buffer.as_ref())
+                .is_some_and(|buf| buf.pixels == cursor_pixels)
+        },
+    );
+
+    // Live toggle OFF via `Toggle` while the toplevel is completely idle: host
+    // immediately repaints bit-exact clean `frame7_scroll`.
+    let off_reply_json = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetDebugOverlay {
+            action: DebugOverlayAction::Toggle,
+        })
+        .unwrap(),
+    )
+    .expect("SetDebugOverlay Toggle (to Off) must succeed");
+    assert_eq!(
+        serde_json::from_str::<SetDebugOverlayResponse>(&off_reply_json).unwrap(),
+        SetDebugOverlayResponse { enabled: false }
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "idle toplevel restores clean pixels on overlay OFF",
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|snap| snap.commit_count >= 9)
+        },
+    );
+    assert_eq!(
+        h.host.toplevel_buffer(0).unwrap().pixels,
+        frame7_scroll,
+        "toggle OFF must restore bit-exact clean pixels on idle window",
+    );
+
+    // Subsequent incremental frame while overlay is OFF must also stay bit-exact
+    // clean with zero stale overlay artifacts from any prior swapchain back buffer.
+    let mut frame8 = frame7_scroll.clone();
+    patch_ui_rect(
+        &mut frame8,
+        w,
+        40,
+        40,
+        96,
+        64,
+        [0x22, 0xCC, 0x44, 0xFF],
+        [0xEE, 0xEE, 0xEE, 0xFF],
+    );
+    let _buf8 = commit_toplevel_frame(
+        &mut h,
+        &toplevel,
+        w as i32,
+        h_px as i32,
+        (40, 40, 96, 64),
+        &frame8,
+        10,
+    );
+    assert_eq!(
+        h.host.toplevel_buffer(0).unwrap().pixels,
+        frame8,
+        "post-toggle-OFF incremental frame must be bit-exact clean",
+    );
+
+    toplevel.destroy();
+    h.app.flush();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host tears down debug-overlay window",
+        |h| h.host.toplevel_count() == 0,
+    );
+}

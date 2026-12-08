@@ -22,12 +22,15 @@ use crate::buffer_pointer::BufferPointer;
 use crate::filtering::ClientTileCache;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;
+use crate::filtering::TileOverlayKind;
+use crate::filtering::TileOverlaySpan;
 use crate::filtering::ValidatedTileStream;
 use crate::filtering::apply_copy_rects_in_place_parallel;
 use crate::filtering::decode::validate_tile_rects;
 use crate::filtering::decompress_and_unfilter;
 use crate::filtering::decompress_and_unfilter_streaming;
 use crate::filtering::decompress_and_unfilter_streaming_with_stride;
+use crate::filtering::decompress_and_unfilter_streaming_with_stride_and_overlay;
 use crate::filtering::filter_and_compress;
 use crate::filtering::filter_and_compress_full_streaming;
 use crate::filtering::filter_and_compress_incremental_streaming;
@@ -1215,4 +1218,172 @@ fn test_padded_stride_decode_roundtrip_scroll_cache_and_validation() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn test_decompress_streaming_with_overlay_records_leaf_split_and_cache_hit_spans() {
+    use crossbeam_channel::bounded;
+
+    use crate::serialization::framing::CacheHitRef;
+    use crate::serialization::framing::CacheHitRegion;
+    use crate::serialization::framing::CachePut;
+    use crate::serialization::framing::TileCacheConfig;
+
+    let mut decomp = ShardingDecompressor::new(NonZeroUsize::MIN).unwrap();
+    let cache_cfg = TileCacheConfig::from_l2_bytes(4 * 1024 * 1024);
+    let mut cache = ClientTileCache::with_budgets(1024 * 1024, cache_cfg);
+    let meta = BufferMetadata {
+        width: 136,
+        height: 4,
+        stride: 136 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+
+    // Frame 0: tile 0 is Solid (with CachePut into slot 0), tile 1 is a
+    // splittable (`w = 132 > 128`) Split containing Palette + AosZstd sub-tiles.
+    let rect0 = TileRect {
+        x: 0,
+        y: 0,
+        w: 4,
+        h: 4,
+    };
+    let rect1 = TileRect {
+        x: 4,
+        y: 0,
+        w: 132,
+        h: 4,
+    };
+    let sub_pal = TileRect {
+        x: 4,
+        y: 0,
+        w: 128,
+        h: 4,
+    };
+    let sub_aos = TileRect {
+        x: 132,
+        y: 0,
+        w: 4,
+        h: 4,
+    };
+    let (tx0, rx0) = bounded(2);
+    tx0.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: Some(CachePut::main(0)),
+        payload: TilePayload::Leaf(LeafPayload::Solid([10, 20, 30, 0xFF])),
+    }))
+    .unwrap();
+    tx0.send(Ok(CompressedTile {
+        tile_idx: 1,
+        cache_put: None,
+        payload: TilePayload::Split(vec![
+            SubTile {
+                rect: sub_pal,
+                payload: LeafPayload::Palette {
+                    has_alpha: false,
+                    // 2-color palette: 2*3 = 6 bytes, 512 pixels at 1 bpp = 64 bytes.
+                    palette: vec![1, 2, 3, 4, 5, 6],
+                    data: EncodedBytes::Uncompressed(vec![0xAA; 64]),
+                },
+            },
+            SubTile {
+                rect: sub_aos,
+                payload: LeafPayload::AosZstd {
+                    // 4 rows -> 1 predictor byte (all None = 0), 16 px * 3 B = 48 B.
+                    predictors: vec![0u8; 1],
+                    color: EncodedBytes::Uncompressed(vec![0x22; 48]),
+                    alpha: AlphaChannel::Omitted,
+                },
+            },
+        ]),
+    }))
+    .unwrap();
+    drop(tx0);
+
+    let stream0 = CompressedTileStream {
+        header: RawBufferHeader {
+            client: ClientId(1),
+            surface: WlSurfaceId(1),
+            frame_seq: 1,
+            metadata: meta,
+            incremental: false,
+            cache_seq: 1,
+            reset_tile_cache: Some(cache_cfg),
+            copy_rects: Vec::new(),
+            tile_rects: vec![rect0, rect1],
+        },
+        tiles: rx0,
+    };
+    let val0 = ValidatedTileStream::new(stream0).unwrap();
+    let mut out = vec![0u8; 136 * 4 * 4];
+    let mut spans0 = decompress_and_unfilter_streaming_with_stride_and_overlay(
+        val0,
+        &mut decomp,
+        &mut out,
+        136 * 4,
+        Some(&mut cache),
+    )
+    .unwrap();
+    spans0.sort_by_key(|s| (s.rect.y, s.rect.x));
+    assert_eq!(
+        spans0,
+        vec![
+            TileOverlaySpan {
+                rect: rect0,
+                kind: TileOverlayKind::Solid,
+            },
+            TileOverlaySpan {
+                rect: sub_pal,
+                kind: TileOverlayKind::Palette,
+            },
+            TileOverlaySpan {
+                rect: sub_aos,
+                kind: TileOverlayKind::AosZstd,
+            },
+        ]
+    );
+
+    // Frame 1: incremental CacheHit referencing slot 0 on rect0.
+    let (tx1, rx1) = bounded(1);
+    tx1.send(Ok(CompressedTile {
+        tile_idx: 0,
+        cache_put: None,
+        payload: TilePayload::CacheHit(CacheHitRef {
+            slot_id: 0,
+            region: CacheHitRegion::Full,
+        }),
+    }))
+    .unwrap();
+    drop(tx1);
+    let stream1 = CompressedTileStream {
+        header: RawBufferHeader {
+            client: ClientId(1),
+            surface: WlSurfaceId(1),
+            frame_seq: 2,
+            metadata: meta,
+            incremental: true,
+            cache_seq: 2,
+            reset_tile_cache: None,
+            copy_rects: Vec::new(),
+            tile_rects: vec![rect0],
+        },
+        tiles: rx1,
+    };
+    let val1 = ValidatedTileStream::new(stream1).unwrap();
+    let spans1 = decompress_and_unfilter_streaming_with_stride_and_overlay(
+        val1,
+        &mut decomp,
+        &mut out,
+        136 * 4,
+        Some(&mut cache),
+    )
+    .unwrap();
+    assert_eq!(
+        spans1,
+        vec![TileOverlaySpan {
+            rect: rect0,
+            kind: TileOverlayKind::CacheHit,
+        }]
+    );
+    // Cache hit wrote exact clean solid pixels into `out`.
+    assert_eq!(&out[0..4], &[10, 20, 30, 0xFF]);
 }

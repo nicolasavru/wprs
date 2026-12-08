@@ -1054,7 +1054,6 @@ impl ShmSlotPool {
 
     /// Returns a read-only pixel slice for `buf` (regardless of active state)
     /// when `buf` belongs to this pool.
-    #[cfg(test)]
     pub(crate) fn raw_data(&mut self, buf: &ShmBuffer) -> Option<&[u8]> {
         if !self.owns_buffer(buf) {
             return None;
