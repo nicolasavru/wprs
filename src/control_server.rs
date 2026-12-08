@@ -28,18 +28,31 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
+use crate::filtering;
+use crate::local_shm::LocalShmServerStats;
 use crate::prelude::*;
+use crate::serialization;
+use crate::serialization::Capabilities;
+use crate::serialization::CompressionMode;
+use crate::server::dmabuf::LocalDmabufServerStats;
 use crate::utils;
 use crate::utils::OwnedSocketPath;
 
 /// Maximum permitted byte length of a single newline-delimited control request
 /// or response line (including the trailing `\n`).
-pub const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
+pub const MAX_CONTROL_LINE_BYTES: usize = 256 * 1024;
+
+/// Maximum permitted byte length of a `Request::ServerInfo` JSON payload
+/// accepted by `wprsc` from `wprsd`.
+pub const MAX_SERVER_INFO_JSON_BYTES: usize = 128 * 1024;
 
 /// Maximum number of concurrent control socket client handler threads.
 const MAX_CONCURRENT_CONTROL_CLIENTS: usize = 32;
@@ -48,11 +61,343 @@ const MAX_CONCURRENT_CONTROL_CLIENTS: usize = 32;
 /// misbehaving control connection.
 const ERROR_REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Build, protocol schema, SIMD tier, and Cargo feature metadata reported by
+/// `--build-info` and live telemetry snapshots.
+#[derive(Debug, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
+pub struct BuildInfo {
+    pub version: String,
+    pub schema_hash: String,
+    pub simd_tier: String,
+    pub features: Vec<String>,
+}
+
+fn compiled_features() -> Vec<String> {
+    [
+        (cfg!(feature = "av1"), "av1"),
+        (cfg!(feature = "dbus"), "dbus"),
+        (cfg!(feature = "dmabuf"), "dmabuf"),
+        (cfg!(feature = "tracy"), "tracy"),
+    ]
+    .into_iter()
+    .filter(|&(enabled, _)| enabled)
+    .map(|(_, name)| name.to_string())
+    .collect()
+}
+
+impl BuildInfo {
+    /// Captures build, wire schema, active runtime SIMD tier, and compiled
+    /// Cargo feature metadata for the running binary.
+    pub fn current() -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            schema_hash: serialization::serialization_version().to_string(),
+            simd_tier: filtering::detected_simd_tier().to_string(),
+            features: compiled_features(),
+        }
+    }
+}
+
+fn deserialize_validated_compression_mode<'de, D>(
+    deserializer: D,
+) -> std::result::Result<CompressionMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mode = <CompressionMode as serde::Deserialize>::deserialize(deserializer)?;
+    mode.validate().map_err(serde::de::Error::custom)?;
+    Ok(mode)
+}
+
+/// Typed newline-delimited JSON requests accepted on `wprsc`'s control socket.
+#[derive(Debug, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum WprscControlRequest {
+    Caps,
+    Info {
+        #[serde(default)]
+        include_server: bool,
+    },
+    SetCompressionMode {
+        #[serde(deserialize_with = "deserialize_validated_compression_mode")]
+        mode: CompressionMode,
+    },
+}
+
 /// Typed newline-delimited JSON requests accepted on `wprsd`'s control socket.
 #[derive(Debug, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum WprsdControlRequest {
-    OpenUrl { url: String },
+    OpenUrl {
+        url: String,
+    },
+    Info,
+    SetCompressionMode {
+        #[serde(deserialize_with = "deserialize_validated_compression_mode")]
+        mode: CompressionMode,
+    },
+}
+
+/// Summary of `wprsd`'s raw active and dormant compressed per-surface shadow
+/// buffers.
+#[derive(
+    Debug, Copy, Clone, Default, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
+)]
+pub struct ShadowBufferSummary {
+    pub raw_surfaces: usize,
+    pub raw_bytes: usize,
+    pub dormant_surfaces: usize,
+    pub dormant_compressed_bytes: usize,
+    pub dormant_uncompressed_bytes: usize,
+}
+
+/// Read-only diagnostics snapshot for `wprsd`'s metadata-only S3-FIFO tile
+/// cache directory.
+#[derive(
+    Debug, Copy, Clone, Default, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
+)]
+pub struct ServerTileCacheSummary {
+    pub enabled: bool,
+    pub entries: usize,
+    pub max_entries: usize,
+    pub l2_bytes: usize,
+    pub l2_budget_bytes: usize,
+    pub small_entries: usize,
+    pub main_entries: usize,
+    pub ghost_entries: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub puts: u64,
+    pub evictions: u64,
+    pub resumed: bool,
+    pub committed_seq: u64,
+}
+
+/// Read-only diagnostics snapshot for `wprsc`'s decoded L1 and compressed L2
+/// tile cache.
+#[derive(
+    Debug, Copy, Clone, Default, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
+)]
+pub struct ClientTileCacheSummary {
+    pub enabled: bool,
+    pub l1_entries: usize,
+    pub l1_bytes: usize,
+    pub l1_budget_bytes: usize,
+    pub l2_entries: usize,
+    pub l2_max_entries: usize,
+    pub l2_bytes: usize,
+    pub l2_budget_bytes: usize,
+    pub small_entries: usize,
+    pub main_entries: usize,
+    pub resumed: bool,
+    pub last_applied_seq: u64,
+}
+
+/// Read-only diagnostics snapshot for `wprsd`'s link RTT / bandwidth estimator
+/// and adaptive video/hybrid state.
+#[derive(
+    Debug, Copy, Clone, Default, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
+)]
+pub struct LinkEstimatorSummary {
+    pub samples: u64,
+    pub min_rtt_ms: Option<f64>,
+    pub ewma_rtt_ms: Option<f64>,
+    pub queue_delay_ms: f64,
+    pub ewma_bps: Option<u64>,
+    pub target_framerate_hz: u32,
+    pub video_active_surfaces: usize,
+}
+
+/// Cumulative idle-refresh and video-mode frame counters on `wprsd`.
+#[derive(
+    Debug, Copy, Clone, Default, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize,
+)]
+pub struct FrameCountersSummary {
+    pub idle_refresh_frames: u64,
+    pub idle_refresh_tiles: u64,
+    pub video_frames_encoded: u64,
+    pub video_idle_lossless_refreshes: u64,
+}
+
+/// Read-only live telemetry snapshot returned by `wprsd` for
+/// [`WprsdControlRequest::Info`] and [`Event::QueryServerInfo`].
+///
+/// [`Event::QueryServerInfo`]: crate::serialization::Event::QueryServerInfo
+#[derive(Debug, Clone, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
+pub struct WprsdInfo {
+    pub build: BuildInfo,
+    pub pid: u32,
+    pub wayland_display: Option<String>,
+    pub xwayland_backend: String,
+    pub xwayland_display: Option<u32>,
+    pub dmabuf_mode: String,
+    pub dmabuf_backend: String,
+    pub dmabuf_explicit_sync: bool,
+    pub connected: bool,
+    pub compression_mode: CompressionMode,
+    pub effective_compression_mode: CompressionMode,
+    pub adaptive_hybrid_enabled: bool,
+    pub adaptive_tier: Option<usize>,
+    pub video_mode_enabled: bool,
+    pub peer_supports_av1: bool,
+    pub session_locked: bool,
+    pub file_dnd_enabled: bool,
+    pub in_flight_frames: usize,
+    pub max_in_flight_frames: usize,
+    pub deferred_surfaces: usize,
+    pub deferred_surface_ids: Vec<u64>,
+    pub surface_count: usize,
+    pub shadow_buffers: ShadowBufferSummary,
+    pub tile_cache: ServerTileCacheSummary,
+    pub link_estimator: LinkEstimatorSummary,
+    pub frame_counters: FrameCountersSummary,
+    pub local_shm: LocalShmServerStats,
+    pub local_dmabuf: LocalDmabufServerStats,
+}
+
+/// Mapping from a remote Wayland surface on `wprsd` to its host `wl_surface`
+/// protocol ID and active buffer transport on `wprsc`.
+#[derive(Debug, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
+pub struct SurfaceIdMapping {
+    pub client_id: u64,
+    pub remote_surface_id: u64,
+    pub host_object_id: u32,
+    pub role: String,
+    pub size: Option<[i32; 2]>,
+    pub buffer_kind: String,
+}
+
+/// Read-only live telemetry snapshot returned by `wprsc` for
+/// [`WprscControlRequest::Info`].
+#[derive(Debug, Clone, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]
+pub struct WprscInfo {
+    pub build: BuildInfo,
+    pub pid: u32,
+    pub connected: bool,
+    pub transport_closed: bool,
+    pub local_fd_channel_active: bool,
+    pub session_locked: bool,
+    pub compression_mode: CompressionMode,
+    pub capabilities: Option<Capabilities>,
+    pub tile_cache: ClientTileCacheSummary,
+    pub local_shm_pools: usize,
+    pub local_dmabuf_buffers: usize,
+    pub local_dmabuf_timelines: usize,
+    pub surfaces: Vec<SurfaceIdMapping>,
+    pub server_info: Option<WprsdInfo>,
+    pub server_info_error: Option<String>,
+}
+
+struct ControlReplySlot<T> {
+    result: Option<Result<T>>,
+    receiver_dropped: bool,
+    sender_dropped: bool,
+}
+
+/// One-shot reply sender passed from a control socket handler thread into a
+/// daemon's `calloop` event loop.
+pub struct ControlReplySender<T> {
+    inner: Arc<(Mutex<ControlReplySlot<T>>, Condvar)>,
+}
+
+impl<T> ControlReplySender<T> {
+    /// Returns `true` if the waiting receiver has already dropped or timed out.
+    pub fn is_closed(&self) -> bool {
+        self.inner.0.lock().unwrap().receiver_dropped
+    }
+
+    /// Delivers `result` to the waiting receiver and wakes it immediately.
+    pub fn send(self, result: Result<T>) {
+        let mut guard = self.inner.0.lock().unwrap();
+        guard.result = Some(result);
+        guard.sender_dropped = true;
+        drop(guard);
+        self.inner.1.notify_one();
+    }
+}
+
+impl<T> Drop for ControlReplySender<T> {
+    fn drop(&mut self) {
+        let mut guard = self.inner.0.lock().unwrap();
+        if !guard.sender_dropped {
+            guard.sender_dropped = true;
+            drop(guard);
+            self.inner.1.notify_one();
+        }
+    }
+}
+
+/// One-shot reply receiver paired with [`ControlReplySender`].
+pub struct ControlReplyReceiver<T> {
+    inner: Arc<(Mutex<ControlReplySlot<T>>, Condvar)>,
+}
+
+impl<T> ControlReplyReceiver<T> {
+    /// Returns the delivered result without blocking if already available.
+    pub fn try_recv(&self) -> Option<Result<T>> {
+        let mut guard = self.inner.0.lock().unwrap();
+        if let Some(res) = guard.result.take() {
+            return Some(res);
+        }
+        if guard.sender_dropped {
+            return Some(Err(anyhow!(
+                "Control request was closed before a reply was sent."
+            )));
+        }
+        None
+    }
+
+    /// Waits up to `timeout` for the daemon event loop to deliver a reply.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<T> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.inner.0.lock().unwrap();
+        loop {
+            if let Some(res) = guard.result.take() {
+                return res;
+            }
+            if guard.sender_dropped {
+                bail!("Control request was closed before a reply was sent.");
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                bail!("Timed out waiting for control request reply.");
+            };
+            let (next_guard, wait_res) = self.inner.1.wait_timeout(guard, remaining).unwrap();
+            guard = next_guard;
+            if wait_res.timed_out() {
+                if let Some(res) = guard.result.take() {
+                    return res;
+                }
+                if guard.sender_dropped {
+                    bail!("Control request was closed before a reply was sent.");
+                }
+                bail!("Timed out waiting for control request reply.");
+            }
+        }
+    }
+}
+
+impl<T> Drop for ControlReplyReceiver<T> {
+    fn drop(&mut self) {
+        self.inner.0.lock().unwrap().receiver_dropped = true;
+    }
+}
+
+/// Creates a paired one-shot channel for awaiting control command replies from
+/// a daemon's `calloop` event loop.
+pub fn control_reply_channel<T>() -> (ControlReplySender<T>, ControlReplyReceiver<T>) {
+    let inner = Arc::new((
+        Mutex::new(ControlReplySlot {
+            result: None,
+            receiver_dropped: false,
+            sender_dropped: false,
+        }),
+        Condvar::new(),
+    ));
+    (
+        ControlReplySender {
+            inner: Arc::clone(&inner),
+        },
+        ControlReplyReceiver { inner },
+    )
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, serde_derive::Deserialize, serde_derive::Serialize)]

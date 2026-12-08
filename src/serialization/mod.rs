@@ -130,7 +130,16 @@ impl ClientId {
 }
 
 #[derive(
-    Debug, Default, Clone, Eq, PartialEq, Archive, Deserialize, Serialize, serde_derive::Serialize,
+    Debug,
+    Default,
+    Clone,
+    Eq,
+    PartialEq,
+    Archive,
+    Deserialize,
+    Serialize,
+    serde_derive::Deserialize,
+    serde_derive::Serialize,
 )]
 pub struct Capabilities {
     pub xwayland: bool,
@@ -244,6 +253,12 @@ pub enum Request {
         conn_id: u64,
         write_eof: bool,
     },
+    /// Reply to a prior [`Event::QueryServerInfo`] carrying a JSON-encoded
+    /// `WprsdInfo` snapshot from `wprsd`.
+    ServerInfo {
+        request_id: u64,
+        payload_json: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Deserialize, Serialize)]
@@ -321,6 +336,11 @@ pub enum Event {
     LoopbackClose {
         conn_id: u64,
         write_eof: bool,
+    },
+    /// Requests a read-only JSON telemetry snapshot ([`Request::ServerInfo`])
+    /// from `wprsd`.
+    QueryServerInfo {
+        request_id: u64,
     },
 }
 
@@ -411,7 +431,8 @@ impl Serializable for Request {
             | Self::LocalShmPoolResize { .. }
             | Self::LocalDmabufDestroyBuffer { .. }
             | Self::LocalDmabufDestroyTimeline { .. }
-            | Self::OpenUrl(_) => OutboundPriority::Normal,
+            | Self::OpenUrl(_)
+            | Self::ServerInfo { .. } => OutboundPriority::Normal,
         }
     }
 }
@@ -473,7 +494,8 @@ impl Serializable for Event {
             | Self::SessionLocked(_)
             | Self::SetCompressionMode(_)
             | Self::SetTileCacheConfig(_)
-            | Self::OpenUrlResult(_) => OutboundPriority::Normal,
+            | Self::OpenUrlResult(_)
+            | Self::QueryServerInfo { .. } => OutboundPriority::Normal,
         }
     }
 
@@ -521,7 +543,8 @@ fn enlarge_socket_buffer<F: AsFd>(fd: &F) {
     socket::setsockopt(fd, SndBuf, &wmem_max).warn_and_ignore(loc!());
 }
 
-pub(crate) fn serialization_version() -> &'static str {
+/// Returns the build-time schema hash covering all wire serialization types.
+pub fn serialization_version() -> &'static str {
     env!("SERIALIZATION_TREE_HASH")
 }
 

@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
@@ -38,6 +39,7 @@ use crate::client::proto_conv::IntoSctk;
 use crate::client::shm_pool::ShmBuffer;
 use crate::client::shm_pool::ShmSlotPool;
 use crate::client_utils::DecodedDamage;
+use crate::control_server::ClientTileCacheSummary;
 use crate::filtering;
 use crate::filtering::ValidatedTileStream;
 use crate::prelude::*;
@@ -433,12 +435,31 @@ fn fill_single_pixel_shm_buffer(
     Ok(buf)
 }
 
+fn snapshot_client_tile_cache(cache: &filtering::ClientTileCache) -> ClientTileCacheSummary {
+    let active_l2 = cache.active_l2();
+    ClientTileCacheSummary {
+        enabled: active_l2.is_enabled(),
+        l1_entries: cache.l1_occupied_slots(),
+        l1_bytes: cache.l1_used_bytes(),
+        l1_budget_bytes: cache.configured_l1_bytes(),
+        l2_entries: cache.occupied_slots(),
+        l2_max_entries: active_l2.max_slots as usize,
+        l2_bytes: cache.used_bytes(),
+        l2_budget_bytes: active_l2.l2_budget_bytes as usize,
+        small_entries: cache.small_slots(),
+        main_entries: cache.main_slots(),
+        resumed: false,
+        last_applied_seq: 0,
+    }
+}
+
 fn decode_worker_loop(
     cmd_rx: Receiver<DecodeCommand>,
     result_tx: channel::Sender<DecodeResult>,
     mut pool: ShmSlotPool,
     mut decompressor: ShardingDecompressor,
     mut tile_cache: filtering::ClientTileCache,
+    tile_cache_snapshot: Arc<Mutex<ClientTileCacheSummary>>,
 ) {
     let mut video_decoders = VideoDecoderMap::new();
     loop {
@@ -476,6 +497,7 @@ fn decode_worker_loop(
                     &mut decompressor,
                     &mut tile_cache,
                 );
+                *tile_cache_snapshot.lock().unwrap() = snapshot_client_tile_cache(&tile_cache);
                 let cache_outcome = match &outcome {
                     Ok(_) => {
                         if cache_seq != 0 || had_reset {
@@ -559,6 +581,7 @@ fn decode_worker_loop(
             DecodeCommand::ClearTileCache => {
                 tile_cache.clear_and_trim();
                 video_decoders.clear();
+                *tile_cache_snapshot.lock().unwrap() = snapshot_client_tile_cache(&tile_cache);
             },
             DecodeCommand::ClearVideoDecoders => {
                 video_decoders.clear();
@@ -567,6 +590,7 @@ fn decode_worker_loop(
             #[cfg(test)]
             DecodeCommand::Inspect(f) => {
                 f(&mut pool, &mut tile_cache);
+                *tile_cache_snapshot.lock().unwrap() = snapshot_client_tile_cache(&tile_cache);
             },
         }
     }
@@ -581,6 +605,7 @@ pub(crate) struct DecodePipeline {
     pending_ordered_requests: VecDeque<RecvType<Request>>,
     cmd_tx: Option<Arc<Sender<DecodeCommand>>>,
     result_rx: Option<Channel<DecodeResult>>,
+    tile_cache_snapshot: Arc<Mutex<ClientTileCacheSummary>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -590,6 +615,8 @@ impl DecodePipeline {
         decompressor: ShardingDecompressor,
         tile_cache: filtering::ClientTileCache,
     ) -> Result<Self> {
+        let tile_cache_snapshot = Arc::new(Mutex::new(snapshot_client_tile_cache(&tile_cache)));
+        let worker_snapshot = Arc::clone(&tile_cache_snapshot);
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let cmd_tx = Arc::new(cmd_tx);
         let weak_cmd_tx = Arc::downgrade(&cmd_tx);
@@ -603,7 +630,14 @@ impl DecodePipeline {
         let worker = thread::Builder::new()
             .name("wprsc-decode".to_string())
             .spawn(move || {
-                decode_worker_loop(cmd_rx, result_tx, pool, decompressor, tile_cache);
+                decode_worker_loop(
+                    cmd_rx,
+                    result_tx,
+                    pool,
+                    decompressor,
+                    tile_cache,
+                    worker_snapshot,
+                );
             })
             .context(loc!(), "failed to spawn wprsc-decode worker thread")?;
 
@@ -613,8 +647,13 @@ impl DecodePipeline {
             pending_ordered_requests: VecDeque::new(),
             cmd_tx: Some(cmd_tx),
             result_rx: Some(result_rx),
+            tile_cache_snapshot,
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn tile_cache_summary(&self) -> ClientTileCacheSummary {
+        *self.tile_cache_snapshot.lock().unwrap()
     }
 
     pub(crate) fn take_result_channel(&mut self) -> Option<Channel<DecodeResult>> {

@@ -7,6 +7,7 @@ import datetime
 import getpass
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -20,7 +21,7 @@ import sys
 import tempfile
 import time
 from types import TracebackType
-from typing import TypeVar, overload
+from typing import Any, TypeVar, overload
 
 
 original_excepthook = sys.excepthook
@@ -59,6 +60,38 @@ def _positive_int(arg: str) -> int:
   if value <= 0:
     raise argparse.ArgumentTypeError(
         f'Expected a positive integer, got {arg!r}.'
+    )
+  else:
+    return value
+
+
+def _positive_float(arg: str) -> float:
+  try:
+    value = float(arg)
+  except ValueError as ex:
+    raise argparse.ArgumentTypeError(
+        f'Expected a positive number, got {arg!r}.'
+    ) from ex
+
+  if not math.isfinite(value) or value <= 0.0:
+    raise argparse.ArgumentTypeError(
+        f'Expected a positive number, got {arg!r}.'
+    )
+  else:
+    return value
+
+
+def _jpeg_quality(arg: str) -> int:
+  try:
+    value = int(arg)
+  except ValueError as ex:
+    raise argparse.ArgumentTypeError(
+        f'Expected an integer between 1 and 100, got {arg!r}.'
+    ) from ex
+
+  if not 1 <= value <= 100:
+    raise argparse.ArgumentTypeError(
+        f'Expected an integer between 1 and 100, got {arg!r}.'
     )
   else:
     return value
@@ -1265,6 +1298,32 @@ def _format_wprsc_log_guidance(
     return f'Run `{logs_cmd}` for details.'
 
 
+def _send_control_request(
+    sock_path: str,
+    payload: Mapping[str, object],
+    timeout_s: float = 10.0,
+) -> str:
+  wire = json.dumps(payload, separators=(',', ':'))
+  if '\n' in wire:
+    raise ValueError('Control request JSON must not contain newlines.')
+
+  with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(timeout_s)
+    s.connect(sock_path)
+    with s.makefile('rw', encoding='utf-8') as f:
+      f.write(f'{wire}\n')
+      f.flush()
+      line = f.readline().strip()
+
+  if not line:
+    raise ConnectionResetError(
+        'Control socket closed before returning a response.'
+    )
+
+  resp = Response.from_json(line)
+  return resp.payload_if_ok()
+
+
 def query_capabilities(
     args: argparse.Namespace, session: SessionRecord | None = None
 ) -> Capabilities | None:
@@ -1273,19 +1332,9 @@ def query_capabilities(
   # Wait for wprsc to start and connect through the control socket.
   for attempt in range(max_attempts):
     try:
-      with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(10.0)
-        s.connect(ctrl_sock)
-        with s.makefile('rw', encoding='utf-8') as f:
-          f.write('caps\n')
-          f.flush()
-          line = f.readline().strip()
-
-      if not line:
-        raise ConnectionResetError(
-            'Control socket closed before returning a response.'
-        )
-
+      payload = _send_control_request(
+          ctrl_sock, {'cmd': 'caps'}, timeout_s=10.0
+      )
     except (FileNotFoundError, ConnectionError, TimeoutError) as ex:
       if session is not None and not is_session_alive(session):
         raise RuntimeError(
@@ -1303,8 +1352,7 @@ def query_capabilities(
 
       time.sleep(1)
     else:
-      resp = Response.from_json(line)
-      return Capabilities.from_json(resp.payload_if_ok())
+      return Capabilities.from_json(payload)
 
   raise RuntimeError('Failed to query wprsc capabilities.')
 
@@ -1879,8 +1927,1243 @@ def show_logs(args: argparse.Namespace) -> int:
     return 1
 
 
+_LOCAL_DOCTOR_ENV_VARS = (
+    'WAYLAND_DISPLAY',
+    'DISPLAY',
+    'XDG_RUNTIME_DIR',
+    'XDG_CURRENT_DESKTOP',
+    'XDG_SESSION_TYPE',
+)
+_REMOTE_DOCTOR_ENV_VARS = (
+    'WAYLAND_DISPLAY',
+    'DISPLAY',
+    'XDG_RUNTIME_DIR',
+)
+_DEFAULT_HYBRID_QUALITY = 90
+_DEFAULT_HYBRID_SUBSAMP = '444'
+_SUBSAMP_TO_RUST = {
+    '444': 'Sub444',
+    '422': 'Sub422',
+    '420': 'Sub420',
+}
+_RUST_TO_SUBSAMP = {
+    'Sub444': '444',
+    'Sub422': '422',
+    'Sub420': '420',
+}
+_REMOTE_INFO_PROBE = (
+    f'{_REMOTE_DIR_RESOLVE}; '
+    'need_info="$1"; '
+    'uid=$(id -u 2>/dev/null || true); '
+    'printf "REMOTE_UID=%s\\n" "$uid"; '
+    'printf "REMOTE_SOCKET_DIR=%s\\n" "$dir"; '
+    'printf "ENV_WAYLAND_DISPLAY=%s\\n" "${WAYLAND_DISPLAY:-}"; '
+    'printf "ENV_DISPLAY=%s\\n" "${DISPLAY:-}"; '
+    'printf "ENV_XDG_RUNTIME_DIR=%s\\n" "${XDG_RUNTIME_DIR:-}"; '
+    'wprsd_bin=$(command -v wprsd 2>/dev/null || true); '
+    'printf "WPRSD_PATH=%s\\n" "$wprsd_bin"; '
+    'if [ -n "$wprsd_bin" ]; then '
+    '  build_json=$("$wprsd_bin" --build-info 2>/dev/null || true); '
+    '  printf "WPRSD_BUILD_INFO=%s\\n" "$build_json"; '
+    'fi; '
+    'for name in wprs.sock wprsd-ctrl.sock; do '
+    '  p="$dir/$name"; '
+    '  if [ -e "$p" ] || [ -L "$p" ]; then '
+    '    st=$(stat -c "%F|%a|%u" "$p" 2>/dev/null || true); '
+    '    printf "SOCK_%s=%s|%s\\n" "$name" "$p" "$st"; '
+    '  else '
+    '    printf "SOCK_%s=%s|missing\\n" "$name" "$p"; '
+    '  fi; '
+    'done; '
+    'if [ "$need_info" = 1 ] && [ -S "$dir/wprsd-ctrl.sock" ]'
+    ' && command -v python3 >/dev/null 2>&1; then '
+    '  python3 - "$dir/wprsd-ctrl.sock" <<\'PY\'\n'
+    'import json, socket, sys\n'
+    'try:\n'
+    '  with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n'
+    '    s.settimeout(3.0)\n'
+    '    s.connect(sys.argv[1])\n'
+    '    with s.makefile("rw", encoding="utf-8") as f:\n'
+    '      f.write(json.dumps({"cmd": "info"}, separators=(",", ":")) + "\\n")\n'
+    '      f.flush()\n'
+    '      line = f.readline().strip()\n'
+    '  resp = json.loads(line)\n'
+    '  if resp.get("status") == "Ok":\n'
+    '    print("WPRSD_INFO=" + resp["payload"])\n'
+    '  else:\n'
+    '    print("WPRSD_INFO_ERR=" + str(resp.get("payload", "error")))\n'
+    'except Exception as ex:\n'
+    '  print("WPRSD_INFO_ERR=" + str(ex))\n'
+    'PY\n'
+    'fi'
+)
+
+
+def _resolve_binary_path(binary_arg: str) -> str | None:
+  if os.path.sep in binary_arg:
+    return (
+        os.path.abspath(binary_arg)
+        if os.path.isfile(binary_arg) and os.access(binary_arg, os.X_OK)
+        else None
+    )
+  else:
+    return shutil.which(binary_arg)
+
+
+def _resolve_local_wprsd_binary_path(wprsc_arg: str) -> str | None:
+  found = shutil.which('wprsd')
+  if found is not None:
+    return found
+
+  wprsc_dir = os.path.dirname(wprsc_arg)
+  if wprsc_dir:
+    candidate = os.path.join(wprsc_dir, 'wprsd')
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+      return os.path.abspath(candidate)
+
+  return None
+
+
+def _probe_local_binary(binary_arg: str) -> dict[str, Any]:
+  resolved = _resolve_binary_path(binary_arg)
+  if resolved is None:
+    return {
+        'path': None,
+        'build_info': None,
+        'error': f'Binary {binary_arg!r} not found.',
+    }
+
+  try:
+    proc = subprocess.run(
+        [resolved, '--build-info'],
+        env=os.environ,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+  except (OSError, subprocess.TimeoutExpired) as ex:
+    return {
+        'path': resolved,
+        'build_info': None,
+        'error': f'Failed running {resolved} --build-info: {ex}',
+    }
+
+  if proc.returncode != 0:
+    detail = (proc.stderr or proc.stdout).strip()
+    suffix = f': {detail}' if detail else ''
+    return {
+        'path': resolved,
+        'build_info': None,
+        'error': (
+            f'{resolved} --build-info exited with status'
+            f' {proc.returncode}{suffix}'
+        ),
+    }
+
+  try:
+    parsed = json.loads(proc.stdout.strip())
+  except ValueError as ex:
+    return {
+        'path': resolved,
+        'build_info': None,
+        'error': f'Invalid JSON from {resolved} --build-info: {ex}',
+    }
+
+  if not isinstance(parsed, dict):
+    return {
+        'path': resolved,
+        'build_info': None,
+        'error': f'Expected JSON object from {resolved} --build-info.',
+    }
+  else:
+    return {
+        'path': resolved,
+        'build_info': parsed,
+        'error': None,
+    }
+
+
+def _stat_kind(mode: int) -> str:
+  if stat.S_ISSOCK(mode):
+    return 'socket'
+  elif stat.S_ISREG(mode):
+    return 'regular_file'
+  elif stat.S_ISDIR(mode):
+    return 'directory'
+  elif stat.S_ISLNK(mode):
+    return 'symlink'
+  else:
+    return 'other'
+
+
+def _inspect_local_socket(path: str) -> dict[str, Any]:
+  try:
+    st = os.stat(path)
+  except FileNotFoundError:
+    try:
+      lst = os.lstat(path)
+    except FileNotFoundError:
+      return {
+          'path': path,
+          'exists': False,
+          'kind': 'missing',
+          'mode': None,
+          'owner_uid': None,
+          'owner_matches': None,
+          'error': None,
+      }
+    except OSError as ex:
+      return {
+          'path': path,
+          'exists': False,
+          'kind': 'error',
+          'mode': None,
+          'owner_uid': None,
+          'owner_matches': None,
+          'error': str(ex),
+      }
+    else:
+      return {
+          'path': path,
+          'exists': False,
+          'kind': 'dangling_symlink' if stat.S_ISLNK(lst.st_mode) else 'missing',
+          'mode': f'0{stat.S_IMODE(lst.st_mode):03o}',
+          'owner_uid': lst.st_uid,
+          'owner_matches': lst.st_uid == os.getuid(),
+          'error': None,
+      }
+
+  except OSError as ex:
+    return {
+        'path': path,
+        'exists': False,
+        'kind': 'error',
+        'mode': None,
+        'owner_uid': None,
+        'owner_matches': None,
+        'error': str(ex),
+    }
+  else:
+    return {
+        'path': path,
+        'exists': True,
+        'kind': _stat_kind(st.st_mode),
+        'mode': f'0{stat.S_IMODE(st.st_mode):03o}',
+        'owner_uid': st.st_uid,
+        'owner_matches': st.st_uid == os.getuid(),
+        'error': None,
+    }
+
+
+def _query_control_json(
+    sock_path: str,
+    payload: Mapping[str, object],
+    timeout_s: float = 5.0,
+) -> tuple[dict[str, Any] | None, str | None]:
+  try:
+    raw = _send_control_request(sock_path, payload, timeout_s=timeout_s)
+    parsed = json.loads(raw)
+  except (OSError, ValueError, RuntimeError) as ex:
+    return None, str(ex)
+
+  if not isinstance(parsed, dict):
+    return None, 'Control socket returned non-object JSON payload.'
+  else:
+    return parsed, None
+
+
+def _check_ssh_control_master_silent(args: argparse.Namespace) -> bool:
+  cmd = (
+      ssh_common_args()
+      + list(args.additional_ssh_tunnel_args)
+      + ['-O', 'check', args.destination]
+  )
+  try:
+    proc = subprocess.run(
+        cmd,
+        env=os.environ,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=2,
+    )
+  except (OSError, subprocess.TimeoutExpired):
+    return False
+  else:
+    return proc.returncode == 0
+
+
+def _map_remote_stat_kind(raw_kind: str) -> str:
+  lowered = raw_kind.strip().lower()
+  if 'socket' in lowered:
+    return 'socket'
+  elif 'regular' in lowered:
+    return 'regular_file'
+  elif 'directory' in lowered:
+    return 'directory'
+  elif 'link' in lowered:
+    return 'symlink'
+  elif lowered == 'missing':
+    return 'missing'
+  else:
+    return lowered or 'other'
+
+
+def _parse_remote_info_probe(stdout: str) -> dict[str, Any]:
+  result: dict[str, Any] = {
+      'reachable': True,
+      'error': None,
+      'remote_uid': None,
+      'socket_dir': None,
+      'env': {var: None for var in _REMOTE_DOCTOR_ENV_VARS},
+      'wprsd_binary': {
+          'path': None,
+          'build_info': None,
+          'error': None,
+      },
+      'sockets': {},
+      'server_info': None,
+      'server_info_error': None,
+  }
+  remote_uid: int | None = None
+  raw_sockets: list[tuple[str, str]] = []
+
+  for line in stdout.splitlines():
+    key, sep, value = line.partition('=')
+    if not sep:
+      continue
+
+    if key == 'REMOTE_UID':
+      try:
+        remote_uid = int(value.strip())
+      except ValueError:
+        remote_uid = None
+
+      result['remote_uid'] = remote_uid
+    elif key == 'REMOTE_SOCKET_DIR':
+      result['socket_dir'] = value.strip() or None
+    elif key.startswith('ENV_'):
+      env_name = key.removeprefix('ENV_')
+      if env_name in _REMOTE_DOCTOR_ENV_VARS:
+        result['env'][env_name] = value if value else None
+
+    elif key == 'WPRSD_PATH':
+      path_val = value.strip() or None
+      result['wprsd_binary']['path'] = path_val
+      if path_val is None:
+        result['wprsd_binary']['error'] = 'Remote wprsd binary not found in PATH.'
+
+    elif key == 'WPRSD_BUILD_INFO':
+      raw_json = value.strip()
+      if raw_json:
+        try:
+          parsed = json.loads(raw_json)
+        except ValueError as ex:
+          result['wprsd_binary']['error'] = (
+              f'Invalid JSON from remote wprsd --build-info: {ex}'
+          )
+        else:
+          if isinstance(parsed, dict):
+            result['wprsd_binary']['build_info'] = parsed
+            result['wprsd_binary']['error'] = None
+          else:
+            result['wprsd_binary']['error'] = (
+                'Expected JSON object from remote wprsd --build-info.'
+            )
+
+      elif result['wprsd_binary']['path'] is not None:
+        result['wprsd_binary']['error'] = (
+            'Remote wprsd did not return output for --build-info.'
+        )
+
+    elif key.startswith('SOCK_'):
+      raw_sockets.append((key.removeprefix('SOCK_'), value))
+    elif key == 'WPRSD_INFO':
+      try:
+        parsed_info = json.loads(value)
+      except ValueError as ex:
+        result['server_info_error'] = f'Invalid remote wprsd info JSON: {ex}'
+      else:
+        if isinstance(parsed_info, dict):
+          result['server_info'] = parsed_info
+        else:
+          result['server_info_error'] = (
+              'Remote wprsd info payload was not a JSON object.'
+          )
+
+    elif key == 'WPRSD_INFO_ERR':
+      result['server_info_error'] = value.strip() or 'Remote wprsd info failed.'
+
+  for sock_name, raw_val in raw_sockets:
+    parts = raw_val.split('|')
+    sock_path = parts[0]
+    if len(parts) == 2 and parts[1] == 'missing':
+      result['sockets'][sock_name] = {
+          'path': sock_path,
+          'exists': False,
+          'kind': 'missing',
+          'mode': None,
+          'owner_uid': None,
+          'owner_matches': None,
+          'error': None,
+      }
+    elif len(parts) >= 4:
+      kind = _map_remote_stat_kind(parts[1])
+      raw_mode = parts[2].strip()
+      mode_str = f'0{raw_mode.zfill(3)}' if raw_mode else None
+      try:
+        owner_uid = int(parts[3].strip())
+      except ValueError:
+        owner_uid = None
+
+      owner_matches = (
+          owner_uid == remote_uid
+          if owner_uid is not None and remote_uid is not None
+          else None
+      )
+      result['sockets'][sock_name] = {
+          'path': sock_path,
+          'exists': True,
+          'kind': kind,
+          'mode': mode_str,
+          'owner_uid': owner_uid,
+          'owner_matches': owner_matches,
+          'error': None,
+      }
+    else:
+      result['sockets'][sock_name] = {
+          'path': sock_path,
+          'exists': False,
+          'kind': 'unknown',
+          'mode': None,
+          'owner_uid': None,
+          'owner_matches': None,
+          'error': f'Unparsed remote stat output: {raw_val!r}',
+      }
+
+  return result
+
+
+def _probe_remote_doctor(
+    args: argparse.Namespace,
+    *,
+    need_server_info: bool,
+    control_master_up: bool | None = None,
+) -> dict[str, Any]:
+  if control_master_up is None:
+    control_master_up = _check_ssh_control_master_silent(args)
+
+  control_path = os.path.join(socket_dir(), 'ssh', 'wprs-%C')
+  ssh_cmd = [
+      'ssh',
+      '-o', 'ControlMaster=no',
+      '-o', 'ControlPersist=no',
+      '-o', f'ControlPath={control_path}',
+      '-o', 'BatchMode=yes',
+      '-o', 'ConnectTimeout=3',
+      '-o', 'Compression=no',
+      *args.additional_ssh_tunnel_args,
+      *args.additional_ssh_command_args,
+      args.destination,
+      shlex.join([
+          'sh',
+          '-c',
+          _REMOTE_INFO_PROBE,
+          '_',
+          '1' if need_server_info else '0',
+      ]),
+  ]
+  try:
+    proc = subprocess.run(
+        ssh_cmd,
+        env=os.environ,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+  except (OSError, subprocess.TimeoutExpired) as ex:
+    return {
+        'reachable': False,
+        'control_master_active': control_master_up,
+        'error': f'SSH probe failed: {ex}',
+        'remote_uid': None,
+        'socket_dir': None,
+        'env': {var: None for var in _REMOTE_DOCTOR_ENV_VARS},
+        'wprsd_binary': {
+            'path': None,
+            'build_info': None,
+            'error': None,
+        },
+        'sockets': {},
+        'server_info': None,
+        'server_info_error': None,
+    }
+
+  if proc.returncode != 0:
+    detail = (proc.stderr or proc.stdout).strip()
+    return {
+        'reachable': False,
+        'control_master_active': control_master_up,
+        'error': (
+            f'SSH probe exited with status {proc.returncode}'
+            + (f': {detail}' if detail else '.')
+        ),
+        'remote_uid': None,
+        'socket_dir': None,
+        'env': {var: None for var in _REMOTE_DOCTOR_ENV_VARS},
+        'wprsd_binary': {
+            'path': None,
+            'build_info': None,
+            'error': None,
+        },
+        'sockets': {},
+        'server_info': None,
+        'server_info_error': None,
+    }
+
+  parsed = _parse_remote_info_probe(proc.stdout)
+  parsed['control_master_active'] = control_master_up
+  return parsed
+
+
+def _session_record_summary(record: SessionRecord) -> dict[str, Any]:
+  return {
+      'destination': record.destination,
+      'destination_hash': record.destination_hash,
+      'transport': record.transport,
+      'alive': is_session_alive(record),
+      'supervisor': record.supervisor,
+      'pid': record.pid,
+      'unit_name': record.unit_name,
+      'socket_path': record.socket_path,
+      'control_socket_path': record.control_socket_path,
+      'log_file': record.log_file,
+      'started_at': record.started_at,
+  }
+
+
+def _extract_schema_hash(
+    live_info: Mapping[str, Any] | None,
+    binary_probe: Mapping[str, Any] | None,
+) -> str | None:
+  if isinstance(live_info, Mapping):
+    build = live_info.get('build')
+    if isinstance(build, Mapping):
+      schema = build.get('schema_hash')
+      if isinstance(schema, str) and schema:
+        return schema
+
+  if isinstance(binary_probe, Mapping):
+    build = binary_probe.get('build_info')
+    if isinstance(build, Mapping):
+      schema = build.get('schema_hash')
+      if isinstance(schema, str) and schema:
+        return schema
+
+  return None
+
+
+def collect_info_snapshot(
+    args: argparse.Namespace,
+    *,
+    cached_remote_doctor: dict[str, Any] | None = None,
+    allow_remote_probe: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+  """Collects a strictly read-only live + doctor diagnostics snapshot."""
+  destination: str | None = args.destination
+  local_env = {var: os.getenv(var) for var in _LOCAL_DOCTOR_ENV_VARS}
+  local_wprsc_bin = _probe_local_binary(args.wprsc_path)
+
+  if destination is None:
+    local_wprsd_path = _resolve_local_wprsd_binary_path(args.wprsc_path)
+    local_wprsd_bin = (
+        _probe_local_binary(local_wprsd_path)
+        if local_wprsd_path is not None
+        else {
+            'path': None,
+            'build_info': None,
+            'error': "Binary 'wprsd' not found.",
+        }
+    )
+    wprsd_dir = local_wprsd_socket_dir()
+    wprsd_sock_path = os.path.join(wprsd_dir, 'wprs.sock')
+    wprsd_ctrl_path = os.path.join(wprsd_dir, 'wprsd-ctrl.sock')
+    local_sockets = {
+        'wprs.sock': _inspect_local_socket(wprsd_sock_path),
+        'wprsd-ctrl.sock': _inspect_local_socket(wprsd_ctrl_path),
+    }
+    server_info: dict[str, Any] | None = None
+    server_info_error: str | None = None
+    if local_sockets['wprsd-ctrl.sock']['kind'] == 'socket':
+      server_info, server_info_error = _query_control_json(
+          wprsd_ctrl_path, {'cmd': 'info'}
+      )
+
+    recorded_sessions = [
+        _session_record_summary(record) for _, record in load_all_sessions()
+    ]
+    local_schema = _extract_schema_hash(None, local_wprsc_bin)
+    server_schema = _extract_schema_hash(server_info, local_wprsd_bin)
+    schema_match = (
+        local_schema == server_schema
+        if local_schema is not None and server_schema is not None
+        else None
+    )
+    snapshot: dict[str, Any] = {
+        'destination': None,
+        'transport': 'local',
+        'schema_match': schema_match,
+        'local': {
+            'wprsc_binary': local_wprsc_bin,
+            'wprsd_binary': local_wprsd_bin,
+            'env': local_env,
+            'sockets': local_sockets,
+            'session': None,
+            'sessions': recorded_sessions,
+        },
+        'remote': None,
+        'client_info': None,
+        'client_info_error': None,
+        'server_info': server_info,
+        'server_info_error': server_info_error,
+    }
+    return snapshot, None
+
+  local_dest = is_local_destination(args)
+  record = _find_session_for_logs(args)
+  session_summary = (
+      _session_record_summary(record) if record is not None else None
+  )
+
+  wprs_sock_path: str | None = None
+  wprsc_ctrl_path: str | None = None
+  if record is not None:
+    wprs_sock_path = record.socket_path
+    wprsc_ctrl_path = record.control_socket_path
+  else:
+    try:
+      wprs_sock_path = get_wprs_socket_path(args)
+      wprsc_ctrl_path = get_wprs_control_socket_path(args)
+    except (subprocess.CalledProcessError, OSError):
+      wprs_sock_path = None
+      wprsc_ctrl_path = None
+
+  local_sockets = {}
+  if wprs_sock_path is not None:
+    local_sockets['wprs.sock'] = _inspect_local_socket(wprs_sock_path)
+
+  if wprsc_ctrl_path is not None:
+    local_sockets['wprsc-ctrl.sock'] = _inspect_local_socket(wprsc_ctrl_path)
+
+  wprsd_ctrl_path: str | None = None
+  local_wprsd_bin: dict[str, Any] | None = None
+  if local_dest:
+    local_wprsd_path = _resolve_local_wprsd_binary_path(args.wprsc_path)
+    local_wprsd_bin = (
+        _probe_local_binary(local_wprsd_path)
+        if local_wprsd_path is not None
+        else {
+            'path': None,
+            'build_info': None,
+            'error': "Binary 'wprsd' not found.",
+        }
+    )
+    wprsd_ctrl_path = os.path.join(local_wprsd_socket_dir(), 'wprsd-ctrl.sock')
+    local_sockets['wprsd-ctrl.sock'] = _inspect_local_socket(wprsd_ctrl_path)
+
+  client_info: dict[str, Any] | None = None
+  client_info_error: str | None = None
+  server_info = None
+  server_info_error = None
+
+  if (
+      wprsc_ctrl_path is not None
+      and local_sockets.get('wprsc-ctrl.sock', {}).get('kind') == 'socket'
+  ):
+    client_info, client_info_error = _query_control_json(
+        wprsc_ctrl_path, {'cmd': 'info', 'include_server': True}
+    )
+    if client_info is not None:
+      raw_server = client_info.get('server_info')
+      if isinstance(raw_server, dict):
+        server_info = raw_server
+
+      raw_server_err = client_info.get('server_info_error')
+      if isinstance(raw_server_err, str):
+        server_info_error = raw_server_err
+
+  remote_doctor: dict[str, Any] | None = cached_remote_doctor
+  if local_dest:
+    if (
+        server_info is None
+        and wprsd_ctrl_path is not None
+        and local_sockets.get('wprsd-ctrl.sock', {}).get('kind') == 'socket'
+    ):
+      server_info, server_info_error = _query_control_json(
+          wprsd_ctrl_path, {'cmd': 'info'}
+      )
+
+  else:
+    need_remote_server_info = server_info is None
+    if allow_remote_probe or need_remote_server_info:
+      control_master_up = _check_ssh_control_master_silent(args)
+      if control_master_up or client_info is None or need_remote_server_info:
+        remote_doctor = _probe_remote_doctor(
+            args,
+            need_server_info=need_remote_server_info,
+            control_master_up=control_master_up,
+        )
+
+    if server_info is None and remote_doctor is not None:
+      probed_server = remote_doctor.get('server_info')
+      if isinstance(probed_server, dict):
+        server_info = probed_server
+        server_info_error = None
+      elif isinstance(remote_doctor.get('server_info_error'), str):
+        server_info_error = remote_doctor['server_info_error']
+
+  local_schema = _extract_schema_hash(client_info, local_wprsc_bin)
+  server_bin_probe = (
+      local_wprsd_bin
+      if local_dest
+      else (
+          remote_doctor.get('wprsd_binary')
+          if remote_doctor is not None
+          else None
+      )
+  )
+  server_schema = _extract_schema_hash(server_info, server_bin_probe)
+  schema_match = (
+      local_schema == server_schema
+      if local_schema is not None and server_schema is not None
+      else None
+  )
+
+  snapshot = {
+      'destination': destination,
+      'transport': 'local' if local_dest else 'ssh',
+      'schema_match': schema_match,
+      'local': {
+          'wprsc_binary': local_wprsc_bin,
+          'wprsd_binary': local_wprsd_bin,
+          'env': local_env,
+          'sockets': local_sockets,
+          'session': session_summary,
+      },
+      'remote': remote_doctor,
+      'client_info': client_info,
+      'client_info_error': client_info_error,
+      'server_info': server_info,
+      'server_info_error': server_info_error,
+  }
+  return snapshot, remote_doctor
+
+
+def _format_bytes(num_bytes: int) -> str:
+  if num_bytes < 1024:
+    return f'{num_bytes} B'
+  elif num_bytes < 1024 * 1024:
+    return f'{num_bytes / 1024:.1f} KiB'
+  elif num_bytes < 1024 * 1024 * 1024:
+    return f'{num_bytes / (1024 * 1024):.1f} MiB'
+  else:
+    return f'{num_bytes / (1024 * 1024 * 1024):.2f} GiB'
+
+
+def _format_compression_mode(mode: Any) -> str:
+  if mode == 'Lossless':
+    return 'lossless'
+
+  if isinstance(mode, Mapping):
+    hybrid = mode.get('Hybrid')
+    if isinstance(hybrid, Mapping):
+      quality = hybrid.get('quality')
+      raw_subsamp = str(hybrid.get('subsamp', ''))
+      subsamp = _RUST_TO_SUBSAMP.get(raw_subsamp, raw_subsamp)
+      return f'hybrid (quality={quality}, subsamp={subsamp})'
+
+  return str(mode)
+
+
+def _format_build_line(
+    label: str,
+    live_info: Mapping[str, Any] | None,
+    bin_probe: Mapping[str, Any] | None,
+) -> str:
+  build = (
+      live_info.get('build')
+      if isinstance(live_info, Mapping)
+      and isinstance(live_info.get('build'), Mapping)
+      else (
+          bin_probe.get('build_info')
+          if isinstance(bin_probe, Mapping)
+          and isinstance(bin_probe.get('build_info'), Mapping)
+          else None
+      )
+  )
+  path = (
+      bin_probe.get('path')
+      if isinstance(bin_probe, Mapping) and bin_probe.get('path')
+      else None
+  )
+  err = (
+      bin_probe.get('error')
+      if isinstance(bin_probe, Mapping) and bin_probe.get('error')
+      else None
+  )
+  if isinstance(build, Mapping):
+    version = build.get('version', '?')
+    simd = build.get('simd_tier', '?')
+    schema = str(build.get('schema_hash', '?'))
+    features = build.get('features') or []
+    feat_str = ','.join(str(f) for f in features) if features else 'none'
+    path_suffix = f' ({path})' if path else ''
+    return (
+        f'  {label:<8} v{version}  simd={simd}  features=[{feat_str}]'
+        f'  schema={schema[:12]}{path_suffix}'
+    )
+  elif err:
+    return f'  {label:<8} unavailable ({err})'
+  else:
+    return f'  {label:<8} unavailable'
+
+
+def _format_socket_line(name: str, sock: Mapping[str, Any]) -> str:
+  path = sock.get('path', '?')
+  kind = sock.get('kind', '?')
+  if not sock.get('exists'):
+    err = sock.get('error')
+    extra = f' ({err})' if err else ''
+    return f'  {name:<16} {kind}  {path}{extra}'
+
+  mode = sock.get('mode') or '?'
+  owner_uid = sock.get('owner_uid')
+  owner_matches = sock.get('owner_matches')
+  owner_str = f'uid={owner_uid}' if owner_uid is not None else 'uid=?'
+  if owner_matches is False:
+    owner_str += ' [OWNER MISMATCH]'
+
+  return f'  {name:<16} {kind}  mode={mode}  {owner_str}  {path}'
+
+
+def format_info_human(snapshot: Mapping[str, Any]) -> str:
+  lines: list[str] = []
+  dest = snapshot.get('destination')
+  transport = snapshot.get('transport', 'local')
+  header = (
+      f'wprs info: {dest} ({transport})'
+      if dest is not None
+      else 'wprs info: local'
+  )
+  lines.append(header)
+
+  local = snapshot.get('local') or {}
+  remote = snapshot.get('remote')
+  client_info = snapshot.get('client_info')
+  server_info = snapshot.get('server_info')
+
+  lines.append('')
+  lines.append('Binary & Schema')
+  lines.append(
+      _format_build_line('wprsc', client_info, local.get('wprsc_binary'))
+  )
+  server_bin = (
+      local.get('wprsd_binary')
+      if remote is None
+      else (remote.get('wprsd_binary') if isinstance(remote, Mapping) else None)
+  )
+  lines.append(_format_build_line('wprsd', server_info, server_bin))
+  schema_match = snapshot.get('schema_match')
+  if schema_match is True:
+    lines.append('  schema   OK (client and server match)')
+  elif schema_match is False:
+    local_hash = _extract_schema_hash(client_info, local.get('wprsc_binary'))
+    server_hash = _extract_schema_hash(server_info, server_bin)
+    lines.append(
+        '  schema   MISMATCH! wprsc='
+        f'{local_hash} != wprsd={server_hash} (rebuild/upgrade one side)'
+    )
+  else:
+    lines.append('  schema   unknown (missing build info on one side)')
+
+  lines.append('')
+  lines.append('Environment & Sockets')
+  local_env = local.get('env') or {}
+  env_parts = [
+      f'{var}={local_env[var] if local_env.get(var) is not None else "<unset>"}'
+      for var in _LOCAL_DOCTOR_ENV_VARS
+  ]
+  lines.append('  local env: ' + '  '.join(env_parts))
+
+  session = local.get('session')
+  if isinstance(session, Mapping):
+    status = 'active' if session.get('alive') else 'stopped'
+    supervisor = session.get('supervisor', '?')
+    target = (
+        session.get('unit_name')
+        if supervisor == 'systemd' and session.get('unit_name')
+        else (f'pid={session.get("pid")}' if session.get('pid') else '-')
+    )
+    lines.append(
+        f'  session:   {status}  supervisor={supervisor}  target={target}'
+    )
+
+  for name, sock in (local.get('sockets') or {}).items():
+    if isinstance(sock, Mapping):
+      lines.append(_format_socket_line(name, sock))
+
+  if isinstance(remote, Mapping):
+    if remote.get('reachable'):
+      rem_env = remote.get('env') or {}
+      rem_parts = [
+          f'{var}={rem_env[var] if rem_env.get(var) is not None else "<unset>"}'
+          for var in _REMOTE_DOCTOR_ENV_VARS
+      ]
+      lines.append('  remote env: ' + '  '.join(rem_parts))
+      for name, sock in (remote.get('sockets') or {}).items():
+        if isinstance(sock, Mapping):
+          lines.append(_format_socket_line(f'remote {name}', sock))
+
+    elif remote.get('error'):
+      lines.append(f'  remote probe: unavailable ({remote["error"]})')
+
+  sessions_list = local.get('sessions')
+  if isinstance(sessions_list, list):
+    lines.append(f'  recorded sessions: {len(sessions_list)}')
+    for item in sessions_list:
+      if isinstance(item, Mapping):
+        st = 'active' if item.get('alive') else 'stopped'
+        lines.append(
+            f'    - {item.get("destination")} ({item.get("transport")}, {st})'
+        )
+
+  lines.append('')
+  lines.append('Client (wprsc)')
+  if isinstance(client_info, Mapping):
+    caps = client_info.get('capabilities')
+    if isinstance(caps, Mapping):
+      xwayland_disp = caps.get('xwayland_display')
+      xwayland_str = (
+          f':{xwayland_disp}'
+          if caps.get('xwayland') and xwayland_disp is not None
+          else ('enabled' if caps.get('xwayland') else 'disabled')
+      )
+      codecs = caps.get('supported_video_codecs') or []
+      codecs_str = ','.join(str(c) for c in codecs) if codecs else 'none'
+      caps_str = (
+          f'xwayland={xwayland_str}  local_shm={caps.get("local_shm")}'
+          f'  codecs=[{codecs_str}]'
+      )
+    else:
+      caps_str = 'not received'
+
+    lines.append(
+        f'  pid={client_info.get("pid")}'
+        f'  connected={client_info.get("connected")}'
+        f'  transport_closed={client_info.get("transport_closed")}'
+        f'  local_fd={client_info.get("local_fd_channel_active")}'
+        f'  locked={client_info.get("session_locked")}'
+    )
+    lines.append(
+        '  mode='
+        f'{_format_compression_mode(client_info.get("compression_mode"))}'
+        f'  local_shm_pools={client_info.get("local_shm_pools", 0)}'
+        f'  local_dmabuf_bufs={client_info.get("local_dmabuf_buffers", 0)}'
+        f'  timelines={client_info.get("local_dmabuf_timelines", 0)}'
+    )
+    lines.append(f'  capabilities: {caps_str}')
+  else:
+    err = snapshot.get('client_info_error')
+    lines.append(f'  stopped / unreachable' + (f' ({err})' if err else ''))
+
+  lines.append('')
+  lines.append('Server (wprsd)')
+  if isinstance(server_info, Mapping):
+    xwayland_backend = server_info.get('xwayland_backend', '?')
+    xwayland_display = server_info.get('xwayland_display')
+    xw_str = (
+        f'{xwayland_backend} (:{xwayland_display})'
+        if xwayland_display is not None
+        else str(xwayland_backend)
+    )
+    adaptive_tier = server_info.get('adaptive_tier')
+    tier_str = f'tier={adaptive_tier}' if adaptive_tier is not None else 'tier=-'
+    lines.append(
+        f'  pid={server_info.get("pid")}'
+        f'  connected={server_info.get("connected")}'
+        f'  wayland={server_info.get("wayland_display") or "-"}'
+        f'  xwayland={xw_str}'
+    )
+    lines.append(
+        f'  dmabuf={server_info.get("dmabuf_mode")}'
+        f' ({server_info.get("dmabuf_backend")}'
+        f', explicit_sync={server_info.get("dmabuf_explicit_sync")})'
+        f'  surfaces={server_info.get("surface_count", 0)}'
+    )
+    lines.append(
+        '  mode='
+        f'{_format_compression_mode(server_info.get("compression_mode"))}'
+        '  effective='
+        f'{_format_compression_mode(server_info.get("effective_compression_mode"))}'
+        f'  adaptive={server_info.get("adaptive_hybrid_enabled")} ({tier_str})'
+    )
+    lines.append(
+        f'  video={server_info.get("video_mode_enabled")}'
+        f'  peer_av1={server_info.get("peer_supports_av1")}'
+        f'  locked={server_info.get("session_locked")}'
+        f'  file_dnd={server_info.get("file_dnd_enabled")}'
+    )
+
+    lines.append('')
+    lines.append('Link & Pipeline')
+    link = server_info.get('link_estimator') or {}
+    counters = server_info.get('frame_counters') or {}
+    local_shm = server_info.get('local_shm') or {}
+    local_dmabuf = server_info.get('local_dmabuf') or {}
+    min_rtt = link.get('min_rtt_ms')
+    ewma_rtt = link.get('ewma_rtt_ms')
+    queue_ms = link.get('queue_delay_ms', 0.0)
+    ewma_bps = link.get('ewma_bps')
+    min_rtt_str = f'{min_rtt:.2f}ms' if isinstance(min_rtt, (int, float)) else '-'
+    ewma_rtt_str = (
+        f'{ewma_rtt:.2f}ms' if isinstance(ewma_rtt, (int, float)) else '-'
+    )
+    bps_str = (
+        f'{ewma_bps / 1_000_000:.1f} Mbps'
+        if isinstance(ewma_bps, int)
+        else '-'
+    )
+    deferred_ids = server_info.get('deferred_surface_ids') or []
+    lines.append(
+        f'  in_flight={server_info.get("in_flight_frames", 0)}'
+        f'/{server_info.get("max_in_flight_frames", 0)}'
+        f'  deferred={server_info.get("deferred_surfaces", 0)}'
+        + (f' {deferred_ids}' if deferred_ids else '')
+        + f'  target_fps={link.get("target_framerate_hz", 0)}'
+        + f'  video_surfaces={link.get("video_active_surfaces", 0)}'
+    )
+    lines.append(
+        f'  samples={link.get("samples", 0)}'
+        f'  min_rtt={min_rtt_str}'
+        f'  ewma_rtt={ewma_rtt_str}'
+        f'  queue={queue_ms:.2f}ms'
+        f'  bw={bps_str}'
+    )
+    lines.append(
+        f'  idle_refresh={counters.get("idle_refresh_frames", 0)} frames'
+        f' ({counters.get("idle_refresh_tiles", 0)} tiles)'
+        f'  video_frames={counters.get("video_frames_encoded", 0)}'
+        f'  video_lossless_refreshes={counters.get("video_idle_lossless_refreshes", 0)}'
+    )
+    lines.append(
+        f'  local_shm: active={local_shm.get("active", False)}'
+        f'  frames={local_shm.get("frames_sent", 0)}'
+        f'  partial={local_shm.get("partial_damage_frames", 0)}'
+        f'  reuses={local_shm.get("slot_reuses", 0)}'
+        f'  fallbacks={local_shm.get("speshka_fallbacks", 0)}'
+    )
+    lines.append(
+        f'  local_dmabuf: active={local_dmabuf.get("active", False)}'
+        f'  frames={local_dmabuf.get("frames_sent", 0)}'
+        f'  cached_bufs={local_dmabuf.get("cached_buffers", 0)}'
+        f'  gles_readbacks={local_dmabuf.get("gles_readbacks_dispatched", 0)}'
+    )
+  else:
+    err = snapshot.get('server_info_error')
+    lines.append(f'  stopped / unreachable' + (f' ({err})' if err else ''))
+
+  if isinstance(server_info, Mapping) or isinstance(client_info, Mapping):
+    lines.append('')
+    lines.append('Tile Cache & Shadows')
+    if isinstance(server_info, Mapping):
+      stc = server_info.get('tile_cache') or {}
+      sh = server_info.get('shadow_buffers') or {}
+      lines.append(
+          f'  server L2: enabled={stc.get("enabled", False)}'
+          f'  entries={stc.get("entries", 0)}/{stc.get("max_entries", 0)}'
+          f'  bytes={_format_bytes(int(stc.get("l2_bytes", 0)))}'
+          f'/{_format_bytes(int(stc.get("l2_budget_bytes", 0)))}'
+          f'  S/M/G={stc.get("small_entries", 0)}/{stc.get("main_entries", 0)}/{stc.get("ghost_entries", 0)}'
+      )
+      lines.append(
+          f'  server ops: hits={stc.get("hits", 0)}'
+          f'  misses={stc.get("misses", 0)}'
+          f'  puts={stc.get("puts", 0)}'
+          f'  evictions={stc.get("evictions", 0)}'
+          f'  resumed={stc.get("resumed", False)}'
+      )
+      lines.append(
+          f'  shadows: raw={sh.get("raw_surfaces", 0)}'
+          f' ({_format_bytes(int(sh.get("raw_bytes", 0)))})'
+          f'  dormant={sh.get("dormant_surfaces", 0)}'
+          f' ({_format_bytes(int(sh.get("dormant_compressed_bytes", 0)))}'
+          f' compressed / {_format_bytes(int(sh.get("dormant_uncompressed_bytes", 0)))} raw)'
+      )
+
+    if isinstance(client_info, Mapping):
+      ctc = client_info.get('tile_cache') or {}
+      lines.append(
+          f'  client L1: entries={ctc.get("l1_entries", 0)}'
+          f'  bytes={_format_bytes(int(ctc.get("l1_bytes", 0)))}'
+          f'/{_format_bytes(int(ctc.get("l1_budget_bytes", 0)))}'
+      )
+      lines.append(
+          f'  client L2: enabled={ctc.get("enabled", False)}'
+          f'  entries={ctc.get("l2_entries", 0)}/{ctc.get("l2_max_entries", 0)}'
+          f'  bytes={_format_bytes(int(ctc.get("l2_bytes", 0)))}'
+          f'/{_format_bytes(int(ctc.get("l2_budget_bytes", 0)))}'
+          f'  S/M={ctc.get("small_entries", 0)}/{ctc.get("main_entries", 0)}'
+          f'  resumed={ctc.get("resumed", False)}'
+      )
+
+  if isinstance(client_info, Mapping):
+    surfaces = client_info.get('surfaces') or []
+    lines.append('')
+    lines.append(f'Surfaces ({len(surfaces)})')
+    if surfaces:
+      rows = [('CLIENT', 'REMOTE_ID', 'HOST_ID', 'ROLE', 'SIZE', 'BUFFER')]
+      for s in surfaces:
+        if isinstance(s, Mapping):
+          raw_size = s.get('size')
+          size_str = (
+              f'{raw_size[0]}x{raw_size[1]}'
+              if isinstance(raw_size, list) and len(raw_size) == 2
+              else '-'
+          )
+          rows.append((
+              str(s.get('client_id', '?')),
+              str(s.get('remote_surface_id', '?')),
+              str(s.get('host_object_id', '?')),
+              str(s.get('role', '?')),
+              size_str,
+              str(s.get('buffer_kind', '?')),
+          ))
+
+      widths = [
+          max(len(row[col]) for row in rows) for col in range(len(rows[0]))
+      ]
+      for row in rows:
+        formatted = '  '.join(
+            cell.ljust(widths[col]) if col < len(widths) - 1 else cell
+            for col, cell in enumerate(row)
+        )
+        lines.append(f'  {formatted}')
+
+    else:
+      lines.append('  (none)')
+
+  return '\n'.join(lines)
+
+
+def show_info(args: argparse.Namespace) -> int:
+  watch_interval: float | None = args.watch
+  as_json: bool = bool(args.json)
+  cached_remote: dict[str, Any] | None = None
+  first_tick = True
+
+  try:
+    while True:
+      snapshot, cached_remote = collect_info_snapshot(
+          args,
+          cached_remote_doctor=cached_remote,
+          allow_remote_probe=first_tick,
+      )
+      if as_json:
+        if watch_interval is not None:
+          print(json.dumps(snapshot, separators=(',', ':')), flush=True)
+        else:
+          print(json.dumps(snapshot, indent=2), flush=True)
+
+      else:
+        if watch_interval is not None and not first_tick:
+          if sys.stdout.isatty():
+            sys.stdout.write('\x1b[2J\x1b[H')
+          else:
+            print('\n---', flush=True)
+
+        print(format_info_human(snapshot), flush=True)
+
+      first_tick = False
+      if watch_interval is None:
+        return 0
+
+      time.sleep(watch_interval)
+
+  except KeyboardInterrupt:
+    return 0
+
+
+def _build_compression_mode_payload(args: argparse.Namespace) -> Any:
+  if args.compression_mode == 'lossless':
+    return 'Lossless'
+  else:
+    quality = (
+        args.quality if args.quality is not None else _DEFAULT_HYBRID_QUALITY
+    )
+    subsamp_key = (
+        args.subsamp if args.subsamp is not None else _DEFAULT_HYBRID_SUBSAMP
+    )
+    return {
+        'Hybrid': {
+            'quality': quality,
+            'subsamp': _SUBSAMP_TO_RUST[subsamp_key],
+        }
+    }
+
+
+def run_ctl(args: argparse.Namespace) -> int:
+  record = _find_session_for_logs(args)
+  if record is not None:
+    ctrl_sock = record.control_socket_path
+  else:
+    try:
+      ctrl_sock = get_wprs_control_socket_path(args)
+    except (subprocess.CalledProcessError, OSError) as ex:
+      print(
+          f'Failed to resolve control socket for {args.destination!r}: {ex}',
+          file=sys.stderr,
+      )
+      return 1
+
+  if args.ctl_action == 'mode':
+    mode_payload = _build_compression_mode_payload(args)
+    try:
+      raw_reply = _send_control_request(
+          ctrl_sock,
+          {'cmd': 'set_compression_mode', 'mode': mode_payload},
+          timeout_s=10.0,
+      )
+    except FileNotFoundError:
+      attach_cmd = f'wprs attach {shlex.quote(args.destination)}'
+      print(
+          f'No active wprsc control socket found at {ctrl_sock} for'
+          f' {args.destination!r}. Run `{attach_cmd}` first.',
+          file=sys.stderr,
+      )
+      return 1
+    except (OSError, RuntimeError, ValueError) as ex:
+      attach_cmd = f'wprs attach {shlex.quote(args.destination)}'
+      print(
+          f'Failed to set compression mode on {ctrl_sock}: {ex}.'
+          f' Ensure the session is attached (`{attach_cmd}`).',
+          file=sys.stderr,
+      )
+      return 1
+    else:
+      try:
+        active_mode = json.loads(raw_reply)
+      except ValueError:
+        active_mode = raw_reply
+
+      print(f'Compression mode set to {_format_compression_mode(active_mode)}.')
+      return 0
+
+  else:
+    print(f'Unsupported ctl action: {args.ctl_action!r}.', file=sys.stderr)
+    return 1
+
+
 _DEST_SUBCOMMANDS = frozenset(
-    ('attach', 'detach', 'run', 'restart-wprsd', 'logs')
+    ('attach', 'detach', 'run', 'restart-wprsd', 'logs', 'info', 'ctl')
 )
 
 
@@ -1963,6 +3246,21 @@ class _WprsArgumentParser(argparse.ArgumentParser):
       if not has_all and not has_dest:
         self.error('detach requires a destination or --all.')
 
+    elif subcmd == 'ctl':
+      ctl_action = getattr(parsed, 'ctl_action', None)
+      if ctl_action is None:
+        self.error('ctl requires an action (e.g. mode).')
+
+      if (
+          ctl_action == 'mode'
+          and getattr(parsed, 'compression_mode', None) == 'lossless'
+          and (
+              getattr(parsed, 'quality', None) is not None
+              or getattr(parsed, 'subsamp', None) is not None
+          )
+      ):
+        self.error('--quality and --subsamp are only valid with hybrid mode.')
+
     return parsed
 
 
@@ -1971,8 +3269,12 @@ def build_parser() -> argparse.ArgumentParser:
       prog='wprs',
       usage=(
           '%(prog)s [options] <destination>'
-          ' {attach,detach,run,restart-wprsd,logs} ...\n'
+          ' {attach,detach,run,restart-wprsd,logs,info,ctl} ...\n'
           '       %(prog)s [options] list\n'
+          '       %(prog)s [options] info [destination] [--json]'
+          ' [--watch [SECONDS]]\n'
+          '       %(prog)s [options] ctl <destination> mode'
+          ' {lossless,hybrid} [--quality 1..100] [--subsamp {444,422,420}]\n'
           '       %(prog)s [options] logs [-f] [-n LINES] <destination>\n'
           '       %(prog)s [options] detach --all'
       ),
@@ -2154,6 +3456,62 @@ def build_parser() -> argparse.ArgumentParser:
   )
   parser_logs.add_argument('destination')
 
+  parser_info = subparsers.add_parser(
+      'info',
+      help=(
+          'Show read-only live stats and local/remote diagnostics without'
+          ' starting daemons or SSH tunnels.'
+      ),
+  )
+  parser_info.add_argument('destination', nargs='?', default=None)
+  parser_info.add_argument(
+      '--json',
+      action='store_true',
+      default=False,
+      help='Emit machine-readable JSON (NDJSON lines when combined with --watch).',
+  )
+  parser_info.add_argument(
+      '--watch',
+      nargs='?',
+      const=1.0,
+      default=None,
+      type=_positive_float,
+      metavar='SECONDS',
+      help='Refresh periodically at the given interval in seconds (default: 1.0).',
+  )
+
+  parser_ctl = subparsers.add_parser(
+      'ctl',
+      help='Send runtime control mutations to an active wprs session.',
+  )
+  parser_ctl.add_argument('destination')
+  ctl_subparsers = parser_ctl.add_subparsers(
+      title='control actions',
+      dest='ctl_action',
+      parser_class=argparse.ArgumentParser,
+  )
+  parser_ctl_mode = ctl_subparsers.add_parser(
+      'mode',
+      help='Switch live compression mode (lossless or hybrid).',
+  )
+  parser_ctl_mode.add_argument(
+      'compression_mode',
+      choices=('lossless', 'hybrid'),
+      help='Target compression mode.',
+  )
+  parser_ctl_mode.add_argument(
+      '--quality',
+      type=_jpeg_quality,
+      default=None,
+      help='JPEG quality (1..=100, default 90; valid only with hybrid).',
+  )
+  parser_ctl_mode.add_argument(
+      '--subsamp',
+      choices=('444', '422', '420'),
+      default=None,
+      help='JPEG chroma subsampling (444, 422, or 420; default 444; valid only with hybrid).',
+  )
+
   return parser
 
 
@@ -2167,6 +3525,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     return list_sessions()
   elif parsed_args.subcommands == 'logs':
     return show_logs(parsed_args)
+  elif parsed_args.subcommands == 'info':
+    return show_info(parsed_args)
+  elif parsed_args.subcommands == 'ctl':
+    return run_ctl(parsed_args)
 
   print(f'Args: {parsed_args}')
   if parsed_args.subcommands == 'attach':

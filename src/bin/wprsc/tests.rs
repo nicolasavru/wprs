@@ -506,3 +506,27 @@ fn test_wprsc_config_allow_file_dnd_ron_and_cli() {
             .is_err()
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_build_info_flag_parses_and_skips_ron_serialization() {
+    use wprs::args::OptionalConfig;
+
+    let default_cfg = WprscConfig::default();
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    assert!(!printed.contains("build_info"));
+
+    let parsed = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--build-info"][..])
+        .unwrap();
+    assert_eq!(parsed.build_info(), Some(true));
+
+    let empty: &[&str] = &[];
+    let parsed_empty = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(empty)
+        .unwrap();
+    assert_eq!(parsed_empty.build_info(), None);
+}

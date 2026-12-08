@@ -638,3 +638,43 @@ pub(crate) fn ensure_len(buf: &mut Vec<u8>, needed: usize) {
         buf.resize(needed, 0);
     }
 }
+
+/// Returns the active runtime SIMD and hardware-AES acceleration tier on this
+/// host (for example `"avx512+vaes"`, `"avx2+aes"`, `"neon+aes"`, or
+/// `"scalar"`).
+pub fn detected_simd_tier() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let base = arch::Tier::detect().label();
+        if tile_hash::has_hw_vaes() {
+            match base {
+                "avx512" => "avx512+vaes",
+                "avx2" => "avx2+vaes",
+                "ssse3" => "ssse3+vaes",
+                _ => "scalar+vaes",
+            }
+        } else if tile_hash::has_hw_aes() {
+            match base {
+                "avx512" => "avx512+aes",
+                "avx2" => "avx2+aes",
+                "ssse3" => "ssse3+aes",
+                _ => "scalar+aes",
+            }
+        } else {
+            base
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let base = arch::Tier::detect().label();
+        if tile_hash::has_hw_aes() {
+            "neon+aes"
+        } else {
+            base
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        arch::Tier::detect().label()
+    }
+}

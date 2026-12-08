@@ -891,6 +891,34 @@ fn test_loopback_wire_roundtrip_and_non_coalescing() {
     assert!(!first_close.can_coalesce_with(&second_close));
 }
 
+// Upstream `rkyv 0.8`'s `Verify::verify(&self)` on `ArchivedString`
+// dereferences `RelPtr` outside `&self`'s Stacked Borrows tag when out-of-line;
+// run under Tree Borrows via `-Zmiri-tree-borrows` + `--cfg miri_tree_borrows`.
+#[test]
+#[cfg_attr(all(miri, not(miri_tree_borrows)), ignore)]
+fn test_server_info_wire_roundtrip_priority_and_non_coalescing() {
+    assert_eq!(serialization_version(), env!("SERIALIZATION_TREE_HASH"));
+
+    let query = Event::QueryServerInfo { request_id: 42 };
+    assert_eq!(query.priority(), OutboundPriority::Normal);
+    let query_bytes = rkyv::to_bytes::<RancorError>(&query).unwrap();
+    let decoded_query = rkyv::from_bytes::<Event, RancorError>(&query_bytes).unwrap();
+    assert_eq!(decoded_query, query);
+
+    let reply = Request::ServerInfo {
+        request_id: 42,
+        payload_json: r#"{"pid":123,"connected":true}"#.to_string(),
+    };
+    assert_eq!(reply.priority(), OutboundPriority::Normal);
+    let reply_bytes = rkyv::to_bytes::<RancorError>(&reply).unwrap();
+    let decoded_reply = rkyv::from_bytes::<Request, RancorError>(&reply_bytes).unwrap();
+    assert_eq!(decoded_reply, reply);
+
+    let first = Event::QueryServerInfo { request_id: 1 };
+    let second = Event::QueryServerInfo { request_id: 2 };
+    assert!(!first.can_coalesce_with(&second));
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_live_write_read_loop_tile_boundary_interleaving() {

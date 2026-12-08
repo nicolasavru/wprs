@@ -3058,11 +3058,12 @@ impl WprsServerState {
             .collect();
         let peer_supports_av1 = negotiated_video_codecs.contains(&VideoCodec::Av1);
         let local_shm_active = attach_info.local_fd_channel.is_some();
+        self.compression_mode = CompressionMode::Lossless;
         self.session = Some(ClientSession::new(
             conn_id,
             BootTime::now(),
             self.adaptive_hybrid.clone(),
-            CompressionMode::Lossless,
+            self.compression_mode,
             self.worker_count,
             self.resolve_base_framerate_hz(),
             peer_supports_av1,
@@ -3745,6 +3746,18 @@ impl WprsServerState {
         Ok(())
     }
 
+    #[instrument(skip(self), level = "debug")]
+    fn handle_query_server_info(&mut self, request_id: u64) -> Result<()> {
+        let payload_json = serde_json::to_string(&self.collect_info())
+            .context(loc!(), "Failed to serialize wprsd info snapshot.")?;
+        self.serializer
+            .writer()
+            .send(SendType::Object(Request::ServerInfo {
+                request_id,
+                payload_json,
+            }));
+        Ok(())
+    }
     #[instrument(skip_all, level = "debug")]
     fn handle_toplevel_icon_sizes(&mut self, sizes: Vec<u32>) -> Result<()> {
         self.toplevel_icon_manager_state.set_host_icon_sizes(sizes);
@@ -3893,22 +3906,7 @@ impl WprsServerState {
     fn handle_set_compression_mode(&mut self, mode: CompressionMode) -> Result<()> {
         mode.validate().location(loc!())?;
         info!("client set compression mode: {mode:?}");
-        if self.session_ref().compression_mode != mode {
-            let session = self.session_mut();
-            session.compression_mode = mode;
-            session.link_estimator.set_base_mode(mode);
-            session.clear_all_degraded_quads();
-            if matches!(mode, CompressionMode::Lossless) {
-                session.reset_all_video_state();
-            }
-            if let Some(in_flight) = &mut self.encode_in_flight {
-                in_flight.clear_degraded_on_return = true;
-                if matches!(mode, CompressionMode::Lossless) {
-                    in_flight.mark_discard_video_encoder();
-                }
-            }
-            self.idle_refresh_timer_deadline = None;
-        }
+        self.apply_compression_mode(mode);
         Ok(())
     }
 
@@ -4023,6 +4021,9 @@ impl WprsServerState {
             },
             RecvType::Object(Event::LoopbackClose { conn_id, write_eof }) => {
                 self.handle_loopback_close(conn_id, write_eof)
+            },
+            RecvType::Object(Event::QueryServerInfo { request_id }) => {
+                self.handle_query_server_info(request_id)
             },
             RecvType::RawBuffer(_) | RecvType::VideoFrame(_) => unreachable!(),
         }

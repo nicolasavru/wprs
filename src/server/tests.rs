@@ -3645,10 +3645,10 @@ fn test_server_clear_xwayland_display_updates_subsequent_capabilities() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_server_open_url_control_lifecycle_caps_and_disconnect_fail_fast() {
+    use crate::control_server::control_reply_channel;
     use crate::serialization::OpenUrlRequest;
     use crate::serialization::OpenUrlResult;
     use crate::server::MAX_PENDING_OPEN_URL_REQUESTS;
-    use crate::server::open_url_reply_channel;
 
     let serializer: Serializer<Request, Event> = Serializer::new_test_server();
     let display: Display<WprsServerState> = Display::new().unwrap();
@@ -3665,7 +3665,7 @@ fn test_server_open_url_control_lifecycle_caps_and_disconnect_fail_fast() {
     .unwrap();
 
     // 1. Detached server immediately rejects valid URLs.
-    let (tx_detached, rx_detached) = open_url_reply_channel();
+    let (tx_detached, rx_detached) = control_reply_channel();
     state.handle_open_url_control_request("https://example.com/".to_string(), tx_detached);
     let err = rx_detached
         .try_recv()
@@ -3679,7 +3679,7 @@ fn test_server_open_url_control_lifecycle_caps_and_disconnect_fail_fast() {
     while rx1.try_recv().is_ok() {}
 
     // 2. Invalid URLs are rejected on wprsd without sending anything over wire.
-    let (tx_bad, rx_bad) = open_url_reply_channel();
+    let (tx_bad, rx_bad) = control_reply_channel();
     state.handle_open_url_control_request("file:///etc/passwd".to_string(), tx_bad);
     assert!(
         rx_bad
@@ -3691,7 +3691,7 @@ fn test_server_open_url_control_lifecycle_caps_and_disconnect_fail_fast() {
     assert_eq!(state.pending_open_url_count(), 0);
 
     // 3. Valid URL sends Request::OpenUrl and routes Ok/Err OpenUrlResult by request_id.
-    let (tx_ok, rx_ok) = open_url_reply_channel();
+    let (tx_ok, rx_ok) = control_reply_channel();
     state.handle_open_url_control_request("https://example.com".to_string(), tx_ok);
     let req_ok = match rx1.try_recv().unwrap() {
         SendType::Object(Request::OpenUrl(req)) => req,
@@ -3706,7 +3706,7 @@ fn test_server_open_url_control_lifecycle_caps_and_disconnect_fail_fast() {
     );
     assert_eq!(state.pending_open_url_count(), 1);
 
-    let (tx_err, rx_err) = open_url_reply_channel();
+    let (tx_err, rx_err) = control_reply_channel();
     state.handle_open_url_control_request("http://example.org/a".to_string(), tx_err);
     let req_err = match rx1.try_recv().unwrap() {
         SendType::Object(Request::OpenUrl(req)) => req,
@@ -3737,7 +3737,7 @@ fn test_server_open_url_control_lifecycle_caps_and_disconnect_fail_fast() {
     // 4. Cap MAX_PENDING_OPEN_URL_REQUESTS is enforced, and closed receivers are pruned.
     let mut live_receivers = Vec::new();
     for i in 0..MAX_PENDING_OPEN_URL_REQUESTS {
-        let (tx, rx) = open_url_reply_channel();
+        let (tx, rx) = control_reply_channel();
         state.handle_open_url_control_request(format!("https://example.com/{i}"), tx);
         live_receivers.push(rx);
     }
@@ -3746,7 +3746,7 @@ fn test_server_open_url_control_lifecycle_caps_and_disconnect_fail_fast() {
         MAX_PENDING_OPEN_URL_REQUESTS
     );
 
-    let (tx_over, rx_over) = open_url_reply_channel();
+    let (tx_over, rx_over) = control_reply_channel();
     state.handle_open_url_control_request("https://example.com/over".to_string(), tx_over);
     let over_err = rx_over.try_recv().unwrap().unwrap_err();
     assert!(
@@ -3756,7 +3756,7 @@ fn test_server_open_url_control_lifecycle_caps_and_disconnect_fail_fast() {
 
     // Dropping one receiver allows the next request after pruning.
     drop(live_receivers.pop());
-    let (tx_after_prune, rx_after_prune) = open_url_reply_channel();
+    let (tx_after_prune, rx_after_prune) = control_reply_channel();
     state.handle_open_url_control_request(
         "https://example.com/after-prune".to_string(),
         tx_after_prune,
@@ -3786,8 +3786,8 @@ fn test_server_open_url_control_lifecycle_caps_and_disconnect_fail_fast() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_open_url_loopback_authorization_revocation_and_disconnect() {
+    use crate::control_server::control_reply_channel;
     use crate::serialization::OpenUrlResult;
-    use crate::server::open_url_reply_channel;
 
     let serializer: Serializer<Request, Event> = Serializer::new_test_server();
     let display: Display<WprsServerState> = Display::new().unwrap();
@@ -3807,7 +3807,7 @@ fn test_open_url_loopback_authorization_revocation_and_disconnect() {
     while rx1.try_recv().is_ok() {}
 
     // 1. OAuth redirect_uri URL authorizes the single unprivileged port on wprsd.
-    let (tx_oauth, rx_oauth) = open_url_reply_channel();
+    let (tx_oauth, rx_oauth) = control_reply_channel();
     state.handle_open_url_control_request(
         "https://auth.example.com/login?redirect_uri=http%3A%2F%2F127.0.0.1%3A18443%2Fcb"
             .to_string(),
@@ -3852,7 +3852,7 @@ fn test_open_url_loopback_authorization_revocation_and_disconnect() {
     );
 
     // 4. Successful OpenUrlResult confirms authorization; disconnect clears it.
-    let (tx_direct, rx_direct) = open_url_reply_channel();
+    let (tx_direct, rx_direct) = control_reply_channel();
     state.handle_open_url_control_request("http://localhost:18444/app".to_string(), tx_direct);
     let req_direct = match rx1.try_recv().unwrap() {
         SendType::Object(Request::OpenUrl(req)) => req,
@@ -3872,4 +3872,194 @@ fn test_open_url_loopback_authorization_revocation_and_disconnect() {
     state.handle_event(conn1, RecvType::Disconnected);
     assert!(!state.is_loopback_port_authorized(18444));
     assert_eq!(state.authorized_loopback_port_count(), 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsd_collect_info_control_commands_and_wire_query() {
+    use smithay::reexports::calloop::channel as calloop_channel;
+
+    use crate::args::XwaylandBackend;
+    use crate::control_server::WprsdControlRequest;
+    use crate::control_server::WprsdInfo;
+    use crate::control_server::control_reply_channel;
+    use crate::filtering::ShadowBuffer;
+    use crate::serialization::CompressionMode;
+    use crate::serialization::JpegSubsamp;
+    use crate::serialization::TileCacheConfig;
+    use crate::serialization::wayland::BufferFormat;
+    use crate::serialization::wayland::BufferMetadata;
+    use crate::server::ServerControlCommand;
+    use crate::server::SyncedSurfaceBuffer;
+    use crate::server::handle_wprsd_control_line;
+    use crate::server::link_estimator::FrameDeliverySample;
+
+    let serializer: Serializer<Request, Event> = Serializer::new_test_server();
+    let display: Display<WprsServerState> = Display::new().unwrap();
+    let event_loop: EventLoop<WprsServerState> = EventLoop::try_new().unwrap();
+    let mut state = WprsServerState::new(
+        display.handle(),
+        event_loop.handle(),
+        serializer,
+        Some(101),
+        Duration::from_millis(16),
+        false,
+        None,
+    )
+    .unwrap();
+    state.set_wayland_display("wprs-test-0".to_string());
+    state.set_xwayland_backend(XwaylandBackend::XwaylandSatellite);
+
+    // 1. Detached `collect_info()` + `ServerControlCommand::Info` + `SetCompressionMode`.
+    let detached = state.collect_info();
+    assert!(!detached.connected);
+    assert_eq!(detached.wayland_display.as_deref(), Some("wprs-test-0"));
+    assert_eq!(detached.xwayland_backend, "xwayland-satellite");
+    assert_eq!(detached.xwayland_display, Some(101));
+    assert_eq!(detached.dmabuf_mode, "off");
+    assert_eq!(detached.dmabuf_backend, "disabled");
+    assert!(!detached.dmabuf_explicit_sync);
+    assert_eq!(detached.compression_mode, CompressionMode::Lossless);
+    assert_eq!(
+        detached.effective_compression_mode,
+        CompressionMode::Lossless
+    );
+    assert_eq!(detached.adaptive_tier, None);
+    assert_eq!(detached.build.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        detached.build.schema_hash,
+        crate::serialization::serialization_version()
+    );
+
+    let (info_tx, info_rx) = control_reply_channel();
+    state.handle_control_command(ServerControlCommand::Info { reply_tx: info_tx });
+    assert_eq!(info_rx.try_recv().unwrap().unwrap(), detached);
+
+    let hybrid = CompressionMode::Hybrid {
+        quality: 82,
+        subsamp: JpegSubsamp::Sub422,
+    };
+    let (mode_tx, mode_rx) = control_reply_channel();
+    state.handle_control_command(ServerControlCommand::SetCompressionMode {
+        mode: hybrid,
+        reply_tx: mode_tx,
+    });
+    assert_eq!(mode_rx.try_recv().unwrap().unwrap(), hybrid);
+    assert_eq!(state.compression_mode, hybrid);
+
+    // 2. Connect a client, configure tile cache + shadow buffers + link sample,
+    //    and verify `Event::QueryServerInfo` emits a valid `Request::ServerInfo`.
+    let (conn1, rx1) = state.serializer.connect_test_client();
+    state.handle_event(conn1, RecvType::Connected(ClientAttachInfo::default()));
+    while rx1.try_recv().is_ok() {}
+
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DEFAULT)),
+    );
+    state.handle_event(conn1, RecvType::Object(Event::SetCompressionMode(hybrid)));
+
+    // Insert one raw active shadow buffer and one dormant compressed shadow buffer.
+    let raw_meta = BufferMetadata {
+        width: 32,
+        height: 32,
+        stride: 128,
+        format: BufferFormat::Argb8888,
+    };
+    let dormant_meta = BufferMetadata {
+        width: 512,
+        height: 512,
+        stride: 2048,
+        format: BufferFormat::Argb8888,
+    };
+    let raw_pixels = vec![0x33u8; 32 * 32 * 4];
+    let dormant_pixels = vec![0x55u8; 512 * 512 * 4];
+    let raw_shadow = ShadowBuffer::from_pixels(raw_pixels.clone());
+    let mut dormant_shadow = ShadowBuffer::from_pixels(dormant_pixels.clone());
+    let mut compressor = crate::sharding_compression::ShardingCompressor::new(
+        std::num::NonZeroUsize::new(1).unwrap(),
+        1,
+    )
+    .unwrap();
+    assert!(dormant_shadow.compress_dormant(&mut compressor));
+    assert!(dormant_shadow.is_compressed());
+    let dormant_compressed = dormant_shadow.compressed_bytes().unwrap();
+
+    let now = Instant::now();
+    {
+        let session = state.session_mut();
+        session.set_synced_buffer(
+            WlSurfaceId(10),
+            SyncedSurfaceBuffer {
+                metadata: raw_meta,
+                shadow: raw_shadow,
+                degraded_quads: Default::default(),
+                last_active: now,
+                last_copy_rects: Default::default(),
+            },
+        );
+        session.set_synced_buffer(
+            WlSurfaceId(11),
+            SyncedSurfaceBuffer {
+                metadata: dormant_meta,
+                shadow: dormant_shadow,
+                degraded_quads: Default::default(),
+                last_active: now,
+                last_copy_rects: Default::default(),
+            },
+        );
+        session.link_estimator.record_delivery(FrameDeliverySample {
+            sent_at: now,
+            ack_at: now + Duration::from_millis(12),
+            wire_bytes: 8_192,
+            in_flight_before_ack: 1,
+        });
+    }
+
+    state.handle_event(
+        conn1,
+        RecvType::Object(Event::QueryServerInfo { request_id: 77 }),
+    );
+    let (reply_id, payload_json) = match rx1.try_recv().unwrap() {
+        SendType::Object(Request::ServerInfo {
+            request_id,
+            payload_json,
+        }) => (request_id, payload_json),
+        other => panic!("expected Request::ServerInfo, got {other:?}"),
+    };
+    assert_eq!(reply_id, 77);
+    let info: WprsdInfo = serde_json::from_str(&payload_json).unwrap();
+    assert!(info.connected);
+    assert_eq!(info.compression_mode, hybrid);
+    assert_eq!(info.effective_compression_mode, hybrid);
+    assert_eq!(info.adaptive_tier, Some(0));
+    assert_eq!(info.shadow_buffers.raw_surfaces, 1);
+    assert_eq!(info.shadow_buffers.raw_bytes, raw_pixels.len());
+    assert_eq!(info.shadow_buffers.dormant_surfaces, 1);
+    assert_eq!(
+        info.shadow_buffers.dormant_compressed_bytes,
+        dormant_compressed
+    );
+    assert_eq!(
+        info.shadow_buffers.dormant_uncompressed_bytes,
+        dormant_pixels.len()
+    );
+    assert!(info.tile_cache.enabled);
+    assert_eq!(info.link_estimator.samples, 1);
+    assert!(info.link_estimator.min_rtt_ms.is_some());
+    assert!(info.link_estimator.ewma_rtt_ms.is_some());
+
+    // 3. `handle_wprsd_control_line` dispatches typed JSON `info` and `set_compression_mode`
+    //    and rejects malformed requests cleanly.
+    let (cmd_tx, _cmd_rx) = calloop_channel::channel::<ServerControlCommand>();
+    let bad_err =
+        handle_wprsd_control_line("not-json", &cmd_tx, Duration::from_millis(50)).unwrap_err();
+    assert!(
+        bad_err
+            .to_string()
+            .contains("Invalid wprsd control request"),
+        "got: {bad_err}"
+    );
+    let serialized_info_req = serde_json::to_string(&WprsdControlRequest::Info).unwrap();
+    assert_eq!(serialized_info_req, r#"{"cmd":"info"}"#);
 }

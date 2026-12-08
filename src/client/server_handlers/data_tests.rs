@@ -16843,3 +16843,260 @@ fn test_decode_worker_video_subrect_compositing_and_swapchain() {
 
     drop(pipeline);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_info_ctl_caps_and_pending_server_info_lifecycle() {
+    use std::time::Duration;
+
+    use smithay::reexports::calloop::channel as calloop_channel;
+
+    use crate::client::ClientControlCommand;
+    use crate::client::MAX_PENDING_SERVER_INFO_REQUESTS;
+    use crate::client::handle_wprsc_control_line;
+    use crate::control_server::BuildInfo;
+    use crate::control_server::FrameCountersSummary;
+    use crate::control_server::LinkEstimatorSummary;
+    use crate::control_server::MAX_SERVER_INFO_JSON_BYTES;
+    use crate::control_server::ServerTileCacheSummary;
+    use crate::control_server::ShadowBufferSummary;
+    use crate::control_server::WprscInfo;
+    use crate::control_server::WprsdInfo;
+    use crate::control_server::control_reply_channel;
+    use crate::local_shm::LocalShmServerStats;
+    use crate::serialization::Capabilities;
+    use crate::serialization::CompressionMode;
+    use crate::serialization::JpegSubsamp;
+    use crate::server::dmabuf::LocalDmabufServerStats;
+
+    let mut h = ClientDndHarness::new();
+    let client_id = ClientId(1);
+    let sid = WlSurfaceId(901);
+
+    // 1. Create a live toplevel surface and latch capabilities.
+    h.client
+        .handle_request(RecvType::Object(Request::Capabilities(Capabilities {
+            xwayland: true,
+            xwayland_display: Some(102),
+            ..Capabilities::default()
+        })));
+    h.client
+        .handle_request(RecvType::Object(Request::Surface(SurfaceRequest {
+            surface: ClientSurface {
+                client: client_id,
+                surface: sid,
+            },
+            payload: SurfaceRequestPayload::Commit(make_client_surface_state(
+                client_id,
+                sid,
+                Some(wayland::Role::XdgToplevel(
+                    xdg_shell::XdgToplevelState::default(),
+                )),
+            )),
+        })));
+    h.sync();
+    h.drain_events();
+
+    let host_obj_id = h
+        .client
+        .remote_display
+        .client(&client_id)
+        .surfaces
+        .get(&sid)
+        .unwrap()
+        .wl_surface()
+        .id()
+        .protocol_id();
+
+    // 2. Typed JSON `{"cmd":"caps"}` answers directly without blocking calloop,
+    //    and legacy bare `"caps"` is rejected.
+    let (cmd_tx, _cmd_rx) = calloop_channel::channel::<ClientControlCommand>();
+    let caps_json = handle_wprsc_control_line(
+        r#"{"cmd":"caps"}"#,
+        &h.client.capabilities,
+        &cmd_tx,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let parsed_caps: Option<Capabilities> = serde_json::from_str(&caps_json).unwrap();
+    assert_eq!(
+        parsed_caps.as_ref().and_then(|c| c.xwayland_display),
+        Some(102)
+    );
+    assert!(
+        handle_wprsc_control_line(
+            "caps",
+            &h.client.capabilities,
+            &cmd_tx,
+            Duration::from_millis(50),
+        )
+        .is_err()
+    );
+
+    // 3. `collect_info()` and `ClientControlCommand::Info { include_server: false }`.
+    let (tx_local, rx_local) = control_reply_channel();
+    h.client.handle_control_command(ClientControlCommand::Info {
+        include_server: false,
+        reply_tx: tx_local,
+    });
+    let local_info: WprscInfo = rx_local.try_recv().unwrap().unwrap();
+    assert!(local_info.connected);
+    assert!(!local_info.transport_closed);
+    assert_eq!(local_info.compression_mode, CompressionMode::Lossless);
+    assert_eq!(local_info.surfaces.len(), 1);
+    assert_eq!(local_info.surfaces[0].client_id, client_id.0);
+    assert_eq!(local_info.surfaces[0].remote_surface_id, sid.0);
+    assert_eq!(local_info.surfaces[0].host_object_id, host_obj_id);
+    assert_eq!(local_info.surfaces[0].role, "toplevel");
+    assert_eq!(local_info.surfaces[0].buffer_kind, "none");
+    assert!(local_info.server_info.is_none());
+    assert!(local_info.server_info_error.is_none());
+
+    // 4. `SetCompressionMode` updates state and sends `Event::SetCompressionMode`.
+    let hybrid = CompressionMode::Hybrid {
+        quality: 78,
+        subsamp: JpegSubsamp::Sub420,
+    };
+    let (tx_mode, rx_mode) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::SetCompressionMode {
+            mode: hybrid,
+            reply_tx: tx_mode,
+        });
+    assert_eq!(rx_mode.try_recv().unwrap().unwrap(), hybrid);
+    assert_eq!(h.client.compression_mode, hybrid);
+    assert!(
+        h.drain_events()
+            .contains(&Event::SetCompressionMode(hybrid))
+    );
+
+    // 5. `Request::ServerInfo` is immediate, routes by `request_id`, and rejects
+    //    oversized payloads cleanly.
+    let sample_server_info = WprsdInfo {
+        build: BuildInfo::current(),
+        pid: 4242,
+        wayland_display: Some("wprs-0".to_string()),
+        xwayland_backend: "xwayland-xdg-shell".to_string(),
+        xwayland_display: Some(100),
+        dmabuf_mode: "off".to_string(),
+        dmabuf_backend: "disabled".to_string(),
+        dmabuf_explicit_sync: false,
+        connected: true,
+        compression_mode: hybrid,
+        effective_compression_mode: hybrid,
+        adaptive_hybrid_enabled: true,
+        adaptive_tier: Some(0),
+        video_mode_enabled: false,
+        peer_supports_av1: false,
+        session_locked: false,
+        file_dnd_enabled: false,
+        in_flight_frames: 0,
+        max_in_flight_frames: 3,
+        deferred_surfaces: 0,
+        deferred_surface_ids: Vec::new(),
+        surface_count: 1,
+        shadow_buffers: ShadowBufferSummary::default(),
+        tile_cache: ServerTileCacheSummary::default(),
+        link_estimator: LinkEstimatorSummary::default(),
+        frame_counters: FrameCountersSummary::default(),
+        local_shm: LocalShmServerStats::default(),
+        local_dmabuf: LocalDmabufServerStats::default(),
+    };
+    let sample_json = serde_json::to_string(&sample_server_info).unwrap();
+    assert!(WprsClientState::is_immediate_request(&RecvType::Object(
+        Request::ServerInfo {
+            request_id: 1,
+            payload_json: sample_json.clone(),
+        }
+    )));
+
+    let (tx_srv, rx_srv) = control_reply_channel();
+    h.client.handle_control_command(ClientControlCommand::Info {
+        include_server: true,
+        reply_tx: tx_srv,
+    });
+    let sent_id = h
+        .drain_events()
+        .into_iter()
+        .find_map(|ev| match ev {
+            Event::QueryServerInfo { request_id } => Some(request_id),
+            _ => None,
+        })
+        .expect("Info { include_server: true } must emit Event::QueryServerInfo");
+    assert!(rx_srv.try_recv().is_none());
+
+    h.client
+        .handle_request(RecvType::Object(Request::ServerInfo {
+            request_id: sent_id,
+            payload_json: sample_json,
+        }));
+    let full_info = rx_srv.try_recv().unwrap().unwrap();
+    assert_eq!(full_info.server_info.as_ref(), Some(&sample_server_info));
+    assert!(full_info.server_info_error.is_none());
+
+    // Oversized `Request::ServerInfo` payload produces `server_info_error` without panic.
+    let (tx_big, rx_big) = control_reply_channel();
+    h.client.handle_control_command(ClientControlCommand::Info {
+        include_server: true,
+        reply_tx: tx_big,
+    });
+    let big_id = h
+        .drain_events()
+        .into_iter()
+        .find_map(|ev| match ev {
+            Event::QueryServerInfo { request_id } => Some(request_id),
+            _ => None,
+        })
+        .unwrap();
+    h.client
+        .handle_request(RecvType::Object(Request::ServerInfo {
+            request_id: big_id,
+            payload_json: "x".repeat(MAX_SERVER_INFO_JSON_BYTES + 1),
+        }));
+    let big_info = rx_big.try_recv().unwrap().unwrap();
+    assert!(big_info.server_info.is_none());
+    assert!(
+        big_info
+            .server_info_error
+            .as_deref()
+            .is_some_and(|e| e.contains("exceeded maximum size"))
+    );
+
+    // 6. Cap pending `QueryServerInfo` requests at `MAX_PENDING_SERVER_INFO_REQUESTS`
+    //    and fail fast on transport close.
+    let mut pending_receivers = Vec::new();
+    for _ in 0..MAX_PENDING_SERVER_INFO_REQUESTS {
+        let (tx, rx) = control_reply_channel();
+        h.client.handle_control_command(ClientControlCommand::Info {
+            include_server: true,
+            reply_tx: tx,
+        });
+        pending_receivers.push(rx);
+    }
+    let (tx_over, rx_over) = control_reply_channel();
+    h.client.handle_control_command(ClientControlCommand::Info {
+        include_server: true,
+        reply_tx: tx_over,
+    });
+    let over_info = rx_over.try_recv().unwrap().unwrap();
+    assert!(
+        over_info
+            .server_info_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Too many server info requests"))
+    );
+
+    h.client.on_transport_closed();
+    for rx in pending_receivers {
+        let info = rx
+            .try_recv()
+            .expect("transport close must wake pending info waiters immediately")
+            .unwrap();
+        assert!(info.server_info.is_none());
+        assert!(
+            info.server_info_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Disconnected"))
+        );
+    }
+}

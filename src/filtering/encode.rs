@@ -2192,6 +2192,8 @@ pub struct EncodeFrameStats {
     pub disconnected: bool,
     /// Number of tiles satisfied from `ServerTileCache` (`CacheHit`) in this frame.
     pub cache_hits: u32,
+    /// Number of non-solid tiles that missed `ServerTileCache` (`CachePut` or uncached) in this frame.
+    pub cache_misses: u32,
     /// Number of tiles inserted into `ServerTileCache` (`CachePut`) in this frame.
     pub cache_puts: u32,
 }
@@ -2649,20 +2651,25 @@ fn encode_prepared_frame_inner(
         Vec::new()
     };
 
-    let (cache_hits, cache_puts) =
+    let (cache_hits, cache_misses, cache_puts) =
         if !was_disconnected && let Some(plan) = prepared.cache_plan.as_ref() {
             let mut hits = 0u32;
+            let mut misses = 0u32;
             let mut puts = 0u32;
             for action in &plan.actions {
                 match action {
                     TileCacheAction::Hit(_) => hits += 1,
-                    TileCacheAction::Put(_) => puts += 1,
-                    TileCacheAction::Solid(_) | TileCacheAction::Uncached => {},
+                    TileCacheAction::Put(_) => {
+                        misses += 1;
+                        puts += 1;
+                    },
+                    TileCacheAction::Uncached => misses += 1,
+                    TileCacheAction::Solid(_) => {},
                 }
             }
-            (hits, puts)
+            (hits, misses, puts)
         } else {
-            (0, 0)
+            (0, 0, 0)
         };
 
     if let Some(plan) = prepared.cache_plan.as_ref()
@@ -2695,6 +2702,7 @@ fn encode_prepared_frame_inner(
         dirty_photo_tiles,
         disconnected: was_disconnected,
         cache_hits,
+        cache_misses,
         cache_puts,
     };
     (tiles, stats)

@@ -19,6 +19,7 @@ use std::process;
 use std::sync::atomic::AtomicU64;
 
 use super::*;
+use crate::serialization::JpegSubsamp;
 
 #[test]
 fn read_bounded_line_enforces_exact_cap_and_strips_newline() {
@@ -65,17 +66,121 @@ fn read_bounded_line_enforces_exact_cap_and_strips_newline() {
 }
 
 #[test]
-fn wprsd_control_request_json_roundtrip() {
-    let req = WprsdControlRequest::OpenUrl {
-        url: "https://example.com/path?a=1#frag".to_string(),
-    };
-    let encoded = serde_json::to_string(&req).unwrap();
-    assert_eq!(
-        encoded,
-        r#"{"cmd":"open_url","url":"https://example.com/path?a=1#frag"}"#
+fn build_info_current_reports_version_schema_simd_and_features() {
+    let info = BuildInfo::current();
+    assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(info.schema_hash, serialization::serialization_version());
+    assert!(!info.schema_hash.is_empty());
+    assert_eq!(info.simd_tier, filtering::detected_simd_tier());
+    assert!(!info.simd_tier.is_empty());
+    let encoded = serde_json::to_string(&info).unwrap();
+    let decoded: BuildInfo = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, info);
+}
+
+#[test]
+fn control_reply_channel_delivers_ok_err_timeout_and_drop_signals() {
+    let (tx_ok, rx_ok) = control_reply_channel::<u32>();
+    assert!(!tx_ok.is_closed());
+    assert!(rx_ok.try_recv().is_none());
+    tx_ok.send(Ok(42));
+    assert_eq!(rx_ok.recv_timeout(Duration::from_secs(1)).unwrap(), 42);
+
+    let (tx_err, rx_err) = control_reply_channel::<u32>();
+    tx_err.send(Err(anyhow!("control boom")));
+    let err = rx_err.try_recv().unwrap().unwrap_err();
+    assert!(err.to_string().contains("control boom"), "got: {err}");
+
+    let (tx_drop, rx_drop) = control_reply_channel::<u32>();
+    drop(tx_drop);
+    let closed_err = rx_drop.try_recv().unwrap().unwrap_err();
+    assert!(
+        closed_err.to_string().contains("closed before a reply"),
+        "got: {closed_err}"
     );
-    let decoded: WprsdControlRequest = serde_json::from_str(&encoded).unwrap();
-    assert_eq!(decoded, req);
+
+    let (tx_rx_drop, rx_rx_drop) = control_reply_channel::<u32>();
+    assert!(!tx_rx_drop.is_closed());
+    drop(rx_rx_drop);
+    assert!(tx_rx_drop.is_closed());
+
+    let (_tx_timeout, rx_timeout) = control_reply_channel::<u32>();
+    let timeout_err = rx_timeout.recv_timeout(Duration::ZERO).unwrap_err();
+    assert!(
+        timeout_err.to_string().contains("Timed out"),
+        "got: {timeout_err}"
+    );
+}
+
+#[test]
+fn wprsc_and_wprsd_control_request_json_roundtrip() {
+    let caps = WprscControlRequest::Caps;
+    assert_eq!(serde_json::to_string(&caps).unwrap(), r#"{"cmd":"caps"}"#);
+    assert_eq!(
+        serde_json::from_str::<WprscControlRequest>(r#"{"cmd":"caps"}"#).unwrap(),
+        caps
+    );
+
+    // Omitted `include_server` defaults to `false`.
+    let info_default: WprscControlRequest = serde_json::from_str(r#"{"cmd":"info"}"#).unwrap();
+    assert_eq!(
+        info_default,
+        WprscControlRequest::Info {
+            include_server: false,
+        }
+    );
+    let info_full = WprscControlRequest::Info {
+        include_server: true,
+    };
+    let info_full_json = serde_json::to_string(&info_full).unwrap();
+    assert_eq!(
+        serde_json::from_str::<WprscControlRequest>(&info_full_json).unwrap(),
+        info_full
+    );
+
+    let hybrid = CompressionMode::Hybrid {
+        quality: 82,
+        subsamp: JpegSubsamp::Sub420,
+    };
+    for req in [
+        WprscControlRequest::SetCompressionMode {
+            mode: CompressionMode::Lossless,
+        },
+        WprscControlRequest::SetCompressionMode { mode: hybrid },
+    ] {
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: WprscControlRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, req);
+    }
+
+    // Invalid JPEG quality fails deserialization loudly.
+    assert!(
+        serde_json::from_str::<WprscControlRequest>(
+            r#"{"cmd":"set_compression_mode","mode":{"Hybrid":{"quality":0,"subsamp":"Sub444"}}}"#,
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<WprscControlRequest>(
+            r#"{"cmd":"set_compression_mode","mode":{"Hybrid":{"quality":101,"subsamp":"Sub444"}}}"#,
+        )
+        .is_err()
+    );
+
+    for req in [
+        WprsdControlRequest::OpenUrl {
+            url: "https://example.com/path?a=1#frag".to_string(),
+        },
+        WprsdControlRequest::Info,
+        WprsdControlRequest::SetCompressionMode {
+            mode: CompressionMode::Lossless,
+        },
+        WprsdControlRequest::SetCompressionMode { mode: hybrid },
+    ] {
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: WprsdControlRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, req);
+    }
 }
 
 #[test]
@@ -135,12 +240,12 @@ fn send_request_roundtrip_ok_err_and_oversized_rejection() {
         "got: {err}"
     );
 
-    // 3. Client-side rejects multiline and >64 KiB requests locally.
+    // 3. Client-side rejects multiline and >MAX_CONTROL_LINE_BYTES requests locally.
     assert!(send_request(&sock, "a\nb", Duration::from_secs(5)).is_err());
     let too_large = "x".repeat(MAX_CONTROL_LINE_BYTES);
     assert!(send_request(&sock, &too_large, Duration::from_secs(5)).is_err());
 
-    // 4. Server-side enforces the 64 KiB cap directly on raw sockets without OOM/panic.
+    // 4. Server-side enforces the MAX_CONTROL_LINE_BYTES cap directly on raw sockets without OOM/panic.
     let mut raw = UnixStream::connect(&sock).unwrap();
     raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     raw.set_write_timeout(Some(Duration::from_secs(5))).unwrap();

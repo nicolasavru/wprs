@@ -130,7 +130,9 @@ pub struct AdaptiveHybridStatus {
     pub tier_idx: usize,
     pub tier_count: usize,
     pub optimize_jpeg_coding: bool,
+    pub samples: u64,
     pub min_rtt: Option<Duration>,
+    pub ewma_rtt: Option<Duration>,
     pub last_rtt: Option<Duration>,
     pub last_queue_delay: Duration,
     pub last_wire_bytes: Option<u64>,
@@ -201,6 +203,8 @@ pub struct LinkEstimator {
     optimize_jpeg_coding: bool,
     optimize_coding_streak: u32,
     min_rtt: MinRttFilter,
+    samples: u64,
+    ewma_rtt: Option<Duration>,
     last_rtt: Option<Duration>,
     last_queue_delay: Duration,
     last_wire_bytes: Option<u64>,
@@ -235,6 +239,8 @@ impl LinkEstimator {
             optimize_jpeg_coding: false,
             optimize_coding_streak: 0,
             min_rtt: MinRttFilter::default(),
+            samples: 0,
+            ewma_rtt: None,
             last_rtt: None,
             last_queue_delay: Duration::ZERO,
             last_wire_bytes: None,
@@ -598,6 +604,13 @@ impl LinkEstimator {
         let rtt = sample.ack_at.saturating_duration_since(sample.sent_at);
         let min_rtt = self.min_rtt.update(rtt, now);
         let queue_delay = rtt.saturating_sub(min_rtt);
+        self.samples = self.samples.saturating_add(1);
+        self.ewma_rtt = Some(match self.ewma_rtt {
+            None => rtt,
+            Some(prev) => {
+                Duration::from_secs_f64(prev.as_secs_f64() * 0.75 + rtt.as_secs_f64() * 0.25)
+            },
+        });
         self.last_rtt = Some(rtt);
         self.last_queue_delay = queue_delay;
         self.last_wire_bytes = Some(sample.wire_bytes);
@@ -720,7 +733,9 @@ impl LinkEstimator {
             tier_idx: params.tier_idx,
             tier_count: self.tiers.len().max(1),
             optimize_jpeg_coding: params.optimize_jpeg_coding,
+            samples: self.samples,
             min_rtt: self.min_rtt.min_rtt(),
+            ewma_rtt: self.ewma_rtt,
             last_rtt: self.last_rtt,
             last_queue_delay: self.last_queue_delay,
             last_wire_bytes: self.last_wire_bytes,
