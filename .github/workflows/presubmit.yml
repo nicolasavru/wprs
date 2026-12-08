@@ -38,6 +38,7 @@ jobs:
       - run: cargo test --locked --all-features
       - run: cargo test --locked --no-default-features
       - run: cargo test --manifest-path fidofwd/Cargo.toml --locked
+      - run: cargo test --manifest-path audiofwd/Cargo.toml --locked
 
   test-x86-simd:
     name: cargo test x86 SIMD tiers
@@ -230,6 +231,7 @@ jobs:
       - run: cargo +nightly fmt --manifest-path fuzz/Cargo.toml --all -- --check
       - run: cargo +nightly fmt --manifest-path wlcs/Cargo.toml --all -- --check
       - run: cargo +nightly fmt --manifest-path fidofwd/Cargo.toml --all -- --check
+      - run: cargo +nightly fmt --manifest-path audiofwd/Cargo.toml --all -- --check
 
   clippy:
     name: cargo +nightly clippy --all-targets -- -D warnings
@@ -251,6 +253,7 @@ jobs:
       - run: cargo +nightly clippy --manifest-path fuzz/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path wlcs/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --manifest-path fidofwd/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo +nightly clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets -- -D warnings
 
   clippy-simd-x86:
     name: cargo +nightly clippy x86 SIMD tiers
@@ -299,12 +302,15 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo clippy --manifest-path fidofwd/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets -- -D warnings
       - name: cargo doc --locked --no-deps --all-features
         run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
       - name: cargo doc --locked --no-deps --no-default-features
         run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --no-default-features
       - name: cargo doc fidofwd --locked --no-deps
         run: RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path fidofwd/Cargo.toml --locked --no-deps
+      - name: cargo doc audiofwd --locked --no-deps
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path audiofwd/Cargo.toml --locked --no-deps
 
   test-aarch64:
     name: cargo test --locked --all-features (aarch64)
@@ -318,6 +324,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake dmz-cursor-theme libegl1 libegl-mesa0 libgles2
       - run: cargo test --locked --all-features
       - run: cargo test --manifest-path fidofwd/Cargo.toml --locked
+      - run: cargo test --manifest-path audiofwd/Cargo.toml --locked
 
   clippy-aarch64:
     name: cargo +nightly clippy --all-targets -- -D warnings (aarch64)
@@ -337,6 +344,7 @@ jobs:
       - run: cargo +nightly clippy --locked --all-targets -- -D warnings
       - run: cargo +nightly clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo +nightly clippy --manifest-path fidofwd/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo +nightly clippy --manifest-path audiofwd/Cargo.toml --locked --all-targets -- -D warnings
 
   deny:
     name: cargo deny --locked --all-features check licenses bans sources
@@ -351,6 +359,7 @@ jobs:
           tool: cargo-deny
       - run: cargo deny --locked --all-features check licenses bans sources
       - run: cargo deny --manifest-path fidofwd/Cargo.toml --config deny.toml --locked check licenses bans sources
+      - run: cargo deny --manifest-path audiofwd/Cargo.toml --config deny.toml --locked check licenses bans sources
 
   pyrefly:
     name: pyrefly check
