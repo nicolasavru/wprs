@@ -1,5 +1,6 @@
 wprs usr/bin
 target/release-lto/wprs-open usr/bin
+target/release-lto/wprs-replay usr/bin
 target/release-lto/wprs-tray usr/bin
 target/release-lto/wprsc usr/bin
 target/release-lto/wprsd usr/bin

@@ -216,6 +216,7 @@ fn sample_client_info() -> WprscInfo {
         }),
         debug_overlay: false,
         adaptive_hybrid_override: None,
+        wire_record: None,
     }
 }
 

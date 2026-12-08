@@ -2773,6 +2773,31 @@ def _format_socket_line(name: str, sock: Mapping[str, Any]) -> str:
   return f'  {name:<16} {kind}  mode={mode}  {owner_str}  {path}'
 
 
+def _format_wire_record_summary(status: Mapping[str, Any]) -> str:
+  state = 'active' if status.get('active') else 'stopped'
+  if status.get('awaiting_sync'):
+    state = f'{state} (awaiting_sync)'
+
+  path = status.get('path') or '-'
+  frames = status.get('frames_recorded', 0)
+  video_frames = status.get('video_frames_recorded', 0)
+  bytes_written = status.get('bytes_written', 0)
+  dropped = status.get('dropped_frames', 0)
+  parts = [
+      state,
+      f'path={path}',
+      f'frames={frames}',
+      f'video={video_frames}',
+      f'bytes={bytes_written}',
+      f'dropped={dropped}',
+  ]
+  last_error = status.get('last_error')
+  if last_error:
+    parts.append(f'error={last_error}')
+
+  return '  '.join(parts)
+
+
 def format_info_human(snapshot: Mapping[str, Any]) -> str:
   lines: list[str] = []
   dest = snapshot.get('destination')
@@ -2909,6 +2934,12 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
     client_logs = client_info.get('log_levels')
     if isinstance(client_logs, Mapping):
       lines.append(f'  log={_format_log_levels(client_logs)}')
+
+    wire_record = client_info.get('wire_record')
+    if isinstance(wire_record, Mapping) and wire_record.get('active') is True:
+      lines.append(
+          f'  wire_record: {_format_wire_record_summary(wire_record)}'
+      )
 
   else:
     err = snapshot.get('client_info_error')
@@ -3330,6 +3361,65 @@ def run_ctl(args: argparse.Namespace) -> int:
 
       return 0
 
+  elif args.ctl_action == 'record-wire':
+    rw_action = args.record_wire_action
+    if rw_action == 'start':
+      rw_payload: dict[str, Any] = {
+          'cmd': 'start_wire_record',
+          'path': args.record_wire_path,
+      }
+    elif rw_action == 'stop':
+      rw_payload = {'cmd': 'stop_wire_record'}
+    elif rw_action == 'status':
+      rw_payload = {'cmd': 'info', 'include_server': False}
+    else:
+      print(
+          f'Unsupported record-wire action: {rw_action!r}.',
+          file=sys.stderr,
+      )
+      return 1
+
+    try:
+      raw_reply = _send_control_request(ctrl_sock, rw_payload, timeout_s=10.0)
+    except FileNotFoundError:
+      attach_cmd = f'wprs attach {shlex.quote(args.destination)}'
+      print(
+          f'No active wprsc control socket found at {ctrl_sock} for'
+          f' {args.destination!r}. Run `{attach_cmd}` first.',
+          file=sys.stderr,
+      )
+      return 1
+    except (OSError, RuntimeError, ValueError) as ex:
+      print(
+          f'Failed to run record-wire {rw_action} on {ctrl_sock}: {ex}',
+          file=sys.stderr,
+      )
+      return 1
+    else:
+      try:
+        parsed_reply = json.loads(raw_reply)
+      except ValueError:
+        print(f'wire-record: {raw_reply}')
+        return 0
+
+      if rw_action == 'status':
+        wire_record = (
+            parsed_reply.get('wire_record')
+            if isinstance(parsed_reply, Mapping)
+            else None
+        )
+        if isinstance(wire_record, Mapping):
+          print(f'wire-record: {_format_wire_record_summary(wire_record)}')
+        else:
+          print('wire-record: inactive')
+
+      elif isinstance(parsed_reply, Mapping):
+        print(f'wire-record: {_format_wire_record_summary(parsed_reply)}')
+      else:
+        print(f'wire-record: {parsed_reply}')
+
+      return 0
+
   else:
     print(f'Unsupported ctl action: {args.ctl_action!r}.', file=sys.stderr)
     return 1
@@ -3422,7 +3512,10 @@ class _WprsArgumentParser(argparse.ArgumentParser):
     elif subcmd == 'ctl':
       ctl_action = getattr(parsed, 'ctl_action', None)
       if ctl_action is None:
-        self.error('ctl requires an action (e.g. mode, log-level, debug-overlay).')
+        self.error(
+            'ctl requires an action (e.g. mode, log-level, debug-overlay,'
+            ' record-wire).'
+        )
 
       if (
           ctl_action == 'mode'
@@ -3437,6 +3530,21 @@ class _WprsArgumentParser(argparse.ArgumentParser):
             '--quality, --subsamp, and --adaptive/--no-adaptive are only valid'
             ' with hybrid mode.'
         )
+
+      if ctl_action == 'record-wire':
+        rw_action = getattr(parsed, 'record_wire_action', None)
+        if rw_action is None:
+          self.error(
+              'record-wire requires an action (start, stop, or status).'
+          )
+
+        if rw_action == 'start':
+          rw_path = getattr(parsed, 'record_wire_path', '')
+          if not isinstance(rw_path, str) or not rw_path.strip() or '\0' in rw_path:
+            self.error(
+                'record-wire start requires a non-empty file path without NUL'
+                ' bytes.'
+            )
 
     return parsed
 
@@ -3457,6 +3565,8 @@ def build_parser() -> argparse.ArgumentParser:
           ' [--target {all,stderr,file}] [--daemon {both,client,server}]\n'
           '       %(prog)s [options] ctl <destination> debug-overlay'
           ' [on|off|toggle]\n'
+          '       %(prog)s [options] ctl <destination> record-wire'
+          ' {start <PATH>,stop,status}\n'
           '       %(prog)s [options] logs [-f] [-n LINES] <destination>\n'
           '       %(prog)s [options] detach --all'
       ),
@@ -3744,6 +3854,32 @@ def build_parser() -> argparse.ArgumentParser:
       choices=('on', 'off', 'toggle'),
       default='toggle',
       help='Target debug overlay state (default: toggle).',
+  )
+  parser_ctl_record_wire = ctl_subparsers.add_parser(
+      'record-wire',
+      help='Start, stop, or inspect opt-in .wprst wire-stream recording on wprsc.',
+  )
+  rw_subparsers = parser_ctl_record_wire.add_subparsers(
+      title='record-wire actions',
+      dest='record_wire_action',
+      parser_class=argparse.ArgumentParser,
+  )
+  parser_rw_start = rw_subparsers.add_parser(
+      'start',
+      help='Start recording compressed wire frames to a .wprst trace file.',
+  )
+  parser_rw_start.add_argument(
+      'record_wire_path',
+      metavar='PATH',
+      help='Output .wprst file path (created with mode 0600).',
+  )
+  rw_subparsers.add_parser(
+      'stop',
+      help='Stop active wire recording and flush all queued records to disk.',
+  )
+  rw_subparsers.add_parser(
+      'status',
+      help='Query current wire-recording status from wprsc.',
   )
 
   return parser

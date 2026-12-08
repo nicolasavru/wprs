@@ -78,6 +78,7 @@ wprs::define_bin_config! {
         pub open_url_command: Option<String> = None => args::open_url_command(),
         pub allow_file_dnd: bool = false => args::allow_file_dnd(),
         pub debug_overlay: bool = false => args::debug_overlay(),
+        pub record_wire: Option<PathBuf> = None => args::record_wire(),
     }
 }
 
@@ -116,6 +117,9 @@ fn main() -> Result<()> {
         && (cmd.is_empty() || cmd.contains('\0'))
     {
         bail!("Invalid open_url_command: expected a non-empty executable path without NUL bytes.");
+    }
+    if let Some(path) = config.record_wire.as_deref() {
+        wprs::wire_trace::validate_record_wire_path(path).location(loc!())?;
     }
     let compression_mode = config.resolved_compression_mode();
     let tile_cache_l1_bytes = config.tile_cache_l1_mib.bytes();
@@ -176,6 +180,7 @@ fn main() -> Result<()> {
         open_url_command: config.open_url_command,
         allow_file_dnd: config.allow_file_dnd,
         debug_overlay: config.debug_overlay,
+        record_wire: config.record_wire,
     };
     let mut state = WprsClientState::new(
         event_queue.handle(),

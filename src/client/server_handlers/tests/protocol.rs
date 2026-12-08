@@ -9675,3 +9675,111 @@ fn test_wprsc_set_debug_overlay_control_actions_and_info() {
     );
     assert!(h.client.collect_info().debug_overlay);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_wire_record_control_commands_and_info() {
+    use std::fs;
+    use std::thread;
+    use std::time::Duration;
+
+    use smithay::reexports::calloop::channel as calloop_channel;
+
+    use crate::client::ClientControlCommand;
+    use crate::client::handle_wprsc_control_line;
+    use crate::control_server::WireRecordStatus;
+    use crate::control_server::WprscControlRequest;
+    use crate::control_server::control_reply_channel;
+
+    let mut h = ClientDndHarness::new();
+    assert_eq!(h.client.collect_info().wire_record, None);
+
+    // Stopping when inactive returns a clean error.
+    let (tx_stop_idle, rx_stop_idle) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::StopWireRecord {
+            reply_tx: tx_stop_idle,
+        });
+    assert!(rx_stop_idle.try_recv().unwrap().is_err());
+
+    // Empty and NUL paths are rejected.
+    for bad in ["", "   ", "/tmp/bad\0.wprst"] {
+        let (tx, rx) = control_reply_channel();
+        h.client
+            .handle_control_command(ClientControlCommand::StartWireRecord {
+                path: bad.to_string(),
+                reply_tx: tx,
+            });
+        assert!(rx.try_recv().unwrap().is_err());
+    }
+
+    let trace_path = std::env::temp_dir().join(format!(
+        "wprs_ctrl_wire_record_test_{}.wprst",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&trace_path);
+
+    // Start via `handle_wprsc_control_line`.
+    let (cmd_tx, cmd_rx) = calloop_channel::channel::<ClientControlCommand>();
+    let caps = h.client.capabilities.clone();
+    let start_line = serde_json::to_string(&WprscControlRequest::StartWireRecord {
+        path: trace_path.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    let cmd_tx_start = cmd_tx.clone();
+    let caps_start = caps.clone();
+    let handle = thread::spawn(move || {
+        handle_wprsc_control_line(
+            &start_line,
+            &caps_start,
+            &cmd_tx_start,
+            Duration::from_secs(2),
+        )
+    });
+    let cmd = loop {
+        if let Ok(cmd) = cmd_rx.try_recv() {
+            break cmd;
+        }
+        thread::yield_now();
+    };
+    h.client.handle_control_command(cmd);
+    let reply_json = handle.join().unwrap().unwrap();
+    let started: WireRecordStatus = serde_json::from_str(&reply_json).unwrap();
+    assert!(started.active);
+    assert_eq!(
+        started.path.as_deref(),
+        Some(trace_path.to_string_lossy().as_ref())
+    );
+    assert!(!started.awaiting_sync);
+    assert_eq!(started.last_error, None);
+    assert!(h.client.collect_info().wire_record.unwrap().active);
+
+    // Duplicate start while already active is rejected cleanly.
+    let (tx_dup, rx_dup) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::StartWireRecord {
+            path: trace_path.to_string_lossy().into_owned(),
+            reply_tx: tx_dup,
+        });
+    assert!(rx_dup.try_recv().unwrap().is_err());
+
+    // Stop via `handle_wprsc_control_line`.
+    let stop_line = serde_json::to_string(&WprscControlRequest::StopWireRecord).unwrap();
+    let handle_stop = thread::spawn(move || {
+        handle_wprsc_control_line(&stop_line, &caps, &cmd_tx, Duration::from_secs(2))
+    });
+    let stop_cmd = loop {
+        if let Ok(cmd) = cmd_rx.try_recv() {
+            break cmd;
+        }
+        thread::yield_now();
+    };
+    h.client.handle_control_command(stop_cmd);
+    let stop_reply_json = handle_stop.join().unwrap().unwrap();
+    let stopped: WireRecordStatus = serde_json::from_str(&stop_reply_json).unwrap();
+    assert!(!stopped.active);
+    assert!(stopped.bytes_written > 0);
+    assert!(!h.client.collect_info().wire_record.unwrap().active);
+
+    let _ = fs::remove_file(&trace_path);
+}

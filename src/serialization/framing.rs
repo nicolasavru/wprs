@@ -2393,7 +2393,9 @@ impl CompressedTile {
         usize::from(self.cache_put.is_some()) * 3 + self.payload.payload_len()
     }
 
-    fn write_framed<W: Write>(
+    /// Writes a framed [`CompressedTile`] whose `tile_idx` indexes into
+    /// `tile_rects`.
+    pub fn write_framed<W: Write>(
         &self,
         rect: TileRect,
         has_alpha: bool,

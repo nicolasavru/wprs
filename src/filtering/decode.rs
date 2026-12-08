@@ -59,6 +59,7 @@ use crate::serialization::framing::EncodedBytes;
 use crate::serialization::framing::JpegQuality;
 use crate::serialization::framing::LeafPayload;
 use crate::serialization::framing::MAX_FRAME_TILES;
+use crate::serialization::framing::RawBufferHeader;
 use crate::serialization::framing::TILE_PIXELS;
 use crate::serialization::framing::TileCacheConfig;
 use crate::serialization::framing::TilePayload;
@@ -1999,43 +2000,50 @@ unsafe fn unfilter_tiles_parallel<'a>(
     }
 }
 
+/// Validates metadata, tile-count bounds, cache reset config, copy-rect
+/// geometry, and tile-rect coverage for a [`RawBufferHeader`].
+pub fn validate_raw_buffer_header(header: &RawBufferHeader) -> Result<()> {
+    let total_pixels = header.metadata.validate().location(loc!())?;
+    total_pixels
+        .checked_mul(4)
+        .context(loc!(), "pixel count overflow")?;
+    let width = header.metadata.width as u32;
+    let height = header.metadata.height as u32;
+    let max_tiles = (u64::from(width) * u64::from(height)).min(MAX_FRAME_TILES as u64);
+    if header.tile_rects.len() as u64 > max_tiles {
+        bail!(
+            "header tile_rects len {} exceeds maximum {max_tiles} for {width}x{height}",
+            header.tile_rects.len(),
+        );
+    }
+    if let Some(cfg) = header.reset_tile_cache {
+        cfg.validate().location(loc!())?;
+    }
+    if !header.copy_rects.is_empty() {
+        if !header.incremental {
+            bail!("non-incremental frame cannot carry CopyRects");
+        }
+        validate_copy_rects(&header.copy_rects, width, height).location(loc!())?;
+    }
+    let covered_pixels = validate_tile_rects(&header.tile_rects, width, height).location(loc!())?;
+    if !header.incremental && covered_pixels != u64::from(width) * u64::from(height) {
+        bail!("non-incremental frame covers {covered_pixels} pixels, expected {width}x{height}",);
+    }
+    Ok(())
+}
+
 pub struct ValidatedTileStream {
     stream: CompressedTileStream,
 }
 
 impl ValidatedTileStream {
     pub fn new(stream: CompressedTileStream) -> Result<Self> {
-        let header = &stream.header;
-        let total_pixels = header.metadata.validate().location(loc!())?;
-        total_pixels
-            .checked_mul(4)
-            .context(loc!(), "pixel count overflow")?;
-        let width = header.metadata.width as u32;
-        let height = header.metadata.height as u32;
-        let max_tiles = (u64::from(width) * u64::from(height)).min(MAX_FRAME_TILES as u64);
-        if header.tile_rects.len() as u64 > max_tiles {
-            bail!(
-                "header tile_rects len {} exceeds maximum {max_tiles} for {width}x{height}",
-                header.tile_rects.len(),
-            );
-        }
-        if let Some(cfg) = header.reset_tile_cache {
-            cfg.validate().location(loc!())?;
-        }
-        if !header.copy_rects.is_empty() {
-            if !header.incremental {
-                bail!("non-incremental frame cannot carry CopyRects");
-            }
-            validate_copy_rects(&header.copy_rects, width, height).location(loc!())?;
-        }
-        let covered_pixels =
-            validate_tile_rects(&header.tile_rects, width, height).location(loc!())?;
-        if !header.incremental && covered_pixels != u64::from(width) * u64::from(height) {
-            bail!(
-                "non-incremental frame covers {covered_pixels} pixels, expected {width}x{height}",
-            );
-        }
+        validate_raw_buffer_header(&stream.header).location(loc!())?;
         Ok(Self { stream })
+    }
+
+    pub fn header(&self) -> &RawBufferHeader {
+        &self.stream.header
     }
 
     pub fn metadata(&self) -> BufferMetadata {
@@ -2143,20 +2151,39 @@ pub fn decompress_and_unfilter_streaming_with_stride(
     }
 }
 
-/// Decodes a validated streaming frame while recording each tile or split
-/// sub-tile's frame-space rectangle and codec classification for `wprsc`'s
-/// opt-in debug overlay.
+/// Optional per-tile debug overlay spans and/or raw wire tiles captured while
+/// decoding a streaming frame.
+#[derive(Debug, Default)]
+pub struct TileDecodeCapture {
+    pub overlay_spans: Vec<TileOverlaySpan>,
+    pub recorded_tiles: Vec<CompressedTile>,
+}
+
+/// Decodes a validated streaming frame while optionally capturing per-tile
+/// debug overlay spans and/or pre-decode [`CompressedTile`] values for `wprsc`'s
+/// opt-in wire recorder.
 #[instrument(skip_all, level = "debug")]
-pub fn decompress_and_unfilter_streaming_with_stride_and_overlay(
+pub fn decompress_and_unfilter_streaming_with_stride_observed(
     validated: ValidatedTileStream,
     decompressor: &mut ShardingDecompressor,
     output_buf: &mut [u8],
     output_stride: usize,
     tile_cache: Option<&mut ClientTileCache>,
-) -> Result<Vec<TileOverlaySpan>> {
+    capture_overlay: bool,
+    capture_tiles: bool,
+) -> Result<TileDecodeCapture> {
     let header = &validated.stream.header;
     let tiles_rx = &validated.stream.tiles;
-    let spans = Mutex::new(Vec::with_capacity(header.tile_rects.len()));
+    let spans = Mutex::new(Vec::with_capacity(if capture_overlay {
+        header.tile_rects.len()
+    } else {
+        0
+    }));
+    let recorded = Mutex::new(Vec::with_capacity(if capture_tiles {
+        header.tile_rects.len()
+    } else {
+        0
+    }));
     // SAFETY: `ValidatedTileStream::new` validated `metadata` and
     // `validate_tile_rects(tile_rects, width, height)`.
     unsafe {
@@ -2171,13 +2198,92 @@ pub fn decompress_and_unfilter_streaming_with_stride_and_overlay(
             || {
                 let item = tiles_rx.recv().ok()?;
                 if let Ok(tile) = &item {
-                    record_tile_overlay_spans(tile, &header.tile_rects, &spans);
+                    if capture_overlay {
+                        record_tile_overlay_spans(tile, &header.tile_rects, &spans);
+                    }
+                    if capture_tiles {
+                        recorded
+                            .lock()
+                            .expect("recorded tile mutex poisoned")
+                            .push(tile.clone());
+                    }
                 }
                 Some(item.map(Cow::Owned))
             },
         )
     }?;
-    Ok(spans.into_inner().unwrap())
+    Ok(TileDecodeCapture {
+        overlay_spans: spans.into_inner().expect("overlay span mutex poisoned"),
+        recorded_tiles: recorded.into_inner().expect("recorded tile mutex poisoned"),
+    })
+}
+
+/// Decodes a validated streaming frame while recording each tile or split
+/// sub-tile's frame-space rectangle and codec classification for `wprsc`'s
+/// opt-in debug overlay.
+#[instrument(skip_all, level = "debug")]
+pub fn decompress_and_unfilter_streaming_with_stride_and_overlay(
+    validated: ValidatedTileStream,
+    decompressor: &mut ShardingDecompressor,
+    output_buf: &mut [u8],
+    output_stride: usize,
+    tile_cache: Option<&mut ClientTileCache>,
+) -> Result<Vec<TileOverlaySpan>> {
+    let capture = decompress_and_unfilter_streaming_with_stride_observed(
+        validated,
+        decompressor,
+        output_buf,
+        output_stride,
+        tile_cache,
+        true,
+        false,
+    )
+    .location(loc!())?;
+    Ok(capture.overlay_spans)
+}
+
+/// Decodes an in-memory slice of framed [`CompressedTile`]s against `header`
+/// and an optional [`ClientTileCache`] into `output_buf` with `output_stride`.
+///
+/// Callers are responsible for applying any `header.copy_rects` to `output_buf`
+/// prior to calling this function on incremental frames.
+#[instrument(skip_all, level = "debug")]
+pub fn decompress_and_unfilter_tiles_with_stride(
+    header: &RawBufferHeader,
+    tiles: &[CompressedTile],
+    decompressor: &mut ShardingDecompressor,
+    output_buf: &mut [u8],
+    output_stride: usize,
+    tile_cache: Option<&mut ClientTileCache>,
+) -> Result<()> {
+    validate_raw_buffer_header(header).location(loc!())?;
+    if tiles.len() != header.tile_rects.len() {
+        bail!(
+            "tiles len {} != tile_rects len {}",
+            tiles.len(),
+            header.tile_rects.len(),
+        );
+    }
+
+    let n_tiles = tiles.len();
+    let next_idx = AtomicUsize::new(0);
+    // SAFETY: `validate_raw_buffer_header(header)` validated `header.metadata`
+    // and `validate_tile_rects(&header.tile_rects, width, height)`.
+    unsafe {
+        unfilter_tiles_parallel(
+            decompressor,
+            header.metadata,
+            output_stride,
+            header.reset_tile_cache,
+            &header.tile_rects,
+            Some(output_buf),
+            tile_cache,
+            || {
+                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                (i < n_tiles).then(|| Ok(Cow::Borrowed(&tiles[i])))
+            },
+        )
+    }
 }
 
 #[instrument(skip_all, level = "debug")]

@@ -1648,6 +1648,25 @@ pub fn debug_overlay() -> impl Parser<Option<bool>> {
     bpaf::construct!([enable, disable]).optional()
 }
 
+pub fn record_wire() -> impl Parser<Option<Option<PathBuf>>> {
+    bpaf::long("record-wire")
+        .argument::<PathBuf>("PATH")
+        .help("Opt-in: record incoming compressed wire frames to a .wprst binary trace file for offline replay (default disabled).")
+        .parse(|path| {
+            let raw = path
+                .to_str()
+                .context(loc!(), "Invalid --record-wire: path must be valid UTF-8.")?;
+            if raw.trim().is_empty() || raw.contains('\0') {
+                bail!(
+                    "Invalid --record-wire: expected a non-empty file path without NUL bytes."
+                );
+            }
+            Ok(path)
+        })
+        .optional()
+        .map(|path| path.map(Some))
+}
+
 #[cfg(test)]
 #[path = "args_tests.rs"]
 mod tests;
