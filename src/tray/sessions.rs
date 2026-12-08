@@ -98,7 +98,7 @@ pub fn parse_session_record(raw: &str) -> Result<SessionRecord> {
     if !matches!(record.supervisor.as_str(), "systemd" | "detached") {
         bail!("Unsupported session supervisor {:?}.", record.supervisor);
     }
-    if !matches!(record.transport.as_str(), "ssh" | "local") {
+    if !matches!(record.transport.as_str(), "ssh" | "local" | "direct") {
         bail!("Unsupported session transport {:?}.", record.transport);
     }
     if record.destination.trim().is_empty() {
@@ -443,12 +443,16 @@ pub fn plan_detach_commands(
 
 /// Plans argv commands for restarting `wprsd`: `<wprs-bin> restart-wprsd <dest>`,
 /// falling back to `systemctl --user restart wprsd.service` if `wprs-bin` is
-/// unavailable and `transport == "local"`.
+/// unavailable and `transport == "local"`. Returns an empty list for
+/// `transport == "direct"`, where no remote daemon control channel exists.
 pub fn plan_restart_wprsd_commands(
     wprs_bin: &Path,
     destination: &str,
     transport: &str,
 ) -> Vec<CommandSpec> {
+    if transport == "direct" {
+        return Vec::new();
+    }
     let mut commands = Vec::new();
     if is_safe_cli_arg(destination) {
         commands.push(CommandSpec {

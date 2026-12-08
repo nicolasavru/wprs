@@ -714,18 +714,6 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "enum-as-inner"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1e6a265c649f3f5979b601d26f1d05ada116434c87741c9493cb56218f76cbc"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "enum-as-inner"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0359ee92f81184d7985519e474bda2a5738476334edd3746c9b1265c067afe70"
@@ -2226,6 +2214,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "socket2"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2295,20 +2293,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "sysctl"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cca424247104946a59dacd27eaad296223b7feec3d168a6dd04585183091eb0b"
-dependencies = [
- "bitflags",
- "byteorder",
- "enum-as-inner 0.6.1",
- "libc",
- "thiserror 2.0.21",
- "walkdir",
 ]
 
 [[package]]
@@ -2701,6 +2685,16 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vsock"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b7d4dba01e366e2ffbdf0700b1876f747c548db72dced534de41c54945c0148"
+dependencies = [
+ "libc",
+ "nix",
+]
 
 [[package]]
 name = "wait-timeout"
@@ -3172,7 +3166,7 @@ dependencies = [
  "cmake",
  "criterion",
  "crossbeam-channel",
- "enum-as-inner 0.7.0",
+ "enum-as-inner",
  "glycin-ng-rav1d",
  "hashbrown",
  "home",
@@ -3193,9 +3187,9 @@ dependencies = [
  "serde_json",
  "smithay",
  "smithay-client-toolkit",
+ "socket2",
  "static_assertions",
  "syn 2.0.119",
- "sysctl",
  "tracing",
  "tracing-subscriber",
  "tracing-tracy",
@@ -3204,6 +3198,7 @@ dependencies = [
  "turbojpeg",
  "turbojpeg-sys",
  "url",
+ "vsock",
  "wayland-protocols-experimental",
  "wayland-scanner",
  "whoami",

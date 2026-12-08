@@ -67,6 +67,7 @@ use wprs::server::ServerControlCommand;
 use wprs::server::WprsServerState;
 use wprs::server::smithay_handlers::ClientState;
 use wprs::time::BootTime;
+use wprs::transport::TransportEndpoint;
 use wprs::utils::OwnedSocketPath;
 use wprs::video;
 
@@ -118,11 +119,12 @@ impl Drop for TempSocketDir {
     }
 }
 
-/// Real `wprsd` instance running in-process over a real Unix domain socket.
+/// Real `wprsd` instance running in-process over a real transport listener.
 pub struct WprsdNode {
     event_loop: Option<EventLoop<'static, WprsServerState>>,
     display: Option<Display<WprsServerState>>,
     state: Option<WprsServerState>,
+    socket_guard: Option<OwnedSocketPath>,
     control_tx: calloop_channel::Sender<ServerControlCommand>,
 }
 
@@ -150,9 +152,37 @@ impl WprsdNode {
         state_dir: Option<PathBuf>,
         dmabuf_config: DmabufConfig,
     ) -> Self {
-        let mut serializer: Serializer<Request, Event> = {
+        let endpoint = TransportEndpoint::Unix(socket_path.to_path_buf());
+        Self::new_at_endpoint_with_options_state_dir_and_dmabuf(
+            &endpoint,
+            server_options,
+            state_dir,
+            dmabuf_config,
+        )
+    }
+
+    pub fn new_at_endpoint_with_options_and_state_dir(
+        endpoint: &TransportEndpoint,
+        server_options: ServerOptions,
+        state_dir: Option<PathBuf>,
+    ) -> Self {
+        Self::new_at_endpoint_with_options_state_dir_and_dmabuf(
+            endpoint,
+            server_options,
+            state_dir,
+            DmabufConfig::off(),
+        )
+    }
+
+    pub fn new_at_endpoint_with_options_state_dir_and_dmabuf(
+        endpoint: &TransportEndpoint,
+        server_options: ServerOptions,
+        state_dir: Option<PathBuf>,
+        dmabuf_config: DmabufConfig,
+    ) -> Self {
+        let (mut serializer, socket_guard): (Serializer<Request, Event>, Option<OwnedSocketPath>) = {
             let _guard = UMASK_LOCK.lock().unwrap();
-            Serializer::new_server_with_options(socket_path, server_options)
+            Serializer::new_server_at_endpoint(endpoint, false, server_options)
                 .expect("Failed to start wprsd Serializer.")
         };
         let reader = serializer
@@ -200,8 +230,17 @@ impl WprsdNode {
             event_loop: Some(event_loop),
             display: Some(display),
             state: Some(state),
+            socket_guard,
             control_tx,
         }
+    }
+
+    pub fn local_endpoint(&self) -> TransportEndpoint {
+        self.state()
+            .serializer
+            .local_endpoint()
+            .cloned()
+            .expect("WprsdNode serializer missing bound local_endpoint.")
     }
 
     /// Starts `wprsd`'s control socket listener wired to this node's
@@ -245,6 +284,7 @@ impl WprsdNode {
         self.event_loop.take();
         self.state.take();
         self.display.take();
+        self.socket_guard.take();
     }
 
     pub fn pump(&mut self) {
@@ -277,6 +317,7 @@ impl Drop for WprsdNode {
         self.event_loop.take();
         self.state.take();
         self.display.take();
+        self.socket_guard.take();
     }
 }
 
@@ -298,8 +339,18 @@ impl WprscNode {
         options: ClientOptions,
         connect_options: ClientConnectOptions,
     ) -> std::result::Result<(Self, Client), DisconnectReason> {
+        let endpoint = TransportEndpoint::Unix(socket_path.to_path_buf());
+        Self::try_connect_endpoint(&endpoint, host, options, connect_options)
+    }
+
+    pub fn try_connect_endpoint(
+        endpoint: &TransportEndpoint,
+        host: &mut MockHost,
+        options: ClientOptions,
+        connect_options: ClientConnectOptions,
+    ) -> std::result::Result<(Self, Client), DisconnectReason> {
         let mut serializer: Serializer<Event, Request> =
-            Serializer::new_client_with_options(socket_path, connect_options)?;
+            Serializer::new_client_at_endpoint(endpoint, false, connect_options)?;
         let reader = serializer
             .reader()
             .expect("wprsc Serializer missing reader channel.");
@@ -400,8 +451,9 @@ impl WprscNode {
         options: ClientOptions,
         reconnect_config: ReconnectConfig,
     ) -> std::result::Result<(Self, Client), DisconnectReason> {
-        let (serializer, initial_retry_reason) = match Serializer::new_client_with_options(
-            &reconnect_config.socket_path,
+        let (serializer, initial_retry_reason) = match Serializer::new_client_at_endpoint(
+            &reconnect_config.endpoint,
+            reconnect_config.allow_insecure_tcp,
             reconnect_config.connect_options.clone(),
         ) {
             Ok(serializer) => (serializer, None),
@@ -494,8 +546,8 @@ impl WprscNode {
         ))
     }
 
-    fn connect_with_options(
-        socket_path: &Path,
+    fn connect_endpoint_with_options(
+        endpoint: &TransportEndpoint,
         host: &mut MockHost,
         options: ClientOptions,
         allow_local_shm: bool,
@@ -508,18 +560,18 @@ impl WprscNode {
             allow_local_shm,
             supported_video_codecs,
         };
-        Self::try_connect(socket_path, host, options, connect_options)
-            .expect("wprsc Serializer::new_client_with_options failed.")
+        Self::try_connect_endpoint(endpoint, host, options, connect_options)
+            .expect("wprsc Serializer::new_client_at_endpoint failed.")
     }
 
-    fn connect_with_local_shm(
-        socket_path: &Path,
+    fn connect_endpoint_with_local_shm(
+        endpoint: &TransportEndpoint,
         host: &mut MockHost,
         options: ClientOptions,
         allow_local_shm: bool,
     ) -> (Self, Client) {
-        Self::connect_with_options(
-            socket_path,
+        Self::connect_endpoint_with_options(
+            endpoint,
             host,
             options,
             allow_local_shm,
@@ -527,8 +579,29 @@ impl WprscNode {
         )
     }
 
-    fn connect(socket_path: &Path, host: &mut MockHost, options: ClientOptions) -> (Self, Client) {
-        Self::connect_with_local_shm(socket_path, host, options, false)
+    fn connect_endpoint(
+        endpoint: &TransportEndpoint,
+        host: &mut MockHost,
+        options: ClientOptions,
+    ) -> (Self, Client) {
+        Self::connect_endpoint_with_local_shm(endpoint, host, options, false)
+    }
+
+    fn connect_with_options(
+        socket_path: &Path,
+        host: &mut MockHost,
+        options: ClientOptions,
+        allow_local_shm: bool,
+        supported_video_codecs: Vec<VideoCodec>,
+    ) -> (Self, Client) {
+        let endpoint = TransportEndpoint::Unix(socket_path.to_path_buf());
+        Self::connect_endpoint_with_options(
+            &endpoint,
+            host,
+            options,
+            allow_local_shm,
+            supported_video_codecs,
+        )
     }
 
     /// Starts `wprsc`'s control socket listener wired to this node's
@@ -740,6 +813,7 @@ pub struct E2eHarness {
     pub server: WprsdNode,
     pub host: MockHost,
     host_client: Option<Client>,
+    endpoint: TransportEndpoint,
     temp_dir: TempSocketDir,
 }
 
@@ -796,6 +870,7 @@ impl E2eHarness {
             server,
             host,
             host_client: Some(host_client),
+            endpoint: TransportEndpoint::Unix(socket_path),
             temp_dir,
         };
         harness.wait_for_session_ready(
@@ -1009,8 +1084,82 @@ impl E2eHarness {
         )
     }
 
+    pub fn with_tcp_loopback_auto_reconnect(
+        tag: &str,
+        options: ClientOptions,
+        auto_reconnect: bool,
+        config: E2eConfig,
+    ) -> Self {
+        let bind_endpoint = TransportEndpoint::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        };
+        Self::with_auto_reconnect_endpoint(
+            tag,
+            &bind_endpoint,
+            options,
+            auto_reconnect,
+            MockHost::new(),
+            Duration::from_millis(20),
+            None,
+            config.allow_local_shm,
+            config.supported_video_codecs,
+        )
+    }
+
     fn with_auto_reconnect_full(
         tag: &str,
+        options: ClientOptions,
+        auto_reconnect: bool,
+        host: MockHost,
+        initial_backoff: Duration,
+        server_state_dir: Option<PathBuf>,
+        allow_local_shm: bool,
+        supported_video_codecs: Vec<VideoCodec>,
+    ) -> Self {
+        let temp_dir = TempSocketDir::new(tag);
+        let socket_path = temp_dir.path().join("wprs.sock");
+        Self::with_auto_reconnect_endpoint_in_dir(
+            temp_dir,
+            &TransportEndpoint::Unix(socket_path),
+            options,
+            auto_reconnect,
+            host,
+            initial_backoff,
+            server_state_dir,
+            allow_local_shm,
+            supported_video_codecs,
+        )
+    }
+
+    fn with_auto_reconnect_endpoint(
+        tag: &str,
+        bind_endpoint: &TransportEndpoint,
+        options: ClientOptions,
+        auto_reconnect: bool,
+        host: MockHost,
+        initial_backoff: Duration,
+        server_state_dir: Option<PathBuf>,
+        allow_local_shm: bool,
+        supported_video_codecs: Vec<VideoCodec>,
+    ) -> Self {
+        let temp_dir = TempSocketDir::new(tag);
+        Self::with_auto_reconnect_endpoint_in_dir(
+            temp_dir,
+            bind_endpoint,
+            options,
+            auto_reconnect,
+            host,
+            initial_backoff,
+            server_state_dir,
+            allow_local_shm,
+            supported_video_codecs,
+        )
+    }
+
+    fn with_auto_reconnect_endpoint_in_dir(
+        temp_dir: TempSocketDir,
+        bind_endpoint: &TransportEndpoint,
         options: ClientOptions,
         auto_reconnect: bool,
         mut host: MockHost,
@@ -1022,16 +1171,15 @@ impl E2eHarness {
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
 
-        let temp_dir = TempSocketDir::new(tag);
-        let socket_path = temp_dir.path().join("wprs.sock");
-        let server = WprsdNode::new_with_options_and_state_dir(
-            &socket_path,
+        let server = WprsdNode::new_at_endpoint_with_options_and_state_dir(
+            bind_endpoint,
             ServerOptions {
                 allow_local_shm,
                 ..ServerOptions::default()
             },
             server_state_dir,
         );
+        let endpoint = server.local_endpoint();
 
         let (server_app_sock, client_app_sock) =
             UnixStream::pair().expect("Failed to create UnixStream pair for app <-> wprsd.");
@@ -1039,7 +1187,8 @@ impl E2eHarness {
         let app = RemoteApp::from_socket(client_app_sock, temp_dir.path().to_path_buf());
 
         let reconnect_config = ReconnectConfig {
-            socket_path,
+            endpoint: endpoint.clone(),
+            allow_insecure_tcp: false,
             connect_options: ClientConnectOptions {
                 force: true,
                 tile_cache_l2: options.tile_cache_l2.clamped(),
@@ -1065,6 +1214,7 @@ impl E2eHarness {
             server,
             host,
             host_client: Some(host_client),
+            endpoint,
             temp_dir,
         };
         harness.wait_for_session_ready(expected_mode, expected_tile_cache_l2, true);
@@ -1094,9 +1244,8 @@ impl E2eHarness {
         server_options: ServerOptions,
         server_state_dir: Option<PathBuf>,
     ) {
-        let socket_path = self.socket_path();
-        self.server = WprsdNode::new_with_options_and_state_dir(
-            &socket_path,
+        self.server = WprsdNode::new_at_endpoint_with_options_and_state_dir(
+            &self.endpoint,
             server_options,
             server_state_dir,
         );
@@ -1123,13 +1272,17 @@ impl E2eHarness {
         self.temp_dir.path().join("wprs.sock")
     }
 
+    pub fn endpoint(&self) -> &TransportEndpoint {
+        &self.endpoint
+    }
+
     pub fn try_connect_extra_client(
         &self,
         host: &mut MockHost,
         options: ClientOptions,
         connect_options: ClientConnectOptions,
     ) -> std::result::Result<(WprscNode, Client), DisconnectReason> {
-        WprscNode::try_connect(&self.socket_path(), host, options, connect_options)
+        WprscNode::try_connect_endpoint(&self.endpoint, host, options, connect_options)
     }
 
     /// Connects a replacement `wprsc` on a fresh `MockHost` while the existing
@@ -1142,11 +1295,11 @@ impl E2eHarness {
     ) -> (WprscNode, MockHost, Option<Client>) {
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
-        let socket_path = self.socket_path();
+        let endpoint = self.endpoint.clone();
 
         let mut new_host = MockHost::new();
-        let (new_client, new_host_client) = WprscNode::connect_with_local_shm(
-            &socket_path,
+        let (new_client, new_host_client) = WprscNode::connect_endpoint_with_local_shm(
+            &endpoint,
             &mut new_host,
             options,
             allow_local_shm,
@@ -1231,6 +1384,7 @@ impl E2eHarness {
             server,
             host: MockHost::new(),
             host_client: None,
+            endpoint: TransportEndpoint::Unix(socket_path),
             temp_dir,
         };
         harness.pump_until(DEFAULT_TIMEOUT, "remote app initial globals", |h| {
@@ -1442,10 +1596,10 @@ impl E2eHarness {
         );
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
-        let socket_path = self.temp_dir.path().join("wprs.sock");
+        let endpoint = self.endpoint.clone();
 
         self.host = host;
-        let (client, host_client) = WprscNode::connect(&socket_path, &mut self.host, options);
+        let (client, host_client) = WprscNode::connect_endpoint(&endpoint, &mut self.host, options);
         self.client = Some(client);
         self.host_client = Some(host_client);
         self.wait_for_session_ready(expected_mode, expected_tile_cache_l2, true);
@@ -1458,9 +1612,9 @@ impl E2eHarness {
         );
         let expected_mode = options.compression_mode;
         let expected_tile_cache_l2 = options.tile_cache_l2.clamped();
-        let socket_path = self.temp_dir.path().join("wprs.sock");
+        let endpoint = self.endpoint.clone();
 
-        let (client, host_client) = WprscNode::connect(&socket_path, &mut self.host, options);
+        let (client, host_client) = WprscNode::connect_endpoint(&endpoint, &mut self.host, options);
         self.client = Some(client);
         self.host_client = Some(host_client);
         self.wait_for_session_ready(expected_mode, expected_tile_cache_l2, true);

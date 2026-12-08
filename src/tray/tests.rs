@@ -261,6 +261,21 @@ fn session_record_parsing_defaults_and_validation() {
     assert_eq!(local.transport, "local");
     assert_eq!(local.supervisor, "detached");
 
+    let direct_raw = r#"{
+        "version": 1,
+        "destination": "tcp://127.0.0.1:4444",
+        "destination_hash": "direct123456",
+        "supervisor": "detached",
+        "socket_path": "tcp://127.0.0.1:4444",
+        "control_socket_path": "/run/user/1000/wprsc-ctrl_direct.sock",
+        "transport": "direct"
+    }"#;
+    let direct = parse_session_record(direct_raw).expect("valid direct record must parse");
+    assert_eq!(direct.transport, "direct");
+    assert!(
+        plan_restart_wprsd_commands(Path::new("wprs"), &direct.destination, "direct").is_empty()
+    );
+
     for invalid in [
         // Wrong version.
         r#"{"version":2,"destination":"a","destination_hash":"h","supervisor":"systemd","socket_path":"/s","control_socket_path":"/c"}"#,

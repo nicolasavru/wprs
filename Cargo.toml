@@ -57,8 +57,8 @@ smithay = { git = "https://github.com/Smithay/smithay.git", rev = "57e69728632a5
     "wayland_frontend",
 ] }
 smithay-client-toolkit = "0.21.1"
+socket2 = { version = "0.6.5", features = ["all"] }
 static_assertions = "1.1.0"
-sysctl = "0.7.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["parking_lot"] }
 tracing-tracy = { version = "0.12.0", optional = true, features = [
@@ -72,6 +72,7 @@ tracy-client = { version = "0.19.0", optional = true, features = [
 turbojpeg = { version = "1.5.1", default-features = false, features = ["cmake", "require-simd"] }
 turbojpeg-sys = { version = "1.2.0", default-features = false, features = ["cmake", "require-simd"] }
 url = "2.5.9"
+vsock = "0.5.5"
 # TODO: Remove once Chrome and other major apps migrate from experimental
 # `xx_session_manager_v1` to staging `xdg_session_manager_v1`.
 wayland-protocols-experimental = { version = "20251230.0.3", features = ["client", "server"] }
