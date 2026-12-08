@@ -181,6 +181,29 @@ fn test_dnd_and_selection_wire_roundtrip() {
         ),
         DataRequest::TransferData(TransferId(11), DataToTransfer::final_chunk(b"lo".to_vec())),
         DataRequest::TransferData(TransferId(11), DataToTransfer::empty_eof()),
+        DataRequest::FileDrop(FileDropMessage::Begin {
+            transfer_id: TransferId(13),
+            mime_kind: FileDropMimeKind::UriList,
+            file_count: 1,
+            total_bytes: 5,
+        }),
+        DataRequest::FileDrop(FileDropMessage::FileStart {
+            transfer_id: TransferId(13),
+            file_index: 0,
+            filename: "hello.txt".to_string(),
+            size: 5,
+        }),
+        DataRequest::FileDrop(FileDropMessage::FileChunk {
+            transfer_id: TransferId(13),
+            file_index: 0,
+            data: b"hello".to_vec(),
+        }),
+        DataRequest::FileDrop(FileDropMessage::Complete {
+            transfer_id: TransferId(13),
+        }),
+        DataRequest::FileDrop(FileDropMessage::Abort {
+            transfer_id: TransferId(14),
+        }),
     ];
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&requests).unwrap();
     let decoded = rkyv::from_bytes::<Vec<DataRequest>, rkyv::rancor::Error>(&bytes).unwrap();
@@ -232,6 +255,29 @@ fn test_dnd_and_selection_wire_roundtrip() {
         ),
         DataEvent::TransferData(TransferId(12), DataToTransfer::final_chunk(b"ld".to_vec())),
         DataEvent::TransferData(TransferId(12), DataToTransfer::empty_eof()),
+        DataEvent::FileDrop(FileDropMessage::Begin {
+            transfer_id: TransferId(15),
+            mime_kind: FileDropMimeKind::GnomeCopiedFiles,
+            file_count: 1,
+            total_bytes: 3,
+        }),
+        DataEvent::FileDrop(FileDropMessage::FileStart {
+            transfer_id: TransferId(15),
+            file_index: 0,
+            filename: "note.txt".to_string(),
+            size: 3,
+        }),
+        DataEvent::FileDrop(FileDropMessage::FileChunk {
+            transfer_id: TransferId(15),
+            file_index: 0,
+            data: b"abc".to_vec(),
+        }),
+        DataEvent::FileDrop(FileDropMessage::Complete {
+            transfer_id: TransferId(15),
+        }),
+        DataEvent::FileDrop(FileDropMessage::Abort {
+            transfer_id: TransferId(16),
+        }),
     ];
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&events).unwrap();
     let decoded = rkyv::from_bytes::<Vec<DataEvent>, rkyv::rancor::Error>(&bytes).unwrap();

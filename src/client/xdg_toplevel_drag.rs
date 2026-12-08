@@ -37,6 +37,13 @@ use crate::serialization::wayland::ToplevelDragAttach;
 #[path = "xdg_toplevel_drag_tests.rs"]
 mod tests;
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct ActiveHostDragMeta {
+    pub(crate) source_id: u64,
+    pub(crate) dropped: bool,
+    pub(crate) has_file_uri_mime: bool,
+}
+
 #[derive(Debug)]
 struct ActiveHostDrag<S, T> {
     source_id: u64,
@@ -49,6 +56,7 @@ struct ActiveHostDrag<S, T> {
     toplevel_drag: Option<T>,
     pending_attach: Option<ToplevelDragAttach>,
     dropped: bool,
+    has_file_uri_mime: bool,
 }
 
 /// Active host drag-and-drop source and optional `xdg_toplevel_drag_v1` handle
@@ -74,6 +82,7 @@ impl<S, T> HostDndDragSlot<S, T> {
         source: S,
         toplevel_drag: Option<T>,
         pending_attach: Option<ToplevelDragAttach>,
+        has_file_uri_mime: bool,
     ) {
         // Explicit `None` before assignment ensures any replaced active drag
         // tears down strictly before the replacement becomes live.
@@ -84,6 +93,7 @@ impl<S, T> HostDndDragSlot<S, T> {
             toplevel_drag,
             pending_attach,
             dropped: false,
+            has_file_uri_mime,
         });
     }
 
@@ -91,6 +101,16 @@ impl<S, T> HostDndDragSlot<S, T> {
         self.active
             .as_ref()
             .and_then(|active| pred(&active.source).then_some(active.source_id))
+    }
+
+    pub(crate) fn meta_if(&self, pred: impl FnOnce(&S) -> bool) -> Option<ActiveHostDragMeta> {
+        self.active.as_ref().and_then(|active| {
+            pred(&active.source).then_some(ActiveHostDragMeta {
+                source_id: active.source_id,
+                dropped: active.dropped,
+                has_file_uri_mime: active.has_file_uri_mime,
+            })
+        })
     }
 
     /// Marks the active drag as dropped on host `wl_data_source.dnd_drop_performed`.
@@ -123,6 +143,7 @@ impl<S, T> HostDndDragSlot<S, T> {
             toplevel_drag,
             pending_attach: _,
             dropped: _,
+            has_file_uri_mime: _,
         } = active;
         drop(toplevel_drag);
         drop(source);

@@ -129,6 +129,98 @@ pub(crate) enum ReadStep {
     CapExceeded,
 }
 
+/// Outcome delivered once [`PipePump::start_read_bounded`] finishes reading a
+/// complete pipe payload up to `max_bytes`.
+#[derive(Debug, Eq, PartialEq)]
+pub enum BoundedReadOutcome {
+    /// Complete pipe payload (`<= max_bytes` bytes) read cleanly to EOF.
+    Complete(Vec<u8>),
+    /// Pipe payload exceeded `max_bytes`.
+    CapExceeded,
+    /// Pipe read timed out, failed, or was cancelled before EOF.
+    Aborted,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum BoundedReadStep {
+    Continue { made_progress: bool },
+    Complete,
+    CapExceeded,
+    Aborted,
+}
+
+/// Pure-Rust bounded accumulator for non-blocking outbound pipe reads whose
+/// entire payload must be inspected before forwarding (e.g., file-drop URI
+/// lists).
+#[derive(Debug, Default)]
+pub(crate) struct BoundedReaderState {
+    buf: Vec<u8>,
+}
+
+impl BoundedReaderState {
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
+    pub(crate) fn step<R: Read>(
+        &mut self,
+        reader: &mut R,
+        max_bytes: usize,
+        max_bytes_per_step: usize,
+    ) -> BoundedReadStep {
+        let mut made_progress = false;
+        let mut read_this_step = 0usize;
+        let mut scratch = [0u8; 8192];
+
+        while read_this_step < max_bytes_per_step {
+            let remaining = max_bytes.saturating_sub(self.buf.len());
+            if remaining == 0 {
+                let mut probe = [0u8; 1];
+                match reader.read(&mut probe) {
+                    Ok(0) => return BoundedReadStep::Complete,
+                    Ok(_) => {
+                        self.buf.clear();
+                        return BoundedReadStep::CapExceeded;
+                    },
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        return BoundedReadStep::Continue { made_progress };
+                    },
+                    Err(err) => {
+                        warn!("Error reading bounded data transfer pipe: {err}");
+                        self.buf.clear();
+                        return BoundedReadStep::Aborted;
+                    },
+                }
+            }
+
+            let target = scratch
+                .len()
+                .min(remaining)
+                .min(max_bytes_per_step - read_this_step);
+            match reader.read(&mut scratch[..target]) {
+                Ok(0) => return BoundedReadStep::Complete,
+                Ok(n) => {
+                    self.buf.extend_from_slice(&scratch[..n]);
+                    made_progress = true;
+                    read_this_step += n;
+                },
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    return BoundedReadStep::Continue { made_progress };
+                },
+                Err(err) => {
+                    warn!("Error reading bounded data transfer pipe: {err}");
+                    self.buf.clear();
+                    return BoundedReadStep::Aborted;
+                },
+            }
+        }
+
+        BoundedReadStep::Continue { made_progress }
+    }
+}
+
 /// Pure-Rust chunk accumulator for non-blocking outbound pipe reads.
 #[derive(Debug, Default)]
 pub(crate) struct ChunkReaderState {
@@ -341,9 +433,20 @@ impl WriteQueueState {
     }
 }
 
+enum ReaderKind {
+    Stream {
+        state: ChunkReaderState,
+        on_chunk: Box<dyn FnMut(DataToTransfer) -> bool>,
+    },
+    Bounded {
+        state: BoundedReaderState,
+        max_bytes: usize,
+        on_done: Option<Box<dyn FnOnce(BoundedReadOutcome)>>,
+    },
+}
+
 struct ReaderEntry {
-    state: ChunkReaderState,
-    on_chunk: Box<dyn FnMut(DataToTransfer) -> bool>,
+    kind: ReaderKind,
     fd_token: RegistrationToken,
     timer_token: RegistrationToken,
     last_activity: Instant,
@@ -462,18 +565,12 @@ impl<D: PipePumpHost> PipePump<D> {
             .map_err(|err| io::Error::other(err.error))
     }
 
-    /// Registers a non-blocking outbound pipe reader for `transfer_id`.
-    ///
-    /// Streams `<= DATA_TRANSFER_CHUNK_BYTES` chunks to `on_chunk` until EOF,
-    /// error, byte cap, idle timeout, or `on_chunk` returning `false`. If the
-    /// concurrent transfer cap is reached or setup fails, drops `fd` and emits
-    /// a single `DataToTransfer::empty_eof()` immediately.
-    pub fn start_read(
+    fn insert_reader(
         &mut self,
         transfer_id: TransferId,
         fd: OwnedFd,
-        mut on_chunk: impl FnMut(DataToTransfer) -> bool + 'static,
-    ) {
+        kind: ReaderKind,
+    ) -> std::result::Result<(), ReaderKind> {
         if let Some(old) = self.readers.remove(&transfer_id) {
             self.lh.remove(old.fd_token);
             self.lh.remove(old.timer_token);
@@ -487,8 +584,7 @@ impl<D: PipePumpHost> PipePump<D> {
                 "Rejecting outbound data transfer: concurrent transfer limit reached."
             );
             drop(fd);
-            _ = on_chunk(DataToTransfer::empty_eof());
-            return;
+            return Err(kind);
         }
 
         if let Err(err) = set_nonblocking(fd.as_fd()) {
@@ -496,8 +592,7 @@ impl<D: PipePumpHost> PipePump<D> {
                 transfer_id = transfer_id.0,
                 "Failed to mark outbound data transfer pipe non-blocking: {err}"
             );
-            _ = on_chunk(DataToTransfer::empty_eof());
-            return;
+            return Err(kind);
         }
 
         let file = File::from(fd);
@@ -509,8 +604,7 @@ impl<D: PipePumpHost> PipePump<D> {
                 transfer_id = transfer_id.0,
                 "Failed to register outbound data transfer pipe on event loop."
             );
-            _ = on_chunk(DataToTransfer::empty_eof());
-            return;
+            return Err(kind);
         };
 
         let Ok(timer_token) = self.lh.insert_source(
@@ -522,20 +616,66 @@ impl<D: PipePumpHost> PipePump<D> {
                 transfer_id = transfer_id.0,
                 "Failed to register outbound data transfer timeout timer."
             );
-            _ = on_chunk(DataToTransfer::empty_eof());
-            return;
+            return Err(kind);
         };
 
         self.readers.insert(
             transfer_id,
             ReaderEntry {
-                state: ChunkReaderState::default(),
-                on_chunk: Box::new(on_chunk),
+                kind,
                 fd_token,
                 timer_token,
                 last_activity: Instant::now(),
             },
         );
+        Ok(())
+    }
+
+    /// Registers a non-blocking outbound pipe reader for `transfer_id`.
+    ///
+    /// Streams `<= DATA_TRANSFER_CHUNK_BYTES` chunks to `on_chunk` until EOF,
+    /// error, byte cap, idle timeout, or `on_chunk` returning `false`. If the
+    /// concurrent transfer cap is reached or setup fails, drops `fd` and emits
+    /// a single `DataToTransfer::empty_eof()` immediately.
+    pub fn start_read(
+        &mut self,
+        transfer_id: TransferId,
+        fd: OwnedFd,
+        on_chunk: impl FnMut(DataToTransfer) -> bool + 'static,
+    ) {
+        let kind = ReaderKind::Stream {
+            state: ChunkReaderState::default(),
+            on_chunk: Box::new(on_chunk),
+        };
+        if let Err(ReaderKind::Stream { mut on_chunk, .. }) =
+            self.insert_reader(transfer_id, fd, kind)
+        {
+            _ = on_chunk(DataToTransfer::empty_eof());
+        }
+    }
+
+    /// Registers a non-blocking outbound pipe reader that accumulates up to
+    /// `max_bytes` and invokes `on_done` once with the complete payload, cap
+    /// overflow, or abort outcome.
+    pub fn start_read_bounded(
+        &mut self,
+        transfer_id: TransferId,
+        fd: OwnedFd,
+        max_bytes: usize,
+        on_done: impl FnOnce(BoundedReadOutcome) + 'static,
+    ) {
+        let kind = ReaderKind::Bounded {
+            state: BoundedReaderState::default(),
+            max_bytes,
+            on_done: Some(Box::new(on_done)),
+        };
+        if let Err(ReaderKind::Bounded {
+            on_done: Some(on_done),
+            ..
+        }) = self.insert_reader(transfer_id, fd, kind)
+        {
+            on_done(BoundedReadOutcome::Aborted);
+        }
     }
 
     fn on_reader_ready(
@@ -546,35 +686,84 @@ impl<D: PipePumpHost> PipePump<D> {
         let Some(entry) = self.readers.get_mut(&transfer_id) else {
             return Ok(PostAction::Remove);
         };
-        let step = entry.state.step(
-            &mut file,
-            self.config.max_transfer_bytes,
-            MAX_CHUNKS_PER_DISPATCH,
-            &mut entry.on_chunk,
-        );
-        match step {
-            ReadStep::Continue { made_progress } => {
-                if made_progress {
-                    entry.last_activity = Instant::now();
-                }
-                Ok(PostAction::Continue)
-            },
-            ReadStep::Done => {
-                if let Some(removed) = self.readers.remove(&transfer_id) {
-                    self.lh.remove(removed.timer_token);
-                }
-                Ok(PostAction::Remove)
-            },
-            ReadStep::CapExceeded => {
-                warn!(
-                    transfer_id = transfer_id.0,
-                    max_bytes = self.config.max_transfer_bytes,
-                    "Aborting outbound data transfer that exceeded byte cap."
+        match &mut entry.kind {
+            ReaderKind::Stream { state, on_chunk } => {
+                let step = state.step(
+                    &mut file,
+                    self.config.max_transfer_bytes,
+                    MAX_CHUNKS_PER_DISPATCH,
+                    on_chunk,
                 );
-                if let Some(removed) = self.readers.remove(&transfer_id) {
-                    self.lh.remove(removed.timer_token);
+                match step {
+                    ReadStep::Continue { made_progress } => {
+                        if made_progress {
+                            entry.last_activity = Instant::now();
+                        }
+                        Ok(PostAction::Continue)
+                    },
+                    ReadStep::Done => {
+                        if let Some(removed) = self.readers.remove(&transfer_id) {
+                            self.lh.remove(removed.timer_token);
+                        }
+                        Ok(PostAction::Remove)
+                    },
+                    ReadStep::CapExceeded => {
+                        warn!(
+                            transfer_id = transfer_id.0,
+                            max_bytes = self.config.max_transfer_bytes,
+                            "Aborting outbound data transfer that exceeded byte cap."
+                        );
+                        if let Some(removed) = self.readers.remove(&transfer_id) {
+                            self.lh.remove(removed.timer_token);
+                        }
+                        Ok(PostAction::Remove)
+                    },
                 }
-                Ok(PostAction::Remove)
+            },
+            ReaderKind::Bounded {
+                state, max_bytes, ..
+            } => {
+                let cap = *max_bytes;
+                let step = state.step(&mut file, cap, MAX_WRITE_BYTES_PER_STEP);
+                match step {
+                    BoundedReadStep::Continue { made_progress } => {
+                        if made_progress {
+                            entry.last_activity = Instant::now();
+                        }
+                        Ok(PostAction::Continue)
+                    },
+                    BoundedReadStep::Complete
+                    | BoundedReadStep::CapExceeded
+                    | BoundedReadStep::Aborted => {
+                        if let Some(removed) = self.readers.remove(&transfer_id) {
+                            self.lh.remove(removed.timer_token);
+                            if let ReaderKind::Bounded {
+                                state,
+                                on_done: Some(on_done),
+                                ..
+                            } = removed.kind
+                            {
+                                let outcome = match step {
+                                    BoundedReadStep::Complete => {
+                                        BoundedReadOutcome::Complete(state.into_bytes())
+                                    },
+                                    BoundedReadStep::CapExceeded => {
+                                        warn!(
+                                            transfer_id = transfer_id.0,
+                                            max_bytes = cap,
+                                            "Aborting bounded outbound pipe read that exceeded byte cap."
+                                        );
+                                        BoundedReadOutcome::CapExceeded
+                                    },
+                                    BoundedReadStep::Aborted => BoundedReadOutcome::Aborted,
+                                    BoundedReadStep::Continue { .. } => unreachable!(),
+                                };
+                                on_done(outcome);
+                            }
+                        }
+                        Ok(PostAction::Remove)
+                    },
+                }
             },
         }
     }
@@ -587,14 +776,25 @@ impl<D: PipePumpHost> PipePump<D> {
         if elapsed < self.config.idle_timeout {
             return TimeoutAction::ToDuration(self.config.idle_timeout - elapsed);
         }
-        if let Some(mut removed) = self.readers.remove(&transfer_id) {
+        if let Some(removed) = self.readers.remove(&transfer_id) {
             self.lh.remove(removed.fd_token);
             warn!(
                 transfer_id = transfer_id.0,
                 timeout = ?self.config.idle_timeout,
                 "Outbound data transfer pipe read timed out."
             );
-            _ = (removed.on_chunk)(DataToTransfer::empty_eof());
+            match removed.kind {
+                ReaderKind::Stream { mut on_chunk, .. } => {
+                    _ = on_chunk(DataToTransfer::empty_eof());
+                },
+                ReaderKind::Bounded {
+                    on_done: Some(on_done),
+                    ..
+                } => {
+                    on_done(BoundedReadOutcome::Aborted);
+                },
+                ReaderKind::Bounded { on_done: None, .. } => {},
+            }
         }
         TimeoutAction::Drop
     }
@@ -648,6 +848,31 @@ impl<D: PipePumpHost> PipePump<D> {
             },
         );
         true
+    }
+
+    /// Refreshes the idle deadline of an active inbound pipe writer while
+    /// out-of-band file-drop chunks are arriving, returning `false` if
+    /// `transfer_id` is unknown or already closed.
+    pub fn touch_write(&mut self, transfer_id: TransferId) -> bool {
+        let Some(entry) = self.writers.get_mut(&transfer_id) else {
+            return false;
+        };
+        entry.last_activity = Instant::now();
+        true
+    }
+
+    /// Pushes a complete byte payload to `transfer_id`'s inbound pipe writer in
+    /// `<= DATA_TRANSFER_CHUNK_BYTES` chunks terminated by `eof = true`.
+    pub fn push_payload_eof(&mut self, transfer_id: TransferId, payload: Vec<u8>) {
+        if payload.len() <= DATA_TRANSFER_CHUNK_BYTES {
+            self.push_chunk(transfer_id, DataToTransfer::final_chunk(payload));
+            return;
+        }
+        let mut iter = payload.chunks(DATA_TRANSFER_CHUNK_BYTES).peekable();
+        while let Some(chunk) = iter.next() {
+            let eof = iter.peek().is_none();
+            self.push_chunk(transfer_id, DataToTransfer::chunk(chunk.to_vec(), eof));
+        }
     }
 
     /// Appends a received wire chunk to `transfer_id`'s inbound pipe writer.
@@ -1048,11 +1273,22 @@ impl<D: PipePumpHost> PipePump<D> {
     /// emits `DataToTransfer::empty_eof()` before being dropped so the remote
     /// peer closes its receiving pipe promptly.
     pub fn cancel_all(&mut self, notify_readers_eof: bool) {
-        for (_, mut reader) in self.readers.drain() {
+        for (_, reader) in self.readers.drain() {
             self.lh.remove(reader.fd_token);
             self.lh.remove(reader.timer_token);
             if notify_readers_eof {
-                _ = (reader.on_chunk)(DataToTransfer::empty_eof());
+                match reader.kind {
+                    ReaderKind::Stream { mut on_chunk, .. } => {
+                        _ = on_chunk(DataToTransfer::empty_eof());
+                    },
+                    ReaderKind::Bounded {
+                        on_done: Some(on_done),
+                        ..
+                    } => {
+                        on_done(BoundedReadOutcome::Aborted);
+                    },
+                    ReaderKind::Bounded { on_done: None, .. } => {},
+                }
             }
         }
         for (_, writer) in self.writers.drain() {

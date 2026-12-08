@@ -709,6 +709,7 @@ pub struct AppClientState {
     pub data_source_drop_performed: Vec<ObjectId>,
     pub data_source_cancelled: Vec<ObjectId>,
     pub data_source_finished: Vec<ObjectId>,
+    pub data_source_actions: Vec<(ObjectId, DndAction)>,
     xdg_exporter_global: Option<(u32, u32)>,
     xdg_exporter: Option<ZxdgExporterV2>,
     xdg_importer_global: Option<(u32, u32)>,
@@ -849,6 +850,13 @@ impl AppClientState {
 
     pub fn has_touch(&self) -> bool {
         self.touch.is_some()
+    }
+
+    pub fn is_basic_dnd_ready(&self) -> bool {
+        self.compositor.is_some()
+            && self.shm.is_some()
+            && self.xdg_wm_base.is_some()
+            && self.data_device.is_some()
     }
 
     pub fn is_ready(&self) -> bool {
@@ -3032,6 +3040,11 @@ impl Dispatch<WlDataSource, ()> for AppClientState {
                     .clone();
                 state.active_writers.push(AsyncPipeWriter::new(fd, payload));
             },
+            wl_data_source::Event::Action {
+                dnd_action: WEnum::Value(action),
+            } => {
+                state.data_source_actions.push((source.id(), action));
+            },
             wl_data_source::Event::DndDropPerformed => {
                 state.data_source_drop_performed.push(source.id());
             },
@@ -5205,13 +5218,23 @@ impl RemoteApp {
     }
 
     pub fn accept_dnd_offer(&self, serial: u32, mime_type: &str, action: DndAction) {
+        self.accept_dnd_offer_with_preferred(serial, mime_type, action, action);
+    }
+
+    pub fn accept_dnd_offer_with_preferred(
+        &self,
+        serial: u32,
+        mime_type: &str,
+        dnd_actions: DndAction,
+        preferred_action: DndAction,
+    ) {
         let offer = self
             .state
             .dnd_offer
             .as_ref()
             .expect("Remote app has no active DnD offer.");
         offer.offer.accept(serial, Some(mime_type.to_string()));
-        offer.offer.set_actions(action, action);
+        offer.offer.set_actions(dnd_actions, preferred_action);
         self.conn
             .flush()
             .expect("Failed to flush DnD accept and set_actions.");

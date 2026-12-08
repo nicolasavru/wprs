@@ -35,7 +35,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
-#[cfg(test)]
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
@@ -265,6 +264,9 @@ pub enum Event {
     Selection(wayland::SelectionMessage),
     Data(wayland::DataEvent),
     Surface(wayland::SurfaceEvent),
+    /// Enables or disables opt-in cross-machine file drag-and-drop interception
+    /// for this session (disabled by default on `wprsd`).
+    SetFileDndEnabled(bool),
     ToplevelIconSizes(Vec<u32>),
     ActivationTokenDone {
         request_id: u64,
@@ -373,7 +375,9 @@ impl Serializable for Request {
                 ..
             }) => OutboundPriority::High,
             Self::Selection(wayland::SelectionMessage::Data { .. })
-            | Self::Data(wayland::DataRequest::TransferData(..))
+            | Self::Data(
+                wayland::DataRequest::TransferData(..) | wayland::DataRequest::FileDrop(_),
+            )
             | Self::LoopbackData { .. }
             | Self::LoopbackClose { .. } => OutboundPriority::Bulk,
             Self::Surface(_)
@@ -428,7 +432,7 @@ impl Serializable for Event {
     fn priority(&self) -> OutboundPriority {
         match self {
             Self::Selection(wayland::SelectionMessage::Data { .. })
-            | Self::Data(wayland::DataEvent::TransferData(..))
+            | Self::Data(wayland::DataEvent::TransferData(..) | wayland::DataEvent::FileDrop(_))
             | Self::LoopbackOpen { .. }
             | Self::LoopbackData { .. }
             | Self::LoopbackClose { .. } => OutboundPriority::Bulk,
@@ -458,6 +462,7 @@ impl Serializable for Event {
                 wayland::DataEvent::SourceEvent(_) | wayland::DataEvent::DestinationEvent(_),
             )
             | Self::Surface(_)
+            | Self::SetFileDndEnabled(_)
             | Self::ToplevelIconSizes(_)
             | Self::ActivationTokenDone { .. }
             | Self::LocalShmSlotReleased { .. }
@@ -683,6 +688,10 @@ struct PriorityQueueState<T> {
 struct PriorityQueueInner<T> {
     state: Mutex<PriorityQueueState<T>>,
     not_empty: Condvar,
+    /// Notified whenever a `Bulk` item is popped or the channel closes/displaces
+    /// so background bulk producers can bound in-flight memory without stalling
+    /// the main event loop.
+    bulk_space: Condvar,
     /// Set atomically when the peer is displaced so `write_loop` and
     /// `framed_write_with_interleave` abort immediately without draining
     /// queued frames.
@@ -713,21 +722,25 @@ fn peek_next_locked<T>(state: &PriorityQueueState<T>) -> Option<&T> {
 
 fn pop_next_locked<T>(
     state: &mut PriorityQueueState<T>,
-    high_len: &AtomicUsize,
-    queued_len: &AtomicUsize,
+    inner: &PriorityQueueInner<T>,
 ) -> Option<T> {
+    let mut popped_bulk = false;
     let item = if let Some(item) = state.high.pop_front() {
-        high_len.store(state.high.len(), Ordering::SeqCst);
+        inner.high_len.store(state.high.len(), Ordering::SeqCst);
         item
     } else if let Some(item) = state.normal.pop_front() {
         item
     } else {
+        popped_bulk = true;
         state.bulk.pop_front()?
     };
-    queued_len.store(
+    inner.queued_len.store(
         state.high.len() + state.normal.len() + state.bulk.len(),
         Ordering::Release,
     );
+    if popped_bulk {
+        inner.bulk_space.notify_one();
+    }
     Some(item)
 }
 
@@ -755,6 +768,7 @@ impl<T> PrioritySender<T> {
             )
         };
         self.inner.not_empty.notify_all();
+        self.inner.bulk_space.notify_all();
         // Best-effort wakeup for a writer blocked in `select!` inside
         // `RawBuffer` or `VideoFrame` streaming; a full bounded(1) channel
         // already has a wakeup queued.
@@ -807,7 +821,55 @@ impl<T> Drop for PrioritySender<T> {
         let mut state = self.inner.state.lock().unwrap();
         state.sender_closed = true;
         self.inner.not_empty.notify_all();
+        self.inner.bulk_space.notify_all();
     }
+}
+
+fn send_bulk_paced_inner<T: Coalesce>(
+    inner: &PriorityQueueInner<T>,
+    item: T,
+    max_bulk_items: usize,
+    cancel: &AtomicBool,
+) -> bool {
+    assert!(max_bulk_items > 0, "max_bulk_items must be positive.");
+    let mut state = inner.state.lock().unwrap();
+    while state.bulk.len() >= max_bulk_items
+        && !state.receiver_closed
+        && !state.sender_closed
+        && !state.displaced
+    {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let (guard, _) = inner
+            .bulk_space
+            .wait_timeout(state, Duration::from_millis(25))
+            .unwrap();
+        state = guard;
+    }
+    if state.receiver_closed
+        || state.sender_closed
+        || state.displaced
+        || cancel.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    if let Some(back) = state.bulk.back_mut()
+        && back.can_coalesce_with(&item)
+    {
+        let replaced = mem::replace(back, item);
+        drop(state);
+        drop(replaced);
+        return true;
+    }
+    state.bulk.push_back(item);
+    inner.queued_len.store(
+        state.high.len() + state.normal.len() + state.bulk.len(),
+        Ordering::Release,
+    );
+    drop(state);
+    inner.not_empty.notify_one();
+    true
 }
 
 pub(crate) struct PriorityReceiver<T> {
@@ -826,9 +888,7 @@ impl<T> PriorityReceiver<T> {
             if state.displaced {
                 return PriorityRecv::Displaced;
             }
-            if let Some(item) =
-                pop_next_locked(&mut state, &self.inner.high_len, &self.inner.queued_len)
-            {
+            if let Some(item) = pop_next_locked(&mut state, &self.inner) {
                 return PriorityRecv::Item(item);
             }
             if state.sender_closed {
@@ -853,7 +913,7 @@ impl<T> PriorityReceiver<T> {
         if !predicate(next) {
             return None;
         }
-        pop_next_locked(&mut state, &self.inner.high_len, &self.inner.queued_len)
+        pop_next_locked(&mut state, &self.inner)
     }
 
     fn try_recv_high(&self) -> Option<T> {
@@ -892,9 +952,7 @@ impl<T> PriorityReceiver<T> {
     #[cfg(test)]
     pub(crate) fn try_recv(&self) -> std::result::Result<T, TryRecvError> {
         let mut state = self.inner.state.lock().unwrap();
-        if let Some(item) =
-            pop_next_locked(&mut state, &self.inner.high_len, &self.inner.queued_len)
-        {
+        if let Some(item) = pop_next_locked(&mut state, &self.inner) {
             return Ok(item);
         }
         if state.sender_closed {
@@ -912,9 +970,7 @@ impl<T> PriorityReceiver<T> {
         let deadline = Instant::now() + timeout;
         let mut state = self.inner.state.lock().unwrap();
         loop {
-            if let Some(item) =
-                pop_next_locked(&mut state, &self.inner.high_len, &self.inner.queued_len)
-            {
+            if let Some(item) = pop_next_locked(&mut state, &self.inner) {
                 return Ok(item);
             }
             if state.sender_closed {
@@ -926,9 +982,7 @@ impl<T> PriorityReceiver<T> {
             let (guard, wait_res) = self.inner.not_empty.wait_timeout(state, remaining).unwrap();
             state = guard;
             if wait_res.timed_out() {
-                if let Some(item) =
-                    pop_next_locked(&mut state, &self.inner.high_len, &self.inner.queued_len)
-                {
+                if let Some(item) = pop_next_locked(&mut state, &self.inner) {
                     return Ok(item);
                 }
                 if state.sender_closed {
@@ -944,6 +998,7 @@ impl<T> Drop for PriorityReceiver<T> {
     fn drop(&mut self) {
         let mut state = self.inner.state.lock().unwrap();
         state.receiver_closed = true;
+        self.inner.bulk_space.notify_all();
     }
 }
 
@@ -958,6 +1013,7 @@ fn priority_channel<T>() -> (PrioritySender<T>, PriorityReceiver<T>) {
             receiver_closed: false,
         }),
         not_empty: Condvar::new(),
+        bulk_space: Condvar::new(),
         displaced: AtomicBool::new(false),
         high_len: AtomicUsize::new(0),
         queued_len: AtomicUsize::new(0),
@@ -1216,6 +1272,39 @@ where
             return sender.send(priority, msg);
         }
         false
+    }
+
+    /// Sends a `Bulk`-priority message on `expected_conn_id`, pacing the
+    /// calling background thread while `bulk.len() >= max_bulk_items` so large
+    /// transfers do not buffer unboundedly in memory over slow links.
+    ///
+    /// Drops the connection-slot lock before waiting and wakes promptly on
+    /// bulk drain, disconnect, displacement, or `cancel`.
+    pub fn send_on_connection_bulk_paced(
+        &self,
+        expected_conn_id: u64,
+        msg: SendType<ST>,
+        max_bulk_items: usize,
+        cancel: &AtomicBool,
+    ) -> bool {
+        assert_eq!(
+            msg.priority(),
+            OutboundPriority::Bulk,
+            "send_on_connection_bulk_paced requires a Bulk-priority message."
+        );
+        let inner = {
+            let guard = self.0.state.lock().unwrap();
+            if let ConnectionSession::Active {
+                conn_id, sender, ..
+            } = &guard.session
+                && *conn_id == expected_conn_id
+            {
+                sender.inner.clone()
+            } else {
+                return false;
+            }
+        };
+        send_bulk_paced_inner(&inner, msg, max_bulk_items, cancel)
     }
 
     #[cfg(test)]

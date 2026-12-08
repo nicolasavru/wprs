@@ -26,6 +26,7 @@ use crate::client::HostSelectionSource;
 use crate::client::RemoteSurface;
 use crate::client::WprsClientState;
 use crate::fallible_entry::FallibleEntryExt;
+use crate::file_dnd;
 use crate::prelude::*;
 use crate::selection;
 use crate::selection::ApplyPeerOutcome;
@@ -255,7 +256,14 @@ impl WprsClientState {
                     return Ok(());
                 };
 
-                let Ok(dnd_actions) = DndAction::try_from(start_drag.source.dnd_actions) else {
+                let has_file_uri_mime =
+                    file_dnd::mime_list_has_file_dnd(&start_drag.source.mime_types);
+                let raw_dnd_actions = if self.allow_file_dnd && has_file_uri_mime {
+                    file_dnd::clamp_file_dnd_actions(start_drag.source.dnd_actions)
+                } else {
+                    start_drag.source.dnd_actions
+                };
+                let Ok(dnd_actions) = DndAction::try_from(raw_dnd_actions) else {
                     warn!(
                         "cancelling StartDrag {} with invalid dnd actions {}",
                         start_drag.source_id, start_drag.source.dnd_actions
@@ -343,6 +351,7 @@ impl WprsClientState {
                     source,
                     toplevel_drag,
                     pending_attach,
+                    has_file_uri_mime,
                 );
             },
             DataRequest::SourceRequest(DataSourceRequest::CancelDrag(source_id)) => {
@@ -375,11 +384,14 @@ impl WprsClientState {
                 offer_id,
                 mime_type,
             }) => {
-                if let Some(dnd_offer) = self.selection.dnd_offer_by_id(offer_id) {
+                if let Some(tracked) = self.selection.dnd_offer_by_id(offer_id) {
                     // Use the host enter serial and call the raw `wl_data_offer`
                     // directly so post-drop `DndAction::Ask` accepts also go
                     // through after `wl_data_device.leave`.
-                    dnd_offer.inner().accept(dnd_offer.serial, mime_type);
+                    tracked
+                        .offer
+                        .inner()
+                        .accept(tracked.offer.serial, mime_type);
                 }
             },
             DataRequest::DestinationRequest(DataDestinationRequest::DnDRequestDataTransfer {
@@ -391,10 +403,89 @@ impl WprsClientState {
                 let Some(conn_id) = writer.active_conn_id() else {
                     return Ok(());
                 };
+                let file_mime_kind = self
+                    .allow_file_dnd
+                    .then(|| file_dnd::file_dnd_mime_kind(&mime_type))
+                    .flatten();
+                if let Some(mime_kind) = file_mime_kind {
+                    let read_fd = (!self.is_session_locked())
+                        .then(|| self.selection.dropped_dnd_offer_by_id(offer_id))
+                        .flatten()
+                        .and_then(|tracked| {
+                            data_offer::receive(tracked.offer.inner(), mime_type.clone()).ok()
+                        })
+                        .map(OwnedFd::from);
+                    if let Some(read_fd) = read_fd {
+                        debug!(
+                            offer_id,
+                            transfer_id = transfer_id.0,
+                            %mime_type,
+                            "Starting bounded outbound file-DnD URI-list read."
+                        );
+                        _ = self.conn.flush();
+                        let spawner = self.outbound_file_drops.spawner();
+                        self.pipe_pump.start_read_bounded(
+                            transfer_id,
+                            read_fd,
+                            file_dnd::MAX_FILE_DND_URI_LIST_BYTES,
+                            move |outcome| {
+                                let stream_writer = writer.clone();
+                                file_dnd::dispatch_bounded_file_dnd_uri_list(
+                                    transfer_id,
+                                    mime_kind,
+                                    outcome,
+                                    &spawner,
+                                    |chunk| {
+                                        writer.send_on_connection(
+                                            conn_id,
+                                            SendType::Object(Event::Data(DataEvent::TransferData(
+                                                transfer_id,
+                                                chunk,
+                                            ))),
+                                        );
+                                    },
+                                    move |msg, cancel| {
+                                        let is_abort =
+                                            matches!(msg, file_dnd::FileDropMessage::Abort { .. });
+                                        let wire_msg =
+                                            SendType::Object(Event::Data(DataEvent::FileDrop(msg)));
+                                        if is_abort {
+                                            stream_writer.send_on_connection(conn_id, wire_msg)
+                                        } else {
+                                            stream_writer.send_on_connection_bulk_paced(
+                                                conn_id,
+                                                wire_msg,
+                                                file_dnd::MAX_QUEUED_FILE_DROP_CHUNKS,
+                                                cancel,
+                                            )
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                    } else {
+                        debug!(
+                            offer_id,
+                            transfer_id = transfer_id.0,
+                            locked = self.is_session_locked(),
+                            "Rejecting file-DnD read (undropped, unknown, or locked) with immediate EOF."
+                        );
+                        writer.send_on_connection(
+                            conn_id,
+                            SendType::Object(Event::Data(DataEvent::TransferData(
+                                transfer_id,
+                                DataToTransfer::empty_eof(),
+                            ))),
+                        );
+                    }
+                    return Ok(());
+                }
                 let read_fd = (!self.is_session_locked())
                     .then(|| self.selection.dnd_offer_by_id(offer_id))
                     .flatten()
-                    .and_then(|offer| data_offer::receive(offer.inner(), mime_type.clone()).ok())
+                    .and_then(|tracked| {
+                        data_offer::receive(tracked.offer.inner(), mime_type.clone()).ok()
+                    })
                     .map(OwnedFd::from);
                 if let Some(read_fd) = read_fd {
                     debug!(
@@ -441,7 +532,16 @@ impl WprsClientState {
                 dnd_actions,
                 preferred_action,
             }) => {
-                if let Some(dnd_offer) = self.selection.dnd_offer_by_id(offer_id) {
+                if let Some(tracked) = self.selection.dnd_offer_by_id(offer_id) {
+                    let (dnd_actions, preferred_action) =
+                        if self.allow_file_dnd && tracked.has_file_uri_mime {
+                            (
+                                file_dnd::clamp_file_dnd_actions(dnd_actions),
+                                file_dnd::clamp_file_dnd_actions(preferred_action),
+                            )
+                        } else {
+                            (dnd_actions, preferred_action)
+                        };
                     let dnd_actions: DndAction = dnd_actions
                         .try_into()
                         .map_err(|()| anyhow!("invalid dnd actions"))
@@ -450,20 +550,23 @@ impl WprsClientState {
                         .try_into()
                         .map_err(|()| anyhow!("invalid preferred dnd action"))
                         .location(loc!())?;
-                    if dnd_offer.inner().version() >= 3 {
-                        dnd_offer.inner().set_actions(dnd_actions, preferred_action);
+                    if tracked.offer.inner().version() >= 3 {
+                        tracked
+                            .offer
+                            .inner()
+                            .set_actions(dnd_actions, preferred_action);
                     }
                 }
             },
             DataRequest::DestinationRequest(DataDestinationRequest::DnDFinish { offer_id }) => {
-                if let Some(dnd_offer) = self.selection.take_dnd_offer_by_id(offer_id) {
-                    dnd_offer.finish();
-                    dnd_offer.destroy();
+                if let Some(tracked) = self.selection.take_dnd_offer_by_id(offer_id) {
+                    tracked.offer.finish();
+                    tracked.offer.destroy();
                 }
             },
             DataRequest::DestinationRequest(DataDestinationRequest::DnDCancel { offer_id }) => {
-                if let Some(dnd_offer) = self.selection.take_dnd_offer_by_id(offer_id) {
-                    dnd_offer.destroy();
+                if let Some(tracked) = self.selection.take_dnd_offer_by_id(offer_id) {
+                    tracked.offer.destroy();
                 }
             },
             DataRequest::TransferData(transfer_id, data) => {
@@ -477,6 +580,16 @@ impl WprsClientState {
                     "Received DnD chunk from server."
                 );
                 self.pipe_pump.push_chunk(transfer_id, data);
+            },
+            DataRequest::FileDrop(msg) => {
+                if !self.allow_file_dnd || self.is_session_locked() {
+                    return Ok(());
+                }
+                file_dnd::handle_incoming_file_drop(
+                    msg,
+                    &mut self.file_drop_store,
+                    &mut self.pipe_pump,
+                );
             },
         }
         Ok(())

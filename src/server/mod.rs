@@ -76,6 +76,9 @@ use crate::args::VideoModeConfig;
 use crate::compositor_utils;
 use crate::constants;
 use crate::control_server::WprsdControlRequest;
+use crate::file_dnd::FileDropStoreHost;
+use crate::file_dnd::ManagedDropStagingStore;
+use crate::file_dnd::OutboundFileDropTracker;
 use crate::filtering::ServerTileCache;
 use crate::filtering::ShadowBuffer;
 use crate::local_dmabuf::LocalFdChannel;
@@ -986,6 +989,7 @@ pub(crate) struct ClientSession {
     /// (`Event::SessionLocked(true)`), pausing all surfaces and blocking
     /// clipboard/input exposure until unlocked.
     pub(crate) session_locked: bool,
+    pub(crate) file_dnd_enabled: bool,
     pub(crate) peer_supports_av1: bool,
     /// Per-session frame compression mode negotiated via
     /// [`Event::SetCompressionMode`]; resets to [`CompressionMode::Lossless`]
@@ -1037,6 +1041,7 @@ impl ClientSession {
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             session_locked: false,
+            file_dnd_enabled: false,
             peer_supports_av1,
             compression_mode: base_mode,
             local_fd_channel: shared_fd_channel,
@@ -1636,6 +1641,8 @@ pub struct WprsServerState {
     pub fixes_state: FixesState,
     pub(crate) pipe_pump: PipePump<Self>,
     pub(crate) loopback_forwarder: ServerLoopbackForwarder<Self>,
+    pub(crate) file_drop_store: ManagedDropStagingStore<Self>,
+    pub(crate) outbound_file_drops: OutboundFileDropTracker,
 
     pub seat: Seat<Self>,
     pub(crate) cursor_status: Option<SmithayCursorImageStatus>,
@@ -1694,6 +1701,11 @@ pub struct WprsServerState {
     systemd_notifier: Option<SystemdNotifier>,
 }
 
+impl FileDropStoreHost for WprsServerState {
+    fn file_drop_store_mut(&mut self) -> &mut ManagedDropStagingStore<Self> {
+        &mut self.file_drop_store
+    }
+}
 impl LoopbackServerHost for WprsServerState {
     fn with_loopback_server<R>(
         &mut self,
@@ -1706,6 +1718,8 @@ impl LoopbackServerHost for WprsServerState {
 }
 impl Drop for WprsServerState {
     fn drop(&mut self) {
+        self.outbound_file_drops.cancel_all();
+        self.file_drop_store.clear_all();
         self.loopback_forwarder.clear_all();
         self.serializer.disconnect_active_connection();
     }
@@ -1824,6 +1838,8 @@ impl WprsServerState {
         let framerate_setting = FramerateSetting::fixed(initial_hz).unwrap_or_default();
 
         let loopback_forwarder = ServerLoopbackForwarder::new(lh.clone());
+        let file_drop_store = ManagedDropStagingStore::new(lh.clone());
+        let outbound_file_drops = OutboundFileDropTracker::new();
         let remote_host_id = state_dir::load_or_create_host_id(state_dir.as_deref());
 
         Ok(Self {
@@ -1889,6 +1905,8 @@ impl WprsServerState {
             fixes_state: FixesState::new::<Self>(&dh),
             pipe_pump,
             loopback_forwarder,
+            file_drop_store,
+            outbound_file_drops,
             seat,
             cursor_status: None,
             next_cursor_seq: 1,
@@ -2098,6 +2116,17 @@ impl WprsServerState {
             .checked_add(1)
             .expect("open_url_request_id counter overflowed u64");
         id
+    }
+
+    /// Overrides the staging base directory used for incoming cross-machine
+    /// file drops (primarily for isolated tests).
+    pub fn set_file_drop_staging_dir(&mut self, dir: PathBuf) {
+        self.file_drop_store.set_base_dir(dir);
+    }
+
+    /// Returns the number of completed staged file drops currently retained.
+    pub fn staged_file_drop_count(&self) -> usize {
+        self.file_drop_store.completed_drop_count()
     }
 
     /// Overrides the loopback addresses dialed by the server loopback

@@ -27,6 +27,7 @@ use std::net::SocketAddrV4;
 use std::net::TcpListener;
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
@@ -38,6 +39,8 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use nix::sys::stat::Mode;
+use nix::unistd::mkfifo;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::Modifier;
 use smithay::backend::input::Axis;
@@ -66,6 +69,7 @@ use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::
 use smithay_client_toolkit::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3;
 use smithay_client_toolkit::reexports::protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ClientDecoMode;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel as client_xdg_toplevel;
+use url::Url;
 use wayland_protocols_experimental::session_management::v1::client::xx_session_manager_v1::Error as ClientXxSessionManagerError;
 use wayland_protocols_experimental::session_management::v1::client::xx_session_manager_v1::Reason as ClientXxSessionReason;
 use wayland_protocols_experimental::session_management::v1::client::xx_session_v1::Error as ClientXxSessionError;
@@ -83,6 +87,11 @@ use wprs::client::ReconnectConfig;
 use wprs::client::host_color::derive_host_color;
 use wprs::constants;
 use wprs::control_server;
+use wprs::file_dnd;
+use wprs::file_dnd::FileDropMimeKind;
+use wprs::file_dnd::MIME_GNOME_COPIED_FILES;
+use wprs::file_dnd::MIME_URI_LIST;
+use wprs::file_dnd::ParsedUriList;
 use wprs::loopback_forward::LoopbackDialAddrs;
 use wprs::selection::DataControlProtocol;
 use wprs::serialization::ClientConnectOptions;
@@ -147,6 +156,7 @@ use crate::remote_app::AppTextInputEvent;
 use crate::remote_app::AppToplevel;
 use crate::remote_app::AppTouchEvent;
 use crate::remote_app::PopupPlacement;
+use crate::remote_app::RemoteApp;
 
 /// Generates a deterministic BGRA8888 (`Argb8888`) test frame with a smooth
 /// gradient region on the left and sharp UI-like stripe/box geometry on the right.
@@ -20802,4 +20812,800 @@ fn e2e_open_url_loopback_forwarding() {
         vec!["--", &same_host_url],
     );
     drop(same_host_listener);
+}
+
+#[test]
+fn e2e_cross_machine_file_dnd_bidirectional_and_safety() {
+    const BTN_LEFT: u32 = 0x110;
+
+    // -------------------------------------------------------------------------
+    // 1. Disabled by default (`allow_file_dnd: false`): `text/uri-list` passes
+    //    through raw with zero staging directories created and zero `Move` clamping.
+    // -------------------------------------------------------------------------
+    {
+        let mut h = E2eHarness::with_default_options("file-dnd-disabled");
+        let server_drops = h.temp_dir_path().join("server-drops-disabled");
+        let client_drops = h.temp_dir_path().join("client-drops-disabled");
+        h.server
+            .state_mut()
+            .set_file_drop_staging_dir(server_drops.clone());
+        h.client
+            .as_mut()
+            .unwrap()
+            .state
+            .set_file_drop_staging_dir(client_drops.clone());
+
+        let pixels = make_pattern_frame(240, 180, 17);
+        let (toplevel, _buf) = map_initial_toplevel(
+            &mut h,
+            "Disabled File DnD",
+            "org.wprs.e2e.file_dnd_disabled",
+            None,
+            240,
+            180,
+            &pixels,
+        );
+        let app_surface_id = toplevel.surface.id();
+        let host_surface = h.host.toplevel_surface(0);
+
+        let src_file = h.temp_dir_path().join("raw-file.txt");
+        fs::write(&src_file, b"disabled-mode-body").unwrap();
+        let raw_uri_list = format!("{}\r\n", Url::from_file_path(&src_file).unwrap()).into_bytes();
+
+        let dnd_handle = h.host.start_host_dnd(
+            vec![MIME_URI_LIST.to_string()],
+            &[SmithayDndAction::Copy, SmithayDndAction::Move],
+            raw_uri_list.clone(),
+        );
+        h.host.pointer_motion(&host_surface, 40.0, 40.0);
+        h.pump_until(DEFAULT_TIMEOUT, "disabled DnD enter", |h| {
+            h.app.state.dnd_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    AppDndEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+                )
+            })
+        });
+        let (enter_serial, source_actions) = h
+            .app
+            .state
+            .dnd_events
+            .iter()
+            .find_map(|ev| match ev {
+                AppDndEvent::Enter {
+                    serial,
+                    source_actions,
+                    ..
+                } => Some((*serial, *source_actions)),
+                _ => None,
+            })
+            .expect("DnD enter event missing.");
+        assert_eq!(
+            source_actions,
+            ClientDndAction::Copy | ClientDndAction::Move,
+            "Disabled allow_file_dnd must not clamp source actions.",
+        );
+        h.app.accept_dnd_offer_with_preferred(
+            enter_serial,
+            MIME_URI_LIST,
+            ClientDndAction::Copy | ClientDndAction::Move,
+            ClientDndAction::Move,
+        );
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "disabled DnD Move action negotiated",
+            |h| {
+                dnd_handle.chosen_action() == SmithayDndAction::Move
+                    && h.app
+                        .state
+                        .dnd_events
+                        .iter()
+                        .any(|ev| matches!(ev, AppDndEvent::Action(ClientDndAction::Move)))
+            },
+        );
+
+        h.host.dnd_drop();
+        h.pump_until(DEFAULT_TIMEOUT, "disabled DnD drop delivered", |h| {
+            dnd_handle.dropped()
+                && h.app
+                    .state
+                    .dnd_events
+                    .iter()
+                    .any(|ev| matches!(ev, AppDndEvent::Drop))
+        });
+        let mut reader = h.app.receive_dnd_offer(MIME_URI_LIST);
+        let received = h.read_pipe_to_end(&mut reader, "disabled mode reads raw URI list");
+        assert_eq!(
+            received, raw_uri_list,
+            "Disabled allow_file_dnd must forward raw text/uri-list untouched.",
+        );
+        h.app.finish_dnd_offer();
+        h.pump_until(DEFAULT_TIMEOUT, "disabled DnD finished", |_| {
+            dnd_handle.finished()
+        });
+        assert!(
+            !server_drops.exists() && !client_drops.exists(),
+            "Disabled allow_file_dnd must never create staging directories.",
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Enabled (`allow_file_dnd: true`): bidirectional streaming, Copy-only
+    //    clamping, pre-drop peek denial, FIFO rejection, https passthrough,
+    //    passive clipboard isolation, and disconnect cleanup.
+    // -------------------------------------------------------------------------
+    let mut h = E2eHarness::with_config(
+        "file-dnd-enabled",
+        ClientOptions {
+            allow_file_dnd: true,
+            ..ClientOptions::default()
+        },
+        E2eConfig::default(),
+    );
+    let server_drops = h.temp_dir_path().join("server-drops");
+    let client_drops = h.temp_dir_path().join("client-drops");
+    h.server
+        .state_mut()
+        .set_file_drop_staging_dir(server_drops.clone());
+    h.client
+        .as_mut()
+        .unwrap()
+        .state
+        .set_file_drop_staging_dir(client_drops.clone());
+
+    let pixels = make_pattern_frame(280, 200, 41);
+    let (toplevel, _buf) = map_initial_toplevel(
+        &mut h,
+        "Enabled File DnD",
+        "org.wprs.e2e.file_dnd_enabled",
+        None,
+        280,
+        200,
+        &pixels,
+    );
+    let app_surface_id = toplevel.surface.id();
+    let host_surface = h.host.toplevel_surface(0);
+
+    // 2A. Local -> Remote: multi-file text/uri-list (spaces, colliding basename,
+    //     > 128 KiB multi-chunk payload), Copy-only clamping, and pre-drop peek rejection.
+    let src_dir_1 = h.temp_dir_path().join("local_src_1");
+    let src_dir_2 = h.temp_dir_path().join("local_src_2");
+    fs::create_dir_all(&src_dir_1).unwrap();
+    fs::set_permissions(&src_dir_1, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&src_dir_2).unwrap();
+    fs::set_permissions(&src_dir_2, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let large_local_bytes: Vec<u8> = (0..(150 * 1024))
+        .map(|i| ((i * 29 + (i >> 7) + 11) & 0xFF) as u8)
+        .collect();
+    let small_local_bytes = b"second-colliding-file-contents".to_vec();
+    let local_file_1 = src_dir_1.join("quarterly report.bin");
+    let local_file_2 = src_dir_2.join("quarterly report.bin");
+    let local_file_3 = src_dir_1.join("empty.txt");
+    fs::write(&local_file_1, &large_local_bytes).unwrap();
+    fs::write(&local_file_2, &small_local_bytes).unwrap();
+    fs::write(&local_file_3, b"").unwrap();
+
+    let local_uri_list = format!(
+        "# drag comment\r\n{}\r\n{}\r\n{}\r\n",
+        Url::from_file_path(&local_file_1).unwrap(),
+        Url::from_file_path(&local_file_2).unwrap(),
+        Url::from_file_path(&local_file_3).unwrap(),
+    )
+    .into_bytes();
+
+    let dnd_handle = h.host.start_host_dnd(
+        vec![MIME_URI_LIST.to_string()],
+        &[
+            SmithayDndAction::Copy,
+            SmithayDndAction::Move,
+            SmithayDndAction::Ask,
+        ],
+        local_uri_list,
+    );
+    h.host.pointer_motion(&host_surface, 48.0, 52.0);
+    h.pump_until(DEFAULT_TIMEOUT, "local->remote file DnD enter", |h| {
+        h.app.state.dnd_events.iter().any(|ev| {
+            matches!(
+                ev,
+                AppDndEvent::Enter { surface_id, .. } if *surface_id == app_surface_id
+            )
+        })
+    });
+    let (enter_serial, enter_source_actions) = h
+        .app
+        .state
+        .dnd_events
+        .iter()
+        .rev()
+        .find_map(|ev| match ev {
+            AppDndEvent::Enter {
+                serial,
+                source_actions,
+                ..
+            } => Some((*serial, *source_actions)),
+            _ => None,
+        })
+        .expect("Local->remote DnD enter missing.");
+    assert_eq!(
+        enter_source_actions,
+        ClientDndAction::Copy,
+        "Local->remote file DnD must clamp advertised source_actions strictly to Copy.",
+    );
+
+    // Remote destination asks for Move|Copy preferring Move -> clamped strictly to Copy.
+    h.app.accept_dnd_offer_with_preferred(
+        enter_serial,
+        MIME_URI_LIST,
+        ClientDndAction::Copy | ClientDndAction::Move,
+        ClientDndAction::Move,
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "local->remote file DnD clamped strictly to Copy",
+        |h| {
+            dnd_handle.accepted_mime().as_deref() == Some(MIME_URI_LIST)
+                && dnd_handle.chosen_action() == SmithayDndAction::Copy
+                && h.app
+                    .state
+                    .dnd_events
+                    .iter()
+                    .any(|ev| matches!(ev, AppDndEvent::Action(ClientDndAction::Copy)))
+        },
+    );
+    assert!(
+        !h.app
+            .state
+            .dnd_events
+            .iter()
+            .any(|ev| matches!(ev, AppDndEvent::Action(ClientDndAction::Move))),
+        "Remote destination must never observe Move action on file DnD.",
+    );
+
+    // Pre-drop hover peek of `text/uri-list` MUST return empty EOF and stage nothing.
+    let mut peek_reader = h.app.receive_dnd_offer(MIME_URI_LIST);
+    let peek_bytes = h.read_pipe_to_end(&mut peek_reader, "pre-drop hover peek rejected");
+    assert!(
+        peek_bytes.is_empty(),
+        "Pre-drop hover peek of text/uri-list must return empty EOF, got {} bytes.",
+        peek_bytes.len(),
+    );
+    assert!(!server_drops.exists(), "Pre-drop peek must stage nothing.");
+
+    // Explicit drop -> receive rewritten file:// URIs inside 0700 staging dir with 0600 files.
+    h.host.dnd_drop();
+    h.pump_until(DEFAULT_TIMEOUT, "local->remote file DnD drop", |h| {
+        dnd_handle.dropped()
+            && h.app
+                .state
+                .dnd_events
+                .iter()
+                .any(|ev| matches!(ev, AppDndEvent::Drop))
+    });
+    let mut drop_reader = h.app.receive_dnd_offer(MIME_URI_LIST);
+    let rewritten_bytes = h.read_pipe_to_end(&mut drop_reader, "remote app reads staged URI list");
+    let ParsedUriList::Files(staged_remote_paths) =
+        file_dnd::parse_uri_list_for_file_drop(FileDropMimeKind::UriList, &rewritten_bytes)
+            .expect("Rewritten local->remote URI list must parse cleanly.")
+    else {
+        panic!("Expected staged file paths in rewritten local->remote URI list.");
+    };
+    assert_eq!(staged_remote_paths.len(), 3);
+    let server_drop_dir = staged_remote_paths[0].parent().unwrap().to_path_buf();
+    assert!(
+        server_drop_dir.starts_with(&server_drops),
+        "Staged remote files must reside inside server staging dir: {}",
+        server_drop_dir.display(),
+    );
+    assert_eq!(
+        fs::metadata(&server_drops).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&server_drop_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for p in &staged_remote_paths {
+        assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(
+        staged_remote_paths[0].file_name().unwrap(),
+        "quarterly report.bin"
+    );
+    assert_eq!(
+        staged_remote_paths[1].file_name().unwrap(),
+        "quarterly report (2).bin"
+    );
+    assert_eq!(staged_remote_paths[2].file_name().unwrap(), "empty.txt");
+    assert_eq!(
+        fs::read(&staged_remote_paths[0]).unwrap(),
+        large_local_bytes
+    );
+    assert_eq!(
+        fs::read(&staged_remote_paths[1]).unwrap(),
+        small_local_bytes
+    );
+    assert_eq!(fs::read(&staged_remote_paths[2]).unwrap(), b"");
+    assert_eq!(h.server.state().staged_file_drop_count(), 1);
+
+    h.app.finish_dnd_offer();
+    h.pump_until(DEFAULT_TIMEOUT, "local->remote file DnD finished", |_| {
+        dnd_handle.finished()
+    });
+
+    // 2B. Safety: dropping a real `mkfifo` FIFO fails cleanly without blocking
+    //     calloop and stages nothing new.
+    let fifo_path = h.temp_dir_path().join("trap.fifo");
+    mkfifo(&fifo_path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    let fifo_uri_list = format!("{}\r\n", Url::from_file_path(&fifo_path).unwrap()).into_bytes();
+    h.app.state.dnd_events.clear();
+    let fifo_handle = h.host.start_host_dnd(
+        vec![MIME_URI_LIST.to_string()],
+        &[SmithayDndAction::Copy],
+        fifo_uri_list,
+    );
+    h.host.pointer_motion(&host_surface, 60.0, 60.0);
+    h.pump_until(DEFAULT_TIMEOUT, "fifo DnD enter", |h| {
+        h.app
+            .state
+            .dnd_events
+            .iter()
+            .any(|ev| matches!(ev, AppDndEvent::Enter { .. }))
+    });
+    let fifo_serial = h
+        .app
+        .state
+        .dnd_events
+        .iter()
+        .find_map(|ev| match ev {
+            AppDndEvent::Enter { serial, .. } => Some(*serial),
+            _ => None,
+        })
+        .unwrap();
+    h.app
+        .accept_dnd_offer(fifo_serial, MIME_URI_LIST, ClientDndAction::Copy);
+    h.pump_until(DEFAULT_TIMEOUT, "fifo DnD accepted", |_| {
+        fifo_handle.accepted_mime().as_deref() == Some(MIME_URI_LIST)
+            && fifo_handle.chosen_action() == SmithayDndAction::Copy
+    });
+    h.host.dnd_drop();
+    h.pump_until(DEFAULT_TIMEOUT, "fifo DnD drop", |h| {
+        fifo_handle.dropped()
+            && h.app
+                .state
+                .dnd_events
+                .iter()
+                .any(|ev| matches!(ev, AppDndEvent::Drop))
+    });
+    let mut fifo_reader = h.app.receive_dnd_offer(MIME_URI_LIST);
+    let fifo_received = h.read_pipe_to_end(&mut fifo_reader, "FIFO drop yields empty EOF");
+    assert!(
+        fifo_received.is_empty(),
+        "FIFO drop must fail cleanly with empty EOF, got {} bytes.",
+        fifo_received.len(),
+    );
+    assert_eq!(
+        h.server.state().staged_file_drop_count(),
+        1,
+        "Rejected FIFO drop must not stage anything.",
+    );
+    h.app.finish_dnd_offer();
+    h.pump_until(DEFAULT_TIMEOUT, "fifo DnD finished", |_| {
+        fifo_handle.finished()
+    });
+
+    // 2C. Safety: non-file `https://example.com` `text/uri-list` drop passes through untouched.
+    let https_uri_list = b"https://example.com/browser-tab?a=1\r\n".to_vec();
+    h.app.state.dnd_events.clear();
+    let https_handle = h.host.start_host_dnd(
+        vec![MIME_URI_LIST.to_string()],
+        &[SmithayDndAction::Copy],
+        https_uri_list.clone(),
+    );
+    h.host.pointer_motion(&host_surface, 70.0, 70.0);
+    h.pump_until(DEFAULT_TIMEOUT, "https DnD enter", |h| {
+        h.app
+            .state
+            .dnd_events
+            .iter()
+            .any(|ev| matches!(ev, AppDndEvent::Enter { .. }))
+    });
+    let https_serial = h
+        .app
+        .state
+        .dnd_events
+        .iter()
+        .find_map(|ev| match ev {
+            AppDndEvent::Enter { serial, .. } => Some(*serial),
+            _ => None,
+        })
+        .unwrap();
+    h.app
+        .accept_dnd_offer(https_serial, MIME_URI_LIST, ClientDndAction::Copy);
+    h.pump_until(DEFAULT_TIMEOUT, "https DnD accepted", |_| {
+        https_handle.accepted_mime().as_deref() == Some(MIME_URI_LIST)
+            && https_handle.chosen_action() == SmithayDndAction::Copy
+    });
+    h.host.dnd_drop();
+    h.pump_until(DEFAULT_TIMEOUT, "https DnD drop", |h| {
+        https_handle.dropped()
+            && h.app
+                .state
+                .dnd_events
+                .iter()
+                .any(|ev| matches!(ev, AppDndEvent::Drop))
+    });
+    let mut https_reader = h.app.receive_dnd_offer(MIME_URI_LIST);
+    let https_received = h.read_pipe_to_end(&mut https_reader, "https URI list passthrough");
+    assert_eq!(https_received, https_uri_list);
+    assert_eq!(h.server.state().staged_file_drop_count(), 1);
+    h.app.finish_dnd_offer();
+    h.pump_until(DEFAULT_TIMEOUT, "https DnD finished", |_| {
+        https_handle.finished()
+    });
+
+    // 2D. Safety: passive clipboard `text/uri-list` is NEVER intercepted or staged.
+    h.host.keyboard_focus(Some(&host_surface));
+    h.pump_until(DEFAULT_TIMEOUT, "keyboard focus for passive clipboard check", |h| {
+        h.app
+            .state
+            .keyboard_events
+            .iter()
+            .any(|ev| matches!(ev, AppKeyboardEvent::Enter { surface_id, .. } if *surface_id == app_surface_id))
+    });
+    let clip_uri_list = format!("{}\r\n", Url::from_file_path(&local_file_2).unwrap()).into_bytes();
+    h.app.state.selection_offer = None;
+    h.host
+        .set_host_clipboard(vec![MIME_URI_LIST.to_string()], clip_uri_list.clone());
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app receives passive clipboard text/uri-list offer",
+        |h| {
+            h.app
+                .state
+                .selection_offer
+                .as_ref()
+                .is_some_and(|offer| offer.mime_types.iter().any(|m| m == MIME_URI_LIST))
+        },
+    );
+    let mut clip_reader = h.app.receive_selection_offer(MIME_URI_LIST);
+    let clip_received = h.read_pipe_to_end(&mut clip_reader, "passive clipboard text/uri-list");
+    assert_eq!(
+        clip_received, clip_uri_list,
+        "Passive clipboard text/uri-list must never be intercepted or rewritten.",
+    );
+    assert_eq!(h.server.state().staged_file_drop_count(), 1);
+
+    // 2E. Remote -> Local: `x-special/gnome-copied-files` with `"cut"` header,
+    //     > 128 KiB file, Move|Copy clamped to Copy on host WlDataSource + remote
+    //     ActionSelected, pre-drop peek denied, and rewritten payload always `"copy\n"`.
+    let (host_local_sock, local_client_sock) =
+        UnixStream::pair().expect("Failed to create UnixStream pair for native local host app.");
+    let _local_host_client = h.host.insert_client(host_local_sock);
+    let mut local_app = RemoteApp::from_socket(local_client_sock, h.temp_dir_path().to_path_buf());
+    let local_ready_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !local_app.state.is_basic_dnd_ready() {
+        assert!(
+            Instant::now() < local_ready_deadline,
+            "Native local host app did not bind Wayland globals.",
+        );
+        h.pump_once();
+        local_app.pump();
+    }
+    let local_toplevel =
+        local_app.create_toplevel("Local Drop Target", "org.wprs.e2e.local_drop", None);
+    let local_xdg_id = local_toplevel.xdg_surface.id();
+    let local_cfg_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !local_app
+        .state
+        .toplevel_configures
+        .iter()
+        .any(|cfg| cfg.xdg_surface_id == local_xdg_id)
+    {
+        assert!(
+            Instant::now() < local_cfg_deadline,
+            "Native local host window did not receive initial xdg_surface.configure.",
+        );
+        h.pump_once();
+        local_app.pump();
+    }
+    let local_cfg_serial = local_app
+        .state
+        .toplevel_configures
+        .iter()
+        .find(|cfg| cfg.xdg_surface_id == local_xdg_id)
+        .unwrap()
+        .serial;
+    local_toplevel.xdg_surface.ack_configure(local_cfg_serial);
+    let local_buf = local_app.create_shm_buffer(
+        160,
+        120,
+        wl_shm::Format::Argb8888,
+        &make_pattern_frame(160, 120, 77),
+    );
+    local_toplevel
+        .surface
+        .attach(Some(&local_buf.wl_buffer), 0, 0);
+    local_toplevel.surface.commit();
+    local_app.flush();
+    let local_map_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while h.host.toplevel_count() < 2 {
+        assert!(
+            Instant::now() < local_map_deadline,
+            "Native local host window did not map on MockHost.",
+        );
+        h.pump_once();
+        local_app.pump();
+    }
+    let local_host_surface = h.host.toplevel_surface(1);
+
+    // Prepare remote source files (> 128 KiB multi-chunk + second file) and `"cut\n"` payload.
+    let remote_src_dir = h.temp_dir_path().join("remote_src");
+    fs::create_dir_all(&remote_src_dir).unwrap();
+    fs::set_permissions(&remote_src_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let large_remote_bytes: Vec<u8> = (0..(140 * 1024))
+        .map(|i| ((i * 19 + (i >> 6) + 5) & 0xFF) as u8)
+        .collect();
+    let small_remote_bytes = b"remote-second-file".to_vec();
+    let remote_file_1 = remote_src_dir.join("remote data.bin");
+    let remote_file_2 = remote_src_dir.join("notes.txt");
+    fs::write(&remote_file_1, &large_remote_bytes).unwrap();
+    fs::write(&remote_file_2, &small_remote_bytes).unwrap();
+
+    let remote_gnome_cut_payload = format!(
+        "cut\n{}\n{}",
+        Url::from_file_path(&remote_file_1).unwrap(),
+        Url::from_file_path(&remote_file_2).unwrap(),
+    )
+    .into_bytes();
+
+    // Press BTN_LEFT on remote window to acquire a valid drag serial.
+    let prev_btn_count = h.app.state.pointer_events.len();
+    h.host.pointer_motion(&host_surface, 64.0, 64.0);
+    h.host.pointer_button(BTN_LEFT, true);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app gets BTN_LEFT press for drag",
+        |h| {
+            h.app.state.pointer_events[prev_btn_count..]
+                .iter()
+                .any(|ev| {
+                    matches!(
+                        ev,
+                        AppPointerEvent::Button {
+                            button: BTN_LEFT,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                })
+        },
+    );
+    let drag_serial = h.app.state.pointer_events[prev_btn_count..]
+        .iter()
+        .rev()
+        .find_map(|ev| match ev {
+            AppPointerEvent::Button {
+                serial,
+                button: BTN_LEFT,
+                pressed: true,
+            } => Some(*serial),
+            _ => None,
+        })
+        .expect("Drag press serial missing.");
+
+    let remote_source = h.app.create_dnd_source(
+        &[MIME_GNOME_COPIED_FILES],
+        ClientDndAction::Copy | ClientDndAction::Move,
+        remote_gnome_cut_payload,
+    );
+    let remote_source_id = remote_source.id();
+    h.app.start_drag(&remote_source, &toplevel, drag_serial);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host receives remote file drag start",
+        |h| h.host.state.client_dnd_started_count == 1,
+    );
+
+    // Drag onto the native local host app window.
+    h.host.pointer_motion(&local_host_surface, 30.0, 30.0);
+    let enter_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !local_app
+        .state
+        .dnd_events
+        .iter()
+        .any(|ev| matches!(ev, AppDndEvent::Enter { .. }))
+    {
+        assert!(
+            Instant::now() < enter_deadline,
+            "Native local host app did not receive DnD enter.",
+        );
+        h.pump_once();
+        local_app.pump();
+    }
+    let (local_enter_serial, local_source_actions) = local_app
+        .state
+        .dnd_events
+        .iter()
+        .find_map(|ev| match ev {
+            AppDndEvent::Enter {
+                serial,
+                source_actions,
+                ..
+            } => Some((*serial, *source_actions)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        local_source_actions,
+        ClientDndAction::Copy,
+        "Remote->local file drag must clamp host WlDataSource actions strictly to Copy.",
+    );
+
+    // Local host app requests Move|Copy preferring Move -> clamped strictly to Copy on both sides.
+    local_app.accept_dnd_offer_with_preferred(
+        local_enter_serial,
+        MIME_GNOME_COPIED_FILES,
+        ClientDndAction::Copy | ClientDndAction::Move,
+        ClientDndAction::Move,
+    );
+    let action_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !(local_app
+        .state
+        .dnd_events
+        .iter()
+        .any(|ev| matches!(ev, AppDndEvent::Action(ClientDndAction::Copy)))
+        && h.app
+            .state
+            .data_source_actions
+            .iter()
+            .any(|(id, act)| *id == remote_source_id && *act == ClientDndAction::Copy))
+    {
+        assert!(
+            Instant::now() < action_deadline,
+            "Remote->local file DnD Copy action was not delivered to both sides.",
+        );
+        h.pump_once();
+        local_app.pump();
+    }
+    assert!(
+        !h.app
+            .state
+            .data_source_actions
+            .iter()
+            .any(|(id, act)| *id == remote_source_id && *act == ClientDndAction::Move),
+        "Remote file drag source must never observe Move action.",
+    );
+
+    // Pre-drop hover peek by local host app MUST return empty EOF and stage nothing on wprsc.
+    let mut local_peek_reader = local_app.receive_dnd_offer(MIME_GNOME_COPIED_FILES);
+    let peek_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !local_peek_reader.poll() {
+        assert!(
+            Instant::now() < peek_deadline,
+            "Remote->local pre-drop hover peek timed out.",
+        );
+        h.pump_once();
+        local_app.pump();
+    }
+    assert!(
+        local_peek_reader.data().is_empty(),
+        "Remote->local pre-drop hover peek must return empty EOF.",
+    );
+    assert!(
+        !client_drops.exists(),
+        "Remote->local pre-drop peek must not stage anything on wprsc.",
+    );
+
+    // Drop onto native local host app and read rewritten `"copy\nfile://..."` payload.
+    h.host.dnd_drop();
+    let drop_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !(h
+        .app
+        .state
+        .data_source_drop_performed
+        .contains(&remote_source_id)
+        && local_app
+            .state
+            .dnd_events
+            .iter()
+            .any(|ev| matches!(ev, AppDndEvent::Drop)))
+    {
+        assert!(
+            Instant::now() < drop_deadline,
+            "Remote->local DnD drop was not delivered.",
+        );
+        h.pump_once();
+        local_app.pump();
+    }
+
+    let mut local_drop_reader = local_app.receive_dnd_offer(MIME_GNOME_COPIED_FILES);
+    let recv_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !local_drop_reader.poll() {
+        assert!(
+            Instant::now() < recv_deadline,
+            "Timed out reading rewritten remote->local gnome-copied-files drop.",
+        );
+        h.pump_once();
+        local_app.pump();
+    }
+    let rewritten_gnome = local_drop_reader.data();
+    let rewritten_gnome_str =
+        std::str::from_utf8(rewritten_gnome).expect("Rewritten gnome-copied-files must be UTF-8.");
+    assert!(
+        rewritten_gnome_str.starts_with("copy\n"),
+        "Rewritten x-special/gnome-copied-files must ALWAYS start with \"copy\\n\" (never \"cut\"): {rewritten_gnome_str:?}",
+    );
+    assert!(!rewritten_gnome_str.starts_with("cut"));
+
+    let ParsedUriList::Files(staged_local_paths) =
+        file_dnd::parse_uri_list_for_file_drop(FileDropMimeKind::GnomeCopiedFiles, rewritten_gnome)
+            .expect("Rewritten remote->local gnome-copied-files must parse cleanly.")
+    else {
+        panic!("Expected staged file paths in rewritten remote->local payload.");
+    };
+    assert_eq!(staged_local_paths.len(), 2);
+    let client_drop_dir = staged_local_paths[0].parent().unwrap().to_path_buf();
+    assert!(
+        client_drop_dir.starts_with(&client_drops),
+        "Staged local files must reside inside client staging dir: {}",
+        client_drop_dir.display(),
+    );
+    assert_eq!(
+        fs::metadata(&client_drops).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&client_drop_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for p in &staged_local_paths {
+        assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(
+        fs::read(&staged_local_paths[0]).unwrap(),
+        large_remote_bytes
+    );
+    assert_eq!(
+        fs::read(&staged_local_paths[1]).unwrap(),
+        small_remote_bytes
+    );
+    assert_eq!(h.client.as_ref().unwrap().state.staged_file_drop_count(), 1);
+
+    local_app.finish_dnd_offer();
+    let finish_deadline = Instant::now() + DEFAULT_TIMEOUT;
+    while !h.app.state.data_source_finished.contains(&remote_source_id) {
+        assert!(
+            Instant::now() < finish_deadline,
+            "Remote drag source did not observe dnd_finished.",
+        );
+        h.pump_once();
+        local_app.pump();
+    }
+    remote_source.destroy();
+    h.app.flush();
+    local_toplevel.destroy();
+    local_app.flush();
+
+    // 2F. Disconnect immediately cleans up staged drop dirs on BOTH wprsc and wprsd.
+    assert!(server_drop_dir.exists());
+    assert!(client_drop_dir.exists());
+    h.disconnect_client();
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "wprsd observes disconnect and clears staged file drops",
+        |h| {
+            !h.server.state().serializer.other_end_connected()
+                && h.server.state().staged_file_drop_count() == 0
+        },
+    );
+    assert!(
+        !server_drop_dir.exists(),
+        "Disconnect must immediately clean up wprsd staged drop dir.",
+    );
+    assert!(
+        !client_drop_dir.exists(),
+        "Disconnect must immediately clean up wprsc staged drop dir.",
+    );
+    assert_eq!(h.server.state().staged_file_drop_count(), 0);
 }

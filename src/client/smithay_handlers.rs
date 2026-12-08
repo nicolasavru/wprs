@@ -163,6 +163,7 @@ use crate::client::proto_conv::ToplevelConfigureExt;
 use crate::client::subsurface;
 use crate::client::sync_and_commit_toplevel_border_if_changed;
 use crate::client::window_border::BorderSyncContext;
+use crate::file_dnd;
 use crate::local_dmabuf::DmabufV3SyncData;
 use crate::local_dmabuf::HostDmabufParamsData;
 use crate::local_dmabuf::HostDmabufParamsFactoryData;
@@ -1169,9 +1170,21 @@ impl DataDeviceHandler for WprsClientState {
         if self.is_surface_detached(client_id, surface_id) {
             return;
         }
-        let offer_id = self.selection.next_dnd_offer_id;
-        self.selection.next_dnd_offer_id += 1;
-        self.selection.active_dnd_offer = Some((offer_id, drag_offer.clone()));
+        let has_file_uri_mime = file_dnd::mime_list_has_file_dnd(&mime_types);
+        let clamp = self.allow_file_dnd && has_file_uri_mime;
+        let source_actions = if clamp {
+            file_dnd::clamp_file_dnd_actions(drag_offer.source_actions.into())
+        } else {
+            drag_offer.source_actions.into()
+        };
+        let selected_action = if clamp {
+            file_dnd::clamp_file_dnd_actions(drag_offer.selected_action.into())
+        } else {
+            drag_offer.selected_action.into()
+        };
+        let offer_id = self
+            .selection
+            .set_active_dnd_offer(drag_offer.clone(), has_file_uri_mime);
         self.serializer
             .writer()
             .send(SendType::Object(Event::Data(DataEvent::DestinationEvent(
@@ -1180,8 +1193,8 @@ impl DataDeviceHandler for WprsClientState {
                     serial: drag_offer.serial,
                     surface: surface_id,
                     loc: (drag_offer.x, drag_offer.y).into(),
-                    source_actions: drag_offer.source_actions.into(),
-                    selected_action: drag_offer.selected_action.into(),
+                    source_actions,
+                    selected_action,
                     mime_types,
                 }),
             ))));
@@ -1263,7 +1276,7 @@ impl DataDeviceHandler for WprsClientState {
         _qh: &QueueHandle<Self>,
         data_device: &WlDataDevice,
     ) {
-        let Some((offer_id, mut offer)) = self.selection.active_dnd_offer.take() else {
+        let Some((offer_id, mut tracked)) = self.selection.active_dnd_offer.take() else {
             return;
         };
         if self.transport_closed || self.is_session_locked() {
@@ -1279,11 +1292,11 @@ impl DataDeviceHandler for WprsClientState {
             .data_device_for(data_device)
             .and_then(|device| device.data().drag_offer())
         {
-            offer = updated;
+            tracked.offer = updated;
         } else {
-            offer.dropped = true;
+            tracked.offer.dropped = true;
         }
-        self.selection.dropped_dnd_offers.insert(offer_id, offer);
+        self.selection.dropped_dnd_offers.insert(offer_id, tracked);
         self.serializer
             .writer()
             .send(SendType::Object(Event::Data(DataEvent::DestinationEvent(
@@ -1304,11 +1317,16 @@ impl DataOfferHandler for WprsClientState {
         if self.transport_closed || self.is_session_locked() {
             return;
         }
-        if let Some(offer_id) = self.selection.dnd_offer_id_for(offer) {
+        if let Some((offer_id, has_file_uri_mime)) = self.selection.dnd_offer_meta_for(offer) {
+            let actions = if self.allow_file_dnd && has_file_uri_mime {
+                file_dnd::clamp_file_dnd_actions(actions.into())
+            } else {
+                actions.into()
+            };
             self.serializer.writer().send(SendType::Object(Event::Data(
                 DataEvent::DestinationEvent(DataDestinationEvent::DnDSourceActions {
                     offer_id,
-                    actions: actions.into(),
+                    actions,
                 }),
             )));
         }
@@ -1325,11 +1343,16 @@ impl DataOfferHandler for WprsClientState {
         if self.transport_closed || self.is_session_locked() {
             return;
         }
-        if let Some(offer_id) = self.selection.dnd_offer_id_for(offer) {
+        if let Some((offer_id, has_file_uri_mime)) = self.selection.dnd_offer_meta_for(offer) {
+            let action = if self.allow_file_dnd && has_file_uri_mime {
+                file_dnd::clamp_file_dnd_actions(actions.into())
+            } else {
+                actions.into()
+            };
             self.serializer.writer().send(SendType::Object(Event::Data(
                 DataEvent::DestinationEvent(DataDestinationEvent::DnDActionSelected {
                     offer_id,
-                    action: actions.into(),
+                    action,
                 }),
             )));
         }
@@ -1372,7 +1395,7 @@ impl DataSourceHandler for WprsClientState {
         if self.transport_closed || self.is_session_locked() {
             return;
         }
-        let Some(source_id) = self.selection.dnd_source_id_for(source) else {
+        let Some(meta) = self.selection.dnd_source_meta_for(source) else {
             if !self.on_host_source_send_request(
                 SelectionKind::Clipboard,
                 mime,
@@ -1383,6 +1406,14 @@ impl DataSourceHandler for WprsClientState {
             }
             return;
         };
+        if self.allow_file_dnd && file_dnd::is_file_dnd_mime(&mime) && !meta.dropped {
+            debug!(
+                source_id = meta.source_id,
+                %mime,
+                "Rejecting pre-drop hover peek of file-URI MIME on host drag source."
+            );
+            return;
+        }
         let transfer_id = self.selection.coordinator.allocate_transfer_id();
         if self
             .pipe_pump
@@ -1392,7 +1423,7 @@ impl DataSourceHandler for WprsClientState {
                 .writer()
                 .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
                     DataSourceEvent::DnDSendRequested {
-                        source_id,
+                        source_id: meta.source_id,
                         mime_type: mime,
                         transfer_id,
                     },
@@ -1453,13 +1484,18 @@ impl DataSourceHandler for WprsClientState {
         source: &WlDataSource,
         action: DndAction,
     ) {
-        if let Some(source_id) = self.selection.dnd_source_id_for(source) {
+        if let Some(meta) = self.selection.dnd_source_meta_for(source) {
+            let action = if self.allow_file_dnd && meta.has_file_uri_mime {
+                file_dnd::clamp_file_dnd_actions(action.into())
+            } else {
+                action.into()
+            };
             self.serializer
                 .writer()
                 .send(SendType::Object(Event::Data(DataEvent::SourceEvent(
                     DataSourceEvent::DnDActionSelected {
-                        source_id,
-                        action: action.into(),
+                        source_id: meta.source_id,
+                        action,
                     },
                 ))));
         }

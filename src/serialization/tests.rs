@@ -542,6 +542,15 @@ fn test_request_and_event_priority_classification() {
         .priority(),
         OutboundPriority::Bulk
     );
+    assert_eq!(
+        Request::Data(wayland::DataRequest::FileDrop(
+            wayland::FileDropMessage::Complete {
+                transfer_id: wayland::TransferId(1),
+            },
+        ))
+        .priority(),
+        OutboundPriority::Bulk
+    );
 
     let (_tx, rx) = crossbeam_channel::unbounded();
     let raw_buf = SendType::<Request>::RawBuffer(StreamingCompressedTiles {
@@ -577,6 +586,15 @@ fn test_request_and_event_priority_classification() {
         Event::Data(wayland::DataEvent::TransferData(
             wayland::TransferId(1),
             wayland::DataToTransfer::empty_eof(),
+        ))
+        .priority(),
+        OutboundPriority::Bulk
+    );
+    assert_eq!(
+        Event::Data(wayland::DataEvent::FileDrop(
+            wayland::FileDropMessage::Abort {
+                transfer_id: wayland::TransferId(1),
+            },
         ))
         .priority(),
         OutboundPriority::Bulk
@@ -631,6 +649,10 @@ fn test_request_and_event_priority_classification() {
     );
     assert_eq!(
         Event::SetTileCacheConfig(TileCacheConfig::DISABLED).priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
+        Event::SetFileDndEnabled(true).priority(),
         OutboundPriority::Normal
     );
     assert_eq!(
@@ -2542,4 +2564,45 @@ fn test_client_handshake_delivers_tile_cache_resume_and_config_to_server() {
 
     drop((client, server_rx, server));
     _ = std::fs::remove_file(&sock_path);
+}
+#[test]
+fn test_priority_channel_bulk_pacing_and_cancel() {
+    use std::sync::mpsc;
+
+    let (tx, rx) = priority_channel::<u32>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    assert!(send_bulk_paced_inner(&tx.inner, 1, 2, &cancel));
+    assert!(send_bulk_paced_inner(&tx.inner, 2, 2, &cancel));
+
+    // Third bulk send blocks until a bulk item is popped.
+    let inner_clone = tx.inner.clone();
+    let cancel_clone = Arc::clone(&cancel);
+    let (sent_tx, sent_rx) = mpsc::channel();
+    let producer = thread::spawn(move || {
+        let ok = send_bulk_paced_inner(&inner_clone, 3, 2, &cancel_clone);
+        _ = sent_tx.send(ok);
+    });
+    assert!(
+        sent_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+        "bulk producer should pause while bulk queue is at capacity"
+    );
+    assert_eq!(rx.try_recv().unwrap(), 1);
+    assert!(sent_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    producer.join().unwrap();
+
+    // Queue now holds [2, 3]; a fourth send unblocks and returns `false` on cancel.
+    let inner_cancel = tx.inner.clone();
+    let cancel_flag = Arc::clone(&cancel);
+    let (cancel_tx, cancel_rx) = mpsc::channel();
+    let cancelled_producer = thread::spawn(move || {
+        let ok = send_bulk_paced_inner(&inner_cancel, 4, 2, &cancel_flag);
+        _ = cancel_tx.send(ok);
+    });
+    cancel.store(true, Ordering::Release);
+    assert!(!cancel_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    cancelled_producer.join().unwrap();
+
+    assert_eq!(rx.try_recv().unwrap(), 2);
+    assert_eq!(rx.try_recv().unwrap(), 3);
+    assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
 }

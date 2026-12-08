@@ -514,7 +514,7 @@ impl WprsClientState {
                         ..
                     })
                     | Request::Selection(SelectionMessage::Data { .. })
-                    | Request::Data(DataRequest::TransferData(..))
+                    | Request::Data(DataRequest::TransferData(..) | DataRequest::FileDrop(_))
                     | Request::LoopbackData { .. }
                     | Request::LoopbackClose { .. }
             )
