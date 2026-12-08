@@ -18,6 +18,7 @@ use smithay_client_toolkit::shell::xdg::window::Window;
 
 use crate::client::Role;
 use crate::client::WprsClientState;
+use crate::client::sync_and_commit_toplevel_border_if_changed;
 use crate::prelude::*;
 use crate::serialization::ClientId;
 use crate::serialization::wayland::ClientSurface;
@@ -165,6 +166,7 @@ impl WprsClientState {
             return Ok(());
         };
 
+        let mut fullscreen_changed = false;
         if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
             match request.payload {
                 ToplevelRequestPayload::Destroyed
@@ -182,13 +184,17 @@ impl WprsClientState {
                 },
                 ToplevelRequestPayload::SetFullscreen(output_id) => {
                     toplevel.fullscreen = Some(xdg_shell::FullscreenState::Set(output_id));
+                    toplevel.on_fullscreen_request(true);
                     let output = output_id
                         .and_then(|id| crate::client::find_output(&self.globals.output_state, id));
                     toplevel.local_window.set_fullscreen(output.as_ref());
+                    fullscreen_changed = true;
                 },
                 ToplevelRequestPayload::UnsetFullscreen => {
                     toplevel.fullscreen = Some(xdg_shell::FullscreenState::Unset);
+                    toplevel.on_fullscreen_request(false);
                     toplevel.local_window.unset_fullscreen();
+                    fullscreen_changed = true;
                 },
                 ToplevelRequestPayload::SetMinimized => {
                     toplevel.local_window.set_minimized();
@@ -225,6 +231,18 @@ impl WprsClientState {
                     toplevel.set_dialog_hint(hint, self.globals.xdg_dialog_manager(), &self.qh);
                 },
             }
+        }
+        if fullscreen_changed {
+            let border_ctx = self.globals.border_sync_context(
+                self.resolved_border_color,
+                self.border_width.get(),
+                &self.qh,
+            );
+            sync_and_commit_toplevel_border_if_changed(
+                client,
+                request.surface.surface,
+                &border_ctx,
+            );
         }
         Ok(())
     }

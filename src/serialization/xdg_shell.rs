@@ -232,6 +232,12 @@ impl WindowState {
             .expect("WindowState contains unknown CsdWindowState bits")
             .contains(CsdWindowState::SUSPENDED)
     }
+
+    pub fn is_fullscreen(self) -> bool {
+        CsdWindowState::from_bits(self.0)
+            .expect("WindowState contains unknown CsdWindowState bits")
+            .contains(CsdWindowState::FULLSCREEN)
+    }
 }
 
 impl From<WindowState> for ToplevelStateSet {

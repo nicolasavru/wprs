@@ -236,3 +236,97 @@ fn test_wprsc_config_auto_reconnect_ron_and_cli() {
             .is_err()
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_config_border_ron_and_cli() {
+    use wprs::args::BorderColor;
+    use wprs::args::BorderWidth;
+    use wprs::args::Rgba8;
+
+    let default_cfg = WprscConfig::default();
+    assert_eq!(default_cfg.border_color, BorderColor::Off);
+    assert_eq!(default_cfg.border_width, BorderWidth::DEFAULT);
+    assert_eq!(default_cfg.border_width.get(), 2);
+
+    // Default RON printed by `--print-default-config-and-exit` includes the
+    // border fields and round-trips cleanly through `OptionalWprscConfig`.
+    let printed =
+        ron::ser::to_string_pretty(&default_cfg, ron::ser::PrettyConfig::default()).unwrap();
+    assert!(printed.contains("border_color: \"off\""));
+    assert!(printed.contains("border_width: 2"));
+    let opts = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let parsed_default: OptionalWprscConfig = opts.from_str(&printed).unwrap();
+    let mut applied = WprscConfig::default();
+    parsed_default.apply_to(&mut applied);
+    assert_eq!(applied, default_cfg);
+
+    // RON overrides for `auto`, fixed hex (including alpha), and width.
+    let auto_opt: OptionalWprscConfig = opts
+        .from_str("(border_color: \"auto\", border_width: 4)")
+        .unwrap();
+    let mut cfg = WprscConfig::default();
+    auto_opt.apply_to(&mut cfg);
+    assert_eq!(cfg.border_color, BorderColor::Auto);
+    assert_eq!(cfg.border_width.get(), 4);
+
+    let hex_opt: OptionalWprscConfig = opts
+        .from_str("(border_color: \"#336699cc\", border_width: 1)")
+        .unwrap();
+    hex_opt.apply_to(&mut cfg);
+    assert_eq!(
+        cfg.border_color,
+        BorderColor::Fixed(Rgba8::new(0x33, 0x66, 0x99, 0xcc))
+    );
+    assert_eq!(cfg.border_width.get(), 1);
+
+    for bad_ron in [
+        "(border_width: 0)",
+        "(border_width: 65)",
+        "(border_color: \"red\")",
+        "(border_color: \"123456\")",
+        "(border_color: \"#12345\")",
+    ] {
+        assert!(
+            opts.from_str::<OptionalWprscConfig>(bad_ron).is_err(),
+            "expected RON error for {bad_ron}"
+        );
+    }
+
+    // CLI flag overrides and validation.
+    let cli_opt = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--border-color", "#f0a", "--border-width", "64"][..])
+        .unwrap();
+    let mut cli_cfg = WprscConfig::default();
+    cli_opt.apply_to(&mut cli_cfg);
+    assert_eq!(
+        cli_cfg.border_color,
+        BorderColor::Fixed(Rgba8::rgb(0xff, 0x00, 0xaa))
+    );
+    assert_eq!(cli_cfg.border_width.get(), 64);
+
+    let cli_auto = OptionalWprscConfig::args_parser()
+        .to_options()
+        .run_inner(&["--border-color", "auto"][..])
+        .unwrap();
+    cli_auto.apply_to(&mut cli_cfg);
+    assert_eq!(cli_cfg.border_color, BorderColor::Auto);
+
+    for bad_args in [
+        &["--border-width", "0"][..],
+        &["--border-width", "65"][..],
+        &["--border-width", "-1"][..],
+        &["--border-color", "blue"][..],
+        &["--border-color", "ff00aa"][..],
+        &["--border-color", "#12345"][..],
+    ] {
+        assert!(
+            OptionalWprscConfig::args_parser()
+                .to_options()
+                .run_inner(bad_args)
+                .is_err(),
+            "expected CLI error for {bad_args:?}"
+        );
+    }
+}

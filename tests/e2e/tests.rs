@@ -57,12 +57,15 @@ use wayland_protocols_experimental::session_management::v1::client::xx_session_m
 use wayland_protocols_experimental::session_management::v1::client::xx_session_manager_v1::Reason as ClientXxSessionReason;
 use wayland_protocols_experimental::session_management::v1::client::xx_session_v1::Error as ClientXxSessionError;
 use wprs::args::AdaptiveHybridConfig;
+use wprs::args::BorderColor;
+use wprs::args::BorderWidth;
 use wprs::args::FramerateSetting;
 use wprs::args::VideoModeConfig;
 use wprs::client::ClientOptions;
 use wprs::client::HOST_FRAME_WITHHELD_THRESHOLD;
 use wprs::client::HeartbeatTickAction;
 use wprs::client::ReconnectConfig;
+use wprs::client::host_color::derive_host_color;
 use wprs::constants;
 use wprs::selection::DataControlProtocol;
 use wprs::serialization::ClientConnectOptions;
@@ -19941,4 +19944,198 @@ fn e2e_focus_gated_clipboard_without_data_control_or_primary_selection() {
         "remote app reads host clipboard after missed-leave surface switch",
     );
     assert_eq!(app_got2, switched_host_payload);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_window_border_overlay() {
+    let options = ClientOptions {
+        border_color: BorderColor::Auto,
+        border_width: BorderWidth::new(4).unwrap(),
+        ..ClientOptions::default()
+    };
+    let mut h = E2eHarness::new("window-border-overlay", options);
+
+    // Wait for `Capabilities` so we can verify deterministic color derivation
+    // from `wprsd`'s `remote_host_id`.
+    h.pump_until(DEFAULT_TIMEOUT, "wprsc receives capabilities", |h| {
+        h.client
+            .as_ref()
+            .unwrap()
+            .state
+            .capabilities
+            .get(Duration::ZERO)
+            .is_some()
+    });
+    let caps = h
+        .client
+        .as_ref()
+        .unwrap()
+        .state
+        .capabilities
+        .get(Duration::ZERO)
+        .expect("Capabilities must be populated.");
+    assert_ne!(caps.remote_host_id, [0u8; 16]);
+    let expected_rgba = derive_host_color(caps.remote_host_id, caps.server_instance_id, "");
+    let [er, eg, eb, ea] = expected_rgba.to_single_pixel_rgba32();
+    let expected_spb = SinglePixelBuffer {
+        r: er,
+        g: eg,
+        b: eb,
+        a: ea,
+    };
+
+    // 1. Map a 360x260 CSD toplevel with inset window_geometry (20, 30, 320, 200).
+    let toplevel = h.app.create_toplevel(
+        "Bordered Window",
+        "org.wprs.e2e.border",
+        Some(ClientDecoMode::ClientSide),
+    );
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(DEFAULT_TIMEOUT, "initial configure arrives", |h| {
+        !h.app.state.toplevel_configures.is_empty()
+    });
+    let serial = h.app.state.toplevel_configures.last().unwrap().serial;
+    toplevel.xdg_surface.ack_configure(serial);
+    toplevel.xdg_surface.set_window_geometry(20, 30, 320, 200);
+    let pixels = make_pattern_frame(360, 260, 77);
+    let buf = h
+        .app
+        .create_shm_buffer(360, 260, wl_shm::Format::Argb8888, &pixels);
+    toplevel.surface.attach(Some(&buf.wl_buffer), 0, 0);
+    toplevel.surface.damage_buffer(0, 0, 360, 260);
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes toplevel with 4 mapped border strips",
+        |h| {
+            h.host.toplevel_count() == 1
+                && h.host.toplevel_buffer(0).is_some()
+                && h.host.toplevel_child_surface_count(0) == 4
+                && (0..4).all(|i| {
+                    let id = h.host.toplevel_child_surface(0, i).id();
+                    h.host
+                        .surface_record(&id)
+                        .is_some_and(|r| r.single_pixel_buffer.is_some())
+                })
+        },
+    );
+
+    let host_parent_id = h.host.toplevel_surface_id(0);
+    let mut border_ids = Vec::with_capacity(4);
+    let mut observed_rects = Vec::with_capacity(4);
+    for i in 0..4 {
+        let child_id = h.host.toplevel_child_surface(0, i).id();
+        let rec = h
+            .host
+            .surface_record(&child_id)
+            .expect("Missing border strip record.");
+        assert_eq!(rec.subsurface_sync, Some(true));
+        assert_eq!(rec.input_region, Some(Region::new()));
+        assert_eq!(
+            rec.single_pixel_buffer
+                .as_ref()
+                .expect("Missing border single-pixel buffer.")
+                .color,
+            expected_spb
+        );
+        let loc = rec.subsurface_location.expect("Missing strip location.");
+        let dst = rec.viewport_dst.expect("Missing strip viewport_dst.");
+        observed_rects.push((loc.0, loc.1, dst.w, dst.h));
+        border_ids.push(child_id);
+    }
+    observed_rects.sort_unstable();
+    let mut expected_rects = vec![
+        (20, 30, 320, 4),
+        (20, 226, 320, 4),
+        (20, 34, 4, 192),
+        (336, 34, 4, 192),
+    ];
+    expected_rects.sort_unstable();
+    assert_eq!(observed_rects, expected_rects);
+
+    let z_order = h.host.toplevel_z_order(0);
+    assert_eq!(z_order.len(), 5);
+    assert_eq!(z_order[0], host_parent_id);
+    for id in &border_ids {
+        assert!(z_order[1..].contains(id));
+    }
+
+    // 2. Attach a remote child subsurface above the toplevel -> all 4 border
+    //    strips must remain strictly ABOVE the remote child subsurface.
+    let child_sub = h.app.create_subsurface(&toplevel.surface, 40, 50, true);
+    child_sub.subsurface.place_above(&toplevel.surface);
+    let child_pixels = make_pattern_frame(64, 48, 88);
+    let child_buf = h
+        .app
+        .create_shm_buffer(64, 48, wl_shm::Format::Argb8888, &child_pixels);
+    child_sub.surface.attach(Some(&child_buf.wl_buffer), 0, 0);
+    child_sub.surface.damage_buffer(0, 0, 64, 48);
+    child_sub.surface.commit();
+    toplevel.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host observes remote child subsurface stacked below the 4 border strips",
+        |h| {
+            let z = h.host.toplevel_z_order(0);
+            z.len() == 6 && z[2..].iter().all(|id| border_ids.contains(id))
+        },
+    );
+
+    // 3. Host fullscreen configure hides all 4 border strips; exiting restores them.
+    h.host.send_toplevel_configure(
+        0,
+        Some((1920, 1080)),
+        &[host_xdg_toplevel::State::Fullscreen],
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "fullscreen hides all 4 border strips",
+        |h| {
+            border_ids.iter().all(|id| {
+                h.host
+                    .surface_record(id)
+                    .is_some_and(|r| r.single_pixel_buffer.is_none())
+            })
+        },
+    );
+
+    h.host.send_toplevel_configure(0, Some((320, 200)), &[]);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "exiting fullscreen restores all 4 border strips",
+        |h| {
+            border_ids.iter().all(|id| {
+                h.host.surface_record(id).is_some_and(|r| {
+                    r.single_pixel_buffer
+                        .as_ref()
+                        .is_some_and(|spb| spb.color == expected_spb)
+                })
+            })
+        },
+    );
+
+    // 4. Destroying the remote surfaces cleans up all border surfaces and the
+    //    host single-pixel buffer with zero leaks.
+    let destroyed_before = h.host.state.single_pixel_buffers_destroyed;
+    child_sub.subsurface.destroy();
+    child_sub.surface.destroy();
+    toplevel.destroy();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "host tears down toplevel, border strips, and single-pixel buffer with zero leaks",
+        |h| {
+            h.host.toplevel_count() == 0
+                && h.host.state.surfaces.is_empty()
+                && h.host.state.single_pixel_buffers_destroyed > destroyed_before
+        },
+    );
 }

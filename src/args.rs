@@ -36,6 +36,12 @@ use serde::Serialize;
 use tracing::Level;
 use tracing::metadata::ParseLevelError;
 
+pub use crate::client::host_color::BorderColor;
+pub use crate::client::host_color::BorderWidth;
+pub use crate::client::host_color::DEFAULT_BORDER_WIDTH;
+pub use crate::client::host_color::MAX_BORDER_WIDTH;
+pub use crate::client::host_color::MIN_BORDER_WIDTH;
+pub use crate::client::host_color::Rgba8;
 use crate::prelude::*;
 use crate::serialization::framing::DEFAULT_TILE_CACHE_L1_MIB;
 use crate::serialization::framing::DEFAULT_TILE_CACHE_L2_MIB;
@@ -664,6 +670,22 @@ pub fn title_prefix() -> impl Parser<Option<String>> {
     bpaf::long("title-prefix")
         .argument::<String>("STRING")
         .help("Prefix windows titles with a string.")
+        .optional()
+}
+
+pub fn border_color() -> impl Parser<Option<BorderColor>> {
+    bpaf::long("border-color")
+        .argument::<String>("COLOR")
+        .help("Colored border around remote windows: off (default), auto (deterministic per-host color), or hex #RGB/#RGBA/#RRGGBB/#RRGGBBAA.")
+        .parse(|s| BorderColor::from_str(&s))
+        .optional()
+}
+
+pub fn border_width() -> impl Parser<Option<BorderWidth>> {
+    bpaf::long("border-width")
+        .argument::<String>("PX")
+        .help("Remote window border width in logical pixels (1..=64, default 2).")
+        .parse(|s| BorderWidth::from_str(&s))
         .optional()
 }
 

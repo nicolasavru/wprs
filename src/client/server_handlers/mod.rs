@@ -174,6 +174,7 @@ impl WprsClientState {
             self.teardown_all_remote_surfaces_ordered();
         }
         self.ensure_host_session_for_capabilities(caps.remote_host_id);
+        self.update_border_color_for_capabilities(caps.remote_host_id, caps.server_instance_id);
 
         let can_resume = caps.tile_cache_resumed
             && !self.tile_cache_dirty

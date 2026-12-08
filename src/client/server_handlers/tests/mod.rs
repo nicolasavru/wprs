@@ -20,6 +20,7 @@ mod data;
 mod protocol;
 mod reconnect;
 mod swapchain;
+mod window_border;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -754,6 +755,28 @@ enum HostCommitStateReq {
     },
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum HostBorderLifecycleEvent {
+    SubsurfaceCreate { surface_id: u32, parent_id: u32 },
+    SubsurfaceSetSync(u32),
+    SubsurfaceDestroy(u32),
+    ViewportCreate(u32),
+    ViewportDestroy(u32),
+    SurfaceDestroy(u32),
+    ToplevelDestroy(u32),
+    SinglePixelBufferDestroy,
+    ShmBufferDestroy,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+struct MockCommittedShmBuffer {
+    surface_id: u32,
+    width: i32,
+    height: i32,
+    format: wl_shm::Format,
+    first_pixel_bgra: [u8; 4],
+}
+
 #[derive(Default)]
 struct MockHostState {
     client: Option<ServerClient>,
@@ -852,6 +875,11 @@ struct MockHostState {
     held_buffers: Vec<ServerWlBuffer>,
     single_pixel_buffers_created: Vec<wayland::SinglePixelBuffer>,
     single_pixel_buffers_destroyed: usize,
+    shm_pools_created: usize,
+    shm_buffers_created: usize,
+    shm_buffers_destroyed: usize,
+    committed_shm_buffers: Vec<MockCommittedShmBuffer>,
+    border_lifecycle: Vec<HostBorderLifecycleEvent>,
     committed_buffers: Vec<(u32, Option<wayland::SinglePixelBuffer>)>,
     damage_buffers: Vec<(u32, i32, i32, i32, i32)>,
     pending_frame_callbacks: Vec<ServerWlCallback>,
@@ -891,7 +919,7 @@ impl GlobalDispatch<ServerWlShm, ()> for MockHostState {
 
 impl ServerDispatch<ServerWlShm, ()> for MockHostState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &ServerClient,
         _resource: &ServerWlShm,
         request: wl_shm::Request,
@@ -900,6 +928,7 @@ impl ServerDispatch<ServerWlShm, ()> for MockHostState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         if let wl_shm::Request::CreatePool { id, fd, .. } = request {
+            state.shm_pools_created += 1;
             data_init.init(id, Arc::new(File::from(fd)));
         }
     }
@@ -907,7 +936,7 @@ impl ServerDispatch<ServerWlShm, ()> for MockHostState {
 
 impl ServerDispatch<ServerWlShmPool, Arc<File>> for MockHostState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &ServerClient,
         _resource: &ServerWlShmPool,
         request: wl_shm_pool::Request,
@@ -924,6 +953,7 @@ impl ServerDispatch<ServerWlShmPool, Arc<File>> for MockHostState {
             format,
         } = request
         {
+            state.shm_buffers_created += 1;
             let format = match format {
                 ServerWEnum::Value(fmt) => fmt,
                 ServerWEnum::Unknown(_) => wl_shm::Format::Argb8888,
@@ -953,15 +983,20 @@ impl ServerDispatch<ServerWlBuffer, MockShmBufferData> for MockHostState {
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
-        if matches!(request, server_wl_buffer::Request::Destroy)
-            && state
+        if matches!(request, server_wl_buffer::Request::Destroy) {
+            state.shm_buffers_destroyed += 1;
+            state
+                .border_lifecycle
+                .push(HostBorderLifecycleEvent::ShmBufferDestroy);
+            if state
                 .active_icon_buffers
                 .get(&resource.id().protocol_id())
                 .copied()
                 .unwrap_or(0)
                 > 0
-        {
-            state.toplevel_icon_buffer_destroyed_before_icon += 1;
+            {
+                state.toplevel_icon_buffer_destroyed_before_icon += 1;
+            }
         }
     }
 }
@@ -1223,6 +1258,9 @@ impl ServerDispatch<ServerWlBuffer, wayland::SinglePixelBuffer> for MockHostStat
     ) {
         if matches!(request, server_wl_buffer::Request::Destroy) {
             state.single_pixel_buffers_destroyed += 1;
+            state
+                .border_lifecycle
+                .push(HostBorderLifecycleEvent::SinglePixelBufferDestroy);
         }
     }
 }
@@ -1370,6 +1408,19 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                     .xdg_toplevel_drag_lifecycle
                     .push(HostXdgToplevelDragLifecycleReq::WlSurfaceCommit(surface_id));
                 if let Some(buf) = state.pending_buffers.remove(&surface_id) {
+                    if let Some(shm) = buf.data::<MockShmBufferData>() {
+                        let mut first_pixel_bgra = [0u8; 4];
+                        let _ = shm
+                            .file
+                            .read_exact_at(&mut first_pixel_bgra, shm.offset as u64);
+                        state.committed_shm_buffers.push(MockCommittedShmBuffer {
+                            surface_id,
+                            width: shm.width,
+                            height: shm.height,
+                            format: shm.format,
+                            first_pixel_bgra,
+                        });
+                    }
                     state.committed_buffers.push((
                         surface_id,
                         buf.data::<wayland::SinglePixelBuffer>().copied(),
@@ -1420,6 +1471,9 @@ impl ServerDispatch<ServerWlSurface, ()> for MockHostState {
                 state.xdg_toplevel_drag_lifecycle.push(
                     HostXdgToplevelDragLifecycleReq::WlSurfaceDestroy(surface_id),
                 );
+                state
+                    .border_lifecycle
+                    .push(HostBorderLifecycleEvent::SurfaceDestroy(surface_id));
             },
             _ => {},
         }
@@ -1567,6 +1621,12 @@ impl ServerDispatch<ServerWlSubcompositor, ()> for MockHostState {
             let parent_id = parent.id().protocol_id();
             data_init.init(id, (surface_id, parent_id));
             state
+                .border_lifecycle
+                .push(HostBorderLifecycleEvent::SubsurfaceCreate {
+                    surface_id,
+                    parent_id,
+                });
+            state
                 .subsurface_stacks
                 .entry(parent_id)
                 .or_insert_with(|| vec![parent_id])
@@ -1628,7 +1688,15 @@ impl ServerDispatch<ServerWlSubsurface, (u32, u32)> for MockHostState {
                 let dst = stack.iter().position(|&id| id == sibling_id).unwrap();
                 stack.insert(dst, surface_id);
             },
+            server_subsurface::Request::SetSync => {
+                state
+                    .border_lifecycle
+                    .push(HostBorderLifecycleEvent::SubsurfaceSetSync(surface_id));
+            },
             server_subsurface::Request::Destroy => {
+                state
+                    .border_lifecycle
+                    .push(HostBorderLifecycleEvent::SubsurfaceDestroy(surface_id));
                 if let Some(stack) = state.subsurface_stacks.get_mut(&parent_id) {
                     stack.retain(|&id| id != surface_id);
                 }
@@ -1664,6 +1732,9 @@ impl ServerDispatch<ServerWpViewporter, ()> for MockHostState {
         if let server_viewporter::Request::GetViewport { id, surface } = request {
             let surface_id = surface.id().protocol_id();
             data_init.init(id, surface_id);
+            state
+                .border_lifecycle
+                .push(HostBorderLifecycleEvent::ViewportCreate(surface_id));
             state
                 .commit_state_reqs
                 .push(HostCommitStateReq::GetViewport { surface_id });
@@ -1706,6 +1777,11 @@ impl ServerDispatch<ServerWpViewport, u32> for MockHostState {
                         width,
                         height,
                     });
+            },
+            server_viewport::Request::Destroy => {
+                state
+                    .border_lifecycle
+                    .push(HostBorderLifecycleEvent::ViewportDestroy(surface_id));
             },
             _ => {},
         }
@@ -1846,6 +1922,9 @@ impl ServerDispatch<ServerXdgToplevel, u32> for MockHostState {
                 state
                     .xdg_toplevel_drag_lifecycle
                     .push(HostXdgToplevelDragLifecycleReq::ToplevelDestroy(surface_id));
+                state
+                    .border_lifecycle
+                    .push(HostBorderLifecycleEvent::ToplevelDestroy(surface_id));
             },
             server_xdg_toplevel::Request::SetTitle { title } => {
                 state.toplevel_titles.push((surface_id, title.clone()));
@@ -4159,12 +4238,110 @@ impl ClientDndHarness {
         seat_version: u32,
         advertise_touch: bool,
     ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>, Vec<bool>) {
+        let (harness, outputs, icon_sizes, initial_touch_caps) = Self::new_with_full_config(
+            compositor_version,
+            data_control_mode,
+            cursor_shape_version,
+            advertise_single_pixel,
+            true,
+            toplevel_icon_sizes,
+            advertise_xdg_activation,
+            pointer_gestures_version,
+            advertise_relative_pointer,
+            advertise_pointer_constraints,
+            advertise_text_input,
+            advertise_idle_inhibit,
+            idle_notify_version,
+            advertise_keyboard_shortcuts_inhibit,
+            advertise_system_bell,
+            advertise_pointer_warp,
+            advertise_fixes,
+            advertise_alpha_modifier,
+            background_effect_caps,
+            advertise_toplevel_tag,
+            advertise_xdg_dialog,
+            advertise_xdg_toplevel_drag,
+            tablet_version,
+            seat_version,
+            advertise_touch,
+            ClientOptions::default(),
+        );
+        (harness, outputs, icon_sizes, initial_touch_caps)
+    }
+
+    fn new_with_border_options(
+        advertise_single_pixel: bool,
+        advertise_viewporter: bool,
+        options: ClientOptions,
+    ) -> Self {
+        Self::new_with_full_config(
+            5,
+            HostDataControlMode::None,
+            None,
+            advertise_single_pixel,
+            advertise_viewporter,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            None,
+            7,
+            false,
+            options,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_full_config(
+        compositor_version: u32,
+        data_control_mode: HostDataControlMode,
+        cursor_shape_version: Option<u32>,
+        advertise_single_pixel: bool,
+        advertise_viewporter: bool,
+        toplevel_icon_sizes: Option<Vec<i32>>,
+        advertise_xdg_activation: bool,
+        pointer_gestures_version: Option<u32>,
+        advertise_relative_pointer: bool,
+        advertise_pointer_constraints: bool,
+        advertise_text_input: bool,
+        advertise_idle_inhibit: bool,
+        idle_notify_version: Option<u32>,
+        advertise_keyboard_shortcuts_inhibit: bool,
+        advertise_system_bell: bool,
+        advertise_pointer_warp: bool,
+        advertise_fixes: bool,
+        advertise_alpha_modifier: bool,
+        background_effect_caps: Option<u32>,
+        advertise_toplevel_tag: bool,
+        advertise_xdg_dialog: bool,
+        advertise_xdg_toplevel_drag: bool,
+        tablet_version: Option<u32>,
+        seat_version: u32,
+        advertise_touch: bool,
+        client_options: ClientOptions,
+    ) -> (Self, HashMap<String, u32>, Option<Vec<u32>>, Vec<bool>) {
         let mut display: Display<MockHostState> = Display::new().unwrap();
         let mut dh = display.handle();
         dh.create_global::<MockHostState, ServerWlShm, _>(1, ());
         dh.create_global::<MockHostState, ServerWlCompositor, _>(compositor_version, ());
         dh.create_global::<MockHostState, ServerWlSubcompositor, _>(1, ());
-        dh.create_global::<MockHostState, ServerWpViewporter, _>(1, ());
+        if advertise_viewporter {
+            dh.create_global::<MockHostState, ServerWpViewporter, _>(1, ());
+        }
         dh.create_global::<MockHostState, ServerXdgWmBase, _>(5, ());
         dh.create_global::<MockHostState, ServerWlDataDeviceManager, _>(3, ());
         dh.create_global::<MockHostState, ServerPrimaryManager, _>(1, ());
@@ -4288,7 +4465,7 @@ impl ClientDndHarness {
             conn.clone(),
             serializer,
             event_loop.handle(),
-            ClientOptions::default(),
+            client_options,
         )
         .unwrap();
 
