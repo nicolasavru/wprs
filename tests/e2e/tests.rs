@@ -21818,15 +21818,20 @@ fn e2e_info_and_ctl_live_telemetry_and_compression_mode() {
     let set_reply = send_control_while_pumping(
         &mut h,
         &wprsc_ctrl,
-        serde_json::to_string(&WprscControlRequest::SetCompressionMode { mode: hybrid }).unwrap(),
+        serde_json::to_string(&WprscControlRequest::SetCompressionMode {
+            mode: hybrid,
+            adaptive_hybrid: Some(false),
+        })
+        .unwrap(),
     )
     .expect("set_compression_mode to hybrid must succeed");
     assert_eq!(
         serde_json::from_str::<CompressionMode>(&set_reply).unwrap(),
         hybrid
     );
-    h.pump_until(DEFAULT_TIMEOUT, "wprsd applies hybrid mode", |h| {
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd applies hybrid fixed mode", |h| {
         h.server.state().compression_mode == hybrid
+            && !h.server.state().collect_info().adaptive_hybrid_enabled
     });
 
     let direct_server_payload = send_control_while_pumping(
@@ -21838,7 +21843,38 @@ fn e2e_info_and_ctl_live_telemetry_and_compression_mode() {
     let direct_server: WprsdInfo = serde_json::from_str(&direct_server_payload).unwrap();
     assert_eq!(direct_server.compression_mode, hybrid);
     assert_eq!(direct_server.effective_compression_mode, hybrid);
-    assert_eq!(direct_server.adaptive_tier, Some(0));
+    assert!(!direct_server.adaptive_hybrid_enabled);
+    assert_eq!(direct_server.adaptive_tier, None);
+
+    // Re-enable adaptive hybrid live and confirm on wprsd.
+    let adaptive_reply = send_control_while_pumping(
+        &mut h,
+        &wprsc_ctrl,
+        serde_json::to_string(&WprscControlRequest::SetCompressionMode {
+            mode: hybrid,
+            adaptive_hybrid: Some(true),
+        })
+        .unwrap(),
+    )
+    .expect("set_compression_mode to adaptive hybrid must succeed");
+    assert_eq!(
+        serde_json::from_str::<CompressionMode>(&adaptive_reply).unwrap(),
+        hybrid
+    );
+    h.pump_until(DEFAULT_TIMEOUT, "wprsd applies adaptive hybrid mode", |h| {
+        h.server.state().collect_info().adaptive_hybrid_enabled
+    });
+    let adaptive_server: WprsdInfo = serde_json::from_str(
+        &send_control_while_pumping(
+            &mut h,
+            &wprsd_ctrl,
+            serde_json::to_string(&WprsdControlRequest::Info).unwrap(),
+        )
+        .expect("direct wprsd info request must succeed"),
+    )
+    .unwrap();
+    assert!(adaptive_server.adaptive_hybrid_enabled);
+    assert_eq!(adaptive_server.adaptive_tier, Some(0));
 
     // Switch back to Lossless live and confirm on wprsd.
     let reset_reply = send_control_while_pumping(
@@ -21846,6 +21882,7 @@ fn e2e_info_and_ctl_live_telemetry_and_compression_mode() {
         &wprsc_ctrl,
         serde_json::to_string(&WprscControlRequest::SetCompressionMode {
             mode: CompressionMode::Lossless,
+            adaptive_hybrid: None,
         })
         .unwrap(),
     )
@@ -22468,6 +22505,7 @@ fn e2e_debug_overlay_heatmap_live_toggle_and_cursor_exemption() {
         &wprsc_ctrl,
         serde_json::to_string(&WprscControlRequest::SetCompressionMode {
             mode: CompressionMode::Lossless,
+            adaptive_hybrid: None,
         })
         .unwrap(),
     )

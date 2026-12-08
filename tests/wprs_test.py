@@ -6067,11 +6067,20 @@ class CtlCommandTest(_WprsTestCase):
     self.assertEqual(p2.compression_mode, 'hybrid')
     self.assertEqual(p2.quality, 75)
     self.assertEqual(p2.subsamp, '420')
+    self.assertIsNone(p2.adaptive)
+
+    p3 = self.parse_args(['myhost', 'ctl', 'mode', 'hybrid', '--adaptive'])
+    self.assertIs(p3.adaptive, True)
+    p4 = self.parse_args(['ctl', 'myhost', 'mode', 'hybrid', '--no-adaptive'])
+    self.assertIs(p4.adaptive, False)
 
     for bad_argv in (
         ['myhost', 'ctl'],
         ['myhost', 'ctl', 'mode', 'lossless', '--quality', '80'],
         ['myhost', 'ctl', 'mode', 'lossless', '--subsamp', '420'],
+        ['myhost', 'ctl', 'mode', 'lossless', '--adaptive'],
+        ['myhost', 'ctl', 'mode', 'lossless', '--no-adaptive'],
+        ['myhost', 'ctl', 'mode', 'hybrid', '--adaptive', '--no-adaptive'],
         ['myhost', 'ctl', 'mode', 'hybrid', '--quality', '0'],
         ['myhost', 'ctl', 'mode', 'hybrid', '--quality', '101'],
         ['myhost', 'ctl', 'mode', 'hybrid', '--subsamp', '411'],
@@ -6108,6 +6117,12 @@ class CtlCommandTest(_WprsTestCase):
             'status': 'Ok',
             'payload': json.dumps(
                 {'Hybrid': {'quality': 80, 'subsamp': 'Sub420'}}
+            ),
+        },
+        {
+            'status': 'Ok',
+            'payload': json.dumps(
+                {'Hybrid': {'quality': 90, 'subsamp': 'Sub444'}}
             ),
         },
     ]
@@ -6148,10 +6163,15 @@ class CtlCommandTest(_WprsTestCase):
           '80',
           '--subsamp',
           '420',
+          '--no-adaptive',
       ])
 
+    out4 = io.StringIO()
+    with contextlib.redirect_stdout(out4):
+      rc4 = wprs.main(['ctl', 'myhost', 'mode', 'hybrid', '--adaptive'])
+
     thread.join(timeout=5)
-    self.assertEqual((rc1, rc2, rc3), (0, 0, 0))
+    self.assertEqual((rc1, rc2, rc3, rc4), (0, 0, 0, 0))
     self.assertEqual(
         received,
         [
@@ -6163,12 +6183,20 @@ class CtlCommandTest(_WprsTestCase):
             {
                 'cmd': 'set_compression_mode',
                 'mode': {'Hybrid': {'quality': 80, 'subsamp': 'Sub420'}},
+                'adaptive_hybrid': False,
+            },
+            {
+                'cmd': 'set_compression_mode',
+                'mode': {'Hybrid': {'quality': 90, 'subsamp': 'Sub444'}},
+                'adaptive_hybrid': True,
             },
         ],
     )
     self.assertIn('lossless', out1.getvalue())
     self.assertIn('quality=90, subsamp=444', out2.getvalue())
     self.assertIn('quality=80, subsamp=420', out3.getvalue())
+    self.assertIn('adaptive=off', out3.getvalue())
+    self.assertIn('adaptive=on', out4.getvalue())
 
   def test_ctl_mode_errors_clearly_when_session_is_not_attached(self) -> None:
     self.enter_context(

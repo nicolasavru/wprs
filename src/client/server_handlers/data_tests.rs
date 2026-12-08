@@ -16958,7 +16958,8 @@ fn test_wprsc_info_ctl_caps_and_pending_server_info_lifecycle() {
     assert!(local_info.server_info.is_none());
     assert!(local_info.server_info_error.is_none());
 
-    // 4. `SetCompressionMode` updates state and sends `Event::SetCompressionMode`.
+    // 4. `SetCompressionMode` updates state and sends `Event::SetCompressionMode`
+    //    (plus `Event::SetAdaptiveHybrid` when specified).
     let hybrid = CompressionMode::Hybrid {
         quality: 78,
         subsamp: JpegSubsamp::Sub420,
@@ -16967,14 +16968,30 @@ fn test_wprsc_info_ctl_caps_and_pending_server_info_lifecycle() {
     h.client
         .handle_control_command(ClientControlCommand::SetCompressionMode {
             mode: hybrid,
+            adaptive_hybrid: Some(false),
             reply_tx: tx_mode,
         });
     assert_eq!(rx_mode.try_recv().unwrap().unwrap(), hybrid);
     assert_eq!(h.client.compression_mode, hybrid);
-    assert!(
-        h.drain_events()
-            .contains(&Event::SetCompressionMode(hybrid))
+    assert_eq!(h.client.adaptive_hybrid_override, Some(false));
+    assert_eq!(
+        h.client.collect_info().adaptive_hybrid_override,
+        Some(false)
     );
+    let mode_events = h.drain_events();
+    assert!(mode_events.contains(&Event::SetCompressionMode(hybrid)));
+    assert!(mode_events.contains(&Event::SetAdaptiveHybrid(false)));
+
+    let (tx_adapt, rx_adapt) = control_reply_channel();
+    h.client
+        .handle_control_command(ClientControlCommand::SetCompressionMode {
+            mode: hybrid,
+            adaptive_hybrid: Some(true),
+            reply_tx: tx_adapt,
+        });
+    assert_eq!(rx_adapt.try_recv().unwrap().unwrap(), hybrid);
+    assert_eq!(h.client.adaptive_hybrid_override, Some(true));
+    assert!(h.drain_events().contains(&Event::SetAdaptiveHybrid(true)));
 
     // 5. `Request::ServerInfo` is immediate, routes by `request_id`, and rejects
     //    oversized payloads cleanly.

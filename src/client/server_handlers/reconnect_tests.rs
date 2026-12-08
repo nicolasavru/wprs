@@ -789,6 +789,9 @@ fn test_wprsc_on_transport_reconnected_replays_host_state_and_respects_session_l
             status: CursorImageStatus::Named(CursorShape::Pointer),
         })));
 
+    // Set an explicit adaptive-hybrid override so reconnect must replay it too.
+    h.client.adaptive_hybrid_override = Some(false);
+
     let reason = h
         .client
         .reset_for_disconnect(DisconnectReason::StallTimeout);
@@ -805,6 +808,7 @@ fn test_wprsc_on_transport_reconnected_replays_host_state_and_respects_session_l
             subsamp: JpegSubsamp::Sub420,
         }))
     );
+    assert!(replayed.contains(&Event::SetAdaptiveHybrid(false)));
     assert!(
         replayed.contains(&Event::SetTileCacheConfig(TileCacheConfig::from_l2_bytes(
             64 * 1024 * 1024

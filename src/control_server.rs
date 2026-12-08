@@ -169,6 +169,8 @@ pub enum WprscControlRequest {
     SetCompressionMode {
         #[serde(deserialize_with = "deserialize_validated_compression_mode")]
         mode: CompressionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adaptive_hybrid: Option<bool>,
     },
     SetLogLevel {
         filter: String,
@@ -194,6 +196,8 @@ pub enum WprsdControlRequest {
     SetCompressionMode {
         #[serde(deserialize_with = "deserialize_validated_compression_mode")]
         mode: CompressionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adaptive_hybrid: Option<bool>,
     },
     SetLogLevel {
         filter: String,
@@ -356,6 +360,8 @@ pub struct WprscInfo {
     pub log_levels: Option<LogLevels>,
     #[serde(default)]
     pub debug_overlay: bool,
+    #[serde(default)]
+    pub adaptive_hybrid_override: Option<bool>,
 }
 
 struct ControlReplySlot<T> {

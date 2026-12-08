@@ -97,7 +97,7 @@ default = ["av1", "rav1d-asm", "dbus", "dmabuf"]
 av1 = ["dep:rav1d", "dep:yuv", "dep:hwcodec-svt-av1-src", "dep:cmake"]
 # Enables hand-tuned x86/ARM64 assembly kernels inside rav1d.
 rav1d-asm = ["av1", "rav1d/asm", "rav1d/asm_arm64_dotprod", "rav1d/asm_arm64_i8mm"]
-# Enables host D-Bus session lock/unlock monitoring via zbus.
+# Enables host D-Bus session lock/unlock monitoring and the optional wprs-tray binary via zbus.
 dbus = ["dep:zbus"]
 # Enables Linux DMA-BUF (`zwp_linux_dmabuf_v1`), explicit sync
 # (`wp_linux_drm_syncobj_manager_v1`), and worker-thread GLES readback in `wprsd`.
@@ -142,6 +142,11 @@ trybuild = "1.0.122"
 #
 # Criterion baselines natively compare both wall-time speed and `CompressedBytes`
 # wire bytes / compression ratios (`-- --save-baseline base` / `-- --baseline base`).
+
+[[bin]]
+name = "wprs-tray"
+path = "src/bin/wprs-tray/main.rs"
+required-features = ["dbus"]
 
 [[bench]]
 name = "image_compression"

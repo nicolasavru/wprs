@@ -342,6 +342,9 @@ pub enum Event {
     },
     SessionLocked(bool),
     SetCompressionMode(CompressionMode),
+    /// Enables or disables adaptive hybrid quality step-down and idle lossless
+    /// refresh on `wprsd`.
+    SetAdaptiveHybrid(bool),
     SetTileCacheConfig(TileCacheConfig),
     /// Reply for a prior [`Request::OpenUrl`] request.
     OpenUrlResult(OpenUrlResult),
@@ -532,6 +535,7 @@ impl Serializable for Event {
             | Self::Heartbeat { .. }
             | Self::SessionLocked(_)
             | Self::SetCompressionMode(_)
+            | Self::SetAdaptiveHybrid(_)
             | Self::SetTileCacheConfig(_)
             | Self::OpenUrlResult(_)
             | Self::QueryServerInfo { .. }

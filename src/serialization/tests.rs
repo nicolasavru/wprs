@@ -648,6 +648,10 @@ fn test_request_and_event_priority_classification() {
         OutboundPriority::Normal
     );
     assert_eq!(
+        Event::SetAdaptiveHybrid(false).priority(),
+        OutboundPriority::Normal
+    );
+    assert_eq!(
         Event::SetTileCacheConfig(TileCacheConfig::DISABLED).priority(),
         OutboundPriority::Normal
     );

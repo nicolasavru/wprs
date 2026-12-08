@@ -846,6 +846,7 @@ pub enum ServerControlCommand {
     },
     SetCompressionMode {
         mode: CompressionMode,
+        adaptive_hybrid: Option<bool>,
         reply_tx: ControlReplySender<CompressionMode>,
     },
     SetLogLevel {
@@ -881,10 +882,17 @@ pub fn handle_wprsd_control_line(
             let info = reply_rx.recv_timeout(timeout)?;
             serde_json::to_string(&info).context(loc!(), "Failed to serialize wprsd info.")
         },
-        WprsdControlRequest::SetCompressionMode { mode } => {
+        WprsdControlRequest::SetCompressionMode {
+            mode,
+            adaptive_hybrid,
+        } => {
             let (reply_tx, reply_rx) = control_reply_channel();
             cmd_tx
-                .send(ServerControlCommand::SetCompressionMode { mode, reply_tx })
+                .send(ServerControlCommand::SetCompressionMode {
+                    mode,
+                    adaptive_hybrid,
+                    reply_tx,
+                })
                 .map_err(|_| anyhow!("wprsd is shutting down."))?;
             let active = reply_rx.recv_timeout(timeout)?;
             serde_json::to_string(&active).context(loc!(), "Failed to serialize compression mode.")
@@ -2289,6 +2297,31 @@ impl WprsServerState {
         self.idle_refresh_timer_deadline = None;
     }
 
+    /// Enables or disables adaptive hybrid quality step-down and idle lossless
+    /// refresh (from `Event::SetAdaptiveHybrid` or
+    /// `WprsdControlRequest::SetCompressionMode`) and updates any active
+    /// session immediately.
+    pub(crate) fn apply_adaptive_hybrid_enabled(&mut self, enabled: bool) {
+        if self.adaptive_hybrid.enabled == enabled {
+            return;
+        }
+        self.adaptive_hybrid.enabled = enabled;
+        if let Some(session) = self.session.as_mut() {
+            session
+                .link_estimator
+                .set_config(self.adaptive_hybrid.clone());
+            if !enabled {
+                session.clear_all_degraded_quads();
+            }
+        }
+        if !enabled {
+            if let Some(in_flight) = &mut self.encode_in_flight {
+                in_flight.clear_degraded_on_return = true;
+            }
+            self.idle_refresh_timer_deadline = None;
+        }
+    }
+
     /// Collects a read-only live telemetry snapshot of `wprsd`.
     pub fn collect_info(&self) -> WprsdInfo {
         let (dmabuf_backend, dmabuf_explicit_sync) = self.dmabuf_backend_summary();
@@ -2451,9 +2484,20 @@ impl WprsServerState {
             ServerControlCommand::Info { reply_tx } => {
                 reply_tx.send(Ok(self.collect_info()));
             },
-            ServerControlCommand::SetCompressionMode { mode, reply_tx } => {
-                info!("control socket set compression mode: {mode:?}");
+            ServerControlCommand::SetCompressionMode {
+                mode,
+                adaptive_hybrid,
+                reply_tx,
+            } => {
+                info!(
+                    ?mode,
+                    ?adaptive_hybrid,
+                    "control socket set compression mode"
+                );
                 self.apply_compression_mode(mode);
+                if let Some(enabled) = adaptive_hybrid {
+                    self.apply_adaptive_hybrid_enabled(enabled);
+                }
                 reply_tx.send(Ok(self.compression_mode));
             },
             ServerControlCommand::SetLogLevel {

@@ -1,0 +1,16 @@
+[Unit]
+Description=wprs desktop system tray status and control applet
+Documentation=https://github.com/wayland-transpositor/wprs
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/wprs-tray
+Environment="RUST_BACKTRACE=1"
+Restart=on-failure
+RestartSec=2
+Slice=app.slice
+
+[Install]
+WantedBy=graphical-session.target

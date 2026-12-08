@@ -360,6 +360,7 @@ fn test_set_compression_mode_and_connect_reset() {
 
     // Stale events from Client 1 are ignored.
     state.handle_event(conn1, RecvType::Object(Event::SetCompressionMode(hybrid)));
+    state.handle_event(conn1, RecvType::Object(Event::SetAdaptiveHybrid(false)));
     state.handle_event(
         conn1,
         RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DEFAULT)),
@@ -3942,10 +3943,34 @@ fn test_wprsd_collect_info_control_commands_and_wire_query() {
     let (mode_tx, mode_rx) = control_reply_channel();
     state.handle_control_command(ServerControlCommand::SetCompressionMode {
         mode: hybrid,
+        adaptive_hybrid: Some(false),
         reply_tx: mode_tx,
     });
     assert_eq!(mode_rx.try_recv().unwrap().unwrap(), hybrid);
     assert_eq!(state.compression_mode, hybrid);
+    assert!(!state.collect_info().adaptive_hybrid_enabled);
+
+    // Omitting `adaptive_hybrid` leaves `adaptive_hybrid_enabled` untouched.
+    let (keep_tx, keep_rx) = control_reply_channel();
+    state.handle_control_command(ServerControlCommand::SetCompressionMode {
+        mode: CompressionMode::Lossless,
+        adaptive_hybrid: None,
+        reply_tx: keep_tx,
+    });
+    assert_eq!(
+        keep_rx.try_recv().unwrap().unwrap(),
+        CompressionMode::Lossless
+    );
+    assert!(!state.collect_info().adaptive_hybrid_enabled);
+
+    let (re_enable_tx, re_enable_rx) = control_reply_channel();
+    state.handle_control_command(ServerControlCommand::SetCompressionMode {
+        mode: hybrid,
+        adaptive_hybrid: Some(true),
+        reply_tx: re_enable_tx,
+    });
+    assert_eq!(re_enable_rx.try_recv().unwrap().unwrap(), hybrid);
+    assert!(state.collect_info().adaptive_hybrid_enabled);
 
     // 2. Connect a client, configure tile cache + shadow buffers + link sample,
     //    and verify `Event::QueryServerInfo` emits a valid `Request::ServerInfo`.
@@ -3958,6 +3983,12 @@ fn test_wprsd_collect_info_control_commands_and_wire_query() {
         RecvType::Object(Event::SetTileCacheConfig(TileCacheConfig::DEFAULT)),
     );
     state.handle_event(conn1, RecvType::Object(Event::SetCompressionMode(hybrid)));
+    state.handle_event(conn1, RecvType::Object(Event::SetAdaptiveHybrid(false)));
+    assert!(!state.collect_info().adaptive_hybrid_enabled);
+    assert_eq!(state.collect_info().adaptive_tier, None);
+    state.handle_event(conn1, RecvType::Object(Event::SetAdaptiveHybrid(true)));
+    assert!(state.collect_info().adaptive_hybrid_enabled);
+    assert_eq!(state.collect_info().adaptive_tier, Some(0));
 
     // Insert one raw active shadow buffer and one dormant compressed shadow buffer.
     let raw_meta = BufferMetadata {
