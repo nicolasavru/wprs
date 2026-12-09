@@ -910,6 +910,10 @@ pub struct PendingVideoFrame {
     pub frame: Receiver<Option<VideoFrame>>,
 }
 
+#[cfg(kani)]
+#[path = "framing_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "framing_tests.rs"]
 mod tests;

@@ -1019,6 +1019,9 @@ impl TileRect {
     /// Returns `true` if `self` and `other` share at least one pixel.
     #[inline]
     pub fn overlaps(self, other: Self) -> bool {
+        if self.w == 0 || self.h == 0 || other.w == 0 || other.h == 0 {
+            return false;
+        }
         let ax0 = u64::from(self.x);
         let ax1 = ax0 + u64::from(self.w);
         let ay0 = u64::from(self.y);
@@ -3065,6 +3068,10 @@ pub(crate) fn tile_quadrants(rect: TileRect) -> ([TileRect; 4], usize) {
     }
     (out, n)
 }
+
+#[cfg(kani)]
+#[path = "format_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "format_tests.rs"]

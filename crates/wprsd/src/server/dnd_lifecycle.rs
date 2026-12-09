@@ -23,6 +23,10 @@
 //! Invariant maintained across every transition:
 //! `is_proxy_grab_active() == (has_undropped_source() || active_incoming_offer_id().is_some())`.
 
+#[cfg(kani)]
+#[path = "dnd_lifecycle_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "dnd_lifecycle_tests.rs"]
 mod tests;

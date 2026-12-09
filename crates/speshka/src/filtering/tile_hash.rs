@@ -252,7 +252,7 @@ impl TileHashKey {
         (self.round_key, self.iv[0])
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, kani))]
     pub(crate) fn from_seed(mut state: u64) -> Self {
         let mut next_u64 = || {
             state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);

@@ -771,6 +771,10 @@ pub fn lock_tracing_dispatch() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[cfg(kani)]
+#[path = "utils_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "utils_tests.rs"]
 pub(crate) mod tests;

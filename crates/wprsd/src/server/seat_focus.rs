@@ -19,12 +19,20 @@
 //! transition, surface destruction, DnD grab teardown, and session disconnect
 //! emits strictly balanced Wayland seat events with zero stuck keys or buttons.
 
+#[cfg(not(kani))]
 use std::collections::BTreeSet;
 use std::fmt;
 use std::mem;
 
 use wprs_proto::serialization::wayland::KeyState;
 use wprs_proto::serialization::wayland::WlSurfaceId;
+
+#[cfg(kani)]
+use crate::kani_collections::KaniBTreeSet as BTreeSet;
+
+#[cfg(kani)]
+#[path = "seat_focus_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "seat_focus_tests.rs"]

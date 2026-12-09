@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(not(kani))]
 use std::collections::BTreeMap;
+#[cfg(not(kani))]
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -137,6 +139,10 @@ use wprs_proto::time::BootTime;
 use wprs_proto::transport::QUIC_FEATURE_REQUIRED_MSG;
 use wprs_proto::url_open;
 use wprs_proto::utils::LogReloader;
+#[cfg(kani)]
+use crate::kani_collections::KaniBTreeMap as BTreeMap;
+#[cfg(kani)]
+use crate::kani_collections::KaniBTreeSet as BTreeSet;
 use crate::serial_map::SerialMap;
 #[cfg(feature = "av1")]
 use crate::video::pool::AcquireOutcome;
@@ -161,6 +167,9 @@ pub mod data_device;
 pub mod dmabuf;
 pub mod dnd_lifecycle;
 mod encode_worker;
+#[cfg(kani)]
+#[path = "frame_backpressure_kani.rs"]
+mod frame_backpressure_kani;
 pub mod link_estimator;
 pub mod presentation;
 pub mod seat_focus;

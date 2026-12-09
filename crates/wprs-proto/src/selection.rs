@@ -632,6 +632,10 @@ impl<L, P> SelectionCoordinator<L, P> {
     }
 }
 
+#[cfg(kani)]
+#[path = "selection_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "selection_tests.rs"]
 mod tests;

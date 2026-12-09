@@ -4071,6 +4071,10 @@ impl DmabufBackend {
     }
 }
 
+#[cfg(kani)]
+#[path = "dmabuf_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "dmabuf_tests.rs"]
 mod tests;

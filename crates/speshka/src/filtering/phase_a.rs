@@ -5018,3 +5018,7 @@ pub fn prepare_shadow_full_frame(
     prepared.incremental = false;
     (header, prepared)
 }
+
+#[cfg(kani)]
+#[path = "phase_a_kani.rs"]
+mod kani_proofs;

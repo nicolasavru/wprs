@@ -1428,6 +1428,10 @@ impl RemoteXdgPopup {
     }
 }
 
+#[cfg(kani)]
+#[path = "xdg_shell_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "xdg_shell_tests.rs"]
 mod tests;

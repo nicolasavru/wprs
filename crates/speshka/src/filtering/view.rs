@@ -640,6 +640,10 @@ impl<'a, T: 'a + Copy> ImagePointer<'a, T> {
     }
 }
 
+#[cfg(kani)]
+#[path = "view_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "view_tests.rs"]
 mod tests;

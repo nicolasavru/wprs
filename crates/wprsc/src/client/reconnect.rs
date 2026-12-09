@@ -1180,6 +1180,10 @@ impl WprsClientState {
     }
 }
 
+#[cfg(kani)]
+#[path = "reconnect_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "reconnect_tests.rs"]
 mod tests;

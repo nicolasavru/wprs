@@ -149,6 +149,10 @@ impl Sub<Duration> for BootTime {
     }
 }
 
+#[cfg(kani)]
+#[path = "time_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "time_tests.rs"]
 mod tests;

@@ -65,6 +65,10 @@ impl Default for SerialMap {
     }
 }
 
+#[cfg(kani)]
+#[path = "serial_map_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "serial_map_tests.rs"]
 mod tests;

@@ -268,6 +268,44 @@ jobs:
               ;;
           esac
 
+  kani:
+    name: Kani bounded model checking (wprs-proto, speshka, wprsd, wprsc)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          shared-key: kani-0.68.0
+      - name: Cache Kani verifier and bundled toolchain
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+            ~/.rustup/toolchains/nightly-2026-08-21-*
+          key: kani-verifier-0.68.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Install and set up Kani verifier
+        run: |
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier --version 0.68.0
+          fi
+          if [ ! -d "$(readlink -f ~/.kani/kani-0.68.0/toolchain 2>/dev/null || true)" ]; then
+            cargo kani setup
+          fi
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev cmake nasm
+      - name: Run Kani proofs (wprs-proto)
+        run: cargo kani -Z stubbing -p wprs-proto --no-default-features --lib -j --output-format terse
+      - name: Run Kani proofs (speshka)
+        run: cargo kani -Z stubbing -p speshka --no-default-features --lib -j --output-format terse
+      - name: Run Kani proofs (wprsd)
+        run: cargo kani -Z stubbing -p wprsd --no-default-features --lib -j --output-format terse
+      - name: Run Kani proofs (wprsc)
+        run: cargo kani -Z stubbing -p wprsc --no-default-features --lib -j --output-format terse
+
   rustfmt:
     name: cargo +nightly fmt --all -- --check
     runs-on: ubuntu-26.04

@@ -665,6 +665,10 @@ pub fn decide_tile_cache_resume(
         && resume.last_applied_seq == server_committed_seq
 }
 
+#[cfg(kani)]
+#[path = "handshake_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "handshake_tests.rs"]
 mod tests;
