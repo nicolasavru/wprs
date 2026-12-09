@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -157,15 +159,17 @@ use crate::video::tracker::VideoPolicy;
 pub mod client_handlers;
 pub mod data_device;
 pub mod dmabuf;
+pub mod dnd_lifecycle;
 mod encode_worker;
 pub mod link_estimator;
-pub(crate) mod presentation;
+pub mod presentation;
+pub mod seat_focus;
 pub mod session_management;
 pub mod smithay_handlers;
-mod sync_tree;
+pub mod sync_tree;
 #[cfg(test)]
 mod tests;
-mod touch;
+pub mod touch;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 
@@ -376,21 +380,21 @@ struct LockedSurfaceState(Mutex<TrackedSurfaceState>);
 /// `EncodeJobDone::wire_bytes` report on fast localhost links.
 const MAX_AWAITING_WIRE_BYTES: usize = 16;
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 enum InFlightWireState {
     PendingEncode,
     Encoded(u64, Instant),
     LocalShm,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 struct InFlightFrame {
     surface_id: WlSurfaceId,
     sent_at: Instant,
     wire: InFlightWireState,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 struct AwaitingWireBytes {
     sent_at: Instant,
     ack_at: Instant,
@@ -398,8 +402,8 @@ struct AwaitingWireBytes {
 }
 
 /// Outcome of acknowledging a `frame_seq` in [`FrameBackpressure`].
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum AckOutcome {
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub enum AckOutcome {
     /// Stale or duplicate `frame_seq` not currently in flight.
     Unknown,
     /// Valid `frame_seq` acknowledged; carries the acknowledged surface and a
@@ -418,16 +422,16 @@ pub(crate) enum AckOutcome {
 const MAX_DEFERRED_SKIPS: u32 = 4;
 
 /// Priority metadata used to choose the next deferred surface to encode.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct DeferredPriority {
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct DeferredPriority {
     /// Whether the surface belongs to the currently keyboard-focused
     /// window/subsurface tree.
-    pub(crate) is_focused_tree: bool,
+    pub is_focused_tree: bool,
     /// Estimated pending buffer-space damage pixel area.
-    pub(crate) damage_area_px: u64,
+    pub damage_area_px: u64,
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 struct DeferredEntry {
     surface_id: WlSurfaceId,
     skipped: u32,
@@ -437,25 +441,25 @@ struct DeferredEntry {
 /// wire-byte budget), per-frame RTT/wire-byte pairing, and priority-aware
 /// deferred surface queue with starvation prevention for the active `wprsc`
 /// connection.
-#[derive(Debug)]
-pub(crate) struct FrameBackpressure {
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+pub struct FrameBackpressure {
     next_frame_seq: u64,
     max_in_flight: usize,
-    in_flight: HashMap<u64, InFlightFrame>,
+    in_flight: BTreeMap<u64, InFlightFrame>,
     awaiting_wire_bytes: VecDeque<(u64, AwaitingWireBytes)>,
     deferred_queue: VecDeque<DeferredEntry>,
-    deferred_set: HashSet<WlSurfaceId>,
+    deferred_set: BTreeSet<WlSurfaceId>,
 }
 
 impl FrameBackpressure {
-    pub(crate) fn new(max_in_flight: usize) -> Self {
+    pub fn new(max_in_flight: usize) -> Self {
         Self {
             next_frame_seq: 0,
             max_in_flight,
-            in_flight: HashMap::with_capacity(max_in_flight),
+            in_flight: BTreeMap::new(),
             awaiting_wire_bytes: VecDeque::new(),
             deferred_queue: VecDeque::new(),
-            deferred_set: HashSet::new(),
+            deferred_set: BTreeSet::new(),
         }
     }
 
@@ -466,7 +470,7 @@ impl FrameBackpressure {
     /// Always grants credit when `in_flight` is empty (provided
     /// `max_in_flight > 0`) so a single large frame exceeding the wire-byte
     /// budget can never deadlock the connection.
-    pub(crate) fn has_credit(&self, max_in_flight_wire_bytes: Option<u64>) -> bool {
+    pub fn has_credit(&self, max_in_flight_wire_bytes: Option<u64>) -> bool {
         if self.in_flight.len() >= self.max_in_flight {
             return false;
         }
@@ -479,28 +483,28 @@ impl FrameBackpressure {
         }
     }
 
-    pub(crate) fn in_flight_count(&self) -> usize {
+    pub fn in_flight_count(&self) -> usize {
         self.in_flight.len()
     }
 
-    pub(crate) fn max_in_flight(&self) -> usize {
+    pub fn max_in_flight(&self) -> usize {
         self.max_in_flight
     }
 
-    pub(crate) fn deferred_surface_ids(&self) -> Vec<u64> {
+    pub fn deferred_surface_ids(&self) -> Vec<u64> {
         self.deferred_queue
             .iter()
             .map(|entry| entry.surface_id.0)
             .collect()
     }
 
-    pub(crate) fn has_in_flight_for_surface(&self, surface_id: WlSurfaceId) -> bool {
+    pub fn has_in_flight_for_surface(&self, surface_id: WlSurfaceId) -> bool {
         self.in_flight
             .values()
             .any(|frame| frame.surface_id == surface_id)
     }
 
-    pub(crate) fn in_flight_wire_bytes(&self) -> u64 {
+    pub fn in_flight_wire_bytes(&self) -> u64 {
         self.in_flight
             .values()
             .filter_map(|frame| match frame.wire {
@@ -510,14 +514,14 @@ impl FrameBackpressure {
             .fold(0u64, u64::saturating_add)
     }
 
-    pub(crate) fn oldest_in_flight_age(&self, now: Instant) -> Option<Duration> {
+    pub fn oldest_in_flight_age(&self, now: Instant) -> Option<Duration> {
         self.in_flight
             .values()
             .map(|frame| now.saturating_duration_since(frame.sent_at))
             .max()
     }
 
-    pub(crate) fn allocate_seq(&mut self, surface_id: WlSurfaceId, sent_at: Instant) -> u64 {
+    pub fn allocate_seq(&mut self, surface_id: WlSurfaceId, sent_at: Instant) -> u64 {
         self.next_frame_seq += 1;
         let seq = self.next_frame_seq;
         self.in_flight.insert(
@@ -531,11 +535,7 @@ impl FrameBackpressure {
         seq
     }
 
-    pub(crate) fn allocate_local_shm_seq(
-        &mut self,
-        surface_id: WlSurfaceId,
-        sent_at: Instant,
-    ) -> u64 {
+    pub fn allocate_local_shm_seq(&mut self, surface_id: WlSurfaceId, sent_at: Instant) -> u64 {
         self.next_frame_seq += 1;
         let seq = self.next_frame_seq;
         self.in_flight.insert(
@@ -551,7 +551,7 @@ impl FrameBackpressure {
 
     /// Releases an unacknowledged `frame_seq` whose off-thread encode failed
     /// before anything was written to the socket so frame credits never leak.
-    pub(crate) fn cancel_seq(&mut self, seq: u64) {
+    pub fn cancel_seq(&mut self, seq: u64) {
         self.in_flight.remove(&seq);
         if let Some(pos) = self.awaiting_wire_bytes.iter().position(|(s, _)| *s == seq) {
             self.awaiting_wire_bytes.remove(pos);
@@ -562,7 +562,7 @@ impl FrameBackpressure {
     /// produced by `"wprsd-encode"` for `seq`, returning a completed
     /// [`FrameDeliverySample`] immediately if `FrameAck(seq)` already arrived
     /// ahead of `EncodeJobDone`.
-    pub(crate) fn record_wire_bytes(
+    pub fn record_wire_bytes(
         &mut self,
         seq: u64,
         wire_bytes: u64,
@@ -584,7 +584,7 @@ impl FrameBackpressure {
         None
     }
 
-    pub(crate) fn ack(&mut self, seq: u64, ack_at: Instant) -> AckOutcome {
+    pub fn ack(&mut self, seq: u64, ack_at: Instant) -> AckOutcome {
         let in_flight_before_ack = self.in_flight.len();
         let Some(frame) = self.in_flight.remove(&seq) else {
             return AckOutcome::Unknown;
@@ -618,7 +618,7 @@ impl FrameBackpressure {
         }
     }
 
-    pub(crate) fn defer(&mut self, surface_id: WlSurfaceId) {
+    pub fn defer(&mut self, surface_id: WlSurfaceId) {
         if self.deferred_set.insert(surface_id) {
             self.deferred_queue.push_back(DeferredEntry {
                 surface_id,
@@ -627,11 +627,11 @@ impl FrameBackpressure {
         }
     }
 
-    pub(crate) fn is_deferred(&self, surface_id: WlSurfaceId) -> bool {
+    pub fn is_deferred(&self, surface_id: WlSurfaceId) -> bool {
         self.deferred_set.contains(&surface_id)
     }
 
-    pub(crate) fn remove_deferred(&mut self, surface_id: WlSurfaceId) -> bool {
+    pub fn remove_deferred(&mut self, surface_id: WlSurfaceId) -> bool {
         if self.deferred_set.remove(&surface_id) {
             self.deferred_queue
                 .retain(|entry| entry.surface_id != surface_id);
@@ -644,13 +644,13 @@ impl FrameBackpressure {
     /// Returns whether selecting the next deferred surface needs priority
     /// inspection (more than one queued entry and the oldest entry has not
     /// reached the starvation-prevention skip cap).
-    pub(crate) fn needs_priority_pop(&self) -> bool {
+    pub fn needs_priority_pop(&self) -> bool {
         self.deferred_queue.len() > 1 && self.deferred_queue[0].skipped < MAX_DEFERRED_SKIPS
     }
 
     /// Pops the next deferred surface using focused-first, smallest-damage,
     /// FIFO arrival ordering with bounded-skip starvation prevention.
-    pub(crate) fn pop_deferred_prioritized(
+    pub fn pop_deferred_prioritized(
         &mut self,
         mut priority: impl FnMut(WlSurfaceId) -> DeferredPriority,
     ) -> Option<WlSurfaceId> {
@@ -684,7 +684,7 @@ impl FrameBackpressure {
         Some(entry.surface_id)
     }
 
-    pub(crate) fn deferred_len(&self) -> usize {
+    pub fn deferred_len(&self) -> usize {
         self.deferred_set.len()
     }
 
@@ -1000,8 +1000,7 @@ pub(crate) struct ClientSession {
     pub(crate) active_pointer_gesture: Option<ActivePointerGesture>,
     pub(crate) touch: ServerTouchState,
     pub(crate) serial_map: SerialMap,
-    pub(crate) pressed_keys: HashSet<u32>,
-    pub(crate) pressed_buttons: HashSet<u32>,
+    pub(crate) seat_focus: seat_focus::SeatFocusState,
     /// Whether the active `wprsc` host session is currently locked
     /// (`Event::SessionLocked(true)`), pausing all surfaces and blocking
     /// clipboard/input exposure until unlocked.
@@ -1063,8 +1062,7 @@ impl ClientSession {
             active_pointer_gesture: None,
             touch: ServerTouchState::default(),
             serial_map: SerialMap::new(),
-            pressed_keys: HashSet::new(),
-            pressed_buttons: HashSet::new(),
+            seat_focus: seat_focus::SeatFocusState::new(),
             session_locked: false,
             file_dnd_enabled: false,
             negotiated_video_codecs,
@@ -1728,9 +1726,10 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
     }
     state.maybe_emit_initial_sync_complete();
     state.cancel_active_pointer_gesture_for_surface(surface_id);
+    state.on_seat_surface_destroyed(surface, surface_id);
     state.on_touch_surface_destroyed(surface_id);
     state.on_tablet_surface_destroyed(surface, surface_id);
-    state.on_dnd_surface_destroyed(surface);
+    state.on_dnd_surface_destroyed(surface, surface_id);
     state.on_xdg_toplevel_drag_surface_destroyed(surface_id);
     state.on_session_surface_destroyed(surface_id);
     if state.seat.get_keyboard().is_some_and(|kbd| {

@@ -1153,7 +1153,8 @@ fn test_remote_to_remote_dnd_full_lifecycle_and_concurrent_transfer() {
         h.state
             .active_session()
             .unwrap()
-            .pressed_buttons
+            .seat_focus
+            .pressed_buttons()
             .contains(&0x110)
     );
 

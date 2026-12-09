@@ -19,6 +19,11 @@ tracy-allocator = [
     "wprsc/tracy-allocator",
 ]
 
+[dependencies]
+wayland-client.workspace = true
+wayland-protocols = { workspace = true, features = ["client", "staging", "unstable"] }
+wprsc = { path = "../wprsc", default-features = false }
+
 [dev-dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
@@ -34,17 +39,16 @@ serde_json.workspace = true
 smithay = { workspace = true, features = ["xwayland"] }
 smithay-client-toolkit.workspace = true
 speshka = { path = "../speshka", default-features = false, features = ["encode", "decode", "jpeg"] }
+stateright.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
-wayland-client.workspace = true
 wayland-protocols = { workspace = true, features = ["client", "server", "staging", "unstable"] }
 wayland-protocols-experimental = { workspace = true, features = ["client", "server"] }
 wayland-protocols-wlr = { workspace = true, features = ["client", "server"] }
 wayland-server.workspace = true
 wprs-proto = { path = "../wprs-proto", features = ["test-support"] }
 wprs-replay = { path = "../wprs-replay", default-features = false }
-wprsc = { path = "../wprsc", default-features = false }
 wprsd = { path = "../wprsd", default-features = false }
 x11rb.workspace = true
 xkbcommon.workspace = true

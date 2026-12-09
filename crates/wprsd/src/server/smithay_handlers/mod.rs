@@ -18,10 +18,10 @@
 mod fixes_tests;
 pub(crate) mod idle_inhibit;
 pub(crate) mod idle_notify;
-pub(crate) mod keyboard_shortcuts_inhibit;
+pub mod keyboard_shortcuts_inhibit;
 #[cfg(test)]
 mod output_hotplug_tests;
-pub(crate) mod pointer_constraints;
+pub mod pointer_constraints;
 mod pointer_warp;
 #[cfg(test)]
 mod presentation_tests;
@@ -32,7 +32,7 @@ mod system_bell;
 pub(crate) mod tablet;
 #[cfg(test)]
 mod tests;
-pub(crate) mod text_input;
+pub mod text_input;
 pub(crate) mod toplevel_icon;
 mod toplevel_tag;
 pub(crate) mod xdg_activation;

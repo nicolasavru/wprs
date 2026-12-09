@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::mem;
 use std::time::Duration;
 use std::time::Instant;
@@ -81,7 +83,7 @@ use wprs_proto::serialization::xdg_shell::normalize_toplevel_tag_string;
 /// Maximum duration a drag-resize configure remains in flight before a newer
 /// resizing configure is dispatched anyway (safeguards against clamped or
 /// fixed-size apps whose identical-pixel commit is elided by `wprsd`).
-pub(crate) const RESIZE_IN_FLIGHT_TIMEOUT: Duration = Duration::from_millis(250);
+pub const RESIZE_IN_FLIGHT_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Paces host drag-resize `xdg_toplevel.configure` events to at most one
 /// resize round-trip in flight per toplevel.
@@ -92,14 +94,40 @@ pub(crate) const RESIZE_IN_FLIGHT_TIMEOUT: Duration = Duration::from_millis(250)
 /// [`RESIZE_IN_FLIGHT_TIMEOUT`] elapses). Initial configures and non-resizing
 /// configures (e.g., drag release, activation, maximize/fullscreen, decoration
 /// change) bypass pacing and drop any queued resize immediately.
-#[derive(Debug, Default)]
-pub(crate) struct DragResizePacer {
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+pub struct DragResizePacer {
     in_flight_since: Option<Instant>,
     pending: Option<ToplevelConfigure>,
 }
 
+impl Hash for DragResizePacer {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.in_flight_since.hash(state);
+        self.pending.is_some().hash(state);
+        if let Some(cfg) = self.pending {
+            cfg.surface_id.hash(state);
+            cfg.new_size.w.hash(state);
+            cfg.new_size.h.hash(state);
+            cfg.suggested_bounds.map(|s| (s.w, s.h)).hash(state);
+            mem::discriminant(&cfg.decoration_mode).hash(state);
+            cfg.state.bits().hash(state);
+            cfg.session_restored.hash(state);
+        }
+    }
+}
+
 impl DragResizePacer {
-    pub(crate) fn on_configure(
+    #[inline]
+    pub fn has_in_flight(&self) -> bool {
+        self.in_flight_since.is_some()
+    }
+
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn on_configure(
         &mut self,
         configure: ToplevelConfigure,
         is_resizing: bool,
@@ -121,7 +149,7 @@ impl DragResizePacer {
         }
     }
 
-    pub(crate) fn on_commit(
+    pub fn on_commit(
         &mut self,
         buffer: Option<&BufferAssignment>,
         now: Instant,
@@ -202,13 +230,24 @@ pub fn select_client_fullscreen_output_id(
 /// reconnect sync and unmap/remap) while skipping unchanged steady-state
 /// commits.
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
-struct WindowGeometryTracker {
+pub struct WindowGeometryTracker {
     applied: Option<Rectangle<i32>>,
     pending: Option<Rectangle<i32>>,
 }
 
+impl Hash for WindowGeometryTracker {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.applied
+            .map(|r| (r.loc.x, r.loc.y, r.size.w, r.size.h))
+            .hash(state);
+        self.pending
+            .map(|r| (r.loc.x, r.loc.y, r.size.w, r.size.h))
+            .hash(state);
+    }
+}
+
 impl WindowGeometryTracker {
-    fn stage(&mut self, geometry: Rectangle<i32>) {
+    pub fn stage(&mut self, geometry: Rectangle<i32>) {
         if self.applied == Some(geometry) {
             self.pending = None;
         } else {
@@ -216,8 +255,16 @@ impl WindowGeometryTracker {
         }
     }
 
+    /// Consumes and records any staged window geometry as applied, returning
+    /// the geometry to emit via `xdg_surface.set_window_geometry`.
+    pub fn take_pending(&mut self) -> Option<Rectangle<i32>> {
+        let geometry = self.pending.take()?;
+        self.applied = Some(geometry);
+        Some(geometry)
+    }
+
     fn flush(&mut self, xdg_surface: &xdg_surface::XdgSurface) {
-        let Some(geometry) = self.pending.take() else {
+        let Some(geometry) = self.take_pending() else {
             return;
         };
         xdg_surface.set_window_geometry(
@@ -226,16 +273,29 @@ impl WindowGeometryTracker {
             geometry.size.w,
             geometry.size.h,
         );
-        self.applied = Some(geometry);
     }
 
-    fn reset(&mut self) {
+    pub fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn reset(&mut self) {
         self.applied = None;
         self.pending = None;
     }
 
-    fn current(&self) -> Option<Rectangle<i32>> {
+    pub fn current(&self) -> Option<Rectangle<i32>> {
         self.pending.or(self.applied)
+    }
+
+    #[inline]
+    pub fn applied(&self) -> Option<Rectangle<i32>> {
+        self.applied
+    }
+
+    #[inline]
+    pub fn pending(&self) -> Option<Rectangle<i32>> {
+        self.pending
     }
 }
 
@@ -389,7 +449,7 @@ pub(crate) fn format_toplevel_title(
 /// delivered an initial configure without `Fullscreen` state (for example, on
 /// compositors whose session restore overrides pre-commit fullscreen state).
 #[inline]
-pub(crate) fn should_retry_post_restore_fullscreen(
+pub fn should_retry_post_restore_fullscreen(
     client_fullscreen: bool,
     pending_session_restored: bool,
     was_configured: bool,

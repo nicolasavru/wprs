@@ -40,7 +40,7 @@ use wprs_proto::serialization::wayland::SubsurfacePosition;
 use wprs_proto::serialization::wayland::SurfaceState;
 use wprs_proto::serialization::wayland::WlSurfaceId;
 
-trait SubSurfaceNode {
+pub trait SubSurfaceNode {
     fn subsurface_parent(&self) -> Option<WlSurfaceId>;
     fn subsurface_sync(&self) -> Option<bool>;
     fn has_non_subsurface_role(&self) -> bool;
@@ -118,7 +118,7 @@ fn is_subsurface_ancestor<S: SubSurfaceNode>(
     false
 }
 
-fn detach_subsurface_in<S: SubSurfaceNode>(
+pub fn detach_subsurface_in<S: SubSurfaceNode>(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, S>,
 ) {
@@ -148,7 +148,7 @@ fn detach_children_of_in<S: SubSurfaceNode>(
     }
 }
 
-fn detach_all_subsurfaces_in<S: SubSurfaceNode>(surfaces: &mut HashMap<WlSurfaceId, S>) {
+pub fn detach_all_subsurfaces_in<S: SubSurfaceNode>(surfaces: &mut HashMap<WlSurfaceId, S>) {
     let subsurface_ids: Vec<WlSurfaceId> = surfaces
         .iter()
         .filter_map(|(&id, surface)| surface.subsurface_parent().map(|_| id))
@@ -158,7 +158,7 @@ fn detach_all_subsurfaces_in<S: SubSurfaceNode>(surfaces: &mut HashMap<WlSurface
     }
 }
 
-fn destroy_surface_in<S: SubSurfaceNode>(
+pub fn destroy_surface_in<S: SubSurfaceNode>(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, S>,
 ) {
@@ -179,7 +179,7 @@ fn destroy_surface_in<S: SubSurfaceNode>(
     drop(surface);
 }
 
-fn set_subsurface_role_in<S: SubSurfaceNode>(
+pub fn set_subsurface_role_in<S: SubSurfaceNode>(
     parent_id: WlSurfaceId,
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, S>,
@@ -248,7 +248,7 @@ fn set_subsurface_role_in<S: SubSurfaceNode>(
     attach_subsurface(surfaces, parent_id, surface_id).location(loc!())
 }
 
-fn populate_subsurfaces_in<S: SubSurfaceNode>(
+pub fn populate_subsurfaces_in<S: SubSurfaceNode>(
     parent_id: WlSurfaceId,
     new_children: &[SubsurfacePosition],
     surfaces: &mut HashMap<WlSurfaceId, S>,
@@ -313,10 +313,6 @@ pub(crate) fn detach_subsurface(
     detach_subsurface_in(surface_id, surfaces);
 }
 
-pub(crate) fn detach_all_subsurfaces(surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>) {
-    detach_all_subsurfaces_in(surfaces);
-}
-
 pub(crate) fn destroy_surface(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, RemoteSurface>,
@@ -378,7 +374,7 @@ fn commit_sync_children_impl<S: SubSurfaceNode>(
     Ok(())
 }
 
-fn commit_sync_children_in<S: SubSurfaceNode>(
+pub fn commit_sync_children_in<S: SubSurfaceNode>(
     surface_id: WlSurfaceId,
     surfaces: &mut HashMap<WlSurfaceId, S>,
 ) -> Result<()> {
@@ -409,7 +405,7 @@ fn commit_sync_children_in<S: SubSurfaceNode>(
 /// subsurface whose pending state requires `parent` to commit before taking
 /// effect. Every synchronized child precedes its ancestors so one pass flushes
 /// arbitrary synchronized subsurface chains without duplicate commits.
-pub(crate) fn collect_sync_subsurface_commit_order<F>(
+pub fn collect_sync_subsurface_commit_order<F>(
     updated: &[WlSurfaceId],
     max_depth: usize,
     sync_parent_of: F,

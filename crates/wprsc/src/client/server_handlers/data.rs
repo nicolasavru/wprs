@@ -112,6 +112,20 @@ impl WprsClientState {
                     },
                 );
                 match outcome {
+                    ApplyPeerOutcome::IgnoredLocked => {
+                        debug!(
+                            ?kind,
+                            selection_id = selection_id.0,
+                            "Ignoring peer selection offer while session is locked."
+                        );
+                    },
+                    ApplyPeerOutcome::IgnoredStale => {
+                        debug!(
+                            ?kind,
+                            selection_id = selection_id.0,
+                            "Ignoring stale peer selection offer."
+                        );
+                    },
                     ApplyPeerOutcome::BackendUnavailable => {
                         debug!(
                             ?kind,
@@ -146,9 +160,12 @@ impl WprsClientState {
                         }
                         drop(previous);
                     },
-                    ApplyPeerOutcome::IgnoredLocked
-                    | ApplyPeerOutcome::NoChange
-                    | ApplyPeerOutcome::Applied { .. } => {},
+                    ApplyPeerOutcome::Applied { outbound_clear, .. } => {
+                        if let Some(clear_msg) = outbound_clear {
+                            self.send_selection_message(clear_msg);
+                        }
+                    },
+                    ApplyPeerOutcome::NoChange => {},
                 }
             },
             SelectionMessage::Read {

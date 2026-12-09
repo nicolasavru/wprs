@@ -237,8 +237,8 @@ pub mod hw_video;
 mod icon_badge;
 mod idle_inhibit;
 mod idle_notify;
-mod keyboard_shortcuts_inhibit;
-mod pointer_constraints;
+pub mod keyboard_shortcuts_inhibit;
+pub mod pointer_constraints;
 mod pointer_gestures;
 mod pointer_warp;
 pub mod reconnect;
@@ -247,21 +247,22 @@ pub mod server_handlers;
 pub mod session_lock;
 pub mod shm_pool;
 pub mod smithay_handlers;
-mod subsurface;
+pub mod subsurface;
+pub mod surface_lifecycle;
 mod system_bell;
 mod tablet;
 #[cfg(test)]
 mod tests;
-mod text_input;
+pub mod text_input;
 mod toplevel_tag;
-mod touch;
-mod ungrab_chord;
+pub mod touch;
+pub mod ungrab_chord;
 pub mod url_opener;
 mod window_border;
 pub(crate) mod xdg_dialog;
 mod xdg_session;
-mod xdg_shell;
-mod xdg_toplevel_drag;
+pub mod xdg_shell;
+pub mod xdg_toplevel_drag;
 
 use alpha_modifier::AlphaModifierAction;
 use alpha_modifier::HostAlphaModifierManager;
@@ -1572,6 +1573,14 @@ impl SelectionState {
         self.dnd_source.clear();
     }
 
+    pub(crate) fn destroy_dropped_dnd_offers(&mut self) {
+        for (_, tracked) in self.dropped_dnd_offers.drain() {
+            if tracked.offer.inner().is_alive() {
+                tracked.offer.destroy();
+            }
+        }
+    }
+
     pub(crate) fn attach_or_defer_toplevel_drag(
         &mut self,
         source_id: u64,
@@ -1777,60 +1786,14 @@ impl ClientHeartbeatState {
     }
 }
 
-fn popup_depth(surfaces: &HashMap<WlSurfaceId, RemoteSurface>, id: WlSurfaceId) -> usize {
-    let max_depth = surfaces.len();
-    let mut depth = 0usize;
-    let mut cur = id;
-    while depth < max_depth {
-        let Some(Role::XdgPopup(popup)) = surfaces.get(&cur).and_then(|s| s.role.as_ref()) else {
-            break;
-        };
-        depth += 1;
-        cur = popup.parent;
-    }
-    depth
-}
-
 fn collect_preserved_surfaces(clients: &HashMap<ClientId, RemoteClient>) -> HashSet<ClientSurface> {
     let mut preserved = HashSet::new();
     for (&client_id, client) in clients {
-        let preserved_roots: HashSet<WlSurfaceId> = client
-            .surfaces
-            .iter()
-            .filter_map(|(&surface_id, surface)| match &surface.role {
-                Some(Role::XdgToplevel(toplevel)) if toplevel.configured => Some(surface_id),
-                _ => None,
-            })
-            .collect();
-        if preserved_roots.is_empty() {
-            continue;
-        }
-        for &root_id in &preserved_roots {
+        for surface_id in surface_lifecycle::plan_preserved_surfaces(&client.surfaces) {
             preserved.insert(ClientSurface {
                 client: client_id,
-                surface: root_id,
+                surface: surface_id,
             });
-        }
-
-        let max_depth = client.surfaces.len();
-        for (&surface_id, surface) in &client.surfaces {
-            let Some(Role::SubSurface(sub)) = &surface.role else {
-                continue;
-            };
-            let mut cur = sub.parent;
-            for _ in 0..max_depth {
-                if preserved_roots.contains(&cur) {
-                    preserved.insert(ClientSurface {
-                        client: client_id,
-                        surface: surface_id,
-                    });
-                    break;
-                }
-                match client.surfaces.get(&cur).and_then(|s| s.role.as_ref()) {
-                    Some(Role::SubSurface(next)) => cur = next.parent,
-                    _ => break,
-                }
-            }
         }
     }
     preserved
@@ -1896,60 +1859,23 @@ fn teardown_non_preserved_surfaces_ordered(
             }
         }
 
-        // Detach non-preserved subsurfaces first so `wl_subsurface.destroy()`
-        // always precedes parent destruction.
-        let mut non_preserved_subs: Vec<WlSurfaceId> = client
-            .surfaces
-            .iter()
-            .filter(|&(&surface_id, surface)| {
-                !preserved.contains(&ClientSurface {
-                    client: client_id,
-                    surface: surface_id,
-                }) && matches!(surface.role, Some(Role::SubSurface(_)))
+        let plan = surface_lifecycle::plan_client_teardown(&client.surfaces, |surface_id| {
+            preserved.contains(&ClientSurface {
+                client: client_id,
+                surface: surface_id,
             })
-            .map(|(&id, _)| id)
-            .collect();
-        non_preserved_subs.sort_unstable_by_key(|id| id.0);
-        for sub_id in non_preserved_subs {
+        });
+        for sub_id in plan.subsurfaces_to_detach {
             subsurface::detach_subsurface(sub_id, &mut client.surfaces);
         }
-
-        // Destroy popups deepest-child-first.
-        let mut popups: Vec<(usize, WlSurfaceId)> = client
-            .surfaces
-            .iter()
-            .filter(|&(&surface_id, surface)| {
-                !preserved.contains(&ClientSurface {
-                    client: client_id,
-                    surface: surface_id,
-                }) && matches!(surface.role, Some(Role::XdgPopup(_)))
-            })
-            .map(|(&id, _)| (popup_depth(&client.surfaces, id), id))
-            .collect();
-        popups.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
-        for (_, popup_id) in popups {
+        for popup_id in plan.popups_lifo {
             subsurface::destroy_surface(popup_id, &mut client.surfaces);
             object_bimap.remove_by_left(&ClientSurface {
                 client: client_id,
                 surface: popup_id,
             });
         }
-
-        // Destroy remaining non-preserved surfaces (cursors, unconfigured
-        // toplevels, detached subsurfaces, role-less surfaces).
-        let mut remaining: Vec<WlSurfaceId> = client
-            .surfaces
-            .keys()
-            .copied()
-            .filter(|&surface_id| {
-                !preserved.contains(&ClientSurface {
-                    client: client_id,
-                    surface: surface_id,
-                })
-            })
-            .collect();
-        remaining.sort_unstable_by_key(|id| id.0);
-        for surface_id in remaining {
+        for surface_id in plan.remaining_surfaces {
             subsurface::destroy_surface(surface_id, &mut client.surfaces);
             object_bimap.remove_by_left(&ClientSurface {
                 client: client_id,
@@ -1978,22 +1904,14 @@ fn clear_remote_display_clients_ordered(clients: &mut HashMap<ClientId, RemoteCl
         let Some(mut client) = clients.remove(&client_id) else {
             continue;
         };
-        subsurface::detach_all_subsurfaces(&mut client.surfaces);
-
-        let mut popups: Vec<(usize, WlSurfaceId)> = client
-            .surfaces
-            .iter()
-            .filter(|(_, surface)| matches!(surface.role, Some(Role::XdgPopup(_))))
-            .map(|(&id, _)| (popup_depth(&client.surfaces, id), id))
-            .collect();
-        popups.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
-        for (_, popup_id) in popups {
+        let plan = surface_lifecycle::plan_client_teardown(&client.surfaces, |_| false);
+        for sub_id in plan.subsurfaces_to_detach {
+            subsurface::detach_subsurface(sub_id, &mut client.surfaces);
+        }
+        for popup_id in plan.popups_lifo {
             let _ = client.surfaces.remove(&popup_id);
         }
-
-        let mut remaining: Vec<WlSurfaceId> = client.surfaces.keys().copied().collect();
-        remaining.sort_unstable_by_key(|id| id.0);
-        for surface_id in remaining {
+        for surface_id in plan.remaining_surfaces {
             let _ = client.surfaces.remove(&surface_id);
         }
     }
@@ -3665,7 +3583,7 @@ impl WprsClientState {
                     DataEvent::DestinationEvent(DataDestinationEvent::DnDLeave { offer_id }),
                 )));
             }
-            self.selection.dropped_dnd_offers.clear();
+            self.selection.destroy_dropped_dnd_offers();
             if let Some(activation) = self.globals.xdg_activation.as_mut() {
                 for request_id in activation.cancel_all_pending() {
                     self.serializer
@@ -6246,6 +6164,7 @@ impl WprsClientState {
     }
 
     fn clear_host_selection_peer_sources_for_disconnect(&mut self) {
+        self.selection.coordinator.reset_peer_generations();
         for (kind, previous) in self.selection.coordinator.clear_all_peer() {
             if let Some(seat_obj) = self.input.seat_objects.last() {
                 match &previous {
@@ -6455,11 +6374,7 @@ impl WprsClientState {
         // `active_dnd_offer` is owned by SCTK until `wl_data_device.leave`;
         // `dropped_dnd_offers` are owned by `wprsc` and destroyed explicitly.
         self.selection.active_dnd_offer = None;
-        for (_, tracked) in self.selection.dropped_dnd_offers.drain() {
-            if tracked.offer.inner().is_alive() {
-                tracked.offer.destroy();
-            }
-        }
+        self.selection.destroy_dropped_dnd_offers();
         self.clear_host_selection_peer_sources_for_disconnect();
 
         for seat_obj in &mut self.input.seat_objects {
@@ -7118,6 +7033,31 @@ pub enum Role {
     SubSurface(RemoteSubSurface),
     XdgToplevel(RemoteXdgToplevel),
     XdgPopup(RemoteXdgPopup),
+}
+
+impl Role {
+    pub(crate) fn kind(&self) -> surface_lifecycle::SurfaceRoleKind {
+        match self {
+            Self::Cursor => surface_lifecycle::SurfaceRoleKind::Cursor,
+            Self::SubSurface(sub) => surface_lifecycle::SurfaceRoleKind::SubSurface {
+                parent: sub.parent,
+                sync: sub.sync,
+            },
+            Self::XdgToplevel(toplevel) => surface_lifecycle::SurfaceRoleKind::XdgToplevel {
+                configured: toplevel.configured,
+            },
+            Self::XdgPopup(popup) => surface_lifecycle::SurfaceRoleKind::XdgPopup {
+                parent: popup.parent,
+                configured: popup.configured,
+            },
+        }
+    }
+}
+
+impl surface_lifecycle::SurfaceLifecycleNode for RemoteSurface {
+    fn role_kind(&self) -> Option<surface_lifecycle::SurfaceRoleKind> {
+        self.role.as_ref().map(Role::kind)
+    }
 }
 
 impl WaylandSurface for RemoteSurface {

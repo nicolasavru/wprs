@@ -103,8 +103,10 @@ fn test_client_session_remove_surface_and_state_isolation() {
     assert!(!session.set_surface_paused(s2, true));
     assert!(session.set_surface_paused(s2, true));
     let serial = session.serial_map.insert(42);
-    session.pressed_keys.insert(30);
-    session.pressed_buttons.insert(272);
+    let _ = session
+        .seat_focus
+        .on_key(30, wprs_proto::serialization::wayland::KeyState::Pressed);
+    session.seat_focus.on_pointer_button(272, true);
 
     let removed = session.remove_surface(s1);
     assert!(removed.was_committed);
@@ -118,8 +120,8 @@ fn test_client_session_remove_surface_and_state_isolation() {
     assert!(session.surfaces.contains_key(&s2));
     assert!(session.is_surface_paused(s2));
     assert_eq!(session.serial_map.get(serial), Some(42));
-    assert!(session.pressed_keys.contains(&30));
-    assert!(session.pressed_buttons.contains(&272));
+    assert!(session.seat_focus.pressed_keys().contains(&30));
+    assert!(session.seat_focus.pressed_buttons().contains(&272));
 
     // Clearing committed while `paused = true` keeps the entry alive; clearing
     // `paused` prunes the empty `SessionSurfaceState` entry.
@@ -150,8 +152,8 @@ fn test_client_session_remove_surface_and_state_isolation() {
         &wprs_proto::args::VideoModeConfig::default(),
     );
     assert!(fresh.surfaces.is_empty());
-    assert!(fresh.pressed_keys.is_empty());
-    assert!(fresh.pressed_buttons.is_empty());
+    assert!(fresh.seat_focus.pressed_keys().is_empty());
+    assert!(fresh.seat_focus.pressed_buttons().is_empty());
 }
 
 #[test]
@@ -245,8 +247,10 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
         session
             .surfaces
             .insert(WlSurfaceId(7), SessionSurfaceState::default());
-        session.pressed_keys.insert(30);
-        session.pressed_buttons.insert(272);
+        let _ = session
+            .seat_focus
+            .on_key(30, wprs_proto::serialization::wayland::KeyState::Pressed);
+        session.seat_focus.on_pointer_button(272, true);
         session.serial_map.insert(99)
     };
 
@@ -269,8 +273,8 @@ fn test_session_lifecycle_connect_disconnect_and_reconnect_resets_state() {
     let session = state.session_mut();
     assert_eq!(session.conn_id, c2);
     assert!(session.surfaces.is_empty());
-    assert!(session.pressed_keys.is_empty());
-    assert!(session.pressed_buttons.is_empty());
+    assert!(session.seat_focus.pressed_keys().is_empty());
+    assert!(session.seat_focus.pressed_buttons().is_empty());
     assert_eq!(session.serial_map.get(serial), None);
 
     // Stale events and stale `Disconnected` from `c1` do not affect `c2`.
@@ -1161,7 +1165,14 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
             keysyms: Vec::new(),
         })),
     );
-    assert!(state.active_session().unwrap().pressed_keys.is_empty());
+    assert!(
+        state
+            .active_session()
+            .unwrap()
+            .seat_focus
+            .pressed_keys()
+            .is_empty()
+    );
     assert!(state.seat.get_keyboard().unwrap().pressed_keys().is_empty());
 
     // 2. Enter surf_a, verify RepeatInfo::Repeat and RepeatInfo::Disable.
@@ -1304,7 +1315,14 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
             },
         ]
     );
-    assert!(state.active_session().unwrap().pressed_keys.is_empty());
+    assert!(
+        state
+            .active_session()
+            .unwrap()
+            .seat_focus
+            .pressed_keys()
+            .is_empty()
+    );
     app.kbd_events.clear();
 
     // 5. Enter surf_b while surf_a is still focused (missed Leave) with key 59 held:
@@ -1424,8 +1442,22 @@ fn test_keyboard_reconnect_enter_modifiers_repeat_and_dedup_wire() {
     );
     assert_eq!(app.pointer_button_releases, vec![0x110]);
     assert_eq!(app.pointer_leaves, vec![pid_b]);
-    assert!(state.active_session().unwrap().pressed_keys.is_empty());
-    assert!(state.active_session().unwrap().pressed_buttons.is_empty());
+    assert!(
+        state
+            .active_session()
+            .unwrap()
+            .seat_focus
+            .pressed_keys()
+            .is_empty()
+    );
+    assert!(
+        state
+            .active_session()
+            .unwrap()
+            .seat_focus
+            .pressed_buttons()
+            .is_empty()
+    );
     let kbd = state.seat.get_keyboard().unwrap();
     assert!(kbd.pressed_keys().is_empty());
     assert!(kbd.current_focus().is_none());

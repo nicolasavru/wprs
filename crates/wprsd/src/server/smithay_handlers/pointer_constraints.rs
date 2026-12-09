@@ -63,22 +63,22 @@ use crate::proto_conv::FromSmithay;
 use crate::proto_conv::TryFromSmithay;
 
 /// Returned when a surface already has a live pointer constraint on the seat.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct AlreadyConstrainedError;
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct AlreadyConstrainedError;
 
 /// Tracked live `zwp_pointer_constraints_v1` entry with double-buffered
 /// `set_region` and `set_cursor_position_hint` state.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct PointerConstraintEntry<R> {
-    pub(crate) id: PointerConstraintId,
-    pub(crate) surface: ClientSurface,
-    pub(crate) kind: PointerConstraintKind,
-    pub(crate) lifetime: PointerConstraintLifetime,
-    pub(crate) resource: R,
-    pub(crate) active: bool,
-    pub(crate) committed_region: Option<Region>,
+pub struct PointerConstraintEntry<R> {
+    pub id: PointerConstraintId,
+    pub surface: ClientSurface,
+    pub kind: PointerConstraintKind,
+    pub lifetime: PointerConstraintLifetime,
+    pub resource: R,
+    pub active: bool,
+    pub committed_region: Option<Region>,
     pending_region: Option<Option<Region>>,
-    pub(crate) committed_cursor_position_hint: Option<(f64, f64)>,
+    pub committed_cursor_position_hint: Option<(f64, f64)>,
     pending_cursor_position_hint: Option<(f64, f64)>,
 }
 
@@ -86,15 +86,15 @@ pub(crate) struct PointerConstraintEntry<R> {
 /// `wprsd`: single live constraint per surface, double-buffered region and
 /// cursor position hint commits, `Oneshot` defunct transitions, deduplicated
 /// active/inactive events, and reconnect resync.
-#[derive(Debug)]
-pub(crate) struct PointerConstraintRegistry<R> {
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointerConstraintRegistry<R> {
     next_id: u64,
     by_id: HashMap<PointerConstraintId, PointerConstraintEntry<R>>,
     by_surface: HashMap<WlSurfaceId, PointerConstraintId>,
 }
 
 impl<R> PointerConstraintRegistry<R> {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             next_id: 1,
             by_id: HashMap::new(),
@@ -102,17 +102,36 @@ impl<R> PointerConstraintRegistry<R> {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.by_id.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.by_id.is_empty()
     }
 
-    pub(crate) fn is_surface_constrained(&self, surface_id: WlSurfaceId) -> bool {
+    pub fn is_surface_constrained(&self, surface_id: WlSurfaceId) -> bool {
         self.by_surface.contains_key(&surface_id)
+    }
+
+    pub fn active_ids_sorted(&self) -> Vec<PointerConstraintId> {
+        let mut ids: Vec<PointerConstraintId> = self
+            .by_id
+            .values()
+            .filter_map(|entry| entry.active.then_some(entry.id))
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub fn live_entries_sorted(&self) -> Vec<(PointerConstraintId, ClientSurface, bool)> {
+        let mut out: Vec<_> = self
+            .by_id
+            .values()
+            .map(|entry| (entry.id, entry.surface, entry.active))
+            .collect();
+        out.sort_unstable_by_key(|(id, _, _)| *id);
+        out
     }
 
     fn allocate_id(&mut self) -> PointerConstraintId {
@@ -158,8 +177,7 @@ impl<R> PointerConstraintRegistry<R> {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn create(
+    pub fn create(
         &mut self,
         surface: ClientSurface,
         kind: PointerConstraintKind,
@@ -177,11 +195,7 @@ impl<R> PointerConstraintRegistry<R> {
 
     /// Stages a double-buffered `set_region` update until the next
     /// `wl_surface.commit`.
-    pub(crate) fn set_pending_region(
-        &mut self,
-        id: PointerConstraintId,
-        region: Option<Region>,
-    ) -> bool {
+    pub fn set_pending_region(&mut self, id: PointerConstraintId, region: Option<Region>) -> bool {
         let Some(entry) = self.by_id.get_mut(&id) else {
             return false;
         };
@@ -191,7 +205,7 @@ impl<R> PointerConstraintRegistry<R> {
 
     /// Stages a double-buffered `set_cursor_position_hint` update on a locked
     /// pointer until the next `wl_surface.commit`, rejecting non-finite floats.
-    pub(crate) fn set_pending_cursor_position_hint(
+    pub fn set_pending_cursor_position_hint(
         &mut self,
         id: PointerConstraintId,
         x: f64,
@@ -218,10 +232,7 @@ impl<R> PointerConstraintRegistry<R> {
 
     /// Applies any staged double-buffered region or cursor position hint on
     /// `surface_id`, returning the wire requests to forward to `wprsc`.
-    pub(crate) fn commit_surface(
-        &mut self,
-        surface_id: WlSurfaceId,
-    ) -> Vec<PointerConstraintRequest> {
+    pub fn commit_surface(&mut self, surface_id: WlSurfaceId) -> Vec<PointerConstraintRequest> {
         let Some(&id) = self.by_surface.get(&surface_id) else {
             return Vec::new();
         };
@@ -244,7 +255,7 @@ impl<R> PointerConstraintRegistry<R> {
     }
 
     /// Removes a constraint by ID (idempotent).
-    pub(crate) fn destroy(&mut self, id: PointerConstraintId) -> Option<PointerConstraintEntry<R>> {
+    pub fn destroy(&mut self, id: PointerConstraintId) -> Option<PointerConstraintEntry<R>> {
         let entry = self.by_id.remove(&id)?;
         if self.by_surface.get(&entry.surface.surface) == Some(&id) {
             self.by_surface.remove(&entry.surface.surface);
@@ -253,7 +264,7 @@ impl<R> PointerConstraintRegistry<R> {
     }
 
     /// Removes any constraint attached to a destroyed `wl_surface`.
-    pub(crate) fn on_surface_destroyed(
+    pub fn on_surface_destroyed(
         &mut self,
         surface_id: WlSurfaceId,
     ) -> Option<PointerConstraintEntry<R>> {
@@ -289,7 +300,7 @@ impl<R> PointerConstraintRegistry<R> {
     /// Processes a host `Active`/`Inactive` transition, deduplicating repeated
     /// states, ignoring activations while suppressed, and marking `Oneshot`
     /// constraints defunct upon deactivation.
-    pub(crate) fn on_host_event(
+    pub fn on_host_event(
         &mut self,
         event: PointerConstraintEvent,
         session_locked: bool,
@@ -318,7 +329,7 @@ impl<R> PointerConstraintRegistry<R> {
 
     /// Deactivates every currently active constraint in deterministic ID order
     /// (called on `wprsc` disconnect).
-    pub(crate) fn deactivate_all(&mut self) -> Vec<R>
+    pub fn deactivate_all(&mut self) -> Vec<R>
     where
         R: Clone,
     {
@@ -336,7 +347,7 @@ impl<R> PointerConstraintRegistry<R> {
 
     /// Deactivates any active constraint on `surface_id` (e.g. on
     /// `wl_pointer.leave`).
-    pub(crate) fn deactivate_for_surface(
+    pub fn deactivate_for_surface(
         &mut self,
         surface_id: WlSurfaceId,
     ) -> Option<(PointerConstraintId, PointerConstraintLifetime, R)>
@@ -350,7 +361,7 @@ impl<R> PointerConstraintRegistry<R> {
 
     /// Deactivates any active constraints on surfaces other than `surface_id`
     /// when pointer focus switches without an intervening `leave`.
-    pub(crate) fn deactivate_other_than(
+    pub fn deactivate_other_than(
         &mut self,
         surface_id: WlSurfaceId,
     ) -> Vec<(PointerConstraintId, PointerConstraintLifetime, R)>
@@ -377,7 +388,7 @@ impl<R> PointerConstraintRegistry<R> {
     /// Prunes entries failing `is_live` and returns `Create` (plus
     /// `SetCursorPositionHint` when committed) requests for all remaining live
     /// non-defunct constraints in deterministic ID order.
-    pub(crate) fn resync_requests(
+    pub fn resync_requests(
         &mut self,
         mut is_live: impl FnMut(&PointerConstraintEntry<R>) -> bool,
     ) -> Vec<PointerConstraintRequest> {

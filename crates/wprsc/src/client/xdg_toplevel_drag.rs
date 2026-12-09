@@ -15,6 +15,9 @@
 //! Host `xdg_toplevel_drag_v1` client wrappers, protocol-safe drag teardown
 //! state machine, and dynamic registry handler for `wprsc`.
 
+use std::hash::Hash;
+use std::hash::Hasher;
+
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::Proxy;
 use smithay_client_toolkit::reexports::client::QueueHandle;
@@ -37,14 +40,14 @@ use wprs_proto::serialization::wayland::ToplevelDragAttach;
 #[path = "xdg_toplevel_drag_tests.rs"]
 mod tests;
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct ActiveHostDragMeta {
-    pub(crate) source_id: u64,
-    pub(crate) dropped: bool,
-    pub(crate) has_file_uri_mime: bool,
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct ActiveHostDragMeta {
+    pub source_id: u64,
+    pub dropped: bool,
+    pub has_file_uri_mime: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 struct ActiveHostDrag<S, T> {
     source_id: u64,
     // Declared strictly BEFORE `toplevel_drag` so forced teardown
@@ -62,21 +65,46 @@ struct ActiveHostDrag<S, T> {
 /// Active host drag-and-drop source and optional `xdg_toplevel_drag_v1` handle
 /// with protocol-safe teardown ordering and pre-commit pending attachment
 /// buffering.
-#[derive(Debug)]
-pub(crate) struct HostDndDragSlot<S, T> {
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct HostDndDragSlot<S, T> {
     active: Option<ActiveHostDrag<S, T>>,
 }
 
+impl<S: Hash, T: Hash> Hash for HostDndDragSlot<S, T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.active.is_some().hash(state);
+        if let Some(active) = &self.active {
+            active.source_id.hash(state);
+            active.source.hash(state);
+            active.toplevel_drag.hash(state);
+            active
+                .pending_attach
+                .map(|a| (a.toplevel, a.offset.x, a.offset.y))
+                .hash(state);
+            active.dropped.hash(state);
+            active.has_file_uri_mime.hash(state);
+        }
+    }
+}
+
 impl<S, T> HostDndDragSlot<S, T> {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self { active: None }
     }
 
-    pub(crate) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         self.active.is_some()
     }
 
-    pub(crate) fn set(
+    pub fn active_meta(&self) -> Option<ActiveHostDragMeta> {
+        self.active.as_ref().map(|active| ActiveHostDragMeta {
+            source_id: active.source_id,
+            dropped: active.dropped,
+            has_file_uri_mime: active.has_file_uri_mime,
+        })
+    }
+
+    pub fn set(
         &mut self,
         source_id: u64,
         source: S,
@@ -97,13 +125,13 @@ impl<S, T> HostDndDragSlot<S, T> {
         });
     }
 
-    pub(crate) fn source_id_if(&self, pred: impl FnOnce(&S) -> bool) -> Option<u64> {
+    pub fn source_id_if(&self, pred: impl FnOnce(&S) -> bool) -> Option<u64> {
         self.active
             .as_ref()
             .and_then(|active| pred(&active.source).then_some(active.source_id))
     }
 
-    pub(crate) fn meta_if(&self, pred: impl FnOnce(&S) -> bool) -> Option<ActiveHostDragMeta> {
+    pub fn meta_if(&self, pred: impl FnOnce(&S) -> bool) -> Option<ActiveHostDragMeta> {
         self.active.as_ref().and_then(|active| {
             pred(&active.source).then_some(ActiveHostDragMeta {
                 source_id: active.source_id,
@@ -118,7 +146,7 @@ impl<S, T> HostDndDragSlot<S, T> {
     /// Drops `toplevel_drag` immediately (now that the drag has ended per
     /// `xdg-toplevel-drag-v1.xml`) while retaining `source` for post-drop data
     /// transfer until `dnd_finished` or `cancelled`.
-    pub(crate) fn mark_dropped(&mut self, pred: impl FnOnce(&S) -> bool) -> Option<u64> {
+    pub fn mark_dropped(&mut self, pred: impl FnOnce(&S) -> bool) -> Option<u64> {
         let active = self.active.as_mut()?;
         if !pred(&active.source) {
             return None;
@@ -135,7 +163,7 @@ impl<S, T> HostDndDragSlot<S, T> {
     /// Drops `toplevel_drag` strictly BEFORE `source` because the host
     /// compositor has already ended the drag, avoiding both `ongoing_drag` and
     /// destroying `wl_data_source` while a toplevel is attached.
-    pub(crate) fn finish_matching(&mut self, pred: impl FnOnce(&S) -> bool) -> Option<u64> {
+    pub fn finish_matching(&mut self, pred: impl FnOnce(&S) -> bool) -> Option<u64> {
         let active = self.active.take_if(|active| pred(&active.source))?;
         let ActiveHostDrag {
             source_id,
@@ -151,28 +179,28 @@ impl<S, T> HostDndDragSlot<S, T> {
     }
 
     /// Tears down the active drag matching `source_id` on `CancelDrag`.
-    pub(crate) fn cancel_by_id(&mut self, source_id: u64) -> bool {
+    pub fn cancel_by_id(&mut self, source_id: u64) -> bool {
         self.active
             .take_if(|active| active.source_id == source_id)
             .is_some()
     }
 
     /// Tears down an undropped active drag (denied host grab or session lock).
-    pub(crate) fn take_undropped(&mut self) -> Option<u64> {
+    pub fn take_undropped(&mut self) -> Option<u64> {
         self.active
             .take_if(|active| !active.dropped)
             .map(|active| active.source_id)
     }
 
     /// Unconditionally tears down any active drag (used in `WprsClientState::drop`).
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.active = None;
     }
 
     /// Applies `attach` immediately if `apply_now` returns `true` (toplevel
     /// already materialized), or buffers it in `pending_attach` until the
     /// toplevel's initial commit creates its host `xdg_toplevel`.
-    pub(crate) fn attach_or_defer(
+    pub fn attach_or_defer(
         &mut self,
         source_id: u64,
         attach: ToplevelDragAttach,
@@ -197,7 +225,7 @@ impl<S, T> HostDndDragSlot<S, T> {
     /// Consumes and applies a buffered pre-commit attachment targeting `target`
     /// right after host `xdg_toplevel` creation and strictly before initial
     /// `wl_surface.commit()`.
-    pub(crate) fn apply_pending_for_surface(
+    pub fn apply_pending_for_surface(
         &mut self,
         target: ClientSurface,
         apply: impl FnOnce(&T, Point<i32>),
@@ -221,7 +249,7 @@ impl<S, T> HostDndDragSlot<S, T> {
         true
     }
 
-    pub(crate) fn clear_pending_for_surface(&mut self, target: ClientSurface) {
+    pub fn clear_pending_for_surface(&mut self, target: ClientSurface) {
         if let Some(active) = self.active.as_mut() {
             active
                 .pending_attach
@@ -229,7 +257,7 @@ impl<S, T> HostDndDragSlot<S, T> {
         }
     }
 
-    pub(crate) fn clear_pending_for_client(&mut self, client: ClientId) {
+    pub fn clear_pending_for_client(&mut self, client: ClientId) {
         if let Some(active) = self.active.as_mut() {
             active
                 .pending_attach

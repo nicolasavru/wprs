@@ -99,6 +99,7 @@ fn test_selection_coordinator_echo_suppression_and_stale_read_rejection() {
         applied,
         ApplyPeerOutcome::Applied {
             previous: SelectionOwner::Empty,
+            outbound_clear: None,
         }
     ));
 
@@ -599,4 +600,159 @@ fn test_selection_coordinator_data_control_revocation_clears_only_data_control_l
             ..
         }
     ));
+}
+
+#[test]
+fn test_selection_coordinator_rejects_stale_peer_generations_until_reset() {
+    let mut coord: SelectionCoordinator<u32, u32> = SelectionCoordinator::new();
+
+    // Newer peer offer (id=5) is applied first.
+    assert!(matches!(
+        coord.apply_peer_offer(
+            SelectionKind::Clipboard,
+            SelectionId(5),
+            vec!["text/plain".to_string()],
+            false,
+            |_| Some(50),
+        ),
+        ApplyPeerOutcome::Applied { .. }
+    ));
+
+    // Reordered older peer offer (id=3) and older peer clear (id=4) are rejected.
+    assert!(matches!(
+        coord.apply_peer_offer(
+            SelectionKind::Clipboard,
+            SelectionId(3),
+            vec!["text/html".to_string()],
+            false,
+            |_| Some(30),
+        ),
+        ApplyPeerOutcome::IgnoredStale
+    ));
+    assert!(matches!(
+        coord.apply_peer_offer(
+            SelectionKind::Clipboard,
+            SelectionId(4),
+            Vec::new(),
+            false,
+            |_| Some(40),
+        ),
+        ApplyPeerOutcome::IgnoredStale
+    ));
+    assert!(matches!(
+        coord.slot(SelectionKind::Clipboard),
+        SelectionOwner::Peer {
+            selection_id: SelectionId(5),
+            handle: 50,
+            ..
+        }
+    ));
+
+    // Independent Primary slot still accepts id=1.
+    assert!(matches!(
+        coord.apply_peer_offer(
+            SelectionKind::Primary,
+            SelectionId(1),
+            vec!["text/plain".to_string()],
+            false,
+            |_| Some(10),
+        ),
+        ApplyPeerOutcome::Applied { .. }
+    ));
+
+    // An offer dropped while locked still advances the peer generation
+    // high-water mark so an older reordered pre-lock offer cannot apply after
+    // unlock.
+    assert!(matches!(
+        coord.apply_peer_offer(
+            SelectionKind::Clipboard,
+            SelectionId(8),
+            vec!["text/plain".to_string()],
+            true,
+            |_| Some(80),
+        ),
+        ApplyPeerOutcome::IgnoredLocked
+    ));
+    assert!(matches!(
+        coord.apply_peer_offer(
+            SelectionKind::Clipboard,
+            SelectionId(7),
+            vec!["text/plain".to_string()],
+            false,
+            |_| Some(70),
+        ),
+        ApplyPeerOutcome::IgnoredStale
+    ));
+
+    // After disconnect reset, a freshly connected peer starting at SelectionId(1)
+    // is accepted again on Clipboard.
+    let _ = coord.clear_all_peer();
+    coord.reset_peer_generations();
+    assert!(matches!(
+        coord.apply_peer_offer(
+            SelectionKind::Clipboard,
+            SelectionId(1),
+            vec!["text/plain".to_string()],
+            false,
+            |_| Some(11),
+        ),
+        ApplyPeerOutcome::Applied {
+            outbound_clear: None,
+            ..
+        }
+    ));
+
+    // Replacing a Local selection with a Peer offer emits an outbound clear
+    // offer so concurrent crossing offers converge instead of split-braining.
+    let _ = coord.set_local(
+        SelectionKind::Clipboard,
+        vec!["text/plain".to_string()],
+        None,
+        77,
+        false,
+    );
+    assert!(matches!(
+        coord.apply_peer_offer(
+            SelectionKind::Clipboard,
+            SelectionId(2),
+            vec!["text/html".to_string()],
+            false,
+            |_| Some(22),
+        ),
+        ApplyPeerOutcome::Applied {
+            previous: SelectionOwner::Local { handle: 77, .. },
+            outbound_clear: Some(SelectionMessage::Offer {
+                kind: SelectionKind::Clipboard,
+                mime_types,
+                ..
+            }),
+        } if mime_types.is_empty()
+    ));
+
+    // Clearing a previously advertised Local selection while locked defers a
+    // clear offer until unlock so any pre-lock in-flight Offer is cancelled.
+    let _ = coord.set_local(
+        SelectionKind::Clipboard,
+        vec!["text/plain".to_string()],
+        None,
+        88,
+        false,
+    );
+    assert!(matches!(
+        coord.clear_local_if(SelectionKind::Clipboard, true, |&h| h == 88),
+        ClearOutcome::Cleared {
+            outbound_offer: None,
+            ..
+        }
+    ));
+    let resynced = coord.resync_local_offers();
+    assert!(matches!(
+        resynced.as_slice(),
+        [SelectionMessage::Offer {
+            kind: SelectionKind::Clipboard,
+            mime_types,
+            ..
+        }] if mime_types.is_empty()
+    ));
+    assert!(coord.resync_local_offers().is_empty());
 }

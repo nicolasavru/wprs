@@ -38,13 +38,13 @@ use wprs_proto::serialization::ClientId;
 use wprs_proto::serialization::wayland::ClientSurface;
 use wprs_proto::serialization::wayland::KeyboardShortcutsInhibitEvent;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 struct HostInhibitorSlot<P> {
     proxy: P,
     active: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 struct DesiredSurfaceInhibit<S, P> {
     remote_desired: bool,
     local_override: bool,
@@ -69,8 +69,8 @@ impl<S, P> DesiredSurfaceInhibit<S, P> {
 
 /// Outcome of updating remote `wprsd` keyboard-shortcuts inhibition intent for
 /// a surface.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum SetInhibitedOutcome {
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub enum SetInhibitedOutcome {
     /// Remote no longer desires inhibition on this surface (the entry is
     /// removed immediately unless a local override remains active).
     Cleared,
@@ -89,8 +89,8 @@ pub(crate) enum SetInhibitedOutcome {
 /// stale-proxy event rejection, lock/unlock teardown/restore, dynamic
 /// seat/global churn, and strict Wayland destroy ordering are enforced
 /// uniformly.
-#[derive(Debug)]
-pub(crate) struct ClientKeyboardShortcutsInhibitState<S, P> {
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ClientKeyboardShortcutsInhibitState<S, P> {
     surfaces: HashMap<ClientSurface, DesiredSurfaceInhibit<S, P>>,
 }
 
@@ -101,40 +101,38 @@ impl<S, P> Default for ClientKeyboardShortcutsInhibitState<S, P> {
 }
 
 impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             surfaces: HashMap::new(),
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.surfaces.is_empty()
     }
 
-    #[cfg(test)]
-    pub(crate) fn desired_count(&self) -> usize {
+    pub fn desired_count(&self) -> usize {
         self.surfaces.len()
     }
 
-    pub(crate) fn materialized_count(&self) -> usize {
+    pub fn materialized_count(&self) -> usize {
         self.surfaces
             .values()
             .map(|entry| entry.proxies.len())
             .sum()
     }
 
-    pub(crate) fn is_desired(&self, surface: ClientSurface) -> bool {
+    pub fn is_desired(&self, surface: ClientSurface) -> bool {
         self.surfaces.contains_key(&surface)
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_remote_desired(&self, surface: ClientSurface) -> bool {
+    pub fn is_remote_desired(&self, surface: ClientSurface) -> bool {
         self.surfaces
             .get(&surface)
             .is_some_and(|entry| entry.remote_desired)
     }
 
-    pub(crate) fn any_remote_desired_matching(
+    pub fn any_remote_desired_matching(
         &self,
         mut predicate: impl FnMut(ClientSurface) -> bool,
     ) -> bool {
@@ -143,7 +141,7 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
             .any(|(&surface, entry)| entry.remote_desired && predicate(surface))
     }
 
-    pub(crate) fn any_materialized_matching(
+    pub fn any_materialized_matching(
         &self,
         mut predicate: impl FnMut(ClientSurface) -> bool,
     ) -> bool {
@@ -152,7 +150,7 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
             .any(|(&surface, entry)| !entry.proxies.is_empty() && predicate(surface))
     }
 
-    pub(crate) fn materialized_surfaces(&self) -> Vec<ClientSurface> {
+    pub fn materialized_surfaces(&self) -> Vec<ClientSurface> {
         let mut surfaces: Vec<ClientSurface> = self
             .surfaces
             .iter()
@@ -162,14 +160,13 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
         surfaces
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_active(&self, surface: ClientSurface) -> bool {
+    pub fn is_active(&self, surface: ClientSurface) -> bool {
         self.surfaces
             .get(&surface)
             .is_some_and(DesiredSurfaceInhibit::is_active)
     }
 
-    pub(crate) fn has_proxy(&self, surface: ClientSurface, seat: &S) -> bool
+    pub fn has_proxy(&self, surface: ClientSurface, seat: &S) -> bool
     where
         S: PartialEq,
     {
@@ -183,11 +180,7 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
     /// Preserves any existing local-override host proxy so upgrading a locally
     /// forced-grabbed toplevel to remote-desired never sends duplicate
     /// `inhibit_shortcuts` requests to the host compositor.
-    pub(crate) fn set_inhibited(
-        &mut self,
-        surface: ClientSurface,
-        inhibit: bool,
-    ) -> SetInhibitedOutcome {
+    pub fn set_inhibited(&mut self, surface: ClientSurface, inhibit: bool) -> SetInhibitedOutcome {
         if inhibit {
             let entry = self.surfaces.entry(surface).or_default();
             let was_remote = entry.remote_desired;
@@ -212,7 +205,7 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
     /// Sets or clears the local escape-chord override (`ForcedGrabbed`) on
     /// `surface`, dropping host proxies when neither remote nor local
     /// inhibition remains desired.
-    pub(crate) fn set_local_override(&mut self, surface: ClientSurface, enabled: bool) {
+    pub fn set_local_override(&mut self, surface: ClientSurface, enabled: bool) {
         if enabled {
             self.surfaces.entry(surface).or_default().local_override = true;
         } else {
@@ -229,7 +222,7 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
     }
 
     /// Stores a newly created host inhibitor proxy for `(surface, seat)`.
-    pub(crate) fn insert_proxy(&mut self, surface: ClientSurface, seat: S, proxy: P)
+    pub fn insert_proxy(&mut self, surface: ClientSurface, seat: S, proxy: P)
     where
         S: PartialEq,
     {
@@ -252,7 +245,7 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
 
     /// Returns all desired surfaces sorted deterministically by
     /// `(client, surface)`.
-    pub(crate) fn desired_surfaces_sorted(&self) -> Vec<ClientSurface> {
+    pub fn desired_surfaces_sorted(&self) -> Vec<ClientSurface> {
         let mut surfaces: Vec<ClientSurface> = self.surfaces.keys().copied().collect();
         surfaces.sort_unstable_by_key(|s| (s.client.0, s.surface.0));
         surfaces
@@ -262,7 +255,7 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
     /// the event matched a live proxy while unlocked, `wprsd` desires
     /// inhibition on `surface`, and `surface` transitioned from inactive to
     /// active.
-    pub(crate) fn on_host_active(
+    pub fn on_host_active(
         &mut self,
         surface: ClientSurface,
         seat: &S,
@@ -293,7 +286,7 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
     /// iff the event matched an active live proxy, `wprsd` desires inhibition
     /// on `surface`, and `surface` transitioned from active to inactive across
     /// all seats.
-    pub(crate) fn on_host_inactive(
+    pub fn on_host_inactive(
         &mut self,
         surface: ClientSurface,
         seat: &S,
@@ -323,7 +316,7 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
     /// Returns the sorted list of remote-desired surfaces that transitioned
     /// from active to inactive so the caller notifies `wprsd` only for
     /// remote-requested inhibitors.
-    pub(crate) fn escape_surfaces(
+    pub fn escape_surfaces(
         &mut self,
         mut predicate: impl FnMut(ClientSurface) -> bool,
     ) -> Vec<ClientSurface> {
@@ -357,7 +350,7 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
     ///
     /// Returns the sorted list of remote-desired surfaces that transitioned
     /// from active to inactive so the caller can notify `wprsd`.
-    pub(crate) fn clear_all_proxies(&mut self) -> Vec<ClientSurface> {
+    pub fn clear_all_proxies(&mut self) -> Vec<ClientSurface> {
         let surfaces = self.desired_surfaces_sorted();
         let mut deactivated = Vec::new();
         for surface in surfaces {
@@ -373,7 +366,7 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
 
     /// Drops every materialized host proxy in deterministic `(client, surface)`
     /// order and forgets all desired surfaces (used on transport disconnect).
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         let _ = self.clear_all_proxies();
         self.surfaces.clear();
     }
@@ -381,7 +374,7 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
     /// Drops every materialized host proxy belonging to removed `seat` in
     /// deterministic `(client, surface)` order, returning remote-desired
     /// surfaces that transitioned from active to inactive.
-    pub(crate) fn on_seat_removed(&mut self, seat: &S) -> Vec<ClientSurface>
+    pub fn on_seat_removed(&mut self, seat: &S) -> Vec<ClientSurface>
     where
         S: PartialEq,
     {
@@ -403,13 +396,13 @@ impl<S, P> ClientKeyboardShortcutsInhibitState<S, P> {
 
     /// Removes `surface` from desired state and immediately drops all host
     /// proxies (used on surface destruction strictly before `wl_surface.destroy`).
-    pub(crate) fn remove_surface(&mut self, surface: ClientSurface) -> bool {
+    pub fn remove_surface(&mut self, surface: ClientSurface) -> bool {
         self.surfaces.remove(&surface).is_some()
     }
 
     /// Removes every surface belonging to `client` in deterministic surface ID
     /// order, dropping every host proxy strictly before any `wl_surface.destroy`.
-    pub(crate) fn remove_client(&mut self, client: ClientId) -> usize {
+    pub fn remove_client(&mut self, client: ClientId) -> usize {
         let mut matching: Vec<ClientSurface> = self
             .surfaces
             .keys()

@@ -67,67 +67,7 @@ use crate::client::WprsClientState;
 use crate::client::decode_worker::DecodedFramePayload;
 use crate::client::decode_worker::TileCacheDecodeOutcome;
 use crate::client::subsurface;
-
-fn subsurface_chain_depth(
-    surfaces: &HashMap<WlSurfaceId, RemoteSurface>,
-    id: WlSurfaceId,
-) -> usize {
-    let max_depth = surfaces.len();
-    let mut depth = 0usize;
-    let mut cur = id;
-    while depth < max_depth {
-        let Some(Role::SubSurface(sub)) = surfaces.get(&cur).and_then(|s| s.role.as_ref()) else {
-            break;
-        };
-        depth += 1;
-        cur = sub.parent;
-    }
-    depth
-}
-
-fn is_live_uncommitted_subsurface(
-    client_id: ClientId,
-    surface_id: WlSurfaceId,
-    surfaces: &HashMap<WlSurfaceId, RemoteSurface>,
-    stale: &HashSet<ClientSurface>,
-    live_children: &HashSet<ClientSurface>,
-) -> bool {
-    let target = ClientSurface {
-        client: client_id,
-        surface: surface_id,
-    };
-    if !live_children.contains(&target) {
-        return false;
-    }
-    let Some(Role::SubSurface(sub)) = surfaces.get(&surface_id).and_then(|s| s.role.as_ref())
-    else {
-        return false;
-    };
-    let max_depth = surfaces.len();
-    let mut cur = sub.parent;
-    for _ in 0..max_depth {
-        let Some(surface) = surfaces.get(&cur) else {
-            return false;
-        };
-        let cur_key = ClientSurface {
-            client: client_id,
-            surface: cur,
-        };
-        match &surface.role {
-            Some(Role::XdgToplevel(toplevel)) => {
-                return toplevel.configured && !stale.contains(&cur_key);
-            },
-            Some(Role::SubSurface(next)) => {
-                if stale.contains(&cur_key) && !live_children.contains(&cur_key) {
-                    return false;
-                }
-                cur = next.parent;
-            },
-            _ => return false,
-        }
-    }
-    false
-}
+use crate::client::surface_lifecycle;
 
 impl WprsClientState {
     fn request_buffer_resync(&mut self, client_id: ClientId, surface_id: WlSurfaceId) {
@@ -178,15 +118,30 @@ impl WprsClientState {
                 .log_and_ignore(loc!());
             let mut removed_session_keys = Vec::new();
             for surface_id in surface_ids {
-                if let Some(surface) = remote_client.surfaces.get_mut(&surface_id)
-                    && let Some(Role::XdgToplevel(toplevel)) = &mut surface.role
-                    && let Some(name) = toplevel.clear_host_toplevel_session()
-                {
-                    removed_session_keys.push(name);
+                if let Some(surface) = remote_client.surfaces.get_mut(&surface_id) {
+                    surface.clear_host_alpha_modifier();
+                    surface.clear_host_background_effect();
+                    surface.clear_host_syncobj_surface();
+                    if let Some(Role::XdgToplevel(toplevel)) = &mut surface.role {
+                        toplevel.apply_parent_update(None, None);
+                        if let Some(name) = toplevel.clear_host_toplevel_session() {
+                            removed_session_keys.push(name);
+                        }
+                        toplevel.clear_host_dialog();
+                    }
                 }
             }
             self.on_remote_toplevel_session_detached(&removed_session_keys);
-            subsurface::detach_all_subsurfaces(&mut remote_client.surfaces);
+            let plan = surface_lifecycle::plan_client_teardown(&remote_client.surfaces, |_| false);
+            for sub_id in plan.subsurfaces_to_detach {
+                subsurface::detach_subsurface(sub_id, &mut remote_client.surfaces);
+            }
+            for popup_id in plan.popups_lifo {
+                let _ = remote_client.surfaces.remove(&popup_id);
+            }
+            for surface_id in plan.remaining_surfaces {
+                let _ = remote_client.surfaces.remove(&surface_id);
+            }
         }
         self.object_bimap.retain(|cs, _| cs.client != client);
         Ok(())
@@ -248,94 +203,83 @@ impl WprsClientState {
         }
 
         let stale = mem::take(&mut self.preserved_surfaces);
-        let mut alive_uncommitted_by_client: HashMap<ClientId, Vec<WlSurfaceId>> = HashMap::new();
-        let mut to_prune: Vec<(usize, ClientSurface)> = Vec::new();
-
-        for &target in &stale {
-            let keep_uncommitted_sub =
-                self.remote_display
-                    .clients
-                    .get(&target.client)
-                    .is_some_and(|client| {
-                        is_live_uncommitted_subsurface(
-                            target.client,
-                            target.surface,
-                            &client.surfaces,
-                            &stale,
-                            &live_children,
-                        )
-                    });
-            if keep_uncommitted_sub {
-                alive_uncommitted_by_client
-                    .entry(target.client)
-                    .or_default()
-                    .push(target.surface);
-            } else {
-                let depth = self
-                    .remote_display
-                    .clients
-                    .get(&target.client)
-                    .map_or(0, |client| {
-                        subsurface_chain_depth(&client.surfaces, target.surface)
-                    });
-                to_prune.push((depth, target));
-            }
+        let mut stale_by_client: HashMap<ClientId, HashSet<WlSurfaceId>> = HashMap::new();
+        for target in stale {
+            stale_by_client
+                .entry(target.client)
+                .or_default()
+                .insert(target.surface);
+        }
+        let mut live_by_client: HashMap<ClientId, HashSet<WlSurfaceId>> = HashMap::new();
+        for target in live_children {
+            live_by_client
+                .entry(target.client)
+                .or_default()
+                .insert(target.surface);
         }
 
-        if !alive_uncommitted_by_client.is_empty() {
-            let alpha_manager = self.globals.alpha_modifier_manager.as_ref();
-            for (client_id, surface_ids) in alive_uncommitted_by_client {
-                let Some(client) = self.remote_display.clients.get_mut(&client_id) else {
-                    continue;
-                };
-                let mut updated = Vec::new();
-                for surface_id in surface_ids {
-                    if let Some(surface) = client.surfaces.get_mut(&surface_id)
-                        && surface.set_reconnecting_dimmed(false, alpha_manager, &self.qh)
-                    {
-                        updated.push(surface_id);
-                    }
-                }
-                Self::commit_updated_surfaces_bottom_up(client, updated);
-            }
-        }
+        let mut client_ids: Vec<ClientId> = stale_by_client.keys().copied().collect();
+        client_ids.sort_unstable_by_key(|id| id.0);
+        let empty_surfaces = HashMap::new();
+        let empty_live = HashSet::new();
 
-        // Destroy deepest child subsurfaces before parent toplevels and clear
-        // surviving toplevel parent references first for strict Wayland RAII.
-        to_prune.sort_unstable_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.client.0.cmp(&b.1.client.0))
-                .then_with(|| a.1.surface.0.cmp(&b.1.surface.0))
-        });
-        let prune_set: HashSet<ClientSurface> = to_prune.iter().map(|&(_, t)| t).collect();
-        let mut surviving_parents: HashMap<ClientId, Vec<WlSurfaceId>> = HashMap::new();
-        for &(_, target) in &to_prune {
-            if let Some(Role::SubSurface(sub)) = self
+        let mut plans = Vec::with_capacity(client_ids.len());
+        for client_id in client_ids {
+            let client_stale = &stale_by_client[&client_id];
+            let client_live = live_by_client.get(&client_id).unwrap_or(&empty_live);
+            let surfaces = self
                 .remote_display
                 .clients
-                .get(&target.client)
-                .and_then(|c| c.surfaces.get(&target.surface))
-                .and_then(|s| s.role.as_ref())
-            {
-                let parent_key = ClientSurface {
-                    client: target.client,
-                    surface: sub.parent,
-                };
-                if !prune_set.contains(&parent_key) {
-                    surviving_parents
-                        .entry(target.client)
-                        .or_default()
-                        .push(sub.parent);
+                .get(&client_id)
+                .map_or(&empty_surfaces, |client| &client.surfaces);
+            let plan = surface_lifecycle::plan_initial_sync_reconciliation(
+                surfaces,
+                client_stale,
+                client_live,
+            );
+            plans.push((client_id, plan));
+        }
+
+        let alpha_manager = self.globals.alpha_modifier_manager.as_ref();
+        for (client_id, plan) in &plans {
+            if plan.alive_uncommitted_subsurfaces.is_empty() {
+                continue;
+            }
+            let Some(client) = self.remote_display.clients.get_mut(client_id) else {
+                continue;
+            };
+            let mut updated = Vec::new();
+            for &surface_id in &plan.alive_uncommitted_subsurfaces {
+                if let Some(surface) = client.surfaces.get_mut(&surface_id)
+                    && surface.set_reconnecting_dimmed(false, alpha_manager, &self.qh)
+                {
+                    updated.push(surface_id);
                 }
             }
-            self.clear_toplevel_children_of_surface(target);
+            Self::commit_updated_surfaces_bottom_up(client, updated);
         }
-        for (_, target) in to_prune {
-            self.handle_surface_destroy(target);
+
+        // Clear surviving toplevel parent references before destroying pruned
+        // surfaces so Wayland teardown order stays strict across clients.
+        for (client_id, plan) in &plans {
+            for &surface_id in &plan.to_prune {
+                self.clear_toplevel_children_of_surface(ClientSurface {
+                    client: *client_id,
+                    surface: surface_id,
+                });
+            }
         }
-        for (client_id, parents) in surviving_parents {
-            if let Some(client) = self.remote_display.clients.get_mut(&client_id) {
-                Self::commit_updated_surfaces_bottom_up(client, parents);
+        for (client_id, plan) in plans {
+            for surface_id in plan.to_prune {
+                self.handle_surface_destroy(ClientSurface {
+                    client: client_id,
+                    surface: surface_id,
+                });
+            }
+            if !plan.surviving_parents_to_commit.is_empty()
+                && let Some(client) = self.remote_display.clients.get_mut(&client_id)
+            {
+                Self::commit_updated_surfaces_bottom_up(client, plan.surviving_parents_to_commit);
             }
         }
         self.remote_display

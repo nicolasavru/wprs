@@ -49,25 +49,29 @@ use crate::client::WprsClientState;
 use crate::client::draw_surface_with_border;
 use crate::client::subsurface;
 use crate::client::subsurface::RemoteSubSurface;
+use crate::client::surface_lifecycle;
+use crate::client::surface_lifecycle::SurfaceCommitAction;
+use crate::client::surface_lifecycle::SurfaceLifecycleNode;
+use crate::client::surface_lifecycle::SurfaceRoleKind;
 use crate::client::sync_toplevel_border_before_commit;
 use crate::client::window_border;
 use crate::client::xdg_session::HostXdgToplevelSession;
 use crate::local_dmabuf::LocalDmabufSurfaceBuffer;
 use crate::proto_conv::IntoSctk;
 
-fn roles_compatible(existing: Option<&Role>, incoming: Option<&wayland::Role>) -> bool {
-    matches!(
-        (existing, incoming),
-        (None, _)
-            | (
-                Some(Role::XdgToplevel(_)),
-                Some(wayland::Role::XdgToplevel(_))
-            )
-            | (
-                Some(Role::SubSurface(_)),
-                Some(wayland::Role::SubSurface(_))
-            )
-    )
+fn wayland_role_kind(role: &wayland::Role) -> SurfaceRoleKind {
+    match role {
+        wayland::Role::Cursor(_) => SurfaceRoleKind::Cursor,
+        wayland::Role::SubSurface(sub) => SurfaceRoleKind::SubSurface {
+            parent: sub.parent,
+            sync: sub.sync,
+        },
+        wayland::Role::XdgToplevel(_) => SurfaceRoleKind::XdgToplevel { configured: false },
+        wayland::Role::XdgPopup(popup) => SurfaceRoleKind::XdgPopup {
+            parent: popup.parent_surface_id,
+            configured: false,
+        },
+    }
 }
 
 impl WprsClientState {
@@ -193,7 +197,12 @@ impl WprsClientState {
                 .clients
                 .get(&client_id)
                 .and_then(|c| c.surfaces.get(&surface_id))
-                .is_some_and(|s| !roles_compatible(s.role.as_ref(), surface_state.role.as_ref()));
+                .is_some_and(|s| {
+                    !surface_lifecycle::are_preserved_roles_compatible(
+                        s.role_kind(),
+                        surface_state.role.as_ref().map(wayland_role_kind),
+                    )
+                });
             if role_conflict {
                 warn!(
                     ?target,
@@ -699,34 +708,19 @@ impl WprsClientState {
         let surfaces = &mut self.remote_display.client(&client_id).surfaces;
         if frame_callback_completed {
             subsurface::commit_sync_children(surface_id, surfaces).location(loc!())?;
-            enum CommitAction {
-                SkipSyncSubsurface,
-                CommitUnconfiguredToplevel,
-                CommitUnconfiguredPopup,
-                Draw,
-            }
-            let action = match &surfaces.get(&surface_id).location(loc!())?.role {
-                Some(Role::SubSurface(subsurface)) if subsurface.sync => {
-                    CommitAction::SkipSyncSubsurface
-                },
-                Some(Role::XdgToplevel(toplevel)) if !toplevel.configured => {
-                    CommitAction::CommitUnconfiguredToplevel
-                },
-                Some(Role::XdgPopup(popup)) if !popup.configured => {
-                    CommitAction::CommitUnconfiguredPopup
-                },
-                _ => CommitAction::Draw,
-            };
+            let action = surface_lifecycle::plan_surface_commit_action(
+                surfaces.get(&surface_id).location(loc!())?.role_kind(),
+            );
             match action {
-                CommitAction::SkipSyncSubsurface => {},
-                CommitAction::CommitUnconfiguredToplevel => {
+                SurfaceCommitAction::SkipSyncSubsurface => {},
+                SurfaceCommitAction::CommitUnconfiguredToplevel => {
                     sync_toplevel_border_before_commit(surfaces, surface_id, &border_ctx);
                     surfaces.get_mut(&surface_id).location(loc!())?.commit();
                 },
-                CommitAction::CommitUnconfiguredPopup => {
+                SurfaceCommitAction::CommitUnconfiguredPopup => {
                     surfaces.get_mut(&surface_id).location(loc!())?.commit();
                 },
-                CommitAction::Draw => {
+                SurfaceCommitAction::Draw => {
                     draw_surface_with_border(surfaces, surface_id, &self.qh, &border_ctx)
                         .location(loc!())?;
                 },
@@ -832,6 +826,27 @@ impl WprsClientState {
 
     #[instrument(skip(self), level = "debug")]
     pub(super) fn handle_surface_destroy(&mut self, surface: ClientSurface) {
+        // Tear down any descendant `xdg_popup`s deepest-first before destroying
+        // their parent toplevel/popup so the host compositor never observes
+        // `xdg_wm_base::Error::NotTheTopmostPopup` or orphaned child popups.
+        let descendant_popups = self
+            .remote_display
+            .clients
+            .get(&surface.client)
+            .map(|client| {
+                surface_lifecycle::collect_descendant_popups_lifo(&client.surfaces, surface.surface)
+            })
+            .unwrap_or_default();
+        for popup_id in descendant_popups {
+            self.handle_surface_destroy_single(ClientSurface {
+                client: surface.client,
+                surface: popup_id,
+            });
+        }
+        self.handle_surface_destroy_single(surface);
+    }
+
+    fn handle_surface_destroy_single(&mut self, surface: ClientSurface) {
         self.decode_pipeline
             .drop_video_decoder(surface.client, surface.surface)
             .log_and_ignore(loc!());
