@@ -25381,3 +25381,500 @@ fn e2e_kwin_style_dynamic_output_hotplug_and_client_switch() {
 
     drop((w1, b1, w_laptop, b_laptop));
 }
+
+#[cfg(feature = "av1")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_opt_in_full_av1_mode_caps_and_video_only() {
+    use wprs_proto::control_server::WprscControlRequest;
+    use wprs_proto::control_server::WprsdControlRequest;
+    use wprs_proto::control_server::WprsdInfo;
+
+    #[derive(serde_derive::Deserialize)]
+    #[serde(transparent)]
+    struct ModeDe(
+        #[serde(with = "wprs_proto::serialization::framing::serde_compression_mode")]
+        CompressionMode,
+    );
+
+    fn map_toplevel_with_format(
+        h: &mut E2eHarness,
+        title: &str,
+        app_id: &str,
+        width: i32,
+        height: i32,
+        format: wl_shm::Format,
+        pixels: &[u8],
+    ) -> (AppToplevel, AppShmBuffer) {
+        let host_idx = h.host.toplevel_count();
+        let toplevel = h.app.create_toplevel(title, app_id, None);
+        let xdg_id = toplevel.xdg_surface.id();
+        h.pump_until(DEFAULT_TIMEOUT, "toplevel configure", |h| {
+            h.app
+                .state
+                .toplevel_configures
+                .iter()
+                .any(|cfg| cfg.xdg_surface_id == xdg_id)
+        });
+        let serial = h
+            .app
+            .state
+            .toplevel_configures
+            .iter()
+            .find(|cfg| cfg.xdg_surface_id == xdg_id)
+            .expect("configure must exist")
+            .serial;
+        toplevel.xdg_surface.ack_configure(serial);
+        toplevel
+            .xdg_surface
+            .set_window_geometry(0, 0, width, height);
+        let buf = h.app.create_shm_buffer(width, height, format, pixels);
+        toplevel.surface.attach(Some(&buf.wl_buffer), 0, 0);
+        toplevel.surface.damage_buffer(0, 0, width, height);
+        toplevel.surface.commit();
+        h.app.flush();
+        h.pump_until(DEFAULT_TIMEOUT, "toplevel buffer on host", |h| {
+            h.host.toplevel_count() > host_idx
+                && h.host
+                    .toplevel_buffer(host_idx)
+                    .is_some_and(|snap| snap.commit_count >= 1)
+        });
+        (toplevel, buf)
+    }
+
+    // Part A: Start in Lossless, switch live into `CompressionMode::Video` via
+    // `wprsc-ctrl.sock`, verify immediate AV1 delivery on opaque UI surfaces
+    // (bypassing photo/warmup/link gates), verify translucent/tiny/cursor
+    // surfaces stay on speshka, verify concurrent encoder cap enforcement and
+    // teardown on destroy/mode switch, and verify default idle lossless refresh.
+    {
+        let options = ClientOptions {
+            compression_mode: CompressionMode::Lossless,
+            tile_cache_l2: TileCacheConfig::DEFAULT,
+            ..ClientOptions::default()
+        };
+        let mut h = E2eHarness::new("full-av1-mode-live", options);
+        assert!(h.server.state().peer_supports_av1());
+
+        // Strict automatic-hybrid gates (`enabled: false`, high `enter_frames`,
+        // low `max_bandwidth_bps`) plus tight concurrent encoder cap (`2`).
+        // Use a generous `exit_idle_ms` while setting up windows so cold SVT-AV1
+        // init never triggers idle exit prematurely; step 6 lowers it to 150ms.
+        h.server
+            .state_mut()
+            .set_video_mode_config(VideoModeConfig {
+                enabled: false,
+                enter_frames: 30,
+                min_photo_pct: 95,
+                max_bandwidth_bps: 1_000_000,
+                exit_idle_ms: 5_000,
+                max_concurrent_encoders: 2,
+                max_encoder_memory_mib: 32,
+                max_encoder_threads: 2,
+                preset: 12,
+                ..VideoModeConfig::default()
+            })
+            .unwrap();
+
+        let wprsd_ctrl = h.temp_dir_path().join("wprsd-ctrl.sock");
+        let _wprsd_ctrl_guard = h.server.start_control_socket(&wprsd_ctrl);
+        let wprsc_ctrl = h.temp_dir_path().join("wprsc-ctrl.sock");
+        let _wprsc_ctrl_guard = h
+            .client
+            .as_ref()
+            .expect("client must be connected")
+            .start_control_socket(&wprsc_ctrl);
+
+        // Switch live into opt-in full-AV1 mode via `wprsc-ctrl.sock`.
+        let reply = send_control_while_pumping(
+            &mut h,
+            &wprsc_ctrl,
+            serde_json::to_string(&WprscControlRequest::SetCompressionMode {
+                mode: CompressionMode::Video,
+                adaptive_hybrid: None,
+            })
+            .unwrap(),
+        )
+        .expect("set_compression_mode to Video must succeed");
+        assert_eq!(
+            serde_json::from_str::<ModeDe>(&reply).unwrap().0,
+            CompressionMode::Video
+        );
+        h.pump_until(DEFAULT_TIMEOUT, "wprsd applies Video mode", |h| {
+            h.server.state().compression_mode == CompressionMode::Video
+        });
+
+        let info_before: WprsdInfo = serde_json::from_str(
+            &send_control_while_pumping(
+                &mut h,
+                &wprsd_ctrl,
+                serde_json::to_string(&WprsdControlRequest::Info).unwrap(),
+            )
+            .expect("wprsd info must succeed"),
+        )
+        .unwrap();
+        assert_eq!(info_before.compression_mode, CompressionMode::Video);
+        assert_eq!(
+            info_before.effective_compression_mode,
+            CompressionMode::Video
+        );
+        assert_eq!(info_before.av1_encoders_active, 0);
+        assert_eq!(info_before.av1_encoders_max, 2);
+        assert!(!info_before.client_video_only);
+
+        // 1. Opaque `Xrgb8888` flat desktop/UI window (0% photo content, 1 frame)
+        //    must immediately encode via AV1 (slot #1).
+        let (w, h_px) = (256usize, 192usize);
+        let ui_frame1 = make_mixed_frame(w, h_px, 0, 1);
+        let (win1, _win1_buf) = map_toplevel_with_format(
+            &mut h,
+            "Opaque UI Window 1",
+            "org.wprs.e2e.av1.win1",
+            w as i32,
+            h_px as i32,
+            wl_shm::Format::Xrgb8888,
+            &ui_frame1,
+        );
+        h.pump_until(DEFAULT_TIMEOUT, "win1 AV1 frame encoded", |h| {
+            let info = h.server.state().collect_info();
+            info.frame_counters.video_frames_encoded >= 1 && info.av1_encoders_active == 1
+        });
+        let win1_decoded = h
+            .host
+            .toplevel_buffer(0)
+            .expect("win1 host buffer must exist");
+        assert!(
+            rgb_psnr(&ui_frame1, &win1_decoded.pixels) >= 25.0,
+            "win1 AV1 decoded output must closely match source"
+        );
+
+        // 2. Opaque `Argb8888` window (all pixels alpha = 0xFF) must also immediately
+        //    encode via AV1 (slot #2).
+        let win2_frame = make_mixed_frame(w, h_px, 0, 9);
+        let (win2, _win2_buf) = map_toplevel_with_format(
+            &mut h,
+            "Opaque ARGB Window 2",
+            "org.wprs.e2e.av1.win2",
+            w as i32,
+            h_px as i32,
+            wl_shm::Format::Argb8888,
+            &win2_frame,
+        );
+        h.pump_until(DEFAULT_TIMEOUT, "win2 mapped and encoded via AV1", |h| {
+            let info = h.server.state().collect_info();
+            info.frame_counters.video_frames_encoded >= 2 && info.av1_encoders_active == 2
+        });
+        let host_win2 = h.host.toplevel_surface(1);
+
+        // 3. Encoder pool caps (`max_concurrent_encoders = 2`,
+        //    `max_encoder_memory_mib = 32`):
+        //    (a) An opaque `1344x1024` window exceeds the 32 MiB RSS cap
+        //        (`~33 MiB > 32 MiB`), so it must ALWAYS fall back cleanly to
+        //        lossless `speshka` regardless of wall-clock timing.
+        let video_count_before_rss_overflow = h
+            .server
+            .state()
+            .collect_info()
+            .frame_counters
+            .video_frames_encoded;
+        let (rss_w, rss_h) = (1344usize, 1024usize);
+        let mut rss_frame = vec![0u8; rss_w * rss_h * 4];
+        for px in rss_frame.as_chunks_mut::<4>().0 {
+            *px = [0x33, 0x66, 0x99, 0xFF];
+        }
+        let rss_idx = h.host.toplevel_count();
+        let (win_rss, _win_rss_buf) = map_toplevel_with_format(
+            &mut h,
+            "RSS Overflow Window",
+            "org.wprs.e2e.av1.rss_overflow",
+            rss_w as i32,
+            rss_h as i32,
+            wl_shm::Format::Xrgb8888,
+            &rss_frame,
+        );
+        let info_rss = h.server.state().collect_info();
+        assert_eq!(info_rss.av1_encoders_active, 2);
+        assert_eq!(
+            info_rss.frame_counters.video_frames_encoded, video_count_before_rss_overflow,
+            "RSS-overflow window must deterministically fall back to speshka"
+        );
+        assert_eq!(
+            h.host
+                .toplevel_buffer(rss_idx)
+                .expect("rss overflow fallback buffer must arrive")
+                .pixels,
+            rss_frame
+        );
+        win_rss.destroy();
+        h.app.flush();
+        h.pump_until(DEFAULT_TIMEOUT, "win_rss destroyed", |h| {
+            h.host.toplevel_count() == 2
+        });
+
+        //    (b) Mapping a 3rd `256x192` opaque window must NEVER exceed
+        //        `av1_encoders_max == 2` (either falling back to lossless
+        //        `speshka` within the 500ms cooldown or LRU-evicting an idle
+        //        slot past cooldown).
+        let video_count_before_win3 = h
+            .server
+            .state()
+            .collect_info()
+            .frame_counters
+            .video_frames_encoded;
+        let win3_frame = make_mixed_frame(w, h_px, 0, 17);
+        let (win3, _win3_buf) = map_toplevel_with_format(
+            &mut h,
+            "Overflow Window 3",
+            "org.wprs.e2e.av1.win3",
+            w as i32,
+            h_px as i32,
+            wl_shm::Format::Xrgb8888,
+            &win3_frame,
+        );
+        let info_overflow = h.server.state().collect_info();
+        assert_eq!(
+            info_overflow.av1_encoders_active, 2,
+            "av1_encoders_active {} must stay bounded by max {}",
+            info_overflow.av1_encoders_active, info_overflow.av1_encoders_max
+        );
+        let win3_host_pixels = &h
+            .host
+            .toplevel_buffer(2)
+            .expect("win3 buffer must arrive")
+            .pixels;
+        if info_overflow.frame_counters.video_frames_encoded == video_count_before_win3 {
+            assert_eq!(win3_host_pixels, &win3_frame);
+        } else {
+            assert!(
+                rgb_psnr(&win3_frame, win3_host_pixels) >= 25.0,
+                "LRU-admitted win3 AV1 output must closely match source"
+            );
+        }
+
+        // 4. Translucent `Argb8888` overlay (alpha = 0x80) and tiny `48x48` window
+        //    must stay on lossless speshka even with free encoder slots.
+        win1.destroy();
+        win3.destroy();
+        h.app.flush();
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "win1 and win3 destroy releases AV1 slots",
+            |h| {
+                h.host.toplevel_count() == 1
+                    && h.server.state().collect_info().av1_encoders_active <= 1
+            },
+        );
+
+        let video_before_non_av1 = h
+            .server
+            .state()
+            .collect_info()
+            .frame_counters
+            .video_frames_encoded;
+
+        let mut translucent_frame = make_pattern_frame(w, h_px, 41);
+        for px in translucent_frame.as_chunks_mut::<4>().0 {
+            px[3] = 0x80;
+        }
+        let trans_idx = h.host.toplevel_count();
+        let (trans_win, _trans_buf) = map_toplevel_with_format(
+            &mut h,
+            "Translucent Overlay",
+            "org.wprs.e2e.av1.trans",
+            w as i32,
+            h_px as i32,
+            wl_shm::Format::Argb8888,
+            &translucent_frame,
+        );
+        assert_eq!(
+            h.host.toplevel_buffer(trans_idx).unwrap().pixels,
+            translucent_frame
+        );
+
+        let mut tiny_frame = make_pattern_frame(48, 48, 53);
+        for px in tiny_frame.as_chunks_mut::<4>().0 {
+            px[3] = 0xFF;
+        }
+        let (tiny_win, _tiny_buf) = map_toplevel_with_format(
+            &mut h,
+            "Tiny Window",
+            "org.wprs.e2e.av1.tiny",
+            48,
+            48,
+            wl_shm::Format::Xrgb8888,
+            &tiny_frame,
+        );
+        let tiny_idx = h.host.toplevel_count() - 1;
+        assert_eq!(h.host.toplevel_buffer(tiny_idx).unwrap().pixels, tiny_frame);
+
+        // 5. `64x64` opaque `Xrgb8888` cursor (`Role::Cursor`) must stay on speshka.
+        h.host.clear_cursor_events();
+        h.host.pointer_motion(&host_win2, 10.0, 10.0);
+        h.pump_until(DEFAULT_TIMEOUT, "pointer enter on win2", |h| {
+            h.app.last_pointer_enter_serial().is_some()
+        });
+        let enter_serial = h.app.last_pointer_enter_serial().unwrap();
+        let cursor_surface = h.app.create_surface();
+        h.app
+            .set_cursor_surface(enter_serial, Some(&cursor_surface), 8, 8);
+        h.roundtrip_app();
+        let cursor_pixels = make_pattern_frame(64, 64, 67);
+        let cursor_buf = h
+            .app
+            .create_shm_buffer(64, 64, wl_shm::Format::Xrgb8888, &cursor_pixels);
+        cursor_surface.attach(Some(&cursor_buf.wl_buffer), 0, 0);
+        cursor_surface.damage_buffer(0, 0, 64, 64);
+        cursor_surface.commit();
+        h.app.flush();
+        h.pump_until(DEFAULT_TIMEOUT, "cursor surface arrives on host", |h| {
+            !h.host.cursor_events().is_empty()
+        });
+
+        assert_eq!(
+            h.server
+                .state()
+                .collect_info()
+                .frame_counters
+                .video_frames_encoded,
+            video_before_non_av1,
+            "translucent, tiny (<64x64), and cursor surfaces must stay on speshka"
+        );
+
+        // 6. Default `video_only: false` preserves idle lossless speshka refresh
+        //    on win2 after motion pauses past `exit_idle_ms`.
+        h.server
+            .state_mut()
+            .set_video_mode_config(VideoModeConfig {
+                enabled: false,
+                enter_frames: 30,
+                min_photo_pct: 95,
+                max_bandwidth_bps: 1_000_000,
+                exit_idle_ms: 150,
+                max_concurrent_encoders: 2,
+                max_encoder_threads: 2,
+                preset: 12,
+                ..VideoModeConfig::default()
+            })
+            .unwrap();
+        let win2_frame_b = make_mixed_frame(w, h_px, 0, 10);
+        let win2_buf_b = h.app.create_shm_buffer(
+            w as i32,
+            h_px as i32,
+            wl_shm::Format::Argb8888,
+            &win2_frame_b,
+        );
+        win2.surface.attach(Some(&win2_buf_b.wl_buffer), 0, 0);
+        win2.surface.damage_buffer(0, 0, w as i32, h_px as i32);
+        win2.surface.commit();
+        h.app.flush();
+        h.pump_until(DEFAULT_TIMEOUT, "win2 idle lossless refresh fires", |h| {
+            h.server
+                .state()
+                .collect_info()
+                .frame_counters
+                .video_idle_lossless_refreshes
+                >= 1
+        });
+        assert_eq!(
+            h.server.state().collect_info().av1_encoders_active,
+            0,
+            "idle lossless refresh must release the AV1 encoder slot"
+        );
+
+        // Switch back to Lossless via `wprsd-ctrl.sock`.
+        let reset_reply = send_control_while_pumping(
+            &mut h,
+            &wprsd_ctrl,
+            serde_json::to_string(&WprsdControlRequest::SetCompressionMode {
+                mode: CompressionMode::Lossless,
+                adaptive_hybrid: None,
+            })
+            .unwrap(),
+        )
+        .expect("wprsd set_compression_mode back to Lossless must succeed");
+        assert_eq!(
+            serde_json::from_str::<ModeDe>(&reset_reply).unwrap().0,
+            CompressionMode::Lossless
+        );
+        drop((win2, trans_win, tiny_win, cursor_surface));
+    }
+
+    // Part B: Client advertising `video_only: true` suppresses idle lossless
+    // `speshka` refreshes on video-encoded surfaces while still delivering
+    // immediate AV1 frames under `CompressionMode::Video`.
+    {
+        let options = ClientOptions {
+            compression_mode: CompressionMode::Video,
+            tile_cache_l2: TileCacheConfig::DEFAULT,
+            ..ClientOptions::default()
+        };
+        let mut h = E2eHarness::with_config(
+            "full-av1-video-only",
+            options,
+            E2eConfig {
+                allow_local_shm: false,
+                supported_video_codecs: vec![VideoCodec::Av1],
+                video_only: true,
+                dmabuf_config: DmabufConfig::off(),
+            },
+        );
+        h.server
+            .state_mut()
+            .set_video_mode_config(VideoModeConfig {
+                enabled: false,
+                exit_idle_ms: 100,
+                max_concurrent_encoders: 2,
+                max_encoder_threads: 2,
+                preset: 12,
+                ..VideoModeConfig::default()
+            })
+            .unwrap();
+
+        let info = h.server.state().collect_info();
+        assert_eq!(info.compression_mode, CompressionMode::Video);
+        assert!(info.peer_supports_av1);
+        assert!(info.client_video_only);
+
+        let (w, h_px) = (256usize, 192usize);
+        let frame = make_mixed_frame(w, h_px, 0, 3);
+        let (win, _buf) = map_toplevel_with_format(
+            &mut h,
+            "Video Only Window",
+            "org.wprs.e2e.av1.video_only",
+            w as i32,
+            h_px as i32,
+            wl_shm::Format::Xrgb8888,
+            &frame,
+        );
+        h.pump_until(
+            DEFAULT_TIMEOUT,
+            "video_only AV1 frame encoded and acked",
+            |h| {
+                let info = h.server.state().collect_info();
+                info.frame_counters.video_frames_encoded >= 1
+                    && info.in_flight_frames == 0
+                    && info.av1_encoders_active == 1
+            },
+        );
+        let commits_after_av1 = h.host.toplevel_buffer(0).unwrap().commit_count;
+
+        // Pump for well over `exit_idle_ms` (100ms) and verify zero idle
+        // lossless speshka refreshes are ever emitted.
+        let deadline = Instant::now() + Duration::from_millis(350);
+        while Instant::now() < deadline {
+            h.pump_once();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let info_idle = h.server.state().collect_info();
+        assert_eq!(
+            info_idle.frame_counters.video_idle_lossless_refreshes, 0,
+            "video_only client must never receive idle lossless speshka refreshes"
+        );
+        assert_eq!(
+            h.host.toplevel_buffer(0).unwrap().commit_count,
+            commits_after_av1,
+            "no extra speshka refresh commit may arrive on video_only client"
+        );
+        drop(win);
+    }
+}

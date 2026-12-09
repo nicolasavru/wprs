@@ -185,7 +185,7 @@ fn verify_decoded_frame(
     let height = metadata.height as usize;
     let src_stride = metadata.stride as usize;
     match mode {
-        CompressionMode::Lossless => {
+        CompressionMode::Lossless | CompressionMode::Video => {
             assert_lossless_exact(
                 src,
                 src_stride,

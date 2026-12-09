@@ -1077,9 +1077,9 @@ fn filter_tile<const HAS_ALPHA: bool>(
     state: &mut CompressorWorkerState,
 ) -> TilePayload {
     match mode {
-        CompressionMode::Lossless => TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
-            tier, img, rect, meta.tile, state,
-        )),
+        CompressionMode::Lossless | CompressionMode::Video => TilePayload::Leaf(
+            filter_lossless_leaf::<HAS_ALPHA>(tier, img, rect, meta.tile, state),
+        ),
         CompressionMode::Hybrid { quality, subsamp } => filter_hybrid_tile::<HAS_ALPHA>(
             tier,
             img,

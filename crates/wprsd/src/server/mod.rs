@@ -136,12 +136,20 @@ use wprs_proto::url_open;
 use wprs_proto::utils::LogReloader;
 use crate::serial_map::SerialMap;
 #[cfg(feature = "av1")]
+use crate::video::pool::AcquireOutcome;
+#[cfg(feature = "av1")]
+use crate::video::pool::Av1EncoderPool;
+#[cfg(feature = "av1")]
+use crate::video::pool::Av1PoolLimits;
+#[cfg(feature = "av1")]
 use crate::video::svt_av1::Av1Encoder;
 use crate::video::tracker::ActiveVideoRegion;
 #[cfg(feature = "av1")]
 use crate::video::tracker::SpeshkaFrameObservation;
 #[cfg(feature = "av1")]
 use crate::video::tracker::VideoModeTracker;
+#[cfg(feature = "av1")]
+use crate::video::tracker::VideoPolicy;
 
 pub mod client_handlers;
 pub mod data_device;
@@ -792,17 +800,13 @@ pub(crate) struct SessionSurfaceState {
     /// Per-surface AV1 video-mode classification, ABR, and auto-downscale state.
     #[cfg(feature = "av1")]
     pub(crate) video_tracker: VideoModeTracker,
-    /// Lazily initialized per-surface SVT-AV1 encoder (dropped immediately on
-    /// idle exit, pause, destroy, or switch back to `speshka`).
-    #[cfg(feature = "av1")]
-    pub(crate) video_encoder: Option<Av1Encoder>,
 }
 
 impl SessionSurfaceState {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         #[cfg(feature = "av1")]
-        let video_empty = self.video_tracker.is_empty() && self.video_encoder.is_none();
+        let video_empty = self.video_tracker.is_empty();
         #[cfg(not(feature = "av1"))]
         let video_empty = true;
         self.synced_buffer.is_none()
@@ -993,6 +997,9 @@ pub(crate) struct ClientSession {
     pub(crate) session_locked: bool,
     pub(crate) file_dnd_enabled: bool,
     pub(crate) peer_supports_av1: bool,
+    pub(crate) client_video_only: bool,
+    #[cfg(feature = "av1")]
+    pub(crate) video_encoder_pool: Av1EncoderPool<Av1Encoder>,
     /// Per-session frame compression mode negotiated via
     /// [`Event::SetCompressionMode`]; resets to [`CompressionMode::Lossless`]
     /// on every new client session.
@@ -1014,6 +1021,8 @@ impl ClientSession {
         base_framerate_hz: u32,
         peer_supports_av1: bool,
         local_fd_channel: Option<OwnedFd>,
+        client_video_only: bool,
+        #[cfg(feature = "av1")] video_mode: &VideoModeConfig,
     ) -> Self {
         let shared_fd_channel = local_fd_channel.map(LocalFdChannel::new);
         let local_shm = shared_fd_channel.clone().map(LocalShmServerPool::new);
@@ -1045,6 +1054,11 @@ impl ClientSession {
             session_locked: false,
             file_dnd_enabled: false,
             peer_supports_av1,
+            client_video_only,
+            #[cfg(feature = "av1")]
+            video_encoder_pool: Av1EncoderPool::new(Av1PoolLimits::from_video_mode_config(
+                video_mode,
+            )),
             compression_mode: base_mode,
             local_fd_channel: shared_fd_channel,
             local_shm,
@@ -1102,13 +1116,87 @@ impl ClientSession {
     }
 
     #[cfg(feature = "av1")]
-    pub(crate) fn drop_all_video_encoders(&mut self) {
+    fn finish_evicted_video_encoders(&mut self, evicted: Vec<(WlSurfaceId, Option<Av1Encoder>)>) {
         let mut dropped_any = false;
-        self.surfaces.retain(|_, surface_state| {
-            surface_state.video_tracker.exit_to_speshka();
-            if surface_state.video_encoder.take().is_some() {
+        for (evicted_id, encoder) in evicted {
+            if encoder.is_some() {
+                drop(encoder);
                 dropped_any = true;
             }
+            self.clear_surface_field(evicted_id, |s| {
+                s.video_tracker.exit_to_speshka();
+            });
+        }
+        if dropped_any {
+            release_freed_heap_memory();
+        }
+    }
+
+    #[cfg(feature = "av1")]
+    pub(crate) fn reconfigure_video_encoder_pool(&mut self, config: &VideoModeConfig) {
+        let evicted = self
+            .video_encoder_pool
+            .reconfigure(Av1PoolLimits::from_video_mode_config(config));
+        self.finish_evicted_video_encoders(evicted);
+    }
+
+    #[cfg(feature = "av1")]
+    pub(crate) fn acquire_video_encoder_for_dispatch(
+        &mut self,
+        surface_id: WlSurfaceId,
+        encoded_width: u32,
+        encoded_height: u32,
+        now: Instant,
+    ) -> Option<Option<Av1Encoder>> {
+        match self.video_encoder_pool.acquire_for_dispatch(
+            surface_id,
+            encoded_width,
+            encoded_height,
+            now,
+        ) {
+            AcquireOutcome::Acquired { encoder, evicted } => {
+                self.finish_evicted_video_encoders(evicted);
+                Some(encoder)
+            },
+            AcquireOutcome::FallbackToSpeshka => None,
+        }
+    }
+
+    #[cfg(feature = "av1")]
+    pub(crate) fn is_surface_subrect_video(&self, surface_id: WlSurfaceId) -> bool {
+        self.surfaces
+            .get(&surface_id)
+            .is_some_and(|s| s.video_tracker.active_subrect().is_some())
+    }
+
+    #[cfg(feature = "av1")]
+    pub(crate) fn drop_subrect_video_encoders(&mut self) {
+        let subrect_ids: Vec<WlSurfaceId> = self
+            .surfaces
+            .iter()
+            .filter_map(|(&id, s)| s.video_tracker.active_subrect().map(|_| id))
+            .collect();
+        let mut dropped_any = false;
+        for id in subrect_ids {
+            if self.video_encoder_pool.release(id).is_some() {
+                dropped_any = true;
+            }
+            self.clear_surface_field(id, |s| {
+                s.video_tracker.exit_to_speshka();
+            });
+        }
+        if dropped_any {
+            release_freed_heap_memory();
+        }
+    }
+
+    #[cfg(feature = "av1")]
+    pub(crate) fn drop_all_video_encoders(&mut self) {
+        let dropped = self.video_encoder_pool.clear();
+        let dropped_any = !dropped.is_empty();
+        drop(dropped);
+        self.surfaces.retain(|_, surface_state| {
+            surface_state.video_tracker.exit_to_speshka();
             !surface_state.is_empty()
         });
         if dropped_any {
@@ -1121,12 +1209,11 @@ impl ClientSession {
 
     #[cfg(feature = "av1")]
     pub(crate) fn reset_all_video_state(&mut self) {
-        let mut dropped_any = false;
+        let dropped = self.video_encoder_pool.clear();
+        let dropped_any = !dropped.is_empty();
+        drop(dropped);
         self.surfaces.retain(|_, surface_state| {
             surface_state.video_tracker.reset_all();
-            if surface_state.video_encoder.take().is_some() {
-                dropped_any = true;
-            }
             !surface_state.is_empty()
         });
         if dropped_any {
@@ -1139,12 +1226,10 @@ impl ClientSession {
 
     #[cfg(feature = "av1")]
     pub(crate) fn clear_surface_video_state(&mut self, surface_id: WlSurfaceId) {
-        let dropped = self
-            .clear_surface_field(surface_id, |s| {
-                s.video_tracker.reset_all();
-                s.video_encoder.take().is_some()
-            })
-            .unwrap_or(false);
+        let dropped = self.video_encoder_pool.release(surface_id).is_some();
+        self.clear_surface_field(surface_id, |s| {
+            s.video_tracker.reset_all();
+        });
         if dropped {
             release_freed_heap_memory();
         }
@@ -1155,12 +1240,10 @@ impl ClientSession {
 
     #[cfg(feature = "av1")]
     pub(crate) fn drop_surface_video_encoder(&mut self, surface_id: WlSurfaceId) {
-        let dropped = self
-            .clear_surface_field(surface_id, |s| {
-                s.video_tracker.exit_to_speshka();
-                s.video_encoder.take().is_some()
-            })
-            .unwrap_or(false);
+        let dropped = self.video_encoder_pool.release(surface_id).is_some();
+        self.clear_surface_field(surface_id, |s| {
+            s.video_tracker.exit_to_speshka();
+        });
         if dropped {
             release_freed_heap_memory();
         }
@@ -1168,12 +1251,6 @@ impl ClientSession {
 
     #[cfg(not(feature = "av1"))]
     pub(crate) fn drop_surface_video_encoder(&mut self, _surface_id: WlSurfaceId) {}
-
-    #[cfg(feature = "av1")]
-    pub(crate) fn take_video_encoder(&mut self, surface_id: WlSurfaceId) -> Option<Av1Encoder> {
-        self.clear_surface_field(surface_id, |s| s.video_encoder.take())
-            .flatten()
-    }
 
     fn clear_surface_field<T>(
         &mut self,
@@ -1345,6 +1422,10 @@ impl ClientSession {
         let was_deferred = self.frame_backpressure.remove_deferred(surface_id);
         if let Some(pool) = self.local_shm.as_mut() {
             pool.invalidate_surface(surface_id);
+        }
+        #[cfg(feature = "av1")]
+        if self.video_encoder_pool.release(surface_id).is_some() {
+            release_freed_heap_memory();
         }
         if self
             .last_pointer_pos
@@ -2277,7 +2358,11 @@ impl WprsServerState {
         }
         let disabled = !config.enabled;
         self.video_mode = config;
-        if disabled {
+        #[cfg(feature = "av1")]
+        if let Some(session) = self.session.as_mut() {
+            session.reconfigure_video_encoder_pool(&self.video_mode);
+        }
+        if disabled && !matches!(self.compression_mode, CompressionMode::Video) {
             if let Some(session) = self.session.as_mut() {
                 session.drop_all_video_encoders();
             }
@@ -2286,6 +2371,16 @@ impl WprsServerState {
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "av1")]
+    #[inline]
+    pub(crate) fn video_policy(&self) -> VideoPolicy {
+        if matches!(self.compression_mode, CompressionMode::Video) {
+            VideoPolicy::FullAv1
+        } else {
+            VideoPolicy::AutoHybrid
+        }
     }
 
     /// Returns whether both this `wprsd` build and the active connected `wprsc`
@@ -2470,18 +2565,55 @@ impl WprsServerState {
         if self.compression_mode == mode {
             return;
         }
+        let prev_mode = self.compression_mode;
         self.compression_mode = mode;
+        #[cfg(not(feature = "av1"))]
+        if matches!(mode, CompressionMode::Video) {
+            self.logged_av1_unavailable = true;
+            warn!(
+                "CompressionMode::Video requested, but this wprsd build does not include the `av1` feature; falling back to lossless speshka encoding."
+            );
+        }
+        #[cfg(feature = "av1")]
+        let mut discard_in_flight_encoder = matches!(mode, CompressionMode::Lossless)
+            || (matches!(prev_mode, CompressionMode::Video)
+                && matches!(mode, CompressionMode::Hybrid { .. }));
+        #[cfg(not(feature = "av1"))]
+        let discard_in_flight_encoder = matches!(mode, CompressionMode::Lossless);
         if let Some(session) = self.session.as_mut() {
+            #[cfg(feature = "av1")]
+            if matches!(mode, CompressionMode::Video) && !session.peer_supports_av1 {
+                info!(
+                    "CompressionMode::Video requested, but connected client did not advertise AV1 support; falling back to lossless speshka encoding."
+                );
+            }
             session.compression_mode = mode;
             session.link_estimator.set_base_mode(mode);
             session.clear_all_degraded_quads();
-            if matches!(mode, CompressionMode::Lossless) {
-                session.reset_all_video_state();
+            match mode {
+                CompressionMode::Lossless => {
+                    session.reset_all_video_state();
+                },
+                CompressionMode::Hybrid { .. } if matches!(prev_mode, CompressionMode::Video) => {
+                    session.drop_all_video_encoders();
+                },
+                CompressionMode::Video => {
+                    #[cfg(feature = "av1")]
+                    {
+                        if let Some(in_flight) = &self.encode_in_flight
+                            && session.is_surface_subrect_video(in_flight.surface_id)
+                        {
+                            discard_in_flight_encoder = true;
+                        }
+                        session.drop_subrect_video_encoders();
+                    }
+                },
+                CompressionMode::Hybrid { .. } => {},
             }
         }
         if let Some(in_flight) = &mut self.encode_in_flight {
             in_flight.clear_degraded_on_return = true;
-            if matches!(mode, CompressionMode::Lossless) {
+            if discard_in_flight_encoder {
                 in_flight.mark_discard_video_encoder();
             }
         }
@@ -2538,10 +2670,17 @@ impl WprsServerState {
         };
 
         let mut shadow_buffers = ShadowBufferSummary::default();
+        let av1_encoders_max = if cfg!(feature = "av1") {
+            self.video_mode.max_concurrent_encoders
+        } else {
+            0
+        };
         let (
             effective_compression_mode,
             adaptive_tier,
             peer_supports_av1,
+            av1_encoders_active,
+            client_video_only,
             session_locked,
             file_dnd_enabled,
             in_flight_frames,
@@ -2571,13 +2710,16 @@ impl WprsServerState {
                     }
                 }
                 #[cfg(feature = "av1")]
-                let video_active_surfaces = session
-                    .surfaces
-                    .values()
-                    .filter(|surface| surface.video_tracker.is_active())
-                    .count();
+                let (video_active_surfaces, av1_encoders_active) = (
+                    session
+                        .surfaces
+                        .values()
+                        .filter(|surface| surface.video_tracker.is_active())
+                        .count(),
+                    session.video_encoder_pool.active_count(),
+                );
                 #[cfg(not(feature = "av1"))]
-                let video_active_surfaces = 0usize;
+                let (video_active_surfaces, av1_encoders_active) = (0usize, 0usize);
 
                 let status = session
                     .link_estimator
@@ -2605,6 +2747,8 @@ impl WprsServerState {
                     status.active_mode,
                     adaptive_tier,
                     session.peer_supports_av1,
+                    av1_encoders_active,
+                    session.client_video_only,
                     session.session_locked,
                     session.file_dnd_enabled,
                     session.frame_backpressure.in_flight_count(),
@@ -2618,6 +2762,8 @@ impl WprsServerState {
             None => (
                 self.compression_mode,
                 None,
+                false,
+                0,
                 false,
                 false,
                 false,
@@ -2657,6 +2803,9 @@ impl WprsServerState {
             adaptive_tier,
             video_mode_enabled: self.video_mode.enabled,
             peer_supports_av1,
+            av1_encoders_active,
+            av1_encoders_max,
+            client_video_only,
             session_locked,
             file_dnd_enabled,
             in_flight_frames,
@@ -3192,80 +3341,116 @@ impl WprsServerState {
         }
 
         #[cfg(feature = "av1")]
-        if let Some(session) = self.session.as_mut()
-            && session.conn_id == in_flight.conn_id
         {
-            match done.outcome {
-                EncodeJobOutcome::Tiles {
-                    is_hybrid_frame,
-                    dirty_pixels,
-                    photo_pixels,
-                    dirty_photo_tiles,
-                    had_copy_rects,
-                    has_translucent_alpha,
-                    content_type,
-                    ..
-                } => {
-                    if is_hybrid_frame
-                        && !in_flight.discard_shadow
-                        && matches!(session.compression_mode, CompressionMode::Hybrid { .. })
-                        && self.video_mode.enabled
-                        && session.peer_supports_av1
-                    {
-                        let link = session
-                            .link_estimator
-                            .video_link_snapshot(session.frame_backpressure.in_flight_count());
-                        if let Some(surface_state) = session.surfaces.get_mut(&done.surface_id) {
-                            surface_state.video_tracker.observe_speshka_frame(
-                                &self.video_mode,
-                                SpeshkaFrameObservation {
-                                    width: display_w,
-                                    height: display_h,
-                                    dirty_pixels,
-                                    photo_pixels,
-                                    had_copy_rects,
-                                    has_translucent_alpha,
-                                    content_type,
-                                    dirty_photo_tiles: &dirty_photo_tiles,
-                                    now,
-                                },
-                                link,
-                            );
-                        }
-                    }
-                },
-                EncodeJobOutcome::Video {
-                    dst_rect,
-                    encoder,
-                    encode_duration,
-                    failed,
-                } => {
-                    if failed {
-                        if let Some(surface_state) = session.surfaces.get_mut(&done.surface_id) {
-                            surface_state.video_tracker.exit_to_speshka();
-                            surface_state.video_encoder = None;
-                        }
-                    } else {
-                        session.video_frames_encoded += 1;
-                        if !in_flight.discard_shadow
-                            && !in_flight.discard_video_encoder
+            let policy = self.video_policy();
+            let same_session = self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.conn_id == in_flight.conn_id);
+            if same_session {
+                let session = self.session.as_mut().expect("checked same_session above");
+                match done.outcome {
+                    EncodeJobOutcome::Tiles {
+                        is_hybrid_frame,
+                        dirty_pixels,
+                        photo_pixels,
+                        dirty_photo_tiles,
+                        had_copy_rects,
+                        has_translucent_alpha,
+                        content_type,
+                        cache_hits,
+                        ..
+                    } => {
+                        if is_hybrid_frame
+                            && !in_flight.discard_shadow
+                            && matches!(self.compression_mode, CompressionMode::Hybrid { .. })
                             && self.video_mode.enabled
                             && session.peer_supports_av1
+                        {
+                            let link = session
+                                .link_estimator
+                                .video_link_snapshot(session.frame_backpressure.in_flight_count());
+                            if let Some(surface_state) = session.surfaces.get_mut(&done.surface_id)
+                            {
+                                surface_state.video_tracker.observe_speshka_frame(
+                                    &self.video_mode,
+                                    SpeshkaFrameObservation {
+                                        width: display_w,
+                                        height: display_h,
+                                        dirty_pixels,
+                                        photo_pixels,
+                                        had_copy_rects,
+                                        has_translucent_alpha,
+                                        content_type,
+                                        dirty_photo_tiles: &dirty_photo_tiles,
+                                        now,
+                                    },
+                                    link,
+                                );
+                            }
+                        } else if matches!(self.compression_mode, CompressionMode::Video)
+                            && !in_flight.discard_shadow
+                            && !has_translucent_alpha
+                            && cache_hits == 0
+                            && dirty_pixels
+                                >= u64::from(display_w).saturating_mul(u64::from(display_h))
                             && let Some(surface_state) = session.surfaces.get_mut(&done.surface_id)
                         {
-                            if let Some(enc) = encoder {
-                                surface_state.video_encoder = Some(enc);
-                            }
-                            surface_state.video_tracker.record_encode_duration(
-                                &self.video_mode,
-                                dst_rect.width,
-                                dst_rect.height,
-                                encode_duration,
-                                now,
-                            );
+                            surface_state.video_tracker.clear_translucent_fallback();
                         }
-                    }
-                },
+                    },
+                    EncodeJobOutcome::Video {
+                        dst_rect,
+                        encoder,
+                        encode_duration,
+                        failed,
+                    } => {
+                        let mode_allows_av1 = self.video_mode.enabled
+                            || matches!(self.compression_mode, CompressionMode::Video);
+                        let keep_slot = !failed
+                            && !in_flight.discard_shadow
+                            && !in_flight.discard_video_encoder
+                            && mode_allows_av1
+                            && session.peer_supports_av1;
+                        let dropped = session.video_encoder_pool.complete_dispatch(
+                            done.surface_id,
+                            encoder,
+                            now,
+                            keep_slot,
+                        );
+                        if dropped.is_some() {
+                            drop(dropped);
+                            release_freed_heap_memory();
+                        }
+                        if failed {
+                            session.clear_surface_field(done.surface_id, |s| {
+                                s.video_tracker.exit_to_speshka();
+                            });
+                        } else {
+                            session.video_frames_encoded += 1;
+                            if keep_slot
+                                && let Some(surface_state) =
+                                    session.surfaces.get_mut(&done.surface_id)
+                            {
+                                surface_state.video_tracker.record_encode_duration(
+                                    &self.video_mode,
+                                    policy,
+                                    dst_rect.width,
+                                    dst_rect.height,
+                                    encode_duration,
+                                    now,
+                                );
+                            }
+                        }
+                    },
+                }
+            } else if let EncodeJobOutcome::Video {
+                encoder: Some(encoder),
+                ..
+            } = done.outcome
+            {
+                drop(encoder);
+                release_freed_heap_memory();
             }
         }
         if let Some(pending) = in_flight.presentation_feedback.take() {

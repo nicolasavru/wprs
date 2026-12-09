@@ -820,12 +820,42 @@ pub fn icon_badge_color() -> impl Parser<Option<HostColor>> {
         .optional()
 }
 
-/// CLI/config selector for the frame compression mode (`lossless` vs `hybrid`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+/// CLI/config selector for the frame compression mode (`lossless`, `hybrid`, or
+/// `av1`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub enum CompressionKind {
     #[default]
     Lossless,
     Hybrid,
+    Video,
+}
+
+#[derive(Deserialize)]
+enum CompressionKindNamed {
+    #[serde(alias = "lossless")]
+    Lossless,
+    #[serde(alias = "hybrid")]
+    Hybrid,
+    #[serde(alias = "video", alias = "Av1", alias = "av1", alias = "AV1")]
+    Video,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CompressionKindRaw {
+    Named(CompressionKindNamed),
+    String(String),
+}
+
+impl<'de> Deserialize<'de> for CompressionKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match CompressionKindRaw::deserialize(deserializer)? {
+            CompressionKindRaw::Named(CompressionKindNamed::Lossless) => Ok(Self::Lossless),
+            CompressionKindRaw::Named(CompressionKindNamed::Hybrid) => Ok(Self::Hybrid),
+            CompressionKindRaw::Named(CompressionKindNamed::Video) => Ok(Self::Video),
+            CompressionKindRaw::String(s) => Self::from_str(&s).map_err(serde::de::Error::custom),
+        }
+    }
 }
 
 impl fmt::Display for CompressionKind {
@@ -833,6 +863,7 @@ impl fmt::Display for CompressionKind {
         f.write_str(match self {
             Self::Lossless => "lossless",
             Self::Hybrid => "hybrid",
+            Self::Video => "av1",
         })
     }
 }
@@ -844,15 +875,21 @@ impl FromStr for CompressionKind {
         match s {
             "lossless" => Ok(Self::Lossless),
             "hybrid" => Ok(Self::Hybrid),
-            _ => bail!("invalid compression mode {s:?}: expected \"lossless\" or \"hybrid\""),
+            "av1" | "video" => Ok(Self::Video),
+            _ => {
+                bail!(
+                    "invalid compression mode {s:?}: expected \"lossless\", \"hybrid\", or \"av1\""
+                )
+            },
         }
     }
 }
 
 pub fn compression_mode() -> impl Parser<Option<CompressionKind>> {
     bpaf::long("compression-mode")
+        .long("mode")
         .argument::<String>("MODE")
-        .help("Frame compression mode: lossless (default) or hybrid (TextSafe TurboJPEG).")
+        .help("Frame compression mode: lossless (default), hybrid (TextSafe TurboJPEG), or av1 (full-AV1 video mode).")
         .parse(|s| CompressionKind::from_str(&s))
         .optional()
 }
@@ -1155,8 +1192,30 @@ impl TryFrom<AdaptiveHybridConfigRaw> for AdaptiveHybridConfig {
     }
 }
 
-/// Minimum pixel width or height eligible for AV1 video mode (`128` px).
+/// Minimum pixel width or height eligible for automatic hybrid AV1 video mode
+/// (`128` px).
 pub const MIN_VIDEO_MODE_DIM: u32 = 128;
+
+/// Minimum pixel width or height eligible for opt-in full-AV1 mode (`64` px,
+/// matching SVT-AV1's minimum frame dimension).
+pub const MIN_FULL_AV1_DIM: u32 = 64;
+
+/// Default maximum concurrent per-surface SVT-AV1 encoder instances allowed in
+/// a single session (`4`, bounding RSS in multi-window rootless sessions).
+pub const DEFAULT_MAX_CONCURRENT_AV1_ENCODERS: usize = 4;
+
+/// Hard upper bound on [`VideoModeConfig::max_concurrent_encoders`].
+pub const MAX_CONCURRENT_AV1_ENCODERS_LIMIT: usize = 16;
+
+/// Default estimated RSS budget across all concurrent SVT-AV1 encoder
+/// instances (`256` MiB; fits four 1080p encoders or one 4K + two 1080p).
+pub const DEFAULT_MAX_AV1_ENCODER_MEMORY_MIB: u32 = 256;
+
+/// Minimum allowed [`VideoModeConfig::max_encoder_memory_mib`] (`32` MiB).
+pub const MIN_AV1_ENCODER_MEMORY_MIB: u32 = 32;
+
+/// Maximum allowed [`VideoModeConfig::max_encoder_memory_mib`] (`4096` MiB).
+pub const MAX_AV1_ENCODER_MEMORY_MIB: u32 = 4096;
 
 /// Minimum SVT-AV1 RTC preset allowed in [`VideoModeConfig::preset`].
 pub const MIN_SVT_AV1_RTC_PRESET: i8 = 9;
@@ -1191,6 +1250,8 @@ struct VideoModeConfigRaw {
     preset: i8,
     min_bitrate_kbps: u32,
     max_bitrate_kbps: u32,
+    max_concurrent_encoders: usize,
+    max_encoder_memory_mib: u32,
 }
 
 impl Default for VideoModeConfigRaw {
@@ -1212,16 +1273,19 @@ impl Default for VideoModeConfigRaw {
             preset: cfg.preset,
             min_bitrate_kbps: cfg.min_bitrate_kbps,
             max_bitrate_kbps: cfg.max_bitrate_kbps,
+            max_concurrent_encoders: cfg.max_concurrent_encoders,
+            max_encoder_memory_mib: cfg.max_encoder_memory_mib,
         }
     }
 }
 
 /// RON-configurable per-surface AV1 video mode settings for `wprsd`.
 ///
-/// Engages independently per `wl_surface` / `wl_subsurface` when the client
+/// Engages automatically per `wl_surface` / `wl_subsurface` when the client
 /// negotiated `CompressionMode::Hybrid` and both content classification
 /// (sustained high-area non-`TextSafe` motion or `wp_content_type_v1::Video`,
-/// opaque, non-scrolling) and `LinkEstimator` link pressure qualify.
+/// opaque, non-scrolling) and `LinkEstimator` link pressure qualify, or directly
+/// for eligible opaque non-cursor surfaces under opt-in `CompressionMode::Video`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "VideoModeConfigRaw")]
 pub struct VideoModeConfig {
@@ -1261,6 +1325,12 @@ pub struct VideoModeConfig {
     pub min_bitrate_kbps: u32,
     /// Maximum ABR target bitrate (kbps).
     pub max_bitrate_kbps: u32,
+    /// Maximum number of concurrent per-surface SVT-AV1 encoder instances
+    /// retained across a session (`1..=16`, default `4`).
+    pub max_concurrent_encoders: usize,
+    /// Maximum estimated RSS budget (MiB) across all concurrent SVT-AV1 encoder
+    /// instances (`32..=4096`, default `256`).
+    pub max_encoder_memory_mib: u32,
 }
 
 impl Default for VideoModeConfig {
@@ -1281,6 +1351,8 @@ impl Default for VideoModeConfig {
             preset: DEFAULT_SVT_AV1_RTC_PRESET,
             min_bitrate_kbps: 500,
             max_bitrate_kbps: 20_000,
+            max_concurrent_encoders: DEFAULT_MAX_CONCURRENT_AV1_ENCODERS,
+            max_encoder_memory_mib: DEFAULT_MAX_AV1_ENCODER_MEMORY_MIB,
         }
     }
 }
@@ -1364,12 +1436,33 @@ impl VideoModeConfig {
                 self.min_bitrate_kbps
             );
         }
+        if self.max_concurrent_encoders == 0
+            || self.max_concurrent_encoders > MAX_CONCURRENT_AV1_ENCODERS_LIMIT
+        {
+            bail!(
+                "Invalid video_mode.max_concurrent_encoders {}: expected 1..={MAX_CONCURRENT_AV1_ENCODERS_LIMIT}.",
+                self.max_concurrent_encoders
+            );
+        }
+        if !(MIN_AV1_ENCODER_MEMORY_MIB..=MAX_AV1_ENCODER_MEMORY_MIB)
+            .contains(&self.max_encoder_memory_mib)
+        {
+            bail!(
+                "Invalid video_mode.max_encoder_memory_mib {}: expected {MIN_AV1_ENCODER_MEMORY_MIB}..={MAX_AV1_ENCODER_MEMORY_MIB}.",
+                self.max_encoder_memory_mib
+            );
+        }
         Ok(())
     }
 
     #[inline]
     pub const fn exit_idle_duration(&self) -> Duration {
         Duration::from_millis(self.exit_idle_ms as u64)
+    }
+
+    #[inline]
+    pub const fn max_encoder_memory_bytes(&self) -> u64 {
+        (self.max_encoder_memory_mib as u64).saturating_mul(1024 * 1024)
     }
 }
 
@@ -1393,6 +1486,8 @@ impl TryFrom<VideoModeConfigRaw> for VideoModeConfig {
             preset: raw.preset,
             min_bitrate_kbps: raw.min_bitrate_kbps,
             max_bitrate_kbps: raw.max_bitrate_kbps,
+            max_concurrent_encoders: raw.max_concurrent_encoders,
+            max_encoder_memory_mib: raw.max_encoder_memory_mib,
         };
         cfg.validate()?;
         Ok(cfg)

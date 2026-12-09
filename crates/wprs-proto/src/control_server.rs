@@ -422,6 +422,12 @@ pub struct WprsdInfo {
     pub adaptive_tier: Option<usize>,
     pub video_mode_enabled: bool,
     pub peer_supports_av1: bool,
+    #[serde(default)]
+    pub av1_encoders_active: usize,
+    #[serde(default)]
+    pub av1_encoders_max: usize,
+    #[serde(default)]
+    pub client_video_only: bool,
     pub session_locked: bool,
     pub file_dnd_enabled: bool,
     pub in_flight_frames: usize,

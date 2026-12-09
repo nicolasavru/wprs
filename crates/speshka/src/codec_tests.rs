@@ -883,3 +883,64 @@ fn pure_rust_jpeg_matches_libjpeg_turbo_with_and_without_optimize_coding() {
         }
     }
 }
+
+#[test]
+fn video_mode_is_distinct_opt_in_from_default_lossless() {
+    use crate::format::CompressionMode;
+
+    assert_eq!(CompressionMode::default(), CompressionMode::Lossless);
+    assert_ne!(CompressionMode::Video, CompressionMode::Lossless);
+}
+
+#[cfg(all(feature = "encode", feature = "decode"))]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn video_mode_encodes_losslessly_identical_to_lossless_in_speshka() {
+    use crate::format::CompressionMode;
+
+    let spec = FrameSpec::tight(96, 64, BufferFormat::Argb8888).unwrap();
+    let mut pixels = vec![0u8; 96 * 64 * 4];
+    for y in 0..64 {
+        for x in 0..96 {
+            let off = (y * 96 + x) * 4;
+            pixels[off] = ((x * 5 + y * 3) & 0xFF) as u8;
+            pixels[off + 1] = ((x * 7 + y * 11) & 0xFF) as u8;
+            pixels[off + 2] = ((x ^ y) & 0xFF) as u8;
+            pixels[off + 3] = if x < 16 { 0x80 } else { 0xFF };
+        }
+    }
+
+    let workers = NonZeroUsize::MIN;
+    let cache_cfg = TileCacheConfig::from_l2_bytes(4 * 1024 * 1024);
+    let mut enc_lossless = Encoder::with_tile_cache(workers, cache_cfg).unwrap();
+    let mut enc_video = Encoder::with_tile_cache(workers, cache_cfg).unwrap();
+
+    let mut wire_lossless = Vec::new();
+    let mut wire_video = Vec::new();
+    enc_lossless
+        .encode_frame_into(
+            &pixels,
+            spec,
+            &EncodeOptions::new()
+                .with_mode(CompressionMode::Lossless)
+                .with_frame_seq(1),
+            &mut wire_lossless,
+        )
+        .unwrap();
+    enc_video
+        .encode_frame_into(
+            &pixels,
+            spec,
+            &EncodeOptions::new()
+                .with_mode(CompressionMode::Video)
+                .with_frame_seq(1),
+            &mut wire_video,
+        )
+        .unwrap();
+    assert_eq!(wire_video, wire_lossless);
+
+    let mut decoder = Decoder::with_tile_cache(workers, 4 * 1024 * 1024, cache_cfg).unwrap();
+    let mut out = vec![0u8; pixels.len()];
+    decoder.decode_frame(&wire_video, &mut out, 96 * 4).unwrap();
+    assert_eq!(out, pixels);
+}

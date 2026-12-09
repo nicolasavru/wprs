@@ -9704,6 +9704,7 @@ fn test_idle_refresh_gated_until_frame_ack_and_reanchored_on_ack() {
         assert!(matches!(
             tracker.evaluate_active_snapshot(
                 &video_cfg,
+                crate::video::tracker::VideoPolicy::AutoHybrid,
                 width as u32,
                 height as u32,
                 VideoSnapshotStats {
@@ -9748,4 +9749,179 @@ fn test_idle_refresh_gated_until_frame_ack_and_reanchored_on_ack() {
 
     #[cfg(not(feature = "av1"))]
     h.ack_frame(seq2);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_video_only_client_suppresses_idle_video_lossless_refresh() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+    #[cfg(feature = "av1")]
+    use std::time::Instant;
+
+    use wayland_client::protocol::wl_shm;
+    use wprs_proto::args::VideoModeConfig;
+    use wprs_proto::serialization::ClientAttachInfo;
+    use wprs_proto::serialization::CompressionMode;
+    use wprs_proto::serialization::Event;
+    use wprs_proto::serialization::RecvType;
+    use wprs_proto::serialization::VideoCodec;
+
+    #[cfg(feature = "av1")]
+    use crate::video::VideoSnapshotStats;
+    #[cfg(feature = "av1")]
+    use crate::video::tracker::ActiveVideoDecision;
+    #[cfg(feature = "av1")]
+    use crate::video::tracker::LinkSnapshot;
+    #[cfg(feature = "av1")]
+    use crate::video::tracker::VideoPolicy;
+
+    let mut h = AlphaWireHarness::new(false);
+    let (conn_id, rx) = h.state.serializer.connect_test_client();
+    h.conn_id = conn_id;
+    h.rx = rx;
+    h.state.handle_event(
+        conn_id,
+        RecvType::Connected(ClientAttachInfo {
+            supported_video_codecs: vec![VideoCodec::Av1],
+            video_only: true,
+            ..ClientAttachInfo::default()
+        }),
+    );
+    h.drain_pending_encode();
+    let _ = h.drain_messages();
+    h.state.handle_event(
+        conn_id,
+        RecvType::Object(Event::SetCompressionMode(CompressionMode::Video)),
+    );
+    h.state
+        .set_video_mode_config(VideoModeConfig {
+            enabled: true,
+            exit_idle_ms: 100,
+            max_concurrent_encoders: 3,
+            ..VideoModeConfig::default()
+        })
+        .unwrap();
+
+    let info = h.state.collect_info();
+    assert_eq!(info.compression_mode, CompressionMode::Video);
+    assert!(info.client_video_only);
+    #[cfg(feature = "av1")]
+    assert_eq!(info.av1_encoders_max, 3);
+    #[cfg(not(feature = "av1"))]
+    assert_eq!(info.av1_encoders_max, 0);
+
+    let compositor = h.client_data.compositor.clone().unwrap();
+    let shm = h.client_data.shm.clone().unwrap();
+    let width = 128usize;
+    let height = 96usize;
+    let stride = width * 4;
+    let byte_len = height * stride;
+    let pixels = vec![0xFFu8; byte_len];
+
+    let path = std::env::temp_dir().join(format!(
+        "wprs_video_only_idle_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(&pixels).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let pool = shm.create_pool(file.as_fd(), byte_len as i32, &h.qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        width as i32,
+        height as i32,
+        stride as i32,
+        wl_shm::Format::Xrgb8888,
+        &h.qh,
+        (),
+    );
+    let surface = compositor.create_surface(&h.qh, ());
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage_buffer(0, 0, width as i32, height as i32);
+    surface.commit();
+    h.roundtrip();
+
+    let sid = h.state.object_map.keys().next().copied().unwrap();
+    let msgs = h.drain_messages();
+    for msg in &msgs {
+        match msg {
+            SendType::RawBuffer(rb) => h.ack_frame(rb.header.frame_seq),
+            SendType::VideoFrame(vf) => {
+                if let Ok(Some(frame)) = vf.frame.recv() {
+                    h.ack_frame(frame.frame_seq);
+                }
+            },
+            SendType::Object(_) => {},
+        }
+    }
+
+    #[cfg(feature = "av1")]
+    {
+        assert!(h.state.is_surface_in_video_mode(sid));
+        assert_eq!(h.state.collect_info().av1_encoders_active, 1);
+
+        // Even far past `exit_idle_ms`, `client_video_only == true` must NEVER
+        // schedule or dispatch a `VideoLossless` speshka refresh.
+        let stale_ts = Instant::now() - Duration::from_secs(5);
+        let video_cfg = h.state.video_mode.clone();
+        let tracker = &mut h
+            .state
+            .session_mut()
+            .surfaces
+            .get_mut(&sid)
+            .unwrap()
+            .video_tracker;
+        assert!(matches!(
+            tracker.evaluate_active_snapshot(
+                &video_cfg,
+                VideoPolicy::FullAv1,
+                width as u32,
+                height as u32,
+                VideoSnapshotStats {
+                    dirty_pixels: (width * height) as u64,
+                    has_translucent_alpha: false,
+                },
+                LinkSnapshot::default(),
+                stale_ts,
+            ),
+            ActiveVideoDecision::Encode { .. }
+        ));
+
+        h.state
+            .maybe_schedule_or_run_idle_refresh(Instant::now() + Duration::from_secs(5));
+        assert_eq!(h.state.video_idle_lossless_refreshes(), 0);
+        assert!(h.state.is_surface_in_video_mode(sid));
+        assert!(h.state.encode_in_flight.is_none());
+        assert!(h.state.idle_refresh_timer_deadline.is_none());
+        assert!(h.drain_messages().is_empty());
+
+        // Switching from `Video` to `Hybrid` drops full-AV1 encoders cleanly.
+        h.state.handle_event(
+            conn_id,
+            RecvType::Object(Event::SetCompressionMode(CompressionMode::hybrid_default())),
+        );
+        assert_eq!(h.state.collect_info().av1_encoders_active, 0);
+        assert!(!h.state.is_surface_in_video_mode(sid));
+    }
+
+    #[cfg(not(feature = "av1"))]
+    {
+        let _ = sid;
+        assert!(
+            msgs.iter().any(|m| matches!(m, SendType::RawBuffer(_))),
+            "non-av1 build must fall back cleanly to speshka RawBuffer"
+        );
+    }
 }

@@ -2944,6 +2944,7 @@ fn server_coordinator_loop<ST, RT>(
                                     tile_cache_l2: handshake.tile_cache_l2,
                                     local_fd_channel,
                                     supported_video_codecs: handshake.supported_video_codecs,
+                                    video_only: handshake.video_only,
                                 };
                                 info!(conn_id, "wprs client connected");
                                 if read_channel_tx
@@ -3041,6 +3042,7 @@ fn server_coordinator_loop<ST, RT>(
                                     tile_cache_l2: handshake.tile_cache_l2,
                                     local_fd_channel: None,
                                     supported_video_codecs: handshake.supported_video_codecs,
+                                    video_only: handshake.video_only,
                                 };
                                 info!(conn_id, "wprs client connected (multi-stream)");
                                 if read_channel_tx
@@ -3660,7 +3662,8 @@ where
             options.cache_resume,
             options.tile_cache_l2.clamped(),
             options.supported_video_codecs,
-        );
+        )
+        .with_video_only(options.video_only);
         let mut handshake_bytes = Vec::new();
         handshake.write_to(&mut handshake_bytes).map_err(|err| {
             DisconnectReason::TransportError(format!(

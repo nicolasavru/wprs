@@ -125,6 +125,9 @@ fn sample_server_info() -> WprsdInfo {
         adaptive_tier: Some(0),
         video_mode_enabled: true,
         peer_supports_av1: true,
+        av1_encoders_active: 0,
+        av1_encoders_max: 4,
+        client_video_only: false,
         session_locked: false,
         file_dnd_enabled: false,
         in_flight_frames: 1,
@@ -689,9 +692,35 @@ fn menu_tree_structure_toggles_and_restart_confirmation_guard() {
         .iter()
         .find(|n| n.label == "Adaptive")
         .unwrap();
+    let av1 = host_submenu
+        .children
+        .iter()
+        .find(|n| n.label == "AV1")
+        .unwrap();
     assert_eq!(lossless.toggle, Some(MenuToggle::Radio(false)));
     assert_eq!(hybrid_fixed.toggle, Some(MenuToggle::Radio(false)));
     assert_eq!(adaptive.toggle, Some(MenuToggle::Radio(true)));
+    assert_eq!(av1.toggle, Some(MenuToggle::Radio(false)));
+    assert_eq!(
+        model.action_for(av1.id),
+        Some(&MenuAction::SetCompressionMode {
+            session_key: "deadbeef1234".to_string(),
+            control_socket_path: PathBuf::from("/run/user/1000/wprsc-ctrl_deadbeef1234.sock"),
+            mode: CompressionMode::Video,
+            adaptive_hybrid: None,
+        })
+    );
+
+    let mut av1_info = sample_client_info();
+    av1_info.compression_mode = CompressionMode::Video;
+    if let Some(server) = av1_info.server_info.as_mut() {
+        server.compression_mode = CompressionMode::Video;
+        server.effective_compression_mode = CompressionMode::Video;
+        server.adaptive_tier = None;
+    }
+    assert_eq!(active_mode_for_info(&av1_info), ActiveMode::Video);
+    assert_eq!(format_session_mode_summary(&av1_info), "AV1");
+    assert_eq!(format_compression_mode(CompressionMode::Video), "AV1");
     assert_eq!(
         model.action_for(lossless.id),
         Some(&MenuAction::SetCompressionMode {

@@ -299,6 +299,7 @@ version = ""
             "handshake.rs::HANDSHAKE_PROTOCOL_VERSION",
             "handshake.rs::HANDSHAKE_FLAG_FORCE",
             "handshake.rs::HANDSHAKE_FLAG_LOCAL_SHM",
+            "handshake.rs::HANDSHAKE_FLAG_VIDEO_ONLY",
             "handshake.rs::HANDSHAKE_SERVER_FLAG_LOCAL_SHM_PROBE",
             "handshake.rs::TILE_CACHE_RESUME_TOKEN_LEN",
             "handshake.rs::MAX_HANDSHAKE_VERSION_BYTES",
@@ -1039,6 +1040,79 @@ pub struct ObjectCompressor {
             hash_sources(&type_mut),
             baseline,
             "mutating speshka::format::RawBufferHeader::cache_seq MUST change SERIALIZATION_TREE_HASH"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn live_video_mode_and_video_only_flag_are_included_in_schema_hash() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lockfile_path = schema_hash::find_cargo_lock(manifest_dir).unwrap();
+        let lockfile = fs::read_to_string(&lockfile_path).unwrap();
+        let rkyv_version = schema_hash::parse_rkyv_version(&lockfile).unwrap();
+        let mut files =
+            schema_hash::collect_serialization_files(&manifest_dir.join("src/serialization"))
+                .unwrap();
+        files.push((
+            "speshka/format.rs".to_string(),
+            manifest_dir.join("../speshka/src/format.rs"),
+        ));
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let owned_sources: Vec<(String, String)> = files
+            .into_iter()
+            .map(|(rel, full)| (rel, fs::read_to_string(&full).unwrap()))
+            .collect();
+
+        let hash_sources = |sources: &[(String, String)]| {
+            let refs: Vec<(&str, &str)> = sources
+                .iter()
+                .map(|(p, s)| (p.as_str(), s.as_str()))
+                .collect();
+            schema_hash::compute_schema_from_sources(&rkyv_version, &refs)
+                .unwrap()
+                .hash
+        };
+        let baseline = hash_sources(&owned_sources);
+        assert_eq!(baseline, env!("SERIALIZATION_TREE_HASH"));
+
+        // Mutating `HANDSHAKE_FLAG_VIDEO_ONLY` must change the hash.
+        let mut flag_mut = owned_sources.clone();
+        let hs_src = &mut flag_mut
+            .iter_mut()
+            .find(|(p, _)| p == "handshake.rs")
+            .unwrap()
+            .1;
+        let flag_decl = "pub(crate) const HANDSHAKE_FLAG_VIDEO_ONLY: u8 = 0x04;";
+        assert!(hs_src.contains(flag_decl));
+        *hs_src = hs_src.replacen(
+            flag_decl,
+            "pub(crate) const HANDSHAKE_FLAG_VIDEO_ONLY: u8 = 0x08;",
+            1,
+        );
+        assert_ne!(
+            hash_sources(&flag_mut),
+            baseline,
+            "mutating HANDSHAKE_FLAG_VIDEO_ONLY MUST change SERIALIZATION_TREE_HASH"
+        );
+
+        // Mutating `CompressionMode::Video` must change the hash.
+        let mut mode_mut = owned_sources;
+        let fmt_src = &mut mode_mut
+            .iter_mut()
+            .find(|(p, _)| p == "speshka/format.rs")
+            .unwrap()
+            .1;
+        let mode_snippet = "        subsamp: JpegSubsamp,\n    },\n    Video,\n}";
+        assert!(fmt_src.contains(mode_snippet));
+        *fmt_src = fmt_src.replacen(
+            mode_snippet,
+            "        subsamp: JpegSubsamp,\n    },\n    VideoFull,\n}",
+            1,
+        );
+        assert_ne!(
+            hash_sources(&mode_mut),
+            baseline,
+            "mutating CompressionMode::Video MUST change SERIALIZATION_TREE_HASH"
         );
     }
 }

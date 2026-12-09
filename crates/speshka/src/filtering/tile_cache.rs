@@ -272,7 +272,7 @@ impl TileQuality {
     #[inline]
     pub const fn initial_for_mode(mode: CompressionMode) -> Self {
         match mode {
-            CompressionMode::Lossless => Self::Lossless,
+            CompressionMode::Lossless | CompressionMode::Video => Self::Lossless,
             CompressionMode::Hybrid { quality, subsamp } => Self::Lossy { quality, subsamp },
         }
     }
@@ -295,7 +295,7 @@ impl TileQuality {
     #[inline(always)]
     pub(crate) const fn satisfies_mode(self, mode: CompressionMode) -> bool {
         match mode {
-            CompressionMode::Lossless => matches!(self, Self::Lossless),
+            CompressionMode::Lossless | CompressionMode::Video => matches!(self, Self::Lossless),
             CompressionMode::Hybrid { quality, subsamp } => self.satisfies_lossy(quality, subsamp),
         }
     }
@@ -2635,10 +2635,11 @@ impl ServerTileCache {
         let budget = self.config.l2_budget_bytes as usize;
         let max_slots = self.config.max_slots as usize;
 
-        // Fast path: when Lossless (zero Hybrid promotions) and every Put fits
-        // within `(budget, max_slots)` with zero evictions, `dedup` already
-        // populated `slots`, `sub_hashes`, and `index`.
-        let mut can_reuse_index = mode == CompressionMode::Lossless && allocated_slots <= max_slots;
+        // Fast path: when Lossless/Video (zero Hybrid promotions) and every Put
+        // fits within `(budget, max_slots)` with zero evictions, `dedup`
+        // already populated `slots`, `sub_hashes`, and `index`.
+        let mut can_reuse_index =
+            !matches!(mode, CompressionMode::Hybrid { .. }) && allocated_slots <= max_slots;
         if can_reuse_index {
             let mut sum_bytes = 0usize;
             for &outcome in outcomes {

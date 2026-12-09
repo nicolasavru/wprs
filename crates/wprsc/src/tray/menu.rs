@@ -356,6 +356,7 @@ fn build_host_submenu(
     let lossless_id = base_id + 4;
     let hybrid_fixed_id = base_id + 5;
     let adaptive_id = base_id + 6;
+    let av1_id = base_id + 18;
     children.push(MenuNode::toggle_item(
         lossless_id,
         "Lossless".to_string(),
@@ -373,6 +374,12 @@ fn build_host_submenu(
         "Adaptive".to_string(),
         reachable,
         MenuToggle::Radio(active_mode == Some(ActiveMode::Adaptive)),
+    ));
+    children.push(MenuNode::toggle_item(
+        av1_id,
+        "AV1".to_string(),
+        reachable,
+        MenuToggle::Radio(active_mode == Some(ActiveMode::Video)),
     ));
     if reachable {
         actions.insert(
@@ -400,6 +407,15 @@ fn build_host_submenu(
                 control_socket_path: control_socket_path.clone(),
                 mode: CompressionMode::hybrid_default(),
                 adaptive_hybrid: Some(true),
+            },
+        );
+        actions.insert(
+            av1_id,
+            MenuAction::SetCompressionMode {
+                session_key: session_key.clone(),
+                control_socket_path: control_socket_path.clone(),
+                mode: CompressionMode::Video,
+                adaptive_hybrid: None,
             },
         );
     }

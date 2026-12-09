@@ -6113,12 +6113,25 @@ class CtlCommandTest(_WprsTestCase):
     p4 = self.parse_args(['ctl', 'myhost', 'mode', 'hybrid', '--no-adaptive'])
     self.assertIs(p4.adaptive, False)
 
+    p5 = self.parse_args(['myhost', 'ctl', 'mode', 'av1'])
+    self.assertEqual(p5.subcommands, 'ctl')
+    self.assertEqual(p5.destination, 'myhost')
+    self.assertEqual(p5.ctl_action, 'mode')
+    self.assertEqual(p5.compression_mode, 'av1')
+
+    p6 = self.parse_args(['ctl', 'myhost', 'mode', 'av1'])
+    self.assertEqual(p6.compression_mode, 'av1')
+
     for bad_argv in (
         ['myhost', 'ctl'],
         ['myhost', 'ctl', 'mode', 'lossless', '--quality', '80'],
         ['myhost', 'ctl', 'mode', 'lossless', '--subsamp', '420'],
         ['myhost', 'ctl', 'mode', 'lossless', '--adaptive'],
         ['myhost', 'ctl', 'mode', 'lossless', '--no-adaptive'],
+        ['myhost', 'ctl', 'mode', 'av1', '--quality', '80'],
+        ['myhost', 'ctl', 'mode', 'av1', '--subsamp', '420'],
+        ['myhost', 'ctl', 'mode', 'av1', '--adaptive'],
+        ['myhost', 'ctl', 'mode', 'av1', '--no-adaptive'],
         ['myhost', 'ctl', 'mode', 'hybrid', '--adaptive', '--no-adaptive'],
         ['myhost', 'ctl', 'mode', 'hybrid', '--quality', '0'],
         ['myhost', 'ctl', 'mode', 'hybrid', '--quality', '101'],
@@ -6164,6 +6177,7 @@ class CtlCommandTest(_WprsTestCase):
                 {'Hybrid': {'quality': 90, 'subsamp': 'Sub444'}}
             ),
         },
+        {'status': 'Ok', 'payload': '"Video"'},
     ]
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(ctrl_sock)
@@ -6209,8 +6223,12 @@ class CtlCommandTest(_WprsTestCase):
     with contextlib.redirect_stdout(out4):
       rc4 = wprs.main(['ctl', 'myhost', 'mode', 'hybrid', '--adaptive'])
 
+    out5 = io.StringIO()
+    with contextlib.redirect_stdout(out5):
+      rc5 = wprs.main(['ctl', 'myhost', 'mode', 'av1'])
+
     thread.join(timeout=5)
-    self.assertEqual((rc1, rc2, rc3, rc4), (0, 0, 0, 0))
+    self.assertEqual((rc1, rc2, rc3, rc4, rc5), (0, 0, 0, 0, 0))
     self.assertEqual(
         received,
         [
@@ -6229,6 +6247,7 @@ class CtlCommandTest(_WprsTestCase):
                 'mode': {'Hybrid': {'quality': 90, 'subsamp': 'Sub444'}},
                 'adaptive_hybrid': True,
             },
+            {'cmd': 'set_compression_mode', 'mode': 'Video'},
         ],
     )
     self.assertIn('lossless', out1.getvalue())
@@ -6236,6 +6255,27 @@ class CtlCommandTest(_WprsTestCase):
     self.assertIn('quality=80, subsamp=420', out3.getvalue())
     self.assertIn('adaptive=off', out3.getvalue())
     self.assertIn('adaptive=on', out4.getvalue())
+    self.assertIn('av1', out5.getvalue())
+
+  def test_info_formats_av1_mode_encoder_pool_and_video_only(self) -> None:
+    self.assertEqual(wprs._format_compression_mode('Video'), 'av1')
+    server_info = _sample_server_info()
+    server_info['compression_mode'] = 'Video'
+    server_info['effective_compression_mode'] = 'Video'
+    server_info['av1_encoders_active'] = 2
+    server_info['av1_encoders_max'] = 4
+    server_info['client_video_only'] = True
+    client_info = _sample_client_info(server_info=server_info)
+    client_info['compression_mode'] = 'Video'
+    rendered = wprs.format_info_human({
+        'destination': 'myhost',
+        'schema_match': True,
+        'client_info': client_info,
+        'server_info': server_info,
+    })
+    self.assertIn('mode=av1', rendered)
+    self.assertIn('av1_encoders=2/4', rendered)
+    self.assertIn('video_only=True', rendered)
 
   def test_ctl_mode_errors_clearly_when_session_is_not_attached(self) -> None:
     self.enter_context(
