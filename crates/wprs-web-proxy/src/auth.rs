@@ -512,13 +512,14 @@ pub enum Authenticator {
     WorkerImplicit {
         username: String,
     },
+    MultiUserPam,
 }
 
 impl Authenticator {
     /// Returns the public auth mode label.
     pub fn mode(&self) -> AuthModeKind {
         match self {
-            Self::Pam { .. } => AuthModeKind::Pam,
+            Self::Pam { .. } | Self::MultiUserPam => AuthModeKind::Pam,
             Self::Token(_) => AuthModeKind::Token,
             Self::None { .. } => AuthModeKind::None,
             Self::WorkerImplicit { .. } => AuthModeKind::Worker,
@@ -527,7 +528,7 @@ impl Authenticator {
 
     /// Returns `true` when requests require an active session cookie.
     pub fn requires_session(&self) -> bool {
-        matches!(self, Self::Pam { .. } | Self::Token(_))
+        matches!(self, Self::Pam { .. } | Self::Token(_) | Self::MultiUserPam)
     }
 
     /// Returns the implicitly authenticated username when sessions are not
@@ -535,14 +536,14 @@ impl Authenticator {
     pub fn implicit_username(&self) -> Option<&str> {
         match self {
             Self::None { username } | Self::WorkerImplicit { username } => Some(username),
-            Self::Pam { .. } | Self::Token(_) => None,
+            Self::Pam { .. } | Self::Token(_) | Self::MultiUserPam => None,
         }
     }
 
     /// Derives the account key used for per-account login rate limiting.
     pub fn rate_limit_account_key<'a>(&self, submitted_username: Option<&'a str>) -> &'a str {
         match self {
-            Self::Pam { .. } => submitted_username
+            Self::Pam { .. } | Self::MultiUserPam => submitted_username
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("_empty"),
@@ -617,6 +618,9 @@ impl Authenticator {
                 Ok(LoginResult::Authenticated {
                     username: username.clone(),
                 })
+            },
+            Self::MultiUserPam => {
+                bail!("Multi-user PAM login must be handled through MultiUserFrontEnd.");
             },
         }
     }

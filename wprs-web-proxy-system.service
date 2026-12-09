@@ -1,0 +1,30 @@
+[Unit]
+Description=wprs unprivileged multi-user HTTP/WebSocket web proxy
+Documentation=https://github.com/wayland-transpositor/wprs
+Requires=wprs-web-session.socket
+After=network-online.target wprs-web-session.socket
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wprs-web
+Group=wprs-web
+EnvironmentFile=-/etc/wprs/web-proxy.env
+ExecStart=/usr/bin/wprs-web-proxy --multi-user --session-socket /run/wprs-web-session/session.sock
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

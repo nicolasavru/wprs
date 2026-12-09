@@ -41,7 +41,6 @@ use wprs_proto::control_server::send_request;
 use crate::desktop_entry::AppTarget;
 use crate::desktop_entry::TargetRegistry;
 use crate::desktop_entry::TargetsResponse;
-use crate::desktop_entry::validate_desktop_environment;
 
 const CONTROL_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -336,6 +335,11 @@ impl SessionController {
         self.targets.public_targets()
     }
 
+    /// Validates `de` against this controller's configured desktop allowlist.
+    pub fn validate_desktop_environment(&self, de: &str) -> Result<&'static str> {
+        self.targets.validate_allowed_de(de)
+    }
+
     async fn query_wprsd_info(&self) -> Result<WprsdInfo> {
         let client = Arc::clone(&self.wprsd_client);
         tokio::task::spawn_blocking(move || client.query_info())
@@ -435,7 +439,7 @@ impl SessionController {
     /// desktop systemd service.
     pub async fn start_desktop(&self, de: Option<&str>) -> Result<Option<&'static str>> {
         let validated_de = match de {
-            Some(raw) => Some(validate_desktop_environment(raw)?),
+            Some(raw) => Some(self.targets.validate_allowed_de(raw)?),
             None => None,
         };
 

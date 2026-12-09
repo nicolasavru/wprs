@@ -1,0 +1,3 @@
+# Dedicated unprivileged system account for wprs-web-proxy --multi-user
+# (install to /usr/lib/sysusers.d/wprs-web.conf).
+u wprs-web - "wprs unprivileged web proxy"

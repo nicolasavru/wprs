@@ -1,0 +1,14 @@
+[Unit]
+Description=wprs privileged multi-user web session helper socket
+Documentation=https://github.com/wayland-transpositor/wprs
+
+[Socket]
+ListenStream=/run/wprs-web-session/session.sock
+DirectoryMode=0755
+SocketUser=root
+SocketGroup=wprs-web
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

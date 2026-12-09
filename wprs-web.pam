@@ -1,0 +1,20 @@
+#%PAM-1.0
+# PAM configuration for wprs-web-session (install to /etc/pam.d/wprs-web).
+#
+# Uses standard Linux-PAM modules that work across Debian/Ubuntu, Arch, and
+# Fedora/RHEL. Distributions using centralized PAM stacks may replace these
+# rules with `@include common-{auth,account,session}` (Debian/Ubuntu),
+# `include system-remote-login` (Arch), or `substack password-auth` (Fedora/RHEL).
+
+auth       required     pam_env.so
+auth       sufficient   pam_unix.so
+auth       required     pam_deny.so
+
+account    required     pam_nologin.so
+account    required     pam_unix.so
+
+password   required     pam_deny.so
+
+session    required     pam_limits.so
+session    required     pam_unix.so
+-session   optional     pam_systemd.so class=user type=wayland

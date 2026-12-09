@@ -1,0 +1,21 @@
+[Unit]
+Description=wprs privileged multi-user web session helper
+Documentation=https://github.com/wayland-transpositor/wprs
+Requires=wprs-web-session.socket
+After=wprs-web-session.socket
+
+[Service]
+Type=notify
+# PAM authentication, pam_systemd session setup, and per-user privilege drops
+# (setgroups/setgid/setuid) require root and access to target user home dirs.
+User=root
+EnvironmentFile=-/etc/wprs/web-session.env
+ExecStart=/usr/bin/wprs-web-session
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=no
+ProtectHome=no
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -20,6 +20,8 @@ use std::future::Future;
 use std::mem;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
+use std::os::fd::AsFd;
+use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::os::fd::OwnedFd;
 use std::os::fd::RawFd;
@@ -47,20 +49,29 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use nix::fcntl::FcntlArg;
 use nix::fcntl::FdFlag;
+use nix::fcntl::OFlag;
 use nix::fcntl::fcntl;
 use serde::Serialize;
 use serde_derive::Deserialize;
 use serde_derive::Serialize as DeriveSerialize;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 use tokio::net::TcpListener;
 use tokio::net::UnixListener;
 use tokio::net::UnixStream;
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tracing::debug;
 use tracing::warn;
+use wprs_web_session::fd_passing::recv_fd_over_seqpacket;
+use wprs_web_session::zeroize::ZeroizingBytes;
 
 use crate::auth::Authenticator;
 use crate::auth::LoginResult;
-use crate::desktop_entry::validate_desktop_environment;
+use crate::multi_user::MultiUserFrontEnd;
+use crate::multi_user::MultiUserLoginOutcome;
+use crate::multi_user::WorkerProxyError;
+use crate::multi_user::proxy_request_to_worker;
 use crate::origin::Scheme;
 use crate::origin::effective_client_ip;
 use crate::origin::effective_scheme;
@@ -88,7 +99,8 @@ pub struct ProxyState {
     pub sessions: Mutex<SessionStore>,
     pub rate_limiter: Mutex<LoginRateLimiter>,
     pub static_bundle: StaticBundle,
-    pub session_control: SessionController,
+    pub session_control: Option<SessionController>,
+    pub multi_user: Option<Arc<MultiUserFrontEnd>>,
     pub wprsd_socket: PathBuf,
     pub audiofwd_socket: Option<PathBuf>,
     pub trust_proxy: bool,
@@ -97,8 +109,8 @@ pub struct ProxyState {
 }
 
 impl ProxyState {
-    /// Creates a new [`ProxyState`] with default bounded session and rate-limit
-    /// tables.
+    /// Creates a single-user or `--worker-fd` [`ProxyState`] with default
+    /// bounded session and rate-limit tables.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         auth: Authenticator,
@@ -114,9 +126,33 @@ impl ProxyState {
             sessions: Mutex::new(SessionStore::default()),
             rate_limiter: Mutex::new(LoginRateLimiter::default()),
             static_bundle,
-            session_control,
+            session_control: Some(session_control),
+            multi_user: None,
             wprsd_socket,
             audiofwd_socket,
+            trust_proxy,
+            coop_coep,
+            start_instant: Instant::now(),
+        }
+    }
+
+    /// Creates an unprivileged `--multi-user` front-end [`ProxyState`] backed
+    /// by `wprs-web-session`.
+    pub fn new_multi_user(
+        multi_user: Arc<MultiUserFrontEnd>,
+        static_bundle: StaticBundle,
+        trust_proxy: bool,
+        coop_coep: bool,
+    ) -> Self {
+        Self {
+            auth: Authenticator::MultiUserPam,
+            sessions: Mutex::new(SessionStore::default()),
+            rate_limiter: Mutex::new(LoginRateLimiter::default()),
+            static_bundle,
+            session_control: None,
+            multi_user: Some(multi_user),
+            wprsd_socket: PathBuf::new(),
+            audiofwd_socket: None,
             trust_proxy,
             coop_coep,
             start_instant: Instant::now(),
@@ -131,6 +167,12 @@ impl ProxyState {
     }
 
     fn authenticated_user(&self, headers: &http::HeaderMap) -> Option<String> {
+        if let Some(multi_user) = &self.multi_user {
+            let token = extract_session_cookie(headers)?;
+            return multi_user
+                .lookup(token, self.now_ms())
+                .map(|session| session.username);
+        }
         if let Some(implicit) = self.auth.implicit_username() {
             return Some(implicit.to_string());
         }
@@ -294,6 +336,8 @@ async fn handle_login(
             .unwrap()
             .check_and_record(client_ip, account_key, now_ms);
     if let Err(limit) = rate_res {
+        drop(payload.password.map(ZeroizingBytes::from_string));
+        drop(payload.token.map(ZeroizingBytes::from_string));
         let mut resp = error_response(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many login attempts; try again later.",
@@ -302,6 +346,57 @@ async fn handle_login(
             resp.headers_mut().insert(header::RETRY_AFTER, val);
         }
         return resp;
+    }
+
+    if let Some(multi_user) = &state.multi_user {
+        let Some(username) = payload.username.filter(|u| !u.is_empty()) else {
+            drop(payload.password.map(ZeroizingBytes::from_string));
+            return error_response(StatusCode::UNAUTHORIZED, "Invalid credentials.");
+        };
+        let Some(password) = payload.password.filter(|p| !p.is_empty()) else {
+            return error_response(StatusCode::UNAUTHORIZED, "Invalid credentials.");
+        };
+        let secret = ZeroizingBytes::from_string(password);
+        return match multi_user
+            .login(username, secret, client_ip, state.now_ms())
+            .await
+        {
+            MultiUserLoginOutcome::Authenticated {
+                cookie,
+                username,
+                max_age_secs,
+            } => {
+                let set_cookie = format_set_cookie(&cookie, scheme.is_secure(), max_age_secs);
+                let mut resp = json_response(
+                    StatusCode::OK,
+                    &LoginOkResponse {
+                        authenticated: true,
+                        username,
+                    },
+                );
+                if let Ok(val) = HeaderValue::from_str(&set_cookie) {
+                    resp.headers_mut().insert(header::SET_COOKIE, val);
+                }
+                resp
+            },
+            MultiUserLoginOutcome::AuthFailed => {
+                error_response(StatusCode::UNAUTHORIZED, "Invalid credentials.")
+            },
+            MultiUserLoginOutcome::RateLimited { retry_after_secs } => {
+                let mut resp = error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many login attempts; try again later.",
+                );
+                if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+                resp
+            },
+            MultiUserLoginOutcome::BackendUnavailable(_) => error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session service is unavailable.",
+            ),
+        };
     }
 
     match state
@@ -349,7 +444,7 @@ async fn handle_login(
     }
 }
 
-fn handle_logout(
+async fn handle_logout(
     state: &ProxyState,
     req: &Request<Incoming>,
     scheme: Scheme,
@@ -358,7 +453,11 @@ fn handle_logout(
         return resp;
     }
     if let Some(token) = extract_session_cookie(req.headers()) {
-        state.sessions.lock().unwrap().revoke(token);
+        if let Some(multi_user) = &state.multi_user {
+            multi_user.revoke(token).await;
+        } else {
+            state.sessions.lock().unwrap().revoke(token);
+        }
     }
     let mut resp = json_response(StatusCode::OK, &OkStatusResponse { ok: true });
     let clear = format_clear_cookie(scheme.is_secure());
@@ -366,6 +465,61 @@ fn handle_logout(
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
     resp
+}
+
+async fn handle_multi_user_worker_route(
+    state: Arc<ProxyState>,
+    multi_user: Arc<MultiUserFrontEnd>,
+    req: Request<Incoming>,
+    scheme: Scheme,
+    origin_before_auth: bool,
+    origin_after_auth: bool,
+    is_ws_upgrade: bool,
+) -> Response<Full<Bytes>> {
+    if origin_before_auth && let Err(resp) = enforce_same_origin_or_403(req.headers(), scheme) {
+        return resp;
+    }
+    let Some(cookie) = extract_session_cookie(req.headers()).map(str::to_string) else {
+        return error_response(StatusCode::UNAUTHORIZED, "Authentication required.");
+    };
+    let Some(session) = multi_user.lookup(&cookie, state.now_ms()) else {
+        return error_response(StatusCode::UNAUTHORIZED, "Authentication required.");
+    };
+    if origin_after_auth && let Err(resp) = enforce_same_origin_or_403(req.headers(), scheme) {
+        return resp;
+    }
+
+    match proxy_request_to_worker(&session.channel, req, scheme, is_ws_upgrade).await {
+        Ok(resp) => resp,
+        Err(WorkerProxyError::SessionChannelDead(err)) => {
+            debug!(error = %err, "Per-user worker session channel closed; clearing session.");
+            multi_user.revoke(&cookie).await;
+            let mut resp = error_response(StatusCode::UNAUTHORIZED, "Session has ended.");
+            let clear = format_clear_cookie(scheme.is_secure());
+            if let Ok(val) = HeaderValue::from_str(&clear) {
+                resp.headers_mut().insert(header::SET_COOKIE, val);
+            }
+            resp
+        },
+        Err(WorkerProxyError::PayloadTooLarge) => error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Request body exceeds size limit.",
+        ),
+        Err(WorkerProxyError::BadUpgrade(err)) => {
+            debug!(error = %err, "Rejected malformed WebSocket upgrade request.");
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid WebSocket upgrade request.",
+            )
+        },
+        Err(WorkerProxyError::UpstreamError(err)) => {
+            warn!(error = %err, "Failed proxying request to per-user worker.");
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "Per-user worker failed to handle request.",
+            )
+        },
+    }
 }
 
 async fn handle_ws_upgrade(
@@ -399,7 +553,10 @@ async fn handle_ws_upgrade(
         );
     };
 
-    if trigger_auto_start && let Err(err) = state.session_control.maybe_auto_start_desktop().await {
+    if trigger_auto_start
+        && let Some(ctrl) = &state.session_control
+        && let Err(err) = ctrl.maybe_auto_start_desktop().await
+    {
         warn!(error = %err, "Desktop auto-start failed.");
     }
 
@@ -491,33 +648,53 @@ pub async fn handle_http_request(
             )
         },
         (Method::POST, "/api/login") => handle_login(state, req, peer_ip, scheme).await,
-        (Method::POST, "/api/logout") => handle_logout(&state, &req, scheme),
+        (Method::POST, "/api/logout") => handle_logout(&state, &req, scheme).await,
         (Method::GET, "/api/session") => {
-            if state.authenticated_user(req.headers()).is_none() {
+            if let Some(multi_user) = state.multi_user.clone() {
+                handle_multi_user_worker_route(state, multi_user, req, scheme, false, false, false)
+                    .await
+            } else if state.authenticated_user(req.headers()).is_none() {
                 error_response(StatusCode::UNAUTHORIZED, "Authentication required.")
             } else {
-                let status = state.session_control.session_status().await;
+                let ctrl = state
+                    .session_control
+                    .as_ref()
+                    .expect("single-user ProxyState must have session_control");
+                let status = ctrl.session_status().await;
                 json_response(StatusCode::OK, &status)
             }
         },
         (Method::GET, "/api/targets") => {
-            if state.authenticated_user(req.headers()).is_none() {
+            if let Some(multi_user) = state.multi_user.clone() {
+                handle_multi_user_worker_route(state, multi_user, req, scheme, false, false, false)
+                    .await
+            } else if state.authenticated_user(req.headers()).is_none() {
                 error_response(StatusCode::UNAUTHORIZED, "Authentication required.")
             } else {
-                let targets = state.session_control.public_targets();
+                let ctrl = state
+                    .session_control
+                    .as_ref()
+                    .expect("single-user ProxyState must have session_control");
+                let targets = ctrl.public_targets();
                 json_response(StatusCode::OK, &targets)
             }
         },
         (Method::POST, "/api/launch") => {
-            if let Err(resp) = enforce_same_origin_or_403(req.headers(), scheme) {
+            if let Some(multi_user) = state.multi_user.clone() {
+                handle_multi_user_worker_route(state, multi_user, req, scheme, true, false, false)
+                    .await
+            } else if let Err(resp) = enforce_same_origin_or_403(req.headers(), scheme) {
                 resp
             } else if state.authenticated_user(req.headers()).is_none() {
                 error_response(StatusCode::UNAUTHORIZED, "Authentication required.")
             } else {
+                let ctrl = state
+                    .session_control
+                    .as_ref()
+                    .expect("single-user ProxyState must have session_control");
                 match read_json_body::<LaunchRequest>(req.into_body()).await {
                     Err(resp) => resp,
-                    Ok(payload) => match state.session_control.launch_app(&payload.target_id).await
-                    {
+                    Ok(payload) => match ctrl.launch_app(&payload.target_id).await {
                         Ok(launched) => json_response(StatusCode::OK, &launched),
                         Err(LaunchError::UnknownTarget(_)) => {
                             error_response(StatusCode::NOT_FOUND, "Unknown launch target.")
@@ -534,27 +711,30 @@ pub async fn handle_http_request(
             }
         },
         (Method::POST, "/api/desktop/start") => {
-            if let Err(resp) = enforce_same_origin_or_403(req.headers(), scheme) {
+            if let Some(multi_user) = state.multi_user.clone() {
+                handle_multi_user_worker_route(state, multi_user, req, scheme, true, false, false)
+                    .await
+            } else if let Err(resp) = enforce_same_origin_or_403(req.headers(), scheme) {
                 resp
             } else if state.authenticated_user(req.headers()).is_none() {
                 error_response(StatusCode::UNAUTHORIZED, "Authentication required.")
             } else {
+                let ctrl = state
+                    .session_control
+                    .as_ref()
+                    .expect("single-user ProxyState must have session_control");
                 match read_optional_json_body::<DesktopStartRequest>(req.into_body()).await {
                     Err(resp) => resp,
                     Ok(payload) => {
                         if let Some(de) = payload.de.as_deref()
-                            && validate_desktop_environment(de).is_err()
+                            && ctrl.validate_desktop_environment(de).is_err()
                         {
                             error_response(
                                 StatusCode::BAD_REQUEST,
                                 "Desktop environment is not in the server allowlist.",
                             )
                         } else {
-                            match state
-                                .session_control
-                                .start_desktop(payload.de.as_deref())
-                                .await
-                            {
+                            match ctrl.start_desktop(payload.de.as_deref()).await {
                                 Ok(de) => json_response(
                                     StatusCode::OK,
                                     &DesktopStartResponse { started: true, de },
@@ -573,12 +753,19 @@ pub async fn handle_http_request(
             }
         },
         (Method::POST, "/api/desktop/stop") => {
-            if let Err(resp) = enforce_same_origin_or_403(req.headers(), scheme) {
+            if let Some(multi_user) = state.multi_user.clone() {
+                handle_multi_user_worker_route(state, multi_user, req, scheme, true, false, false)
+                    .await
+            } else if let Err(resp) = enforce_same_origin_or_403(req.headers(), scheme) {
                 resp
             } else if state.authenticated_user(req.headers()).is_none() {
                 error_response(StatusCode::UNAUTHORIZED, "Authentication required.")
             } else {
-                match state.session_control.stop_desktop().await {
+                let ctrl = state
+                    .session_control
+                    .as_ref()
+                    .expect("single-user ProxyState must have session_control");
+                match ctrl.stop_desktop().await {
                     Ok(()) => json_response(StatusCode::OK, &OkStatusResponse { ok: true }),
                     Err(err) => {
                         warn!(error = %err, "Failed to stop desktop service.");
@@ -591,12 +778,22 @@ pub async fn handle_http_request(
             }
         },
         (Method::GET, "/ws") => {
-            let sock = Some(state.wprsd_socket.clone());
-            handle_ws_upgrade(state, req, scheme, sock, true).await
+            if let Some(multi_user) = state.multi_user.clone() {
+                handle_multi_user_worker_route(state, multi_user, req, scheme, false, true, true)
+                    .await
+            } else {
+                let sock = Some(state.wprsd_socket.clone());
+                handle_ws_upgrade(state, req, scheme, sock, true).await
+            }
         },
         (Method::GET, "/ws-audio") => {
-            let sock = state.audiofwd_socket.clone();
-            handle_ws_upgrade(state, req, scheme, sock, false).await
+            if let Some(multi_user) = state.multi_user.clone() {
+                handle_multi_user_worker_route(state, multi_user, req, scheme, false, true, true)
+                    .await
+            } else {
+                let sock = state.audiofwd_socket.clone();
+                handle_ws_upgrade(state, req, scheme, sock, false).await
+            }
         },
         _ if path.starts_with("/api/") || path == "/ws" || path == "/ws-audio" => {
             error_response(StatusCode::NOT_FOUND, "Not found.")
@@ -644,9 +841,33 @@ where
     F: Future<Output = ()>,
 {
     tokio::pin!(shutdown);
+    let mut reap_interval = state
+        .multi_user
+        .as_ref()
+        .map(|mu| tokio::time::interval(mu.reap_interval()));
+
     loop {
+        let reap_tick = async {
+            match reap_interval.as_mut() {
+                Some(interval) => {
+                    interval.tick().await;
+                },
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
-            _ = &mut shutdown => return Ok(()),
+            _ = &mut shutdown => {
+                if let Some(multi_user) = &state.multi_user {
+                    multi_user.shutdown_all().await;
+                }
+                return Ok(());
+            },
+            _ = reap_tick => {
+                if let Some(multi_user) = &state.multi_user {
+                    multi_user.sweep_expired(state.now_ms()).await;
+                }
+            },
             accepted = listener.accept() => {
                 let (stream, peer_addr) = match accepted {
                     Ok(pair) => pair,
@@ -696,8 +917,8 @@ fn getsockopt_i32(fd: RawFd, opt: libc::c_int) -> Result<libc::c_int> {
             fd,
             libc::SOL_SOCKET,
             opt,
-            (&mut val as *mut libc::c_int).cast::<libc::c_void>(),
-            &mut len,
+            (&raw mut val).cast::<libc::c_void>(),
+            &raw mut len,
         )
     };
     if rc != 0 {
@@ -707,11 +928,26 @@ fn getsockopt_i32(fd: RawFd, opt: libc::c_int) -> Result<libc::c_int> {
     Ok(val)
 }
 
+fn set_fd_nonblocking(fd: &OwnedFd) -> Result<()> {
+    let raw = fcntl(fd, FcntlArg::F_GETFL).context("fcntl(F_GETFL) on --worker-fd failed.")?;
+    let mut flags = OFlag::from_bits_retain(raw);
+    flags.insert(OFlag::O_NONBLOCK);
+    fcntl(fd, FcntlArg::F_SETFL(flags))
+        .context("fcntl(F_SETFL, O_NONBLOCK) on --worker-fd failed.")?;
+    Ok(())
+}
+
 /// Serves single-user HTTP/WebSocket traffic over an inherited `AF_UNIX`
-/// `SOCK_STREAM` file descriptor (`--worker-fd`).
+/// `SOCK_STREAM` or `SOCK_SEQPACKET` file descriptor (`--worker-fd`).
 ///
-/// Accepts either an already-connected socketpair stream (for example
-/// `UnixStream::pair()`) or a listening Unix socket (`SO_ACCEPTCONN != 0`).
+/// Supports:
+/// - An `AF_UNIX` `SOCK_SEQPACKET` channel delivering incoming `AF_UNIX`
+///   `SOCK_STREAM` connection descriptors via `SCM_RIGHTS` (used by
+///   `wprs-web-session` + `wprs-web-proxy --multi-user`), exiting cleanly on
+///   EOF when the front-end closes the session channel.
+/// - An already-connected `SOCK_STREAM` socketpair (for example
+///   `UnixStream::pair()`).
+/// - A listening `SOCK_STREAM` Unix socket (`SO_ACCEPTCONN != 0`).
 pub async fn serve_worker_fd<F>(raw_fd: RawFd, state: Arc<ProxyState>, shutdown: F) -> Result<()>
 where
     F: Future<Output = ()>,
@@ -726,10 +962,16 @@ where
         bail!("--worker-fd {raw_fd} is not an AF_UNIX socket (SO_DOMAIN={domain}).");
     }
     let sock_type = getsockopt_i32(raw_fd, libc::SO_TYPE)?;
-    if sock_type != libc::SOCK_STREAM {
-        bail!("--worker-fd {raw_fd} is not a SOCK_STREAM socket (SO_TYPE={sock_type}).");
+    if sock_type != libc::SOCK_STREAM && sock_type != libc::SOCK_SEQPACKET {
+        bail!(
+            "--worker-fd {raw_fd} is neither SOCK_STREAM nor SOCK_SEQPACKET (SO_TYPE={sock_type})."
+        );
     }
-    let is_listening = getsockopt_i32(raw_fd, libc::SO_ACCEPTCONN)? != 0;
+    let is_listening = if sock_type == libc::SOCK_STREAM {
+        getsockopt_i32(raw_fd, libc::SO_ACCEPTCONN)? != 0
+    } else {
+        false
+    };
 
     // SAFETY: The caller passes a supervisor-inherited file descriptor whose
     // sole ownership transfers to this worker process.
@@ -738,6 +980,86 @@ where
         .context("Failed to set FD_CLOEXEC on --worker-fd.")?;
 
     let loopback_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    if sock_type == libc::SOCK_SEQPACKET {
+        set_fd_nonblocking(&owned)?;
+        // SAFETY:
+        // Operation: `AsyncFd::register_with_interest(owned, Interest::READABLE)`.
+        // Contract: `owned.as_raw_fd()` must remain a valid open descriptor
+        // referring to the same file description for the lifetime of `AsyncFd`
+        // and return the same raw fd on every call.
+        // Evidence: `owned` is an exclusively owned `OwnedFd` validated as an
+        // open `AF_UNIX` `SOCK_SEQPACKET` socket above, and `async_fd` is never
+        // mutated via `get_mut()`.
+        let async_fd = unsafe { AsyncFd::register_with_interest(owned, Interest::READABLE) }
+            .context("Failed to register --worker-fd SEQPACKET channel with Tokio.")?;
+        let mut conns: JoinSet<()> = JoinSet::new();
+
+        tokio::pin!(shutdown);
+        loop {
+            while conns.try_join_next().is_some() {}
+            tokio::select! {
+                _ = &mut shutdown => {
+                    conns.abort_all();
+                    return Ok(());
+                },
+                ready = async_fd.readable() => {
+                    let mut guard = ready.context("Error polling --worker-fd SEQPACKET channel.")?;
+                    match guard.try_io(|inner| recv_fd_over_seqpacket(inner.as_fd())) {
+                        Ok(Ok(Some(conn_fd))) => {
+                            let conn_raw = conn_fd.as_raw_fd();
+                            let valid = matches!(
+                                (
+                                    getsockopt_i32(conn_raw, libc::SO_DOMAIN),
+                                    getsockopt_i32(conn_raw, libc::SO_TYPE),
+                                ),
+                                (Ok(libc::AF_UNIX), Ok(libc::SOCK_STREAM))
+                            );
+                            if !valid {
+                                warn!(fd = conn_raw, "Ignoring non-AF_UNIX-SOCK_STREAM fd received on worker channel.");
+                                continue;
+                            }
+                            let std_stream = std::os::unix::net::UnixStream::from(conn_fd);
+                            if let Err(err) = std_stream.set_nonblocking(true) {
+                                warn!(error = %err, "Failed setting received worker connection nonblocking.");
+                                continue;
+                            }
+                            match UnixStream::from_std(std_stream) {
+                                Ok(stream) => {
+                                    let state = Arc::clone(&state);
+                                    conns.spawn(async move {
+                                        serve_http1_connection(stream, state, loopback_ip, false).await;
+                                    });
+                                },
+                                Err(err) => {
+                                    warn!(error = %err, "Failed registering received worker connection with Tokio.");
+                                },
+                            }
+                        },
+                        Ok(Ok(None)) => {
+                            debug!("Worker SEQPACKET session channel reached EOF; exiting cleanly.");
+                            conns.abort_all();
+                            return Ok(());
+                        },
+                        Ok(Err(err))
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                            ) =>
+                        {
+                            debug!(error = %err, "Worker SEQPACKET session channel disconnected; exiting.");
+                            conns.abort_all();
+                            return Ok(());
+                        },
+                        Ok(Err(err)) => {
+                            warn!(error = %err, "Error receiving fd on --worker-fd SEQPACKET channel.");
+                        },
+                        Err(_would_block) => continue,
+                    }
+                },
+            }
+        }
+    }
 
     if is_listening {
         let std_listener = std::os::unix::net::UnixListener::from(owned);

@@ -29,6 +29,8 @@ use wprs_web_proxy::config::cli_parser;
 use wprs_web_proxy::config::runtime_dir;
 use wprs_web_proxy::desktop_entry::TargetRegistry;
 use wprs_web_proxy::desktop_entry::default_xdg_application_dirs;
+use wprs_web_proxy::multi_user::MultiUserFrontEnd;
+use wprs_web_proxy::multi_user::UnixSessionHelperClient;
 use wprs_web_proxy::server::ProxyState;
 use wprs_web_proxy::server::serve_tcp;
 use wprs_web_proxy::server::serve_worker_fd;
@@ -96,41 +98,57 @@ async fn main() -> Result<()> {
     cfg.validate()?;
     init_tracing(&cfg.log_level)?;
 
-    let username = current_process_username()?;
-    let auth = build_authenticator(&cfg, username)?;
     let static_bundle = match &cfg.static_dir {
         Some(dir) => StaticBundle::from_dir(dir)?,
         None => StaticBundle::embedded(),
     };
 
-    let xdg_dirs = default_xdg_application_dirs();
-    let targets = TargetRegistry::load(
-        &cfg.allow_desktop_app,
-        cfg.apps_config.as_deref(),
-        &xdg_dirs,
-    )?;
-    let desktop_env_file = runtime_dir().join("wprs-desktop.env");
-    let session_control = SessionController::new(
-        Arc::new(UnixWprsdControlClient::new(
-            cfg.wprsd_control_socket.clone(),
-        )),
-        Arc::new(UserSystemdController),
-        Arc::new(ProcessAppLauncher),
-        targets,
-        cfg.desktop_service.clone(),
-        desktop_env_file,
-        cfg.auto_start_desktop,
-    );
+    let state = if cfg.multi_user {
+        let helper_client = Arc::new(UnixSessionHelperClient::new(cfg.session_socket.clone()));
+        let multi_user = Arc::new(MultiUserFrontEnd::new(helper_client));
+        Arc::new(ProxyState::new_multi_user(
+            multi_user,
+            static_bundle,
+            cfg.trust_proxy,
+            cfg.coop_coep(),
+        ))
+    } else {
+        let username = current_process_username()?;
+        let auth = build_authenticator(&cfg, username)?;
+        let xdg_dirs = if cfg.app_desktop_dirs.is_empty() {
+            default_xdg_application_dirs()
+        } else {
+            cfg.app_desktop_dirs.clone()
+        };
+        let targets = TargetRegistry::load(
+            &cfg.allow_desktop_app,
+            cfg.apps_config.as_deref(),
+            &xdg_dirs,
+        )?
+        .with_allowed_desktop_environments(&cfg.allow_de)?;
+        let desktop_env_file = runtime_dir().join("wprs-desktop.env");
+        let session_control = SessionController::new(
+            Arc::new(UnixWprsdControlClient::new(
+                cfg.wprsd_control_socket.clone(),
+            )),
+            Arc::new(UserSystemdController),
+            Arc::new(ProcessAppLauncher),
+            targets,
+            cfg.desktop_service.clone(),
+            desktop_env_file,
+            cfg.auto_start_desktop,
+        );
 
-    let state = Arc::new(ProxyState::new(
-        auth,
-        static_bundle,
-        session_control,
-        cfg.wprsd_socket.clone(),
-        cfg.audiofwd_socket.clone(),
-        cfg.trust_proxy,
-        cfg.coop_coep(),
-    ));
+        Arc::new(ProxyState::new(
+            auth,
+            static_bundle,
+            session_control,
+            cfg.wprsd_socket.clone(),
+            cfg.audiofwd_socket.clone(),
+            cfg.trust_proxy,
+            cfg.coop_coep(),
+        ))
+    };
 
     if let Some(worker_fd) = cfg.worker_fd {
         info!(worker_fd, "Starting wprs-web-proxy in worker-fd mode.");
@@ -149,6 +167,8 @@ async fn main() -> Result<()> {
     info!(
         listen = %bound_addr,
         tls = tls_acceptor.is_some(),
+        multi_user = cfg.multi_user,
+        session_socket = %cfg.session_socket.display(),
         auth = state.auth.mode().as_str(),
         trust_proxy = cfg.trust_proxy,
         coop_coep = cfg.coop_coep(),
