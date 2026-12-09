@@ -32,6 +32,8 @@ use smithay::input::Seat;
 use smithay::input::SeatState;
 use smithay::input::pointer::CursorImageStatus as SmithayCursorImageStatus;
 use smithay::output::Output;
+use smithay::output::PhysicalProperties;
+use smithay::output::Subpixel;
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::channel as calloop_channel;
 use smithay::reexports::calloop::timer::TimeoutAction;
@@ -55,6 +57,7 @@ use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::pointer_warp::PointerWarpManager;
+use smithay::wayland::presentation::PresentationState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::PopupSurface;
@@ -145,6 +148,7 @@ pub mod data_device;
 pub mod dmabuf;
 mod encode_worker;
 pub mod link_estimator;
+pub(crate) mod presentation;
 pub mod session_management;
 pub mod smithay_handlers;
 mod sync_tree;
@@ -169,6 +173,10 @@ use link_estimator::AdaptiveHybridStatus;
 use link_estimator::DegradedQuads;
 use link_estimator::FrameDeliverySample;
 use link_estimator::LinkEstimator;
+use presentation::DeferredPresentation;
+use presentation::PresentationFeedbackBatch;
+use presentation::PresentationPacer;
+use presentation::SurfacePresentationSlot;
 use smithay_handlers::IdleInhibitManagerState;
 use smithay_handlers::IdleNotifyManagerState;
 use smithay_handlers::KeyboardShortcutsInhibitManagerState;
@@ -764,6 +772,9 @@ pub(crate) struct SessionSurfaceState {
     pub(crate) committed: bool,
     /// Frame callbacks held while this surface is deferred under backpressure.
     pub(crate) held_frame_callbacks: Option<HeldFrameCallbacks>,
+    /// Pending `wp_presentation_feedback` callbacks deferred waiting for
+    /// transmission or scheduled for paced delivery on this surface.
+    pub(crate) presentation: SurfacePresentationSlot<PresentationFeedbackBatch>,
     /// Latest host `wp_fractional_scale_v1.preferred_scale` numerator
     /// (`scale120 / 120`) received from the active `wprsc` connection.
     pub(crate) preferred_fractional_scale: Option<NonZeroU32>,
@@ -794,6 +805,7 @@ impl SessionSurfaceState {
             && self.pending_pointer_hint.is_none()
             && !self.committed
             && self.held_frame_callbacks.is_none()
+            && self.presentation.is_empty()
             && self.preferred_fractional_scale.is_none()
             && !self.toplevel_icon_dirty
             && !self.paused
@@ -1392,6 +1404,102 @@ impl ClientSession {
         }
     }
 
+    pub(crate) fn replace_deferred_presentation_feedback(
+        &mut self,
+        surface_id: WlSurfaceId,
+        feedback: Option<PresentationFeedbackBatch>,
+        ready_at: Instant,
+    ) {
+        let feedback = feedback.and_then(PresentationFeedbackBatch::into_non_empty);
+        if feedback.is_some() {
+            drop(
+                self.surfaces
+                    .entry(surface_id)
+                    .or_default()
+                    .presentation
+                    .replace_deferred(feedback, ready_at),
+            );
+        } else {
+            self.clear_surface_field(surface_id, |s| {
+                drop(s.presentation.replace_deferred(None, ready_at));
+            });
+        }
+    }
+
+    pub(crate) fn update_deferred_presentation_feedback_bufferless(
+        &mut self,
+        surface_id: WlSurfaceId,
+        feedback: Option<PresentationFeedbackBatch>,
+        ready_at: Instant,
+    ) {
+        let feedback = feedback.and_then(PresentationFeedbackBatch::into_non_empty);
+        if feedback.is_some() {
+            drop(
+                self.surfaces
+                    .entry(surface_id)
+                    .or_default()
+                    .presentation
+                    .update_deferred_bufferless(feedback, ready_at),
+            );
+        }
+    }
+
+    pub(crate) fn take_deferred_presentation_feedback(
+        &mut self,
+        surface_id: WlSurfaceId,
+    ) -> Option<DeferredPresentation<PresentationFeedbackBatch>> {
+        self.clear_surface_field(surface_id, |s| s.presentation.take_deferred())
+            .flatten()
+    }
+
+    pub(crate) fn discard_surface_presentation_feedbacks(
+        &mut self,
+        surface_id: WlSurfaceId,
+    ) -> bool {
+        self.clear_surface_field(surface_id, |s| {
+            let had = !s.presentation.is_empty();
+            s.presentation.clear_all();
+            had
+        })
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn reserve_scheduled_presentation_feedback(
+        &mut self,
+        surface_id: WlSurfaceId,
+        token: u64,
+        feedback: Option<PresentationFeedbackBatch>,
+    ) {
+        self.surfaces
+            .entry(surface_id)
+            .or_default()
+            .presentation
+            .reserve_scheduled(token, feedback);
+    }
+
+    pub(crate) fn attach_scheduled_presentation_feedback(
+        &mut self,
+        surface_id: WlSurfaceId,
+        token: u64,
+        feedback: PresentationFeedbackBatch,
+    ) -> std::result::Result<(), PresentationFeedbackBatch> {
+        let Some(surface_state) = self.surfaces.get_mut(&surface_id) else {
+            return Err(feedback);
+        };
+        surface_state
+            .presentation
+            .attach_to_scheduled(token, feedback)
+    }
+
+    pub(crate) fn take_scheduled_presentation_feedback(
+        &mut self,
+        surface_id: WlSurfaceId,
+        token: u64,
+    ) -> Option<Option<PresentationFeedbackBatch>> {
+        self.clear_surface_field(surface_id, |s| s.presentation.take_scheduled(token))
+            .flatten()
+    }
+
     #[inline]
     pub(crate) fn is_surface_paused(&self, surface_id: WlSurfaceId) -> bool {
         self.session_locked || self.surfaces.get(&surface_id).is_some_and(|s| s.paused)
@@ -1473,6 +1581,9 @@ fn surface_destruction_callback(state: &mut WprsServerState, surface: &WlSurface
             .as_mut()
             .is_some_and(|session| session.remove_surface(surface_state.id).was_deferred);
         state.discard_in_flight_shadow_for(surface_state.id);
+        state
+            .presentation_pacer
+            .on_surface_destroyed(surface_state.id);
         (surface_state.id, was_deferred)
     });
     if was_deferred {
@@ -1553,6 +1664,16 @@ pub struct ServerTileCacheStats {
     pub total_puts: u64,
 }
 
+/// `wp_presentation_feedback` batch waiting for an off-main-thread Phase-B
+/// encode job to complete before paced delivery.
+#[derive(Debug)]
+pub(crate) struct InFlightPresentationFeedback {
+    pub(crate) surface: WlSurface,
+    pub(crate) ready_at: Instant,
+    pub(crate) scheduled_token: Option<u64>,
+    pub(crate) batch: PresentationFeedbackBatch,
+}
+
 /// Tracking state for a single Phase-B frame encode currently running on
 /// `"wprsd-encode"`.
 #[derive(Debug)]
@@ -1567,6 +1688,7 @@ pub(crate) struct InFlightEncode {
     pub(crate) discard_video_encoder: bool,
     pub(crate) clear_degraded_on_return: bool,
     pub(crate) pending_cache_op: Option<PendingTileCacheOp>,
+    pub(crate) presentation_feedback: Option<InFlightPresentationFeedback>,
 }
 
 impl InFlightEncode {
@@ -1624,6 +1746,10 @@ pub struct WprsServerState {
     pub(crate) next_dmabuf_job_id: u64,
     pub seat_state: SeatState<Self>,
     pub output_manager_state: OutputManagerState,
+    pub presentation_state: PresentationState,
+    pub(crate) presentation_pacer: PresentationPacer,
+    fallback_presentation_output: Output,
+    next_presentation_token: u64,
     pub data_device_state: WprsDataDeviceState,
     pub viewporter_state: ViewporterState,
     pub content_type_state: ContentTypeState,
@@ -1904,6 +2030,22 @@ impl WprsServerState {
             next_dmabuf_job_id: 0,
             seat_state,
             output_manager_state: OutputManagerState::new_with_xdg_output::<Self>(&dh),
+            presentation_state: PresentationState::new::<Self>(
+                &dh,
+                presentation::PRESENTATION_CLOCK_ID,
+            ),
+            presentation_pacer: PresentationPacer::default(),
+            fallback_presentation_output: Output::new(
+                "wprs-fallback".to_string(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "wprs".to_string(),
+                    model: "headless".to_string(),
+                    serial_number: String::new(),
+                },
+            ),
+            next_presentation_token: 1,
             data_device_state: WprsDataDeviceState::new(&dh),
             viewporter_state: ViewporterState::new::<Self>(&dh),
             content_type_state: ContentTypeState::new::<Self>(&dh),
@@ -2844,6 +2986,7 @@ impl WprsServerState {
         {
             in_flight.discard_shadow = true;
             in_flight.mark_discard_video_encoder();
+            drop(in_flight.presentation_feedback.take());
         }
     }
 
@@ -2932,7 +3075,7 @@ impl WprsServerState {
         level = "debug"
     )]
     pub(crate) fn handle_encode_done(&mut self, mut done: EncodeJobDone) {
-        let in_flight = self
+        let mut in_flight = self
             .encode_in_flight
             .take()
             .expect("EncodeJobDone arrived without active InFlightEncode");
@@ -2989,10 +3132,26 @@ impl WprsServerState {
         let display_w = done.synced.metadata.width as u32;
         #[cfg(feature = "av1")]
         let display_h = done.synced.metadata.height as u32;
+        let tiles_disconnected = matches!(
+            done.outcome,
+            EncodeJobOutcome::Tiles {
+                disconnected: true,
+                ..
+            }
+        );
         #[cfg(feature = "av1")]
         let video_failed = matches!(done.outcome, EncodeJobOutcome::Video { failed: true, .. });
         #[cfg(not(feature = "av1"))]
         let video_failed = false;
+
+        let encode_succeeded = !video_failed
+            && !tiles_disconnected
+            && !in_flight.discard_shadow
+            && self.is_connected()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.conn_id == in_flight.conn_id);
 
         if let Some(session) = self.session.as_mut()
             && session.conn_id == in_flight.conn_id
@@ -3100,6 +3259,47 @@ impl WprsServerState {
                 },
             }
         }
+        if let Some(pending) = in_flight.presentation_feedback.take() {
+            if encode_succeeded && pending.surface.is_alive() {
+                let remaining = match pending.scheduled_token {
+                    Some(token) => self
+                        .session_mut()
+                        .attach_scheduled_presentation_feedback(
+                            done.surface_id,
+                            token,
+                            pending.batch,
+                        )
+                        .err(),
+                    None => Some(pending.batch),
+                };
+                if let Some(batch) = remaining {
+                    let output_ids = self.surface_output_ids(&pending.surface);
+                    let delay = pending.ready_at.saturating_duration_since(Instant::now());
+                    if delay.is_zero() {
+                        let now_ns = presentation::monotonic_now_ns();
+                        self.deliver_presentation_feedback_at(
+                            &pending.surface,
+                            done.surface_id,
+                            &output_ids,
+                            batch,
+                            now_ns,
+                        );
+                    } else {
+                        self.schedule_or_fire_callbacks_and_presentation(
+                            pending.surface,
+                            done.surface_id,
+                            &output_ids,
+                            Vec::new(),
+                            Some(batch),
+                            pending.ready_at,
+                        );
+                    }
+                }
+            } else {
+                pending.batch.discard();
+            }
+        }
+
         self.flush_deferred_surfaces();
         self.maybe_schedule_or_run_idle_refresh(now);
     }
@@ -3134,11 +3334,77 @@ impl WprsServerState {
         }
     }
 
-    pub(crate) fn fire_frame_callbacks(&self, surface: &WlSurface, callbacks: Vec<WlCallback>) {
-        if !surface.is_alive() {
+    fn allocate_presentation_token(&mut self) -> u64 {
+        let token = self.next_presentation_token;
+        self.next_presentation_token = self
+            .next_presentation_token
+            .checked_add(1)
+            .expect("presentation token counter overflowed u64");
+        token
+    }
+
+    fn surface_output_ids(&self, surface: &WlSurface) -> Vec<u32> {
+        compositor::with_states(surface, |surface_data| {
+            surface_data
+                .data_map
+                .get::<LockedSurfaceState>()
+                .map(|locked| locked.0.lock().unwrap().state.output_ids.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    #[instrument(
+        skip(self, surface, output_ids, batch),
+        fields(surface = surface_id.0),
+        level = "debug"
+    )]
+    pub(crate) fn deliver_presentation_feedback_at(
+        &mut self,
+        surface: &WlSurface,
+        surface_id: WlSurfaceId,
+        output_ids: &[u32],
+        batch: PresentationFeedbackBatch,
+        now_ns: u64,
+    ) {
+        if batch.is_empty() {
             return;
         }
-        let now_ms = self.start_time.elapsed().as_millis() as u32;
+        if !surface.is_alive() || !self.is_connected() {
+            batch.discard();
+            return;
+        }
+        let available: Vec<(u32, Option<i32>)> = self
+            .outputs
+            .iter()
+            .map(|(&id, (output, _))| (id, output.current_mode().map(|mode| mode.refresh)))
+            .collect();
+        let delivery = self
+            .presentation_pacer
+            .present(surface_id, output_ids, &available, now_ns);
+        let output = delivery
+            .output_id
+            .and_then(|id| self.outputs.get(&id).map(|(output, _)| output))
+            .unwrap_or(&self.fallback_presentation_output);
+        batch.present(output, delivery);
+    }
+
+    pub(crate) fn discard_surface_presentation_feedbacks(&mut self, surface_id: WlSurfaceId) {
+        if let Some(session) = self.session.as_mut() {
+            session.discard_surface_presentation_feedbacks(surface_id);
+        }
+    }
+
+    pub(crate) fn fire_frame_callbacks_at(
+        &mut self,
+        surface: &WlSurface,
+        callbacks: Vec<WlCallback>,
+        now_ns: u64,
+    ) {
+        if callbacks.is_empty() || !surface.is_alive() {
+            return;
+        }
+        self.presentation_pacer.record_frame_callback(now_ns);
+        let now_ms = presentation::monotonic_ms(now_ns);
         for callback in callbacks {
             debug!(
                 "Sending callback for surface {:?}: {:?}",
@@ -3147,6 +3413,14 @@ impl WprsServerState {
             );
             callback.done(now_ms);
         }
+    }
+
+    pub(crate) fn fire_frame_callbacks(&mut self, surface: &WlSurface, callbacks: Vec<WlCallback>) {
+        if callbacks.is_empty() || !surface.is_alive() {
+            return;
+        }
+        let now_ns = presentation::monotonic_now_ns();
+        self.fire_frame_callbacks_at(surface, callbacks, now_ns);
     }
 
     pub(crate) fn hold_frame_callbacks(
@@ -3163,6 +3437,49 @@ impl WprsServerState {
             session.hold_frame_callbacks(surface, surface_id, callbacks, ready_at);
         } else {
             self.schedule_or_fire_frame_callbacks(surface.clone(), surface_id, callbacks, ready_at);
+        }
+    }
+
+    #[instrument(
+        skip(self, surface, callbacks),
+        fields(surface = surface_id.0, token = presentation_token),
+        level = "debug"
+    )]
+    fn on_paced_delivery_timer(
+        &mut self,
+        surface: &WlSurface,
+        surface_id: WlSurfaceId,
+        callbacks: Vec<WlCallback>,
+        presentation_token: Option<u64>,
+    ) {
+        if !surface.is_alive() {
+            if let Some(token) = presentation_token
+                && let Some(session) = self.session.as_mut()
+            {
+                drop(session.take_scheduled_presentation_feedback(surface_id, token));
+            }
+            return;
+        }
+        let now_ns = presentation::monotonic_now_ns();
+        if !callbacks.is_empty() {
+            if self.active_session().is_some_and(|session| {
+                session.frame_backpressure.is_deferred(surface_id)
+                    || session.is_surface_paused(surface_id)
+            }) || self.has_dmabuf_readback_in_flight(surface_id)
+            {
+                self.hold_frame_callbacks(surface, surface_id, callbacks, Instant::now());
+            } else {
+                self.fire_frame_callbacks_at(surface, callbacks, now_ns);
+            }
+        }
+        if let Some(token) = presentation_token
+            && let Some(Some(batch)) = self
+                .session
+                .as_mut()
+                .and_then(|session| session.take_scheduled_presentation_feedback(surface_id, token))
+        {
+            let output_ids = self.surface_output_ids(surface);
+            self.deliver_presentation_feedback_at(surface, surface_id, &output_ids, batch, now_ns);
         }
     }
 
@@ -3183,26 +3500,179 @@ impl WprsServerState {
         }
         self.lh
             .insert_source(Timer::from_duration(delay), move |_, _, state| {
-                if !surface.is_alive() {
-                    return TimeoutAction::Drop;
-                }
-                if state.active_session().is_some_and(|session| {
-                    session.frame_backpressure.is_deferred(surface_id)
-                        || session.is_surface_paused(surface_id)
-                }) || state.has_dmabuf_readback_in_flight(surface_id)
-                {
-                    state.hold_frame_callbacks(
-                        &surface,
-                        surface_id,
-                        mem::take(&mut callbacks),
-                        Instant::now(),
-                    );
-                    return TimeoutAction::Drop;
-                }
-                state.fire_frame_callbacks(&surface, mem::take(&mut callbacks));
+                state.on_paced_delivery_timer(
+                    &surface,
+                    surface_id,
+                    mem::take(&mut callbacks),
+                    None,
+                );
                 TimeoutAction::Drop
             })
             .expect("timer registration should never fail");
+    }
+
+    #[instrument(
+        skip(self, surface, output_ids, callbacks, presentation),
+        fields(surface = surface_id.0),
+        level = "debug"
+    )]
+    pub(crate) fn schedule_or_fire_callbacks_and_presentation(
+        &mut self,
+        surface: WlSurface,
+        surface_id: WlSurfaceId,
+        output_ids: &[u32],
+        mut callbacks: Vec<WlCallback>,
+        presentation: Option<PresentationFeedbackBatch>,
+        ready_at: Instant,
+    ) {
+        if !surface.is_alive() {
+            drop(presentation);
+            return;
+        }
+        let presentation = if self.is_connected() {
+            presentation.and_then(PresentationFeedbackBatch::into_non_empty)
+        } else {
+            drop(presentation);
+            None
+        };
+        if callbacks.is_empty() && presentation.is_none() {
+            return;
+        }
+        let delay = ready_at.saturating_duration_since(Instant::now());
+        if delay.is_zero() {
+            let now_ns = presentation::monotonic_now_ns();
+            self.fire_frame_callbacks_at(&surface, callbacks, now_ns);
+            if let Some(batch) = presentation {
+                self.deliver_presentation_feedback_at(
+                    &surface, surface_id, output_ids, batch, now_ns,
+                );
+            }
+            return;
+        }
+        let presentation_token = presentation.map(|batch| {
+            let token = self.allocate_presentation_token();
+            self.session_mut().reserve_scheduled_presentation_feedback(
+                surface_id,
+                token,
+                Some(batch),
+            );
+            token
+        });
+        self.lh
+            .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                state.on_paced_delivery_timer(
+                    &surface,
+                    surface_id,
+                    mem::take(&mut callbacks),
+                    presentation_token,
+                );
+                TimeoutAction::Drop
+            })
+            .expect("timer registration should never fail");
+    }
+
+    #[instrument(
+        skip(self, surface, callbacks, presentation),
+        fields(surface = surface_id.0),
+        level = "debug"
+    )]
+    pub(crate) fn schedule_or_fire_for_async_encode(
+        &mut self,
+        surface: WlSurface,
+        surface_id: WlSurfaceId,
+        mut callbacks: Vec<WlCallback>,
+        presentation: Option<PresentationFeedbackBatch>,
+        ready_at: Instant,
+    ) {
+        let Some(batch) = presentation.and_then(PresentationFeedbackBatch::into_non_empty) else {
+            self.schedule_or_fire_frame_callbacks(surface, surface_id, callbacks, ready_at);
+            return;
+        };
+        if !surface.is_alive() || !self.is_connected() {
+            batch.discard();
+            self.schedule_or_fire_frame_callbacks(surface, surface_id, callbacks, ready_at);
+            return;
+        }
+        let delay = ready_at.saturating_duration_since(Instant::now());
+        let scheduled_token = if delay.is_zero() {
+            self.fire_frame_callbacks(&surface, callbacks);
+            None
+        } else {
+            let token = self.allocate_presentation_token();
+            self.session_mut()
+                .reserve_scheduled_presentation_feedback(surface_id, token, None);
+            let timer_surface = surface.clone();
+            self.lh
+                .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                    state.on_paced_delivery_timer(
+                        &timer_surface,
+                        surface_id,
+                        mem::take(&mut callbacks),
+                        Some(token),
+                    );
+                    TimeoutAction::Drop
+                })
+                .expect("timer registration should never fail");
+            Some(token)
+        };
+        let in_flight = self
+            .encode_in_flight
+            .as_mut()
+            .expect("schedule_or_fire_for_async_encode requires active encode_in_flight");
+        assert_eq!(in_flight.surface_id, surface_id);
+        assert!(in_flight.presentation_feedback.is_none());
+        in_flight.presentation_feedback = Some(InFlightPresentationFeedback {
+            surface,
+            ready_at,
+            scheduled_token,
+            batch,
+        });
+    }
+
+    pub(crate) fn complete_deferred_callbacks_and_presentation(
+        &mut self,
+        surface: &WlSurface,
+        surface_id: WlSurfaceId,
+        has_async_encode: bool,
+        present: bool,
+    ) {
+        let (held_callbacks, deferred_presentation) = match self.session.as_mut() {
+            Some(session) => (
+                session.take_held_frame_callbacks(surface_id),
+                session.take_deferred_presentation_feedback(surface_id),
+            ),
+            None => (None, None),
+        };
+        let (callbacks, ready_at) = match (held_callbacks, &deferred_presentation) {
+            (Some(held), _) => (held.callbacks, held.ready_at),
+            (None, Some(deferred)) => (Vec::new(), deferred.ready_at),
+            (None, None) => return,
+        };
+        let presentation = if present {
+            deferred_presentation.map(|deferred| deferred.feedback)
+        } else {
+            drop(deferred_presentation);
+            None
+        };
+        if has_async_encode {
+            self.schedule_or_fire_for_async_encode(
+                surface.clone(),
+                surface_id,
+                callbacks,
+                presentation,
+                ready_at,
+            );
+        } else {
+            let output_ids = self.surface_output_ids(surface);
+            self.schedule_or_fire_callbacks_and_presentation(
+                surface.clone(),
+                surface_id,
+                &output_ids,
+                callbacks,
+                presentation,
+                ready_at,
+            );
+        }
     }
 
     pub(crate) fn release_held_frame_callbacks(&mut self, surface_id: WlSurfaceId) {

@@ -21,6 +21,8 @@ pub(crate) mod idle_notify;
 pub(crate) mod keyboard_shortcuts_inhibit;
 pub(crate) mod pointer_constraints;
 mod pointer_warp;
+#[cfg(test)]
+mod presentation_tests;
 mod seat;
 pub(crate) mod session_management;
 mod surface;

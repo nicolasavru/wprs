@@ -39,6 +39,7 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use nix::libc;
 use nix::sys::stat::Mode;
 use nix::unistd::mkfifo;
 use smithay::backend::allocator::Fourcc;
@@ -145,6 +146,7 @@ use crate::remote_app::AppKeyboardShortcutsInhibitEventKind;
 use crate::remote_app::AppPointerConstraintEventKind;
 use crate::remote_app::AppPointerEvent;
 use crate::remote_app::AppPointerGestureEvent;
+use crate::remote_app::AppPresentationOutcome;
 use crate::remote_app::AppRegistryEvent;
 use crate::remote_app::AppRelativePointerEvent;
 use crate::remote_app::AppSelectionFocusEvent;
@@ -23497,4 +23499,315 @@ fn e2e_quic_iroh_wayland_authz_multistream_0rtt_and_displacement() {
                     .is_some_and(|b| b.pixels == pixels_v2)
         },
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn e2e_wp_presentation_time() {
+    let mut h = E2eHarness::new("wp-presentation-time", ClientOptions::default());
+
+    // 1. `wp_presentation` is advertised at v2 with `CLOCK_MONOTONIC`.
+    assert_eq!(h.app.presentation_global_version(), Some(2));
+    assert_eq!(
+        h.app.presentation_clock_id(),
+        Some(libc::CLOCK_MONOTONIC as u32)
+    );
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app binds host wl_output with 60 Hz mode",
+        |h| {
+            h.app
+                .output_ids()
+                .first()
+                .and_then(|id| h.app.output_refresh_mhz(id))
+                == Some(60_000)
+        },
+    );
+    let out_id = h.app.output_ids()[0].clone();
+
+    // Map a primary toplevel and a small credit-saturation filler toplevel.
+    let (w, h_px) = (64usize, 64usize);
+    let init_pixels = make_pattern_frame(w, h_px, 1);
+    let (tl, _buf0) = map_initial_toplevel(
+        &mut h,
+        "Presentation Main",
+        "org.wprs.e2e.presentation",
+        None,
+        w as i32,
+        h_px as i32,
+        &init_pixels,
+    );
+    let filler_init = vec![0x11u8; w * h_px * 4];
+    let (filler_tl, _filler_buf0) = map_initial_toplevel(
+        &mut h,
+        "Presentation Filler",
+        "org.wprs.e2e.presentation.filler",
+        None,
+        w as i32,
+        h_px as i32,
+        &filler_init,
+    );
+
+    h.host.enter_toplevel_on_default_output(0);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "primary toplevel enters default output and drains in-flight frames",
+        |h| {
+            h.app.surface_outputs(&tl.surface) == [out_id.clone()]
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+
+    // 2. Normal committed toplevel frame receives `sync_output` + `presented`
+    //    at MockHost's real 60 Hz refresh (`16_666_667` ns), monotonic `seq`,
+    //    `flags == 0`, and `ts >= frame_callback_time` in remote
+    //    `CLOCK_MONOTONIC` WITHOUT waiting for `wprsc` / `MockHost` RTT.
+    let frame1_pixels = make_pattern_frame(w, h_px, 2);
+    let buf1 = h.app.create_shm_buffer(
+        w as i32,
+        h_px as i32,
+        wl_shm::Format::Argb8888,
+        &frame1_pixels,
+    );
+    let frame_cb1 = h.app.request_frame_with_time(&tl.surface);
+    let (_fb1, rec1) = h.app.request_presentation_feedback(&tl.surface);
+    tl.surface.attach(Some(&buf1.wl_buffer), 0, 0);
+    tl.surface.damage_buffer(0, 0, w as i32, h_px as i32);
+    tl.surface.commit();
+    h.app.flush();
+
+    h.pump_app_and_server_until(
+        DEFAULT_TIMEOUT,
+        "frame callback and wp_presentation_feedback deliver without WAN RTT",
+        |_| frame_cb1.lock().unwrap().is_some() && rec1.lock().unwrap().outcome.is_some(),
+    );
+    assert!(
+        h.server.state().in_flight_frame_count() >= 1,
+        "presentation feedback must deliver on wprsd pacing without waiting for wprsc FrameAck"
+    );
+    let cb1_ms = frame_cb1.lock().unwrap().expect("frame callback timestamp");
+    let snap1 = rec1.lock().unwrap().clone();
+    assert_eq!(snap1.sync_outputs, vec![out_id.clone()]);
+    let (ts1_ns, seq1) = match snap1.outcome {
+        Some(AppPresentationOutcome::Presented {
+            tv_nsec,
+            refresh,
+            seq,
+            flags,
+            ..
+        }) => {
+            assert!(tv_nsec < 1_000_000_000, "invalid tv_nsec: {tv_nsec}");
+            assert_eq!(refresh, 16_666_667, "60 Hz refresh must be 16_666_667 ns");
+            assert!(seq >= 1, "sequence must start >= 1");
+            assert_eq!(flags, 0, "software/network-paced flags must be 0");
+            (snap1.timestamp_ns().unwrap(), seq)
+        },
+        other => panic!("expected Presented outcome, got {other:?}"),
+    };
+    let ts1_ms = (ts1_ns / 1_000_000) as u32;
+    assert!(
+        ts1_ms.wrapping_sub(cb1_ms) < 60_000,
+        "presented timestamp ({ts1_ms} ms) must be >= frame callback ({cb1_ms} ms)"
+    );
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "frame 1 pixels reach MockHost and credits drain",
+        |h| {
+            h.host
+                .toplevel_buffer(0)
+                .is_some_and(|b| b.pixels == frame1_pixels)
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+
+    // 3. Backpressure supersede: fill `MAX_IN_FLIGHT_FRAMES` (3) credits on
+    //    `filler_tl` without pumping `wprsc`, queue Frame A then Frame B on
+    //    `tl`. Superseded Frame A must emit `discarded` immediately; Frame B
+    //    must emit `presented` once credits drain.
+    let mut held_bufs = Vec::new();
+    for step in 1u8..=3u8 {
+        let mut solid = vec![0u8; w * h_px * 4];
+        for px in solid.as_chunks_mut::<4>().0 {
+            *px = [step * 35, 0x50, 0x90, 0xFF];
+        }
+        let buf = h
+            .app
+            .create_shm_buffer(w as i32, h_px as i32, wl_shm::Format::Argb8888, &solid);
+        filler_tl.surface.attach(Some(&buf.wl_buffer), 0, 0);
+        filler_tl.surface.damage_buffer(0, 0, w as i32, h_px as i32);
+        filler_tl.surface.commit();
+        h.app.flush();
+        h.pump_app_and_server_until(
+            DEFAULT_TIMEOUT,
+            "filler saturation frame consumes frame credit",
+            |h| {
+                h.server.state().in_flight_frame_count() == usize::from(step)
+                    && !h.server.state().has_encode_in_flight()
+            },
+        );
+        held_bufs.push(buf);
+    }
+    assert_eq!(h.server.state().deferred_surface_count(), 0);
+
+    let frame_a_pixels = make_pattern_frame(w, h_px, 11);
+    let buf_a = h.app.create_shm_buffer(
+        w as i32,
+        h_px as i32,
+        wl_shm::Format::Argb8888,
+        &frame_a_pixels,
+    );
+    let (_fb_a, rec_a) = h.app.request_presentation_feedback(&tl.surface);
+    tl.surface.attach(Some(&buf_a.wl_buffer), 0, 0);
+    tl.surface.damage_buffer(0, 0, w as i32, h_px as i32);
+    tl.surface.commit();
+    h.app.flush();
+    h.pump_app_and_server_until(
+        DEFAULT_TIMEOUT,
+        "Frame A deferred under backpressure",
+        |h| h.server.state().deferred_surface_count() == 1,
+    );
+    assert!(
+        rec_a.lock().unwrap().outcome.is_none(),
+        "deferred Frame A feedback must remain pending until superseded or transmitted"
+    );
+
+    let frame_b_pixels = make_pattern_frame(w, h_px, 12);
+    let buf_b = h.app.create_shm_buffer(
+        w as i32,
+        h_px as i32,
+        wl_shm::Format::Argb8888,
+        &frame_b_pixels,
+    );
+    let (_fb_b, rec_b) = h.app.request_presentation_feedback(&tl.surface);
+    tl.surface.attach(Some(&buf_b.wl_buffer), 0, 0);
+    tl.surface.damage_buffer(0, 0, w as i32, h_px as i32);
+    tl.surface.commit();
+    h.app.flush();
+    h.pump_app_and_server_until(
+        DEFAULT_TIMEOUT,
+        "superseded Frame A receives discarded before credits free",
+        |_| rec_a.lock().unwrap().outcome == Some(AppPresentationOutcome::Discarded),
+    );
+    assert!(
+        rec_b.lock().unwrap().outcome.is_none(),
+        "latest deferred Frame B must remain pending while still backpressured"
+    );
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "Frame B flushes to host and receives presented",
+        |h| {
+            rec_b.lock().unwrap().outcome.is_some()
+                && h.host
+                    .toplevel_buffer(0)
+                    .is_some_and(|b| b.pixels == frame_b_pixels)
+                && h.server.state().in_flight_frame_count() == 0
+                && !h.server.state().has_encode_in_flight()
+        },
+    );
+    let snap_b = rec_b.lock().unwrap().clone();
+    assert_eq!(snap_b.sync_outputs, vec![out_id.clone()]);
+    let (ts_b_ns, seq_b) = match snap_b.outcome {
+        Some(AppPresentationOutcome::Presented {
+            refresh,
+            seq,
+            flags,
+            ..
+        }) => {
+            assert_eq!(refresh, 16_666_667);
+            assert!(seq > seq1, "seq must strictly increase: {seq} <= {seq1}");
+            assert_eq!(flags, 0);
+            (snap_b.timestamp_ns().unwrap(), seq)
+        },
+        other => panic!("expected Frame B Presented, got {other:?}"),
+    };
+    assert!(
+        ts_b_ns >= ts1_ns,
+        "presented timestamps must be monotonic: {ts_b_ns} < {ts1_ns}"
+    );
+    drop(held_bufs);
+
+    // 4. Unmapping (`attach(None)` + `commit()`) and destroying a surface with
+    //    pending feedback both emit `discarded`.
+    let (_fb_unmap, rec_unmap) = h.app.request_presentation_feedback(&filler_tl.surface);
+    filler_tl.surface.attach(None, 0, 0);
+    filler_tl.surface.commit();
+
+    let transient = h.app.create_surface();
+    let (_fb_destroy, rec_destroy) = h.app.request_presentation_feedback(&transient);
+    transient.destroy();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "unmap and destroy feedbacks emit discarded",
+        |_| {
+            rec_unmap.lock().unwrap().outcome == Some(AppPresentationOutcome::Discarded)
+                && rec_destroy.lock().unwrap().outcome == Some(AppPresentationOutcome::Discarded)
+        },
+    );
+
+    // 5. Host output refresh rate update (`60 Hz -> 144 Hz`) propagates to
+    //    subsequent `presented.refresh` nanoseconds cleanly.
+    h.host.set_default_output_refresh(144_000);
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "remote app observes updated 144 Hz wl_output mode",
+        |h| h.app.output_refresh_mhz(&out_id) == Some(144_000),
+    );
+
+    let frame_144_pixels = make_pattern_frame(w, h_px, 21);
+    let buf_144 = h.app.create_shm_buffer(
+        w as i32,
+        h_px as i32,
+        wl_shm::Format::Argb8888,
+        &frame_144_pixels,
+    );
+    let frame_cb_144 = h.app.request_frame_with_time(&tl.surface);
+    let (_fb_144, rec_144) = h.app.request_presentation_feedback(&tl.surface);
+    tl.surface.attach(Some(&buf_144.wl_buffer), 0, 0);
+    tl.surface.damage_buffer(0, 0, w as i32, h_px as i32);
+    tl.surface.commit();
+    h.app.flush();
+
+    h.pump_until(
+        DEFAULT_TIMEOUT,
+        "144 Hz frame delivers updated refresh_ns and monotonic seq/ts",
+        |_| frame_cb_144.lock().unwrap().is_some() && rec_144.lock().unwrap().outcome.is_some(),
+    );
+    let cb_144_ms = frame_cb_144
+        .lock()
+        .unwrap()
+        .expect("144 Hz frame callback timestamp");
+    let snap_144 = rec_144.lock().unwrap().clone();
+    assert_eq!(snap_144.sync_outputs, vec![out_id]);
+    let (ts_144_ns, seq_144) = match snap_144.outcome {
+        Some(AppPresentationOutcome::Presented {
+            tv_nsec,
+            refresh,
+            seq,
+            flags,
+            ..
+        }) => {
+            assert!(tv_nsec < 1_000_000_000);
+            assert_eq!(refresh, 6_944_444, "144 Hz refresh must be 6_944_444 ns");
+            assert!(seq > seq_b, "seq must strictly increase: {seq} <= {seq_b}");
+            assert_eq!(flags, 0);
+            (snap_144.timestamp_ns().unwrap(), seq)
+        },
+        other => panic!("expected 144 Hz Presented outcome, got {other:?}"),
+    };
+    assert!(
+        ts_144_ns >= ts_b_ns,
+        "presented timestamps must stay monotonic across refresh change: {ts_144_ns} < {ts_b_ns}"
+    );
+    let ts_144_ms = (ts_144_ns / 1_000_000) as u32;
+    assert!(
+        ts_144_ms.wrapping_sub(cb_144_ms) < 60_000,
+        "144 Hz presented timestamp ({ts_144_ms} ms) must be >= frame callback ({cb_144_ms} ms)"
+    );
+    let _ = (seq_144, buf1, buf_a, buf_b, buf_144);
 }
