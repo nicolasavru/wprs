@@ -1352,12 +1352,25 @@ impl SyncFramePuts {
     }
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum TileDecodeMode {
+    /// Decodes all non-hit tiles, resolves cache hits, and commits S3-FIFO state.
+    Full,
+    /// Applies header resets, validates puts/hits, and commits S3-FIFO state
+    /// without touching any surface buffer.
+    PutsOnly,
+    /// Skips decoding non-hit tiles (already decoded externally into
+    /// `output_buf`), captures `CachePut`s, resolves `CacheHit`s into
+    /// `output_buf`, and commits S3-FIFO state in lockstep.
+    CacheHitsAndPutsOnly,
+}
+
 /// Shared Step-1 state for lock-free `CachePut` capture and `CacheHit`
 /// recording (never touches `ClientTileCache` until Step 1 joins).
 struct DecodeCacheCtx {
     slot_id_limit: usize,
     max_frame_puts: usize,
-    puts_only: bool,
+    skip_non_hit_decode: bool,
     put_count: AtomicUsize,
     frame_puts: SyncFramePuts,
     hit_refs: Vec<AtomicU32>,
@@ -1438,7 +1451,7 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
                     );
                 }
 
-                let streamed = if ctx.puts_only {
+                let streamed = if ctx.skip_non_hit_decode {
                     tile.payload
                         .validate_put(rect, HAS_ALPHA)
                         .location(loc!())?;
@@ -1486,7 +1499,7 @@ unsafe fn decode_one_tile<'a, K: RowKernel, const HAS_ALPHA: bool>(
                 return Ok(streamed);
             }
 
-            if cache_ctx.is_some_and(|ctx| ctx.puts_only) {
+            if cache_ctx.is_some_and(|ctx| ctx.skip_non_hit_decode) {
                 return Ok(false);
             }
             // SAFETY: Caller validated `tile_rects` in-bounds and pairwise disjoint,
@@ -1710,10 +1723,10 @@ unsafe fn run_step2_hits(
 /// buffer.
 ///
 /// # Safety
-/// Caller must have validated `metadata` and verified every rect in
-/// `tile_rects` via [`validate_tile_rects`].
+/// Caller must have validated `metadata` and verified every rect in `tile_rects`
+/// via [`validate_tile_rects`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
+unsafe fn unfilter_tiles_parallel_with_mode<'a>(
     tier: arch::Tier,
     decompressor: &mut ShardingDecompressor,
     metadata: BufferMetadata,
@@ -1722,11 +1735,18 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
     tile_rects: &[TileRect],
     output_buf: Option<&mut [u8]>,
     mut tile_cache: Option<&mut ClientTileCache>,
+    mode: TileDecodeMode,
     next_tile: impl Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
 ) -> Result<()> {
-    let puts_only = output_buf.is_none();
+    let puts_only = matches!(mode, TileDecodeMode::PutsOnly);
+    let skip_non_hit_decode = !matches!(mode, TileDecodeMode::Full);
     if puts_only && tile_cache.is_none() {
         bail!("Puts-only decode requires ClientTileCache.");
+    }
+    if matches!(mode, TileDecodeMode::CacheHitsAndPutsOnly)
+        && (tile_cache.is_none() || output_buf.is_none())
+    {
+        bail!("CacheHitsAndPutsOnly decode requires both output_buf and ClientTileCache");
     }
     if let Some(cache) = tile_cache.as_deref_mut() {
         cache.apply_header_ops(reset_tile_cache).location(loc!())?;
@@ -1784,7 +1804,7 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
             DecodeCacheCtx {
                 slot_id_limit: active.slot_id_limit(),
                 max_frame_puts: active.max_frame_puts(),
-                puts_only,
+                skip_non_hit_decode,
                 put_count: AtomicUsize::new(0),
                 frame_puts: if active.is_enabled() {
                     SyncFramePuts::new(n_tiles)
@@ -1902,6 +1922,48 @@ pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
     }
 
     Ok(())
+}
+
+/// Decodes a validated set of pairwise-disjoint `tile_rects` in parallel using
+/// `tier`. When `output_buf` is `None`, runs in puts-only lockstep mode
+/// applying cache resets, `CacheHit` frequency bumps, and `CachePut` L2
+/// admissions into `tile_cache` without touching any surface buffer.
+///
+/// # Safety
+/// Caller must have validated `metadata` and verified every rect in `tile_rects`
+/// via [`validate_tile_rects`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn unfilter_tiles_parallel_with_tier<'a>(
+    tier: arch::Tier,
+    decompressor: &mut ShardingDecompressor,
+    metadata: BufferMetadata,
+    output_stride: usize,
+    reset_tile_cache: Option<TileCacheConfig>,
+    tile_rects: &[TileRect],
+    output_buf: Option<&mut [u8]>,
+    tile_cache: Option<&mut ClientTileCache>,
+    next_tile: impl Fn() -> Option<Result<Cow<'a, CompressedTile>>> + Sync,
+) -> Result<()> {
+    let mode = if output_buf.is_some() {
+        TileDecodeMode::Full
+    } else {
+        TileDecodeMode::PutsOnly
+    };
+    // SAFETY: Caller upholds validated-metadata and disjoint-tile invariants.
+    unsafe {
+        unfilter_tiles_parallel_with_mode(
+            tier,
+            decompressor,
+            metadata,
+            output_stride,
+            reset_tile_cache,
+            tile_rects,
+            output_buf,
+            tile_cache,
+            mode,
+            next_tile,
+        )
+    }
 }
 
 /// Decodes a validated set of pairwise-disjoint `tile_rects` in parallel.
@@ -2154,6 +2216,93 @@ pub fn decompress_and_unfilter_streaming(
         output_stride,
         tile_cache,
     )
+}
+
+/// Applies header cache resets, resolves `CacheHit` tiles into `output_buf`,
+/// and commits `CachePut` L2 admissions + S3-FIFO frequency bumps into
+/// `tile_cache` without re-decoding non-hit tiles that were already decoded
+/// externally (for example, by a browser Web Worker pool).
+#[instrument(skip_all, level = "debug")]
+pub fn resolve_cache_hits_and_commit_with_stride(
+    header: &RawBufferHeader,
+    tiles: &[CompressedTile],
+    decompressor: &mut ShardingDecompressor,
+    output_buf: &mut [u8],
+    output_stride: usize,
+    tile_cache: &mut ClientTileCache,
+) -> Result<()> {
+    validate_raw_buffer_header(header).location(loc!())?;
+    if tiles.len() != header.tile_rects.len() {
+        bail!(
+            "tiles len {} != tile_rects len {}",
+            tiles.len(),
+            header.tile_rects.len(),
+        );
+    }
+
+    let n_tiles = tiles.len();
+    let next_idx = AtomicUsize::new(0);
+    // SAFETY: `validate_raw_buffer_header(header)` validated `header.metadata`
+    // and `validate_tile_rects(&header.tile_rects, width, height)`.
+    unsafe {
+        unfilter_tiles_parallel_with_mode(
+            arch::Tier::detect(),
+            decompressor,
+            header.metadata,
+            output_stride,
+            header.reset_tile_cache,
+            &header.tile_rects,
+            Some(output_buf),
+            Some(tile_cache),
+            TileDecodeMode::CacheHitsAndPutsOnly,
+            || {
+                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                (i < n_tiles).then(|| Ok(Cow::Borrowed(&tiles[i])))
+            },
+        )
+    }
+}
+
+/// Applies header cache resets, validates `CacheHit` references, and commits
+/// `CachePut` L2 admissions + S3-FIFO frequency bumps into `tile_cache` from an
+/// in-memory slice of framed [`CompressedTile`]s without touching any surface
+/// buffer.
+#[instrument(skip_all, level = "debug")]
+pub fn decompress_cache_puts_only_tiles(
+    header: &RawBufferHeader,
+    tiles: &[CompressedTile],
+    decompressor: &mut ShardingDecompressor,
+    tile_cache: &mut ClientTileCache,
+) -> Result<()> {
+    validate_raw_buffer_header(header).location(loc!())?;
+    if tiles.len() != header.tile_rects.len() {
+        bail!(
+            "tiles len {} != tile_rects len {}",
+            tiles.len(),
+            header.tile_rects.len(),
+        );
+    }
+    let n_tiles = tiles.len();
+    let next_idx = AtomicUsize::new(0);
+    // SAFETY: `validate_raw_buffer_header(header)` validated `header.metadata`
+    // and `validate_tile_rects(&header.tile_rects, width, height)`.
+    unsafe {
+        unfilter_tiles_parallel_with_mode(
+            arch::Tier::detect(),
+            decompressor,
+            header.metadata,
+            header.metadata.stride as usize,
+            header.reset_tile_cache,
+            &header.tile_rects,
+            None,
+            Some(tile_cache),
+            TileDecodeMode::PutsOnly,
+            || {
+                let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                (i < n_tiles).then(|| Ok(Cow::Borrowed(&tiles[i])))
+            },
+        )
+    }
 }
 
 /// Applies header cache resets, validates `CacheHit` references, and commits

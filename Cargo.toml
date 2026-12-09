@@ -9,6 +9,7 @@ members = [
     "crates/wprs-replay",
     "crates/wprs-e2e",
     "crates/wprs-web-proxy",
+    "crates/wprsc-web",
 ]
 default-members = [
     "crates/speshka",

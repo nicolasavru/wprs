@@ -178,6 +178,10 @@ pub use decode::decompress_and_unfilter_streaming_with_stride_observed;
 pub use decode::decompress_and_unfilter_tiles_with_stride;
 #[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub use decode::decompress_cache_puts_only;
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
+pub use decode::decompress_cache_puts_only_tiles;
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
+pub use decode::resolve_cache_hits_and_commit_with_stride;
 #[cfg(feature = "encode")]
 pub use encode::EncodeFrameStats;
 #[cfg(feature = "encode")]

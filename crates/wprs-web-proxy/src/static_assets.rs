@@ -38,13 +38,7 @@ pub struct EmbeddedAsset {
     pub body: &'static [u8],
 }
 
-/// Built-in static web bundle embedded at compile time.
-pub const EMBEDDED_ASSETS: &[EmbeddedAsset] = &[EmbeddedAsset {
-    path: "/index.html",
-    content_type: "text/html; charset=utf-8",
-    cache_control: "no-cache",
-    body: include_bytes!("../assets/index.html"),
-}];
+include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 
 /// Resolved static HTTP response payload.
 #[derive(Debug, Clone, Eq, PartialEq)]

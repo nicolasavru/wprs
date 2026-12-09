@@ -52,7 +52,7 @@ jobs:
       - run: cargo test --manifest-path shellfwd/Cargo.toml --locked
 
   wasm32-web:
-    name: wasm32 decode target & wprs-web-proxy
+    name: wasm32 browser client & wprs-web-proxy
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -64,16 +64,21 @@ jobs:
           rustup component add clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y cmake nasm
-      - name: Check wasm32-unknown-unknown decode targets
+      - name: Build & clippy wasm32-unknown-unknown targets
         run: |
           cargo check --target wasm32-unknown-unknown -p speshka --locked --no-default-features --features pure-rust-decode
           RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown -p speshka --locked --no-default-features --features pure-rust-decode
           cargo check --target wasm32-unknown-unknown -p wprs-proto --locked --no-default-features --features wasm
+          cargo build --target wasm32-unknown-unknown --release -p wprsc-web --locked
           cargo clippy --target wasm32-unknown-unknown -p speshka --locked --no-default-features --features pure-rust-decode -- -D warnings
           cargo clippy --target wasm32-unknown-unknown -p wprs-proto --locked --no-default-features --features wasm -- -D warnings
-      - name: Test pure-Rust decode & wprs-web-proxy
+          cargo clippy --target wasm32-unknown-unknown -p wprsc-web --locked -- -D warnings
+      - name: Type-check wprsc-web TypeScript browser client
+        run: npx --yes -p typescript@5.9.3 tsc -p crates/wprsc-web/web/tsconfig.json --noEmit
+      - name: Test pure-Rust decode, wprsc-web, & wprs-web-proxy
         run: |
           cargo test -p speshka --locked --no-default-features --features pure-rust-decode
+          cargo test -p wprsc-web --locked
           cargo test -p wprs-web-proxy --locked
 
   test-x86-simd:

@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>wprs</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div id="app-shell">
+      <div id="fs-hover-zone" aria-hidden="true"></div>
+
+      <header id="topbar" class="hidden">
+        <div class="topbar-left">
+          <span class="brand">wprs</span>
+          <span id="conn-badge" class="status-pill status-connecting">Connecting</span>
+        </div>
+
+        <nav id="toplevel-tabs" class="toplevel-tabs" aria-label="Open windows"></nav>
+
+        <div class="topbar-controls">
+          <button id="btn-launcher" class="ctrl-btn" type="button" title="Launch desktop or applications">
+            Apps
+          </button>
+          <button id="btn-audio" class="ctrl-btn" type="button" title="Toggle remote audio">
+            Audio Off
+          </button>
+          <button id="btn-pointer-lock" class="ctrl-btn" type="button" title="Toggle Pointer Lock">
+            Lock Mouse
+          </button>
+          <button id="btn-fullscreen" class="ctrl-btn" type="button" title="Toggle Fullscreen and Keyboard Lock">
+            Fullscreen
+          </button>
+          <button id="btn-logout" class="ctrl-btn ctrl-danger hidden" type="button" title="Sign out">
+            Logout
+          </button>
+        </div>
+      </header>
+
+      <div id="notice-banner" class="notice-banner hidden" role="status">
+        <span id="notice-text"></span>
+        <button id="notice-dismiss" class="notice-dismiss" type="button" aria-label="Dismiss notice">
+          &times;
+        </button>
+      </div>
+
+      <div id="launcher-drawer" class="launcher-drawer hidden" role="dialog" aria-label="Launcher">
+        <div class="drawer-header">
+          <strong>Launch</strong>
+          <button id="drawer-close" class="icon-btn" type="button" aria-label="Close launcher">
+            &times;
+          </button>
+        </div>
+        <div id="drawer-de-section" class="drawer-section">
+          <label class="field-label" for="drawer-de-select">Desktop Environment</label>
+          <div class="inline-row">
+            <select id="drawer-de-select" class="select-input"></select>
+            <button id="drawer-start-de" class="primary-btn" type="button">Start Desktop</button>
+          </div>
+        </div>
+        <div id="drawer-apps-section" class="drawer-section">
+          <div class="field-label">Applications</div>
+          <div id="drawer-apps-list" class="app-grid"></div>
+        </div>
+        <p id="drawer-status" class="status-msg hidden"></p>
+      </div>
+
+      <main id="stage">
+        <canvas id="display-canvas" tabindex="0"></canvas>
+
+        <!-- Auth Login View -->
+        <section id="login-view" class="overlay-view hidden" aria-label="Sign in">
+          <div class="card">
+            <h1 class="card-title">wprs Remote Session</h1>
+            <p id="login-subtitle" class="card-subtitle">Sign in to connect.</p>
+            <form id="login-form" class="form-stack">
+              <div id="login-pam-fields" class="form-stack hidden">
+                <label class="field">
+                  <span class="field-label">Username</span>
+                  <input id="input-username" class="text-input" type="text" autocomplete="username" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Password</span>
+                  <input
+                    id="input-password"
+                    class="text-input"
+                    type="password"
+                    autocomplete="current-password"
+                  />
+                </label>
+              </div>
+              <div id="login-token-fields" class="form-stack hidden">
+                <label class="field">
+                  <span class="field-label">Access Token</span>
+                  <input
+                    id="input-token"
+                    class="text-input"
+                    type="password"
+                    autocomplete="off"
+                    placeholder="Paste session token"
+                  />
+                </label>
+              </div>
+              <p id="login-error" class="error-msg hidden" role="alert"></p>
+              <button id="login-submit" class="primary-btn full-width" type="submit">Sign In</button>
+            </form>
+          </div>
+        </section>
+
+        <!-- Empty-Session Landing View -->
+        <section id="landing-view" class="overlay-view hidden" aria-label="Start session">
+          <div class="card card-wide">
+            <h1 class="card-title">No Windows Open</h1>
+            <p class="card-subtitle">
+              Start a desktop environment or launch an allowlisted application to begin.
+            </p>
+            <div id="landing-de-section" class="landing-section">
+              <label class="field-label" for="landing-de-select">Desktop Environment</label>
+              <div class="inline-row">
+                <select id="landing-de-select" class="select-input"></select>
+                <button id="landing-start-de" class="primary-btn" type="button">Start Desktop</button>
+              </div>
+            </div>
+            <div id="landing-apps-section" class="landing-section">
+              <div class="field-label">Applications</div>
+              <div id="landing-apps-list" class="app-grid"></div>
+            </div>
+            <p id="landing-empty-hint" class="card-subtitle hidden">
+              Waiting for Wayland applications on this session&hellip;
+            </p>
+            <p id="landing-status" class="status-msg hidden"></p>
+          </div>
+        </section>
+
+        <!-- Disconnect / Displaced Overlay -->
+        <section id="disconnect-view" class="overlay-view hidden" aria-label="Connection notice">
+          <div class="card">
+            <h1 id="disconnect-title" class="card-title">Disconnected</h1>
+            <p id="disconnect-message" class="card-subtitle"></p>
+            <div class="button-row">
+              <button id="btn-reconnect" class="primary-btn" type="button">Reconnect</button>
+              <button id="btn-force-reconnect" class="ctrl-btn hidden" type="button">
+                Take Over Session
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <div id="toast" class="toast hidden" role="status"></div>
+      </main>
+    </div>
+
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>
