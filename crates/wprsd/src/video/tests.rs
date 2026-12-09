@@ -16,22 +16,35 @@ use std::time::Duration;
 use std::time::Instant;
 
 use speshka::buffer_pointer::BufferPointer;
+use speshka::filtering;
+use speshka::filtering::ShadowBuffer;
+use speshka::sharding_compression::ShardingCompressor;
 use wprs_proto::args::VideoModeConfig;
 use wprs_proto::serialization::VideoCodec;
+use wprs_proto::serialization::framing::CompressionMode;
+use wprs_proto::serialization::framing::TileRect;
+use wprs_proto::serialization::wayland::BufferFormat;
+use wprs_proto::serialization::wayland::BufferMetadata;
 use wprs_proto::serialization::wayland::ContentType;
 
+use crate::video::SubrectSnapshotOutcome;
 use crate::video::VideoSnapshotStats;
 use crate::video::box_downscale_2x_bgra;
 use crate::video::copy_diff_and_check_opaque_bgra;
 use crate::video::copy_full_and_check_opaque_bgra;
 use crate::video::snapshot_video_buffer;
+use crate::video::snapshot_video_subrect;
 use crate::video::supported_video_codecs;
 #[cfg(feature = "av1")]
 use crate::video::svt_av1::map_threads_to_svt_lp;
 use crate::video::tracker::ActiveVideoDecision;
+use crate::video::tracker::ActiveVideoRegion;
 use crate::video::tracker::LinkSnapshot;
+use crate::video::tracker::PendingVideoRefresh;
 use crate::video::tracker::SpeshkaFrameObservation;
+use crate::video::tracker::SubrectMotionTracker;
 use crate::video::tracker::VideoModeTracker;
+use crate::video::tracker::VideoRect;
 use crate::video::tracker::compute_target_bitrate_kbps;
 use crate::video::tracker::has_link_pressure;
 
@@ -220,6 +233,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 had_copy_rects: false,
                 has_translucent_alpha: false,
                 content_type: ContentType::None,
+                dirty_photo_tiles: &[],
                 now: t0 + frame_dt * i,
             },
             fast_localhost,
@@ -240,6 +254,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 had_copy_rects: false,
                 has_translucent_alpha: false,
                 content_type: ContentType::None,
+                dirty_photo_tiles: &[],
                 now: t0 + frame_dt * i,
             },
             wan_link,
@@ -259,6 +274,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 had_copy_rects: false,
                 has_translucent_alpha: false,
                 content_type: ContentType::None,
+                dirty_photo_tiles: &[],
                 now: t0 + frame_dt * i,
             },
             wan_link,
@@ -274,6 +290,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
             had_copy_rects: true,
             has_translucent_alpha: false,
             content_type: ContentType::None,
+            dirty_photo_tiles: &[],
             now: t0 + frame_dt * 3,
         },
         wan_link,
@@ -292,6 +309,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 had_copy_rects: false,
                 has_translucent_alpha: true,
                 content_type: ContentType::Video,
+                dirty_photo_tiles: &[],
                 now: t0 + frame_dt * (10 + i),
             },
             wan_link,
@@ -313,6 +331,7 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
                 had_copy_rects: false,
                 has_translucent_alpha: false,
                 content_type: ContentType::Video,
+                dirty_photo_tiles: &[],
                 now: t0 + frame_dt * (20 + i),
             },
             wan_link,
@@ -373,6 +392,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
                 had_copy_rects: false,
                 has_translucent_alpha: false,
                 content_type: ContentType::Video,
+                dirty_photo_tiles: &[],
                 now: t0 + Duration::from_millis(33 * i),
             },
             link_fast,
@@ -492,6 +512,7 @@ fn test_video_tracker_record_encode_duration_refreshes_idle_anchor_without_downs
                 had_copy_rects: false,
                 has_translucent_alpha: false,
                 content_type: ContentType::Video,
+                dirty_photo_tiles: &[],
                 now: t0 + Duration::from_millis(33 * i),
             },
             link,
@@ -571,6 +592,7 @@ fn test_video_tracker_note_frame_acked_advances_idle_deadline() {
             had_copy_rects: false,
             has_translucent_alpha: false,
             content_type: ContentType::Video,
+            dirty_photo_tiles: &[],
             now: t0,
         },
         link,
@@ -620,4 +642,407 @@ fn test_video_tracker_note_frame_acked_advances_idle_deadline() {
     tracker.note_frame_acked(t_ack2 + Duration::from_secs(1));
     assert_eq!(tracker.last_video_frame_at(), None);
     assert!(tracker.is_empty());
+}
+
+fn rect_grid_tiles(tx0: u16, ty0: u16, cols: u16, rows: u16) -> Vec<(u16, u16)> {
+    let mut out = Vec::with_capacity(usize::from(cols) * usize::from(rows));
+    for ty in ty0..ty0 + rows {
+        for tx in tx0..tx0 + cols {
+            out.push((tx, ty));
+        }
+    }
+    out
+}
+
+#[test]
+fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
+    let cfg = VideoModeConfig {
+        enter_frames: 4,
+        min_fps: 15,
+        max_bandwidth_bps: 0,
+        min_area_px: 256 * 256,
+        min_dirty_pct: 35,
+        ..VideoModeConfig::default()
+    };
+    let link = LinkSnapshot::default();
+    let t0 = Instant::now();
+    let dt = Duration::from_millis(33);
+
+    // 1. Embedded 1280x768 video inside a 4K (3840x2160) flattened desktop
+    //    (dirty_pct ~ 11.8% < 35%) activates `ActiveVideoRegion::SubRect`.
+    let mut tracker = VideoModeTracker::default();
+    let video_tiles = rect_grid_tiles(4, 3, 10, 6); // (512, 384) + 1280x768
+    for i in 0..4u32 {
+        let entered = tracker.observe_speshka_frame(
+            &cfg,
+            SpeshkaFrameObservation {
+                width: 3840,
+                height: 2160,
+                dirty_pixels: 1280 * 768,
+                photo_pixels: 1280 * 768,
+                had_copy_rects: false,
+                has_translucent_alpha: false,
+                content_type: ContentType::None,
+                dirty_photo_tiles: &video_tiles,
+                now: t0 + dt * i,
+            },
+            link,
+        );
+        assert_eq!(entered, i == 3);
+    }
+    let expected_4k_sub = VideoRect {
+        x: 512,
+        y: 384,
+        width: 1280,
+        height: 768,
+    };
+    assert_eq!(
+        tracker.active_region(),
+        Some(ActiveVideoRegion::SubRect(expected_4k_sub))
+    );
+
+    // First active sub-rect snapshot forces keyframe and marks only `SubRect` dirty.
+    let d0 = tracker.evaluate_active_snapshot(
+        &cfg,
+        3840,
+        2160,
+        VideoSnapshotStats {
+            dirty_pixels: expected_4k_sub.area_px(),
+            has_translucent_alpha: false,
+        },
+        link,
+        t0 + dt * 4,
+    );
+    assert!(matches!(
+        d0,
+        ActiveVideoDecision::Encode {
+            dst_rect,
+            encoded_width: 1280,
+            encoded_height: 768,
+            force_keyframe: true,
+            ..
+        } if dst_rect == expected_4k_sub
+    ));
+    assert_eq!(
+        tracker.pending_video_refresh(),
+        Some(PendingVideoRefresh::SubRect(expected_4k_sub))
+    );
+    assert!(!tracker.needs_full_speshka_refresh());
+    assert!(tracker.needs_speshka_refresh());
+
+    // Single-frame and 2-frame small outside-R edits keep SubRect active;
+    // 3rd consecutive outside-R commit exits cleanly while retaining pending refresh.
+    assert!(!tracker.note_outside_subrect_commit(2048, false));
+    assert!(tracker.is_active());
+    assert!(!tracker.note_outside_subrect_commit(2048, false));
+    assert!(tracker.is_active());
+    assert!(tracker.note_outside_subrect_commit(2048, false));
+    assert!(!tracker.is_active());
+    assert_eq!(
+        tracker.pending_video_refresh(),
+        Some(PendingVideoRefresh::SubRect(expected_4k_sub))
+    );
+
+    // 2. Top-left (0, 0) sub-rect (384x256 inside 1024x768) stays `SubRect` (NOT `FullSurface`).
+    let mut tl_tracker = VideoModeTracker::default();
+    let tl_tiles = rect_grid_tiles(0, 0, 3, 2);
+    for i in 0..4u32 {
+        tl_tracker.observe_speshka_frame(
+            &cfg,
+            SpeshkaFrameObservation {
+                width: 1024,
+                height: 768,
+                dirty_pixels: 384 * 256,
+                photo_pixels: 384 * 256,
+                had_copy_rects: false,
+                has_translucent_alpha: false,
+                content_type: ContentType::None,
+                dirty_photo_tiles: &tl_tiles,
+                now: t0 + dt * i,
+            },
+            link,
+        );
+    }
+    assert_eq!(
+        tl_tracker.active_region(),
+        Some(ActiveVideoRegion::SubRect(VideoRect {
+            x: 0,
+            y: 0,
+            width: 384,
+            height: 256,
+        }))
+    );
+
+    // Large outside-R damage exits SubRect immediately on a single commit.
+    assert!(tl_tracker.note_outside_subrect_commit(65_536, false));
+    assert!(!tl_tracker.is_active());
+
+    // 3. Bottom-right sub-rect on an odd-dimensioned surface (1025x769) clamps
+    //    dimensions down to even pixel counts for YUV420 AV1.
+    let mut sub = SubrectMotionTracker::default();
+    // Grid cols = ceil(1025/128) = 9 (x=1024..1025), rows = ceil(769/128) = 7.
+    // Tiles (5..=8, 4..=6) span x=640..1025 (385 -> 384), y=512..769 (257 -> 256).
+    let br_tiles = rect_grid_tiles(5, 4, 4, 3);
+    let mut got = None;
+    for i in 0..4u32 {
+        got = sub.observe(&cfg, 1025, 769, &br_tiles, t0 + dt * i);
+    }
+    assert_eq!(
+        got,
+        Some(VideoRect {
+            x: 640,
+            y: 512,
+            width: 384,
+            height: 256,
+        })
+    );
+
+    // 4. Two disjoint clusters -> deterministically selects the largest cluster.
+    let mut multi = SubrectMotionTracker::default();
+    let mut two_clusters = rect_grid_tiles(0, 0, 2, 2); // 256x256
+    two_clusters.extend(rect_grid_tiles(4, 2, 4, 3)); // 512x384 (larger)
+    let mut picked = None;
+    for i in 0..4u32 {
+        picked = multi.observe(&cfg, 1920, 1080, &two_clusters, t0 + dt * i);
+    }
+    assert_eq!(
+        picked,
+        Some(VideoRect {
+            x: 512,
+            y: 256,
+            width: 512,
+            height: 384,
+        })
+    );
+
+    // 5. Transient noise, single-tile jitter, resize, and CopyRect resets never activate.
+    let mut noise = VideoModeTracker::default();
+    for i in 0..8u32 {
+        // Different single 2x2 block every frame -> never reaches enter_frames=4.
+        let moving = rect_grid_tiles((i as u16) * 2, 0, 2, 2);
+        assert!(!noise.observe_speshka_frame(
+            &cfg,
+            SpeshkaFrameObservation {
+                width: 3840,
+                height: 2160,
+                dirty_pixels: 256 * 256,
+                photo_pixels: 256 * 256,
+                had_copy_rects: false,
+                has_translucent_alpha: false,
+                content_type: ContentType::None,
+                dirty_photo_tiles: &moving,
+                now: t0 + dt * i,
+            },
+            link,
+        ));
+    }
+    assert!(!noise.is_active());
+
+    // Resize clears sub-rect motion history.
+    let mut resize_sub = SubrectMotionTracker::default();
+    let fixed = rect_grid_tiles(1, 1, 3, 2);
+    for i in 0..3u32 {
+        assert_eq!(
+            resize_sub.observe(&cfg, 1920, 1080, &fixed, t0 + dt * i),
+            None
+        );
+    }
+    assert_eq!(
+        resize_sub.observe(&cfg, 1920, 1200, &fixed, t0 + dt * 3),
+        None
+    );
+
+    // CopyRect resets sub-rect history in VideoModeTracker.
+    let mut scroll_tracker = VideoModeTracker::default();
+    for i in 0..3u32 {
+        assert!(!scroll_tracker.observe_speshka_frame(
+            &cfg,
+            SpeshkaFrameObservation {
+                width: 1920,
+                height: 1080,
+                dirty_pixels: 384 * 256,
+                photo_pixels: 384 * 256,
+                had_copy_rects: false,
+                has_translucent_alpha: false,
+                content_type: ContentType::None,
+                dirty_photo_tiles: &fixed,
+                now: t0 + dt * i,
+            },
+            link,
+        ));
+    }
+    assert!(!scroll_tracker.observe_speshka_frame(
+        &cfg,
+        SpeshkaFrameObservation {
+            width: 1920,
+            height: 1080,
+            dirty_pixels: 384 * 256,
+            photo_pixels: 384 * 256,
+            had_copy_rects: true,
+            has_translucent_alpha: false,
+            content_type: ContentType::None,
+            dirty_photo_tiles: &fixed,
+            now: t0 + dt * 3,
+        },
+        link,
+    ));
+    assert!(scroll_tracker.is_empty());
+
+    // 6. Translucent alpha elsewhere on the surface still allows an opaque sub-rect
+    //    to activate (checked strictly inside R at snapshot time), while promoting
+    //    to FullSurface is skipped when translucent alpha is present.
+    let mut trans_tracker = VideoModeTracker::default();
+    for i in 0..4u32 {
+        trans_tracker.observe_speshka_frame(
+            &cfg,
+            SpeshkaFrameObservation {
+                width: 1024,
+                height: 768,
+                dirty_pixels: 384 * 256,
+                photo_pixels: 384 * 256,
+                had_copy_rects: false,
+                has_translucent_alpha: true,
+                content_type: ContentType::None,
+                dirty_photo_tiles: &tl_tiles,
+                now: t0 + dt * i,
+            },
+            link,
+        );
+    }
+    assert_eq!(
+        trans_tracker.active_region(),
+        Some(ActiveVideoRegion::SubRect(VideoRect {
+            x: 0,
+            y: 0,
+            width: 384,
+            height: 256,
+        }))
+    );
+}
+
+#[test]
+fn test_snapshot_video_subrect_inside_outside_and_opacity_scoping() {
+    let w = 64usize;
+    let h = 48usize;
+    let stride = w * 4 + 16;
+    let rect = VideoRect {
+        x: 16,
+        y: 12,
+        width: 24,
+        height: 20,
+    };
+
+    let base = make_gradient_bgra(w, h, stride, 0);
+    let mut shadow = base.clone();
+
+    // 1. Inside-only change updates shadow strictly inside `rect` and counts exact pixels.
+    //    Translucent alpha outside `rect` (already in base/shadow) is ignored when
+    //    identical, while translucent alpha inside `rect` is detected.
+    let mut frame_inside = base;
+    // Put a translucent pixel OUTSIDE `rect` identically in both `shadow` and `frame_inside`.
+    let out_off = 2 * stride + 3 * 4;
+    shadow[out_off + 3] = 0x40;
+    frame_inside[out_off + 3] = 0x40;
+    // Mutate 3 opaque pixels strictly inside `rect`.
+    for dx in 0..3 {
+        let off = (rect.y as usize + 1) * stride + (rect.x as usize + dx) * 4;
+        frame_inside[off] ^= 0x55;
+    }
+    let bp_inside = BufferPointer::from_slice(&frame_inside);
+    assert_eq!(
+        snapshot_video_subrect(bp_inside, stride, &mut shadow, w, h, rect, false, true),
+        SubrectSnapshotOutcome::InsideOnly(VideoSnapshotStats {
+            dirty_pixels: 3,
+            has_translucent_alpha: false,
+        })
+    );
+    assert_eq!(shadow, frame_inside);
+
+    // 2. Outside change in any of the 4 surrounding bands (top, left, right, bottom)
+    //    returns `OutsideChanged` WITHOUT mutating `shadow`!
+    for (oy, ox) in [
+        (0, 10),                                                   // above
+        (rect.y as usize + 5, 4),                                  // left
+        (rect.y as usize + 5, (rect.x + rect.width) as usize + 2), // right
+        ((rect.y + rect.height) as usize + 1, 20),                 // below
+    ] {
+        let before = shadow.clone();
+        let mut frame_out = before.clone();
+        // Change inside `rect` AND outside `rect`.
+        frame_out[(rect.y as usize) * stride + (rect.x as usize) * 4] ^= 0xFF;
+        frame_out[oy * stride + ox * 4] ^= 0x33;
+        let bp_out = BufferPointer::from_slice(&frame_out);
+        assert_eq!(
+            snapshot_video_subrect(bp_out, stride, &mut shadow, w, h, rect, false, true),
+            SubrectSnapshotOutcome::OutsideChanged
+        );
+        assert_eq!(
+            shadow, before,
+            "shadow must remain unmodified on OutsideChanged at ({ox}, {oy})"
+        );
+    }
+
+    // 3. Xrgb8888 (`check_alpha = false`) ignores byte-3 changes outside `rect`.
+    let mut frame_xrgb = shadow.clone();
+    frame_xrgb[3] ^= 0x7F; // X byte outside `rect`
+    frame_xrgb[(rect.y as usize) * stride + (rect.x as usize) * 4] ^= 0x11; // RGB inside `rect`
+    let bp_xrgb = BufferPointer::from_slice(&frame_xrgb);
+    assert_eq!(
+        snapshot_video_subrect(bp_xrgb, stride, &mut shadow, w, h, rect, false, false),
+        SubrectSnapshotOutcome::InsideOnly(VideoSnapshotStats {
+            dirty_pixels: 1,
+            has_translucent_alpha: false,
+        })
+    );
+
+    // 4. Translucent pixel INSIDE `rect` sets `has_translucent_alpha = true`.
+    let mut frame_trans_in = shadow.clone();
+    frame_trans_in[(rect.y as usize + 2) * stride + (rect.x as usize + 2) * 4 + 3] = 0x80;
+    let bp_trans_in = BufferPointer::from_slice(&frame_trans_in);
+    assert_eq!(
+        snapshot_video_subrect(bp_trans_in, stride, &mut shadow, w, h, rect, true, true),
+        SubrectSnapshotOutcome::InsideOnly(VideoSnapshotStats {
+            dirty_pixels: 1,
+            has_translucent_alpha: true,
+        })
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_prepare_shadow_region_frame_scopes_idle_lossless_refresh_to_subrect() {
+    let meta = BufferMetadata {
+        width: 1024,
+        height: 768,
+        stride: 1024 * 4,
+        format: BufferFormat::Xrgb8888,
+    };
+    let pixels = make_gradient_bgra(1024, 768, 1024 * 4, 7);
+    let mut shadow = ShadowBuffer::from_pixels(pixels);
+    let mut compressor = ShardingCompressor::new(std::num::NonZeroUsize::MIN, 1).unwrap();
+    let region = TileRect {
+        x: 256,
+        y: 256,
+        w: 384,
+        h: 256,
+    };
+    let (header, prepared) = filtering::prepare_shadow_region_frame(
+        &mut shadow,
+        1,
+        2,
+        meta,
+        region,
+        CompressionMode::Lossless,
+        None,
+        &mut compressor,
+    );
+    assert!(header.incremental);
+    assert!(prepared.is_incremental());
+    // Exactly the 3x2 = 6 `128x128` grid tiles overlapping (256, 256, 384, 256),
+    // NOT all 48 tiles of the 1024x768 surface!
+    assert_eq!(header.tile_rects.len(), 6);
+    for rect in &header.tile_rects {
+        assert!(rect.x >= 256 && rect.x + rect.w <= 640);
+        assert!(rect.y >= 256 && rect.y + rect.h <= 512);
+    }
 }

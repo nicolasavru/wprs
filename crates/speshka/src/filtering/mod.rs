@@ -213,6 +213,8 @@ pub use phase_a::prepare_shadow_full_frame;
 #[cfg(feature = "encode")]
 pub use phase_a::prepare_shadow_refresh_frame;
 #[cfg(feature = "encode")]
+pub use phase_a::prepare_shadow_region_frame;
+#[cfg(feature = "encode")]
 pub use phase_a::snapshot_full_frame;
 #[cfg(feature = "encode")]
 pub use phase_a::snapshot_incremental_frame;

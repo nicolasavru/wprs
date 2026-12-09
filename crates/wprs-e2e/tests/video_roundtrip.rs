@@ -47,6 +47,8 @@ mod tests {
     #[cfg(feature = "av1")]
     use wprs_proto::wire_trace::WireTraceWriter;
     #[cfg(feature = "av1")]
+    use wprs_proto::wire_trace::encode_surface_seed_bgra;
+    #[cfg(feature = "av1")]
     use wprs_replay::ReplayConfig;
     #[cfg(feature = "av1")]
     use wprs_replay::ReplayedFrameKind;
@@ -353,6 +355,10 @@ mod tests {
             metadata: meta,
             codec: VideoCodec::Av1,
             color_space: VideoColorSpace::Bt709Full,
+            dst_x: 0,
+            dst_y: 0,
+            dst_width: 128,
+            dst_height: 128,
             encoded_width: 128,
             encoded_height: 128,
             is_keyframe: true,
@@ -393,5 +399,313 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(stats.video_frames, 1);
         assert_eq!(stats.per_tile_counts.av1, 1);
+    }
+
+    #[cfg(feature = "av1")]
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_svt_av1_rav1d_subrect_compositing_and_forced_keyframe() {
+        let canvas_w = 384usize;
+        let canvas_h = 320usize;
+        let canvas_stride = canvas_w * 4;
+        let mut background = vec![0u8; canvas_h * canvas_stride];
+        for y in 0..canvas_h {
+            for x in 0..canvas_w {
+                let off = y * canvas_stride + x * 4;
+                background[off] = ((x * 5 + y * 3) & 0xFF) as u8;
+                background[off + 1] = (((x * 7) ^ (y * 11)) & 0xFF) as u8;
+                background[off + 2] = ((x + y * 13 + 17) & 0xFF) as u8;
+                background[off + 3] = 0xFF;
+            }
+        }
+
+        // Cover top-left, interior, and bottom-right (tight trailing slice) at
+        // both 1:1 native and 2x downscale -> AV1 -> 2x upscale (64x64 min AV1).
+        let cases = [
+            (0usize, 0usize, 128usize, 128usize, false),
+            (128, 96, 128, 128, false),
+            (canvas_w - 128, canvas_h - 128, 128, 128, false),
+            (0, 0, 128, 128, true),
+            (canvas_w - 128, canvas_h - 128, 128, 128, true),
+        ];
+
+        for (dst_x, dst_y, dst_w, dst_h, downscale_2x) in cases {
+            let (enc_w, enc_h) = if downscale_2x {
+                ((dst_w / 2) as u32, (dst_h / 2) as u32)
+            } else {
+                (dst_w as u32, dst_h as u32)
+            };
+            let mut enc = Av1Encoder::new(Av1EncoderConfig {
+                width: enc_w,
+                height: enc_h,
+                fps_num: 30,
+                fps_den: 1,
+                target_bitrate_kbps: 2_000,
+                preset: 12,
+                max_threads: 2,
+                color_space: VideoColorSpace::Bt709Full,
+            })
+            .unwrap();
+            let mut dec = Av1Decoder::new(2).unwrap();
+            let mut down = Vec::new();
+            let mut dst_canvas = background.clone();
+
+            // Encode keyframe (0), P-frame (1), then forced mid-stream keyframe (2)
+            // decoded by a freshly-created decoder (verifying seamless recovery
+            // after an intervening speshka UI frame).
+            for frame_idx in 0..3usize {
+                let mut src_canvas = background.clone();
+                let patch = make_gradient_bgra(dst_w, dst_h, dst_w * 4, frame_idx * 3 + 1);
+                for y in 0..dst_h {
+                    let s_off = y * dst_w * 4;
+                    let d_off = (dst_y + y) * canvas_stride + dst_x * 4;
+                    src_canvas[d_off..d_off + dst_w * 4]
+                        .copy_from_slice(&patch[s_off..s_off + dst_w * 4]);
+                }
+
+                let offset = dst_y * canvas_stride + dst_x * 4;
+                let force_keyframe = frame_idx == 0 || frame_idx == 2;
+                let pkt = if downscale_2x {
+                    let (dw, dh) = box_downscale_2x_bgra(
+                        &src_canvas[offset..],
+                        canvas_stride,
+                        dst_w as u32,
+                        dst_h as u32,
+                        &mut down,
+                    );
+                    assert_eq!((dw, dh), (enc_w, enc_h));
+                    enc.encode_bgra(&down, (dw as usize) * 4, force_keyframe, 2_000)
+                        .unwrap()
+                } else {
+                    enc.encode_bgra(&src_canvas[offset..], canvas_stride, force_keyframe, 2_000)
+                        .unwrap()
+                };
+                if force_keyframe {
+                    assert!(
+                        pkt.is_keyframe,
+                        "expected keyframe on frame {frame_idx} for ({dst_x},{dst_y},{dst_w}x{dst_h},2x={downscale_2x})"
+                    );
+                }
+                if frame_idx == 2 {
+                    dec = Av1Decoder::new(2).unwrap();
+                }
+
+                dec.decode_to_bgra(
+                    &pkt.data,
+                    enc_w,
+                    enc_h,
+                    VideoColorSpace::Bt709Full,
+                    &mut dst_canvas[offset..],
+                    canvas_stride,
+                    dst_w as u32,
+                    dst_h as u32,
+                )
+                .unwrap();
+
+                // Surrounding pixels outside the sub-rect must stay 100% bit-exact.
+                for y in 0..canvas_h {
+                    for x in 0..canvas_w {
+                        let inside =
+                            x >= dst_x && x < dst_x + dst_w && y >= dst_y && y < dst_y + dst_h;
+                        if !inside {
+                            let off = y * canvas_stride + x * 4;
+                            assert_eq!(
+                                &dst_canvas[off..off + 4],
+                                &background[off..off + 4],
+                                "pixel ({x},{y}) outside ({dst_x},{dst_y},{dst_w}x{dst_h}) corrupted"
+                            );
+                        }
+                    }
+                }
+
+                // Inside sub-rect (including the bottom 2 rows of a tight bottom-right
+                // slice!) must match the source gradient with high PSNR.
+                let psnr = psnr_bgra(
+                    &src_canvas[offset..],
+                    canvas_stride,
+                    &dst_canvas[offset..],
+                    canvas_stride,
+                    dst_w,
+                    dst_h,
+                );
+                assert!(
+                    psnr > 28.0,
+                    "sub-rect ({dst_x},{dst_y},{dst_w}x{dst_h},2x={downscale_2x}) frame {frame_idx}: PSNR {psnr:.2} dB"
+                );
+                let bottom_off = (dst_y + dst_h - 2) * canvas_stride + dst_x * 4;
+                let bottom_psnr = psnr_bgra(
+                    &src_canvas[bottom_off..],
+                    canvas_stride,
+                    &dst_canvas[bottom_off..],
+                    canvas_stride,
+                    dst_w,
+                    2,
+                );
+                assert!(
+                    bottom_psnr > 26.0,
+                    "bottom 2 rows of ({dst_x},{dst_y},{dst_w}x{dst_h},2x={downscale_2x}) frame {frame_idx}: PSNR {bottom_psnr:.2} dB"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "av1")]
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_video_frame_subrect_replay_roundtrip() {
+        let hdr = WireTraceHeader {
+            version: WIRE_TRACE_VERSION,
+            flags: 0,
+            start_unix_ns: 1_700_000_000_123_456_789,
+            tile_cache_l1_bytes: 32 * 1024 * 1024,
+            tile_cache_l2_config: TileCacheConfig::from_l2_bytes(16 * 1024 * 1024),
+            schema_hash: "0123456789abcdef".to_string(),
+            build_version: "0.1.0".to_string(),
+            simd_tier: "avx2+aes".to_string(),
+        };
+        let canvas_w = 256usize;
+        let canvas_h = 256usize;
+        let stride = canvas_w * 4;
+        let meta = BufferMetadata {
+            width: canvas_w as i32,
+            height: canvas_h as i32,
+            stride: stride as i32,
+            format: BufferFormat::Xrgb8888,
+        };
+        let mut seed_bgra = vec![0u8; canvas_h * stride];
+        for y in 0..canvas_h {
+            for x in 0..canvas_w {
+                let off = y * stride + x * 4;
+                seed_bgra[off] = ((x * 3 + 11) & 0xFF) as u8;
+                seed_bgra[off + 1] = ((y * 5 + 23) & 0xFF) as u8;
+                seed_bgra[off + 2] = (((x ^ y) * 7) & 0xFF) as u8;
+                seed_bgra[off + 3] = 0xFF;
+            }
+        }
+
+        let (dst_x, dst_y, dst_w, dst_h) = (128usize, 128usize, 128usize, 128usize);
+        let patch = make_gradient_bgra(dst_w, dst_h, dst_w * 4, 7);
+        let mut enc = Av1Encoder::new(Av1EncoderConfig {
+            width: dst_w as u32,
+            height: dst_h as u32,
+            fps_num: 30,
+            fps_den: 1,
+            target_bitrate_kbps: 1_500,
+            preset: 12,
+            max_threads: 2,
+            color_space: VideoColorSpace::Bt709Full,
+        })
+        .unwrap();
+        let payload = enc
+            .encode_bgra(&patch, dst_w * 4, true, 1_500)
+            .unwrap()
+            .data;
+        let frame = VideoFrame {
+            frame_seq: 2,
+            client: ClientId(1),
+            surface: WlSurfaceId(9),
+            metadata: meta,
+            codec: VideoCodec::Av1,
+            color_space: VideoColorSpace::Bt709Full,
+            dst_x: dst_x as u32,
+            dst_y: dst_y as u32,
+            dst_width: dst_w as u32,
+            dst_height: dst_h as u32,
+            encoded_width: dst_w as u32,
+            encoded_height: dst_h as u32,
+            is_keyframe: true,
+            payload,
+        };
+        let wire_bytes = frame.wire_bytes();
+
+        // Missing prior SurfaceSeed/full frame must be rejected cleanly.
+        let mut unseeded = WireTraceReplayer::new(
+            hdr.clone(),
+            ReplayConfig {
+                threads: Some(1),
+                tile_cache_l1_bytes: None,
+            },
+        )
+        .unwrap();
+        let err = unseeded
+            .replay_record(
+                WireTraceRecord::VideoFrame {
+                    timestamp_ns: 100,
+                    wire_bytes,
+                    frame: frame.clone(),
+                },
+                &mut |_| Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("prior full frame or SurfaceSeed"),
+            "unexpected error: {err:#}"
+        );
+
+        let mut raw = Vec::new();
+        let mut writer = WireTraceWriter::new(&mut raw, &hdr).unwrap();
+        writer
+            .write_record(&WireTraceRecord::SurfaceSeed {
+                timestamp_ns: 1000,
+                client: ClientId(1),
+                surface: WlSurfaceId(9),
+                metadata: meta,
+                zstd_bgra: encode_surface_seed_bgra(&seed_bgra).unwrap(),
+            })
+            .unwrap();
+        writer
+            .write_record(&WireTraceRecord::VideoFrame {
+                timestamp_ns: 2000,
+                wire_bytes,
+                frame,
+            })
+            .unwrap();
+        writer.flush().unwrap();
+
+        let mut reader = WireTraceReader::new(Cursor::new(&raw)).unwrap();
+        let mut replayer = WireTraceReplayer::new(
+            reader.header().clone(),
+            ReplayConfig {
+                threads: Some(1),
+                tile_cache_l1_bytes: None,
+            },
+        )
+        .unwrap();
+        let mut replayed = Vec::new();
+        let stats = replayer
+            .replay_frames(&mut reader, |rf| {
+                assert_eq!(rf.kind, ReplayedFrameKind::Video);
+                replayed = rf.pixels.to_vec();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(stats.surface_seeds, 1);
+        assert_eq!(stats.video_frames, 1);
+        assert_eq!(replayed.len(), canvas_h * stride);
+        for y in 0..canvas_h {
+            for x in 0..canvas_w {
+                if !(x >= dst_x && x < dst_x + dst_w && y >= dst_y && y < dst_y + dst_h) {
+                    let off = y * stride + x * 4;
+                    assert_eq!(
+                        &replayed[off..off + 4],
+                        &seed_bgra[off..off + 4],
+                        "replayed pixel ({x},{y}) outside sub-rect must stay bit-exact"
+                    );
+                }
+            }
+        }
+        let sub_off = dst_y * stride + dst_x * 4;
+        let psnr = psnr_bgra(
+            &patch,
+            dst_w * 4,
+            &replayed[sub_off..],
+            stride,
+            dst_w,
+            dst_h,
+        );
+        assert!(
+            psnr > 28.0,
+            "replayed sub-rect VideoFrame PSNR must be > 28 dB, got {psnr:.2} dB"
+        );
     }
 }

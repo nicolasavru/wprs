@@ -3844,9 +3844,15 @@ impl PreparedFrame {
     /// Number of tiles to stream in Phase B.
     #[inline]
     pub fn tile_count(&self) -> usize {
+        self.tile_rects().len()
+    }
+
+    /// Dirty tile rectangles scheduled for Phase-B encoding.
+    #[inline]
+    pub fn tile_rects(&self) -> &[TileRect] {
         match &self.cache_plan {
-            Some(plan) => plan.tile_rects.len(),
-            None => self.uncached_tiles.len(),
+            Some(plan) => &plan.tile_rects,
+            None => &self.uncached_tiles,
         }
     }
 
@@ -4889,6 +4895,56 @@ pub fn prepare_shadow_refresh_frame(
         affinity: None,
     };
     (header, prepared)
+}
+
+/// Prepares an incremental (`incremental = true`) native-resolution frame
+/// directly from an existing [`ShadowBuffer`] covering only the `128x128` grid
+/// tiles overlapping `region`, used for sub-rect video-to-lossless idle
+/// refreshes and sub-rect video exits without re-encoding untouched desktop
+/// areas.
+#[cfg(feature = "encode")]
+pub fn prepare_shadow_region_frame(
+    shadow: &mut ShadowBuffer,
+    client: u64,
+    surface: u64,
+    metadata: BufferMetadata,
+    region: TileRect,
+    mode: CompressionMode,
+    tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+) -> (RawBufferHeader, PreparedFrame) {
+    metadata
+        .validate()
+        .expect("server passed invalid BufferMetadata");
+    let width = metadata.width as u32;
+    let height = metadata.height as u32;
+    assert!(
+        region.w > 0
+            && region.h > 0
+            && region.x.checked_add(region.w).is_some_and(|x2| x2 <= width)
+            && region
+                .y
+                .checked_add(region.h)
+                .is_some_and(|y2| y2 <= height),
+        "Shadow region refresh rect {region:?} out of bounds for {width}x{height}."
+    );
+    let tx0 = (region.x as usize) / SUBTILE_W;
+    let ty0 = (region.y as usize) / SUBTILE_H;
+    let tx1 = ((region.x + region.w) as usize).div_ceil(SUBTILE_W);
+    let ty1 = ((region.y + region.h) as usize).div_ceil(SUBTILE_H);
+    let mut tile_rects = Vec::with_capacity((tx1 - tx0) * (ty1 - ty0));
+    for ty in ty0..ty1 {
+        let y = (ty * SUBTILE_H) as u32;
+        let h = (height - y).min(SUBTILE_H as u32);
+        for tx in tx0..tx1 {
+            let x = (tx * SUBTILE_W) as u32;
+            let w = (width - x).min(SUBTILE_W as u32);
+            tile_rects.push(TileRect { x, y, w, h });
+        }
+    }
+    prepare_shadow_refresh_frame(
+        shadow, client, surface, metadata, mode, tile_rects, tile_cache, compressor,
+    )
 }
 
 /// Prepares a full (`incremental = false`) native-resolution frame directly

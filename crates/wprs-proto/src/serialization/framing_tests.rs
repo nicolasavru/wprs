@@ -116,9 +116,15 @@ fn test_object_compressor_roundtrip_and_errors() {
 fn test_video_frame_framing_roundtrip_and_bounds() {
     for format in [BufferFormat::Argb8888, BufferFormat::Xrgb8888] {
         for color_space in [VideoColorSpace::Bt709Limited, VideoColorSpace::Bt709Full] {
-            for (encoded_w, encoded_h, is_keyframe) in
-                [(1920u32, 1080u32, true), (960u32, 540u32, false)]
-            {
+            for (dst_x, dst_y, dst_w, dst_h, encoded_w, encoded_h, is_keyframe, expect_full) in [
+                (0u32, 0u32, 1920u32, 1080u32, 1920u32, 1080u32, true, true),
+                (0, 0, 1920, 1080, 960, 540, false, true),
+                // Top-left sub-rect at (0, 0) with smaller dst_width/dst_height is distinct from
+                // a 2x-downscaled full-surface video frame!
+                (0, 0, 960, 540, 960, 540, true, false),
+                (256, 128, 640, 360, 640, 360, true, false),
+                (1280, 720, 640, 360, 320, 180, false, false),
+            ] {
                 let frame = VideoFrame {
                     frame_seq: 42_001,
                     client: ClientId(7),
@@ -131,56 +137,108 @@ fn test_video_frame_framing_roundtrip_and_bounds() {
                     },
                     codec: VideoCodec::Av1,
                     color_space,
+                    dst_x,
+                    dst_y,
+                    dst_width: dst_w,
+                    dst_height: dst_h,
                     encoded_width: encoded_w,
                     encoded_height: encoded_h,
                     is_keyframe,
                     payload: vec![0x12, 0x00, 0x0A, 0xAB, 0xCD, 0xEF],
                 };
                 frame.validate().unwrap();
+                assert_eq!(frame.is_full_surface(), expect_full);
+                assert_eq!(
+                    frame.dst_rect(),
+                    TileRect {
+                        x: dst_x,
+                        y: dst_y,
+                        w: dst_w,
+                        h: dst_h,
+                    }
+                );
                 let mut wire = Vec::new();
                 frame.framed_write(&mut wire).unwrap();
                 assert_eq!(wire.len() as u64, frame.wire_bytes());
+                assert_eq!(wire.len(), VIDEO_FRAME_HEADER_LEN + 6);
                 let decoded = VideoFrame::framed_read(&mut wire.as_slice()).unwrap();
                 assert_eq!(decoded, frame);
                 let debug_str = format!("{decoded:?}");
                 assert!(debug_str.contains("payload_len: 6"));
+                assert!(debug_str.contains(&format!("dst_x: {dst_x}")));
+                assert!(debug_str.contains(&format!("dst_width: {dst_w}")));
             }
         }
     }
 
-    let make_hdr =
-        |fmt: u8, codec: u8, cs: u8, flags: u8, enc_w: u32, enc_h: u32, payload_len: u32| {
-            let mut hdr = [0u8; VIDEO_FRAME_HEADER_LEN];
-            hdr[24..28].copy_from_slice(&640i32.to_be_bytes());
-            hdr[28..32].copy_from_slice(&360i32.to_be_bytes());
-            hdr[32..36].copy_from_slice(&(640i32 * 4).to_be_bytes());
-            hdr[36] = fmt;
-            hdr[37] = codec;
-            hdr[38] = cs;
-            hdr[39] = flags;
-            hdr[40..44].copy_from_slice(&enc_w.to_be_bytes());
-            hdr[44..48].copy_from_slice(&enc_h.to_be_bytes());
-            hdr[48..52].copy_from_slice(&payload_len.to_be_bytes());
-            hdr
-        };
+    let make_hdr = |fmt: u8,
+                    codec: u8,
+                    cs: u8,
+                    flags: u8,
+                    dst_x: u32,
+                    dst_y: u32,
+                    dst_w: u32,
+                    dst_h: u32,
+                    enc_w: u32,
+                    enc_h: u32,
+                    payload_len: u32| {
+        let mut hdr = [0u8; VIDEO_FRAME_HEADER_LEN];
+        hdr[24..28].copy_from_slice(&640i32.to_be_bytes());
+        hdr[28..32].copy_from_slice(&360i32.to_be_bytes());
+        hdr[32..36].copy_from_slice(&(640i32 * 4).to_be_bytes());
+        hdr[36] = fmt;
+        hdr[37] = codec;
+        hdr[38] = cs;
+        hdr[39] = flags;
+        hdr[40..44].copy_from_slice(&dst_x.to_be_bytes());
+        hdr[44..48].copy_from_slice(&dst_y.to_be_bytes());
+        hdr[48..52].copy_from_slice(&dst_w.to_be_bytes());
+        hdr[52..56].copy_from_slice(&dst_h.to_be_bytes());
+        hdr[56..60].copy_from_slice(&enc_w.to_be_bytes());
+        hdr[60..64].copy_from_slice(&enc_h.to_be_bytes());
+        hdr[64..68].copy_from_slice(&payload_len.to_be_bytes());
+        hdr
+    };
 
-    // Invalid format, codec, color space, flags, encoded dims, empty payload, and
-    // oversized payload must all fail BEFORE allocating or reading payload bytes.
+    // Invalid format, codec, color space, flags, dst rect bounds/overflow,
+    // encoded dims exceeding dst rect, empty payload, and oversized payload
+    // must all fail BEFORE allocating or reading payload bytes.
     for bad in [
-        make_hdr(2, 1, 1, 0, 640, 360, 4),
-        make_hdr(1, 0, 1, 0, 640, 360, 4),
-        make_hdr(1, 9, 1, 0, 640, 360, 4),
-        make_hdr(1, 1, 2, 0, 640, 360, 4),
-        make_hdr(1, 1, 1, 0x02, 640, 360, 4),
-        make_hdr(1, 1, 1, 0, 0, 360, 4),
-        make_hdr(1, 1, 1, 0, 641, 360, 4),
-        make_hdr(1, 1, 1, 0, 640, 361, 4),
-        make_hdr(1, 1, 1, 0, 640, 360, 0),
+        make_hdr(2, 1, 1, 0, 0, 0, 640, 360, 640, 360, 4),
+        make_hdr(1, 0, 1, 0, 0, 0, 640, 360, 640, 360, 4),
+        make_hdr(1, 9, 1, 0, 0, 0, 640, 360, 640, 360, 4),
+        make_hdr(1, 1, 2, 0, 0, 0, 640, 360, 640, 360, 4),
+        make_hdr(1, 1, 1, 0x02, 0, 0, 640, 360, 640, 360, 4),
+        // Zero dst dimensions.
+        make_hdr(1, 1, 1, 0, 0, 0, 0, 360, 640, 360, 4),
+        make_hdr(1, 1, 1, 0, 0, 0, 640, 0, 640, 360, 4),
+        // Out-of-bounds dst_x + dst_width or dst_y + dst_height.
+        make_hdr(1, 1, 1, 0, 1, 0, 640, 360, 640, 360, 4),
+        make_hdr(1, 1, 1, 0, 0, 1, 640, 360, 640, 360, 4),
+        make_hdr(1, 1, 1, 0, 400, 0, 241, 128, 240, 128, 4),
+        make_hdr(1, 1, 1, 0, 0, 200, 128, 161, 128, 160, 4),
+        // u32::MAX overflow on dst_x + dst_width and dst_y + dst_height.
+        make_hdr(1, 1, 1, 0, u32::MAX, 0, 128, 128, 128, 128, 4),
+        make_hdr(1, 1, 1, 0, 0, u32::MAX, 128, 128, 128, 128, 4),
+        make_hdr(1, 1, 1, 0, 128, 0, u32::MAX, 128, 128, 128, 4),
+        make_hdr(1, 1, 1, 0, 0, 128, 128, u32::MAX, 128, 128, 4),
+        // Encoded dims invalid or exceeding dst rect.
+        make_hdr(1, 1, 1, 0, 0, 0, 640, 360, 0, 360, 4),
+        make_hdr(1, 1, 1, 0, 0, 0, 640, 360, 641, 360, 4),
+        make_hdr(1, 1, 1, 0, 0, 0, 640, 360, 640, 361, 4),
+        make_hdr(1, 1, 1, 0, 128, 64, 256, 128, 257, 128, 4),
+        make_hdr(1, 1, 1, 0, 128, 64, 256, 128, 256, 129, 4),
+        // Invalid payload lengths.
+        make_hdr(1, 1, 1, 0, 0, 0, 640, 360, 640, 360, 0),
         make_hdr(
             1,
             1,
             1,
             0,
+            0,
+            0,
+            640,
+            360,
             640,
             360,
             (MAX_VIDEO_FRAME_PAYLOAD_BYTES as u32) + 1,
@@ -192,6 +250,38 @@ fn test_video_frame_framing_roundtrip_and_bounds() {
         assert!(VideoFrame::framed_read(&mut rdr).is_err());
         assert_eq!(rdr.len(), 8);
     }
+
+    // Write-side validation rejects invalid sub-rect VideoFrames before writing bytes.
+    let mut bad_frame = VideoFrame {
+        frame_seq: 1,
+        client: ClientId(1),
+        surface: WlSurfaceId(1),
+        metadata: BufferMetadata {
+            width: 640,
+            height: 360,
+            stride: 640 * 4,
+            format: BufferFormat::Xrgb8888,
+        },
+        codec: VideoCodec::Av1,
+        color_space: VideoColorSpace::Bt709Full,
+        dst_x: 512,
+        dst_y: 0,
+        dst_width: 256,
+        dst_height: 128,
+        encoded_width: 256,
+        encoded_height: 128,
+        is_keyframe: true,
+        payload: vec![0xAA],
+    };
+    assert!(bad_frame.validate().is_err());
+    let mut out = Vec::new();
+    assert!(bad_frame.framed_write(&mut out).is_err());
+    assert!(out.is_empty());
+
+    bad_frame.dst_x = 0;
+    bad_frame.dst_width = 256;
+    bad_frame.encoded_width = 300;
+    assert!(bad_frame.validate().is_err());
 }
 
 #[test]
@@ -220,6 +310,10 @@ fn test_shared_frame_header_prefix_and_raw_header_validate() {
         metadata,
         codec: VideoCodec::Av1,
         color_space: VideoColorSpace::Bt709Full,
+        dst_x: 0,
+        dst_y: 0,
+        dst_width: 640,
+        dst_height: 480,
         encoded_width: 640,
         encoded_height: 480,
         is_keyframe: true,
@@ -327,9 +421,13 @@ fn test_vec_u8_and_object_bound_invariants() {
     truncated_video[36] = u8::from(BufferFormat::Xrgb8888);
     truncated_video[37] = u8::from(VideoCodec::Av1);
     truncated_video[38] = u8::from(VideoColorSpace::Bt709Full);
-    truncated_video[40..44].copy_from_slice(&640u32.to_be_bytes());
-    truncated_video[44..48].copy_from_slice(&360u32.to_be_bytes());
-    truncated_video[48..52].copy_from_slice(&(MAX_VIDEO_FRAME_PAYLOAD_BYTES as u32).to_be_bytes());
+    truncated_video[40..44].copy_from_slice(&0u32.to_be_bytes());
+    truncated_video[44..48].copy_from_slice(&0u32.to_be_bytes());
+    truncated_video[48..52].copy_from_slice(&640u32.to_be_bytes());
+    truncated_video[52..56].copy_from_slice(&360u32.to_be_bytes());
+    truncated_video[56..60].copy_from_slice(&640u32.to_be_bytes());
+    truncated_video[60..64].copy_from_slice(&360u32.to_be_bytes());
+    truncated_video[64..68].copy_from_slice(&(MAX_VIDEO_FRAME_PAYLOAD_BYTES as u32).to_be_bytes());
     let mut video_wire = truncated_video.to_vec();
     video_wire.extend_from_slice(&[0xAB; 4]);
     assert!(VideoFrame::framed_read(&mut video_wire.as_slice()).is_err());

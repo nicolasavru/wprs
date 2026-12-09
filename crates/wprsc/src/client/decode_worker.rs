@@ -57,8 +57,6 @@ use wprs_proto::serialization::VideoCodec;
 use wprs_proto::serialization::VideoFrame;
 use wprs_proto::serialization::framing::CompressedTileStream;
 use wprs_proto::serialization::framing::RawBufferHeaderExt;
-#[cfg(feature = "av1")]
-use wprs_proto::serialization::framing::TileRect;
 use wprs_proto::serialization::wayland::BufferFormat;
 use wprs_proto::serialization::wayland::BufferMetadata;
 use wprs_proto::serialization::wayland::ClientSurface;
@@ -666,6 +664,10 @@ impl VideoDecoderMap {
         client = video_frame.client.0,
         surface = video_frame.surface.0,
         frame_seq = video_frame.frame_seq,
+        dst_x = video_frame.dst_x,
+        dst_y = video_frame.dst_y,
+        dst_w = video_frame.dst_width,
+        dst_h = video_frame.dst_height,
         encoded_w = video_frame.encoded_width,
         encoded_h = video_frame.encoded_height,
         payload_len = video_frame.payload.len(),
@@ -689,6 +691,8 @@ fn decode_video_frame(
     let metadata = video_frame.metadata;
     let display_w = metadata.width as u32;
     let display_h = metadata.height as u32;
+    let dst_rect = video_frame.dst_rect();
+    let is_full = video_frame.is_full_surface();
 
     let mut buffer = match prev_buffer {
         Some(mut buffer) if buffer.metadata == metadata => {
@@ -696,63 +700,82 @@ fn decode_video_frame(
             buffer
         },
         other => {
+            if !is_full {
+                let prev_meta = other.as_ref().map(|b| b.metadata);
+                drop(other);
+                bail!(
+                    "received sub-rect video update without a matching buffer ({prev_meta:?} -> {metadata:?})",
+                );
+            }
             drop(other);
             RemoteBuffer::new(metadata, pool).location(loc!())?
         },
     };
 
-    let decode_into =
-        |dst: &mut [u8], dst_stride: usize, video_decoders: &mut VideoDecoderMap| -> Result<()> {
-            let decode_res = match video_frame.codec {
-                VideoCodec::Av1 => {
-                    let needs_new = video_decoders
-                        .decoders
-                        .get(&key)
-                        .is_none_or(|&(ew, eh, _)| {
-                            ew != video_frame.encoded_width || eh != video_frame.encoded_height
-                        });
-                    if needs_new {
-                        let n_threads = default_worker_count().get().min(4) as u32;
-                        let decoder = Av1Decoder::new(n_threads).location(loc!())?;
-                        video_decoders.decoders.insert(
-                            key,
-                            (
-                                video_frame.encoded_width,
-                                video_frame.encoded_height,
-                                decoder,
-                            ),
-                        );
-                    }
-                    let (_, _, decoder) = video_decoders
-                        .decoders
-                        .get_mut(&key)
-                        .expect("video decoder inserted above");
-                    decoder.decode_to_bgra(
-                        &video_frame.payload,
-                        video_frame.encoded_width,
-                        video_frame.encoded_height,
-                        video_frame.color_space,
-                        dst,
-                        dst_stride,
-                        display_w,
-                        display_h,
-                    )
-                },
-            };
-            if let Err(err) = decode_res {
-                video_decoders.decoders.remove(&key);
-                return Err(err).location(loc!());
-            }
-            Ok(())
+    let decode_into = |dst_full: &mut [u8],
+                       dst_stride: usize,
+                       video_decoders: &mut VideoDecoderMap|
+     -> Result<()> {
+        let offset = (dst_rect.y as usize) * dst_stride + (dst_rect.x as usize) * 4;
+        let decode_res = match video_frame.codec {
+            VideoCodec::Av1 => {
+                let needs_new = video_decoders
+                    .decoders
+                    .get(&key)
+                    .is_none_or(|&(ew, eh, _)| {
+                        ew != video_frame.encoded_width || eh != video_frame.encoded_height
+                    });
+                if needs_new {
+                    let n_threads = default_worker_count().get().min(4) as u32;
+                    let decoder = Av1Decoder::new(n_threads).location(loc!())?;
+                    video_decoders.decoders.insert(
+                        key,
+                        (
+                            video_frame.encoded_width,
+                            video_frame.encoded_height,
+                            decoder,
+                        ),
+                    );
+                }
+                let (_, _, decoder) = video_decoders
+                    .decoders
+                    .get_mut(&key)
+                    .expect("video decoder inserted above");
+                decoder.decode_to_bgra(
+                    &video_frame.payload,
+                    video_frame.encoded_width,
+                    video_frame.encoded_height,
+                    video_frame.color_space,
+                    &mut dst_full[offset..],
+                    dst_stride,
+                    dst_rect.w,
+                    dst_rect.h,
+                )
+            },
         };
+        if let Err(err) = decode_res {
+            video_decoders.decoders.remove(&key);
+            return Err(err).location(loc!());
+        }
+        Ok(())
+    };
 
     if overlay_enabled {
         let stride = buffer.active_buffer.stride() as usize;
         let stride_px = stride / 4;
         let pixel_count = (display_h as usize) * stride_px;
+        if buffer.clean_pixels.is_none() {
+            let clean = if is_full {
+                vec![Vec4u8(0, 0, 0, 0); pixel_count]
+            } else {
+                snapshot_active_buffer_clean_pixels(&buffer, pool).location(loc!())?
+            };
+            buffer.clean_pixels = Some(clean);
+        }
         let clean = buffer
             .clean_pixels
-            .get_or_insert_with(|| vec![Vec4u8(0, 0, 0, 0); pixel_count]);
+            .as_mut()
+            .expect("clean_pixels initialized above");
         assert_eq!(
             clean.len(),
             pixel_count,
@@ -765,12 +788,7 @@ fn decode_video_frame(
             .location(loc!())?;
         assert_eq!(canvas_stride, stride);
         let av1_span = [TileOverlaySpan {
-            rect: TileRect {
-                x: 0,
-                y: 0,
-                w: display_w,
-                h: display_h,
-            },
+            rect: dst_rect,
             kind: TileOverlayKind::Av1,
         }];
         debug_overlay::render_debug_overlay(
@@ -793,19 +811,44 @@ fn decode_video_frame(
         });
     }
 
-    let had_clean_pixels = buffer.clean_pixels.take().is_some();
-    let (canvas, canvas_stride) = buffer
-        .canvas(None, &[], pool, decompressor)
-        .location(loc!())?;
-    decode_into(canvas, canvas_stride, video_decoders)?;
-    if had_clean_pixels {
+    if let Some(clean) = buffer.clean_pixels.take() {
+        let (canvas, canvas_stride) = buffer
+            .canvas(None, &[], pool, decompressor)
+            .location(loc!())?;
+        if !is_full {
+            let clean_bytes: &[u8] = bytemuck::cast_slice(&clean);
+            let byte_len = (display_h as usize) * canvas_stride;
+            assert_eq!(clean_bytes.len(), byte_len);
+            canvas[..byte_len].copy_from_slice(clean_bytes);
+        }
+        decode_into(canvas, canvas_stride, video_decoders)?;
         buffer.clear_back_buffer();
+        return Ok(DecodedFrame {
+            buffer,
+            damage: DecodedDamage::full(),
+        });
     }
 
-    Ok(DecodedFrame {
-        buffer,
-        damage: DecodedDamage::full(),
-    })
+    if is_full {
+        let (canvas, canvas_stride) = buffer
+            .canvas(None, &[], pool, decompressor)
+            .location(loc!())?;
+        decode_into(canvas, canvas_stride, video_decoders)?;
+        Ok(DecodedFrame {
+            buffer,
+            damage: DecodedDamage::full(),
+        })
+    } else {
+        let rects = [dst_rect];
+        let (canvas, canvas_stride) = buffer
+            .canvas(Some(&rects), &[], pool, decompressor)
+            .location(loc!())?;
+        decode_into(canvas, canvas_stride, video_decoders)?;
+        Ok(DecodedFrame {
+            buffer,
+            damage: DecodedDamage::from_incremental(&[], &rects),
+        })
+    }
 }
 
 #[cfg(not(feature = "av1"))]
@@ -923,6 +966,12 @@ fn decode_worker_loop(
             } => {
                 // Switching back to `speshka` reclaims the per-surface AV1 decoder immediately.
                 video_decoders.remove(client_id, surface_id);
+                if let Some(rec) = active_recorder.as_mut() {
+                    rec.video_synced_surfaces.remove(&ClientSurface {
+                        client: client_id,
+                        surface: surface_id,
+                    });
+                }
                 let cache_seq = buffer_stream.header.cache_seq;
                 let had_reset = buffer_stream.header.reset_tile_cache.is_some();
                 let outcome = decode_frame(
@@ -993,6 +1042,27 @@ fn decode_worker_loop(
                 prev_buffer,
                 overlay_eligible,
             } => {
+                let pending_seed = if let Some(rec) = active_recorder.as_ref()
+                    && !rec.recorder.has_failed()
+                    && !rec.recorder.awaiting_sync()
+                    && !video_frame.is_full_surface()
+                {
+                    let key = ClientSurface {
+                        client: client_id,
+                        surface: surface_id,
+                    };
+                    if (video_frame.is_keyframe || rec.video_synced_surfaces.contains(&key))
+                        && !rec.seeded_surfaces.contains(&key)
+                        && let Some(prev) = prev_buffer.as_ref()
+                        && prev.metadata == video_frame.metadata
+                    {
+                        snapshot_packed_clean_bgra(prev, &mut pool).ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let outcome = decode_video_frame(
                     &video_frame,
                     prev_buffer,
@@ -1012,12 +1082,26 @@ fn decode_worker_loop(
                     };
                     if video_frame.is_keyframe || rec.video_synced_surfaces.contains(&key) {
                         let ts = rec.recorder.elapsed_ns();
+                        let seed_ok = match pending_seed {
+                            Some((seed_meta, packed_bgra)) => {
+                                rec.recorder.try_record_uncompressed_seed(
+                                    ts,
+                                    client_id,
+                                    surface_id,
+                                    seed_meta,
+                                    packed_bgra,
+                                )
+                            },
+                            None => true,
+                        };
                         let wire_bytes = video_frame.wire_bytes();
-                        if rec.recorder.try_record(WireTraceRecord::VideoFrame {
-                            timestamp_ns: ts,
-                            wire_bytes,
-                            frame: video_frame,
-                        }) {
+                        if seed_ok
+                            && rec.recorder.try_record(WireTraceRecord::VideoFrame {
+                                timestamp_ns: ts,
+                                wire_bytes,
+                                frame: video_frame,
+                            })
+                        {
                             rec.seeded_surfaces.insert(key);
                             rec.video_synced_surfaces.insert(key);
                         }

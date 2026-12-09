@@ -1427,6 +1427,7 @@ fn test_idle_refresh_gated_until_frame_ack_and_reanchored_on_ack() {
                 had_copy_rects: false,
                 has_translucent_alpha: false,
                 content_type: ContentType::Video,
+                dirty_photo_tiles: &[],
                 now: stale_ts,
             },
             link,

@@ -139,6 +139,9 @@ pub struct Av1Encoder {
     y_plane: Vec<u8>,
     u_plane: Vec<u8>,
     v_plane: Vec<u8>,
+    /// Reusable packed-row scratch used when encoding a tight bottom-right
+    /// sub-rect slice whose byte length is `< height * stride`.
+    pack_scratch: Vec<u8>,
 }
 
 // SAFETY: `Av1Encoder` holds exclusive ownership of `self.raw` (no aliasing
@@ -213,6 +216,7 @@ impl Av1Encoder {
             y_plane: vec![0u8; y_len],
             u_plane: vec![0u8; uv_len],
             v_plane: vec![0u8; uv_len],
+            pack_scratch: Vec::new(),
         })
     }
 
@@ -309,10 +313,29 @@ impl Av1Encoder {
             width: self.width,
             height: self.height,
         };
+        let (conv_src, conv_stride): (&[u8], usize) =
+            if bgra.len() >= (self.height as usize) * bgra_stride {
+                (bgra, bgra_stride)
+            } else {
+                // `yuv::bgra_to_yuv420` chunks by `rgba_stride * 2` via `chunks_exact`,
+                // which drops the last 2 rows when a tight bottom-right sub-rect slice
+                // ends at `(height - 1) * stride + row_bytes`. Pack into contiguous rows.
+                let packed_len = (self.height as usize) * row_bytes;
+                if self.pack_scratch.len() != packed_len {
+                    self.pack_scratch.resize(packed_len, 0);
+                }
+                for y in 0..self.height as usize {
+                    let src_off = y * bgra_stride;
+                    let dst_off = y * row_bytes;
+                    self.pack_scratch[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&bgra[src_off..src_off + row_bytes]);
+                }
+                (&self.pack_scratch, row_bytes)
+            };
         yuv::bgra_to_yuv420(
             &mut planar,
-            bgra,
-            bgra_stride as u32,
+            conv_src,
+            conv_stride as u32,
             range,
             YuvStandardMatrix::Bt709,
             YuvConversionMode::Balanced,

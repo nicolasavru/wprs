@@ -404,21 +404,48 @@ impl WireTraceReplayer {
                         format: frame.metadata.format,
                     };
                     let pixel_count = (display_w as usize) * (display_h as usize);
+                    let dst_rect = frame.dst_rect();
+                    let is_full = frame.is_full_surface();
                     let key = ClientSurface {
                         client: frame.client,
                         surface: frame.surface,
                     };
-                    let canvas = self.canvases.entry(key).or_insert_with(|| ReplayedCanvas {
-                        metadata: packed_meta,
-                        pixels: vec![Vec4u8(0, 0, 0, 0); pixel_count],
-                    });
-                    if canvas.pixels.len() != pixel_count {
-                        canvas.pixels.resize(pixel_count, Vec4u8(0, 0, 0, 0));
-                    }
-                    canvas.metadata = packed_meta;
+                    let canvas = if is_full {
+                        let entry = self.canvases.entry(key).or_insert_with(|| ReplayedCanvas {
+                            metadata: packed_meta,
+                            pixels: vec![Vec4u8(0, 0, 0, 0); pixel_count],
+                        });
+                        if entry.pixels.len() != pixel_count {
+                            entry.pixels.resize(pixel_count, Vec4u8(0, 0, 0, 0));
+                        }
+                        entry.metadata = packed_meta;
+                        entry
+                    } else {
+                        let Some(existing) = self.canvases.get_mut(&key) else {
+                            bail!(
+                                "Sub-rect VideoFrame for client={} surface={} arrived without a prior full frame or SurfaceSeed.",
+                                frame.client.0,
+                                frame.surface.0
+                            );
+                        };
+                        if existing.metadata.width != packed_meta.width
+                            || existing.metadata.height != packed_meta.height
+                            || existing.metadata.format != packed_meta.format
+                        {
+                            bail!(
+                                "Sub-rect VideoFrame metadata mismatch for client={} surface={}: canvas {:?} vs frame {:?}.",
+                                frame.client.0,
+                                frame.surface.0,
+                                existing.metadata,
+                                packed_meta
+                            );
+                        }
+                        existing
+                    };
 
                     let start = Instant::now();
                     let dst_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut canvas.pixels);
+                    let offset = (dst_rect.y as usize) * packed_stride + (dst_rect.x as usize) * 4;
                     match frame.codec {
                         VideoCodec::Av1 => {
                             let needs_new =
@@ -442,10 +469,10 @@ impl WireTraceReplayer {
                                 frame.encoded_width,
                                 frame.encoded_height,
                                 frame.color_space,
-                                dst_bytes,
+                                &mut dst_bytes[offset..],
                                 packed_stride,
-                                display_w,
-                                display_h,
+                                dst_rect.w,
+                                dst_rect.h,
                             ) {
                                 self.video_decoders.remove(&key);
                                 return Err(err).location(loc!());

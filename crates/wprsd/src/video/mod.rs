@@ -26,6 +26,8 @@ mod tests;
 use speshka::buffer_pointer::BufferPointer;
 use wprs_proto::serialization::VideoCodec;
 
+use crate::video::tracker::VideoRect;
+
 /// Returns the video codecs supported by this build.
 pub fn supported_video_codecs() -> Vec<VideoCodec> {
     #[cfg(feature = "av1")]
@@ -44,6 +46,67 @@ pub fn supported_video_codecs() -> Vec<VideoCodec> {
 pub struct VideoSnapshotStats {
     pub dirty_pixels: u64,
     pub has_translucent_alpha: bool,
+}
+
+/// Outcome of snapshotting a bounded video sub-rectangle against an existing
+/// native-resolution shadow buffer.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum SubrectSnapshotOutcome {
+    /// At least one pixel outside the sub-rectangle differed from `shadow`;
+    /// `shadow` was left unmodified so the caller can fall back cleanly to
+    /// incremental `speshka`.
+    OutsideChanged,
+    /// Zero pixels outside the sub-rectangle changed; `shadow` was updated in
+    /// place strictly inside the sub-rectangle.
+    InsideOnly(VideoSnapshotStats),
+}
+
+#[inline]
+fn slices_equal_pixels(a: &[u8], b: &[u8], check_alpha: bool) -> bool {
+    assert_eq!(a.len(), b.len());
+    if check_alpha {
+        return a == b;
+    }
+    const RGB_MASK_2PX: u64 = 0x00FF_FFFF_00FF_FFFF;
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (&ac, &bc) in a_chunks.iter().zip(b_chunks) {
+        let av = u64::from_le_bytes(ac);
+        let bv = u64::from_le_bytes(bc);
+        if ((av ^ bv) & RGB_MASK_2PX) != 0 {
+            return false;
+        }
+    }
+    for (ap, bp) in a_rem
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b_rem.as_chunks::<4>().0)
+    {
+        if ap[..3] != bp[..3] {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn copy_subrect_row_diff(src: &[u8], dst: &mut [u8], check_alpha: bool) -> u64 {
+    if slices_equal_pixels(src, dst, check_alpha) {
+        return 0;
+    }
+    let mut row_dirty = 0u64;
+    if check_alpha {
+        for (sp, dp) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks::<4>().0) {
+            row_dirty += u64::from(sp != dp);
+        }
+    } else {
+        for (sp, dp) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks::<4>().0) {
+            row_dirty += u64::from(sp[..3] != dp[..3]);
+        }
+    }
+    dst.copy_from_slice(src);
+    row_dirty
 }
 
 #[inline]
@@ -235,6 +298,179 @@ pub fn snapshot_video_buffer(
         dirty_pixels,
         has_translucent_alpha,
     }
+}
+
+#[inline]
+fn span_differs_from_shadow(
+    data: BufferPointer<u8>,
+    stride: usize,
+    shadow: &[u8],
+    row_tmp: &mut [u8],
+    y: usize,
+    x0_px: usize,
+    span_px: usize,
+    check_alpha: bool,
+) -> bool {
+    let len_bytes = span_px * 4;
+    let off = y * stride + x0_px * 4;
+    let (_, after) = data.split_at(off);
+    let (span_bp, _) = after.split_at(len_bytes);
+    span_bp.copy_to_nonoverlapping(&mut row_tmp[..len_bytes]);
+    !slices_equal_pixels(
+        &row_tmp[..len_bytes],
+        &shadow[off..off + len_bytes],
+        check_alpha,
+    )
+}
+
+/// Checks without mutating `shadow` whether any pixel strictly outside `rect`
+/// in `data` (`wl_shm` via [`BufferPointer`]) differs from `shadow`.
+pub fn outside_subrect_changed(
+    data: BufferPointer<u8>,
+    stride: usize,
+    shadow: &[u8],
+    width: usize,
+    height: usize,
+    rect: VideoRect,
+    check_alpha: bool,
+) -> bool {
+    let row_bytes = width * 4;
+    let total_bytes = height * stride;
+    assert!(
+        stride >= row_bytes,
+        "stride {stride} < row_bytes {row_bytes}"
+    );
+    assert!(data.len() >= total_bytes, "BufferPointer too short");
+    assert!(shadow.len() >= total_bytes, "shadow slice too short");
+    assert!(
+        rect.fits_within(width as u32, height as u32),
+        "subrect {rect:?} out of bounds for {width}x{height}"
+    );
+
+    let rx0 = rect.x as usize;
+    let ry0 = rect.y as usize;
+    let rx1 = rx0 + rect.width as usize;
+    let ry1 = ry0 + rect.height as usize;
+
+    let mut row_tmp = vec![0u8; row_bytes];
+    for y in 0..ry0 {
+        if span_differs_from_shadow(data, stride, shadow, &mut row_tmp, y, 0, width, check_alpha) {
+            return true;
+        }
+    }
+    for y in ry0..ry1 {
+        if rx0 > 0
+            && span_differs_from_shadow(data, stride, shadow, &mut row_tmp, y, 0, rx0, check_alpha)
+        {
+            return true;
+        }
+        if rx1 < width
+            && span_differs_from_shadow(
+                data,
+                stride,
+                shadow,
+                &mut row_tmp,
+                y,
+                rx1,
+                width - rx1,
+                check_alpha,
+            )
+        {
+            return true;
+        }
+    }
+    for y in ry1..height {
+        if span_differs_from_shadow(data, stride, shadow, &mut row_tmp, y, 0, width, check_alpha) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Copies and diffs strictly the pixels inside `rect` from `data` (`wl_shm`)
+/// into `shadow`, checking alpha opacity only within `rect`.
+pub fn copy_diff_video_subrect(
+    data: BufferPointer<u8>,
+    stride: usize,
+    shadow: &mut [u8],
+    width: usize,
+    height: usize,
+    rect: VideoRect,
+    check_alpha: bool,
+) -> VideoSnapshotStats {
+    let total_bytes = height * stride;
+    assert!(
+        stride >= width * 4,
+        "stride {stride} < row_bytes {}",
+        width * 4
+    );
+    assert!(data.len() >= total_bytes, "BufferPointer too short");
+    assert!(shadow.len() >= total_bytes, "shadow slice too short");
+    assert!(
+        rect.fits_within(width as u32, height as u32),
+        "subrect {rect:?} out of bounds for {width}x{height}"
+    );
+
+    let rx0 = rect.x as usize;
+    let ry0 = rect.y as usize;
+    let rw = rect.width as usize;
+    let rh = rect.height as usize;
+    let row_bytes = rw * 4;
+    let mut row_tmp = vec![0u8; row_bytes];
+    let mut dirty_pixels = 0u64;
+    let mut has_translucent_alpha = false;
+
+    for dy in 0..rh {
+        let y = ry0 + dy;
+        let off = y * stride + rx0 * 4;
+        let (_, after) = data.split_at(off);
+        let (span_bp, _) = after.split_at(row_bytes);
+        span_bp.copy_to_nonoverlapping(&mut row_tmp);
+        if check_alpha && !has_translucent_alpha && row_has_translucent_alpha(&row_tmp) {
+            has_translucent_alpha = true;
+        }
+        dirty_pixels +=
+            copy_subrect_row_diff(&row_tmp, &mut shadow[off..off + row_bytes], check_alpha);
+    }
+
+    VideoSnapshotStats {
+        dirty_pixels,
+        has_translucent_alpha,
+    }
+}
+
+/// Snapshots a bounded video sub-rectangle `rect` from `data` (`wl_shm`) into
+/// `shadow` when no pixels outside `rect` changed.
+///
+/// When `damage_contained_in_rect` is `true` (all buffer damage rects lie
+/// strictly inside `rect`), skips scanning pixels outside `rect`. Otherwise
+/// compares strips outside `rect` first and returns
+/// [`SubrectSnapshotOutcome::OutsideChanged`] without mutating `shadow` on the
+/// first outside pixel difference.
+pub fn snapshot_video_subrect(
+    data: BufferPointer<u8>,
+    stride: usize,
+    shadow: &mut [u8],
+    width: usize,
+    height: usize,
+    rect: VideoRect,
+    damage_contained_in_rect: bool,
+    check_alpha: bool,
+) -> SubrectSnapshotOutcome {
+    if !damage_contained_in_rect
+        && outside_subrect_changed(data, stride, shadow, width, height, rect, check_alpha)
+    {
+        return SubrectSnapshotOutcome::OutsideChanged;
+    }
+    SubrectSnapshotOutcome::InsideOnly(copy_diff_video_subrect(
+        data,
+        stride,
+        shadow,
+        width,
+        height,
+        rect,
+        check_alpha,
+    ))
 }
 
 /// Bit-exact 4-lane `u8` average `(p00 + p01 + p10 + p11 + 2) >> 2` with

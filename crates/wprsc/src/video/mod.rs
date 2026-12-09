@@ -205,4 +205,4 @@ pub fn bilinear_upscale_bgra(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
