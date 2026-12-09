@@ -1,0 +1,66 @@
+[package]
+name = "wprsd"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[features]
+default = ["av1", "dmabuf"]
+av1 = ["dep:yuv", "dep:hwcodec-svt-av1-src", "dep:cmake", "dep:cc"]
+dmabuf = ["smithay/backend_drm", "smithay/backend_egl", "smithay/renderer_gl"]
+quic = ["wprs-proto/quic"]
+tracy = ["wprs-proto/tracy"]
+tracy-allocator = ["tracy", "wprs-proto/tracy-allocator"]
+
+[dependencies]
+anyhow.workspace = true
+bpaf.workspace = true
+bytemuck.workspace = true
+bytes.workspace = true
+calloop.workspace = true
+crossbeam-channel.workspace = true
+hashbrown.workspace = true
+libc.workspace = true
+nix.workspace = true
+optional_struct.workspace = true
+ron.workspace = true
+serde.workspace = true
+serde_derive.workspace = true
+serde_json.workspace = true
+smithay.workspace = true
+speshka = { path = "../speshka", default-features = false, features = ["encode", "jpeg"] }
+static_assertions.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+wayland-protocols-experimental = { workspace = true, features = ["server"] }
+wayland-scanner.workspace = true
+wprs-proto = { path = "../wprs-proto" }
+yuv = { workspace = true, optional = true }
+
+[build-dependencies]
+cc = { workspace = true, optional = true }
+cmake = { workspace = true, optional = true }
+hwcodec-svt-av1-src = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+rkyv.workspace = true
+speshka = { path = "../speshka", default-features = false, features = ["encode", "decode", "jpeg"] }
+vsock.workspace = true
+wayland-client.workspace = true
+wayland-protocols = { workspace = true, features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { workspace = true, features = ["client"] }
+wprs-proto = { path = "../wprs-proto", features = ["test-support"] }
+
+[[bin]]
+name = "wprsd"
+path = "src/bin/wprsd/main.rs"
+
+[[bin]]
+name = "wprs-open"
+path = "src/bin/wprs-open/main.rs"
+
+[lints]
+workspace = true

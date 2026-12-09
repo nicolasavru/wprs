@@ -1,0 +1,43 @@
+[package]
+name = "speshka"
+description = "Standalone 2D tiled desktop pixel codec with SIMD filtering, scroll detection, S3-FIFO tile cache, and opt-in hybrid TextSafe TurboJPEG."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+bytes.workspace = true
+crossbeam-channel.workspace = true
+enum-as-inner.workspace = true
+hashbrown.workspace = true
+num_enum.workspace = true
+static_assertions.workspace = true
+tracing.workspace = true
+turbojpeg = { workspace = true, optional = true }
+turbojpeg-sys = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[build-dependencies]
+cc = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+trybuild.workspace = true
+
+[features]
+default = ["encode", "decode", "jpeg"]
+# Enables tile encoding, shadow-buffer dormant compression, and `ShardingCompressor` / `Encoder`.
+encode = ["dep:zstd"]
+# Enables tile decoding and `ShardingDecompressor` / `Decoder`.
+decode = ["dep:zstd"]
+# Enables opt-in hybrid TextSafe TurboJPEG encoding/decoding via `jpeg_dqt_shim.c`.
+jpeg = ["dep:turbojpeg", "dep:turbojpeg-sys", "dep:cc"]
+
+[lints]
+workspace = true

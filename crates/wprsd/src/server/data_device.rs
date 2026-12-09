@@ -1,0 +1,2962 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+/// `wl_data_device_manager` v3, `zwp_primary_selection_device_manager_v1`,
+/// `ext_data_control_manager_v1`, and `zwlr_data_control_manager_v1`
+/// implementation for `wprsd` supporting unified clipboard/primary selection
+/// and transparent 1:1 proxied Wayland drag-and-drop through `wprsc` and the
+/// host compositor.
+use std::collections::HashMap;
+use std::mem;
+use std::os::fd::AsFd;
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
+use smithay::backend::input::ButtonState;
+use smithay::backend::input::InputTime;
+use smithay::input::Seat;
+use smithay::input::SeatHandler;
+use smithay::input::pointer::AxisFrame;
+use smithay::input::pointer::ButtonEvent;
+use smithay::input::pointer::Focus;
+use smithay::input::pointer::GestureHoldBeginEvent;
+use smithay::input::pointer::GestureHoldEndEvent;
+use smithay::input::pointer::GesturePinchBeginEvent;
+use smithay::input::pointer::GesturePinchEndEvent;
+use smithay::input::pointer::GesturePinchUpdateEvent;
+use smithay::input::pointer::GestureSwipeBeginEvent;
+use smithay::input::pointer::GestureSwipeEndEvent;
+use smithay::input::pointer::GestureSwipeUpdateEvent;
+use smithay::input::pointer::GrabStartData;
+use smithay::input::pointer::MotionEvent;
+use smithay::input::pointer::PointerGrab;
+use smithay::input::pointer::PointerHandle;
+use smithay::input::pointer::PointerInnerHandle;
+use smithay::input::pointer::RelativeMotionEvent;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1::ExtDataControlDeviceV1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::ExtDataControlOfferV1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1;
+use smithay::reexports::wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_offer_v1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1;
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
+use smithay::reexports::wayland_protocols::xdg::toplevel_drag::v1::server::xdg_toplevel_drag_manager_v1;
+use smithay::reexports::wayland_protocols::xdg::toplevel_drag::v1::server::xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_offer_v1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_offer_v1::ZwlrDataControlOfferV1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_source_v1;
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_source_v1::ZwlrDataControlSourceV1;
+use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::DataInit;
+use smithay::reexports::wayland_server::Dispatch;
+use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::reexports::wayland_server::GlobalDispatch;
+use smithay::reexports::wayland_server::New;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::WEnum;
+use smithay::reexports::wayland_server::Weak;
+use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::backend::GlobalId;
+use smithay::reexports::wayland_server::backend::Handle;
+use smithay::reexports::wayland_server::backend::ObjectData;
+use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::backend::protocol::Message;
+use smithay::reexports::wayland_server::protocol::wl_data_device;
+use smithay::reexports::wayland_server::protocol::wl_data_device::WlDataDevice;
+use smithay::reexports::wayland_server::protocol::wl_data_device_manager;
+use smithay::reexports::wayland_server::protocol::wl_data_device_manager::DndAction;
+use smithay::reexports::wayland_server::protocol::wl_data_device_manager::WlDataDeviceManager;
+use smithay::reexports::wayland_server::protocol::wl_data_offer;
+use smithay::reexports::wayland_server::protocol::wl_data_offer::WlDataOffer;
+use smithay::reexports::wayland_server::protocol::wl_data_source;
+use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
+use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Logical;
+use smithay::utils::Point;
+use smithay::utils::SERIAL_COUNTER;
+use smithay::utils::Serial;
+use smithay::wayland::compositor;
+use smithay::wayland::selection::data_device::DND_ICON_ROLE;
+use smithay::wayland::selection::data_device::default_action_chooser;
+
+use wprs_proto::file_dnd;
+use wprs_proto::prelude::*;
+use wprs_proto::selection::ApplyPeerOutcome;
+use wprs_proto::selection::ClearOutcome;
+use wprs_proto::selection::SelectionCoordinator;
+use wprs_proto::selection::SelectionOwner;
+use wprs_proto::selection::SetLocalOutcome;
+use wprs_proto::serialization::Request;
+use wprs_proto::serialization::SendType;
+use wprs_proto::serialization::wayland::ClientSurface;
+use wprs_proto::serialization::wayland::DataDestinationRequest;
+use wprs_proto::serialization::wayland::DataRequest;
+use wprs_proto::serialization::wayland::DataSourceRequest;
+use wprs_proto::serialization::wayland::DragEnter;
+use wprs_proto::serialization::wayland::SelectionId;
+use wprs_proto::serialization::wayland::SelectionKind;
+use wprs_proto::serialization::wayland::SourceMetadata;
+use wprs_proto::serialization::wayland::StartDrag;
+use crate::server::WprsServerState;
+use crate::proto_conv::ClientSurfaceExt;
+use crate::proto_conv::IntoSmithay;
+
+#[derive(Debug)]
+struct DataSourceInner {
+    mime_types: Vec<String>,
+    dnd_actions: DndAction,
+    used_for_selection: bool,
+    used_for_drag: bool,
+    toplevel_drag_manager: Option<Weak<XdgToplevelDragManagerV1>>,
+}
+
+#[derive(Debug)]
+pub struct DataSourceUserData {
+    inner: Mutex<DataSourceInner>,
+    alive: AtomicBool,
+}
+
+impl DataSourceUserData {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(DataSourceInner {
+                mime_types: Vec::new(),
+                dnd_actions: DndAction::None,
+                used_for_selection: false,
+                used_for_drag: false,
+                toplevel_drag_manager: None,
+            }),
+            alive: AtomicBool::new(true),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PrimarySourceUserData {
+    mime_types: Mutex<Vec<String>>,
+    alive: AtomicBool,
+}
+
+impl PrimarySourceUserData {
+    fn new() -> Self {
+        Self {
+            mime_types: Mutex::new(Vec::new()),
+            alive: AtomicBool::new(true),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DataControlSourceInner {
+    mime_types: Vec<String>,
+    used: bool,
+}
+
+#[derive(Debug)]
+pub struct DataControlSourceUserData {
+    inner: Mutex<DataControlSourceInner>,
+    alive: AtomicBool,
+}
+
+impl DataControlSourceUserData {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(DataControlSourceInner {
+                mime_types: Vec::new(),
+                used: false,
+            }),
+            alive: AtomicBool::new(true),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn mark_used(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.used {
+            false
+        } else {
+            guard.used = true;
+            true
+        }
+    }
+
+    fn mime_types(&self) -> Vec<String> {
+        self.inner.lock().unwrap().mime_types.clone()
+    }
+
+    fn contains_mime(&self, mime_type: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .mime_types
+            .iter()
+            .any(|m| m == mime_type)
+    }
+}
+
+#[derive(Debug)]
+pub struct DataDeviceUserData {
+    wl_seat: WlSeat,
+}
+
+#[derive(Debug)]
+pub struct PrimaryDeviceUserData {
+    wl_seat: WlSeat,
+}
+
+#[derive(Debug)]
+pub struct DataControlDeviceUserData {
+    wl_seat: WlSeat,
+}
+
+fn source_is_alive(source: &WlDataSource) -> bool {
+    source
+        .data::<DataSourceUserData>()
+        .is_some_and(|data| data.alive.load(Ordering::Acquire))
+}
+
+pub(crate) fn data_source_is_alive(source: &WlDataSource) -> bool {
+    source_is_alive(source)
+}
+
+/// Claims `source` for `xdg_toplevel_drag_v1` if it has not already been used
+/// for selection, drag-and-drop, or another toplevel drag.
+pub(crate) fn claim_data_source_for_toplevel_drag(
+    source: &WlDataSource,
+    manager: &XdgToplevelDragManagerV1,
+) -> bool {
+    let Some(data) = source.data::<DataSourceUserData>() else {
+        return false;
+    };
+    let mut guard = data.inner.lock().unwrap();
+    if guard.used_for_selection || guard.used_for_drag || guard.toplevel_drag_manager.is_some() {
+        return false;
+    }
+    guard.toplevel_drag_manager = Some(manager.downgrade());
+    true
+}
+
+fn mark_data_source_used_for_selection(
+    source: &WlDataSource,
+) -> std::result::Result<(), Option<XdgToplevelDragManagerV1>> {
+    let Some(data) = source.data::<DataSourceUserData>() else {
+        return Ok(());
+    };
+    let mut guard = data.inner.lock().unwrap();
+    if let Some(manager) = &guard.toplevel_drag_manager {
+        return Err(manager.upgrade().ok().filter(Resource::is_alive));
+    }
+    guard.used_for_selection = true;
+    Ok(())
+}
+
+fn mark_data_source_used_for_drag(source: &WlDataSource) {
+    if let Some(data) = source.data::<DataSourceUserData>() {
+        data.inner.lock().unwrap().used_for_drag = true;
+    }
+}
+
+fn primary_source_is_alive(source: &ZwpPrimarySelectionSourceV1) -> bool {
+    source
+        .data::<PrimarySourceUserData>()
+        .is_some_and(|data| data.alive.load(Ordering::Acquire))
+}
+
+fn source_metadata(source: &WlDataSource) -> SourceMetadata {
+    source
+        .data::<DataSourceUserData>()
+        .map(|data| {
+            let guard = data.inner.lock().unwrap();
+            let dnd_actions = if source.version() < wl_data_source::REQ_SET_ACTIONS_SINCE {
+                DndAction::Copy
+            } else {
+                guard.dnd_actions
+            };
+            SourceMetadata {
+                mime_types: guard.mime_types.clone(),
+                dnd_actions: dnd_actions.into(),
+            }
+        })
+        .unwrap_or_else(|| SourceMetadata::from_mime_types(Vec::new()))
+}
+
+fn source_contains_mime(source: &WlDataSource, mime_type: &str) -> bool {
+    source.data::<DataSourceUserData>().is_some_and(|data| {
+        data.inner
+            .lock()
+            .unwrap()
+            .mime_types
+            .iter()
+            .any(|m| m == mime_type)
+    })
+}
+
+fn primary_source_mime_types(source: &ZwpPrimarySelectionSourceV1) -> Vec<String> {
+    source
+        .data::<PrimarySourceUserData>()
+        .map(|data| data.mime_types.lock().unwrap().clone())
+        .unwrap_or_default()
+}
+
+fn primary_source_contains_mime(source: &ZwpPrimarySelectionSourceV1, mime_type: &str) -> bool {
+    source.data::<PrimarySourceUserData>().is_some_and(|data| {
+        data.mime_types
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == mime_type)
+    })
+}
+
+fn is_single_dnd_action(action: DndAction) -> bool {
+    matches!(
+        action,
+        DndAction::None | DndAction::Copy | DndAction::Move | DndAction::Ask
+    )
+}
+
+/// Remote Wayland client selection source handle for either clipboard or
+/// primary selection.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) enum ClientSelectionSource {
+    Clipboard(WlDataSource),
+    Primary(ZwpPrimarySelectionSourceV1),
+    ExtDataControl(ExtDataControlSourceV1),
+    WlrDataControl(ZwlrDataControlSourceV1),
+}
+
+impl ClientSelectionSource {
+    pub(crate) fn is_alive(&self) -> bool {
+        match self {
+            Self::Clipboard(source) => source_is_alive(source),
+            Self::Primary(source) => primary_source_is_alive(source),
+            Self::ExtDataControl(source) => source
+                .data::<DataControlSourceUserData>()
+                .is_some_and(DataControlSourceUserData::is_alive),
+            Self::WlrDataControl(source) => source
+                .data::<DataControlSourceUserData>()
+                .is_some_and(DataControlSourceUserData::is_alive),
+        }
+    }
+
+    pub(crate) fn mime_types(&self) -> Vec<String> {
+        match self {
+            Self::Clipboard(source) => source_metadata(source).mime_types,
+            Self::Primary(source) => primary_source_mime_types(source),
+            Self::ExtDataControl(source) => source
+                .data::<DataControlSourceUserData>()
+                .map(DataControlSourceUserData::mime_types)
+                .unwrap_or_default(),
+            Self::WlrDataControl(source) => source
+                .data::<DataControlSourceUserData>()
+                .map(DataControlSourceUserData::mime_types)
+                .unwrap_or_default(),
+        }
+    }
+
+    fn contains_mime(&self, mime_type: &str) -> bool {
+        match self {
+            Self::Clipboard(source) => source_contains_mime(source, mime_type),
+            Self::Primary(source) => primary_source_contains_mime(source, mime_type),
+            Self::ExtDataControl(source) => source
+                .data::<DataControlSourceUserData>()
+                .is_some_and(|data| data.contains_mime(mime_type)),
+            Self::WlrDataControl(source) => source
+                .data::<DataControlSourceUserData>()
+                .is_some_and(|data| data.contains_mime(mime_type)),
+        }
+    }
+
+    pub(crate) fn send(&self, mime_type: String, fd: OwnedFd) {
+        match self {
+            Self::Clipboard(source) => source.send(mime_type, fd.as_fd()),
+            Self::Primary(source) => source.send(mime_type, fd.as_fd()),
+            Self::ExtDataControl(source) => source.send(mime_type, fd.as_fd()),
+            Self::WlrDataControl(source) => source.send(mime_type, fd.as_fd()),
+        }
+    }
+
+    fn cancelled(&self) {
+        match self {
+            Self::Clipboard(source) => source.cancelled(),
+            Self::Primary(source) => source.cancelled(),
+            Self::ExtDataControl(source) => source.cancelled(),
+            Self::WlrDataControl(source) => source.cancelled(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum SelectionOfferSource {
+    Client(ClientSelectionSource),
+    Peer {
+        selection_id: SelectionId,
+        mime_types: Vec<String>,
+    },
+}
+
+impl SelectionOfferSource {
+    fn mime_types(&self) -> Vec<String> {
+        match self {
+            Self::Client(source) => source.mime_types(),
+            Self::Peer { mime_types, .. } => mime_types.clone(),
+        }
+    }
+
+    fn contains_mime(&self, mime_type: &str) -> bool {
+        match self {
+            Self::Client(source) => source.contains_mime(mime_type),
+            Self::Peer { mime_types, .. } => mime_types.iter().any(|m| m == mime_type),
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum SelectionOfferProtocol {
+    DataOffer,
+    PrimarySelection,
+    ExtDataControl,
+    WlrDataControl,
+}
+
+struct SelectionOfferData {
+    protocol: SelectionOfferProtocol,
+    kind: SelectionKind,
+    source: SelectionOfferSource,
+}
+
+impl ObjectData<WprsServerState> for SelectionOfferData {
+    #[instrument(skip_all, level = "debug")]
+    fn request(
+        self: Arc<Self>,
+        dh: &Handle,
+        state: &mut WprsServerState,
+        _client_id: ClientId,
+        msg: Message<ObjectId, OwnedFd>,
+    ) -> Option<Arc<dyn ObjectData<WprsServerState>>> {
+        let dh = DisplayHandle::from(dh.clone());
+        let (mime_type, fd) = match self.protocol {
+            SelectionOfferProtocol::DataOffer => {
+                let Ok((_offer, wl_data_offer::Request::Receive { mime_type, fd })) =
+                    WlDataOffer::parse_request(&dh, msg)
+                else {
+                    return None;
+                };
+                (mime_type, fd)
+            },
+            SelectionOfferProtocol::PrimarySelection => {
+                let Ok((
+                    _offer,
+                    zwp_primary_selection_offer_v1::Request::Receive { mime_type, fd },
+                )) = ZwpPrimarySelectionOfferV1::parse_request(&dh, msg)
+                else {
+                    return None;
+                };
+                (mime_type, fd)
+            },
+            SelectionOfferProtocol::ExtDataControl => {
+                let Ok((_offer, ext_data_control_offer_v1::Request::Receive { mime_type, fd })) =
+                    ExtDataControlOfferV1::parse_request(&dh, msg)
+                else {
+                    return None;
+                };
+                (mime_type, fd)
+            },
+            SelectionOfferProtocol::WlrDataControl => {
+                let Ok((_offer, zwlr_data_control_offer_v1::Request::Receive { mime_type, fd })) =
+                    ZwlrDataControlOfferV1::parse_request(&dh, msg)
+                else {
+                    return None;
+                };
+                (mime_type, fd)
+            },
+        };
+
+        if !self.source.contains_mime(&mime_type) {
+            debug!(
+                "Denying {:?} offer receive for unknown mime type {mime_type:?}.",
+                self.kind
+            );
+            return None;
+        }
+
+        match &self.source {
+            SelectionOfferSource::Client(source) => {
+                let is_active = matches!(
+                    state.data_device_state.selection.slot(self.kind),
+                    SelectionOwner::Local { handle, .. } if handle == source
+                );
+                if is_active && source.is_alive() {
+                    source.send(mime_type, fd);
+                }
+            },
+            SelectionOfferSource::Peer { selection_id, .. } => {
+                state.request_host_selection_read(self.kind, *selection_id, mime_type, fd);
+            },
+        }
+        None
+    }
+
+    fn destroyed(
+        self: Arc<Self>,
+        _handle: &Handle,
+        _data: &mut WprsServerState,
+        _client_id: ClientId,
+        _object_id: ObjectId,
+    ) {
+    }
+}
+
+#[derive(Debug)]
+struct ActiveDndSource {
+    id: u64,
+    source: WlDataSource,
+    /// Set once `DnDDropPerformed` arrives and the pointer drag grab has ended.
+    dropped: bool,
+    has_file_uri_mime: bool,
+}
+
+#[derive(Debug)]
+struct DndOfferState {
+    offer_id: u64,
+    mime_types: Vec<String>,
+    source_actions: DndAction,
+    host_selected_action: DndAction,
+    destination_actions: DndAction,
+    preferred_action: DndAction,
+    destination_actions_pending: bool,
+    active: bool,
+    dropped: bool,
+    accepted: bool,
+    finished: bool,
+    live_offer_count: usize,
+}
+
+#[derive(Debug)]
+struct ActiveIncomingDnd {
+    offer_id: u64,
+    surface: WlSurface,
+    offer_state: Arc<Mutex<DndOfferState>>,
+    offers: Vec<WlDataOffer>,
+}
+
+#[derive(Debug)]
+struct DroppedDndOffer {
+    offer_state: Arc<Mutex<DndOfferState>>,
+    offers: Vec<WlDataOffer>,
+}
+
+struct DndOfferObjectData {
+    offer_state: Arc<Mutex<DndOfferState>>,
+    destroyed: AtomicBool,
+}
+
+impl DndOfferObjectData {
+    fn on_destroy(&self, state: &mut WprsServerState) {
+        if self.destroyed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let cancel_offer_id = {
+            let mut offer_state = self.offer_state.lock().unwrap();
+            offer_state.live_offer_count = offer_state.live_offer_count.saturating_sub(1);
+            if offer_state.live_offer_count == 0
+                && offer_state.dropped
+                && !offer_state.finished
+                && offer_state.active
+            {
+                offer_state.active = false;
+                Some(offer_state.offer_id)
+            } else {
+                None
+            }
+        };
+        if let Some(offer_id) = cancel_offer_id {
+            state.data_device_state.dropped_dnd_offers.remove(&offer_id);
+            state
+                .serializer
+                .writer()
+                .send(SendType::Object(Request::Data(
+                    DataRequest::DestinationRequest(DataDestinationRequest::DnDCancel { offer_id }),
+                )));
+        }
+    }
+}
+
+impl ObjectData<WprsServerState> for DndOfferObjectData {
+    fn request(
+        self: Arc<Self>,
+        dh: &Handle,
+        state: &mut WprsServerState,
+        _client_id: ClientId,
+        msg: Message<ObjectId, OwnedFd>,
+    ) -> Option<Arc<dyn ObjectData<WprsServerState>>> {
+        let dh = DisplayHandle::from(dh.clone());
+        let Ok((offer, request)) = WlDataOffer::parse_request(&dh, msg) else {
+            return None;
+        };
+
+        match request {
+            wl_data_offer::Request::Accept { mime_type, .. } => {
+                let req = {
+                    let mut offer_state = self.offer_state.lock().unwrap();
+                    if !offer_state.active {
+                        None
+                    } else {
+                        let accepted_mime =
+                            mime_type.filter(|m| offer_state.mime_types.contains(m));
+                        offer_state.accepted = accepted_mime.is_some();
+                        Some(DataDestinationRequest::DnDAcceptMimeType {
+                            offer_id: offer_state.offer_id,
+                            mime_type: accepted_mime,
+                        })
+                    }
+                };
+                if let Some(req) = req {
+                    state
+                        .serializer
+                        .writer()
+                        .send(SendType::Object(Request::Data(
+                            DataRequest::DestinationRequest(req),
+                        )));
+                }
+            },
+            wl_data_offer::Request::Receive { mime_type, fd } => {
+                let (offer_id, dropped) = {
+                    let offer_state = self.offer_state.lock().unwrap();
+                    if offer_state.active && offer_state.mime_types.contains(&mime_type) {
+                        (Some(offer_state.offer_id), offer_state.dropped)
+                    } else {
+                        (None, false)
+                    }
+                };
+                if let Some(offer_id) = offer_id {
+                    if state
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.file_dnd_enabled)
+                        && file_dnd::is_file_dnd_mime(&mime_type)
+                        && !dropped
+                    {
+                        debug!(
+                            offer_id,
+                            %mime_type,
+                            "Rejecting pre-drop hover peek of file-URI MIME from remote destination."
+                        );
+                        return None;
+                    }
+                    state.request_host_dnd_transfer(offer_id, mime_type, fd);
+                }
+            },
+            wl_data_offer::Request::Destroy => {
+                self.on_destroy(state);
+            },
+            wl_data_offer::Request::Finish => {
+                let finish_offer_id = {
+                    let mut offer_state = self.offer_state.lock().unwrap();
+                    if !offer_state.active {
+                        offer.post_error(
+                            wl_data_offer::Error::InvalidFinish,
+                            "Cannot finish a data offer that is no longer active.",
+                        );
+                        return None;
+                    }
+                    if !offer_state.dropped {
+                        offer.post_error(
+                            wl_data_offer::Error::InvalidFinish,
+                            "Cannot finish a data offer that has not been dropped.",
+                        );
+                        return None;
+                    }
+                    if !offer_state.accepted {
+                        offer.post_error(
+                            wl_data_offer::Error::InvalidFinish,
+                            "Cannot finish a data offer that has not been accepted.",
+                        );
+                        return None;
+                    }
+                    // Allow synchronous post-drop `set_actions(Move/Copy)` +
+                    // `finish()` in a single client flush (e.g., Dolphin `Ask`
+                    // popup) before the host compositor's `DnDActionSelected`
+                    // reply completes its round trip, while still rejecting
+                    // post-drop `set_actions(None, None)` + `finish()`.
+                    let effective_action = if !offer_state.destination_actions_pending
+                        && !offer_state.host_selected_action.is_empty()
+                    {
+                        offer_state.host_selected_action
+                    } else {
+                        default_action_chooser(
+                            offer_state.source_actions & offer_state.destination_actions,
+                            offer_state.preferred_action,
+                        )
+                    };
+                    if effective_action.is_empty() || effective_action == DndAction::Ask {
+                        offer.post_error(
+                            wl_data_offer::Error::InvalidFinish,
+                            "Cannot finish a data offer with no valid action.",
+                        );
+                        return None;
+                    }
+                    offer_state.finished = true;
+                    offer_state.active = false;
+                    offer_state.offer_id
+                };
+                state
+                    .data_device_state
+                    .dropped_dnd_offers
+                    .remove(&finish_offer_id);
+                state
+                    .serializer
+                    .writer()
+                    .send(SendType::Object(Request::Data(
+                        DataRequest::DestinationRequest(DataDestinationRequest::DnDFinish {
+                            offer_id: finish_offer_id,
+                        }),
+                    )));
+            },
+            wl_data_offer::Request::SetActions {
+                dnd_actions,
+                preferred_action,
+            } => {
+                let Ok(dnd_actions) = dnd_actions.into_result() else {
+                    offer.post_error(
+                        wl_data_offer::Error::InvalidActionMask,
+                        "Invalid dnd_actions mask.",
+                    );
+                    return None;
+                };
+                let Ok(preferred_action) = preferred_action.into_result() else {
+                    offer.post_error(
+                        wl_data_offer::Error::InvalidAction,
+                        "Invalid preferred action.",
+                    );
+                    return None;
+                };
+                if !is_single_dnd_action(preferred_action) {
+                    offer.post_error(
+                        wl_data_offer::Error::InvalidAction,
+                        "Invalid preferred action.",
+                    );
+                    return None;
+                }
+                let req = {
+                    let mut offer_state = self.offer_state.lock().unwrap();
+                    if !offer_state.active {
+                        None
+                    } else {
+                        offer_state.destination_actions = dnd_actions;
+                        offer_state.preferred_action = preferred_action;
+                        offer_state.destination_actions_pending = true;
+                        Some(DataDestinationRequest::DnDSetDestinationActions {
+                            offer_id: offer_state.offer_id,
+                            dnd_actions: dnd_actions.into(),
+                            preferred_action: preferred_action.into(),
+                        })
+                    }
+                };
+                if let Some(req) = req {
+                    state
+                        .serializer
+                        .writer()
+                        .send(SendType::Object(Request::Data(
+                            DataRequest::DestinationRequest(req),
+                        )));
+                }
+            },
+            _ => unreachable!(),
+        }
+
+        None
+    }
+
+    fn destroyed(
+        self: Arc<Self>,
+        _handle: &Handle,
+        state: &mut WprsServerState,
+        _client_id: ClientId,
+        _object_id: ObjectId,
+    ) {
+        self.on_destroy(state);
+    }
+}
+
+/// Pointer grab held while a proxied drag-and-drop session (remote-initiated or
+/// host-initiated) is active on the host compositor. Blocks regular pointer
+/// delivery without emitting unsolicited `wl_data_source.cancelled` on unset.
+struct ProxyDndGrab {
+    start_data: GrabStartData<WprsServerState>,
+}
+
+impl ProxyDndGrab {
+    fn new(start_data: GrabStartData<WprsServerState>) -> Self {
+        Self { start_data }
+    }
+}
+
+impl PointerGrab<WprsServerState> for ProxyDndGrab {
+    fn start_data(&self) -> &GrabStartData<WprsServerState> {
+        &self.start_data
+    }
+
+    fn motion(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        _focus: Option<(
+            <WprsServerState as SeatHandler>::PointerFocus,
+            Point<f64, Logical>,
+        )>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+    }
+
+    fn relative_motion(
+        &mut self,
+        _data: &mut WprsServerState,
+        _handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        _focus: Option<(
+            <WprsServerState as SeatHandler>::PointerFocus,
+            Point<f64, Logical>,
+        )>,
+        _event: &RelativeMotionEvent,
+    ) {
+    }
+
+    fn button(
+        &mut self,
+        _data: &mut WprsServerState,
+        _handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        _event: &ButtonEvent,
+    ) {
+    }
+
+    fn axis(
+        &mut self,
+        _data: &mut WprsServerState,
+        _handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        _details: AxisFrame,
+    ) {
+    }
+
+    fn frame(
+        &mut self,
+        _data: &mut WprsServerState,
+        _handle: &mut PointerInnerHandle<'_, WprsServerState>,
+    ) {
+    }
+
+    fn gesture_swipe_begin(
+        &mut self,
+        _data: &mut WprsServerState,
+        _handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        _event: &GestureSwipeBeginEvent,
+    ) {
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        _data: &mut WprsServerState,
+        _handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        _event: &GestureSwipeUpdateEvent,
+    ) {
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        _data: &mut WprsServerState,
+        _handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        _event: &GestureSwipeEndEvent,
+    ) {
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        _data: &mut WprsServerState,
+        _handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        _event: &GesturePinchBeginEvent,
+    ) {
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        _data: &mut WprsServerState,
+        _handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        _event: &GesturePinchUpdateEvent,
+    ) {
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        _data: &mut WprsServerState,
+        _handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        _event: &GesturePinchEndEvent,
+    ) {
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        _data: &mut WprsServerState,
+        _handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        _event: &GestureHoldBeginEvent,
+    ) {
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        _data: &mut WprsServerState,
+        _handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        _event: &GestureHoldEndEvent,
+    ) {
+    }
+
+    fn unset(&mut self, data: &mut WprsServerState) {
+        data.data_device_state.proxy_dnd_grab_active = false;
+    }
+}
+
+/// Local pointer grab for internal same-client drags (`start_drag(NULL, ...)`),
+/// which are restricted to surfaces of the originating client and emit
+/// `wl_data_device.drop` + `leave` upon release.
+struct InternalDndGrab {
+    start_data: GrabStartData<WprsServerState>,
+    origin: WlSurface,
+    current_focus: Option<WlSurface>,
+}
+
+impl InternalDndGrab {
+    fn new(start_data: GrabStartData<WprsServerState>, origin: WlSurface) -> Self {
+        Self {
+            start_data,
+            origin,
+            current_focus: None,
+        }
+    }
+}
+
+impl PointerGrab<WprsServerState> for InternalDndGrab {
+    fn start_data(&self) -> &GrabStartData<WprsServerState> {
+        &self.start_data
+    }
+
+    fn motion(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        focus: Option<(
+            <WprsServerState as SeatHandler>::PointerFocus,
+            Point<f64, Logical>,
+        )>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+
+        let new_surface = focus.as_ref().map(|(s, _)| s);
+        if new_surface != self.current_focus.as_ref()
+            && let Some(old) = self.current_focus.take()
+        {
+            data.data_device_state
+                .for_client_devices(&old.id(), WlDataDevice::leave);
+        }
+
+        if let Some((surface, surface_loc)) = focus
+            && self.origin.id().same_client_as(&surface.id())
+        {
+            let (x, y) = (event.location - surface_loc).into();
+            if self.current_focus.is_none() {
+                data.data_device_state
+                    .for_client_devices(&surface.id(), |device| {
+                        device.enter(event.serial.into(), &surface, x, y, None);
+                    });
+                self.current_focus = Some(surface);
+            } else {
+                data.data_device_state
+                    .for_client_devices(&surface.id(), |device| {
+                        device.motion(event.time.millis(), x, y);
+                    });
+            }
+        }
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        focus: Option<(
+            <WprsServerState as SeatHandler>::PointerFocus,
+            Point<f64, Logical>,
+        )>,
+        event: &RelativeMotionEvent,
+    ) {
+        handle.relative_motion(data, focus, event);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        event: &ButtonEvent,
+    ) {
+        if handle.current_pressed().is_empty() {
+            if let Some(surface) = self.current_focus.take() {
+                data.data_device_state
+                    .for_client_devices(&surface.id(), |device| {
+                        device.drop();
+                        device.leave();
+                    });
+            }
+            handle.unset_grab(self, data, event.serial, event.time, true);
+            handle.frame(data);
+        }
+    }
+
+    fn axis(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        details: AxisFrame,
+    ) {
+        handle.axis(data, details);
+    }
+
+    fn frame(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+    ) {
+        handle.frame(data);
+    }
+
+    fn gesture_swipe_begin(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        event: &GestureSwipeBeginEvent,
+    ) {
+        handle.gesture_swipe_begin(data, event);
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        event: &GestureSwipeUpdateEvent,
+    ) {
+        handle.gesture_swipe_update(data, event);
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        event: &GestureSwipeEndEvent,
+    ) {
+        handle.gesture_swipe_end(data, event);
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        event: &GesturePinchBeginEvent,
+    ) {
+        handle.gesture_pinch_begin(data, event);
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        event: &GesturePinchUpdateEvent,
+    ) {
+        handle.gesture_pinch_update(data, event);
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        event: &GesturePinchEndEvent,
+    ) {
+        handle.gesture_pinch_end(data, event);
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        event: &GestureHoldBeginEvent,
+    ) {
+        handle.gesture_hold_begin(data, event);
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        data: &mut WprsServerState,
+        handle: &mut PointerInnerHandle<'_, WprsServerState>,
+        event: &GestureHoldEndEvent,
+    ) {
+        handle.gesture_hold_end(data, event);
+    }
+
+    fn unset(&mut self, data: &mut WprsServerState) {
+        if let Some(surface) = self.current_focus.take() {
+            data.data_device_state
+                .for_client_devices(&surface.id(), WlDataDevice::leave);
+        }
+    }
+}
+
+pub struct WprsDataDeviceState {
+    _manager_global: GlobalId,
+    _primary_manager_global: GlobalId,
+    _ext_data_control_manager_global: GlobalId,
+    _wlr_data_control_manager_global: GlobalId,
+    devices: Vec<Weak<WlDataDevice>>,
+    primary_devices: Vec<Weak<ZwpPrimarySelectionDeviceV1>>,
+    ext_data_control_devices: Vec<Weak<ExtDataControlDeviceV1>>,
+    wlr_data_control_devices: Vec<Weak<ZwlrDataControlDeviceV1>>,
+    selection_focus: Option<Client>,
+    pub(crate) selection: SelectionCoordinator<ClientSelectionSource, ()>,
+    next_source_id: u64,
+    active_dnd_source: Option<ActiveDndSource>,
+    active_incoming_dnd: Option<ActiveIncomingDnd>,
+    dropped_dnd_offers: HashMap<u64, DroppedDndOffer>,
+    proxy_dnd_grab_active: bool,
+}
+
+impl WprsDataDeviceState {
+    pub fn new(dh: &DisplayHandle) -> Self {
+        let manager_global = dh.create_global::<WprsServerState, WlDataDeviceManager, _>(3, ());
+        let primary_manager_global =
+            dh.create_global::<WprsServerState, ZwpPrimarySelectionDeviceManagerV1, _>(1, ());
+        let ext_data_control_manager_global =
+            dh.create_global::<WprsServerState, ExtDataControlManagerV1, _>(1, ());
+        let wlr_data_control_manager_global =
+            dh.create_global::<WprsServerState, ZwlrDataControlManagerV1, _>(2, ());
+        Self {
+            _manager_global: manager_global,
+            _primary_manager_global: primary_manager_global,
+            _ext_data_control_manager_global: ext_data_control_manager_global,
+            _wlr_data_control_manager_global: wlr_data_control_manager_global,
+            devices: Vec::new(),
+            primary_devices: Vec::new(),
+            ext_data_control_devices: Vec::new(),
+            wlr_data_control_devices: Vec::new(),
+            selection_focus: None,
+            selection: SelectionCoordinator::new(),
+            next_source_id: 1,
+            active_dnd_source: None,
+            active_incoming_dnd: None,
+            dropped_dnd_offers: HashMap::new(),
+            proxy_dnd_grab_active: false,
+        }
+    }
+
+    pub fn is_proxy_dnd_grab_active(&self) -> bool {
+        self.proxy_dnd_grab_active
+    }
+
+    fn allocate_source_id(&mut self) -> u64 {
+        let id = self.next_source_id;
+        self.next_source_id += 1;
+        id
+    }
+
+    fn for_client_devices(&mut self, id: &ObjectId, mut f: impl FnMut(&WlDataDevice)) {
+        self.devices.retain(|weak| {
+            let Ok(device) = weak.upgrade() else {
+                return false;
+            };
+            if device.id().same_client_as(id) {
+                f(&device);
+            }
+            true
+        });
+    }
+
+    fn prune_dead_local_selection(&mut self, kind: SelectionKind) {
+        let is_dead = matches!(
+            self.selection.slot(kind),
+            SelectionOwner::Local { handle, .. } if !handle.is_alive()
+        );
+        if is_dead {
+            *self.selection.slot_mut(kind) = SelectionOwner::Empty;
+        }
+    }
+
+    fn offer_source_for(&self, kind: SelectionKind) -> Option<SelectionOfferSource> {
+        match self.selection.slot(kind) {
+            SelectionOwner::Empty => None,
+            SelectionOwner::Local { handle, .. } => {
+                Some(SelectionOfferSource::Client(handle.clone()))
+            },
+            SelectionOwner::Peer {
+                selection_id,
+                mime_types,
+                ..
+            } => Some(SelectionOfferSource::Peer {
+                selection_id: *selection_id,
+                mime_types: mime_types.clone(),
+            }),
+        }
+    }
+
+    fn send_clipboard_to_device(
+        dh: &DisplayHandle,
+        device: &WlDataDevice,
+        client_id: &ClientId,
+        source: Option<&SelectionOfferSource>,
+    ) {
+        let Some(source) = source else {
+            device.selection(None);
+            return;
+        };
+        let Ok(offer_id) = dh.backend_handle().create_object::<WprsServerState>(
+            client_id.clone(),
+            WlDataOffer::interface(),
+            device.version(),
+            Arc::new(SelectionOfferData {
+                protocol: SelectionOfferProtocol::DataOffer,
+                kind: SelectionKind::Clipboard,
+                source: source.clone(),
+            }),
+        ) else {
+            return;
+        };
+        let Ok(offer) = WlDataOffer::from_id(dh, offer_id) else {
+            return;
+        };
+        device.data_offer(&offer);
+        for mime_type in source.mime_types() {
+            offer.offer(mime_type);
+        }
+        device.selection(Some(&offer));
+    }
+
+    fn send_primary_to_device(
+        dh: &DisplayHandle,
+        device: &ZwpPrimarySelectionDeviceV1,
+        client_id: &ClientId,
+        source: Option<&SelectionOfferSource>,
+    ) {
+        let Some(source) = source else {
+            device.selection(None);
+            return;
+        };
+        let Ok(offer_id) = dh.backend_handle().create_object::<WprsServerState>(
+            client_id.clone(),
+            ZwpPrimarySelectionOfferV1::interface(),
+            device.version(),
+            Arc::new(SelectionOfferData {
+                protocol: SelectionOfferProtocol::PrimarySelection,
+                kind: SelectionKind::Primary,
+                source: source.clone(),
+            }),
+        ) else {
+            return;
+        };
+        let Ok(offer) = ZwpPrimarySelectionOfferV1::from_id(dh, offer_id) else {
+            return;
+        };
+        device.data_offer(&offer);
+        for mime_type in source.mime_types() {
+            offer.offer(mime_type);
+        }
+        device.selection(Some(&offer));
+    }
+
+    fn send_ext_data_control_to_device(
+        dh: &DisplayHandle,
+        device: &ExtDataControlDeviceV1,
+        client_id: &ClientId,
+        kind: SelectionKind,
+        source: Option<&SelectionOfferSource>,
+    ) {
+        let Some(source) = source else {
+            match kind {
+                SelectionKind::Clipboard => device.selection(None),
+                SelectionKind::Primary => device.primary_selection(None),
+            }
+            return;
+        };
+        let Ok(offer_id) = dh.backend_handle().create_object::<WprsServerState>(
+            client_id.clone(),
+            ExtDataControlOfferV1::interface(),
+            1,
+            Arc::new(SelectionOfferData {
+                protocol: SelectionOfferProtocol::ExtDataControl,
+                kind,
+                source: source.clone(),
+            }),
+        ) else {
+            return;
+        };
+        let Ok(offer) = ExtDataControlOfferV1::from_id(dh, offer_id) else {
+            return;
+        };
+        device.data_offer(&offer);
+        for mime_type in source.mime_types() {
+            offer.offer(mime_type);
+        }
+        match kind {
+            SelectionKind::Clipboard => device.selection(Some(&offer)),
+            SelectionKind::Primary => device.primary_selection(Some(&offer)),
+        }
+    }
+
+    fn send_wlr_data_control_to_device(
+        dh: &DisplayHandle,
+        device: &ZwlrDataControlDeviceV1,
+        client_id: &ClientId,
+        kind: SelectionKind,
+        source: Option<&SelectionOfferSource>,
+    ) {
+        if kind == SelectionKind::Primary
+            && device.version() < zwlr_data_control_device_v1::EVT_PRIMARY_SELECTION_SINCE
+        {
+            return;
+        }
+        let Some(source) = source else {
+            match kind {
+                SelectionKind::Clipboard => device.selection(None),
+                SelectionKind::Primary => device.primary_selection(None),
+            }
+            return;
+        };
+        let Ok(offer_id) = dh.backend_handle().create_object::<WprsServerState>(
+            client_id.clone(),
+            ZwlrDataControlOfferV1::interface(),
+            1,
+            Arc::new(SelectionOfferData {
+                protocol: SelectionOfferProtocol::WlrDataControl,
+                kind,
+                source: source.clone(),
+            }),
+        ) else {
+            return;
+        };
+        let Ok(offer) = ZwlrDataControlOfferV1::from_id(dh, offer_id) else {
+            return;
+        };
+        device.data_offer(&offer);
+        for mime_type in source.mime_types() {
+            offer.offer(mime_type);
+        }
+        match kind {
+            SelectionKind::Clipboard => device.selection(Some(&offer)),
+            SelectionKind::Primary => device.primary_selection(Some(&offer)),
+        }
+    }
+
+    fn send_selection_to_focused_client_with_source(
+        &mut self,
+        dh: &DisplayHandle,
+        kind: SelectionKind,
+        source: Option<&SelectionOfferSource>,
+    ) {
+        let Some(focused_client) = self.selection_focus.clone() else {
+            return;
+        };
+        let focused_id = focused_client.id();
+        match kind {
+            SelectionKind::Clipboard => {
+                self.devices.retain(|weak| {
+                    let Ok(device) = weak.upgrade() else {
+                        return false;
+                    };
+                    if dh
+                        .get_client(device.id())
+                        .is_ok_and(|c| c.id() == focused_id)
+                    {
+                        Self::send_clipboard_to_device(dh, &device, &focused_id, source);
+                    }
+                    true
+                });
+            },
+            SelectionKind::Primary => {
+                self.primary_devices.retain(|weak| {
+                    let Ok(device) = weak.upgrade() else {
+                        return false;
+                    };
+                    if dh
+                        .get_client(device.id())
+                        .is_ok_and(|c| c.id() == focused_id)
+                    {
+                        Self::send_primary_to_device(dh, &device, &focused_id, source);
+                    }
+                    true
+                });
+            },
+        }
+    }
+
+    pub(crate) fn send_selection_to_focused_client(
+        &mut self,
+        dh: &DisplayHandle,
+        kind: SelectionKind,
+    ) {
+        self.prune_dead_local_selection(kind);
+        let source = self.offer_source_for(kind);
+        self.send_selection_to_focused_client_with_source(dh, kind, source.as_ref());
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    pub(crate) fn broadcast_selection(&mut self, dh: &DisplayHandle, kind: SelectionKind) {
+        self.prune_dead_local_selection(kind);
+        let source = self.offer_source_for(kind);
+        self.send_selection_to_focused_client_with_source(dh, kind, source.as_ref());
+
+        self.ext_data_control_devices.retain(|weak| {
+            let Ok(device) = weak.upgrade() else {
+                return false;
+            };
+            if let Ok(client) = dh.get_client(device.id()) {
+                Self::send_ext_data_control_to_device(
+                    dh,
+                    &device,
+                    &client.id(),
+                    kind,
+                    source.as_ref(),
+                );
+            }
+            true
+        });
+        self.wlr_data_control_devices.retain(|weak| {
+            let Ok(device) = weak.upgrade() else {
+                return false;
+            };
+            if let Ok(client) = dh.get_client(device.id()) {
+                Self::send_wlr_data_control_to_device(
+                    dh,
+                    &device,
+                    &client.id(),
+                    kind,
+                    source.as_ref(),
+                );
+            }
+            true
+        });
+    }
+
+    pub fn set_selection_focus(&mut self, dh: &DisplayHandle, client: Option<Client>) {
+        if self.selection_focus != client {
+            self.selection_focus = client;
+            for kind in SelectionKind::ALL {
+                self.send_selection_to_focused_client(dh, kind);
+            }
+        }
+    }
+
+    pub fn is_active_dnd_source_dropped(&self, source_id: u64) -> bool {
+        self.active_dnd_source
+            .as_ref()
+            .is_some_and(|active| active.id == source_id && active.dropped)
+    }
+
+    pub fn request_client_dnd_send(
+        &self,
+        source_id: u64,
+        mime_type: String,
+        fd: OwnedFd,
+    ) -> Result<()> {
+        let Some(active) = &self.active_dnd_source else {
+            bail!("no active DnD source for id {source_id}");
+        };
+        if active.id != source_id {
+            bail!(
+                "stale DnD send request for source {source_id} (active is {})",
+                active.id
+            );
+        }
+        if !source_is_alive(&active.source) {
+            bail!("active DnD source {source_id} is no longer alive");
+        }
+        active.source.send(mime_type, fd.as_fd());
+        Ok(())
+    }
+
+    fn offers_for_id(&self, offer_id: u64) -> Option<(&Arc<Mutex<DndOfferState>>, &[WlDataOffer])> {
+        if let Some(active) = &self.active_incoming_dnd
+            && active.offer_id == offer_id
+        {
+            return Some((&active.offer_state, &active.offers));
+        }
+        self.dropped_dnd_offers
+            .get(&offer_id)
+            .map(|dropped| (&dropped.offer_state, dropped.offers.as_slice()))
+    }
+}
+
+impl WprsServerState {
+    fn install_proxy_dnd_grab(&mut self, start_data: GrabStartData<Self>, serial: Serial) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        self.data_device_state.proxy_dnd_grab_active = true;
+        pointer.set_grab(self, ProxyDndGrab::new(start_data), serial, Focus::Clear);
+    }
+
+    fn release_pressed_buttons_and_unset_dnd_grab(&mut self) {
+        if !self.data_device_state.proxy_dnd_grab_active {
+            return;
+        }
+        let Some(pointer) = self.seat.get_pointer() else {
+            self.data_device_state.proxy_dnd_grab_active = false;
+            if let Some(session) = self.session.as_mut() {
+                session.pressed_buttons.clear();
+            }
+            return;
+        };
+        let time = InputTime::from_millis(self.start_time.elapsed().as_millis() as u32);
+        let pressed_buttons = self
+            .session
+            .as_mut()
+            .map(|session| mem::take(&mut session.pressed_buttons))
+            .unwrap_or_default();
+        for button in pressed_buttons {
+            pointer.button(
+                self,
+                &ButtonEvent {
+                    time,
+                    button,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    state: ButtonState::Released,
+                },
+            );
+        }
+        pointer.motion(
+            self,
+            None,
+            &MotionEvent {
+                location: pointer.current_location(),
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+            },
+        );
+        pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+        self.data_device_state.proxy_dnd_grab_active = false;
+    }
+
+    fn leave_active_incoming_dnd(&mut self) {
+        if let Some(active) = self.data_device_state.active_incoming_dnd.take() {
+            active.offer_state.lock().unwrap().active = false;
+            self.data_device_state
+                .for_client_devices(&active.surface.id(), WlDataDevice::leave);
+        }
+    }
+
+    pub(crate) fn on_dnd_surface_destroyed(&mut self, surface: &WlSurface) {
+        if self
+            .data_device_state
+            .active_incoming_dnd
+            .as_ref()
+            .is_some_and(|active| active.surface == *surface)
+            && let Some(active) = self.data_device_state.active_incoming_dnd.take()
+        {
+            active.offer_state.lock().unwrap().active = false;
+        }
+    }
+
+    fn on_client_selection_source_destroyed(
+        &mut self,
+        kind: SelectionKind,
+        source: &ClientSelectionSource,
+    ) {
+        let suppressed = !self.is_connected() || self.is_session_locked();
+        if let ClearOutcome::Cleared { outbound_offer, .. } = self
+            .data_device_state
+            .selection
+            .clear_local_if(kind, suppressed, |current| current == source)
+        {
+            if let Some(msg) = outbound_offer {
+                self.serializer
+                    .writer()
+                    .send(SendType::Object(Request::Selection(msg)));
+            }
+            self.data_device_state.broadcast_selection(&self.dh, kind);
+        }
+    }
+
+    fn on_data_control_source_destroyed(&mut self, source: &ClientSelectionSource) {
+        for kind in SelectionKind::ALL {
+            self.on_client_selection_source_destroyed(kind, source);
+        }
+    }
+
+    fn on_data_source_destroyed(&mut self, source: &WlDataSource) {
+        self.on_xdg_toplevel_drag_ended(source);
+        if self
+            .data_device_state
+            .active_dnd_source
+            .as_ref()
+            .is_some_and(|active| active.source == *source)
+            && let Some(active) = self.data_device_state.active_dnd_source.take()
+        {
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Data(DataRequest::SourceRequest(
+                    DataSourceRequest::CancelDrag(active.id),
+                ))));
+            if self.data_device_state.active_incoming_dnd.is_none() {
+                self.release_pressed_buttons_and_unset_dnd_grab();
+            }
+        }
+
+        self.on_client_selection_source_destroyed(
+            SelectionKind::Clipboard,
+            &ClientSelectionSource::Clipboard(source.clone()),
+        );
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn set_client_selection(
+        &mut self,
+        kind: SelectionKind,
+        new_source: Option<ClientSelectionSource>,
+        client_serial: Option<Serial>,
+    ) {
+        let host_serial = client_serial.and_then(|serial| {
+            self.active_session()
+                .and_then(|session| session.serial_map.get(serial))
+        });
+        let suppressed = !self.is_connected() || self.is_session_locked();
+
+        match new_source {
+            Some(source) => {
+                let mime_types = source.mime_types();
+                if let SetLocalOutcome::Updated {
+                    previous,
+                    outbound_offer,
+                } = self.data_device_state.selection.set_local(
+                    kind,
+                    mime_types,
+                    host_serial,
+                    source.clone(),
+                    suppressed,
+                ) {
+                    if let SelectionOwner::Local { handle: old, .. } = previous
+                        && old != source
+                        && old.is_alive()
+                    {
+                        old.cancelled();
+                    }
+                    if let Some(msg) = outbound_offer {
+                        self.serializer
+                            .writer()
+                            .send(SendType::Object(Request::Selection(msg)));
+                    }
+                    self.data_device_state.broadcast_selection(&self.dh, kind);
+                }
+            },
+            None => {
+                if let ClearOutcome::Cleared {
+                    previous,
+                    outbound_offer,
+                } =
+                    self.data_device_state
+                        .selection
+                        .clear_selection(kind, host_serial, suppressed)
+                {
+                    if let SelectionOwner::Local { handle: old, .. } = previous
+                        && old.is_alive()
+                    {
+                        old.cancelled();
+                    }
+                    if let Some(msg) = outbound_offer {
+                        self.serializer
+                            .writer()
+                            .send(SendType::Object(Request::Selection(msg)));
+                    }
+                    self.data_device_state.broadcast_selection(&self.dh, kind);
+                }
+            },
+        }
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    pub(crate) fn apply_host_selection_offer(
+        &mut self,
+        kind: SelectionKind,
+        selection_id: SelectionId,
+        mime_types: Vec<String>,
+    ) {
+        let locked = self.is_session_locked();
+        match self.data_device_state.selection.apply_peer_offer(
+            kind,
+            selection_id,
+            mime_types,
+            locked,
+            |_| Some(()),
+        ) {
+            ApplyPeerOutcome::Applied { previous } => {
+                if let SelectionOwner::Local { handle: old, .. } = previous
+                    && old.is_alive()
+                {
+                    old.cancelled();
+                }
+                self.data_device_state.broadcast_selection(&self.dh, kind);
+            },
+            ApplyPeerOutcome::ClearedPeer { .. } => {
+                self.data_device_state.broadcast_selection(&self.dh, kind);
+            },
+            ApplyPeerOutcome::IgnoredLocked
+            | ApplyPeerOutcome::NoChange
+            | ApplyPeerOutcome::BackendUnavailable => {},
+        }
+    }
+
+    /// Clears every host-proxied selection (clipboard and primary) without
+    /// clobbering any remote-app-owned selection.
+    #[instrument(skip_all, level = "debug")]
+    pub(crate) fn clear_host_selections(&mut self) {
+        for (kind, ()) in self.data_device_state.selection.clear_all_peer() {
+            self.data_device_state.broadcast_selection(&self.dh, kind);
+        }
+    }
+
+    fn handle_start_drag(
+        &mut self,
+        device: &WlDataDevice,
+        source: Option<WlDataSource>,
+        origin: WlSurface,
+        icon: Option<WlSurface>,
+        serial: Serial,
+    ) {
+        if let Some(source) = &source {
+            mark_data_source_used_for_drag(source);
+        }
+
+        let pointer = self.seat.get_pointer();
+        let pointer_grab_start = pointer
+            .as_ref()
+            .filter(|p| p.has_grab(serial))
+            .and_then(PointerHandle::grab_start_data);
+        let touch_grab_loc = if pointer_grab_start.is_none() {
+            self.active_session()
+                .and_then(|session| {
+                    session
+                        .touch
+                        .grab_location_for_serial(u32::from(serial), |surface| surface == &origin)
+                })
+                .or_else(|| {
+                    self.tablet_manager_state
+                        .grab_location_for_serial(u32::from(serial), |surface| surface == &origin)
+                })
+        } else {
+            None
+        };
+
+        if pointer_grab_start.is_none() && touch_grab_loc.is_none() {
+            debug!(?serial, "denying drag from client without implicit grab");
+            if let Some(source) = source {
+                self.on_xdg_toplevel_drag_ended(&source);
+                source.cancelled();
+            }
+            return;
+        }
+
+        if let Some(icon) = &icon
+            && compositor::give_role(icon, DND_ICON_ROLE).is_err()
+        {
+            device.post_error(
+                wl_data_device::Error::Role,
+                "Given surface already has another role.",
+            );
+            return;
+        }
+
+        let Some(source) = source else {
+            if let (Some(pointer), Some(start_data)) = (pointer, pointer_grab_start) {
+                pointer.set_grab(
+                    self,
+                    InternalDndGrab::new(start_data, origin),
+                    serial,
+                    Focus::Clear,
+                );
+            }
+            return;
+        };
+
+        let Some(session) = self.active_session() else {
+            debug!("denying drag while disconnected from wprsc");
+            self.on_xdg_toplevel_drag_ended(&source);
+            source.cancelled();
+            return;
+        };
+
+        if session.session_locked {
+            debug!("denying drag while session is locked");
+            self.on_xdg_toplevel_drag_ended(&source);
+            source.cancelled();
+            return;
+        }
+
+        let Some(host_serial) = session.serial_map.get(serial) else {
+            warn!("denying drag with unknown serial {serial:?}");
+            self.on_xdg_toplevel_drag_ended(&source);
+            source.cancelled();
+            return;
+        };
+
+        let Ok(origin_surface) = ClientSurface::from_surface(&origin).log(loc!()) else {
+            self.on_xdg_toplevel_drag_ended(&source);
+            source.cancelled();
+            return;
+        };
+
+        let icon_surface = icon.as_ref().and_then(|surface| {
+            let client_surface = ClientSurface::from_surface(surface).log(loc!()).ok()?;
+            self.insert_surface(surface).log(loc!()).ok()?;
+            self.sync_surface_if_unsynced(surface);
+            Some(client_surface)
+        });
+
+        let mut metadata = source_metadata(&source);
+        let has_file_uri_mime = file_dnd::mime_list_has_file_dnd(&metadata.mime_types);
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.file_dnd_enabled)
+            && has_file_uri_mime
+        {
+            metadata.dnd_actions = file_dnd::clamp_file_dnd_actions(metadata.dnd_actions);
+        }
+        if let Some(old) = self.data_device_state.active_dnd_source.take() {
+            self.on_xdg_toplevel_drag_ended_by_source_id(old.id);
+            if old.source != source && source_is_alive(&old.source) {
+                old.source.cancelled();
+            }
+            self.serializer
+                .writer()
+                .send(SendType::Object(Request::Data(DataRequest::SourceRequest(
+                    DataSourceRequest::CancelDrag(old.id),
+                ))));
+        }
+
+        let source_id = self.data_device_state.allocate_source_id();
+        let toplevel_drag = self.on_xdg_toplevel_drag_started(&source, source_id);
+        self.data_device_state.active_dnd_source = Some(ActiveDndSource {
+            id: source_id,
+            source,
+            dropped: false,
+            has_file_uri_mime,
+        });
+
+        let start_data = pointer_grab_start.unwrap_or_else(|| GrabStartData {
+            focus: Some((origin.clone(), (0.0, 0.0).into())),
+            button: 0,
+            location: touch_grab_loc
+                .expect("either pointer or touch grab must exist")
+                .into(),
+        });
+        self.install_proxy_dnd_grab(start_data, serial);
+
+        debug!("START DRAG: id={source_id}, metadata={metadata:?}");
+        self.serializer
+            .writer()
+            .send(SendType::Object(Request::Data(DataRequest::SourceRequest(
+                DataSourceRequest::StartDrag(StartDrag {
+                    source_id,
+                    source: metadata,
+                    origin: origin_surface,
+                    icon: icon_surface,
+                    serial: host_serial,
+                    toplevel_drag,
+                }),
+            ))));
+    }
+
+    pub(crate) fn handle_dnd_enter(
+        &mut self,
+        drag_enter: DragEnter,
+        surface: WlSurface,
+    ) -> Result<()> {
+        let source_actions: DndAction = drag_enter
+            .source_actions
+            .try_into()
+            .map_err(|()| anyhow!("invalid dnd source actions"))
+            .location(loc!())?;
+        let selected_action: DndAction = drag_enter
+            .selected_action
+            .try_into()
+            .map_err(|()| anyhow!("invalid dnd selected action"))
+            .location(loc!())?;
+
+        // Never send two overlapping `wl_data_device.enter` events without an
+        // intervening `leave`.
+        self.leave_active_incoming_dnd();
+
+        let serial = self.session_mut().serial_map.insert(drag_enter.serial);
+        if !self.data_device_state.proxy_dnd_grab_active {
+            let start_data = GrabStartData {
+                focus: Some((surface.clone(), (0.0, 0.0).into())),
+                button: 0,
+                location: drag_enter.loc.into_smithay(),
+            };
+            self.install_proxy_dnd_grab(start_data, serial);
+        }
+
+        let Ok(client) = self.dh.get_client(surface.id()) else {
+            return Ok(());
+        };
+        let offer_state = Arc::new(Mutex::new(DndOfferState {
+            offer_id: drag_enter.offer_id,
+            mime_types: drag_enter.mime_types.clone(),
+            source_actions,
+            host_selected_action: selected_action,
+            destination_actions: DndAction::None,
+            preferred_action: DndAction::None,
+            destination_actions_pending: false,
+            active: true,
+            dropped: false,
+            accepted: false,
+            finished: false,
+            live_offer_count: 0,
+        }));
+
+        let mut offers = Vec::new();
+        let dh = self.dh.clone();
+        self.data_device_state
+            .for_client_devices(&surface.id(), |device| {
+                let Ok(offer_obj_id) = dh.backend_handle().create_object::<Self>(
+                    client.id(),
+                    WlDataOffer::interface(),
+                    device.version(),
+                    Arc::new(DndOfferObjectData {
+                        offer_state: Arc::clone(&offer_state),
+                        destroyed: AtomicBool::new(false),
+                    }),
+                ) else {
+                    return;
+                };
+                let Ok(offer) = WlDataOffer::from_id(&dh, offer_obj_id) else {
+                    return;
+                };
+
+                device.data_offer(&offer);
+                for mime_type in &drag_enter.mime_types {
+                    offer.offer(mime_type.clone());
+                }
+                if offer.version() >= wl_data_offer::EVT_SOURCE_ACTIONS_SINCE {
+                    offer.source_actions(source_actions);
+                }
+                device.enter(
+                    serial.into(),
+                    &surface,
+                    drag_enter.loc.x,
+                    drag_enter.loc.y,
+                    Some(&offer),
+                );
+                if !selected_action.is_empty() && offer.version() >= wl_data_offer::EVT_ACTION_SINCE
+                {
+                    offer.action(selected_action);
+                }
+                offers.push(offer);
+            });
+
+        offer_state.lock().unwrap().live_offer_count = offers.len();
+        self.data_device_state.active_incoming_dnd = Some(ActiveIncomingDnd {
+            offer_id: drag_enter.offer_id,
+            surface,
+            offer_state,
+            offers,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn handle_dnd_motion(&mut self, offer_id: u64, x: f64, y: f64) {
+        let Some(active) = &self.data_device_state.active_incoming_dnd else {
+            return;
+        };
+        if active.offer_id != offer_id {
+            return;
+        }
+        let surface_id = active.surface.id();
+        let time = self.start_time.elapsed().as_millis() as u32;
+        self.data_device_state
+            .for_client_devices(&surface_id, |device| device.motion(time, x, y));
+    }
+
+    pub(crate) fn handle_dnd_leave(&mut self, offer_id: u64) {
+        let matches_active = self
+            .data_device_state
+            .active_incoming_dnd
+            .as_ref()
+            .is_some_and(|active| active.offer_id == offer_id);
+        if !matches_active {
+            return;
+        }
+        self.leave_active_incoming_dnd();
+        // Only release the pointer grab if no remote-initiated source drag is
+        // still in flight (e.g., dragging off a remote window onto a host app).
+        let remote_drag_grab_ongoing = self
+            .data_device_state
+            .active_dnd_source
+            .as_ref()
+            .is_some_and(|src| !src.dropped);
+        if !remote_drag_grab_ongoing {
+            self.release_pressed_buttons_and_unset_dnd_grab();
+        }
+    }
+
+    pub(crate) fn handle_dnd_drop(&mut self, offer_id: u64) {
+        let matches_active = self
+            .data_device_state
+            .active_incoming_dnd
+            .as_ref()
+            .is_some_and(|active| active.offer_id == offer_id);
+        if !matches_active {
+            return;
+        }
+        let active = self.data_device_state.active_incoming_dnd.take().unwrap();
+        active.offer_state.lock().unwrap().dropped = true;
+
+        self.data_device_state
+            .for_client_devices(&active.surface.id(), |device| {
+                device.drop();
+                device.leave();
+            });
+
+        if !active.offers.is_empty() {
+            self.data_device_state.dropped_dnd_offers.insert(
+                offer_id,
+                DroppedDndOffer {
+                    offer_state: active.offer_state,
+                    offers: active.offers,
+                },
+            );
+        }
+        if let Some(active_source) = &mut self.data_device_state.active_dnd_source {
+            active_source.dropped = true;
+        }
+        self.release_pressed_buttons_and_unset_dnd_grab();
+    }
+
+    pub(crate) fn handle_dnd_offer_source_actions(
+        &mut self,
+        offer_id: u64,
+        actions: u32,
+    ) -> Result<()> {
+        let actions: DndAction = actions
+            .try_into()
+            .map_err(|()| anyhow!("invalid dnd source actions"))
+            .location(loc!())?;
+        let Some((offer_state, offers)) = self.data_device_state.offers_for_id(offer_id) else {
+            return Ok(());
+        };
+        offer_state.lock().unwrap().source_actions = actions;
+        for offer in offers {
+            if offer.version() >= wl_data_offer::EVT_SOURCE_ACTIONS_SINCE {
+                offer.source_actions(actions);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handle_dnd_offer_selected_action(
+        &mut self,
+        offer_id: u64,
+        action: u32,
+    ) -> Result<()> {
+        let action: DndAction = action
+            .try_into()
+            .map_err(|()| anyhow!("invalid dnd selected action"))
+            .location(loc!())?;
+        let Some((offer_state, offers)) = self.data_device_state.offers_for_id(offer_id) else {
+            return Ok(());
+        };
+        {
+            let mut offer_state = offer_state.lock().unwrap();
+            offer_state.host_selected_action = action;
+            offer_state.destination_actions_pending = false;
+        }
+        for offer in offers {
+            if offer.version() >= wl_data_offer::EVT_ACTION_SINCE {
+                offer.action(action);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handle_dnd_source_target(&self, source_id: u64, mime_type: Option<String>) {
+        if let Some(active) = &self.data_device_state.active_dnd_source
+            && active.id == source_id
+            && source_is_alive(&active.source)
+        {
+            active.source.target(mime_type);
+        }
+    }
+
+    pub(crate) fn handle_dnd_source_action(&self, source_id: u64, action: u32) -> Result<()> {
+        let action: DndAction = action
+            .try_into()
+            .map_err(|()| anyhow!("invalid dnd source action"))
+            .location(loc!())?;
+        if let Some(active) = &self.data_device_state.active_dnd_source
+            && active.id == source_id
+            && source_is_alive(&active.source)
+            && active.source.version() >= wl_data_source::EVT_ACTION_SINCE
+        {
+            let action = if self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.file_dnd_enabled)
+                && active.has_file_uri_mime
+            {
+                DndAction::try_from(file_dnd::clamp_file_dnd_actions(action.into()))
+                    .expect("clamped DndAction bitmask is valid")
+            } else {
+                action
+            };
+            active.source.action(action);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handle_dnd_source_drop_performed(&mut self, source_id: u64) {
+        if let Some(active) = &mut self.data_device_state.active_dnd_source
+            && active.id == source_id
+        {
+            active.dropped = true;
+            if source_is_alive(&active.source)
+                && active.source.version() >= wl_data_source::EVT_DND_DROP_PERFORMED_SINCE
+            {
+                active.source.dnd_drop_performed();
+            }
+            self.on_xdg_toplevel_drag_ended_by_source_id(source_id);
+            if self.data_device_state.active_incoming_dnd.is_none() {
+                self.release_pressed_buttons_and_unset_dnd_grab();
+            }
+        }
+    }
+
+    pub(crate) fn handle_dnd_source_finished_or_cancelled(
+        &mut self,
+        source_id: u64,
+        finished: bool,
+    ) {
+        if self
+            .data_device_state
+            .active_dnd_source
+            .as_ref()
+            .is_some_and(|active| active.id == source_id)
+            && let Some(active) = self.data_device_state.active_dnd_source.take()
+        {
+            if source_is_alive(&active.source) {
+                if finished {
+                    if active.source.version() >= wl_data_source::EVT_DND_FINISHED_SINCE {
+                        active.source.dnd_finished();
+                    }
+                } else {
+                    active.source.cancelled();
+                }
+            }
+            self.on_xdg_toplevel_drag_ended_by_source_id(source_id);
+            if self.data_device_state.active_incoming_dnd.is_none() {
+                self.release_pressed_buttons_and_unset_dnd_grab();
+            }
+        }
+    }
+
+    pub(crate) fn cancel_undropped_dnd_source_for_lock(&mut self) {
+        if let Some(active) = self
+            .data_device_state
+            .active_dnd_source
+            .take_if(|active| !active.dropped)
+        {
+            if source_is_alive(&active.source) {
+                active.source.cancelled();
+            }
+            self.on_xdg_toplevel_drag_ended_by_source_id(active.id);
+            if self.data_device_state.active_incoming_dnd.is_none() {
+                self.release_pressed_buttons_and_unset_dnd_grab();
+            }
+        }
+    }
+
+    pub(crate) fn reset_dnd_state(&mut self) {
+        if let Some(active) = self.data_device_state.active_dnd_source.take() {
+            if source_is_alive(&active.source) {
+                active.source.cancelled();
+            }
+            self.on_xdg_toplevel_drag_ended_by_source_id(active.id);
+        }
+        self.leave_active_incoming_dnd();
+        for (_, dropped) in self.data_device_state.dropped_dnd_offers.drain() {
+            dropped.offer_state.lock().unwrap().active = false;
+        }
+        self.release_pressed_buttons_and_unset_dnd_grab();
+    }
+}
+
+impl GlobalDispatch<WlDataDeviceManager, ()> for WprsServerState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<WlDataDeviceManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<WlDataDeviceManager, ()> for WprsServerState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        _resource: &WlDataDeviceManager,
+        request: wl_data_device_manager::Request,
+        _data: &(),
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            wl_data_device_manager::Request::CreateDataSource { id } => {
+                data_init.init(id, DataSourceUserData::new());
+            },
+            wl_data_device_manager::Request::GetDataDevice { id, seat: wl_seat } => {
+                let device = data_init.init(
+                    id,
+                    DataDeviceUserData {
+                        wl_seat: wl_seat.clone(),
+                    },
+                );
+                if Seat::<Self>::from_resource(&wl_seat).is_some_and(|s| s == state.seat) {
+                    state.data_device_state.devices.push(device.downgrade());
+                    if state.data_device_state.selection_focus.as_ref() == Some(client) {
+                        state
+                            .data_device_state
+                            .prune_dead_local_selection(SelectionKind::Clipboard);
+                        let source = state
+                            .data_device_state
+                            .offer_source_for(SelectionKind::Clipboard);
+                        WprsDataDeviceState::send_clipboard_to_device(
+                            dh,
+                            &device,
+                            &client.id(),
+                            source.as_ref(),
+                        );
+                    }
+                } else {
+                    error!(
+                        ?client,
+                        ?device,
+                        "Unmanaged seat given to a wl_data_device."
+                    );
+                }
+            },
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Dispatch<WlDataSource, DataSourceUserData> for WprsServerState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &WlDataSource,
+        request: wl_data_source::Request,
+        data: &DataSourceUserData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            wl_data_source::Request::Offer { mime_type } => {
+                data.inner.lock().unwrap().mime_types.push(mime_type);
+            },
+            wl_data_source::Request::SetActions { dnd_actions } => match dnd_actions {
+                WEnum::Value(dnd_actions) => {
+                    data.inner.lock().unwrap().dnd_actions = dnd_actions;
+                },
+                WEnum::Unknown(action) => {
+                    error!("Unknown dnd_action: {action:?}");
+                },
+            },
+            wl_data_source::Request::Destroy => {
+                data.alive.store(false, Ordering::Release);
+                state.on_data_source_destroyed(resource);
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &WlDataSource,
+        data: &DataSourceUserData,
+    ) {
+        data.alive.store(false, Ordering::Release);
+        state.on_data_source_destroyed(resource);
+    }
+}
+
+impl Dispatch<WlDataDevice, DataDeviceUserData> for WprsServerState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WlDataDevice,
+        request: wl_data_device::Request,
+        data: &DataDeviceUserData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if Seat::<Self>::from_resource(&data.wl_seat).is_none_or(|s| s != state.seat) {
+            return;
+        }
+
+        match request {
+            wl_data_device::Request::StartDrag {
+                source,
+                origin,
+                icon,
+                serial,
+            } => {
+                state.handle_start_drag(resource, source, origin, icon, Serial::from(serial));
+            },
+            wl_data_device::Request::SetSelection { source, serial } => {
+                if let Some(data_source) = &source
+                    && let Err(manager) = mark_data_source_used_for_selection(data_source)
+                {
+                    if let Some(manager) = manager {
+                        manager.post_error(
+                            xdg_toplevel_drag_manager_v1::Error::InvalidSource,
+                            "Cannot use a wl_data_source associated with an xdg_toplevel_drag_v1 for selection.",
+                        );
+                    } else {
+                        warn!(
+                            ?client,
+                            "Rejecting wl_data_device.set_selection for a wl_data_source bound to xdg_toplevel_drag_v1.",
+                        );
+                    }
+                    return;
+                }
+                let has_focus = state
+                    .seat
+                    .get_keyboard()
+                    .is_some_and(|kbd| kbd.client_of_object_has_focus(&resource.id()));
+                if !has_focus {
+                    debug!(?client, "denying setting selection by a non-focused client");
+                    return;
+                }
+                state.set_client_selection(
+                    SelectionKind::Clipboard,
+                    source.map(ClientSelectionSource::Clipboard),
+                    Some(Serial::from(serial)),
+                );
+            },
+            wl_data_device::Request::Release => {
+                state
+                    .data_device_state
+                    .devices
+                    .retain(|weak| weak.id() != resource.id());
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &WlDataDevice,
+        _data: &DataDeviceUserData,
+    ) {
+        state
+            .data_device_state
+            .devices
+            .retain(|weak| weak.id() != resource.id());
+    }
+}
+
+impl GlobalDispatch<ZwpPrimarySelectionDeviceManagerV1, ()> for WprsServerState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwpPrimarySelectionDeviceManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, ()> for WprsServerState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        _resource: &ZwpPrimarySelectionDeviceManagerV1,
+        request: zwp_primary_selection_device_manager_v1::Request,
+        _data: &(),
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_primary_selection_device_manager_v1::Request::CreateSource { id } => {
+                data_init.init(id, PrimarySourceUserData::new());
+            },
+            zwp_primary_selection_device_manager_v1::Request::GetDevice { id, seat: wl_seat } => {
+                let device = data_init.init(
+                    id,
+                    PrimaryDeviceUserData {
+                        wl_seat: wl_seat.clone(),
+                    },
+                );
+                if Seat::<Self>::from_resource(&wl_seat).is_some_and(|s| s == state.seat) {
+                    state
+                        .data_device_state
+                        .primary_devices
+                        .push(device.downgrade());
+                    if state.data_device_state.selection_focus.as_ref() == Some(client) {
+                        state
+                            .data_device_state
+                            .prune_dead_local_selection(SelectionKind::Primary);
+                        let source = state
+                            .data_device_state
+                            .offer_source_for(SelectionKind::Primary);
+                        WprsDataDeviceState::send_primary_to_device(
+                            dh,
+                            &device,
+                            &client.id(),
+                            source.as_ref(),
+                        );
+                    }
+                } else {
+                    error!(
+                        ?client,
+                        ?device,
+                        "Unmanaged seat given to a zwp_primary_selection_device_v1."
+                    );
+                }
+            },
+            zwp_primary_selection_device_manager_v1::Request::Destroy => {},
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionSourceV1, PrimarySourceUserData> for WprsServerState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwpPrimarySelectionSourceV1,
+        request: zwp_primary_selection_source_v1::Request,
+        data: &PrimarySourceUserData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_primary_selection_source_v1::Request::Offer { mime_type } => {
+                data.mime_types.lock().unwrap().push(mime_type);
+            },
+            zwp_primary_selection_source_v1::Request::Destroy => {
+                data.alive.store(false, Ordering::Release);
+                state.on_client_selection_source_destroyed(
+                    SelectionKind::Primary,
+                    &ClientSelectionSource::Primary(resource.clone()),
+                );
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ZwpPrimarySelectionSourceV1,
+        data: &PrimarySourceUserData,
+    ) {
+        data.alive.store(false, Ordering::Release);
+        state.on_client_selection_source_destroyed(
+            SelectionKind::Primary,
+            &ClientSelectionSource::Primary(resource.clone()),
+        );
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for WprsServerState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwpPrimarySelectionDeviceV1,
+        request: zwp_primary_selection_device_v1::Request,
+        data: &PrimaryDeviceUserData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if Seat::<Self>::from_resource(&data.wl_seat).is_none_or(|s| s != state.seat) {
+            return;
+        }
+
+        match request {
+            zwp_primary_selection_device_v1::Request::SetSelection { source, serial } => {
+                let has_focus = state
+                    .seat
+                    .get_keyboard()
+                    .is_some_and(|kbd| kbd.client_of_object_has_focus(&resource.id()));
+                if !has_focus {
+                    debug!(
+                        ?client,
+                        "denying setting primary selection by a non-focused client"
+                    );
+                    return;
+                }
+                state.set_client_selection(
+                    SelectionKind::Primary,
+                    source.map(ClientSelectionSource::Primary),
+                    Some(Serial::from(serial)),
+                );
+            },
+            zwp_primary_selection_device_v1::Request::Destroy => {
+                state
+                    .data_device_state
+                    .primary_devices
+                    .retain(|weak| weak.id() != resource.id());
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ZwpPrimarySelectionDeviceV1,
+        _data: &PrimaryDeviceUserData,
+    ) {
+        state
+            .data_device_state
+            .primary_devices
+            .retain(|weak| weak.id() != resource.id());
+    }
+}
+
+impl GlobalDispatch<ExtDataControlManagerV1, ()> for WprsServerState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<ExtDataControlManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ExtDataControlManagerV1, ()> for WprsServerState {
+    #[instrument(skip_all, level = "debug")]
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        _resource: &ExtDataControlManagerV1,
+        request: ext_data_control_manager_v1::Request,
+        _data: &(),
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            ext_data_control_manager_v1::Request::CreateDataSource { id } => {
+                data_init.init(id, DataControlSourceUserData::new());
+            },
+            ext_data_control_manager_v1::Request::GetDataDevice { id, seat: wl_seat } => {
+                let device = data_init.init(
+                    id,
+                    DataControlDeviceUserData {
+                        wl_seat: wl_seat.clone(),
+                    },
+                );
+                if Seat::<Self>::from_resource(&wl_seat).is_some_and(|s| s == state.seat) {
+                    state
+                        .data_device_state
+                        .ext_data_control_devices
+                        .push(device.downgrade());
+                    let client_id = client.id();
+                    for kind in SelectionKind::ALL {
+                        state.data_device_state.prune_dead_local_selection(kind);
+                        let source = state.data_device_state.offer_source_for(kind);
+                        WprsDataDeviceState::send_ext_data_control_to_device(
+                            dh,
+                            &device,
+                            &client_id,
+                            kind,
+                            source.as_ref(),
+                        );
+                    }
+                } else {
+                    error!(
+                        ?client,
+                        ?device,
+                        "Unmanaged seat given to an ext_data_control_device_v1."
+                    );
+                    device.finished();
+                }
+            },
+            ext_data_control_manager_v1::Request::Destroy => {},
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, DataControlSourceUserData> for WprsServerState {
+    #[instrument(skip_all, level = "debug")]
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ExtDataControlSourceV1,
+        request: ext_data_control_source_v1::Request,
+        data: &DataControlSourceUserData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            ext_data_control_source_v1::Request::Offer { mime_type } => {
+                let mut guard = data.inner.lock().unwrap();
+                if guard.used {
+                    resource.post_error(
+                        ext_data_control_source_v1::Error::InvalidOffer,
+                        "Cannot add MIME offer after selection source has been used.",
+                    );
+                    return;
+                }
+                guard.mime_types.push(mime_type);
+            },
+            ext_data_control_source_v1::Request::Destroy => {
+                data.alive.store(false, Ordering::Release);
+                state.on_data_control_source_destroyed(&ClientSelectionSource::ExtDataControl(
+                    resource.clone(),
+                ));
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ExtDataControlSourceV1,
+        data: &DataControlSourceUserData,
+    ) {
+        data.alive.store(false, Ordering::Release);
+        state.on_data_control_source_destroyed(&ClientSelectionSource::ExtDataControl(
+            resource.clone(),
+        ));
+    }
+}
+
+impl Dispatch<ExtDataControlDeviceV1, DataControlDeviceUserData> for WprsServerState {
+    #[instrument(skip_all, level = "debug")]
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ExtDataControlDeviceV1,
+        request: ext_data_control_device_v1::Request,
+        data: &DataControlDeviceUserData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, ext_data_control_device_v1::Request::Destroy) {
+            state
+                .data_device_state
+                .ext_data_control_devices
+                .retain(|weak| weak.id() != resource.id());
+            return;
+        }
+        if Seat::<Self>::from_resource(&data.wl_seat).is_none_or(|s| s != state.seat) {
+            return;
+        }
+
+        match request {
+            ext_data_control_device_v1::Request::SetSelection { source } => {
+                if let Some(src) = &source
+                    && !src
+                        .data::<DataControlSourceUserData>()
+                        .is_some_and(DataControlSourceUserData::mark_used)
+                {
+                    resource.post_error(
+                        ext_data_control_device_v1::Error::UsedSource,
+                        "Selection source can only be used once.",
+                    );
+                    return;
+                }
+                state.set_client_selection(
+                    SelectionKind::Clipboard,
+                    source.map(ClientSelectionSource::ExtDataControl),
+                    None,
+                );
+            },
+            ext_data_control_device_v1::Request::SetPrimarySelection { source } => {
+                if let Some(src) = &source
+                    && !src
+                        .data::<DataControlSourceUserData>()
+                        .is_some_and(DataControlSourceUserData::mark_used)
+                {
+                    resource.post_error(
+                        ext_data_control_device_v1::Error::UsedSource,
+                        "Selection source can only be used once.",
+                    );
+                    return;
+                }
+                state.set_client_selection(
+                    SelectionKind::Primary,
+                    source.map(ClientSelectionSource::ExtDataControl),
+                    None,
+                );
+            },
+            ext_data_control_device_v1::Request::Destroy => unreachable!(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ExtDataControlDeviceV1,
+        _data: &DataControlDeviceUserData,
+    ) {
+        state
+            .data_device_state
+            .ext_data_control_devices
+            .retain(|weak| weak.id() != resource.id());
+    }
+}
+
+impl GlobalDispatch<ZwlrDataControlManagerV1, ()> for WprsServerState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwlrDataControlManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwlrDataControlManagerV1, ()> for WprsServerState {
+    #[instrument(skip_all, level = "debug")]
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        _resource: &ZwlrDataControlManagerV1,
+        request: zwlr_data_control_manager_v1::Request,
+        _data: &(),
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwlr_data_control_manager_v1::Request::CreateDataSource { id } => {
+                data_init.init(id, DataControlSourceUserData::new());
+            },
+            zwlr_data_control_manager_v1::Request::GetDataDevice { id, seat: wl_seat } => {
+                let device = data_init.init(
+                    id,
+                    DataControlDeviceUserData {
+                        wl_seat: wl_seat.clone(),
+                    },
+                );
+                if Seat::<Self>::from_resource(&wl_seat).is_some_and(|s| s == state.seat) {
+                    state
+                        .data_device_state
+                        .wlr_data_control_devices
+                        .push(device.downgrade());
+                    let client_id = client.id();
+                    for kind in SelectionKind::ALL {
+                        if kind == SelectionKind::Primary
+                            && device.version()
+                                < zwlr_data_control_device_v1::EVT_PRIMARY_SELECTION_SINCE
+                        {
+                            continue;
+                        }
+                        state.data_device_state.prune_dead_local_selection(kind);
+                        let source = state.data_device_state.offer_source_for(kind);
+                        WprsDataDeviceState::send_wlr_data_control_to_device(
+                            dh,
+                            &device,
+                            &client_id,
+                            kind,
+                            source.as_ref(),
+                        );
+                    }
+                } else {
+                    error!(
+                        ?client,
+                        ?device,
+                        "Unmanaged seat given to a zwlr_data_control_device_v1."
+                    );
+                    device.finished();
+                }
+            },
+            zwlr_data_control_manager_v1::Request::Destroy => {},
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlSourceV1, DataControlSourceUserData> for WprsServerState {
+    #[instrument(skip_all, level = "debug")]
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwlrDataControlSourceV1,
+        request: zwlr_data_control_source_v1::Request,
+        data: &DataControlSourceUserData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zwlr_data_control_source_v1::Request::Offer { mime_type } => {
+                let mut guard = data.inner.lock().unwrap();
+                if guard.used {
+                    resource.post_error(
+                        zwlr_data_control_source_v1::Error::InvalidOffer,
+                        "Cannot add MIME offer after selection source has been used.",
+                    );
+                    return;
+                }
+                guard.mime_types.push(mime_type);
+            },
+            zwlr_data_control_source_v1::Request::Destroy => {
+                data.alive.store(false, Ordering::Release);
+                state.on_data_control_source_destroyed(&ClientSelectionSource::WlrDataControl(
+                    resource.clone(),
+                ));
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ZwlrDataControlSourceV1,
+        data: &DataControlSourceUserData,
+    ) {
+        data.alive.store(false, Ordering::Release);
+        state.on_data_control_source_destroyed(&ClientSelectionSource::WlrDataControl(
+            resource.clone(),
+        ));
+    }
+}
+
+impl Dispatch<ZwlrDataControlDeviceV1, DataControlDeviceUserData> for WprsServerState {
+    #[instrument(skip_all, level = "debug")]
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZwlrDataControlDeviceV1,
+        request: zwlr_data_control_device_v1::Request,
+        data: &DataControlDeviceUserData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if matches!(request, zwlr_data_control_device_v1::Request::Destroy) {
+            state
+                .data_device_state
+                .wlr_data_control_devices
+                .retain(|weak| weak.id() != resource.id());
+            return;
+        }
+        if Seat::<Self>::from_resource(&data.wl_seat).is_none_or(|s| s != state.seat) {
+            return;
+        }
+
+        match request {
+            zwlr_data_control_device_v1::Request::SetSelection { source } => {
+                if let Some(src) = &source
+                    && !src
+                        .data::<DataControlSourceUserData>()
+                        .is_some_and(DataControlSourceUserData::mark_used)
+                {
+                    resource.post_error(
+                        zwlr_data_control_device_v1::Error::UsedSource,
+                        "Selection source can only be used once.",
+                    );
+                    return;
+                }
+                state.set_client_selection(
+                    SelectionKind::Clipboard,
+                    source.map(ClientSelectionSource::WlrDataControl),
+                    None,
+                );
+            },
+            zwlr_data_control_device_v1::Request::SetPrimarySelection { source } => {
+                if resource.version() < zwlr_data_control_device_v1::REQ_SET_PRIMARY_SELECTION_SINCE
+                {
+                    return;
+                }
+                if let Some(src) = &source
+                    && !src
+                        .data::<DataControlSourceUserData>()
+                        .is_some_and(DataControlSourceUserData::mark_used)
+                {
+                    resource.post_error(
+                        zwlr_data_control_device_v1::Error::UsedSource,
+                        "Selection source can only be used once.",
+                    );
+                    return;
+                }
+                state.set_client_selection(
+                    SelectionKind::Primary,
+                    source.map(ClientSelectionSource::WlrDataControl),
+                    None,
+                );
+            },
+            zwlr_data_control_device_v1::Request::Destroy => unreachable!(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &ZwlrDataControlDeviceV1,
+        _data: &DataControlDeviceUserData,
+    ) {
+        state
+            .data_device_state
+            .wlr_data_control_devices
+            .retain(|weak| weak.id() != resource.id());
+    }
+}
+
+#[cfg(test)]
+#[path = "data_device_tests.rs"]
+mod tests;

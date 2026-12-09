@@ -1,0 +1,2809 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Fused 2D tile forward filtering and compression.
+
+use std::collections::HashMap;
+use std::mem::MaybeUninit;
+use std::slice;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+use crate::buffer_pointer::BufferPointer;
+use crate::filtering::AosKernel;
+use crate::filtering::MIN_2D_BAND_HEIGHT;
+use crate::filtering::RowKernel;
+use crate::filtering::arch;
+#[cfg(feature = "jpeg")]
+use crate::filtering::arch::UnsafeWithRowKernel;
+use crate::filtering::arch::WithRowKernel;
+use crate::filtering::ensure_len;
+use crate::filtering::palette;
+use crate::filtering::palette::HybridScan;
+use crate::filtering::palette::SUBTILE_PIXELS;
+use crate::filtering::phase_a::BaseScanEntry;
+use crate::filtering::phase_a::IncrementalSnapshotOutcome;
+use crate::filtering::phase_a::MAX_AFFINITY_WORKERS;
+use crate::filtering::phase_a::PhaseBAffinity;
+use crate::filtering::phase_a::PreparedFrame;
+use crate::filtering::phase_a::SCREEN_1T_MIN_BYTES;
+use crate::filtering::phase_a::ShadowBuffer;
+use crate::filtering::phase_a::WorkBucket;
+use crate::filtering::phase_a::WorkStealIter;
+use crate::filtering::phase_a::copy_and_scan_rect_to_shadow;
+use crate::filtering::phase_a::copy_rect_to_shadow;
+use crate::filtering::phase_a::finalize_incremental_frame;
+use crate::filtering::phase_a::phase_b_owner_full_entry;
+use crate::filtering::phase_a::phase_b_owner_non_scroll;
+use crate::filtering::phase_a::plan_incremental_scan;
+use crate::filtering::phase_a::snapshot_incremental_frame_impl;
+use crate::filtering::phase_a::zero_shadow_row_padding;
+use crate::filtering::prefetch;
+use crate::filtering::scroll::FrameHints;
+use crate::filtering::scroll::LastCopyRects;
+use crate::filtering::select_and_filter_row_with_sad;
+use crate::filtering::tile_cache::ColdSubQuads;
+use crate::filtering::tile_cache::ColdTileOutcome;
+use crate::filtering::tile_cache::LOSSY_MASK_FULL;
+use crate::filtering::tile_cache::LOSSY_MASK_SPLIT;
+use crate::filtering::tile_cache::ServerTileCache;
+use crate::filtering::tile_cache::SlotScans;
+use crate::filtering::tile_cache::SyncColdOutcomes;
+use crate::filtering::tile_cache::TileCacheAction;
+use crate::filtering::tile_cache::TileEncodeMeta;
+use crate::filtering::tile_cache::TileQuality;
+use crate::filtering::tile_cache::extract_region_lossy_mask;
+use crate::filtering::tile_cache::pack_put_result;
+use crate::filtering::tile_cache::payload_lossless_promotion_mask;
+use crate::filtering::tile_cache::payload_lossy_mask;
+use crate::filtering::tile_cache::quadrant_region;
+use crate::filtering::tile_cache::region_promote_bit;
+use crate::filtering::tile_hash;
+use crate::filtering::tile_hash::RectScanMeta;
+use crate::filtering::view::DisjointImageMut;
+use crate::filtering::view::ImagePointer;
+use crate::format::AlphaChannel;
+use crate::format::BufferFormat;
+use crate::format::BufferMetadata;
+use crate::format::CompressedTile;
+use crate::format::CompressedTiles;
+use crate::format::CompressionMode;
+use crate::format::CopyRect;
+use crate::format::EncodedBytes;
+use crate::format::JpegQuality;
+use crate::format::JpegSubsamp;
+use crate::format::LeafPayload;
+use crate::format::RawBufferHeader;
+use crate::format::RowBand;
+use crate::format::SUBTILE_H;
+use crate::format::SUBTILE_W;
+use crate::format::StreamingCompressedTiles;
+use crate::format::SubTile;
+use crate::format::TILE_PIXELS;
+use crate::format::TilePayload;
+use crate::format::TileRect;
+use crate::format::tile_quadrants;
+use crate::format::tile_wire_bytes;
+use crate::prelude::*;
+use crate::sharding_compression::CompressorWorkerState;
+use crate::sharding_compression::MIN_SIZE_TO_COMPRESS;
+use crate::sharding_compression::ShardingCompressor;
+use crate::sharding_compression::WorkerZstdCompressor;
+use crate::sharding_compression::compress_bytes;
+use crate::vec4u8::Vec4u8;
+
+/// Minimum width and height (pixels) for a tile or sub-tile to use TurboJPEG
+/// in [`CompressionMode::Hybrid`]; smaller regions stay lossless where JPEG
+/// headers would bloat the payload.
+pub(crate) const MIN_JPEG_DIM: usize = 16;
+
+#[inline(always)]
+pub(crate) fn fast_log2_f32(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let frac = (bits & 0x007F_FFFF) as f32 * (1.0 / 8_388_608.0);
+    // Quadratic mantissa correction keeps approximation error < 0.008 bits.
+    exp as f32 + frac * (1.333_333_4 - 0.333_333_34 * frac)
+}
+
+#[inline(always)]
+fn fast_match_len_7(buf: &[u8], a: usize, b: usize, limit: usize) -> usize {
+    let mut ml = 7usize;
+    while b + ml + 8 <= limit {
+        let va = u64::from_le_bytes(buf[a + ml..a + ml + 8].try_into().unwrap());
+        let vb = u64::from_le_bytes(buf[b + ml..b + ml + 8].try_into().unwrap());
+        let diff = va ^ vb;
+        if diff != 0 {
+            return ml + (diff.trailing_zeros() / 8) as usize;
+        }
+        ml += 8;
+    }
+    while b + ml < limit && buf[a + ml] == buf[b + ml] {
+        ml += 1;
+    }
+    ml
+}
+
+/// Estimates whether Zstd's LZ77 match finder (`MinMatch(7)`) will produce net
+/// bit savings over literal-only 4-way Huffman on a filtered `AosZstd` tile.
+///
+/// Called out-of-line only after the free row-SAD pre-gate rejects UI/flat-row
+/// tiles, keeping `filter_aos_zstd_leaf_with`'s stack frame and SIMD loop
+/// untouched on non-photo workloads.
+///
+/// Samples up to 4 evenly-spaced 2-row strips (capturing both intra-row and
+/// adjacent-row vertical matches), computes 0th-order symbol entropy `H0`, and
+/// estimates each 7+ byte match's net bit gain `ml * H - seq_bits`. When
+/// signed net gain is `<= 0.5%` and positive-only gain is `<= 4%` of Huffman
+/// bits, LZ77 matches are predominantly false-economy short zero/near-zero runs
+/// that inflate both CPU and wire size relative to literal-only Huffman.
+#[inline(never)]
+pub(crate) fn probe_literal_only_huffman(filt_bgr: &[u8], row_b: usize, th: usize) -> bool {
+    const N_STRIPS: usize = 4;
+    const STRIP_ROWS: usize = 2;
+    const SEQ_FIXED_BITS: f32 = 14.0;
+    const MAX_SIGNED_GAIN_FRAC: f32 = 0.005;
+    const MAX_POS_GAIN_FRAC: f32 = 0.04;
+
+    if th < STRIP_ROWS || row_b < 8 || filt_bgr.len() < row_b * th {
+        return false;
+    }
+    let actual_strips = N_STRIPS.min(th / STRIP_ROWS).max(1);
+
+    // 4-way unrolled byte histogram breaks the store-to-load forwarding chain
+    // on `0x00` (~45% of filtered photo residuals).
+    let mut c0 = [0u32; 256];
+    let mut c1 = [0u32; 256];
+    let mut c2 = [0u32; 256];
+    let mut c3 = [0u32; 256];
+    let mut sampled_bytes = 0usize;
+    for s in 0..actual_strips {
+        let ry0 = ((2 * s + 1) * (th - STRIP_ROWS)) / (2 * actual_strips);
+        let strip = &filt_bgr[ry0 * row_b..(ry0 + STRIP_ROWS) * row_b];
+        let (chunks, rem) = strip.as_chunks::<4>();
+        for &[b0, b1, b2, b3] in chunks {
+            c0[usize::from(b0)] += 1;
+            c1[usize::from(b1)] += 1;
+            c2[usize::from(b2)] += 1;
+            c3[usize::from(b3)] += 1;
+        }
+        for &b in rem {
+            c0[usize::from(b)] += 1;
+        }
+        sampled_bytes += strip.len();
+    }
+
+    let total_f = sampled_bytes as f32;
+    let log2_total = fast_log2_f32(total_f);
+    let mut sum_c_log_c = 0.0f32;
+    for i in 0..256 {
+        let c = c0[i] + c1[i] + c2[i] + c3[i];
+        if c > 0 {
+            let cf = c as f32;
+            sum_c_log_c += cf * fast_log2_f32(cf);
+        }
+    }
+    let h_est = ((log2_total - sum_c_log_c / total_f).max(1.0) + 0.05).min(8.0);
+
+    // Paired-row 7-byte LZ77 match probe into an L1d-resident 4 KiB hash table.
+    let step = if row_b < 384 { 2 } else { 4 };
+    let mut htab = [u32::MAX; 1024];
+    let mut signed_gain_bits = 0.0f32;
+    let mut pos_gain_bits = 0.0f32;
+    let mut last_off = 0usize;
+
+    for s in 0..actual_strips {
+        let ry0 = ((2 * s + 1) * (th - STRIP_ROWS)) / (2 * actual_strips);
+        let strip_start = ry0 * row_b;
+        let strip_end = strip_start + STRIP_ROWS * row_b;
+        let limit = strip_end.saturating_sub(8);
+        let mut p = strip_start;
+        while p < limit {
+            let v = u64::from_le_bytes(filt_bgr[p..p + 8].try_into().unwrap());
+            let k = v & 0x00FF_FFFF_FFFF_FFFF;
+            let h = ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 54) as usize;
+            let prev = htab[h] as usize;
+            htab[h] = p as u32;
+            if prev < p && prev + 8 <= filt_bgr.len() {
+                let pv = u64::from_le_bytes(filt_bgr[prev..prev + 8].try_into().unwrap());
+                if (pv & 0x00FF_FFFF_FFFF_FFFF) == k {
+                    let ml = fast_match_len_7(filt_bgr, prev, p, strip_end);
+                    let off = p - prev;
+                    let off_bits = if off == last_off {
+                        SEQ_FIXED_BITS + 2.0
+                    } else {
+                        SEQ_FIXED_BITS + (31 - ((off + 3) as u32).leading_zeros()) as f32
+                    };
+                    last_off = off;
+                    let gain = (ml as f32) * h_est - off_bits;
+                    signed_gain_bits += gain;
+                    if gain > 0.0 {
+                        pos_gain_bits += gain;
+                    }
+                    p += ml;
+                    continue;
+                }
+            }
+            p += step;
+        }
+    }
+
+    let huf_bits = total_f * h_est;
+    signed_gain_bits <= MAX_SIGNED_GAIN_FRAC * huf_bits
+        && pos_gain_bits <= MAX_POS_GAIN_FRAC * huf_bits
+}
+
+fn encode_palette_from_parts<const HAS_ALPHA: bool>(
+    palette: &[u32],
+    packed: &[u8],
+    all_opaque: bool,
+    compressor: &mut WorkerZstdCompressor,
+    zstd_scratch: &mut Vec<u8>,
+) -> LeafPayload {
+    let n_colors = palette.len();
+    debug_assert!((2..=256).contains(&n_colors));
+    let pal_has_alpha = HAS_ALPHA && !all_opaque && palette.iter().any(|&c| (c >> 24) != 0xFF);
+    let entry_bytes = if pal_has_alpha { 4 } else { 3 };
+    let mut palette_bytes = Vec::with_capacity(n_colors * entry_bytes);
+    for &c in palette {
+        let b = c.to_le_bytes();
+        palette_bytes.extend_from_slice(if pal_has_alpha { &b[..] } else { &b[..3] });
+    }
+    let data = compress_bytes(compressor, zstd_scratch, packed);
+    LeafPayload::Palette {
+        has_alpha: pal_has_alpha,
+        palette: palette_bytes,
+        data,
+    }
+}
+
+pub(crate) fn try_encode_palette_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    all_opaque: bool,
+    state: &mut CompressorWorkerState,
+) -> Option<LeafPayload> {
+    let Ok(n_colors) = state.palette.try_encode_2d::<HAS_ALPHA>(img, rect) else {
+        return None;
+    };
+    if n_colors == 1 {
+        return Some(LeafPayload::Solid(state.palette.palette[0].to_le_bytes()));
+    }
+    let n_px = rect.w as usize * rect.h as usize;
+    state.palette.pack_indices_range(tier, 0, n_px, n_colors);
+    let packed = state.palette.packed_indices(0, n_px, n_colors);
+    Some(encode_palette_from_parts::<HAS_ALPHA>(
+        &state.palette.palette[..n_colors],
+        packed,
+        all_opaque,
+        &mut state.compressor,
+        &mut state.zstd_scratch,
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn init_filt_alpha_prefix(filt_alpha: &mut Vec<u8>, first_a: u8, ry: usize, tw: usize) {
+    ensure_len(filt_alpha, TILE_PIXELS);
+    if ry > 0 {
+        // Rows `0..ry` all equal `first_a`: row 0 `Sub1` encodes to
+        // `[first_a, 0, ..., 0]` and rows `1..ry` `Up` encode to all zeros.
+        filt_alpha[0] = first_a;
+        filt_alpha[1..ry * tw].fill(0);
+    }
+}
+
+/// Streams raw alpha rows (`ry = 0..th`) through two L1d-resident row buffers,
+/// fusing constant-plane detection with `Sub1` (row 0) and `Up` (rows `1..th`)
+/// filtering into `filt_alpha`.
+///
+/// While every seen row equals `a`, `self.0` holds `Some(a)` and `filt_alpha`
+/// is neither allocated nor written. On the first non-constant row `ry`, rows
+/// `0..ry` backfill once via [`init_filt_alpha_prefix`] and subsequent rows
+/// run `row_up_forward` directly.
+struct AlphaRowEncoder(Option<u8>);
+
+impl AlphaRowEncoder {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline(always)]
+    const fn const_alpha(self) -> Option<u8> {
+        self.0
+    }
+
+    #[inline(always)]
+    fn push_row<K: AosKernel>(
+        &mut self,
+        kernel: K,
+        ry: usize,
+        cur_alpha: &[u8],
+        prev_alpha: &[u8],
+        filt_alpha: &mut Vec<u8>,
+    ) {
+        let tw = cur_alpha.len();
+        if ry == 0 {
+            if let Some(a) = kernel.is_constant_plane(cur_alpha) {
+                self.0 = Some(a);
+            } else {
+                init_filt_alpha_prefix(filt_alpha, 0, 0, tw);
+                kernel.row_sub1_forward(cur_alpha, &mut filt_alpha[..tw]);
+            }
+            return;
+        }
+        if let Some(first_a) = self.0 {
+            if cur_alpha[0] == first_a && kernel.is_constant_plane(cur_alpha).is_some() {
+                return;
+            }
+            self.0 = None;
+            init_filt_alpha_prefix(filt_alpha, first_a, ry, tw);
+        }
+        kernel.row_up_forward(
+            cur_alpha,
+            prev_alpha,
+            &mut filt_alpha[ry * tw..(ry + 1) * tw],
+        );
+    }
+}
+
+#[inline(always)]
+fn finish_alpha_channel(
+    const_alpha: Option<u8>,
+    n_px: usize,
+    state: &mut CompressorWorkerState,
+) -> AlphaChannel {
+    match const_alpha {
+        Some(0xFF) => AlphaChannel::Omitted,
+        Some(a) => AlphaChannel::Constant(a),
+        None => match compress_bytes(
+            &mut state.compressor,
+            &mut state.zstd_scratch,
+            &state.filt_alpha[..n_px],
+        ) {
+            EncodedBytes::Uncompressed(v) => AlphaChannel::Uncompressed(v),
+            EncodedBytes::Zstd(v) => AlphaChannel::Zstd(v),
+        },
+    }
+}
+
+/// Extracts and filters the alpha plane from a `tw x th` BGRA tile starting at
+/// `src` (row stride `stride_px` pixels), returning `Some(a)` when all alpha
+/// bytes equal `a` (without touching `filt_alpha`) or `None` once
+/// `filt_alpha[..tw * th]` holds the `Sub1` (row 0) + `Up` (rows `1..th`)
+/// filtered alpha bytes.
+///
+/// # Safety
+/// The caller must ensure that:
+/// - `tw >= 1`, `th >= 1`, `tw * th <= TILE_PIXELS`, and `stride_px >= tw`.
+/// - `src` is non-null, aligned for `Vec4u8`, and for every `ry in 0..th`,
+///   `src.add(ry * stride_px)` stays within one live allocation (with total
+///   span `((th - 1) * stride_px + tw) * size_of::<Vec4u8>() <= isize::MAX`)
+///   and points to `tw` consecutive initialized `Vec4u8` values.
+/// - For the duration of this call, no thread mutates any pixel in
+///   `src[ry * stride_px .. ry * stride_px + tw]` for `ry in 0..th`.
+#[cfg(feature = "jpeg")]
+#[inline(always)]
+pub(crate) unsafe fn filter_alpha_from_bgra_with<K: AosKernel>(
+    kernel: K,
+    src: *const Vec4u8,
+    stride_px: usize,
+    tw: usize,
+    th: usize,
+    alpha_rows: &mut Vec<u8>,
+    filt_alpha: &mut Vec<u8>,
+) -> Option<u8> {
+    assert!(tw > 0 && th > 0 && tw * th <= TILE_PIXELS && stride_px >= tw);
+    let alpha_rows_len = if th > 1 { tw * 2 } else { tw };
+    ensure_len(alpha_rows, alpha_rows_len);
+    let (alpha_row_a, alpha_row_b) = alpha_rows[..alpha_rows_len].split_at_mut(tw);
+    let mut alpha_enc = AlphaRowEncoder::new();
+    let mut use_a = true;
+    for ry in 0..th {
+        let (cur_alpha, prev_alpha): (&mut [u8], &[u8]) = if use_a {
+            (alpha_row_a, alpha_row_b)
+        } else {
+            (alpha_row_b, alpha_row_a)
+        };
+        // SAFETY:
+        // - `src.add(ry * stride_px)` and `slice::from_raw_parts(..., tw)`:
+        //   By this function's `# Safety` contract, `src` is non-null, aligned
+        //   for `Vec4u8`, and for every `ry in 0..th` the range
+        //   `[ry * stride_px .. ry * stride_px + tw)` lies within one live
+        //   allocation (`<= isize::MAX` bytes), contains `tw` initialized
+        //   `Vec4u8` values, and is not concurrently mutated during this call.
+        //   `src_row` does not outlive this loop iteration.
+        let src_row = unsafe { slice::from_raw_parts(src.add(ry * stride_px), tw) };
+        for (dst_a, px) in cur_alpha.iter_mut().zip(src_row.iter()) {
+            *dst_a = px.3;
+        }
+        alpha_enc.push_row(kernel, ry, cur_alpha, prev_alpha, filt_alpha);
+        use_a = !use_a;
+    }
+    alpha_enc.const_alpha()
+}
+
+#[cfg(feature = "jpeg")]
+struct FilterAlphaFromBgra<'a> {
+    src: *const Vec4u8,
+    stride_px: usize,
+    tw: usize,
+    th: usize,
+    alpha_rows: &'a mut Vec<u8>,
+    filt_alpha: &'a mut Vec<u8>,
+}
+
+#[cfg(feature = "jpeg")]
+impl UnsafeWithRowKernel for FilterAlphaFromBgra<'_> {
+    type Output = Option<u8>;
+
+    #[inline(always)]
+    unsafe fn call<K: RowKernel>(self, kernel: K) -> Option<u8> {
+        // SAFETY: Caller of `filter_alpha_from_bgra` upholds
+        // `filter_alpha_from_bgra_with` invariants.
+        unsafe {
+            filter_alpha_from_bgra_with(
+                kernel,
+                self.src,
+                self.stride_px,
+                self.tw,
+                self.th,
+                self.alpha_rows,
+                self.filt_alpha,
+            )
+        }
+    }
+}
+
+/// Dispatches [`filter_alpha_from_bgra_with`] on `tier`.
+///
+/// # Safety
+/// Caller must uphold [`filter_alpha_from_bgra_with`] invariants.
+#[cfg(feature = "jpeg")]
+#[inline(always)]
+pub(crate) unsafe fn filter_alpha_from_bgra(
+    tier: arch::Tier,
+    src: *const Vec4u8,
+    stride_px: usize,
+    tw: usize,
+    th: usize,
+    alpha_rows: &mut Vec<u8>,
+    filt_alpha: &mut Vec<u8>,
+) -> Option<u8> {
+    // SAFETY: Caller upholds `filter_alpha_from_bgra_with` invariants.
+    unsafe {
+        tier.dispatch_unsafe(FilterAlphaFromBgra {
+            src,
+            stride_px,
+            tw,
+            th,
+            alpha_rows,
+            filt_alpha,
+        })
+    }
+}
+
+#[inline(always)]
+fn filter_aos_zstd_leaf_with<K: AosKernel, const HAS_ALPHA: bool>(
+    kernel: K,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    state: &mut CompressorWorkerState,
+) -> LeafPayload {
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    assert!(tw * th > 0 && tw * th <= TILE_PIXELS);
+
+    // Direct 3-byte `SubGreen(BGR)` AoS + per-row adaptive `{None, Sub, Up, SubUp}`
+    // streamed through two L1d-resident row buffers (`raw_row_a`, `raw_row_b`),
+    // with translucent alpha fused row-by-row through `alpha_rows` (`<= 512 B`
+    // for 2D tiles) instead of materializing a full 64 KiB raw alpha plane.
+    let row_b = tw * 3;
+    let total_b = row_b * th;
+    ensure_len(&mut state.raw_row_a, row_b);
+    if th > 1 {
+        ensure_len(&mut state.raw_row_b, row_b);
+    }
+    let alpha_rows_len = if HAS_ALPHA {
+        if th > 1 { tw * 2 } else { tw }
+    } else {
+        0
+    };
+    if HAS_ALPHA {
+        ensure_len(&mut state.alpha_rows, alpha_rows_len);
+    }
+
+    let raw_row_a = &mut state.raw_row_a[..row_b];
+    let raw_row_b = &mut state.raw_row_b[..if th > 1 { row_b } else { 0 }];
+    let filt_bgr = &mut state.filt_bgr[..total_b];
+    let alpha_rows = if HAS_ALPHA {
+        &mut state.alpha_rows[..alpha_rows_len]
+    } else {
+        &mut []
+    };
+    let filt_alpha = &mut state.filt_alpha;
+    let mut alpha_enc = AlphaRowEncoder::new();
+
+    let mut predictors = vec![0u8; th.div_ceil(4)];
+    let mut use_a = true;
+    let mut low_sad_rows = 0usize;
+    let mut has_near_zero_row = false;
+    let low_sad_thresh = (row_b as u64).div_ceil(4);
+    let near_zero_sad_thresh = (row_b as u64).div_ceil(20);
+    let stride_px = img.stride();
+    let pf_rows = stride_px > tw
+        && stride_px * 4 >= prefetch::MIN_PAGE_STRIDE_BYTES
+        && th > prefetch::PHASE_B_ROW_LOOKAHEAD;
+    if pf_rows {
+        assert!(x0 + tw <= img.width() && y0 + th <= img.height());
+    }
+    for (ry, filt_row) in filt_bgr.chunks_exact_mut(row_b).enumerate() {
+        let row_ptr = img.sub_row(y0 + ry, x0, tw);
+        if pf_rows && ry + prefetch::PHASE_B_ROW_LOOKAHEAD < th {
+            // SAFETY: Asserted `x0 + tw <= img.width() && y0 + th <= img.height()` above
+            // and `ry + PHASE_B_ROW_LOOKAHEAD < th`.
+            unsafe {
+                prefetch::row_t0(
+                    row_ptr
+                        .ptr()
+                        .add(prefetch::PHASE_B_ROW_LOOKAHEAD * stride_px)
+                        .cast::<u8>(),
+                    tw * 4,
+                );
+            }
+        }
+
+        let (cur_raw, prev_raw): (&mut [u8], &[u8]) = if use_a {
+            (raw_row_a, raw_row_b)
+        } else {
+            (raw_row_b, raw_row_a)
+        };
+
+        if HAS_ALPHA {
+            let (a0, a1) = alpha_rows.split_at_mut(tw);
+            let cur_alpha = if use_a { a0 } else { a1 };
+            kernel.bgra_to_subgreen_bgr3::<true>(row_ptr, cur_raw, cur_alpha);
+        } else {
+            kernel.bgra_to_subgreen_bgr3::<false>(row_ptr, cur_raw, &mut []);
+        }
+
+        let (best_p, row_sad) =
+            select_and_filter_row_with_sad(kernel, ry, cur_raw, prev_raw, filt_row);
+        predictors[ry >> 2] |= best_p << ((ry & 3) * 2);
+        low_sad_rows += usize::from(row_sad < low_sad_thresh);
+        has_near_zero_row |= row_sad < near_zero_sad_thresh;
+        // Run alpha filtering after BGR filtering so `bgra_to_subgreen_bgr3`'s
+        // 8/16-byte alpha stores drain from the store buffer into L1d before
+        // wider SIMD loads in `is_constant_plane` / `row_up_forward`.
+        if HAS_ALPHA {
+            let (a0, a1) = alpha_rows.split_at(tw);
+            let (cur_alpha, prev_alpha) = if use_a { (a0, a1) } else { (a1, a0) };
+            alpha_enc.push_row(kernel, ry, cur_alpha, prev_alpha, filt_alpha);
+        }
+        use_a = !use_a;
+    }
+
+    let use_literal_only = state.literal_only_enabled()
+        && total_b > MIN_SIZE_TO_COMPRESS
+        && th >= 2
+        && row_b >= 16
+        && !has_near_zero_row
+        && low_sad_rows * 5 <= th
+        && probe_literal_only_huffman(&state.filt_bgr[..total_b], row_b, th);
+    let color = state.compress_aos_bgr(total_b, use_literal_only);
+    let alpha = if HAS_ALPHA {
+        finish_alpha_channel(alpha_enc.const_alpha(), tw * th, state)
+    } else {
+        AlphaChannel::Omitted
+    };
+
+    LeafPayload::AosZstd {
+        predictors,
+        color,
+        alpha,
+    }
+}
+
+struct FilterAosZstdLeaf<'a, 'b, const HAS_ALPHA: bool> {
+    img: ImagePointer<'b, Vec4u8>,
+    rect: TileRect,
+    state: &'a mut CompressorWorkerState,
+}
+
+impl<const HAS_ALPHA: bool> WithRowKernel for FilterAosZstdLeaf<'_, '_, HAS_ALPHA> {
+    type Output = LeafPayload;
+
+    #[inline(always)]
+    fn call<K: RowKernel>(self, kernel: K) -> LeafPayload {
+        filter_aos_zstd_leaf_with::<K, HAS_ALPHA>(kernel, self.img, self.rect, self.state)
+    }
+}
+
+pub(crate) fn filter_aos_zstd_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    state: &mut CompressorWorkerState,
+) -> LeafPayload {
+    tier.dispatch_out_of_line(FilterAosZstdLeaf::<HAS_ALPHA> { img, rect, state })
+}
+
+pub(crate) fn filter_lossless_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    rect: TileRect,
+    meta: RectScanMeta,
+    state: &mut CompressorWorkerState,
+) -> LeafPayload {
+    if let Some(px) = meta.solid_px {
+        return LeafPayload::Solid(px);
+    }
+    if let Some(leaf) =
+        try_encode_palette_leaf::<HAS_ALPHA>(tier, img, rect, meta.all_opaque, state)
+    {
+        return leaf;
+    }
+    if HAS_ALPHA && !meta.all_opaque {
+        filter_aos_zstd_leaf::<true>(tier, img, rect, state)
+    } else {
+        filter_aos_zstd_leaf::<false>(tier, img, rect, state)
+    }
+}
+
+#[cfg(feature = "jpeg")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    img_is_owned_shadow: bool,
+    rect: TileRect,
+    quality: JpegQuality,
+    subsamp: JpegSubsamp,
+    optimize_coding: bool,
+    state: &mut CompressorWorkerState,
+) -> LeafPayload {
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+    let n_px = tw * th;
+    assert!(n_px > 0 && n_px <= TILE_PIXELS);
+
+    let (data, const_alpha) = if img_is_owned_shadow {
+        let stride_px = img.stride();
+        assert!(x0 + tw <= img.width() && y0 + th <= img.height());
+        // SAFETY: `img` points to owned `shadow` memory with `rect` initialized
+        // and exclusively owned by this worker (or globally immutable post-Phase-A),
+        // `x0 + tw <= img.width() <= stride_px` and `y0 + th <= img.height()`, and
+        // `compress_jpeg_strided_raw` passes `*const u8` directly to libjpeg/TurboJPEG
+        // (no spanning `&[u8]`), which strictly reads `[0..tw * 4]` per row.
+        let data = unsafe {
+            let src = img.row_ptr(y0).add(x0).cast::<u8>();
+            state
+                .compress_jpeg_strided_raw(
+                    src,
+                    tw,
+                    stride_px * 4,
+                    th,
+                    quality,
+                    subsamp,
+                    optimize_coding,
+                )
+                .expect("turbojpeg compression failed for valid tile")
+        };
+        let const_alpha = if HAS_ALPHA {
+            assert!(tw > 0 && th > 0 && n_px <= TILE_PIXELS && stride_px >= tw);
+            // SAFETY:
+            // - `img.row_ptr(y0).add(x0)` and `filter_alpha_from_bgra`:
+            //   `tw > 0`, `th > 0`, `tw * th <= TILE_PIXELS`, `stride_px >= tw`,
+            //   `x0 + tw <= img.width()`, and `y0 + th <= img.height()` were
+            //   asserted above. `img` points to owned `shadow` memory (single
+            //   live allocation, non-null, aligned for `Vec4u8`, `<= isize::MAX`
+            //   bytes), so each row `ry in 0..th` covers `tw` initialized
+            //   `Vec4u8` elements that are not concurrently mutated during this
+            //   call.
+            unsafe {
+                filter_alpha_from_bgra(
+                    tier,
+                    img.row_ptr(y0).add(x0),
+                    stride_px,
+                    tw,
+                    th,
+                    &mut state.alpha_rows,
+                    &mut state.filt_alpha,
+                )
+            }
+        } else {
+            Some(0xFF)
+        };
+        (data, const_alpha)
+    } else {
+        // Stateless / raw `wl_shm` caller: bounce out of shared memory via
+        // `ImagePointer` into lazily allocated owned worker scratch before
+        // calling TurboJPEG (preserves SIGBUS / TOCTOU safety).
+        ensure_len(&mut state.jpeg_pixels, n_px * 4);
+        for ry in 0..th {
+            let row_ptr = img.sub_row(y0 + ry, x0, tw);
+            let dst_row: &mut [Vec4u8] =
+                bytemuck::cast_slice_mut(&mut state.jpeg_pixels[ry * tw * 4..(ry + 1) * tw * 4]);
+            row_ptr.copy_to_nonoverlapping(dst_row);
+        }
+        let data = state
+            .compress_jpeg_from_scratch(tw, th, quality, subsamp, optimize_coding)
+            .expect("turbojpeg compression failed for valid tile");
+        let const_alpha = if HAS_ALPHA {
+            assert!(tw > 0 && th > 0 && n_px <= TILE_PIXELS);
+            let jpeg_px: &[Vec4u8] = bytemuck::cast_slice(&state.jpeg_pixels[..n_px * 4]);
+            // SAFETY:
+            // - `filter_alpha_from_bgra`: `tw > 0`, `th > 0`, and
+            //   `tw * th <= TILE_PIXELS` were asserted above, and `stride_px == tw`.
+            //   `jpeg_px` is a live Rust slice of `tw * th` initialized `Vec4u8`
+            //   elements in `state.jpeg_pixels` (disjoint from `state.alpha_rows`
+            //   and `state.filt_alpha`), so it is non-null, aligned, within one
+            //   allocation (`<= isize::MAX` bytes), and immutable for this call.
+            unsafe {
+                filter_alpha_from_bgra(
+                    tier,
+                    jpeg_px.as_ptr(),
+                    tw,
+                    tw,
+                    th,
+                    &mut state.alpha_rows,
+                    &mut state.filt_alpha,
+                )
+            }
+        } else {
+            Some(0xFF)
+        };
+        (data, const_alpha)
+    };
+
+    let alpha = if HAS_ALPHA {
+        finish_alpha_channel(const_alpha, n_px, state)
+    } else {
+        AlphaChannel::Omitted
+    };
+    LeafPayload::Jpeg {
+        quality,
+        data,
+        alpha,
+    }
+}
+
+#[cfg(not(feature = "jpeg"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_jpeg_leaf<const HAS_ALPHA: bool>(
+    _tier: arch::Tier,
+    _img: ImagePointer<'_, Vec4u8>,
+    _img_is_owned_shadow: bool,
+    _rect: TileRect,
+    _quality: JpegQuality,
+    _subsamp: JpegSubsamp,
+    _optimize_coding: bool,
+    _state: &mut CompressorWorkerState,
+) -> LeafPayload {
+    panic!("CompressionMode::Hybrid JPEG encoding requires the `jpeg` feature")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn filter_hybrid_tile<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    img_is_owned_shadow: bool,
+    rect: TileRect,
+    quality: JpegQuality,
+    subsamp: JpegSubsamp,
+    optimize_coding: bool,
+    meta: &TileEncodeMeta,
+    state: &mut CompressorWorkerState,
+) -> TilePayload {
+    if let Some(px) = meta.tile.solid_px {
+        return TilePayload::Leaf(LeafPayload::Solid(px));
+    }
+
+    let tw = rect.w as usize;
+    let th = rect.h as usize;
+
+    // Small/thin tiles (`< 16` px in either dimension, including `< 8`-row 1D
+    // strips) always stay lossless where JPEG headers would bloat the payload.
+    if tw < MIN_JPEG_DIM || th < MIN_JPEG_DIM {
+        return TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
+            tier, img, rect, meta.tile, state,
+        ));
+    }
+
+    // Non-splittable (`<= 128x128`): single-pass fused palette + text-safe
+    // classification — never scans pixels twice on overflow. Bimodal gradient
+    // text detection runs out-of-line only on `Photo` rects about to hit JPEG.
+    if tw <= SUBTILE_W && th <= SUBTILE_H {
+        let mut scan = if HAS_ALPHA && !meta.tile.all_opaque {
+            state.palette.scan_hybrid_leaf::<true>(img, rect)
+        } else {
+            state.palette.scan_hybrid_leaf::<false>(img, rect)
+        };
+        if scan == HybridScan::Photo && palette::is_bimodal_text_safe(tier, img, rect) {
+            scan = HybridScan::TextSafeNoPalette;
+        }
+        return TilePayload::Leaf(match scan {
+            HybridScan::Solid(px) => LeafPayload::Solid(px),
+            HybridScan::Palette { n_colors } => {
+                let n_px = tw * th;
+                state.palette.pack_indices_range(tier, 0, n_px, n_colors);
+                let packed = state.palette.packed_indices(0, n_px, n_colors);
+                encode_palette_from_parts::<HAS_ALPHA>(
+                    &state.palette.palette[..n_colors],
+                    packed,
+                    meta.tile.all_opaque,
+                    &mut state.compressor,
+                    &mut state.zstd_scratch,
+                )
+            },
+            HybridScan::TextSafeNoPalette => {
+                if HAS_ALPHA && !meta.tile.all_opaque {
+                    filter_aos_zstd_leaf::<true>(tier, img, rect, state)
+                } else {
+                    filter_aos_zstd_leaf::<false>(tier, img, rect, state)
+                }
+            },
+            HybridScan::Photo => {
+                if HAS_ALPHA && !meta.tile.all_opaque {
+                    encode_jpeg_leaf::<true>(
+                        tier,
+                        img,
+                        img_is_owned_shadow,
+                        rect,
+                        quality,
+                        subsamp,
+                        optimize_coding,
+                        state,
+                    )
+                } else {
+                    encode_jpeg_leaf::<false>(
+                        tier,
+                        img,
+                        img_is_owned_shadow,
+                        rect,
+                        quality,
+                        subsamp,
+                        optimize_coding,
+                        state,
+                    )
+                }
+            },
+        });
+    }
+
+    // Splittable (`> 128` wide or tall): fast path if the whole tile fits in
+    // `<= 256` unique colors — every quadrant is guaranteed `TextSafe`, so emit
+    // the encoded `Solid`/`Palette` leaf directly without re-scanning.
+    let ovf_ry = match state.palette.try_encode_2d::<HAS_ALPHA>(img, rect) {
+        Ok(n_colors) => {
+            if n_colors == 1 {
+                return TilePayload::Leaf(LeafPayload::Solid(
+                    state.palette.palette[0].to_le_bytes(),
+                ));
+            }
+            let n_px = tw * th;
+            state.palette.pack_indices_range(tier, 0, n_px, n_colors);
+            let packed = state.palette.packed_indices(0, n_px, n_colors);
+            return TilePayload::Leaf(encode_palette_from_parts::<HAS_ALPHA>(
+                &state.palette.palette[..n_colors],
+                packed,
+                meta.tile.all_opaque,
+                &mut state.compressor,
+                &mut state.zstd_scratch,
+            ));
+        },
+        Err(ry) => ry,
+    };
+
+    // Classify each `128x128` quadrant in a single pass while retaining built
+    // per-quadrant palettes/indices in worker scratch so mixed `Split` tiles
+    // never re-scan palette quadrants.
+    //
+    // If the whole-tile scan already cleared all `SUBTILE_H` top rows before
+    // hitting color #257 (`ovf_ry >= SUBTILE_H`), every top-row quadrant is
+    // guaranteed `<= 256` unique colors (`TextSafe`); skip classifying them so
+    // all-`TextSafe` tiles emit `AosZstd` directly without re-scanning the top
+    // half, and build their quadrant palettes only if a split occurs.
+    let (quads, n_quads) = tile_quadrants(rect);
+    let top_row_known_palette = ovf_ry >= SUBTILE_H;
+    let mut scans = [HybridScan::Photo; 4];
+    let mut top_deferred = [false; 4];
+    let mut text_safe_count = 0usize;
+    for q in 0..n_quads {
+        let qmeta = meta.quads[q];
+        if let Some(px) = qmeta.solid_px {
+            scans[q] = HybridScan::Solid(px);
+            text_safe_count += 1;
+            continue;
+        }
+        if top_row_known_palette && quads[q].y == rect.y {
+            top_deferred[q] = true;
+            text_safe_count += 1;
+            continue;
+        }
+        let mut scan = if HAS_ALPHA && !qmeta.all_opaque {
+            state.palette.scan_hybrid_quadrant::<true>(q, img, quads[q])
+        } else {
+            state
+                .palette
+                .scan_hybrid_quadrant::<false>(q, img, quads[q])
+        };
+        if scan == HybridScan::Photo && palette::is_bimodal_text_safe(tier, img, quads[q]) {
+            scan = HybridScan::TextSafeNoPalette;
+        }
+        scans[q] = scan;
+        text_safe_count += usize::from(scan.is_text_safe());
+    }
+
+    if text_safe_count == n_quads {
+        TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
+            filter_aos_zstd_leaf::<true>(tier, img, rect, state)
+        } else {
+            filter_aos_zstd_leaf::<false>(tier, img, rect, state)
+        })
+    } else if text_safe_count == 0 {
+        TilePayload::Leaf(if HAS_ALPHA && !meta.tile.all_opaque {
+            encode_jpeg_leaf::<true>(
+                tier,
+                img,
+                img_is_owned_shadow,
+                rect,
+                quality,
+                subsamp,
+                optimize_coding,
+                state,
+            )
+        } else {
+            encode_jpeg_leaf::<false>(
+                tier,
+                img,
+                img_is_owned_shadow,
+                rect,
+                quality,
+                subsamp,
+                optimize_coding,
+                state,
+            )
+        })
+    } else {
+        let mut sub_tiles = Vec::with_capacity(n_quads);
+        for q in 0..n_quads {
+            let qrect = quads[q];
+            let qmeta = meta.quads[q];
+            let payload = if top_deferred[q] {
+                // Top-row quadrants (`q < 2`, `q_px <= SUBTILE_PIXELS`) were
+                // deferred; `try_encode_2d` writes only `indices[..q_px]` and
+                // `self.palette`, leaving bottom-row quadrant indices
+                // (`>= SUBTILE_PIXELS`) and `quad_palettes` untouched.
+                assert!((qrect.w as usize) * (qrect.h as usize) <= SUBTILE_PIXELS);
+                filter_lossless_leaf::<HAS_ALPHA>(tier, img, qrect, qmeta, state)
+            } else {
+                match scans[q] {
+                    HybridScan::Solid(px) => LeafPayload::Solid(px),
+                    HybridScan::Palette { n_colors } => {
+                        let q_px = qrect.w as usize * qrect.h as usize;
+                        let start = q * SUBTILE_PIXELS;
+                        state
+                            .palette
+                            .pack_indices_range(tier, start, q_px, n_colors);
+                        let packed = state.palette.packed_indices(start, q_px, n_colors);
+                        encode_palette_from_parts::<HAS_ALPHA>(
+                            &state.palette.quad_palette(q)[..n_colors],
+                            packed,
+                            qmeta.all_opaque,
+                            &mut state.compressor,
+                            &mut state.zstd_scratch,
+                        )
+                    },
+                    HybridScan::TextSafeNoPalette => {
+                        if HAS_ALPHA && !qmeta.all_opaque {
+                            filter_aos_zstd_leaf::<true>(tier, img, qrect, state)
+                        } else {
+                            filter_aos_zstd_leaf::<false>(tier, img, qrect, state)
+                        }
+                    },
+                    HybridScan::Photo => {
+                        if (qrect.w as usize) < MIN_JPEG_DIM || (qrect.h as usize) < MIN_JPEG_DIM {
+                            if HAS_ALPHA && !qmeta.all_opaque {
+                                filter_aos_zstd_leaf::<true>(tier, img, qrect, state)
+                            } else {
+                                filter_aos_zstd_leaf::<false>(tier, img, qrect, state)
+                            }
+                        } else if HAS_ALPHA && !qmeta.all_opaque {
+                            encode_jpeg_leaf::<true>(
+                                tier,
+                                img,
+                                img_is_owned_shadow,
+                                qrect,
+                                quality,
+                                subsamp,
+                                optimize_coding,
+                                state,
+                            )
+                        } else {
+                            encode_jpeg_leaf::<false>(
+                                tier,
+                                img,
+                                img_is_owned_shadow,
+                                qrect,
+                                quality,
+                                subsamp,
+                                optimize_coding,
+                                state,
+                            )
+                        }
+                    },
+                }
+            };
+            sub_tiles.push(SubTile {
+                rect: qrect,
+                payload,
+            });
+        }
+        TilePayload::Split(sub_tiles)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_tile<const HAS_ALPHA: bool>(
+    tier: arch::Tier,
+    img: ImagePointer<'_, Vec4u8>,
+    img_is_owned_shadow: bool,
+    rect: TileRect,
+    mode: CompressionMode,
+    optimize_coding: bool,
+    meta: &TileEncodeMeta,
+    state: &mut CompressorWorkerState,
+) -> TilePayload {
+    match mode {
+        CompressionMode::Lossless => TilePayload::Leaf(filter_lossless_leaf::<HAS_ALPHA>(
+            tier, img, rect, meta.tile, state,
+        )),
+        CompressionMode::Hybrid { quality, subsamp } => filter_hybrid_tile::<HAS_ALPHA>(
+            tier,
+            img,
+            img_is_owned_shadow,
+            rect,
+            quality,
+            subsamp,
+            optimize_coding,
+            meta,
+            state,
+        ),
+    }
+}
+
+/// Encodes one Phase-B tile according to its [`TileCacheAction`], recording
+/// `(l2_bytes, promo_mask)` into `put_results[tile_idx]` for `Put` tiles and
+/// optional degraded-JPEG quadrant masks into `lossy_masks[tile_idx]`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn encode_cached_tile(
+    tier: arch::Tier,
+    encode_img: ImagePointer<'_, Vec4u8>,
+    encode_img_is_shadow: bool,
+    has_alpha: bool,
+    mode: CompressionMode,
+    optimize_coding: bool,
+    is_hybrid: bool,
+    tile_idx: usize,
+    rect: TileRect,
+    action: TileCacheAction,
+    meta: &TileEncodeMeta,
+    put_results: &[AtomicU64],
+    lossy_masks: &[AtomicU8],
+    state: &mut CompressorWorkerState,
+) -> CompressedTile {
+    match action {
+        TileCacheAction::Hit(hit_ref) => CompressedTile {
+            tile_idx: tile_idx as u32,
+            cache_put: None,
+            payload: TilePayload::CacheHit(hit_ref),
+        },
+        TileCacheAction::Solid(px) => CompressedTile {
+            tile_idx: tile_idx as u32,
+            cache_put: None,
+            payload: TilePayload::Leaf(LeafPayload::Solid(px)),
+        },
+        TileCacheAction::Put(put) => {
+            let payload = if has_alpha {
+                filter_tile::<true>(
+                    tier,
+                    encode_img,
+                    encode_img_is_shadow,
+                    rect,
+                    mode,
+                    optimize_coding,
+                    meta,
+                    state,
+                )
+            } else {
+                filter_tile::<false>(
+                    tier,
+                    encode_img,
+                    encode_img_is_shadow,
+                    rect,
+                    mode,
+                    optimize_coding,
+                    meta,
+                    state,
+                )
+            };
+            let promo_mask = if is_hybrid {
+                payload_lossless_promotion_mask(rect, &payload)
+            } else {
+                0
+            };
+            put_results[tile_idx].store(
+                pack_put_result(payload.l2_cached_bytes(), promo_mask),
+                Ordering::Relaxed,
+            );
+            if !lossy_masks.is_empty() {
+                lossy_masks[tile_idx].store(payload_lossy_mask(rect, &payload), Ordering::Relaxed);
+            }
+            CompressedTile {
+                tile_idx: tile_idx as u32,
+                cache_put: Some(put),
+                payload,
+            }
+        },
+        TileCacheAction::Uncached => {
+            let payload = if has_alpha {
+                filter_tile::<true>(
+                    tier,
+                    encode_img,
+                    encode_img_is_shadow,
+                    rect,
+                    mode,
+                    optimize_coding,
+                    meta,
+                    state,
+                )
+            } else {
+                filter_tile::<false>(
+                    tier,
+                    encode_img,
+                    encode_img_is_shadow,
+                    rect,
+                    mode,
+                    optimize_coding,
+                    meta,
+                    state,
+                )
+            };
+            if !lossy_masks.is_empty() {
+                lossy_masks[tile_idx].store(payload_lossy_mask(rect, &payload), Ordering::Relaxed);
+            }
+            CompressedTile {
+                tile_idx: tile_idx as u32,
+                cache_put: None,
+                payload,
+            }
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn filter_and_compress_full_streaming_with_tier(
+    tier: arch::Tier,
+    data: BufferPointer<u8>,
+    client: u64,
+    surface: u64,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    mut shadow_out: Option<&mut ShadowBuffer>,
+    tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    on_stream_ready: impl FnOnce(StreamingCompressedTiles),
+) {
+    assert!(data.len().is_multiple_of(4));
+    let total_pixels = metadata
+        .validate()
+        .expect("server passed invalid BufferMetadata");
+    let byte_len = total_pixels * 4;
+    assert!(data.len() >= byte_len);
+
+    let width = metadata.width as usize;
+    let width_bytes = width * 4;
+    let height = metadata.height as usize;
+    let stride = metadata.stride as usize;
+    let stride_px = stride / 4;
+    let has_alpha = metadata.format == BufferFormat::Argb8888;
+    let seed_quad_hashes = height >= MIN_2D_BAND_HEIGHT as usize;
+    let (_, base_entries, total_slots) =
+        plan_incremental_scan(&metadata, None).expect("full-frame tile plan cannot fail");
+
+    if let Some(shadow) = shadow_out.as_deref_mut() {
+        shadow.prepare_raw_for_full(byte_len);
+    }
+
+    // SAFETY: Vec4u8 is a repr(C, packed) wrapper around [u8; 4].
+    let aos = unsafe { data.cast::<Vec4u8>() };
+    let src_img = ImagePointer::new(aos, width, height, stride_px);
+
+    let mut disabled_reset = None;
+    let active_tile_cache = match tile_cache {
+        Some(cache) if cache.is_enabled() => Some(cache),
+        Some(cache) => {
+            disabled_reset = cache.take_reset_pending();
+            None
+        },
+        None => None,
+    };
+
+    if let Some(cache) = active_tile_cache {
+        if cache.is_cold() {
+            // Fast single-pass direct cold-fill: when the cache starts empty,
+            // no inter-frame hits, ghost hits, or partial quadrant
+            // un-coalescing can occur, so each worker fuses copy-to-shadow +
+            // keyed 128-bit hashing + intra-frame dedup + encoding while the
+            // tile stays hot in private L2 cache.
+            let hash_key = *cache.hash_key();
+            let tile_rects: Vec<TileRect> = base_entries
+                .iter()
+                .copied()
+                .map(BaseScanEntry::rect)
+                .collect();
+            let n_tiles = tile_rects.len();
+            let reset_tile_cache = cache.take_reset_pending();
+            let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+            let header = RawBufferHeader {
+                frame_seq: 0,
+                client,
+                surface,
+                metadata,
+                incremental: false,
+                copy_rects: Vec::new(),
+                reset_tile_cache,
+                cache_seq: 0,
+                tile_rects: tile_rects.clone(),
+            };
+            on_stream_ready(StreamingCompressedTiles {
+                header,
+                tiles: tiles_rx,
+            });
+
+            let (shadow_rows, sync_qh) = if let Some(shadow) = shadow_out.as_deref_mut() {
+                let (raw_pixels, quad_hashes) = shadow.raw_pixels_and_quad_hashes_mut();
+                let rows = DisjointImageMut::from_uninit_slice(
+                    &mut raw_pixels.spare_capacity_mut()[..byte_len],
+                    stride,
+                );
+                let qh = if seed_quad_hashes {
+                    quad_hashes.prepare_for(width, height, stride, has_alpha, &hash_key);
+                    Some(quad_hashes.sync_view())
+                } else {
+                    None
+                };
+                (Some(rows), qh)
+            } else {
+                (None, None)
+            };
+            let initial_quality = TileQuality::initial_for_mode(mode);
+            let is_hybrid = matches!(mode, CompressionMode::Hybrid { .. });
+            let dedup_lock = Mutex::new(cache.take_cold_fill_dedup(n_tiles));
+            let cold_outcomes = SyncColdOutcomes::new(n_tiles);
+            let next_tile = AtomicUsize::new(0);
+            let disconnected = AtomicBool::new(false);
+            compressor.pool.execute(n_tiles, |state| {
+                let shadow_ptr;
+                let encode_img = if let Some(shadow) = shadow_rows {
+                    shadow_ptr = shadow.as_ptr().cast::<Vec4u8>();
+                    // SAFETY: `shadow` points to `total_pixels * 4` bytes of
+                    // allocated capacity, and this worker holds exclusive access
+                    // to `rect`'s initialized pixels after writing them via
+                    // `copy_and_hash_rect_to_shadow`.
+                    let shadow_aos = unsafe { BufferPointer::new(&shadow_ptr, total_pixels) };
+                    ImagePointer::new(shadow_aos, width, height, stride_px)
+                } else {
+                    src_img
+                };
+
+                loop {
+                    let h = next_tile.fetch_add(1, Ordering::Relaxed);
+                    if h >= n_tiles {
+                        break;
+                    }
+                    let entry = base_entries[h];
+                    let rect = entry.rect();
+                    if disconnected.load(Ordering::Relaxed) {
+                        if let Some(shadow) = shadow_rows {
+                            // SAFETY: `base_entries` are pairwise disjoint and in-bounds,
+                            // and each `h` is claimed once.
+                            unsafe {
+                                copy_rect_to_shadow(data, shadow, rect);
+                                zero_shadow_row_padding(shadow, width_bytes, rect);
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+
+                    let (hash, meta, sub_quads) = match entry {
+                        BaseScanEntry::Strip1D { rect, .. } => {
+                            let scan = if let Some(shadow) = shadow_rows {
+                                // SAFETY: `base_entries` are pairwise disjoint and in-bounds.
+                                unsafe {
+                                    let scan = if has_alpha {
+                                        tile_hash::copy_and_hash_rect_to_shadow::<true>(
+                                            &hash_key,
+                                            data,
+                                            shadow.as_mut_ptr().cast::<u8>(),
+                                            stride,
+                                            rect,
+                                            0,
+                                        )
+                                    } else {
+                                        tile_hash::copy_and_hash_rect_to_shadow::<false>(
+                                            &hash_key,
+                                            data,
+                                            shadow.as_mut_ptr().cast::<u8>(),
+                                            stride,
+                                            rect,
+                                            0,
+                                        )
+                                    };
+                                    zero_shadow_row_padding(shadow, width_bytes, rect);
+                                    scan
+                                }
+                            } else if has_alpha {
+                                tile_hash::hash_rect_from_ptr::<true>(
+                                    &hash_key, aos, stride_px, rect,
+                                )
+                            } else {
+                                tile_hash::hash_rect_from_ptr::<false>(
+                                    &hash_key, aos, stride_px, rect,
+                                )
+                            };
+                            (scan.hash, scan.meta, None)
+                        },
+                        BaseScanEntry::Tile2D { rect, n_quads, .. } => {
+                            let (quads, _) = tile_quadrants(rect);
+                            let mut quad_hashes = [[0u8; 16]; 4];
+                            let mut quad_metas = [RectScanMeta::UNKNOWN; 4];
+                            for q in 0..n_quads {
+                                let scan = if let Some(shadow) = shadow_rows {
+                                    // SAFETY: `quads[q]` lies inside exclusively owned `rect`.
+                                    unsafe {
+                                        if has_alpha {
+                                            tile_hash::copy_and_hash_rect_to_shadow::<true>(
+                                                &hash_key,
+                                                data,
+                                                shadow.as_mut_ptr().cast::<u8>(),
+                                                stride,
+                                                quads[q],
+                                                0,
+                                            )
+                                        } else {
+                                            tile_hash::copy_and_hash_rect_to_shadow::<false>(
+                                                &hash_key,
+                                                data,
+                                                shadow.as_mut_ptr().cast::<u8>(),
+                                                stride,
+                                                quads[q],
+                                                0,
+                                            )
+                                        }
+                                    }
+                                } else if has_alpha {
+                                    tile_hash::hash_rect_from_ptr::<true>(
+                                        &hash_key, aos, stride_px, quads[q],
+                                    )
+                                } else {
+                                    tile_hash::hash_rect_from_ptr::<false>(
+                                        &hash_key, aos, stride_px, quads[q],
+                                    )
+                                };
+                                quad_hashes[q] = scan.hash;
+                                quad_metas[q] = scan.meta;
+                                if let Some(qh) = &sync_qh {
+                                    // SAFETY: `Tile2D` entries own strictly disjoint `(qy, qx)` quadrants.
+                                    unsafe {
+                                        qh.write_hash(
+                                            quads[q].y as usize / SUBTILE_H,
+                                            quads[q].x as usize / SUBTILE_W,
+                                            scan.hash,
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some(shadow) = shadow_rows {
+                                // SAFETY: `rect` is exclusively owned by this worker and
+                                // disjoint from all other `base_entries`.
+                                unsafe { zero_shadow_row_padding(shadow, width_bytes, rect) };
+                            }
+                            if n_quads == 1 {
+                                (quad_hashes[0], quad_metas[0], None)
+                            } else {
+                                let parent_meta = RectScanMeta::combine(&quad_metas[..n_quads]);
+                                if parent_meta.solid_px.is_some() {
+                                    ([0u8; 16], parent_meta, None)
+                                } else {
+                                    let parent_hash = tile_hash::combine_quad_hashes(
+                                        &hash_key,
+                                        rect.w,
+                                        rect.h,
+                                        &quad_hashes[..n_quads],
+                                    );
+                                    (
+                                        parent_hash,
+                                        parent_meta,
+                                        Some(ColdSubQuads {
+                                            hashes: quad_hashes,
+                                            metas: quad_metas,
+                                            n_quads: n_quads as u8,
+                                        }),
+                                    )
+                                }
+                            }
+                        },
+                    };
+
+                    let tile = if let Some(px) = meta.solid_px {
+                        CompressedTile {
+                            tile_idx: h as u32,
+                            cache_put: None,
+                            payload: TilePayload::Leaf(LeafPayload::Solid(px)),
+                        }
+                    } else {
+                        let enc_meta = TileEncodeMeta {
+                            tile: meta,
+                            quads: sub_quads.map_or([RectScanMeta::UNKNOWN; 4], |sq| sq.metas),
+                        };
+                        let action = dedup_lock.lock().unwrap().claim_tile(
+                            rect,
+                            hash,
+                            sub_quads,
+                            has_alpha,
+                            initial_quality,
+                        );
+                        match action {
+                            TileCacheAction::Hit(hit_ref) => {
+                                // SAFETY: `h` is exclusively owned by this worker.
+                                unsafe {
+                                    cold_outcomes.write(h, ColdTileOutcome::Hit(hit_ref.slot_id));
+                                }
+                                CompressedTile {
+                                    tile_idx: h as u32,
+                                    cache_put: None,
+                                    payload: TilePayload::CacheHit(hit_ref),
+                                }
+                            },
+                            TileCacheAction::Solid(px) => CompressedTile {
+                                tile_idx: h as u32,
+                                cache_put: None,
+                                payload: TilePayload::Leaf(LeafPayload::Solid(px)),
+                            },
+                            TileCacheAction::Put(put) => {
+                                let payload = if has_alpha {
+                                    filter_tile::<true>(
+                                        tier,
+                                        encode_img,
+                                        shadow_rows.is_some(),
+                                        rect,
+                                        mode,
+                                        false,
+                                        &enc_meta,
+                                        state,
+                                    )
+                                } else {
+                                    filter_tile::<false>(
+                                        tier,
+                                        encode_img,
+                                        shadow_rows.is_some(),
+                                        rect,
+                                        mode,
+                                        false,
+                                        &enc_meta,
+                                        state,
+                                    )
+                                };
+                                let l2_bytes = payload.l2_cached_bytes();
+                                let promo_mask = if is_hybrid {
+                                    payload_lossless_promotion_mask(rect, &payload)
+                                } else {
+                                    0
+                                };
+                                // SAFETY: `h` is exclusively owned by this worker.
+                                unsafe {
+                                    cold_outcomes.write(
+                                        h,
+                                        ColdTileOutcome::Put {
+                                            put,
+                                            hash,
+                                            sub_quads,
+                                            l2_bytes,
+                                            promo_mask,
+                                        },
+                                    );
+                                }
+                                CompressedTile {
+                                    tile_idx: h as u32,
+                                    cache_put: Some(put),
+                                    payload,
+                                }
+                            },
+                            TileCacheAction::Uncached => {
+                                let payload = if has_alpha {
+                                    filter_tile::<true>(
+                                        tier,
+                                        encode_img,
+                                        shadow_rows.is_some(),
+                                        rect,
+                                        mode,
+                                        false,
+                                        &enc_meta,
+                                        state,
+                                    )
+                                } else {
+                                    filter_tile::<false>(
+                                        tier,
+                                        encode_img,
+                                        shadow_rows.is_some(),
+                                        rect,
+                                        mode,
+                                        false,
+                                        &enc_meta,
+                                        state,
+                                    )
+                                };
+                                CompressedTile {
+                                    tile_idx: h as u32,
+                                    cache_put: None,
+                                    payload,
+                                }
+                            },
+                        }
+                    };
+                    if tiles_tx.send(tile).is_err() {
+                        disconnected.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+
+            let dedup = dedup_lock.into_inner().unwrap();
+            let was_disconnected = disconnected.load(Ordering::Relaxed);
+            if let Some(shadow) = shadow_out {
+                // SAFETY: `base_entries` partitions `[0, width) x [0, height)`,
+                // every tile was written (even on early stream disconnect), and
+                // right-edge tiles zeroed trailing row-stride padding, so all
+                // `byte_len` bytes are initialized.
+                unsafe { shadow.raw_pixels_mut().set_len(byte_len) };
+                if seed_quad_hashes && !was_disconnected {
+                    shadow.quad_hashes.mark_all_valid();
+                } else {
+                    shadow.quad_hashes.invalidate_all();
+                }
+            }
+
+            if was_disconnected {
+                cache.abort_cold_fill(dedup);
+            } else {
+                let outcomes = cold_outcomes.into_vec();
+                cache.commit_cold_fill(dedup, &tile_rects, &outcomes, has_alpha, mode);
+            }
+            return;
+        }
+
+        // Phase A (warm cache): copy all base tiles to `shadow` (when requested)
+        // and compute keyed 128-bit digests and scan metadata for every quadrant
+        // directly in registers.
+        let mut slot_scans = SlotScans::new(total_slots, *cache.hash_key());
+        {
+            let _hash_span = debug_span!("tile_cache_hash_full").entered();
+            let (shadow_rows, sync_qh) = if let Some(shadow) = shadow_out.as_deref_mut() {
+                let (raw_pixels, quad_hashes) = shadow.raw_pixels_and_quad_hashes_mut();
+                let rows = DisjointImageMut::from_uninit_slice(
+                    &mut raw_pixels.spare_capacity_mut()[..byte_len],
+                    stride,
+                );
+                let qh = if seed_quad_hashes {
+                    quad_hashes.prepare_for(width, height, stride, has_alpha, slot_scans.key());
+                    Some(quad_hashes.sync_view())
+                } else {
+                    None
+                };
+                (Some(rows), qh)
+            } else {
+                (None, None)
+            };
+            let n_entries = base_entries.len();
+            let next_entry = AtomicUsize::new(0);
+            compressor.pool.execute(n_entries, |_state| {
+                loop {
+                    let entry_idx = next_entry.fetch_add(1, Ordering::Relaxed);
+                    if entry_idx >= n_entries {
+                        break;
+                    }
+                    let entry = base_entries[entry_idx];
+                    if let Some(shadow) = shadow_rows {
+                        match entry {
+                            BaseScanEntry::Strip1D { rect, slot_idx } => {
+                                // SAFETY: `base_entries` are pairwise disjoint and in-bounds.
+                                let scan = unsafe {
+                                    let scan = if has_alpha {
+                                        tile_hash::copy_and_hash_rect_to_shadow::<true>(
+                                            slot_scans.key(),
+                                            data,
+                                            shadow.as_mut_ptr().cast::<u8>(),
+                                            stride,
+                                            rect,
+                                            0,
+                                        )
+                                    } else {
+                                        tile_hash::copy_and_hash_rect_to_shadow::<false>(
+                                            slot_scans.key(),
+                                            data,
+                                            shadow.as_mut_ptr().cast::<u8>(),
+                                            stride,
+                                            rect,
+                                            0,
+                                        )
+                                    };
+                                    zero_shadow_row_padding(shadow, width_bytes, rect);
+                                    scan
+                                };
+                                // SAFETY: `slot_idx` is exclusively owned by this entry.
+                                unsafe { slot_scans.write(slot_idx, scan) };
+                            },
+                            BaseScanEntry::Tile2D {
+                                rect,
+                                quad_slots,
+                                n_quads,
+                            } => {
+                                let (quads, _) = tile_quadrants(rect);
+                                for q in 0..n_quads {
+                                    // SAFETY: `quads[q]` lies inside exclusively owned `rect`.
+                                    let scan = unsafe {
+                                        if has_alpha {
+                                            tile_hash::copy_and_hash_rect_to_shadow::<true>(
+                                                slot_scans.key(),
+                                                data,
+                                                shadow.as_mut_ptr().cast::<u8>(),
+                                                stride,
+                                                quads[q],
+                                                0,
+                                            )
+                                        } else {
+                                            tile_hash::copy_and_hash_rect_to_shadow::<false>(
+                                                slot_scans.key(),
+                                                data,
+                                                shadow.as_mut_ptr().cast::<u8>(),
+                                                stride,
+                                                quads[q],
+                                                0,
+                                            )
+                                        }
+                                    };
+                                    // SAFETY: `quad_slots[q]` is exclusively owned by this entry.
+                                    unsafe { slot_scans.write(quad_slots[q], scan) };
+                                    if let Some(qh) = &sync_qh {
+                                        // SAFETY: `Tile2D` entries own strictly disjoint `(qy, qx)` quadrants.
+                                        unsafe {
+                                            qh.write_hash(
+                                                quads[q].y as usize / SUBTILE_H,
+                                                quads[q].x as usize / SUBTILE_W,
+                                                scan.hash,
+                                            );
+                                        }
+                                    }
+                                }
+                                // SAFETY: `rect` is exclusively owned by this worker and
+                                // disjoint from all other `base_entries`.
+                                unsafe { zero_shadow_row_padding(shadow, width_bytes, rect) };
+                            },
+                        }
+                    } else {
+                        match entry {
+                            BaseScanEntry::Strip1D { rect, slot_idx } => {
+                                let scan = if has_alpha {
+                                    tile_hash::hash_rect_from_ptr::<true>(
+                                        slot_scans.key(),
+                                        aos,
+                                        stride_px,
+                                        rect,
+                                    )
+                                } else {
+                                    tile_hash::hash_rect_from_ptr::<false>(
+                                        slot_scans.key(),
+                                        aos,
+                                        stride_px,
+                                        rect,
+                                    )
+                                };
+                                // SAFETY: `slot_idx` is exclusively owned by this entry.
+                                unsafe { slot_scans.write(slot_idx, scan) };
+                            },
+                            BaseScanEntry::Tile2D {
+                                rect,
+                                quad_slots,
+                                n_quads,
+                            } => {
+                                let (quads, _) = tile_quadrants(rect);
+                                for q in 0..n_quads {
+                                    let scan = if has_alpha {
+                                        tile_hash::hash_rect_from_ptr::<true>(
+                                            slot_scans.key(),
+                                            aos,
+                                            stride_px,
+                                            quads[q],
+                                        )
+                                    } else {
+                                        tile_hash::hash_rect_from_ptr::<false>(
+                                            slot_scans.key(),
+                                            aos,
+                                            stride_px,
+                                            quads[q],
+                                        )
+                                    };
+                                    // SAFETY: `quad_slots[q]` is exclusively owned by this entry.
+                                    unsafe { slot_scans.write(quad_slots[q], scan) };
+                                }
+                            },
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(shadow) = shadow_out.as_deref_mut() {
+            // SAFETY: Phase A workers have joined after writing every base tile
+            // and zeroing trailing row-stride padding, initializing all
+            // `byte_len` bytes.
+            unsafe { shadow.raw_pixels_mut().set_len(byte_len) };
+            if seed_quad_hashes {
+                shadow.quad_hashes.mark_all_valid();
+            }
+        }
+
+        let plan = cache.plan_frame(&base_entries, None, slot_scans.as_slice(), has_alpha, mode);
+        let n_tiles = plan.tile_rects.len();
+        let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+        let header = RawBufferHeader {
+            frame_seq: 0,
+            client,
+            surface,
+            metadata,
+            incremental: false,
+            copy_rects: Vec::new(),
+            reset_tile_cache: plan.reset_tile_cache,
+            cache_seq: 0,
+            tile_rects: plan.tile_rects.clone(),
+        };
+        on_stream_ready(StreamingCompressedTiles {
+            header,
+            tiles: tiles_rx,
+        });
+
+        let shadow_ptr_storage;
+        let encode_img = if let Some(shadow) = shadow_out.as_deref() {
+            shadow_ptr_storage = shadow.pixels().as_ptr().cast::<Vec4u8>();
+            // SAFETY: Phase A workers have joined, `shadow.len() == total_pixels * 4`,
+            // and `Vec4u8` has alignment 1.
+            let shadow_aos = unsafe { BufferPointer::new(&shadow_ptr_storage, total_pixels) };
+            ImagePointer::new(shadow_aos, width, height, stride_px)
+        } else {
+            src_img
+        };
+
+        let encode_img_is_shadow = shadow_out.is_some();
+        let is_hybrid = matches!(mode, CompressionMode::Hybrid { .. });
+        let put_results: Vec<AtomicU64> = if plan.planned_puts.is_empty() {
+            Vec::new()
+        } else {
+            (0..n_tiles).map(|_| AtomicU64::new(0)).collect()
+        };
+        let next_tile = AtomicUsize::new(0);
+        let disconnected = AtomicBool::new(false);
+        compressor.pool.execute(n_tiles, |state| {
+            loop {
+                let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
+                if tile_idx >= n_tiles {
+                    break;
+                }
+                let tile = encode_cached_tile(
+                    tier,
+                    encode_img,
+                    encode_img_is_shadow,
+                    has_alpha,
+                    mode,
+                    false,
+                    is_hybrid,
+                    tile_idx,
+                    plan.tile_rects[tile_idx],
+                    plan.actions[tile_idx],
+                    &plan.metas[tile_idx],
+                    &put_results,
+                    &[],
+                    state,
+                );
+                if tiles_tx.send(tile).is_err() {
+                    disconnected.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
+
+        if disconnected.load(Ordering::Relaxed) {
+            cache.reset_for_peer();
+        } else {
+            cache.commit_frame(&plan, &put_results, has_alpha, mode);
+        }
+        return;
+    }
+
+    let tile_rects: Vec<TileRect> = base_entries
+        .iter()
+        .copied()
+        .map(BaseScanEntry::rect)
+        .collect();
+    let n_tiles = tile_rects.len();
+    let shadow_rows = shadow_out.as_deref_mut().map(|shadow| {
+        DisjointImageMut::from_uninit_slice(
+            &mut shadow.raw_pixels_mut().spare_capacity_mut()[..byte_len],
+            stride,
+        )
+    });
+
+    let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+    let header = RawBufferHeader {
+        frame_seq: 0,
+        client,
+        surface,
+        metadata,
+        incremental: false,
+        copy_rects: Vec::new(),
+        reset_tile_cache: disabled_reset,
+        cache_seq: 0,
+        tile_rects,
+    };
+    on_stream_ready(StreamingCompressedTiles {
+        header,
+        tiles: tiles_rx,
+    });
+
+    let next_tile = AtomicUsize::new(0);
+    compressor.pool.execute(n_tiles, |state| {
+        let mut disconnected = false;
+        loop {
+            let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
+            if tile_idx >= n_tiles {
+                break;
+            }
+            let rect = base_entries[tile_idx].rect();
+            let shadow_ptr;
+            let (encode_img, meta) = if let Some(shadow) = shadow_rows {
+                if disconnected {
+                    // SAFETY: `base_entries` are pairwise disjoint and in-bounds,
+                    // and each `tile_idx` is claimed once.
+                    unsafe {
+                        copy_rect_to_shadow(data, shadow, rect);
+                        zero_shadow_row_padding(shadow, width_bytes, rect);
+                    }
+                    continue;
+                }
+                // SAFETY: `base_entries` are pairwise disjoint and in-bounds,
+                // and each `tile_idx` is claimed once.
+                let scan_meta = unsafe {
+                    let meta = if has_alpha {
+                        copy_and_scan_rect_to_shadow::<true>(tier, data, shadow, rect)
+                    } else {
+                        copy_and_scan_rect_to_shadow::<false>(tier, data, shadow, rect)
+                    };
+                    zero_shadow_row_padding(shadow, width_bytes, rect);
+                    meta
+                };
+                shadow_ptr = shadow.as_ptr().cast::<Vec4u8>();
+                // SAFETY: `shadow` points to `total_pixels * 4` bytes of
+                // allocated capacity, and this worker holds exclusive access
+                // to `rect`'s initialized pixels after `copy_and_scan_rect_to_shadow`.
+                let shadow_aos = unsafe { BufferPointer::new(&shadow_ptr, total_pixels) };
+                (
+                    ImagePointer::new(shadow_aos, width, height, stride_px),
+                    TileEncodeMeta::from_rect(scan_meta),
+                )
+            } else {
+                (src_img, TileEncodeMeta::UNKNOWN)
+            };
+            let payload = if has_alpha {
+                filter_tile::<true>(
+                    tier,
+                    encode_img,
+                    shadow_rows.is_some(),
+                    rect,
+                    mode,
+                    false,
+                    &meta,
+                    state,
+                )
+            } else {
+                filter_tile::<false>(
+                    tier,
+                    encode_img,
+                    shadow_rows.is_some(),
+                    rect,
+                    mode,
+                    false,
+                    &meta,
+                    state,
+                )
+            };
+
+            if tiles_tx
+                .send(CompressedTile {
+                    tile_idx: tile_idx as u32,
+                    cache_put: None,
+                    payload,
+                })
+                .is_err()
+            {
+                if shadow_rows.is_some() {
+                    disconnected = true;
+                } else {
+                    break;
+                }
+            }
+        }
+    });
+
+    if let Some(shadow) = shadow_out {
+        // SAFETY: Every tile in `base_entries` was copied into `shadow`
+        // (even on early stream disconnect) and right-edge tiles zeroed
+        // trailing row-stride padding, initializing all `byte_len` bytes.
+        unsafe { shadow.raw_pixels_mut().set_len(byte_len) };
+    }
+}
+
+/// Streams a full (`incremental = false`) frame covering the entire buffer.
+/// When `shadow_out` is `Some`, each worker copies its tile from `data` into
+/// `shadow_out` and encodes from that L2-hot copy so `shadow_out` always
+/// matches the transmitted pixels even if shared memory mutates concurrently.
+#[instrument(skip_all, level = "debug")]
+#[allow(clippy::too_many_arguments)]
+pub fn filter_and_compress_full_streaming(
+    data: BufferPointer<u8>,
+    client: u64,
+    surface: u64,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    shadow_out: Option<&mut ShadowBuffer>,
+    tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    on_stream_ready: impl FnOnce(StreamingCompressedTiles),
+) {
+    filter_and_compress_full_streaming_with_tier(
+        arch::Tier::detect(),
+        data,
+        client,
+        surface,
+        metadata,
+        mode,
+        shadow_out,
+        tile_cache,
+        compressor,
+        on_stream_ready,
+    );
+}
+
+/// Outcome of an incremental shadow diff, optional 2D copy-rect blits, and
+/// dirty-tile encode.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct IncrementalFrameResult {
+    pub copy_rects: Vec<CopyRect>,
+    pub dirty_tiles: Vec<TileRect>,
+}
+
+impl IncrementalFrameResult {
+    /// Returns `true` when neither copy-rect blits nor any dirty tile were
+    /// emitted.
+    #[inline]
+    pub fn is_unchanged(&self) -> bool {
+        self.copy_rects.is_empty() && self.dirty_tiles.is_empty()
+    }
+}
+
+/// Wire-size, video-classification counters, and optional degraded-JPEG
+/// quadrant masks reported by [`encode_prepared_frame_with_stats`].
+#[derive(Debug, Default)]
+pub struct EncodeFrameStats {
+    /// Exact serialized wire byte count of all streamed tiles (excluding the
+    /// [`RawBufferHeader`], which is measured via [`crate::format::header_wire_bytes`]).
+    pub tiles_wire_bytes: u64,
+    /// Total pixel area covered by streamed dirty tiles (including cache hits
+    /// and solid tiles).
+    pub dirty_pixels: u64,
+    /// Pixel area of streamed tiles encoded as non-`TextSafe` `LeafPayload::Jpeg`
+    /// photo payloads.
+    pub photo_pixels: u64,
+    /// Whether any streamed tile in this `Argb8888` frame carried non-opaque
+    /// alpha (`alpha != 0xFF`).
+    pub has_translucent_alpha: bool,
+    /// When `track_lossy` was `true` (a degraded Hybrid tier), one `(rect, mask)`
+    /// pair per streamed tile indicating which quadrants carried sub-Tier-0 JPEG
+    /// payloads (`LOSSY_MASK_*`) vs. sharp/lossless (`0`). Empty otherwise.
+    pub tile_lossy_masks: Vec<(TileRect, u8)>,
+    /// Deduplicated `128x128` grid coordinates `(tx, ty)` of dirty tiles or
+    /// quadrants encoded as opaque non-`TextSafe` `LeafPayload::Jpeg` photo
+    /// payloads (empty in `Lossless` mode or on stream disconnect).
+    pub dirty_photo_tiles: Vec<(u16, u16)>,
+    /// Whether the tile stream disconnected mid-frame, causing `ServerTileCache`
+    /// to call `reset_for_peer()` instead of committing `cache_plan`.
+    pub disconnected: bool,
+    /// Number of tiles satisfied from `ServerTileCache` (`CacheHit`) in this frame.
+    pub cache_hits: u32,
+    /// Number of non-solid tiles that missed `ServerTileCache` (`CachePut` or uncached) in this frame.
+    pub cache_misses: u32,
+    /// Number of tiles inserted into `ServerTileCache` (`CachePut`) in this frame.
+    pub cache_puts: u32,
+}
+#[inline(always)]
+fn alpha_channel_is_translucent(alpha: &AlphaChannel) -> bool {
+    !matches!(alpha, AlphaChannel::Omitted | AlphaChannel::Constant(0xFF))
+}
+
+#[inline(always)]
+fn leaf_video_stats(area: u64, leaf: &LeafPayload, has_alpha: bool) -> (u64, bool) {
+    match leaf {
+        LeafPayload::Solid(px) => (0, has_alpha && px[3] != 0xFF),
+        LeafPayload::Palette {
+            has_alpha: pal_alpha,
+            ..
+        } => (0, has_alpha && *pal_alpha),
+        LeafPayload::AosZstd { alpha, .. } => (0, has_alpha && alpha_channel_is_translucent(alpha)),
+        LeafPayload::Jpeg { alpha, .. } => (area, has_alpha && alpha_channel_is_translucent(alpha)),
+    }
+}
+
+#[inline(always)]
+fn tile_video_stats(rect: TileRect, tile: &CompressedTile, has_alpha: bool) -> (u64, u64, bool) {
+    let area = u64::from(rect.w) * u64::from(rect.h);
+    match &tile.payload {
+        TilePayload::Leaf(leaf) => {
+            let (photo, translucent) = leaf_video_stats(area, leaf, has_alpha);
+            (area, photo, translucent)
+        },
+        TilePayload::Split(subs) => {
+            let mut photo = 0u64;
+            let mut translucent = false;
+            for sub in subs {
+                let sub_area = u64::from(sub.rect.w) * u64::from(sub.rect.h);
+                let (p, t) = leaf_video_stats(sub_area, &sub.payload, has_alpha);
+                photo += p;
+                translucent |= t;
+            }
+            (area, photo, translucent)
+        },
+        TilePayload::CacheHit(_) => (area, 0, false),
+    }
+}
+
+#[inline(always)]
+fn tile_opaque_photo_mask(rect: TileRect, payload: &TilePayload, has_alpha: bool) -> u8 {
+    match payload {
+        TilePayload::Leaf(LeafPayload::Jpeg { alpha, .. }) => {
+            if !has_alpha || !alpha_channel_is_translucent(alpha) {
+                LOSSY_MASK_FULL
+            } else {
+                0
+            }
+        },
+        TilePayload::Split(subs) => {
+            let mut mask = 0u8;
+            for sub in subs {
+                if let LeafPayload::Jpeg { alpha, .. } = &sub.payload
+                    && (!has_alpha || !alpha_channel_is_translucent(alpha))
+                {
+                    mask |= region_promote_bit(quadrant_region(rect, sub.rect));
+                }
+            }
+            if mask != 0 {
+                mask | LOSSY_MASK_SPLIT
+            } else {
+                0
+            }
+        },
+        TilePayload::Leaf(
+            LeafPayload::Solid(_) | LeafPayload::Palette { .. } | LeafPayload::AosZstd { .. },
+        )
+        | TilePayload::CacheHit(_) => 0,
+    }
+}
+
+fn push_grid_coords_for_rect(rect: TileRect, out: &mut Vec<(u16, u16)>) {
+    let tx0 = (rect.x as usize) / SUBTILE_W;
+    let ty0 = (rect.y as usize) / SUBTILE_H;
+    let tx1 = ((rect.x + rect.w) as usize).div_ceil(SUBTILE_W);
+    let ty1 = ((rect.y + rect.h) as usize).div_ceil(SUBTILE_H);
+    for ty in ty0..ty1 {
+        for tx in tx0..tx1 {
+            out.push((tx as u16, ty as u16));
+        }
+    }
+}
+
+fn collect_dirty_photo_tiles(tiles: &[TileRect], photo_masks: &[AtomicU8]) -> Vec<(u16, u16)> {
+    let mut coords = Vec::new();
+    for (&rect, raw_mask) in tiles.iter().zip(photo_masks.iter()) {
+        let mask = raw_mask.load(Ordering::Relaxed);
+        if mask == 0 {
+            continue;
+        }
+        if (mask & LOSSY_MASK_SPLIT) != 0 {
+            let (quads, n_quads) = tile_quadrants(rect);
+            for &qrect in &quads[..n_quads] {
+                let bit = region_promote_bit(quadrant_region(rect, qrect));
+                if (mask & bit) != 0 {
+                    push_grid_coords_for_rect(qrect, &mut coords);
+                }
+            }
+        } else if (mask & LOSSY_MASK_FULL) != 0 {
+            push_grid_coords_for_rect(rect, &mut coords);
+        }
+    }
+    coords.sort_unstable();
+    coords.dedup();
+    coords
+}
+/// Maximum dirty tiles bucketed on the stack for Phase B home queues before
+/// spilling to heap (`512` covers 4K full-quadrant cropped frames with zero
+/// heap allocation).
+pub(crate) const STACK_HOME_TILES_CAP: usize = 512;
+
+/// Out-of-line Phase B exact-owner bucketing + work-stealing dispatch so the
+/// stack bucket arrays (`~6.5 KiB`) never trigger stack probes on unchanged,
+/// tiny, scroll, or single-threaded frames.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_phase_b_exact_affinity(
+    compressor: &mut ShardingCompressor,
+    tier: arch::Tier,
+    shadow_img: ImagePointer<'_, Vec4u8>,
+    has_alpha: bool,
+    mode: CompressionMode,
+    optimize_coding: bool,
+    is_hybrid: bool,
+    affinity: &PhaseBAffinity,
+    dirty_tiles: &[TileRect],
+    actions: Option<&[TileCacheAction]>,
+    metas: Option<&[TileEncodeMeta]>,
+    put_results: &[AtomicU64],
+    lossy_masks: &[AtomicU8],
+    photo_masks: &[AtomicU8],
+    wire_bytes_total: &AtomicU64,
+    dirty_pixels_total: &AtomicU64,
+    photo_pixels_total: &AtomicU64,
+    translucent_seen: &AtomicBool,
+    tiles_tx: &crossbeam_channel::Sender<CompressedTile>,
+    disconnected: &AtomicBool,
+) {
+    let p = affinity.parallelism();
+    let n_tiles = dirty_tiles.len();
+    let mut stack_tile_owners = [0u8; STACK_HOME_TILES_CAP];
+    let mut heap_tile_owners;
+    let tile_owners: &mut [u8] = if n_tiles <= STACK_HOME_TILES_CAP {
+        &mut stack_tile_owners[..n_tiles]
+    } else {
+        heap_tile_owners = vec![0u8; n_tiles];
+        &mut heap_tile_owners
+    };
+    let mut counts = [0u32; MAX_AFFINITY_WORKERS];
+    match affinity {
+        PhaseBAffinity::SubBand {
+            sub_bands,
+            owners,
+            full_frame_2d,
+            ..
+        } => {
+            let owners_slice = owners.as_slice();
+            for (rect, slot) in dirty_tiles.iter().zip(tile_owners.iter_mut()) {
+                let w = phase_b_owner_non_scroll(sub_bands, owners_slice, *rect, *full_frame_2d, p);
+                *slot = w as u8;
+                counts[w] += 1;
+            }
+        },
+        PhaseBAffinity::FullEntries {
+            owners,
+            n_tx,
+            full_frame_2d,
+            ..
+        } => {
+            let owners_slice = owners.as_slice();
+            for (tile_idx, (rect, slot)) in
+                dirty_tiles.iter().zip(tile_owners.iter_mut()).enumerate()
+            {
+                let w = phase_b_owner_full_entry(
+                    owners_slice,
+                    tile_idx,
+                    *rect,
+                    *n_tx,
+                    *full_frame_2d,
+                    p,
+                );
+                *slot = w as u8;
+                counts[w] += 1;
+            }
+        },
+    }
+    let mut bucket_storage = [const { MaybeUninit::<WorkBucket>::uninit() }; MAX_AFFINITY_WORKERS];
+    let mut write_pos = [0usize; MAX_AFFINITY_WORKERS];
+    let mut cursor = 0usize;
+    for w in 0..p {
+        let start = cursor;
+        cursor += counts[w] as usize;
+        write_pos[w] = start;
+        bucket_storage[w].write(WorkBucket::new(start, cursor));
+    }
+    let mut stack_home_tiles = [0u32; STACK_HOME_TILES_CAP];
+    let mut heap_home_tiles;
+    let home: &mut [u32] = if n_tiles <= STACK_HOME_TILES_CAP {
+        &mut stack_home_tiles[..n_tiles]
+    } else {
+        heap_home_tiles = vec![0u32; n_tiles];
+        &mut heap_home_tiles
+    };
+    for (tile_idx, &w) in tile_owners.iter().enumerate() {
+        let w = usize::from(w);
+        home[write_pos[w]] = tile_idx as u32;
+        write_pos[w] += 1;
+    }
+    // SAFETY: `bucket_storage[..p]` were all initialized above, `WorkBucket`
+    // needs no `Drop`, and `MaybeUninit<WorkBucket>` has identical layout.
+    let buckets = unsafe { slice::from_raw_parts(bucket_storage.as_ptr().cast::<WorkBucket>(), p) };
+    compressor.pool.execute(n_tiles, |state| {
+        let mut local_wire_bytes = 0u64;
+        let mut local_dirty_pixels = 0u64;
+        let mut local_photo_pixels = 0u64;
+        let mut local_translucent = false;
+        let mut iter = WorkStealIter::new(buckets, state.worker_idx);
+        while let Some(pos) = iter.next_idx() {
+            let tile_idx = home[pos] as usize;
+            let rect = dirty_tiles[tile_idx];
+            let action = actions.map_or(TileCacheAction::Uncached, |acts| acts[tile_idx]);
+            let meta = metas.map_or(&TileEncodeMeta::UNKNOWN, |m| &m[tile_idx]);
+            let tile = encode_cached_tile(
+                tier,
+                shadow_img,
+                true,
+                has_alpha,
+                mode,
+                optimize_coding,
+                is_hybrid,
+                tile_idx,
+                rect,
+                action,
+                meta,
+                put_results,
+                lossy_masks,
+                state,
+            );
+            local_wire_bytes += tile_wire_bytes(&tile);
+            let (dirty_px, photo_px, translucent) = tile_video_stats(rect, &tile, has_alpha);
+            local_dirty_pixels += dirty_px;
+            local_photo_pixels += photo_px;
+            local_translucent |= translucent;
+            if !photo_masks.is_empty() {
+                let photo_mask = tile_opaque_photo_mask(rect, &tile.payload, has_alpha);
+                if photo_mask != 0 {
+                    photo_masks[tile_idx].store(photo_mask, Ordering::Relaxed);
+                }
+            }
+            if tiles_tx.send(tile).is_err() {
+                disconnected.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+        wire_bytes_total.fetch_add(local_wire_bytes, Ordering::Relaxed);
+        dirty_pixels_total.fetch_add(local_dirty_pixels, Ordering::Relaxed);
+        photo_pixels_total.fetch_add(local_photo_pixels, Ordering::Relaxed);
+        if local_translucent {
+            translucent_seen.store(true, Ordering::Relaxed);
+        }
+    });
+}
+
+fn encode_prepared_frame_inner(
+    prepared: PreparedFrame,
+    shadow: &mut ShadowBuffer,
+    tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    tiles_tx: crossbeam_channel::Sender<CompressedTile>,
+    tier0_mode: Option<CompressionMode>,
+    track_lossy: bool,
+) -> (Vec<TileRect>, EncodeFrameStats) {
+    let width = prepared.metadata.width as usize;
+    let height = prepared.metadata.height as usize;
+    let has_alpha = prepared.metadata.format == BufferFormat::Argb8888;
+    let stride_px = prepared.metadata.stride as usize / 4;
+    let total_pixels = prepared.total_pixels;
+    let mode = prepared.mode;
+    let optimize_coding = prepared.optimize_jpeg_coding;
+    let tier = prepared.tier;
+    let is_hybrid = prepared.cache_plan.is_some() && matches!(mode, CompressionMode::Hybrid { .. });
+
+    assert!(shadow.len() >= total_pixels * 4);
+    let shadow_ptr = shadow.raw_pixels().as_ptr().cast::<Vec4u8>();
+    // SAFETY: `shadow.raw_pixels()` has length `>= total_pixels * 4`, Phase A
+    // workers have joined, and `Vec4u8` is `repr(C, packed)` with alignment 1.
+    let shadow_aos = unsafe { BufferPointer::new(&shadow_ptr, total_pixels) };
+    let shadow_img = ImagePointer::new(shadow_aos, width, height, stride_px);
+
+    let tiles_slice: &[TileRect] = match &prepared.cache_plan {
+        Some(plan) => &plan.tile_rects,
+        None => &prepared.uncached_tiles,
+    };
+    let n_tiles = tiles_slice.len();
+    let put_results: Vec<AtomicU64> = if prepared
+        .cache_plan
+        .as_ref()
+        .is_some_and(|plan| !plan.planned_puts.is_empty())
+    {
+        (0..n_tiles).map(|_| AtomicU64::new(0)).collect()
+    } else {
+        Vec::new()
+    };
+    let lossy_masks: Vec<AtomicU8> = if track_lossy {
+        (0..n_tiles).map(|_| AtomicU8::new(0)).collect()
+    } else {
+        Vec::new()
+    };
+    let photo_masks: Vec<AtomicU8> = if matches!(mode, CompressionMode::Hybrid { .. }) {
+        (0..n_tiles).map(|_| AtomicU8::new(0)).collect()
+    } else {
+        Vec::new()
+    };
+    let wire_bytes_total = AtomicU64::new(0);
+    let dirty_pixels_total = AtomicU64::new(0);
+    let photo_pixels_total = AtomicU64::new(0);
+    let translucent_seen = AtomicBool::new(false);
+    let actions = prepared.cache_plan.as_ref().map(|p| p.actions.as_slice());
+    let metas: Option<&[TileEncodeMeta]> = match &prepared.cache_plan {
+        Some(plan) => Some(plan.metas.as_slice()),
+        None if !prepared.uncached_metas.is_empty() => Some(prepared.uncached_metas.as_slice()),
+        None => None,
+    };
+    let disconnected = AtomicBool::new(false);
+    if n_tiles > 0 {
+        if let Some(affinity) = &prepared.affinity {
+            run_phase_b_exact_affinity(
+                compressor,
+                tier,
+                shadow_img,
+                has_alpha,
+                mode,
+                optimize_coding,
+                is_hybrid,
+                affinity,
+                tiles_slice,
+                actions,
+                metas,
+                &put_results,
+                &lossy_masks,
+                &photo_masks,
+                &wire_bytes_total,
+                &dirty_pixels_total,
+                &photo_pixels_total,
+                &translucent_seen,
+                &tiles_tx,
+                &disconnected,
+            );
+        } else {
+            let next_tile = AtomicUsize::new(0);
+            compressor.pool.execute(n_tiles, |state| {
+                let mut local_wire_bytes = 0u64;
+                let mut local_dirty_pixels = 0u64;
+                let mut local_photo_pixels = 0u64;
+                let mut local_translucent = false;
+                loop {
+                    let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
+                    if tile_idx >= n_tiles {
+                        break;
+                    }
+                    let rect = tiles_slice[tile_idx];
+                    let action = actions.map_or(TileCacheAction::Uncached, |acts| acts[tile_idx]);
+                    let meta = metas.map_or(&TileEncodeMeta::UNKNOWN, |m| &m[tile_idx]);
+                    let tile = encode_cached_tile(
+                        tier,
+                        shadow_img,
+                        true,
+                        has_alpha,
+                        mode,
+                        optimize_coding,
+                        is_hybrid,
+                        tile_idx,
+                        rect,
+                        action,
+                        meta,
+                        &put_results,
+                        &lossy_masks,
+                        state,
+                    );
+                    local_wire_bytes += tile_wire_bytes(&tile);
+                    let (dirty_px, photo_px, translucent) =
+                        tile_video_stats(rect, &tile, has_alpha);
+                    local_dirty_pixels += dirty_px;
+                    local_photo_pixels += photo_px;
+                    local_translucent |= translucent;
+                    if !photo_masks.is_empty() {
+                        let photo_mask = tile_opaque_photo_mask(rect, &tile.payload, has_alpha);
+                        if photo_mask != 0 {
+                            photo_masks[tile_idx].store(photo_mask, Ordering::Relaxed);
+                        }
+                    }
+                    if tiles_tx.send(tile).is_err() {
+                        disconnected.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                wire_bytes_total.fetch_add(local_wire_bytes, Ordering::Relaxed);
+                dirty_pixels_total.fetch_add(local_dirty_pixels, Ordering::Relaxed);
+                photo_pixels_total.fetch_add(local_photo_pixels, Ordering::Relaxed);
+                if local_translucent {
+                    translucent_seen.store(true, Ordering::Relaxed);
+                }
+            });
+        }
+    }
+
+    let was_disconnected = disconnected.load(Ordering::Relaxed);
+    let tile_lossy_masks = if track_lossy && !was_disconnected {
+        let mut resolved = Vec::with_capacity(n_tiles);
+        if let Some(plan) = prepared.cache_plan.as_ref()
+            && let Some(cache) = tile_cache.as_deref()
+            && let Some(t0) = tier0_mode
+        {
+            let mut intra_put_masks: Option<HashMap<u32, u8>> = None;
+            for (tile_idx, (&rect, &action)) in
+                plan.tile_rects.iter().zip(plan.actions.iter()).enumerate()
+            {
+                let mask = match action {
+                    TileCacheAction::Hit(hit_ref) => {
+                        if let Some(m) = cache.slot_hit_lossy_mask(hit_ref, t0) {
+                            m
+                        } else {
+                            let map = intra_put_masks.get_or_insert_with(|| {
+                                plan.planned_puts
+                                    .iter()
+                                    .map(|pp| {
+                                        (
+                                            pp.put.slot_id,
+                                            lossy_masks[pp.tile_idx as usize]
+                                                .load(Ordering::Relaxed),
+                                        )
+                                    })
+                                    .collect()
+                            });
+                            let parent_mask = map.get(&hit_ref.slot_id).copied().unwrap_or(0);
+                            extract_region_lossy_mask(parent_mask, hit_ref.region)
+                        }
+                    },
+                    _ => lossy_masks[tile_idx].load(Ordering::Relaxed),
+                };
+                resolved.push((rect, mask));
+            }
+        } else {
+            for (tile_idx, &rect) in tiles_slice.iter().enumerate() {
+                resolved.push((rect, lossy_masks[tile_idx].load(Ordering::Relaxed)));
+            }
+        }
+        resolved
+    } else {
+        Vec::new()
+    };
+
+    let (cache_hits, cache_misses, cache_puts) =
+        if !was_disconnected && let Some(plan) = prepared.cache_plan.as_ref() {
+            let mut hits = 0u32;
+            let mut misses = 0u32;
+            let mut puts = 0u32;
+            for action in &plan.actions {
+                match action {
+                    TileCacheAction::Hit(_) => hits += 1,
+                    TileCacheAction::Put(_) => {
+                        misses += 1;
+                        puts += 1;
+                    },
+                    TileCacheAction::Uncached => misses += 1,
+                    TileCacheAction::Solid(_) => {},
+                }
+            }
+            (hits, misses, puts)
+        } else {
+            (0, 0, 0)
+        };
+
+    if let Some(plan) = prepared.cache_plan.as_ref()
+        && let Some(cache) = tile_cache
+    {
+        if was_disconnected {
+            cache.reset_for_peer();
+            shadow.motion_bypass.reset();
+        } else {
+            cache.commit_frame(plan, &put_results, has_alpha, mode);
+        }
+    }
+
+    let dirty_photo_tiles = if !photo_masks.is_empty() && !was_disconnected {
+        collect_dirty_photo_tiles(tiles_slice, &photo_masks)
+    } else {
+        Vec::new()
+    };
+
+    let tiles = match prepared.cache_plan {
+        Some(plan) => plan.tile_rects,
+        None => prepared.uncached_tiles,
+    };
+    let stats = EncodeFrameStats {
+        tiles_wire_bytes: wire_bytes_total.into_inner(),
+        dirty_pixels: dirty_pixels_total.into_inner(),
+        photo_pixels: photo_pixels_total.into_inner(),
+        has_translucent_alpha: translucent_seen.into_inner(),
+        tile_lossy_masks,
+        dirty_photo_tiles,
+        disconnected: was_disconnected,
+        cache_hits,
+        cache_misses,
+        cache_puts,
+    };
+    (tiles, stats)
+}
+
+/// Phase-B frame encoder returning exact streamed tile wire bytes and optional
+/// per-tile degraded-JPEG bitmasks for adaptive `Hybrid` idle sharp refresh.
+#[instrument(skip_all, level = "debug")]
+pub fn encode_prepared_frame_with_stats(
+    prepared: PreparedFrame,
+    shadow: &mut ShadowBuffer,
+    tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    tiles_tx: crossbeam_channel::Sender<CompressedTile>,
+    tier0_mode: Option<CompressionMode>,
+    track_lossy: bool,
+) -> EncodeFrameStats {
+    encode_prepared_frame_inner(
+        prepared,
+        shadow,
+        tile_cache,
+        compressor,
+        tiles_tx,
+        tier0_mode,
+        track_lossy,
+    )
+    .1
+}
+
+/// Phase-B frame encoder: reads exclusively from the owned `shadow` buffer
+/// (never touching `wl_shm`), streams tiles to `tiles_tx`, commits `tile_cache`
+/// (or resets it on disconnect), and closes `tiles_tx` on completion.
+#[instrument(skip_all, level = "debug")]
+pub fn encode_prepared_frame(
+    prepared: PreparedFrame,
+    shadow: &mut ShadowBuffer,
+    tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    tiles_tx: crossbeam_channel::Sender<CompressedTile>,
+) {
+    let _ = encode_prepared_frame_inner(
+        prepared, shadow, tile_cache, compressor, tiles_tx, None, false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn filter_and_compress_incremental_streaming_impl(
+    tier: arch::Tier,
+    data: BufferPointer<u8>,
+    client: u64,
+    surface: u64,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    bands: Option<&[RowBand]>,
+    shadow: &mut ShadowBuffer,
+    last_copy_rects: Option<&mut LastCopyRects>,
+    hints: FrameHints,
+    mut tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    enable_screening: bool,
+    on_stream_ready: impl FnOnce(StreamingCompressedTiles),
+) -> IncrementalFrameResult {
+    let snapshot = match snapshot_incremental_frame_impl(
+        tier,
+        data,
+        metadata,
+        mode,
+        bands,
+        shadow,
+        last_copy_rects,
+        hints,
+        tile_cache.as_deref(),
+        compressor,
+        enable_screening,
+    ) {
+        IncrementalSnapshotOutcome::Unchanged => {
+            return IncrementalFrameResult {
+                copy_rects: Vec::new(),
+                dirty_tiles: Vec::new(),
+            };
+        },
+        IncrementalSnapshotOutcome::Changed(snapshot) => snapshot,
+    };
+    let (header, prepared) =
+        finalize_incremental_frame(snapshot, client, surface, shadow, tile_cache.as_deref_mut());
+    let copy_rects = header.copy_rects.clone();
+    let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+    on_stream_ready(StreamingCompressedTiles {
+        header,
+        tiles: tiles_rx,
+    });
+    let (dirty_tiles, _) = encode_prepared_frame_inner(
+        prepared, shadow, tile_cache, compressor, tiles_tx, None, false,
+    );
+    IncrementalFrameResult {
+        copy_rects,
+        dirty_tiles,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn filter_and_compress_incremental_streaming_with_tier(
+    tier: arch::Tier,
+    data: BufferPointer<u8>,
+    client: u64,
+    surface: u64,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    bands: Option<&[RowBand]>,
+    shadow: &mut ShadowBuffer,
+    last_copy_rects: Option<&mut LastCopyRects>,
+    hints: FrameHints,
+    tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    on_stream_ready: impl FnOnce(StreamingCompressedTiles),
+) -> IncrementalFrameResult {
+    let frame_bytes = (metadata.height as usize).saturating_mul(metadata.stride as usize);
+    let enable_screening = tile_hash::has_hw_aes()
+        && (compressor.pool.parallelism() > 1 || frame_bytes >= SCREEN_1T_MIN_BYTES);
+    filter_and_compress_incremental_streaming_impl(
+        tier,
+        data,
+        client,
+        surface,
+        metadata,
+        mode,
+        bands,
+        shadow,
+        last_copy_rects,
+        hints,
+        tile_cache,
+        compressor,
+        enable_screening,
+        on_stream_ready,
+    )
+}
+
+/// Diffs `data` against `shadow` across `bands` (or the full frame when `bands`
+/// is `None`), optionally detects and applies 2D [`CopyRect`] blits using
+/// optional per-surface `last_copy_rects` memory and advisory pixel-space
+/// `hints`, updates `shadow` for every changed `128x128` quadrant or `< 8`-row
+/// 1D strip, and streams only the dirty tiles (`incremental = true`) from
+/// `shadow`.
+///
+/// Returns the emitted [`CopyRect`]s and transmitted dirty [`TileRect`]s in
+/// deterministic raster order. When no pixels changed, returns an unchanged
+/// result without invoking `on_stream_ready`.
+#[instrument(skip_all, level = "debug")]
+#[allow(clippy::too_many_arguments)]
+pub fn filter_and_compress_incremental_streaming_with_hints(
+    data: BufferPointer<u8>,
+    client: u64,
+    surface: u64,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    bands: Option<&[RowBand]>,
+    shadow: &mut ShadowBuffer,
+    last_copy_rects: Option<&mut LastCopyRects>,
+    hints: FrameHints,
+    tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    on_stream_ready: impl FnOnce(StreamingCompressedTiles),
+) -> IncrementalFrameResult {
+    filter_and_compress_incremental_streaming_with_tier(
+        arch::Tier::detect(),
+        data,
+        client,
+        surface,
+        metadata,
+        mode,
+        bands,
+        shadow,
+        last_copy_rects,
+        hints,
+        tile_cache,
+        compressor,
+        on_stream_ready,
+    )
+}
+
+/// Diffs `data` against `shadow` across `bands` (or the full frame when `bands`
+/// is `None`), optionally detects and applies 2D [`CopyRect`] blits, updates
+/// `shadow` for every changed `128x128` quadrant or `< 8`-row 1D strip, and
+/// streams only the dirty tiles (`incremental = true`) from `shadow`.
+#[instrument(skip_all, level = "debug")]
+#[allow(clippy::too_many_arguments)]
+pub fn filter_and_compress_incremental_streaming(
+    data: BufferPointer<u8>,
+    client: u64,
+    surface: u64,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    bands: Option<&[RowBand]>,
+    shadow: &mut ShadowBuffer,
+    tile_cache: Option<&mut ServerTileCache>,
+    compressor: &mut ShardingCompressor,
+    on_stream_ready: impl FnOnce(StreamingCompressedTiles),
+) -> IncrementalFrameResult {
+    filter_and_compress_incremental_streaming_with_hints(
+        data,
+        client,
+        surface,
+        metadata,
+        mode,
+        bands,
+        shadow,
+        None,
+        FrameHints::default(),
+        tile_cache,
+        compressor,
+        on_stream_ready,
+    )
+}
+
+#[instrument(skip_all, level = "debug")]
+pub fn filter_and_compress(
+    data: BufferPointer<u8>,
+    metadata: BufferMetadata,
+    mode: CompressionMode,
+    compressor: &mut ShardingCompressor,
+) -> CompressedTiles {
+    let mut streaming_opt = None;
+    filter_and_compress_full_streaming(
+        data,
+        0,
+        0,
+        metadata,
+        mode,
+        None,
+        None,
+        compressor,
+        |streaming| {
+            streaming_opt = Some(streaming);
+        },
+    );
+    let streaming = streaming_opt.unwrap();
+    let tile_rects = streaming.header.tile_rects;
+    let mut tiles: Vec<CompressedTile> = streaming.tiles.into_iter().collect();
+    tiles.sort_by_key(|t| t.tile_idx);
+    CompressedTiles {
+        metadata,
+        tile_rects,
+        tiles,
+    }
+}

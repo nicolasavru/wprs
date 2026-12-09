@@ -1,0 +1,37 @@
+[package]
+name = "wprs-replay"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[features]
+default = ["av1", "rav1d-asm"]
+av1 = ["dep:wprsc", "wprsc?/av1"]
+rav1d-asm = ["av1", "wprsc?/rav1d-asm"]
+
+[dependencies]
+anyhow.workspace = true
+bpaf.workspace = true
+bytemuck.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_derive.workspace = true
+serde_json.workspace = true
+speshka = { path = "../speshka", default-features = false, features = ["encode", "decode", "jpeg"] }
+tracing.workspace = true
+wprs-proto = { path = "../wprs-proto" }
+wprsc = { path = "../wprsc", default-features = false, optional = true }
+
+[dev-dependencies]
+png.workspace = true
+
+[[bin]]
+name = "wprs-replay"
+path = "src/bin/wprs-replay/main.rs"
+
+[[example]]
+name = "speshka-inspect"
+path = "examples/speshka-inspect/main.rs"
+
+[lints]
+workspace = true

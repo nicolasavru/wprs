@@ -12,7 +12,7 @@ export DH_VERBOSE = 1
 	dh $@
 
 override_dh_auto_build:
-	cargo build --profile=release-lto
+	cargo build --workspace --profile=release-lto
 
 # Skip `dh_dwz`: `dwz` multifile optimization moves shared DWARF into an
 # external `.dwz` file and rewrites cross-unit DIE references in a way that

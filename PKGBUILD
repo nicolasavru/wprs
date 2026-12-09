@@ -54,7 +54,7 @@ build() {
 	# rustc's linker cannot read without `-ffat-lto-objects`.
 	export CFLAGS="${CFLAGS:+$CFLAGS }-ffat-lto-objects"
 	export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-ffat-lto-objects"
-	cargo build --frozen --profile=release-lto
+	cargo build --workspace --frozen --profile=release-lto
 }
 
 package() {
