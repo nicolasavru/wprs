@@ -5778,6 +5778,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wprsc-web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "rkyv",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "speshka",
+ "tracing",
+ "wprs-proto",
+]
+
+[[package]]
 name = "wprsd"
 version = "0.1.0"
 dependencies = [

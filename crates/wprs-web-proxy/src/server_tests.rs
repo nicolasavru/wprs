@@ -348,11 +348,12 @@ async fn tcp_pam_auth_origin_rate_limit_launch_and_ws_bridge() {
         headers.get("cross-origin-embedder-policy").unwrap(),
         "require-corp"
     );
-    assert!(
-        std::str::from_utf8(&body)
-            .unwrap()
-            .contains("wprs Web Proxy")
-    );
+    let index_html = std::str::from_utf8(&body).unwrap();
+    if crate::static_assets::HAS_WEB_CLIENT_BUNDLE {
+        assert!(index_html.contains("wprs Remote Session"));
+    } else {
+        assert!(index_html.contains("wprs Web Proxy"));
+    }
 
     // 2. Unauthenticated /api/session fails with 401.
     let (status, _, _) = send_http(
@@ -942,6 +943,105 @@ async fn trust_proxy_honors_forwarded_proto_and_ip_rate_limit() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+
+    let _ = tx_stop.send(());
+    srv.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn http_serves_embedded_web_bundle_with_mime_and_coop_coep() {
+    let rig = make_rig(
+        "embedded-bundle",
+        Authenticator::None {
+            username: "tester".to_string(),
+        },
+        false,
+        true,
+        false,
+        false,
+    );
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let host = format!("127.0.0.1:{}", addr.port());
+    let (tx_stop, rx_stop) = oneshot::channel::<()>();
+    let srv = tokio::spawn(serve_tcp(tcp, None, Arc::clone(&rig.state), async {
+        let _ = rx_stop.await;
+    }));
+
+    let (status, headers, body) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header(header::HOST, &host)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(
+        headers.get("cross-origin-opener-policy").unwrap(),
+        "same-origin"
+    );
+    assert_eq!(
+        headers.get("cross-origin-embedder-policy").unwrap(),
+        "require-corp"
+    );
+    assert!(!body.is_empty());
+
+    if crate::static_assets::HAS_WEB_CLIENT_BUNDLE {
+        let (status, headers, main_body) = send_http(
+            TcpStream::connect(addr).await.unwrap(),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/main.js")
+                .header(header::HOST, &host)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).unwrap(),
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            headers.get("cross-origin-embedder-policy").unwrap(),
+            "require-corp"
+        );
+        assert!(!main_body.is_empty());
+
+        let (status, headers, wasm_body) = send_http(
+            TcpStream::connect(addr).await.unwrap(),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/wprsc_web.wasm")
+                .header(header::HOST, &host)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).unwrap(),
+            "application/wasm"
+        );
+        assert_eq!(
+            headers.get("cross-origin-opener-policy").unwrap(),
+            "same-origin"
+        );
+        assert_eq!(
+            headers.get("cross-origin-embedder-policy").unwrap(),
+            "require-corp"
+        );
+        assert!(wasm_body.starts_with(b"\0asm"));
+    }
 
     let _ = tx_stop.send(());
     srv.await.unwrap().unwrap();
