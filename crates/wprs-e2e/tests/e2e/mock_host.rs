@@ -6461,6 +6461,25 @@ impl MockHost {
             .expect("Mock host flush_clients failed.");
     }
 
+    pub fn set_default_output_refresh(&mut self, refresh_mhz: i32) {
+        let output = &self.state.default_output.0;
+        let old_mode = output
+            .current_mode()
+            .expect("MockHost default output must have a current mode.");
+        let new_mode = OutputMode {
+            size: old_mode.size,
+            refresh: refresh_mhz,
+        };
+        if old_mode != new_mode {
+            output.delete_mode(old_mode);
+        }
+        output.set_preferred(new_mode);
+        output.change_current_state(Some(new_mode), None, None, None);
+        self.display
+            .flush_clients()
+            .expect("Mock host flush_clients failed.");
+    }
+
     pub fn toplevel_z_order(&self, idx: usize) -> &[ObjectId] {
         let id = self.state.toplevels[idx].wl_surface().id();
         self.state

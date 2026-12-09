@@ -712,12 +712,14 @@ impl WprsServerState {
             let session = self.session_mut();
             session.complete_initial_sync_surface(surface_id);
             let _ = session.take_held_frame_callbacks(surface_id);
+            let _ = session.take_deferred_presentation_feedback(surface_id);
             return;
         };
         if !surface.is_alive() {
             let session = self.session_mut();
             session.complete_initial_sync_surface(surface_id);
             let _ = session.take_held_frame_callbacks(surface_id);
+            let _ = session.take_deferred_presentation_feedback(surface_id);
             return;
         }
 
@@ -737,7 +739,9 @@ impl WprsServerState {
 
         enum DeferredFlushOutcome {
             Sent,
-            Skipped,
+            Skipped {
+                mapped: bool,
+            },
             #[cfg(feature = "dmabuf")]
             ReadbackInFlight,
         }
@@ -746,12 +750,12 @@ impl WprsServerState {
             &surface,
             |surface_data| -> Result<DeferredFlushOutcome> {
                 let Some(locked_state) = surface_data.data_map.get::<LockedSurfaceState>() else {
-                    return Ok(DeferredFlushOutcome::Skipped);
+                    return Ok(DeferredFlushOutcome::Skipped { mapped: false });
                 };
                 let mut tracked_guard = locked_state.0.lock().unwrap();
                 let tracked = &mut *tracked_guard;
                 if !tracked.has_committed {
-                    return Ok(DeferredFlushOutcome::Skipped);
+                    return Ok(DeferredFlushOutcome::Skipped { mapped: false });
                 }
 
                 sync_subsurface_role(
@@ -904,7 +908,9 @@ impl WprsServerState {
                     && !children_dirty
                     && !icon_dirty
                 {
-                    return Ok(DeferredFlushOutcome::Skipped);
+                    return Ok(DeferredFlushOutcome::Skipped {
+                        mapped: tracked.state.buffer.is_some(),
+                    });
                 }
 
                 let unmapped_xdg_surface =
@@ -958,9 +964,18 @@ impl WprsServerState {
                     true,
                     &session.frame_backpressure,
                 );
-                self.release_held_frame_callbacks(surface_id);
+                let has_async_encode = self
+                    .encode_in_flight
+                    .as_ref()
+                    .is_some_and(|e| e.surface_id == surface_id);
+                self.complete_deferred_callbacks_and_presentation(
+                    &surface,
+                    surface_id,
+                    has_async_encode,
+                    true,
+                );
             },
-            Ok(DeferredFlushOutcome::Skipped) => {
+            Ok(DeferredFlushOutcome::Skipped { mapped }) => {
                 let session = self.session_mut();
                 session.complete_initial_sync_surface(surface_id);
                 session.sync_tree.record_commit(
@@ -971,7 +986,9 @@ impl WprsServerState {
                     true,
                     &session.frame_backpressure,
                 );
-                self.release_held_frame_callbacks(surface_id);
+                self.complete_deferred_callbacks_and_presentation(
+                    &surface, surface_id, false, mapped,
+                );
             },
             #[cfg(feature = "dmabuf")]
             Ok(DeferredFlushOutcome::ReadbackInFlight) => {
@@ -982,7 +999,9 @@ impl WprsServerState {
                 session.complete_initial_sync_surface(surface_id);
                 session.sync_tree.restore_dirty(drained_dirty);
                 Err::<(), _>(err).log_and_ignore(loc!());
-                self.release_held_frame_callbacks(surface_id);
+                self.complete_deferred_callbacks_and_presentation(
+                    &surface, surface_id, false, false,
+                );
             },
         }
     }
@@ -1917,14 +1936,21 @@ impl WprsServerState {
             mem::take(&mut session.touch),
         );
         self.seat.remove_touch();
+        let mut discarded_presentation = false;
         if let Some(in_flight) = &mut self.encode_in_flight {
             in_flight.discard_shadow = true;
+            if in_flight.presentation_feedback.take().is_some() {
+                discarded_presentation = true;
+            }
         }
         self.for_each_mapped_surface(|_, _, tracked| {
             tracked.pending_buffer_delta = None;
             tracked.pending_damage = PendingDamage::None;
         });
         for (surface_id, surface_state) in session.surfaces.drain() {
+            if !surface_state.presentation.is_empty() {
+                discarded_presentation = true;
+            }
             if let Some(held) = surface_state.held_frame_callbacks {
                 self.schedule_or_fire_frame_callbacks(
                     held.surface,
@@ -1933,6 +1959,9 @@ impl WprsServerState {
                     held.ready_at,
                 );
             }
+        }
+        if discarded_presentation {
+            let _ = self.dh.flush_clients();
         }
         // Dropping `session` discards all remaining per-session state
         // (`surfaces`, `frame_backpressure`, `heartbeat`, `last_pointer_pos`,
@@ -2954,6 +2983,7 @@ impl WprsServerState {
             },
             OutputEvent::Destroy(output) => {
                 let removed = self.outputs.remove(&output.id);
+                self.presentation_pacer.on_output_removed(output.id);
                 // Always prune `output.id` even if `Destroy` arrives before
                 // `zxdg_output_v1.done` unblocked `OutputEvent::New`.
                 self.remove_output_from_surfaces(
@@ -3001,7 +3031,8 @@ impl WprsServerState {
                 _ => {},
             }
         });
-        for (_, (_, global_id)) in old_outputs {
+        for (output_id, (_, global_id)) in old_outputs {
+            self.presentation_pacer.on_output_removed(output_id);
             self.dh.remove_global::<Self>(global_id);
         }
         self.refresh_target_framerate();
@@ -3506,6 +3537,9 @@ impl WprsServerState {
             self.session_mut().frame_backpressure.defer(surface_id);
             true
         } else {
+            if let Some(session) = self.session.as_mut() {
+                drop(session.take_deferred_presentation_feedback(surface_id));
+            }
             self.release_held_frame_callbacks(surface_id);
             false
         }

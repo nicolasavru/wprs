@@ -25,6 +25,7 @@ mod idle_notify;
 mod keyboard_shortcuts_inhibit;
 mod pointer_constraints;
 mod pointer_warp;
+mod presentation;
 mod surface;
 mod system_bell;
 mod tablet;
@@ -97,6 +98,10 @@ use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
+use wayland_protocols::wp::presentation_time::client::wp_presentation;
+use wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation;
+use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback;
+use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::WpPresentationFeedback;
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
 use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_dial_v2;
@@ -271,6 +276,39 @@ pub(super) enum WireTouchEvent {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
+pub(super) enum WirePresentationOutcome {
+    Presented {
+        tv_sec: u64,
+        tv_nsec: u32,
+        refresh: u32,
+        seq: u64,
+        flags: u32,
+    },
+    Discarded,
+}
+
+#[derive(Debug, Default, Clone, Eq, PartialEq)]
+pub(super) struct WirePresentationFeedback {
+    pub(super) sync_outputs: Vec<wayland_client::backend::ObjectId>,
+    pub(super) outcome: Option<WirePresentationOutcome>,
+}
+
+impl WirePresentationFeedback {
+    pub(super) fn timestamp_ns(&self) -> Option<u64> {
+        match self.outcome {
+            Some(WirePresentationOutcome::Presented {
+                tv_sec, tv_nsec, ..
+            }) => Some(
+                tv_sec
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(u64::from(tv_nsec)),
+            ),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub(super) enum WireRegistryEvent {
     Global {
         name: u32,
@@ -410,6 +448,9 @@ pub(super) struct WireClientData {
     pub(super) pointer_constraints: Option<ZwpPointerConstraintsV1>,
     pub(super) pointer_warp_global: Option<(u32, u32)>,
     pub(super) pointer_warp: Option<WpPointerWarpV1>,
+    pub(super) presentation_global: Option<(u32, u32)>,
+    pub(super) presentation: Option<WpPresentation>,
+    pub(super) presentation_clock_id: Option<u32>,
     pub(super) fixes_global: Option<(u32, u32)>,
     pub(super) fixes: Option<WlFixes>,
     pub(super) registry_events: Vec<WireRegistryEvent>,
@@ -624,6 +665,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WireClientData {
                     state.pointer_warp_global = Some((name, version));
                     state.pointer_warp =
                         Some(registry.bind::<WpPointerWarpV1, _, _>(name, version.min(1), qh, ()));
+                },
+                "wp_presentation" => {
+                    state.presentation_global = Some((name, version));
+                    state.presentation =
+                        Some(registry.bind::<WpPresentation, _, _>(name, version.min(2), qh, ()));
                 },
                 "wl_fixes" => {
                     state.fixes_global = Some((name, version));
@@ -1299,6 +1345,81 @@ impl Dispatch<wl_callback::WlCallback, u32> for WireClientData {
     ) {
         if matches!(event, wl_callback::Event::Done { .. }) {
             state.frame_callbacks_done.push(*tag);
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, Arc<Mutex<Option<u32>>>> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        timestamp_ms: &Arc<Mutex<Option<u32>>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { callback_data } = event {
+            *timestamp_ms.lock().unwrap() = Some(callback_data);
+        }
+    }
+}
+
+impl Dispatch<WpPresentation, ()> for WireClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpPresentation,
+        event: wp_presentation::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.presentation_clock_id = Some(clk_id);
+        }
+    }
+}
+
+impl Dispatch<WpPresentationFeedback, Arc<Mutex<WirePresentationFeedback>>> for WireClientData {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        record: &Arc<Mutex<WirePresentationFeedback>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let mut guard = record.lock().unwrap();
+        match event {
+            wp_presentation_feedback::Event::SyncOutput { output } => {
+                guard.sync_outputs.push(output.id());
+            },
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                seq_hi,
+                seq_lo,
+                flags,
+            } => {
+                let tv_sec = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                let seq = (u64::from(seq_hi) << 32) | u64::from(seq_lo);
+                let flags_raw = match flags {
+                    WEnum::Value(kind) => kind.bits(),
+                    WEnum::Unknown(raw) => raw,
+                };
+                guard.outcome = Some(WirePresentationOutcome::Presented {
+                    tv_sec,
+                    tv_nsec,
+                    refresh,
+                    seq,
+                    flags: flags_raw,
+                });
+            },
+            wp_presentation_feedback::Event::Discarded => {
+                guard.outcome = Some(WirePresentationOutcome::Discarded);
+            },
+            _ => {},
         }
     }
 }
