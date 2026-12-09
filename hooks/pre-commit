@@ -1,19 +1,25 @@
 #!/bin/sh
 set -eu
 
-if ! cargo +nightly fmt -- --check
+if ! cargo +nightly fmt --all -- --check
 then
-    echo "cargo +nightly fmt is complaining about something; run cargo +nightly fmt."
+    echo "cargo +nightly fmt is complaining about something; run cargo +nightly fmt --all."
     exit 1
 fi
 
-if ! cargo +nightly clippy --all-targets -- -D warnings
+if ! cargo +nightly clippy --workspace --all-targets -- -D warnings
 then
     echo "cargo +nightly clippy is complaining about something."
     exit 1
 fi
 
-if ! cargo test
+if ! cargo build --workspace --bins
+then
+    echo "Building workspace binaries failed."
+    exit 1
+fi
+
+if ! cargo test --workspace
 then
     echo "Some tests are failing."
     exit 1
@@ -21,7 +27,7 @@ fi
 
 # https://github.com/rust-lang/miri#using-miri
 # rustup +nightly component add miri
-if ! MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test
+if ! MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test -p speshka -p wprs-proto --lib
 then
     echo "Miri detected undefined behaviour."
     exit 1

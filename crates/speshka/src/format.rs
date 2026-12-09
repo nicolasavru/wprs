@@ -1,0 +1,3023 @@
+// Copyright 2025 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Pure-Rust wire types, validation bounds, and binary framing for `speshka`
+//! tiled pixel frames.
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::collections::BinaryHeap;
+use std::fmt;
+use std::io::Read;
+use std::io::Write;
+use std::mem;
+use std::num::NonZeroU8;
+use std::str::FromStr;
+
+use bytes::Buf;
+use bytes::BufMut;
+use crossbeam_channel::Receiver;
+use enum_as_inner::EnumAsInner;
+use num_enum::IntoPrimitive;
+use num_enum::TryFromPrimitive;
+use static_assertions::const_assert;
+use static_assertions::const_assert_eq;
+
+use crate::filtering::scroll::FrameHints;
+use crate::prelude::*;
+
+const_assert!(mem::size_of::<usize>() >= mem::size_of::<u32>());
+
+/// Pixel format for 32-bit little-endian BGRA / BGRX framebuffers.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, EnumAsInner, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+pub enum BufferFormat {
+    Argb8888 = 0,
+    Xrgb8888 = 1,
+}
+
+impl BufferFormat {
+    /// Returns `true` when byte 3 carries a meaningful alpha channel.
+    #[inline]
+    pub const fn has_alpha(self) -> bool {
+        matches!(self, Self::Argb8888)
+    }
+}
+
+/// Dimensions, row stride (in bytes), and pixel format of a 2D framebuffer.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct BufferMetadata {
+    pub width: i32,
+    pub height: i32,
+    pub stride: i32,
+    pub format: BufferFormat,
+}
+
+impl BufferMetadata {
+    /// Validates positive dimensions, 4-byte-aligned stride `>= width * 4`, and
+    /// a single buffer's signed 32-bit `wl_shm` byte size (leaving 63 bytes of
+    /// headroom so rounding that single buffer up to 64-byte slot alignment fits
+    /// in `i32`; does not bound the shared `SlotPool` across multiple buffers),
+    /// returning total buffer pixels (`height * stride / 4`).
+    pub fn validate(&self) -> Result<usize> {
+        const MAX_SHM_BUFFER_BYTES: i32 = i32::MAX - 63;
+
+        if self.width <= 0 || self.height <= 0 {
+            bail!("invalid buffer dimensions: {}x{}", self.width, self.height);
+        }
+        if self.stride % 4 != 0 {
+            bail!("buffer stride {} is not a multiple of 4", self.stride);
+        }
+        let min_stride = self
+            .width
+            .checked_mul(4)
+            .context(loc!(), "buffer width * 4 overflow")?;
+        if self.stride < min_stride {
+            bail!("buffer stride {} < width * 4 ({min_stride})", self.stride);
+        }
+        let byte_len = self
+            .height
+            .checked_mul(self.stride)
+            .filter(|&len| len <= MAX_SHM_BUFFER_BYTES)
+            .with_context(loc!(), || {
+                format!(
+                    "buffer byte size ({} * {}) exceeds wl_shm limit ({MAX_SHM_BUFFER_BYTES})",
+                    self.height, self.stride
+                )
+            })? as usize;
+        Ok(byte_len / 4)
+    }
+}
+
+/// Signed 2D damage rectangle in buffer-pixel coordinates (`(x, y)` origin,
+/// `(w, h)` size).
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Hash)]
+pub struct DamageRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl DamageRect {
+    #[inline]
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+}
+
+/// Frame dimensions, stride, and pixel format for the standalone `Encoder` API.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct FrameSpec {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: BufferFormat,
+}
+
+impl FrameSpec {
+    /// Creates a tightly packed (`stride == width * 4`) [`FrameSpec`].
+    pub fn tight(width: u32, height: u32, format: BufferFormat) -> Result<Self> {
+        let stride = width
+            .checked_mul(4)
+            .context(loc!(), "FrameSpec width * 4 overflow")?;
+        Self::new(width, height, stride, format)
+    }
+
+    /// Creates and validates a [`FrameSpec`] with an explicit row stride in bytes.
+    pub fn new(width: u32, height: u32, stride: u32, format: BufferFormat) -> Result<Self> {
+        let spec = Self {
+            width,
+            height,
+            stride,
+            format,
+        };
+        spec.metadata().location(loc!())?;
+        Ok(spec)
+    }
+
+    /// Converts this spec into a validated [`BufferMetadata`].
+    pub fn metadata(&self) -> Result<BufferMetadata> {
+        let width = i32::try_from(self.width).context(loc!(), "FrameSpec width exceeds i32")?;
+        let height = i32::try_from(self.height).context(loc!(), "FrameSpec height exceeds i32")?;
+        let stride = i32::try_from(self.stride).context(loc!(), "FrameSpec stride exceeds i32")?;
+        let metadata = BufferMetadata {
+            width,
+            height,
+            stride,
+            format: self.format,
+        };
+        metadata.validate().location(loc!())?;
+        Ok(metadata)
+    }
+
+    /// Returns the required minimum pixel slice length in bytes (`height * stride`).
+    pub fn byte_len(&self) -> Result<usize> {
+        let pixels = self
+            .metadata()
+            .location(loc!())?
+            .validate()
+            .location(loc!())?;
+        pixels
+            .checked_mul(4)
+            .context(loc!(), "FrameSpec byte_len overflow")
+    }
+}
+
+/// Per-frame options for standalone `Encoder` calls.
+#[derive(Debug, Copy, Clone)]
+pub struct EncodeOptions<'a> {
+    pub mode: CompressionMode,
+    pub damage: Option<&'a [DamageRect]>,
+    pub frame_seq: u64,
+    pub client: u64,
+    pub surface: u64,
+    pub hints: Option<&'a FrameHints>,
+}
+
+impl Default for EncodeOptions<'_> {
+    fn default() -> Self {
+        Self {
+            mode: CompressionMode::Lossless,
+            damage: None,
+            frame_seq: 0,
+            client: 0,
+            surface: 0,
+            hints: None,
+        }
+    }
+}
+
+impl<'a> EncodeOptions<'a> {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            mode: CompressionMode::Lossless,
+            damage: None,
+            frame_seq: 0,
+            client: 0,
+            surface: 0,
+            hints: None,
+        }
+    }
+
+    #[inline]
+    pub const fn with_mode(mut self, mode: CompressionMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    #[inline]
+    pub const fn with_damage(mut self, damage: &'a [DamageRect]) -> Self {
+        self.damage = Some(damage);
+        self
+    }
+
+    #[inline]
+    pub const fn with_frame_seq(mut self, frame_seq: u64) -> Self {
+        self.frame_seq = frame_seq;
+        self
+    }
+
+    #[inline]
+    pub const fn with_stream_ids(mut self, client: u64, surface: u64) -> Self {
+        self.client = client;
+        self.surface = surface;
+        self
+    }
+
+    #[inline]
+    pub const fn with_hints(mut self, hints: &'a FrameHints) -> Self {
+        self.hints = Some(hints);
+        self
+    }
+}
+
+/// Outcome returned by standalone `Decoder` frame decode methods.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DecodeResult {
+    pub header: RawBufferHeader,
+    pub tiles_decoded: usize,
+    pub copy_rects_applied: usize,
+}
+
+/// Minimum allowed JPEG quality for [`CompressionMode::Hybrid`].
+pub const MIN_JPEG_QUALITY: u8 = 1;
+
+/// Maximum allowed JPEG quality for [`CompressionMode::Hybrid`].
+pub const MAX_JPEG_QUALITY: u8 = 100;
+
+/// Default JPEG quality for [`CompressionMode::Hybrid`].
+pub const DEFAULT_JPEG_QUALITY: u8 = 90;
+
+/// Validated JPEG quality (`1..=100`, default `90`).
+///
+/// Wraps [`NonZeroU8`] so [`Option<JpegQuality>`] is 1 byte and serializes as a
+/// plain `u8` in `RawBuffer` frames.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct JpegQuality(NonZeroU8);
+
+const_assert_eq!(mem::size_of::<JpegQuality>(), 1);
+const_assert_eq!(mem::size_of::<Option<JpegQuality>>(), 1);
+
+impl JpegQuality {
+    pub const MIN: Self = Self(NonZeroU8::new(MIN_JPEG_QUALITY).unwrap());
+    pub const MAX: Self = Self(NonZeroU8::new(MAX_JPEG_QUALITY).unwrap());
+    pub const DEFAULT: Self = Self(NonZeroU8::new(DEFAULT_JPEG_QUALITY).unwrap());
+
+    #[inline]
+    pub const fn new_checked(value: u8) -> Option<Self> {
+        if value >= MIN_JPEG_QUALITY && value <= MAX_JPEG_QUALITY {
+            match NonZeroU8::new(value) {
+                Some(nz) => Some(Self(nz)),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn new(value: u8) -> Result<Self> {
+        Self::new_checked(value).with_context(loc!(), || {
+            format!(
+                "invalid JPEG quality {value}: expected {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
+            )
+        })
+    }
+
+    #[inline]
+    pub const fn get(self) -> u8 {
+        self.0.get()
+    }
+
+    #[inline]
+    pub const fn into_non_zero(self) -> NonZeroU8 {
+        self.0
+    }
+}
+
+impl Default for JpegQuality {
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TryFrom<u8> for JpegQuality {
+    type Error = anyhow::Error;
+
+    #[inline]
+    fn try_from(value: u8) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+impl From<JpegQuality> for u8 {
+    #[inline]
+    fn from(quality: JpegQuality) -> Self {
+        quality.get()
+    }
+}
+
+impl fmt::Display for JpegQuality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl FromStr for JpegQuality {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let value = u8::from_str(s).with_context(loc!(), || {
+            format!(
+                "invalid JPEG quality {s:?}: expected integer {MIN_JPEG_QUALITY}..={MAX_JPEG_QUALITY}"
+            )
+        })?;
+        Self::new(value)
+    }
+}
+
+/// Chroma subsampling mode for lossy TurboJPEG tiles in hybrid compression.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Default)]
+pub enum JpegSubsamp {
+    #[default]
+    Sub444,
+    Sub422,
+    Sub420,
+}
+
+#[cfg(feature = "jpeg")]
+impl From<JpegSubsamp> for turbojpeg::Subsamp {
+    fn from(subsamp: JpegSubsamp) -> Self {
+        match subsamp {
+            JpegSubsamp::Sub444 => Self::None,
+            JpegSubsamp::Sub422 => Self::Sub2x1,
+            JpegSubsamp::Sub420 => Self::Sub2x2,
+        }
+    }
+}
+
+impl fmt::Display for JpegSubsamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Sub444 => "444",
+            Self::Sub422 => "422",
+            Self::Sub420 => "420",
+        })
+    }
+}
+
+impl FromStr for JpegSubsamp {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "444" => Ok(Self::Sub444),
+            "422" => Ok(Self::Sub422),
+            "420" => Ok(Self::Sub420),
+            _ => bail!("invalid JPEG subsampling {s:?}: expected \"444\", \"422\", or \"420\""),
+        }
+    }
+}
+
+/// Frame compression mode: lossless or opt-in hybrid `TextSafe` TurboJPEG.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+pub enum CompressionMode {
+    #[default]
+    Lossless,
+    Hybrid {
+        quality: JpegQuality,
+        subsamp: JpegSubsamp,
+    },
+}
+
+impl CompressionMode {
+    pub const fn hybrid_default() -> Self {
+        Self::Hybrid {
+            quality: JpegQuality::DEFAULT,
+            subsamp: JpegSubsamp::Sub444,
+        }
+    }
+}
+
+/// Nominal 2D tile width in pixels.
+pub const TILE_W: usize = 256;
+
+/// Nominal 2D tile height in pixels.
+pub const TILE_H: usize = 256;
+
+/// Sub-tile quadrant width in pixels for incremental dirty-region skipping.
+pub const SUBTILE_W: usize = 128;
+
+/// Sub-tile quadrant height in pixels for incremental dirty-region skipping.
+pub const SUBTILE_H: usize = 128;
+
+/// Maximum pixels in any self-contained L2-resident tile (`256 * 256 = 65,536`,
+/// `192 KiB` packed 3-byte `SubGreen(BGR)` payload).
+pub const TILE_PIXELS: usize = TILE_W * TILE_H;
+
+/// Upper bound on planned tiles in a single [`RawBufferHeader`] (covers 8K
+/// down to `16x16` tiles while capping header memory at `<= 4 MiB`).
+pub const MAX_FRAME_TILES: usize = 262_144;
+
+/// Default client-local raw L1 tile cache budget in MiB (`256 MiB`, populated
+/// lazily on L2 cache hits; `0` disables L1).
+pub const DEFAULT_TILE_CACHE_L1_MIB: u32 = 256;
+
+/// Default connection-wide compressed S3-FIFO L2 tile cache budget in MiB
+/// (`256 MiB`; `0` disables the tile cache).
+pub const DEFAULT_TILE_CACHE_L2_MIB: u32 = 256;
+
+/// Hard upper bound on client-local raw L1 tile cache size in MiB (`4 GiB`).
+pub const MAX_TILE_CACHE_L1_MIB: u32 = 4096;
+
+/// Hard upper bound on negotiated compressed L2 tile cache size in MiB (`1 GiB`).
+pub const MAX_TILE_CACHE_L2_MIB: u32 = 1024;
+
+/// Default client-local raw L1 tile cache budget in bytes (`256 MiB`).
+pub const DEFAULT_TILE_CACHE_L1_BYTES: usize = DEFAULT_TILE_CACHE_L1_MIB as usize * 1024 * 1024;
+
+/// Default compressed S3-FIFO L2 tile cache budget in bytes (`256 MiB`).
+pub const DEFAULT_TILE_CACHE_L2_BYTES: usize = DEFAULT_TILE_CACHE_L2_MIB as usize * 1024 * 1024;
+
+/// Hard upper bound on client-local raw L1 tile cache budget in bytes (`4 GiB`).
+pub const MAX_TILE_CACHE_L1_BYTES: usize = MAX_TILE_CACHE_L1_MIB as usize * 1024 * 1024;
+
+/// Hard upper bound on negotiated compressed L2 tile cache budget in bytes (`1 GiB`).
+pub const MAX_TILE_CACHE_L2_BYTES: usize = MAX_TILE_CACHE_L2_MIB as usize * 1024 * 1024;
+
+/// Hard upper bound on live L2 tile cache slots (`262,144` slots, allowing a
+/// `256 MiB`..=`1 GiB` compressed L2 cache to store tens of thousands of tiles).
+pub const MAX_TILE_CACHE_SLOTS: usize = 262_144;
+
+/// Maximum number of `CachePut` slots admitted in a single frame (covers up to
+/// 16K frames while bounding the per-frame headroom `slot_id` range).
+pub const MAX_FRAME_CACHE_PUTS: usize = 8192;
+
+/// Hard upper bound on wire `slot_id` values (`live slots + per-frame headroom`),
+/// enforced before indexing or growing cache tables on untrusted wire streams.
+pub const MAX_WIRE_TILE_CACHE_SLOTS: usize = MAX_TILE_CACHE_SLOTS + MAX_FRAME_CACHE_PUTS;
+
+/// Fixed deterministic per-slot metadata byte charge added to every L2 entry's
+/// compressed payload size so tiny payloads still account for slot overhead.
+pub const L2_SLOT_OVERHEAD_BYTES: usize = 128;
+
+const_assert!(MAX_WIRE_TILE_CACHE_SLOTS <= (1 << 21));
+
+/// Negotiated connection-wide compressed S3-FIFO L2 tile cache configuration
+/// echoed on in-band [`RawBufferHeader::reset_tile_cache`] resets.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct TileCacheConfig {
+    pub l2_budget_bytes: u32,
+    pub max_slots: u32,
+}
+
+impl TileCacheConfig {
+    pub const DISABLED: Self = Self {
+        l2_budget_bytes: 0,
+        max_slots: 0,
+    };
+
+    pub const DEFAULT: Self = Self {
+        l2_budget_bytes: DEFAULT_TILE_CACHE_L2_BYTES as u32,
+        max_slots: Self::default_max_slots(DEFAULT_TILE_CACHE_L2_BYTES) as u32,
+    };
+
+    /// Computes the default live L2 slot cap for `l2_budget_bytes` (`~2 KiB`
+    /// average minimum tile granularity, bounded to `[64, MAX_TILE_CACHE_SLOTS]`).
+    #[inline]
+    pub const fn default_max_slots(l2_budget_bytes: usize) -> usize {
+        if l2_budget_bytes == 0 {
+            return 0;
+        }
+        let est = l2_budget_bytes / 2048;
+        if est < 64 {
+            64
+        } else if est > MAX_TILE_CACHE_SLOTS {
+            MAX_TILE_CACHE_SLOTS
+        } else {
+            est
+        }
+    }
+
+    #[inline]
+    pub const fn from_l2_bytes(l2_budget_bytes: usize) -> Self {
+        let clamped = if l2_budget_bytes > MAX_TILE_CACHE_L2_BYTES {
+            MAX_TILE_CACHE_L2_BYTES
+        } else {
+            l2_budget_bytes
+        };
+        if clamped == 0 {
+            Self::DISABLED
+        } else {
+            Self {
+                l2_budget_bytes: clamped as u32,
+                max_slots: Self::default_max_slots(clamped) as u32,
+            }
+        }
+    }
+
+    pub fn new(l2_budget_bytes: u32, max_slots: u32) -> Result<Self> {
+        let cfg = Self {
+            l2_budget_bytes,
+            max_slots,
+        };
+        cfg.validate().location(loc!())?;
+        Ok(cfg)
+    }
+
+    pub fn validate(self) -> Result<()> {
+        if self.l2_budget_bytes == 0 {
+            if self.max_slots != 0 {
+                bail!(
+                    "invalid TileCacheConfig: l2_budget_bytes=0 requires max_slots=0 (got {})",
+                    self.max_slots
+                );
+            }
+            return Ok(());
+        }
+        if self.l2_budget_bytes as usize > MAX_TILE_CACHE_L2_BYTES {
+            bail!(
+                "invalid TileCacheConfig l2_budget_bytes {} exceeds MAX_TILE_CACHE_L2_BYTES ({MAX_TILE_CACHE_L2_BYTES})",
+                self.l2_budget_bytes
+            );
+        }
+        if self.max_slots == 0 || self.max_slots as usize > MAX_TILE_CACHE_SLOTS {
+            bail!(
+                "invalid TileCacheConfig max_slots {}: expected 1..={MAX_TILE_CACHE_SLOTS}",
+                self.max_slots
+            );
+        }
+        Ok(())
+    }
+
+    /// Sanitizes an untrusted client-supplied [`TileCacheConfig`] into valid
+    /// server bounds (`0` on either field disables the cache).
+    #[inline]
+    pub const fn clamped(self) -> Self {
+        if self.l2_budget_bytes == 0 || self.max_slots == 0 {
+            return Self::DISABLED;
+        }
+        let l2 = if self.l2_budget_bytes as usize > MAX_TILE_CACHE_L2_BYTES {
+            MAX_TILE_CACHE_L2_BYTES as u32
+        } else {
+            self.l2_budget_bytes
+        };
+        let slots = if self.max_slots as usize > MAX_TILE_CACHE_SLOTS {
+            MAX_TILE_CACHE_SLOTS as u32
+        } else {
+            self.max_slots
+        };
+        Self {
+            l2_budget_bytes: l2,
+            max_slots: slots,
+        }
+    }
+
+    #[inline]
+    pub const fn is_enabled(self) -> bool {
+        self.l2_budget_bytes > 0 && self.max_slots > 0
+    }
+
+    /// Maximum `CachePut` tiles permitted in a single frame for this config.
+    #[inline]
+    pub const fn max_frame_puts(self) -> usize {
+        if !self.is_enabled() {
+            0
+        } else if (self.max_slots as usize) < MAX_FRAME_CACHE_PUTS {
+            self.max_slots as usize
+        } else {
+            MAX_FRAME_CACHE_PUTS
+        }
+    }
+
+    /// Exclusive upper bound on wire `slot_id`s (`live slots + per-frame headroom`).
+    #[inline]
+    pub const fn slot_id_limit(self) -> usize {
+        if !self.is_enabled() {
+            0
+        } else {
+            self.max_slots as usize + self.max_frame_puts()
+        }
+    }
+
+    /// S3-FIFO `Small` FIFO target byte cap (`10%` of `l2_budget_bytes`, at least 1 B).
+    #[inline]
+    pub const fn small_budget_bytes(self) -> usize {
+        if !self.is_enabled() {
+            0
+        } else {
+            let ten_pct = self.l2_budget_bytes as usize / 10;
+            if ten_pct == 0 { 1 } else { ten_pct }
+        }
+    }
+
+    pub const WIRE_LEN: usize = 8;
+
+    pub fn put_to(self, buf: &mut &mut [u8]) {
+        buf.put_u32(self.l2_budget_bytes);
+        buf.put_u32(self.max_slots);
+    }
+
+    pub fn get_from(buf: &mut &[u8]) -> Result<Self> {
+        let cfg = Self {
+            l2_budget_bytes: buf.get_u32(),
+            max_slots: buf.get_u32(),
+        };
+        cfg.validate().location(loc!())?;
+        Ok(cfg)
+    }
+}
+
+impl Default for TileCacheConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Which region of a cached tile slot a [`TilePayload::CacheHit`] copies.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+pub enum CacheHitRegion {
+    /// Entire cached tile (`rect.w == slot.w && rect.h == slot.h`).
+    Full = 0,
+    /// Top-left `<= 128x128` quadrant of a cached splittable tile.
+    TopLeft = 1,
+    /// Top-right `<= 128x128` quadrant of a cached tile with `slot.w > 128`.
+    TopRight = 2,
+    /// Bottom-left `<= 128x128` quadrant of a cached tile with `slot.h > 128`.
+    BottomLeft = 3,
+    /// Bottom-right `<= 128x128` quadrant of a cached tile with `slot.w > 128 && slot.h > 128`.
+    BottomRight = 4,
+}
+
+const CACHE_REGION_SHIFT: u32 = 21;
+const CACHE_SLOT_MASK: u32 = (1u32 << CACHE_REGION_SHIFT) - 1;
+
+#[inline]
+pub fn decode_tag<T: TryFrom<u8>>(raw: u8, label: &str) -> Result<T> {
+    T::try_from(raw).map_err(|_| anyhow!("invalid {label} tag: {raw}"))
+}
+
+#[inline]
+fn validate_cache_slot_id(slot_id: u32) -> Result<()> {
+    if slot_id as usize >= MAX_WIRE_TILE_CACHE_SLOTS {
+        bail!("tile cache slot_id {slot_id} out of range (max {MAX_WIRE_TILE_CACHE_SLOTS})");
+    }
+    Ok(())
+}
+
+/// Admission metadata carried by a `CachePut` [`CompressedTile`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct CachePut {
+    pub slot_id: u32,
+    /// When `true`, S3-FIFO admits this tile directly into `Main` (ghost hit on
+    /// encoder); otherwise into `Small`.
+    pub admit_main: bool,
+}
+
+impl CachePut {
+    #[inline]
+    pub const fn small(slot_id: u32) -> Self {
+        Self {
+            slot_id,
+            admit_main: false,
+        }
+    }
+
+    #[inline]
+    pub const fn main(slot_id: u32) -> Self {
+        Self {
+            slot_id,
+            admit_main: true,
+        }
+    }
+}
+
+/// Compact wire reference to a cached tile slot (or one of its `128x128`
+/// quadrants), packed into 24 bits (`21`-bit `slot_id` + `3`-bit `region`).
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct CacheHitRef {
+    pub slot_id: u32,
+    pub region: CacheHitRegion,
+}
+
+impl CacheHitRef {
+    #[inline]
+    pub fn to_u24(self) -> Result<u32> {
+        validate_cache_slot_id(self.slot_id).location(loc!())?;
+        Ok(self.slot_id | (u32::from(u8::from(self.region)) << CACHE_REGION_SHIFT))
+    }
+
+    #[inline]
+    pub fn from_u24(raw: u32) -> Result<Self> {
+        if raw > 0x00FF_FFFF {
+            bail!("CacheHitRef raw value {raw:#010x} exceeds 24 bits");
+        }
+        let region_bits = (raw >> CACHE_REGION_SHIFT) as u8;
+        let region = decode_tag(region_bits, "CacheHitRegion")?;
+        let slot_id = raw & CACHE_SLOT_MASK;
+        validate_cache_slot_id(slot_id).location(loc!())?;
+        Ok(Self { slot_id, region })
+    }
+
+    /// Validates that `self` is compatible with destination tile `rect`.
+    #[inline]
+    pub fn validate_for_rect(self, rect: TileRect) -> Result<()> {
+        validate_cache_slot_id(self.slot_id).location(loc!())?;
+        if self.region != CacheHitRegion::Full
+            && (rect.w > SUBTILE_W as u32 || rect.h > SUBTILE_H as u32)
+        {
+            bail!(
+                "quadrant CacheHitRegion::{:?} incompatible with tile rect {rect:?}",
+                self.region
+            );
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+pub fn write_fixed<const N: usize, W: Write>(
+    stream: &mut W,
+    encode: impl FnOnce(&mut &mut [u8]),
+) -> Result<()> {
+    let mut buf = [0u8; N];
+    let mut cur = buf.as_mut_slice();
+    encode(&mut cur);
+    assert_eq!(cur.remaining_mut(), 0, "fixed {N}-byte write underflowed");
+    stream.write_all(&buf).location(loc!())
+}
+
+#[inline]
+pub fn read_fixed<const N: usize, R: Read, T>(
+    stream: &mut R,
+    decode: impl FnOnce(&mut &[u8]) -> Result<T>,
+) -> Result<T> {
+    let mut buf = [0u8; N];
+    stream.read_exact(&mut buf).location(loc!())?;
+    let mut cur = buf.as_slice();
+    let val = decode(&mut cur)?;
+    assert_eq!(
+        cur.remaining(),
+        0,
+        "fixed {N}-byte read left trailing bytes"
+    );
+    Ok(val)
+}
+
+#[inline]
+fn read_u24<R: Read>(stream: &mut R) -> Result<u32> {
+    read_fixed::<3, _, _>(stream, |cur| Ok(cur.get_uint(3) as u32))
+}
+
+/// Returns the exact bitpacked index byte length for `n_pixels` pixels indexed
+/// into an `n_colors`-entry palette (`1`/`2`/`4`/`8` bpp for `2`/`3..=4`/
+/// `5..=16`/`17..=256` colors).
+#[inline]
+pub fn packed_palette_indices_len(n_pixels: usize, n_colors: usize) -> usize {
+    if n_colors <= 1 {
+        0
+    } else if n_colors <= 2 {
+        n_pixels.div_ceil(8)
+    } else if n_colors <= 4 {
+        n_pixels.div_ceil(4)
+    } else if n_colors <= 16 {
+        n_pixels.div_ceil(2)
+    } else {
+        n_pixels
+    }
+}
+
+pub trait Framed: Sized {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()>;
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self>;
+}
+
+impl Framed for u8 {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        stream.write_all(&[*self]).location(loc!())
+    }
+
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
+        read_fixed::<1, _, _>(stream, |cur| Ok(cur.get_u8()))
+    }
+}
+
+#[inline]
+fn read_tag<T: TryFrom<u8>, R: Read>(stream: &mut R, label: &str) -> Result<T> {
+    decode_tag(u8::framed_read(stream).location(loc!())?, label)
+}
+
+impl Framed for u32 {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        stream.write_all(&self.to_be_bytes()).location(loc!())
+    }
+
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
+        read_fixed::<4, _, _>(stream, |cur| Ok(cur.get_u32()))
+    }
+}
+
+impl Framed for u64 {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        stream.write_all(&self.to_be_bytes()).location(loc!())
+    }
+
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
+        read_fixed::<8, _, _>(stream, |cur| Ok(cur.get_u64()))
+    }
+}
+
+impl Framed for usize {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        u32::try_from(*self)
+            .context(loc!(), "framed usize exceeds u32::MAX")?
+            .framed_write(stream)
+    }
+
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
+        u32::framed_read(stream).map(|u| u as Self)
+    }
+}
+
+fn read_exact_vec_with_cap<R: Read>(
+    stream: &mut R,
+    len: usize,
+    initial_cap: usize,
+) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(initial_cap);
+    let read = stream
+        .take(len as u64)
+        .read_to_end(&mut buf)
+        .location(loc!())?;
+    if read != len {
+        bail!("unexpected EOF reading framed bytes: expected {len} bytes, got {read}");
+    }
+    Ok(buf)
+}
+
+/// Reads an exact known `len` bytes from `stream` into an exact-capacity
+/// `Vec<u8>` without zero-filling or reallocating.
+fn read_exact_vec<R: Read>(stream: &mut R, len: usize) -> Result<Vec<u8>> {
+    read_exact_vec_with_cap(stream, len, len)
+}
+
+/// Reads an exact known `len` bytes from `stream`, capping initial capacity so
+/// truncated streams with large length headers cannot trigger oversized
+/// pre-allocations.
+pub fn read_exact_vec_capped<R: Read>(stream: &mut R, len: usize) -> Result<Vec<u8>> {
+    read_exact_vec_with_cap(stream, len, len.min(TILE_PIXELS))
+}
+
+/// Reads a `u32`-length-prefixed byte vector after enforcing `len <= max_len`
+/// before allocating.
+fn read_bounded_vec<R: Read>(stream: &mut R, max_len: usize) -> Result<Vec<u8>> {
+    let len = u32::framed_read(stream).location(loc!())? as usize;
+    if len > max_len {
+        bail!("framed payload length {len} exceeds maximum {max_len}");
+    }
+    read_exact_vec(stream, len)
+}
+
+/// Reads a `u32`-length-prefixed byte vector whose length must equal
+/// `expected_len` before allocating.
+fn read_exact_len_vec<R: Read>(
+    stream: &mut R,
+    expected_len: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let len = u32::framed_read(stream).location(loc!())? as usize;
+    if len != expected_len {
+        bail!("{label} len {len} != expected {expected_len}");
+    }
+    read_exact_vec(stream, len)
+}
+
+/// Hard upper bound on uncompressed framed byte-vector payload size (64 MiB).
+pub const MAX_OBJECT_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+const_assert!(MAX_OBJECT_UNCOMPRESSED_BYTES <= u32::MAX as usize);
+
+impl Framed for Vec<u8> {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        if self.len() > MAX_OBJECT_UNCOMPRESSED_BYTES {
+            bail!(
+                "Framed byte vector length {} exceeds MAX_OBJECT_UNCOMPRESSED_BYTES ({MAX_OBJECT_UNCOMPRESSED_BYTES}).",
+                self.len()
+            );
+        }
+        self.len().framed_write(stream).location(loc!())?;
+        stream.write_all(self).location(loc!())?;
+        Ok(())
+    }
+
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
+        let len = u32::framed_read(stream).location(loc!())? as usize;
+        if len > MAX_OBJECT_UNCOMPRESSED_BYTES {
+            bail!(
+                "Framed byte vector length {len} exceeds MAX_OBJECT_UNCOMPRESSED_BYTES ({MAX_OBJECT_UNCOMPRESSED_BYTES})."
+            );
+        }
+        read_exact_vec_capped(stream, len)
+    }
+}
+
+/// Wire compression tag shared by framed objects and [`EncodedBytes`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+pub enum CompressionTag {
+    Uncompressed = 0,
+    Zstd = 1,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct RowBand {
+    pub y0: u32,
+    pub y1: u32,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct TileRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+const TILE_RECT_LEN: usize = 16;
+
+impl TileRect {
+    /// Returns the pixel count if non-empty and within [`TILE_PIXELS`].
+    #[inline]
+    pub fn checked_pixels(self) -> Result<usize> {
+        if self.w == 0 || self.h == 0 {
+            bail!("empty TileRect: {self:?}");
+        }
+        let pixels = u64::from(self.w)
+            .checked_mul(u64::from(self.h))
+            .context(loc!(), "TileRect pixel count overflow")?;
+        if pixels > TILE_PIXELS as u64 {
+            bail!("TileRect {self:?} pixel count {pixels} exceeds TILE_PIXELS ({TILE_PIXELS})");
+        }
+        Ok(pixels as usize)
+    }
+
+    #[inline]
+    fn checked_end(self) -> Result<(u32, u32)> {
+        let x1 = self
+            .x
+            .checked_add(self.w)
+            .context(loc!(), "TileRect x + w overflow")?;
+        let y1 = self
+            .y
+            .checked_add(self.h)
+            .context(loc!(), "TileRect y + h overflow")?;
+        Ok((x1, y1))
+    }
+
+    /// Validates that `self` is non-empty, within [`TILE_PIXELS`], and strictly
+    /// inside `[0, width) x [0, height)` without integer overflow.
+    #[inline]
+    pub fn validate_in_bounds(self, width: u32, height: u32) -> Result<usize> {
+        let pixels = self.checked_pixels().location(loc!())?;
+        let (x1, y1) = self.checked_end().location(loc!())?;
+        if x1 > width || y1 > height {
+            bail!("TileRect {self:?} out of bounds for {width}x{height}");
+        }
+        Ok(pixels)
+    }
+
+    /// Returns `true` if `self` and `other` share at least one pixel.
+    #[inline]
+    pub fn overlaps(self, other: Self) -> bool {
+        let ax0 = u64::from(self.x);
+        let ax1 = ax0 + u64::from(self.w);
+        let ay0 = u64::from(self.y);
+        let ay1 = ay0 + u64::from(self.h);
+
+        let bx0 = u64::from(other.x);
+        let bx1 = bx0 + u64::from(other.w);
+        let by0 = u64::from(other.y);
+        let by1 = by0 + u64::from(other.h);
+
+        ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+    }
+
+    fn write_framed<W: Write>(self, stream: &mut W) -> Result<()> {
+        write_fixed::<TILE_RECT_LEN, _>(stream, |cur| {
+            cur.put_u32(self.x);
+            cur.put_u32(self.y);
+            cur.put_u32(self.w);
+            cur.put_u32(self.h);
+        })
+    }
+
+    fn read_framed<R: Read>(stream: &mut R) -> Result<(Self, usize)> {
+        let rect = read_fixed::<TILE_RECT_LEN, _, _>(stream, |cur| {
+            Ok(Self {
+                x: cur.get_u32(),
+                y: cur.get_u32(),
+                w: cur.get_u32(),
+                h: cur.get_u32(),
+            })
+        })?;
+        let pixels = rect.checked_pixels().location(loc!())?;
+        Ok((rect, pixels))
+    }
+}
+
+/// Maximum number of disjoint 2D [`CopyRect`] blits carried by a single
+/// incremental frame.
+pub const MAX_COPY_RECTS: usize = 4;
+
+/// 2D pixel-copy blit region replayed before decoding incremental tiles.
+///
+/// Copies the `w x h` rectangle at `(src_x, src_y)` to `(dst_x, dst_y)` within
+/// the surface buffer. Pure vertical scrolling is the special case
+/// `src_x == dst_x` (`dx == 0, dy != 0`).
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct CopyRect {
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+const COPY_RECT_LEN: usize = 24;
+
+impl CopyRect {
+    /// Validates that `self` is non-empty, has non-zero displacement, and has
+    /// both source and destination rectangles strictly inside
+    /// `[0, buf_width) x [0, buf_height)` without integer overflow.
+    #[inline]
+    pub fn validate_in_bounds(self, buf_width: u32, buf_height: u32) -> Result<()> {
+        if self.w == 0 || self.h == 0 {
+            bail!("empty CopyRect: {self:?}");
+        }
+        if self.src_x == self.dst_x && self.src_y == self.dst_y {
+            bail!("zero displacement in CopyRect: {self:?}");
+        }
+        let (src_x1, src_y1) = self.src_rect().checked_end().location(loc!())?;
+        let (dst_x1, dst_y1) = self.dst_rect().checked_end().location(loc!())?;
+        if src_x1 > buf_width || src_y1 > buf_height || dst_x1 > buf_width || dst_y1 > buf_height {
+            bail!("CopyRect {self:?} out of bounds for {buf_width}x{buf_height}");
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when this blit is a pure vertical scroll (`dx == 0, dy != 0`).
+    #[inline]
+    pub const fn is_pure_vertical(self) -> bool {
+        self.src_x == self.dst_x && self.src_y != self.dst_y
+    }
+
+    /// Returns `true` when this blit is a pure horizontal scroll (`dx != 0, dy == 0`).
+    #[inline]
+    pub const fn is_pure_horizontal(self) -> bool {
+        self.src_x != self.dst_x && self.src_y == self.dst_y
+    }
+
+    /// Returns the horizontal displacement `dst_x - src_x`.
+    #[inline]
+    pub const fn dx(self) -> i64 {
+        self.dst_x as i64 - self.src_x as i64
+    }
+
+    /// Returns the vertical displacement `dst_y - src_y`.
+    #[inline]
+    pub const fn dy(self) -> i64 {
+        self.dst_y as i64 - self.src_y as i64
+    }
+
+    /// Returns the copied pixel area `w * h`.
+    #[inline]
+    pub const fn area(self) -> u64 {
+        self.w as u64 * self.h as u64
+    }
+
+    /// Returns the source rectangle read by this blit as a 2D pixel rectangle
+    /// (`w * h` may exceed [`TILE_PIXELS`]).
+    #[inline]
+    pub const fn src_rect(self) -> TileRect {
+        TileRect {
+            x: self.src_x,
+            y: self.src_y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    /// Returns the destination rectangle overwritten by this blit as a 2D pixel
+    /// rectangle (`w * h` may exceed [`TILE_PIXELS`]).
+    #[inline]
+    pub const fn dst_rect(self) -> TileRect {
+        TileRect {
+            x: self.dst_x,
+            y: self.dst_y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    /// Returns the bounding box enclosing `src_rect U dst_rect`.
+    ///
+    /// Caller must have validated `self` via [`Self::validate_in_bounds`].
+    #[inline]
+    pub fn footprint(self) -> TileRect {
+        let x0 = self.src_x.min(self.dst_x);
+        let y0 = self.src_y.min(self.dst_y);
+        let x1 = (self.src_x + self.w).max(self.dst_x + self.w);
+        let y1 = (self.src_y + self.h).max(self.dst_y + self.h);
+        TileRect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }
+    }
+
+    /// Returns the destination rectangle in buffer-space damage coordinates.
+    ///
+    /// Caller must have validated `self` against a valid [`BufferMetadata`].
+    #[inline]
+    pub const fn dst_damage_rect(self) -> DamageRect {
+        DamageRect::new(
+            self.dst_x as i32,
+            self.dst_y as i32,
+            self.w as i32,
+            self.h as i32,
+        )
+    }
+
+    fn write_framed<W: Write>(self, stream: &mut W) -> Result<()> {
+        write_fixed::<COPY_RECT_LEN, _>(stream, |cur| {
+            cur.put_u32(self.src_x);
+            cur.put_u32(self.src_y);
+            cur.put_u32(self.dst_x);
+            cur.put_u32(self.dst_y);
+            cur.put_u32(self.w);
+            cur.put_u32(self.h);
+        })
+    }
+
+    fn read_framed<R: Read>(stream: &mut R) -> Result<Self> {
+        read_fixed::<COPY_RECT_LEN, _, _>(stream, |cur| {
+            Ok(Self {
+                src_x: cur.get_u32(),
+                src_y: cur.get_u32(),
+                dst_x: cur.get_u32(),
+                dst_y: cur.get_u32(),
+                w: cur.get_u32(),
+                h: cur.get_u32(),
+            })
+        })
+    }
+}
+
+/// Validates a frame's [`CopyRect`] list: at most [`MAX_COPY_RECTS`] entries,
+/// every entry valid and in-bounds for `buf_width x buf_height`, and pairwise
+/// disjoint `(src_i U dst_i)` bounding-box footprints so multi-pane blits are
+/// order-independent and parallel-safe.
+pub fn validate_copy_rects(copy_rects: &[CopyRect], buf_width: u32, buf_height: u32) -> Result<()> {
+    if copy_rects.len() > MAX_COPY_RECTS {
+        bail!(
+            "copy_rects len {} exceeds MAX_COPY_RECTS ({MAX_COPY_RECTS})",
+            copy_rects.len()
+        );
+    }
+    let mut footprints = [TileRect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    }; MAX_COPY_RECTS];
+    for (i, &cr) in copy_rects.iter().enumerate() {
+        cr.validate_in_bounds(buf_width, buf_height)
+            .location(loc!())?;
+        let fp = cr.footprint();
+        for (j, &prev_fp) in footprints[..i].iter().enumerate() {
+            if fp.overlaps(prev_fp) {
+                bail!(
+                    "overlapping CopyRect footprints at indices {j} and {i}: {:?} vs {:?}",
+                    copy_rects[j],
+                    cr
+                );
+            }
+        }
+        footprints[i] = fp;
+    }
+    Ok(())
+}
+
+/// Shared 37-byte big-endian prefix for [`RawBufferHeader`] and video frames:
+/// `frame_seq (8) | client (8) | surface (8) | width (4) | height (4) | stride (4) | format (1)`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct FrameHeaderPrefix {
+    pub frame_seq: u64,
+    pub client: u64,
+    pub surface: u64,
+    pub metadata: BufferMetadata,
+}
+
+impl FrameHeaderPrefix {
+    pub fn put(
+        frame_seq: u64,
+        client: u64,
+        surface: u64,
+        metadata: BufferMetadata,
+        buf: &mut impl BufMut,
+    ) {
+        buf.put_u64(frame_seq);
+        buf.put_u64(client);
+        buf.put_u64(surface);
+        buf.put_i32(metadata.width);
+        buf.put_i32(metadata.height);
+        buf.put_i32(metadata.stride);
+        buf.put_u8(metadata.format.into());
+    }
+
+    pub fn get_from(buf: &mut impl Buf) -> Result<Self> {
+        let frame_seq = buf.get_u64();
+        let client = buf.get_u64();
+        let surface = buf.get_u64();
+        let width = buf.get_i32();
+        let height = buf.get_i32();
+        let stride = buf.get_i32();
+        let format = decode_tag(buf.get_u8(), "BufferFormat")?;
+        let metadata = BufferMetadata {
+            width,
+            height,
+            stride,
+            format,
+        };
+        metadata.validate().location(loc!())?;
+        Ok(Self {
+            frame_seq,
+            client,
+            surface,
+            metadata,
+        })
+    }
+}
+
+#[inline]
+fn validate_tile_count(n_tiles: usize, width: u32, height: u32) -> Result<()> {
+    let max_tiles = (u64::from(width) * u64::from(height)).min(MAX_FRAME_TILES as u64);
+    if n_tiles as u64 > max_tiles {
+        bail!("tile count {n_tiles} exceeds maximum {max_tiles} for {width}x{height}");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct RawBufferHeader {
+    pub frame_seq: u64,
+    pub client: u64,
+    pub surface: u64,
+    pub metadata: BufferMetadata,
+    pub incremental: bool,
+    pub copy_rects: Vec<CopyRect>,
+    /// When `Some(cfg)`, the decoder resets its connection-wide tile cache in
+    /// band to `cfg` (subject to its local cap) before decoding any tiles in
+    /// this frame.
+    pub reset_tile_cache: Option<TileCacheConfig>,
+    /// Monotonic tile-cache sequence number assigned by the encoder to each
+    /// frame that participates in the active RAM tile-cache session (`0` when
+    /// the tile cache is disabled or untracked).
+    pub cache_seq: u64,
+    pub tile_rects: Vec<TileRect>,
+}
+
+pub const RAW_BUFFER_HEADER_LEN: usize = 42;
+const HEADER_FLAG_INCREMENTAL: u8 = 0x01;
+const HEADER_FLAG_COPY_RECTS: u8 = 0x02;
+const HEADER_FLAG_RESET_TILE_CACHE: u8 = 0x04;
+const HEADER_FLAG_CACHE_SEQ: u8 = 0x08;
+const HEADER_FLAGS_VALID: u8 = HEADER_FLAG_INCREMENTAL
+    | HEADER_FLAG_COPY_RECTS
+    | HEADER_FLAG_RESET_TILE_CACHE
+    | HEADER_FLAG_CACHE_SEQ;
+
+impl RawBufferHeader {
+    /// Validates buffer metadata, `CopyRect` invariants, `TileCacheConfig`
+    /// reset bounds, tile count, and per-tile rectangle bounds.
+    pub fn validate(&self) -> Result<()> {
+        self.metadata.validate().location(loc!())?;
+        let width = self.metadata.width as u32;
+        let height = self.metadata.height as u32;
+        if !self.copy_rects.is_empty() {
+            if !self.incremental {
+                bail!("non-incremental RawBufferHeader cannot carry CopyRects");
+            }
+            validate_copy_rects(&self.copy_rects, width, height).location(loc!())?;
+        }
+        if let Some(cfg) = self.reset_tile_cache {
+            cfg.validate().location(loc!())?;
+        }
+        validate_tile_count(self.tile_rects.len(), width, height).location(loc!())?;
+        for &rect in &self.tile_rects {
+            rect.validate_in_bounds(width, height).location(loc!())?;
+        }
+        Ok(())
+    }
+}
+
+impl Framed for RawBufferHeader {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        self.validate().location(loc!())?;
+        let mut flags = 0u8;
+        if self.incremental {
+            flags |= HEADER_FLAG_INCREMENTAL;
+        }
+        if !self.copy_rects.is_empty() {
+            flags |= HEADER_FLAG_COPY_RECTS;
+        }
+        if self.reset_tile_cache.is_some() {
+            flags |= HEADER_FLAG_RESET_TILE_CACHE;
+        }
+        if self.cache_seq != 0 {
+            flags |= HEADER_FLAG_CACHE_SEQ;
+        }
+        write_fixed::<RAW_BUFFER_HEADER_LEN, _>(stream, |cur| {
+            FrameHeaderPrefix::put(
+                self.frame_seq,
+                self.client,
+                self.surface,
+                self.metadata,
+                cur,
+            );
+            cur.put_u8(flags);
+            cur.put_u32(self.tile_rects.len() as u32);
+        })
+        .location(loc!())?;
+        if !self.copy_rects.is_empty() {
+            (self.copy_rects.len() as u8)
+                .framed_write(stream)
+                .location(loc!())?;
+            for &cr in &self.copy_rects {
+                cr.write_framed(stream).location(loc!())?;
+            }
+        }
+        if let Some(cfg) = self.reset_tile_cache {
+            write_fixed::<{ TileCacheConfig::WIRE_LEN }, _>(stream, |cur| cfg.put_to(cur))
+                .location(loc!())?;
+        }
+        if self.cache_seq != 0 {
+            self.cache_seq.framed_write(stream).location(loc!())?;
+        }
+        for &rect in &self.tile_rects {
+            rect.write_framed(stream).location(loc!())?;
+        }
+        Ok(())
+    }
+
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
+        let (prefix, flags, n_tiles) = read_fixed::<RAW_BUFFER_HEADER_LEN, _, _>(stream, |cur| {
+            let prefix = FrameHeaderPrefix::get_from(cur).location(loc!())?;
+            let flags = cur.get_u8();
+            if (flags & !HEADER_FLAGS_VALID) != 0 {
+                bail!("invalid RawBufferHeader flags: {flags}");
+            }
+            if (flags & HEADER_FLAG_COPY_RECTS) != 0 && (flags & HEADER_FLAG_INCREMENTAL) == 0 {
+                bail!("invalid RawBufferHeader flags: {flags} (CopyRects require incremental)");
+            }
+            let n_tiles = cur.get_u32() as usize;
+            validate_tile_count(
+                n_tiles,
+                prefix.metadata.width as u32,
+                prefix.metadata.height as u32,
+            )
+            .location(loc!())?;
+            Ok((prefix, flags, n_tiles))
+        })
+        .location(loc!())?;
+        let width_u32 = prefix.metadata.width as u32;
+        let height_u32 = prefix.metadata.height as u32;
+        let copy_rects = if (flags & HEADER_FLAG_COPY_RECTS) != 0 {
+            let count = usize::from(u8::framed_read(stream).location(loc!())?);
+            if count == 0 || count > MAX_COPY_RECTS {
+                bail!("invalid copy_rects count {count}: expected 1..={MAX_COPY_RECTS}");
+            }
+            let mut rects = Vec::with_capacity(count);
+            for _ in 0..count {
+                rects.push(CopyRect::read_framed(stream).location(loc!())?);
+            }
+            validate_copy_rects(&rects, width_u32, height_u32).location(loc!())?;
+            rects
+        } else {
+            Vec::new()
+        };
+        let reset_tile_cache = if (flags & HEADER_FLAG_RESET_TILE_CACHE) != 0 {
+            Some(
+                read_fixed::<{ TileCacheConfig::WIRE_LEN }, _, _>(
+                    stream,
+                    TileCacheConfig::get_from,
+                )
+                .location(loc!())?,
+            )
+        } else {
+            None
+        };
+        let cache_seq = if (flags & HEADER_FLAG_CACHE_SEQ) != 0 {
+            let seq = u64::framed_read(stream).location(loc!())?;
+            if seq == 0 {
+                bail!("invalid RawBufferHeader cache_seq: 0 with HEADER_FLAG_CACHE_SEQ set");
+            }
+            seq
+        } else {
+            0
+        };
+        let mut tile_rects = Vec::with_capacity(n_tiles.min(1024));
+        for _ in 0..n_tiles {
+            let (rect, _) = TileRect::read_framed(stream).location(loc!())?;
+            rect.validate_in_bounds(width_u32, height_u32)
+                .location(loc!())?;
+            tile_rects.push(rect);
+        }
+        Ok(Self {
+            frame_seq: prefix.frame_seq,
+            client: prefix.client,
+            surface: prefix.surface,
+            metadata: prefix.metadata,
+            incremental: (flags & HEADER_FLAG_INCREMENTAL) != 0,
+            copy_rects,
+            reset_tile_cache,
+            cache_seq,
+            tile_rects,
+        })
+    }
+}
+
+#[inline]
+fn shrink_vec_if_excess(v: &mut Vec<u8>) {
+    if v.capacity() > v.len().saturating_add(4096) {
+        v.shrink_to_fit();
+    }
+}
+
+/// Pure-arithmetic equivalent of libzstd's `ZSTD_COMPRESSBOUND` macro so wire
+/// bounds validation works identically under `--no-default-features` and Miri
+/// without calling C FFI.
+#[inline]
+pub const fn zstd_compress_bound(src_size: usize) -> usize {
+    #[cfg(target_pointer_width = "64")]
+    const ZSTD_MAX_INPUT_SIZE: usize = 0xFF00_FF00_FF00_FF00;
+    #[cfg(not(target_pointer_width = "64"))]
+    const ZSTD_MAX_INPUT_SIZE: usize = 0xFF00_FF00;
+    if src_size >= ZSTD_MAX_INPUT_SIZE {
+        0
+    } else {
+        let margin = if src_size < (128 << 10) {
+            ((128 << 10) - src_size) >> 11
+        } else {
+            0
+        };
+        src_size + (src_size >> 8) + margin
+    }
+}
+
+#[inline]
+fn validate_exact_len(actual: usize, expected: usize, label: &str) -> Result<()> {
+    if actual != expected {
+        bail!("{label} len {actual} != expected {expected}");
+    }
+    Ok(())
+}
+
+#[inline]
+fn validate_zstd_len(actual: usize, expected_uncompressed: usize, label: &str) -> Result<()> {
+    let max_len = zstd_compress_bound(expected_uncompressed);
+    if actual > max_len {
+        bail!("{label} len {actual} exceeds compress_bound {max_len}");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum EncodedBytes {
+    Uncompressed(Vec<u8>),
+    Zstd(Vec<u8>),
+}
+
+impl EncodedBytes {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Uncompressed(data) | Self::Zstd(data) => data.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn shrink_excess_capacity(&mut self) {
+        match self {
+            Self::Uncompressed(data) | Self::Zstd(data) => shrink_vec_if_excess(data),
+        }
+    }
+
+    fn validate(&self, expected_uncompressed_len: usize) -> Result<()> {
+        match self {
+            Self::Uncompressed(data) => validate_exact_len(
+                data.len(),
+                expected_uncompressed_len,
+                "uncompressed payload",
+            ),
+            Self::Zstd(data) => {
+                validate_zstd_len(data.len(), expected_uncompressed_len, "zstd payload")
+            },
+        }
+    }
+
+    fn write_framed<W: Write>(
+        &self,
+        expected_uncompressed_len: usize,
+        stream: &mut W,
+    ) -> Result<()> {
+        self.validate(expected_uncompressed_len).location(loc!())?;
+        let (tag, data) = match self {
+            Self::Uncompressed(data) => (CompressionTag::Uncompressed, data),
+            Self::Zstd(data) => (CompressionTag::Zstd, data),
+        };
+        u8::from(tag).framed_write(stream).location(loc!())?;
+        data.framed_write(stream).location(loc!())
+    }
+
+    fn read_framed<R: Read>(expected_uncompressed_len: usize, stream: &mut R) -> Result<Self> {
+        match read_tag(stream, "EncodedBytes").location(loc!())? {
+            CompressionTag::Uncompressed => Ok(Self::Uncompressed(
+                read_exact_len_vec(stream, expected_uncompressed_len, "uncompressed payload")
+                    .location(loc!())?,
+            )),
+            CompressionTag::Zstd => Ok(Self::Zstd(
+                read_bounded_vec(stream, zstd_compress_bound(expected_uncompressed_len))
+                    .location(loc!())?,
+            )),
+        }
+    }
+}
+
+impl fmt::Debug for EncodedBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uncompressed(v) => write!(f, "Uncompressed([{}])", v.len()),
+            Self::Zstd(v) => write!(f, "Zstd([{}])", v.len()),
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+enum AlphaChannelTag {
+    Constant = 0,
+    Uncompressed = 1,
+    Zstd = 2,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum AlphaChannel {
+    Omitted,
+    Constant(u8),
+    Uncompressed(Vec<u8>),
+    Zstd(Vec<u8>),
+}
+
+impl AlphaChannel {
+    fn payload_len(&self) -> usize {
+        match self {
+            Self::Omitted => 0,
+            Self::Constant(_) => 1,
+            Self::Uncompressed(data) | Self::Zstd(data) => data.len(),
+        }
+    }
+
+    fn shrink_excess_capacity(&mut self) {
+        match self {
+            Self::Omitted | Self::Constant(_) => {},
+            Self::Uncompressed(data) | Self::Zstd(data) => shrink_vec_if_excess(data),
+        }
+    }
+
+    fn validate(&self, expected_pixels: usize, has_alpha: bool) -> Result<()> {
+        if matches!(self, Self::Omitted) {
+            return Ok(());
+        }
+        if !has_alpha {
+            bail!("non-omitted AlphaChannel on Xrgb8888 buffer");
+        }
+        match self {
+            Self::Omitted | Self::Constant(_) => Ok(()),
+            Self::Uncompressed(data) => {
+                validate_exact_len(data.len(), expected_pixels, "uncompressed alpha")
+            },
+            Self::Zstd(data) => validate_zstd_len(data.len(), expected_pixels, "zstd alpha"),
+        }
+    }
+
+    fn write_framed<W: Write>(&self, expected_pixels: usize, stream: &mut W) -> Result<()> {
+        self.validate(expected_pixels, true).location(loc!())?;
+        let (tag, data) = match self {
+            Self::Omitted => bail!("attempted to write omitted AlphaChannel"),
+            Self::Constant(a) => {
+                return stream
+                    .write_all(&[AlphaChannelTag::Constant.into(), *a])
+                    .location(loc!());
+            },
+            Self::Uncompressed(data) => (AlphaChannelTag::Uncompressed, data),
+            Self::Zstd(data) => (AlphaChannelTag::Zstd, data),
+        };
+        u8::from(tag).framed_write(stream).location(loc!())?;
+        data.framed_write(stream).location(loc!())
+    }
+
+    fn read_framed<R: Read>(expected_pixels: usize, stream: &mut R) -> Result<Self> {
+        match read_tag(stream, "AlphaChannel").location(loc!())? {
+            AlphaChannelTag::Constant => {
+                Ok(Self::Constant(u8::framed_read(stream).location(loc!())?))
+            },
+            AlphaChannelTag::Uncompressed => Ok(Self::Uncompressed(
+                read_exact_len_vec(stream, expected_pixels, "uncompressed alpha")
+                    .location(loc!())?,
+            )),
+            AlphaChannelTag::Zstd => Ok(Self::Zstd(
+                read_bounded_vec(stream, zstd_compress_bound(expected_pixels)).location(loc!())?,
+            )),
+        }
+    }
+}
+
+impl fmt::Debug for AlphaChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Omitted => write!(f, "Omitted"),
+            Self::Constant(a) => write!(f, "Constant({a})"),
+            Self::Uncompressed(v) => write!(f, "Uncompressed([{}])", v.len()),
+            Self::Zstd(v) => write!(f, "Zstd([{}])", v.len()),
+        }
+    }
+}
+
+/// Upper bound on valid JPEG payload size for a tile with `pixels` pixels,
+/// enforced before allocating on wire reads (`<= 458,752 B` for a `256x256`
+/// tile, exceeding `tj3JPEGBufSize` even for Q100 4:4:4 random noise).
+#[inline]
+pub fn max_jpeg_bytes(pixels: usize) -> usize {
+    pixels * 6 + 65_536
+}
+
+/// Returns `true` iff `rect` exceeds `SUBTILE_W x SUBTILE_H` and may be
+/// subdivided into `2..=4` sub-tiles.
+#[inline]
+pub(crate) fn is_splittable_rect(rect: TileRect) -> bool {
+    rect.w > SUBTILE_W as u32 || rect.h > SUBTILE_H as u32
+}
+
+/// Validates that `sub_rect` is non-empty, strictly within `parent`, and
+/// disjoint from every rect in `prior`.
+fn validate_sub_rect_step(
+    parent: TileRect,
+    prior: &[SubTile],
+    sub_rect: TileRect,
+) -> Result<usize> {
+    let sub_px = sub_rect.checked_pixels().location(loc!())?;
+    let (parent_x1, parent_y1) = parent.checked_end().location(loc!())?;
+    let (sx1, sy1) = sub_rect.checked_end().location(loc!())?;
+    if sub_rect.x < parent.x || sub_rect.y < parent.y || sx1 > parent_x1 || sy1 > parent_y1 {
+        bail!("SubTile {sub_rect:?} lies outside parent TileRect {parent:?}");
+    }
+    if prior.iter().any(|prev| prev.rect.overlaps(sub_rect)) {
+        bail!("SubTile {sub_rect:?} overlaps an earlier sub-tile in parent {parent:?}");
+    }
+    Ok(sub_px)
+}
+
+/// Validates that `sub_tiles` forms a strict non-overlapping partition of
+/// splittable `parent` (`2..=4` sub-tiles covering exact area `parent.w * parent.h`).
+pub fn validate_split_rects(parent: TileRect, sub_tiles: &[SubTile]) -> Result<()> {
+    if !is_splittable_rect(parent) {
+        bail!("Split payload on non-splittable tile {parent:?}");
+    }
+    if !(2..=4).contains(&sub_tiles.len()) {
+        bail!(
+            "invalid Split sub-tile count {}: expected 2..=4",
+            sub_tiles.len()
+        );
+    }
+    let parent_area = parent.checked_pixels().location(loc!())? as u64;
+    let mut covered_area = 0u64;
+    for (i, sub) in sub_tiles.iter().enumerate() {
+        let sub_px = validate_sub_rect_step(parent, &sub_tiles[..i], sub.rect).location(loc!())?;
+        covered_area += sub_px as u64;
+    }
+    if covered_area != parent_area {
+        bail!("Split sub-tiles cover {covered_area} pixels, expected {parent_area} for {parent:?}");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum LeafPayload {
+    Solid([u8; 4]),
+    Palette {
+        has_alpha: bool,
+        palette: Vec<u8>,
+        data: EncodedBytes,
+    },
+    AosZstd {
+        predictors: Vec<u8>,
+        color: EncodedBytes,
+        alpha: AlphaChannel,
+    },
+    Jpeg {
+        quality: JpegQuality,
+        data: Vec<u8>,
+        alpha: AlphaChannel,
+    },
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct SubTile {
+    pub rect: TileRect,
+    pub payload: LeafPayload,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum TilePayload {
+    Leaf(LeafPayload),
+    Split(Vec<SubTile>),
+    CacheHit(CacheHitRef),
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+enum PayloadTag {
+    SolidOpaque = 0,
+    SolidAlpha = 1,
+    PaletteOpaque = 2,
+    PaletteAlpha = 3,
+    AosOpaque = 4,
+    AosAlpha = 5,
+    JpegOpaque = 6,
+    JpegAlpha = 7,
+    Split = 8,
+    CacheHit = 9,
+}
+
+impl PayloadTag {
+    #[inline]
+    const fn has_alpha(self) -> bool {
+        matches!(
+            self,
+            Self::SolidAlpha | Self::PaletteAlpha | Self::AosAlpha | Self::JpegAlpha
+        )
+    }
+}
+
+const PAYLOAD_FLAG_CACHE_PUT: u8 = 0x80;
+const PAYLOAD_FLAG_CACHE_PUT_MAIN: u8 = 0x40;
+const PAYLOAD_FLAGS_CACHE_PUT: u8 = PAYLOAD_FLAG_CACHE_PUT | PAYLOAD_FLAG_CACHE_PUT_MAIN;
+
+fn write_payload_tag<W: Write>(
+    tag: PayloadTag,
+    cache_put: Option<CachePut>,
+    stream: &mut W,
+) -> Result<()> {
+    let raw_tag = u8::from(tag);
+    match cache_put {
+        Some(put) => {
+            let flags = if put.admit_main {
+                PAYLOAD_FLAGS_CACHE_PUT
+            } else {
+                PAYLOAD_FLAG_CACHE_PUT
+            };
+            write_fixed::<4, _>(stream, |cur| {
+                cur.put_u8(raw_tag | flags);
+                cur.put_uint(u64::from(put.slot_id), 3);
+            })
+        },
+        None => raw_tag.framed_write(stream).location(loc!()),
+    }
+}
+
+impl LeafPayload {
+    const fn wire_tag(&self) -> PayloadTag {
+        match self {
+            Self::Solid(px) if px[3] == 0xFF => PayloadTag::SolidOpaque,
+            Self::Solid(_) => PayloadTag::SolidAlpha,
+            Self::Palette {
+                has_alpha: true, ..
+            } => PayloadTag::PaletteAlpha,
+            Self::Palette { .. } => PayloadTag::PaletteOpaque,
+            Self::AosZstd {
+                alpha: AlphaChannel::Omitted,
+                ..
+            } => PayloadTag::AosOpaque,
+            Self::AosZstd { .. } => PayloadTag::AosAlpha,
+            Self::Jpeg {
+                alpha: AlphaChannel::Omitted,
+                ..
+            } => PayloadTag::JpegOpaque,
+            Self::Jpeg { .. } => PayloadTag::JpegAlpha,
+        }
+    }
+
+    fn payload_len(&self) -> usize {
+        match self {
+            Self::Solid(px) => {
+                if px[3] == 0xFF {
+                    3
+                } else {
+                    4
+                }
+            },
+            Self::Palette { palette, data, .. } => 1 + palette.len() + data.len(),
+            Self::AosZstd {
+                predictors,
+                color,
+                alpha,
+            } => predictors.len() + color.len() + alpha.payload_len(),
+            Self::Jpeg { data, alpha, .. } => 1 + data.len() + alpha.payload_len(),
+        }
+    }
+
+    fn shrink_excess_capacity(&mut self) {
+        match self {
+            Self::Solid(_) => {},
+            Self::Palette { palette, data, .. } => {
+                shrink_vec_if_excess(palette);
+                data.shrink_excess_capacity();
+            },
+            Self::AosZstd {
+                predictors,
+                color,
+                alpha,
+            } => {
+                shrink_vec_if_excess(predictors);
+                color.shrink_excess_capacity();
+                alpha.shrink_excess_capacity();
+            },
+            Self::Jpeg { data, alpha, .. } => {
+                shrink_vec_if_excess(data);
+                alpha.shrink_excess_capacity();
+            },
+        }
+    }
+
+    fn validate(&self, rect: TileRect, pixels: usize, has_alpha: bool) -> Result<()> {
+        match self {
+            Self::Solid(px) => {
+                if px[3] != 0xFF && !has_alpha {
+                    bail!("translucent Solid tile on Xrgb8888 buffer");
+                }
+                Ok(())
+            },
+            Self::Palette {
+                has_alpha: pal_alpha,
+                palette,
+                data,
+            } => {
+                if *pal_alpha && !has_alpha {
+                    bail!("translucent Palette tile on Xrgb8888 buffer");
+                }
+                let entry_bytes = if *pal_alpha { 4 } else { 3 };
+                if !palette.len().is_multiple_of(entry_bytes) {
+                    bail!(
+                        "palette byte len {} is not a multiple of {entry_bytes}",
+                        palette.len()
+                    );
+                }
+                let n_colors = palette.len() / entry_bytes;
+                if !(2..=256).contains(&n_colors) {
+                    bail!("invalid palette color count {n_colors}");
+                }
+                let expected_len = packed_palette_indices_len(pixels, n_colors);
+                data.validate(expected_len).location(loc!())
+            },
+            Self::AosZstd {
+                predictors,
+                color,
+                alpha,
+            } => {
+                let expected_pred_len = (rect.h as usize).div_ceil(4);
+                validate_exact_len(predictors.len(), expected_pred_len, "predictors")?;
+                color.validate(pixels * 3).location(loc!())?;
+                alpha.validate(pixels, has_alpha).location(loc!())
+            },
+            Self::Jpeg {
+                quality: _,
+                data,
+                alpha,
+            } => {
+                let max_bytes = max_jpeg_bytes(pixels);
+                if data.is_empty() || data.len() > max_bytes {
+                    bail!(
+                        "invalid JPEG payload len {} (expected 1..={max_bytes})",
+                        data.len()
+                    );
+                }
+                alpha.validate(pixels, has_alpha).location(loc!())
+            },
+        }
+    }
+
+    fn write_body_framed<W: Write>(&self, pixels: usize, stream: &mut W) -> Result<()> {
+        match self {
+            Self::Solid(px) => {
+                if px[3] == 0xFF {
+                    stream.write_all(&px[0..3]).location(loc!())?;
+                } else {
+                    stream.write_all(px).location(loc!())?;
+                }
+            },
+            Self::Palette {
+                has_alpha: pal_alpha,
+                palette,
+                data,
+            } => {
+                let entry_bytes = if *pal_alpha { 4 } else { 3 };
+                let n_colors = palette.len() / entry_bytes;
+                ((n_colors - 2) as u8)
+                    .framed_write(stream)
+                    .location(loc!())?;
+                stream.write_all(palette).location(loc!())?;
+                let expected_len = packed_palette_indices_len(pixels, n_colors);
+                data.write_framed(expected_len, stream).location(loc!())?;
+            },
+            Self::AosZstd {
+                predictors,
+                color,
+                alpha,
+            } => {
+                stream.write_all(predictors).location(loc!())?;
+                color.write_framed(pixels * 3, stream).location(loc!())?;
+                if !matches!(alpha, AlphaChannel::Omitted) {
+                    alpha.write_framed(pixels, stream).location(loc!())?;
+                }
+            },
+            Self::Jpeg {
+                quality,
+                data,
+                alpha,
+            } => {
+                quality.get().framed_write(stream).location(loc!())?;
+                data.framed_write(stream).location(loc!())?;
+                if !matches!(alpha, AlphaChannel::Omitted) {
+                    alpha.write_framed(pixels, stream).location(loc!())?;
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn write_framed<W: Write>(
+        &self,
+        rect: TileRect,
+        pixels: usize,
+        has_alpha: bool,
+        stream: &mut W,
+    ) -> Result<()> {
+        self.validate(rect, pixels, has_alpha).location(loc!())?;
+        u8::from(self.wire_tag())
+            .framed_write(stream)
+            .location(loc!())?;
+        self.write_body_framed(pixels, stream)
+    }
+
+    fn read_framed_with_tag<R: Read>(
+        tag: PayloadTag,
+        rect: TileRect,
+        pixels: usize,
+        has_alpha: bool,
+        stream: &mut R,
+    ) -> Result<Self> {
+        if tag.has_alpha() && !has_alpha {
+            bail!("unexpected translucent {tag:?} payload on Xrgb8888 buffer");
+        }
+        match tag {
+            PayloadTag::SolidOpaque => {
+                let mut bgr = [0u8; 3];
+                stream.read_exact(&mut bgr).location(loc!())?;
+                Ok(Self::Solid([bgr[0], bgr[1], bgr[2], 0xFF]))
+            },
+            PayloadTag::SolidAlpha => {
+                let mut bgra = [0u8; 4];
+                stream.read_exact(&mut bgra).location(loc!())?;
+                Ok(Self::Solid(bgra))
+            },
+            PayloadTag::PaletteOpaque | PayloadTag::PaletteAlpha => {
+                let pal_alpha = tag.has_alpha();
+                let n_colors_minus_2 = u8::framed_read(stream).location(loc!())?;
+                if n_colors_minus_2 > 254 {
+                    bail!("invalid palette count tag: {n_colors_minus_2}");
+                }
+                let n_colors = usize::from(n_colors_minus_2) + 2;
+                let entry_bytes = if pal_alpha { 4 } else { 3 };
+                let palette = read_exact_vec(stream, n_colors * entry_bytes).location(loc!())?;
+                let expected_len = packed_palette_indices_len(pixels, n_colors);
+                let data = EncodedBytes::read_framed(expected_len, stream).location(loc!())?;
+                Ok(Self::Palette {
+                    has_alpha: pal_alpha,
+                    palette,
+                    data,
+                })
+            },
+            PayloadTag::AosOpaque | PayloadTag::AosAlpha => {
+                let pred_len = (rect.h as usize).div_ceil(4);
+                let predictors = read_exact_vec(stream, pred_len).location(loc!())?;
+                let color = EncodedBytes::read_framed(pixels * 3, stream).location(loc!())?;
+                let alpha = if tag.has_alpha() {
+                    AlphaChannel::read_framed(pixels, stream).location(loc!())?
+                } else {
+                    AlphaChannel::Omitted
+                };
+                Ok(Self::AosZstd {
+                    predictors,
+                    color,
+                    alpha,
+                })
+            },
+            PayloadTag::JpegOpaque | PayloadTag::JpegAlpha => {
+                let quality =
+                    JpegQuality::new(u8::framed_read(stream).location(loc!())?).location(loc!())?;
+                let data = read_bounded_vec(stream, max_jpeg_bytes(pixels)).location(loc!())?;
+                if data.is_empty() {
+                    bail!("empty JPEG payload");
+                }
+                let alpha = if tag.has_alpha() {
+                    AlphaChannel::read_framed(pixels, stream).location(loc!())?
+                } else {
+                    AlphaChannel::Omitted
+                };
+                Ok(Self::Jpeg {
+                    quality,
+                    data,
+                    alpha,
+                })
+            },
+            PayloadTag::Split | PayloadTag::CacheHit => bail!("invalid LeafPayload tag: {tag:?}"),
+        }
+    }
+
+    fn read_framed<R: Read>(
+        rect: TileRect,
+        pixels: usize,
+        has_alpha: bool,
+        stream: &mut R,
+    ) -> Result<Self> {
+        let tag = read_tag(stream, "LeafPayload").location(loc!())?;
+        Self::read_framed_with_tag(tag, rect, pixels, has_alpha, stream)
+    }
+}
+
+impl fmt::Debug for LeafPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Solid(px) => write!(f, "Solid({px:?})"),
+            Self::Palette {
+                has_alpha,
+                palette,
+                data,
+            } => f
+                .debug_struct("Palette")
+                .field("has_alpha", has_alpha)
+                .field("palette_bytes", &palette.len())
+                .field("data", data)
+                .finish(),
+            Self::AosZstd {
+                predictors,
+                color,
+                alpha,
+            } => f
+                .debug_struct("AosZstd")
+                .field("predictors_bytes", &predictors.len())
+                .field("color", color)
+                .field("alpha", alpha)
+                .finish(),
+            Self::Jpeg {
+                quality,
+                data,
+                alpha,
+            } => f
+                .debug_struct("Jpeg")
+                .field("quality", quality)
+                .field("bytes", &data.len())
+                .field("alpha", alpha)
+                .finish(),
+        }
+    }
+}
+
+impl TilePayload {
+    pub(crate) fn payload_len(&self) -> usize {
+        match self {
+            Self::Leaf(leaf) => leaf.payload_len(),
+            Self::Split(subs) => {
+                1 + subs
+                    .iter()
+                    .map(|s| TILE_RECT_LEN + 1 + s.payload.payload_len())
+                    .sum::<usize>()
+            },
+            Self::CacheHit(_) => 3,
+        }
+    }
+
+    /// Deterministic compressed L2 byte charge shared identically by encoder
+    /// and decoder for lockstep S3-FIFO accounting.
+    #[inline]
+    pub fn l2_cached_bytes(&self) -> usize {
+        self.payload_len().saturating_add(L2_SLOT_OVERHEAD_BYTES)
+    }
+
+    pub(crate) fn shrink_excess_capacity(&mut self) {
+        match self {
+            Self::Leaf(leaf) => leaf.shrink_excess_capacity(),
+            Self::Split(subs) => {
+                for sub in subs {
+                    sub.payload.shrink_excess_capacity();
+                }
+            },
+            Self::CacheHit(_) => {},
+        }
+    }
+
+    /// Shifts `Split` sub-tile rects so the parent tile origin is `(0, 0)`,
+    /// allowing an L2-cached `Split` payload to be decoded at any target `(x, y)`.
+    pub(crate) fn normalize_origin(&mut self, origin_x: u32, origin_y: u32) {
+        if let Self::Split(subs) = self {
+            for sub in subs {
+                assert!(
+                    sub.rect.x >= origin_x && sub.rect.y >= origin_y,
+                    "SubTile {:?} origin precedes parent ({origin_x}, {origin_y})",
+                    sub.rect,
+                );
+                sub.rect.x -= origin_x;
+                sub.rect.y -= origin_y;
+            }
+        }
+    }
+
+    /// Validates a non-`CacheHit` payload structurally in O(1) without
+    /// decompressing, used when skipping pixel decode in `puts_only` mode.
+    #[cfg_attr(not(feature = "decode"), allow(dead_code))]
+    pub(crate) fn validate_put(&self, rect: TileRect, has_alpha: bool) -> Result<()> {
+        match self {
+            Self::Leaf(leaf) => {
+                let pixels = rect.checked_pixels().location(loc!())?;
+                leaf.validate(rect, pixels, has_alpha).location(loc!())
+            },
+            Self::Split(sub_tiles) => {
+                validate_split_rects(rect, sub_tiles).location(loc!())?;
+                for sub in sub_tiles {
+                    let sub_px = sub.rect.checked_pixels().location(loc!())?;
+                    sub.payload
+                        .validate(sub.rect, sub_px, has_alpha)
+                        .location(loc!())?;
+                }
+                Ok(())
+            },
+            Self::CacheHit(_) => bail!("CacheHit payload cannot also carry cache_put"),
+        }
+    }
+
+    fn write_framed<W: Write>(
+        &self,
+        rect: TileRect,
+        pixels: usize,
+        has_alpha: bool,
+        cache_put: Option<CachePut>,
+        stream: &mut W,
+    ) -> Result<()> {
+        if let Some(put) = cache_put {
+            validate_cache_slot_id(put.slot_id).location(loc!())?;
+        }
+        match self {
+            Self::Leaf(leaf) => {
+                leaf.validate(rect, pixels, has_alpha).location(loc!())?;
+                write_payload_tag(leaf.wire_tag(), cache_put, stream)?;
+                leaf.write_body_framed(pixels, stream)
+            },
+            Self::Split(sub_tiles) => {
+                validate_split_rects(rect, sub_tiles).location(loc!())?;
+                write_payload_tag(PayloadTag::Split, cache_put, stream)?;
+                (sub_tiles.len() as u8)
+                    .framed_write(stream)
+                    .location(loc!())?;
+                for sub in sub_tiles {
+                    let sub_px = sub.rect.checked_pixels().location(loc!())?;
+                    sub.rect.write_framed(stream).location(loc!())?;
+                    sub.payload
+                        .write_framed(sub.rect, sub_px, has_alpha, stream)
+                        .location(loc!())?;
+                }
+                Ok(())
+            },
+            Self::CacheHit(hit_ref) => {
+                if cache_put.is_some() {
+                    bail!("CacheHit payload cannot also carry cache_put");
+                }
+                hit_ref.validate_for_rect(rect).location(loc!())?;
+                let packed = hit_ref.to_u24().location(loc!())?;
+                write_fixed::<4, _>(stream, |cur| {
+                    cur.put_u8(PayloadTag::CacheHit.into());
+                    cur.put_uint(u64::from(packed), 3);
+                })
+            },
+        }
+    }
+
+    fn read_framed<R: Read>(
+        rect: TileRect,
+        pixels: usize,
+        has_alpha: bool,
+        stream: &mut R,
+    ) -> Result<(Option<CachePut>, Self)> {
+        let raw_tag = u8::framed_read(stream).location(loc!())?;
+        let is_put = (raw_tag & PAYLOAD_FLAG_CACHE_PUT) != 0;
+        let admit_main = (raw_tag & PAYLOAD_FLAG_CACHE_PUT_MAIN) != 0;
+        if admit_main && !is_put {
+            bail!("invalid TilePayload tag {raw_tag:#04x}: CACHE_PUT_MAIN without CACHE_PUT");
+        }
+        let tag: PayloadTag = decode_tag(raw_tag & !PAYLOAD_FLAGS_CACHE_PUT, "TilePayload")?;
+        if tag == PayloadTag::CacheHit {
+            if is_put {
+                bail!("CacheHit payload cannot also carry CachePut flag");
+            }
+            let packed = read_u24(stream).location(loc!())?;
+            let hit_ref = CacheHitRef::from_u24(packed).location(loc!())?;
+            hit_ref.validate_for_rect(rect).location(loc!())?;
+            return Ok((None, Self::CacheHit(hit_ref)));
+        }
+        let cache_put = if is_put {
+            let slot_id = read_u24(stream).location(loc!())?;
+            validate_cache_slot_id(slot_id).location(loc!())?;
+            Some(CachePut {
+                slot_id,
+                admit_main,
+            })
+        } else {
+            None
+        };
+        match tag {
+            PayloadTag::Split => {
+                if !is_splittable_rect(rect) {
+                    bail!("unexpected Split payload on non-splittable tile {rect:?}");
+                }
+                let n_sub = usize::from(u8::framed_read(stream).location(loc!())?);
+                if !(2..=4).contains(&n_sub) {
+                    bail!("invalid Split sub-tile count {n_sub}: expected 2..=4");
+                }
+                let mut sub_tiles = Vec::with_capacity(n_sub);
+                let mut covered_area = 0u64;
+                for _ in 0..n_sub {
+                    let (sub_rect, sub_px) = TileRect::read_framed(stream).location(loc!())?;
+                    validate_sub_rect_step(rect, &sub_tiles, sub_rect).location(loc!())?;
+                    let payload = LeafPayload::read_framed(sub_rect, sub_px, has_alpha, stream)
+                        .location(loc!())?;
+                    covered_area += sub_px as u64;
+                    sub_tiles.push(SubTile {
+                        rect: sub_rect,
+                        payload,
+                    });
+                }
+                if covered_area != pixels as u64 {
+                    bail!(
+                        "Split sub-tiles cover {covered_area} pixels, expected {pixels} for {rect:?}"
+                    );
+                }
+                Ok((cache_put, Self::Split(sub_tiles)))
+            },
+            PayloadTag::CacheHit => unreachable!("CacheHit handled above"),
+            leaf_tag => Ok((
+                cache_put,
+                Self::Leaf(
+                    LeafPayload::read_framed_with_tag(leaf_tag, rect, pixels, has_alpha, stream)
+                        .location(loc!())?,
+                ),
+            )),
+        }
+    }
+}
+
+impl fmt::Debug for TilePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Leaf(leaf) => fmt::Debug::fmt(leaf, f),
+            Self::Split(subs) => f.debug_tuple("Split").field(subs).finish(),
+            Self::CacheHit(hit_ref) => f.debug_tuple("CacheHit").field(hit_ref).finish(),
+        }
+    }
+}
+
+#[inline]
+fn tile_rect_at(tile_rects: &[TileRect], tile_idx: u32) -> Result<TileRect> {
+    let Some(&rect) = tile_rects.get(tile_idx as usize) else {
+        bail!(
+            "tile_idx {tile_idx} out of bounds for {} tiles",
+            tile_rects.len()
+        );
+    };
+    Ok(rect)
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CompressedTile {
+    pub tile_idx: u32,
+    pub cache_put: Option<CachePut>,
+    pub payload: TilePayload,
+}
+
+impl CompressedTile {
+    pub fn compressed_len(&self) -> usize {
+        usize::from(self.cache_put.is_some()) * 3 + self.payload.payload_len()
+    }
+
+    /// Writes a framed [`CompressedTile`] whose `tile_idx` indexes into
+    /// `tile_rects`.
+    pub fn write_framed<W: Write>(
+        &self,
+        rect: TileRect,
+        has_alpha: bool,
+        stream: &mut W,
+    ) -> Result<()> {
+        let pixels = rect.checked_pixels().location(loc!())?;
+        self.tile_idx.framed_write(stream).location(loc!())?;
+        self.payload
+            .write_framed(rect, pixels, has_alpha, self.cache_put, stream)
+            .location(loc!())
+    }
+
+    /// Reads a framed [`CompressedTile`] whose `tile_idx` indexes into
+    /// `tile_rects`.
+    pub fn read_framed<R: Read>(
+        tile_rects: &[TileRect],
+        has_alpha: bool,
+        stream: &mut R,
+    ) -> Result<Self> {
+        let tile_idx = u32::framed_read(stream).location(loc!())?;
+        let rect = tile_rect_at(tile_rects, tile_idx).location(loc!())?;
+        let pixels = rect.checked_pixels().location(loc!())?;
+        let (cache_put, payload) =
+            TilePayload::read_framed(rect, pixels, has_alpha, stream).location(loc!())?;
+        Ok(Self {
+            tile_idx,
+            cache_put,
+            payload,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CompressedTiles {
+    pub metadata: BufferMetadata,
+    pub tile_rects: Vec<TileRect>,
+    pub tiles: Vec<CompressedTile>,
+}
+
+impl CompressedTiles {
+    pub fn size(&self) -> usize {
+        self.tiles.iter().map(CompressedTile::compressed_len).sum()
+    }
+}
+
+const MAX_COALESCED_TILE_BYTES: usize = 256 * 1024;
+
+/// Per-tile stream marker framing items inside a `RawBuffer` tile stream.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+pub enum TileStreamMarker {
+    /// The next item is a framed [`CompressedTile`].
+    Tile = 0,
+    /// An interleaved high-priority compressed `Object` payload precedes the
+    /// next tile in the `RawBuffer` stream.
+    InterleavedObject = 1,
+    /// The server displaced this client mid-`RawBuffer` and is terminating the
+    /// stream immediately.
+    Displaced = 2,
+}
+
+impl Framed for TileStreamMarker {
+    fn framed_write<W: Write>(&self, stream: &mut W) -> Result<()> {
+        u8::from(*self).framed_write(stream)
+    }
+
+    fn framed_read<R: Read>(stream: &mut R) -> Result<Self> {
+        read_tag(stream, "tile stream marker")
+    }
+}
+
+/// Action returned by the high-priority interleave callback inside
+/// [`StreamingCompressedTiles::framed_write_with_interleave`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum TileInterleaveAction {
+    None,
+    FlushedObjects,
+    Displaced,
+}
+
+/// Completion outcome of [`StreamingCompressedTiles::framed_write_with_interleave`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum TileStreamWriteOutcome {
+    /// All planned tiles were written with the reported compressed byte count.
+    Completed(usize),
+    /// The connection was displaced mid-frame and [`TileStreamMarker::Displaced`]
+    /// was written and flushed.
+    Displaced,
+}
+
+/// Completion outcome of [`CompressedTileStream::read_from_stream_with_interleave`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum TileStreamReadOutcome {
+    /// All planned tiles were read and forwarded to `tiles_rx`.
+    Completed,
+    /// The peer terminated the stream early with [`TileStreamMarker::Displaced`].
+    Displaced,
+}
+
+fn write_stream_tile<W: Write>(
+    tile: &CompressedTile,
+    tile_rects: &[TileRect],
+    has_alpha: bool,
+    stream: &mut W,
+) -> Result<usize> {
+    let rect = tile_rect_at(tile_rects, tile.tile_idx).location(loc!())?;
+    TileStreamMarker::Tile
+        .framed_write(stream)
+        .location(loc!())?;
+    tile.write_framed(rect, has_alpha, stream)
+        .location(loc!())?;
+    Ok(tile.compressed_len())
+}
+
+fn drain_high_and_flush<W, F>(stream: &mut W, drain_high: &mut F) -> Result<TileInterleaveAction>
+where
+    W: Write,
+    F: FnMut(&mut W) -> Result<TileInterleaveAction>,
+{
+    let action = drain_high(stream).location(loc!())?;
+    if action == TileInterleaveAction::FlushedObjects {
+        stream.flush().location(loc!())?;
+    }
+    Ok(action)
+}
+
+fn finish_displaced<W: Write>(stream: &mut W) -> Result<TileStreamWriteOutcome> {
+    TileStreamMarker::Displaced
+        .framed_write(stream)
+        .location(loc!())?;
+    stream.flush().location(loc!())?;
+    Ok(TileStreamWriteOutcome::Displaced)
+}
+
+fn recv_tile_or_interleave<W, F>(
+    tiles: &Receiver<CompressedTile>,
+    stream: &mut W,
+    high_notify: &mut Option<&Receiver<()>>,
+    drain_high: &mut F,
+) -> Result<Option<CompressedTile>>
+where
+    W: Write,
+    F: FnMut(&mut W) -> Result<TileInterleaveAction>,
+{
+    loop {
+        let Some(notify_rx) = *high_notify else {
+            return tiles
+                .recv()
+                .map(Some)
+                .context(loc!(), "tile sender dropped before sending all tiles");
+        };
+        match notify_rx.try_recv() {
+            Ok(()) | Err(crossbeam_channel::TryRecvError::Empty) => {},
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                *high_notify = None;
+                if drain_high_and_flush(stream, drain_high)? == TileInterleaveAction::Displaced {
+                    return Ok(None);
+                }
+                continue;
+            },
+        }
+        if drain_high_and_flush(stream, drain_high)? == TileInterleaveAction::Displaced {
+            return Ok(None);
+        }
+        crossbeam_channel::select! {
+            recv(tiles) -> tile_res => {
+                return tile_res
+                    .map(Some)
+                    .context(loc!(), "tile sender dropped before sending all tiles");
+            },
+            recv(notify_rx) -> notify_res => {
+                if notify_res.is_err() {
+                    *high_notify = None;
+                }
+                if drain_high_and_flush(stream, drain_high)? == TileInterleaveAction::Displaced {
+                    return Ok(None);
+                }
+            },
+        }
+    }
+}
+
+pub struct StreamingCompressedTiles {
+    pub header: RawBufferHeader,
+    pub tiles: Receiver<CompressedTile>,
+}
+
+impl StreamingCompressedTiles {
+    pub fn uncompressed_size(&self) -> usize {
+        let n_channels = match self.header.metadata.format {
+            BufferFormat::Argb8888 => 4,
+            BufferFormat::Xrgb8888 => 3,
+        };
+        let total_pixels: usize = self
+            .header
+            .tile_rects
+            .iter()
+            .map(|r| r.w as usize * r.h as usize)
+            .sum();
+        total_pixels * n_channels
+    }
+
+    pub fn framed_write<W: Write>(self, stream: &mut W) -> Result<usize> {
+        match self
+            .framed_write_with_interleave(stream, None, |_| Ok(TileInterleaveAction::None))
+            .location(loc!())?
+        {
+            TileStreamWriteOutcome::Completed(bytes) => Ok(bytes),
+            TileStreamWriteOutcome::Displaced => {
+                unreachable!("non-displaceable framed_write cannot return Displaced")
+            },
+        }
+    }
+
+    /// Streams `RawBufferHeader` followed by marker-framed tiles, invoking
+    /// `drain_high` at every tile boundary (and while waiting for tiles when
+    /// `high_notify` is provided) so high-priority objects can interleave
+    /// immediately with [`TileStreamMarker::InterleavedObject`] or abort
+    /// cleanly with [`TileStreamMarker::Displaced`] if the peer is displaced.
+    pub fn framed_write_with_interleave<W, F>(
+        self,
+        stream: &mut W,
+        mut high_notify: Option<&Receiver<()>>,
+        mut drain_high: F,
+    ) -> Result<TileStreamWriteOutcome>
+    where
+        W: Write,
+        F: FnMut(&mut W) -> Result<TileInterleaveAction>,
+    {
+        let has_alpha = self.header.metadata.format == BufferFormat::Argb8888;
+        self.header.framed_write(stream).location(loc!())?;
+        stream.flush().location(loc!())?;
+
+        let tile_rects = &self.header.tile_rects;
+        let mut remaining = tile_rects.len();
+        let mut total_compressed_size = 0;
+
+        while remaining > 0 {
+            if drain_high_and_flush(stream, &mut drain_high)? == TileInterleaveAction::Displaced {
+                return finish_displaced(stream);
+            }
+
+            let tile = match self.tiles.try_recv() {
+                Ok(tile) => tile,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    bail!("tile sender dropped before sending all tiles");
+                },
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    let Some(tile) = recv_tile_or_interleave(
+                        &self.tiles,
+                        stream,
+                        &mut high_notify,
+                        &mut drain_high,
+                    )
+                    .location(loc!())?
+                    else {
+                        return finish_displaced(stream);
+                    };
+                    if drain_high_and_flush(stream, &mut drain_high)?
+                        == TileInterleaveAction::Displaced
+                    {
+                        return finish_displaced(stream);
+                    }
+                    tile
+                },
+            };
+
+            let mut batch_bytes =
+                write_stream_tile(&tile, tile_rects, has_alpha, stream).location(loc!())?;
+            total_compressed_size += batch_bytes;
+            remaining -= 1;
+
+            while remaining > 0 && batch_bytes < MAX_COALESCED_TILE_BYTES {
+                match drain_high_and_flush(stream, &mut drain_high)? {
+                    TileInterleaveAction::None => {},
+                    TileInterleaveAction::FlushedObjects => batch_bytes = 0,
+                    TileInterleaveAction::Displaced => return finish_displaced(stream),
+                }
+                let Ok(tile) = self.tiles.try_recv() else {
+                    break;
+                };
+                let tile_len =
+                    write_stream_tile(&tile, tile_rects, has_alpha, stream).location(loc!())?;
+                batch_bytes += tile_len;
+                total_compressed_size += tile_len;
+                remaining -= 1;
+            }
+
+            stream.flush().location(loc!())?;
+        }
+
+        Ok(TileStreamWriteOutcome::Completed(total_compressed_size))
+    }
+}
+
+pub struct CompressedTileStream {
+    pub header: RawBufferHeader,
+    pub tiles: Receiver<Result<CompressedTile>>,
+}
+
+impl CompressedTileStream {
+    pub fn read_from_stream<R: Read, F>(stream: &mut R, on_stream: F) -> Result<()>
+    where
+        F: FnOnce(Self) -> Result<()>,
+    {
+        match Self::read_from_stream_with_interleave(stream, on_stream, |_| {
+            bail!("unexpected interleaved object in raw CompressedTileStream")
+        })
+        .location(loc!())?
+        {
+            TileStreamReadOutcome::Completed => Ok(()),
+            TileStreamReadOutcome::Displaced => {
+                bail!("unexpected displaced marker in raw CompressedTileStream")
+            },
+        }
+    }
+
+    pub fn read_from_stream_with_interleave<R: Read, F, G>(
+        stream: &mut R,
+        on_stream: F,
+        mut on_interleaved_object: G,
+    ) -> Result<TileStreamReadOutcome>
+    where
+        F: FnOnce(Self) -> Result<()>,
+        G: FnMut(&mut R) -> Result<()>,
+    {
+        let header = RawBufferHeader::framed_read(stream).location(loc!())?;
+        let has_alpha = header.metadata.format == BufferFormat::Argb8888;
+        let tile_rects = header.tile_rects.clone();
+        let n_tiles = tile_rects.len();
+        let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+        on_stream(Self {
+            header,
+            tiles: tiles_rx,
+        })
+        .location(loc!())?;
+
+        let forward_err = |err: anyhow::Error| -> anyhow::Error {
+            _ = tiles_tx.send(Err(anyhow!("{err:#}")));
+            err
+        };
+
+        for _ in 0..n_tiles {
+            let tile = loop {
+                match TileStreamMarker::framed_read(stream)
+                    .map_err(forward_err)
+                    .location(loc!())?
+                {
+                    TileStreamMarker::Tile => {
+                        break CompressedTile::read_framed(&tile_rects, has_alpha, stream)
+                            .map_err(forward_err)
+                            .location(loc!())?;
+                    },
+                    TileStreamMarker::InterleavedObject => {
+                        on_interleaved_object(stream)
+                            .map_err(forward_err)
+                            .location(loc!())?;
+                    },
+                    TileStreamMarker::Displaced => {
+                        return Ok(TileStreamReadOutcome::Displaced);
+                    },
+                }
+            };
+            _ = tiles_tx.send(Ok(tile));
+        }
+        Ok(TileStreamReadOutcome::Completed)
+    }
+}
+
+#[inline]
+const fn encoded_bytes_wire_len(encoded: &EncodedBytes) -> u64 {
+    match encoded {
+        EncodedBytes::Uncompressed(data) | EncodedBytes::Zstd(data) => 1 + 4 + data.len() as u64,
+    }
+}
+
+#[inline]
+const fn alpha_channel_wire_len(alpha: &AlphaChannel) -> u64 {
+    match alpha {
+        AlphaChannel::Omitted => 0,
+        AlphaChannel::Constant(_) => 2,
+        AlphaChannel::Uncompressed(data) | AlphaChannel::Zstd(data) => 1 + 4 + data.len() as u64,
+    }
+}
+
+#[inline]
+const fn leaf_payload_wire_body_bytes(leaf: &LeafPayload) -> u64 {
+    match leaf {
+        LeafPayload::Solid(px) => {
+            if px[3] == 0xFF {
+                3
+            } else {
+                4
+            }
+        },
+        LeafPayload::Palette { palette, data, .. } => {
+            1 + palette.len() as u64 + encoded_bytes_wire_len(data)
+        },
+        LeafPayload::AosZstd {
+            predictors,
+            color,
+            alpha,
+        } => {
+            predictors.len() as u64 + encoded_bytes_wire_len(color) + alpha_channel_wire_len(alpha)
+        },
+        LeafPayload::Jpeg {
+            quality: _,
+            data,
+            alpha,
+        } => 1 + 4 + data.len() as u64 + alpha_channel_wire_len(alpha),
+    }
+}
+
+/// Exact serialized wire byte length of `header` as written by
+/// [`Framed::framed_write`].
+#[inline]
+pub fn header_wire_bytes(header: &RawBufferHeader) -> u64 {
+    const RAW_BUFFER_HEADER_FIXED_BYTES: u64 = 42;
+    const COPY_RECT_WIRE_BYTES: u64 = 24;
+    const TILE_CACHE_CONFIG_WIRE_BYTES: u64 = 8;
+    const CACHE_SEQ_WIRE_BYTES: u64 = 8;
+    const TILE_RECT_WIRE_BYTES: u64 = 16;
+
+    let copy_bytes = if header.copy_rects.is_empty() {
+        0
+    } else {
+        1 + header.copy_rects.len() as u64 * COPY_RECT_WIRE_BYTES
+    };
+    let reset_bytes = if header.reset_tile_cache.is_some() {
+        TILE_CACHE_CONFIG_WIRE_BYTES
+    } else {
+        0
+    };
+    let cache_seq_bytes = if header.cache_seq != 0 {
+        CACHE_SEQ_WIRE_BYTES
+    } else {
+        0
+    };
+    RAW_BUFFER_HEADER_FIXED_BYTES
+        + copy_bytes
+        + reset_bytes
+        + cache_seq_bytes
+        + header.tile_rects.len() as u64 * TILE_RECT_WIRE_BYTES
+}
+
+/// Exact serialized wire byte length of `tile` on a streamed `RawBuffer` frame
+/// (including the 1-byte `TileStreamMarker::Tile` marker, 4-byte `tile_idx`,
+/// 1-byte payload tag, optional 3-byte `CachePut` slot ID, and payload body).
+#[inline]
+pub fn tile_wire_bytes(tile: &CompressedTile) -> u64 {
+    const STREAM_TILE_PREFIX_BYTES: u64 = 1 + 4 + 1;
+    const CACHE_PUT_SLOT_BYTES: u64 = 3;
+    const TILE_RECT_WIRE_BYTES: u64 = 16;
+
+    let put_bytes = if tile.cache_put.is_some() {
+        CACHE_PUT_SLOT_BYTES
+    } else {
+        0
+    };
+    let body_bytes = match &tile.payload {
+        TilePayload::Leaf(leaf) => leaf_payload_wire_body_bytes(leaf),
+        TilePayload::Split(subs) => {
+            let mut sum = 1u64;
+            for sub in subs {
+                sum += TILE_RECT_WIRE_BYTES + 1 + leaf_payload_wire_body_bytes(&sub.payload);
+            }
+            sum
+        },
+        TilePayload::CacheHit(_) => 3,
+    };
+    STREAM_TILE_PREFIX_BYTES + put_bytes + body_bytes
+}
+
+/// Validates that every rect in `tile_rects` is non-empty, within
+/// [`TILE_PIXELS`], strictly inside `[0, width) x [0, height)`, and pairwise
+/// disjoint in `O(N log N)` time via a horizontal scanline sweep. Returns the
+/// total number of pixels covered.
+pub fn validate_tile_rects(tile_rects: &[TileRect], width: u32, height: u32) -> Result<u64> {
+    let mut total_pixels = 0u64;
+    for &rect in tile_rects {
+        let px = rect.validate_in_bounds(width, height).location(loc!())?;
+        total_pixels += px as u64;
+    }
+    if tile_rects.len() <= 1 {
+        return Ok(total_pixels);
+    }
+
+    let mut sorted = tile_rects.to_vec();
+    sorted.sort_unstable_by_key(|r| (r.y, r.x));
+
+    let mut active_x: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut expire: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::with_capacity(sorted.len());
+
+    for rect in sorted {
+        let rx0 = rect.x;
+        let rx1 = rect.x + rect.w;
+        let ry1 = rect.y + rect.h;
+
+        while let Some(&Reverse((y1, x0))) = expire.peek()
+            && y1 <= rect.y
+        {
+            expire.pop();
+            active_x.remove(&x0);
+        }
+
+        if let Some((&prev_x0, &prev_x1)) = active_x.range(..=rx0).next_back()
+            && prev_x1 > rx0
+        {
+            bail!(
+                "overlapping TileRect {rect:?} conflicts with active x-interval [{prev_x0}, {prev_x1})"
+            );
+        }
+        if let Some((&next_x0, &next_x1)) = active_x.range(rx0..rx1).next() {
+            bail!(
+                "overlapping TileRect {rect:?} conflicts with active x-interval [{next_x0}, {next_x1})"
+            );
+        }
+
+        active_x.insert(rx0, rx1);
+        expire.push(Reverse((ry1, rx0)));
+    }
+
+    Ok(total_pixels)
+}
+
+/// Validates metadata, tile-count bounds, cache reset config, copy-rect
+/// geometry, and tile-rect coverage for a [`RawBufferHeader`].
+pub fn validate_raw_buffer_header(header: &RawBufferHeader) -> Result<()> {
+    let total_pixels = header.metadata.validate().location(loc!())?;
+    total_pixels
+        .checked_mul(4)
+        .context(loc!(), "pixel count overflow")?;
+    let width = header.metadata.width as u32;
+    let height = header.metadata.height as u32;
+    let max_tiles = (u64::from(width) * u64::from(height)).min(MAX_FRAME_TILES as u64);
+    if header.tile_rects.len() as u64 > max_tiles {
+        bail!(
+            "header tile_rects len {} exceeds maximum {max_tiles} for {width}x{height}",
+            header.tile_rects.len(),
+        );
+    }
+    if let Some(cfg) = header.reset_tile_cache {
+        cfg.validate().location(loc!())?;
+    }
+    if !header.copy_rects.is_empty() {
+        if !header.incremental {
+            bail!("non-incremental frame cannot carry CopyRects");
+        }
+        validate_copy_rects(&header.copy_rects, width, height).location(loc!())?;
+    }
+    let covered_pixels = validate_tile_rects(&header.tile_rects, width, height).location(loc!())?;
+    if !header.incremental && covered_pixels != u64::from(width) * u64::from(height) {
+        bail!("non-incremental frame covers {covered_pixels} pixels, expected {width}x{height}",);
+    }
+    Ok(())
+}
+
+/// Returns a 64-byte-aligned row stride (in bytes) for `width_px` 4-byte
+/// pixels so odd window widths satisfy non-temporal `vmovntdq` row alignment.
+#[inline]
+pub fn padded_stride_bytes(width_px: usize) -> Option<usize> {
+    width_px.checked_mul(4)?.checked_next_multiple_of(64)
+}
+
+/// Returns the local `wl_shm` row stride (bytes) for a validated
+/// [`BufferMetadata`], preferring [`padded_stride_bytes`] whenever
+/// `height * padded_stride` fits within the signed 32-bit `wl_shm` buffer limit
+/// (`i32::MAX - 63`), and falling back to `metadata.stride` otherwise.
+#[inline]
+pub fn padded_shm_stride(metadata: BufferMetadata) -> i32 {
+    const MAX_SHM_BUFFER_BYTES: usize = (i32::MAX - 63) as usize;
+    if metadata.width <= 0 || metadata.height <= 0 {
+        return metadata.stride;
+    }
+    let width = metadata.width as usize;
+    let height = metadata.height as usize;
+    if let Some(padded) = padded_stride_bytes(width)
+        && let Ok(padded_i32) = i32::try_from(padded)
+        && let Some(bytes) = height.checked_mul(padded)
+        && bytes <= MAX_SHM_BUFFER_BYTES
+    {
+        padded_i32
+    } else {
+        metadata.stride
+    }
+}
+
+pub struct ValidatedTileStream {
+    pub(crate) stream: CompressedTileStream,
+}
+
+impl ValidatedTileStream {
+    pub fn new(stream: CompressedTileStream) -> Result<Self> {
+        validate_raw_buffer_header(&stream.header).location(loc!())?;
+        Ok(Self { stream })
+    }
+
+    pub fn header(&self) -> &RawBufferHeader {
+        &self.stream.header
+    }
+
+    pub fn metadata(&self) -> BufferMetadata {
+        self.stream.header.metadata
+    }
+
+    pub fn copy_rects(&self) -> &[CopyRect] {
+        &self.stream.header.copy_rects
+    }
+
+    pub fn incremental_tile_rects(&self) -> Option<&[TileRect]> {
+        self.stream
+            .header
+            .incremental
+            .then_some(self.stream.header.tile_rects.as_slice())
+    }
+}
+
+/// Codec or cache source that produced a decoded tile or split sub-tile,
+/// recorded when the opt-in debug overlay is enabled.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum TileOverlayKind {
+    Solid,
+    Palette,
+    AosZstd,
+    Jpeg,
+    Av1,
+    CacheHit,
+}
+
+/// Frame-space rectangle and codec classification for one decoded tile or
+/// split sub-tile, used by the opt-in debug overlay.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct TileOverlaySpan {
+    pub rect: TileRect,
+    pub kind: TileOverlayKind,
+}
+
+/// Splits a 2D base tile (`w <= TILE_W`, `h <= TILE_H`) into 1..=4 clipped
+/// `128x128` quadrants in raster order.
+#[inline]
+pub(crate) fn tile_quadrants(rect: TileRect) -> ([TileRect; 4], usize) {
+    assert!(rect.w <= TILE_W as u32 && rect.h <= TILE_H as u32);
+    let mut out = [rect; 4];
+    let mut n = 0;
+    let sub_w = SUBTILE_W as u32;
+    let sub_h = SUBTILE_H as u32;
+    let mut dy = 0u32;
+    while dy < rect.h {
+        let h = (rect.h - dy).min(sub_h);
+        let mut dx = 0u32;
+        while dx < rect.w {
+            let w = (rect.w - dx).min(sub_w);
+            out[n] = TileRect {
+                x: rect.x + dx,
+                y: rect.y + dy,
+                w,
+                h,
+            };
+            n += 1;
+            dx += w;
+        }
+        dy += h;
+    }
+    (out, n)
+}
+
+#[cfg(test)]
+#[path = "format_tests.rs"]
+mod tests;

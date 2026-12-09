@@ -18,18 +18,18 @@ use std::cell::RefCell;
 use std::io::Cursor;
 
 use libfuzzer_sys::fuzz_target;
-use wprs::serialization::ClientHandshake;
-use wprs::serialization::MessageType;
-use wprs::serialization::ServerHandshake;
-use wprs::serialization::framing::CompressedTile;
-use wprs::serialization::framing::CompressedTileStream;
-use wprs::serialization::framing::Framed;
-use wprs::serialization::framing::ObjectDecompressor;
-use wprs::serialization::framing::RawBufferHeader;
-use wprs::serialization::framing::TILE_PIXELS;
-use wprs::serialization::framing::TileRect;
-use wprs::serialization::framing::TileStreamMarker;
-use wprs::serialization::framing::VideoFrame;
+use wprs_proto::serialization::ClientHandshake;
+use wprs_proto::serialization::MessageType;
+use wprs_proto::serialization::ServerHandshake;
+use wprs_proto::serialization::framing::CompressedTile;
+use wprs_proto::serialization::framing::CompressedTileStream;
+use wprs_proto::serialization::framing::Framed;
+use wprs_proto::serialization::framing::ObjectDecompressor;
+use wprs_proto::serialization::framing::RawBufferHeader;
+use wprs_proto::serialization::framing::TILE_PIXELS;
+use wprs_proto::serialization::framing::TileRect;
+use wprs_proto::serialization::framing::TileStreamMarker;
+use wprs_proto::serialization::framing::VideoFrame;
 
 thread_local! {
     static OBJ_DECOMPRESSOR: RefCell<ObjectDecompressor> =

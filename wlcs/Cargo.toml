@@ -26,7 +26,9 @@ smithay = { git = "https://github.com/Smithay/smithay.git", rev = "57e69728632a5
 ] }
 smithay-client-toolkit = "0.21.1"
 tracing = "0.1.44"
-wprs = { path = "..", default-features = false }
+wprs-proto = { path = "../crates/wprs-proto", default-features = false }
+wprsc = { path = "../crates/wprsc", default-features = false }
+wprsd = { path = "../crates/wprsd", default-features = false }
 
 [lints.clippy]
 enum_glob_use = "deny"

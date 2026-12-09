@@ -819,7 +819,7 @@ dependencies = [
  "ciborium",
  "clap",
  "criterion-plot",
- "itertools 0.13.0",
+ "itertools",
  "num-traits",
  "oorandom",
  "page_size",
@@ -839,7 +839,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8d80a2f4f5b554395e47b5d8305bc3d27813bacb73493eb1001e8f76dae29ea"
 dependencies = [
  "cast",
- "itertools 0.13.0",
+ "itertools",
 ]
 
 [[package]]
@@ -2158,15 +2158,6 @@ name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
 dependencies = [
  "either",
 ]
@@ -4082,6 +4073,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "speshka"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "bytes",
+ "cc",
+ "crossbeam-channel",
+ "enum-as-inner",
+ "hashbrown",
+ "libc",
+ "num_enum",
+ "proptest",
+ "static_assertions",
+ "tracing",
+ "trybuild",
+ "turbojpeg",
+ "turbojpeg-sys",
+ "zstd",
+]
+
+[[package]]
 name = "spez"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5589,43 +5602,68 @@ dependencies = [
 ]
 
 [[package]]
-name = "wprs"
+name = "wprs-e2e"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bimap",
- "bpaf",
  "bytemuck",
- "bytes",
  "calloop",
- "cc",
- "cmake",
  "criterion",
  "crossbeam-channel",
- "enum-as-inner",
- "glycin-ng-rav1d",
- "hashbrown",
- "home",
- "hwcodec-svt-av1-src",
- "iroh",
- "iroh-mdns-address-lookup",
- "itertools 0.15.0",
  "nix",
- "num_enum",
- "optional_struct",
  "png",
- "proc-macro2",
- "proptest",
- "quote",
  "rkyv",
- "ron",
- "sctk-adwaita",
  "serde",
  "serde_derive",
  "serde_json",
  "smithay",
  "smithay-client-toolkit",
+ "speshka",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-experimental",
+ "wayland-protocols-wlr",
+ "wayland-server",
+ "wprs-proto",
+ "wprs-replay",
+ "wprsc",
+ "wprsd",
+ "x11rb",
+ "xkbcommon 0.8.0",
+ "xwayland-xdg-shell",
+]
+
+[[package]]
+name = "wprs-proto"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bpaf",
+ "bytes",
+ "calloop",
+ "criterion",
+ "crossbeam-channel",
+ "enum-as-inner",
+ "home",
+ "iroh",
+ "iroh-mdns-address-lookup",
+ "libc",
+ "nix",
+ "num_enum",
+ "optional_struct",
+ "proc-macro2",
+ "proptest",
+ "quote",
+ "rkyv",
+ "ron",
+ "serde",
+ "serde_derive",
+ "serde_json",
  "socket2",
+ "speshka",
  "static_assertions",
  "syn 2.0.119",
  "tokio",
@@ -5633,18 +5671,100 @@ dependencies = [
  "tracing-subscriber",
  "tracing-tracy",
  "tracy-client",
- "trybuild",
- "turbojpeg",
- "turbojpeg-sys",
  "url",
  "vsock",
- "wayland-protocols-experimental",
- "wayland-scanner",
  "whoami",
- "x11rb",
+ "zstd",
+]
+
+[[package]]
+name = "wprs-replay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bpaf",
+ "bytemuck",
+ "crossbeam-channel",
+ "png",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "speshka",
+ "tracing",
+ "wprs-proto",
+ "wprsc",
+]
+
+[[package]]
+name = "wprsc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bimap",
+ "bpaf",
+ "bytemuck",
+ "calloop",
+ "crossbeam-channel",
+ "enum-as-inner",
+ "glycin-ng-rav1d",
+ "nix",
+ "optional_struct",
+ "ron",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "smithay-client-toolkit",
+ "speshka",
+ "tracing",
+ "vsock",
+ "wayland-protocols",
+ "wayland-protocols-experimental",
+ "wayland-protocols-wlr",
+ "wayland-scanner",
+ "wayland-server",
+ "wprs-proto",
+ "xkbcommon 0.8.0",
  "yuv",
  "zbus",
- "zstd",
+]
+
+[[package]]
+name = "wprsd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bpaf",
+ "bytemuck",
+ "bytes",
+ "calloop",
+ "cc",
+ "cmake",
+ "crossbeam-channel",
+ "hashbrown",
+ "hwcodec-svt-av1-src",
+ "libc",
+ "nix",
+ "optional_struct",
+ "proptest",
+ "rkyv",
+ "ron",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "smithay",
+ "speshka",
+ "static_assertions",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "vsock",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-experimental",
+ "wayland-protocols-wlr",
+ "wayland-scanner",
+ "wprs-proto",
+ "yuv",
 ]
 
 [[package]]
@@ -5731,6 +5851,33 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "xwayland-xdg-shell"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bimap",
+ "bpaf",
+ "calloop",
+ "enum-as-inner",
+ "home",
+ "libc",
+ "nix",
+ "optional_struct",
+ "ron",
+ "sctk-adwaita",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "smithay",
+ "smithay-client-toolkit",
+ "tracing",
+ "tracing-subscriber",
+ "tracing-tracy",
+ "tracy-client",
+ "x11rb",
+]
 
 [[package]]
 name = "yoke"

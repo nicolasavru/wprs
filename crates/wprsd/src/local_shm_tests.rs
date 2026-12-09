@@ -1,0 +1,572 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#[cfg(target_os = "linux")]
+use nix::errno::Errno;
+#[cfg(target_os = "linux")]
+use nix::sys::uio;
+
+use super::*;
+
+#[cfg(target_os = "linux")]
+fn pread_exact(fd: BorrowedFd<'_>, buf: &mut [u8], offset: usize) -> io::Result<()> {
+    let mut off = libc::off_t::try_from(offset)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds off_t."))?;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match uio::pread(fd, &mut buf[filled..], off) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Unexpected EOF reading memfd.",
+                ));
+            },
+            Ok(n) => {
+                filled += n;
+                off = off.checked_add(n as libc::off_t).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "offset overflow")
+                })?;
+            },
+            Err(Errno::EINTR) => continue,
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_dst_stride_and_slot_layout_alignment_and_bounds() {
+    assert_eq!(dst_stride_for_width(0), None);
+    assert_eq!(dst_stride_for_width(-4), None);
+    assert_eq!(dst_stride_for_width(1), Some(64));
+    assert_eq!(dst_stride_for_width(15), Some(64));
+    assert_eq!(dst_stride_for_width(16), Some(64));
+    assert_eq!(dst_stride_for_width(17), Some(128));
+    assert_eq!(dst_stride_for_width(1920), Some(1920 * 4));
+    assert_eq!(dst_stride_for_width(3840), Some(3840 * 4));
+
+    assert_eq!(slot_layout_for_dims(17, 10), Some((128, 1280)));
+    assert_eq!(slot_layout_for_dims(17, 0), None);
+    assert_eq!(slot_layout_for_dims(17, -1), None);
+    // Exceeds MAX_LOCAL_SHM_POOL_BYTES (512 MiB).
+    assert_eq!(slot_layout_for_dims(16_384, 16_384), None);
+}
+
+#[test]
+fn test_clip_damage_rects_handles_negative_oversized_and_empty() {
+    let rects = [
+        Rectangle::new(-10, -5, 20, 15),
+        Rectangle::new(50, 40, i32::MAX, i32::MAX),
+        Rectangle::new(100, 100, 10, 10),
+        Rectangle::new(5, 5, 0, 10),
+        Rectangle::new(5, 5, 10, -3),
+        Rectangle::new(10, 20, 30, 15),
+    ];
+    let clipped = clip_damage_rects(&rects, 100, 80);
+    assert_eq!(
+        clipped,
+        vec![
+            Rectangle::new(0, 0, 10, 10),
+            Rectangle::new(50, 40, 50, 40),
+            Rectangle::new(10, 20, 30, 15),
+        ]
+    );
+    assert!(clip_damage_rects(&rects, 0, 80).is_empty());
+    assert!(clip_damage_rects(&rects, 100, -1).is_empty());
+}
+
+#[test]
+fn test_buffer_pointer_full_and_partial_copy_aligned_and_padded_strides() {
+    // Case A: matching stride (width = 16 -> stride = 64, fast full & band copy).
+    {
+        let width = 16usize;
+        let height = 8usize;
+        let stride = 64usize;
+        let mut src_mem = vec![0u8; height * stride];
+        for (i, b) in src_mem.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(11)) as u8;
+        }
+        let mut dst = vec![0xAAu8; height * stride];
+        let src_ptr = src_mem.as_ptr();
+        // SAFETY: `src_mem` is live for `height * stride` bytes for this scope.
+        let bp = unsafe { BufferPointer::new(&src_ptr, src_mem.len()) };
+
+        copy_buffer_full_to_slot(bp, stride, &mut dst, stride, width, height);
+        assert_eq!(dst, src_mem);
+
+        // Mutate a full-width band and a sub-rect, then copy only those rects.
+        let mut src2 = src_mem.clone();
+        for y in 2..4 {
+            for x in 0..width {
+                let off = y * stride + x * 4;
+                src2[off..off + 4].copy_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+            }
+        }
+        for y in 5..7 {
+            for x in 4..10 {
+                let off = y * stride + x * 4;
+                src2[off..off + 4].copy_from_slice(&[0xFE, 0xDC, 0xBA, 0xFF]);
+            }
+        }
+        // Also change an undamaged pixel in `src2` to prove it is NOT copied.
+        src2[0..4].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+
+        let src2_ptr = src2.as_ptr();
+        // SAFETY: `src2` is live for `height * stride` bytes for this scope.
+        let bp2 = unsafe { BufferPointer::new(&src2_ptr, src2.len()) };
+        copy_buffer_rects_to_slot(
+            bp2,
+            stride,
+            &mut dst,
+            stride,
+            width,
+            height,
+            &[Rectangle::new(0, 2, 16, 2), Rectangle::new(4, 5, 6, 2)],
+        );
+        // Undamaged pixel (0, 0) remains from `src_mem`.
+        assert_eq!(&dst[0..4], &src_mem[0..4]);
+        // Damaged band and sub-rect match `src2`.
+        assert_eq!(&dst[2 * stride..4 * stride], &src2[2 * stride..4 * stride]);
+        for y in 5..7 {
+            assert_eq!(
+                &dst[y * stride + 4 * 4..y * stride + 10 * 4],
+                &src2[y * stride + 4 * 4..y * stride + 10 * 4],
+            );
+        }
+    }
+
+    // Case B: mismatched strides (width = 13 -> src_stride = 56, dst_stride = 64).
+    {
+        let width = 13usize;
+        let height = 6usize;
+        let src_stride = 56usize;
+        let dst_stride = 64usize;
+        let mut src_mem = vec![0x55u8; height * src_stride];
+        for y in 0..height {
+            for x in 0..width {
+                let off = y * src_stride + x * 4;
+                src_mem[off..off + 4].copy_from_slice(&[x as u8, y as u8, 0x99, 0xFF]);
+            }
+        }
+        let mut dst = vec![0xEEu8; height * dst_stride];
+        let src_ptr = src_mem.as_ptr();
+        // SAFETY: `src_mem` is live for `height * src_stride` bytes for this scope.
+        let bp = unsafe { BufferPointer::new(&src_ptr, src_mem.len()) };
+
+        copy_buffer_full_to_slot(bp, src_stride, &mut dst, dst_stride, width, height);
+        for y in 0..height {
+            assert_eq!(
+                &dst[y * dst_stride..y * dst_stride + width * 4],
+                &src_mem[y * src_stride..y * src_stride + width * 4],
+            );
+        }
+
+        // Partial update on padded stride.
+        let mut src2 = src_mem.clone();
+        for y in 1..4 {
+            for x in 3..9 {
+                let off = y * src_stride + x * 4;
+                src2[off..off + 4].copy_from_slice(&[0xAB, 0xCD, y as u8, x as u8]);
+            }
+        }
+        let src2_ptr = src2.as_ptr();
+        // SAFETY: `src2` is live for `height * src_stride` bytes for this scope.
+        let bp2 = unsafe { BufferPointer::new(&src2_ptr, src2.len()) };
+        copy_buffer_rects_to_slot(
+            bp2,
+            src_stride,
+            &mut dst,
+            dst_stride,
+            width,
+            height,
+            &[Rectangle::new(3, 1, 6, 3)],
+        );
+        for y in 0..height {
+            for x in 0..width {
+                let dst_px = &dst[y * dst_stride + x * 4..y * dst_stride + x * 4 + 4];
+                let expected = if (1..4).contains(&y) && (3..9).contains(&x) {
+                    &src2[y * src_stride + x * 4..y * src_stride + x * 4 + 4]
+                } else {
+                    &src_mem[y * src_stride + x * 4..y * src_stride + x * 4 + 4]
+                };
+                assert_eq!(dst_px, expected, "mismatch at ({x}, {y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_slot_free_list_best_fit_coalescing_and_grow() {
+    let mut fl = SlotFreeList::new(1024);
+    assert_eq!(fl.capacity(), 1024);
+    assert_eq!(fl.total_free_bytes(), 1024);
+    assert_eq!(fl.range_count(), 1);
+    assert_eq!(fl.trailing_free_bytes(), 1024);
+
+    let a = fl.alloc_from_existing(200).unwrap(); // aligned to 256: [0..256)
+    let b = fl.alloc_from_existing(128).unwrap(); // [256..384)
+    let c = fl.alloc_from_existing(256).unwrap(); // [384..640)
+    let d = fl.alloc_from_existing(384).unwrap(); // [640..1024)
+    assert_eq!((a, b, c, d), (0, 256, 384, 640));
+    assert_eq!(fl.total_free_bytes(), 0);
+    assert_eq!(fl.trailing_free_bytes(), 0);
+    assert_eq!(fl.alloc_from_existing(64), None);
+
+    // Free a (256) and c (256) -> two non-adjacent ranges.
+    fl.free(a, 200);
+    fl.free(c, 256);
+    assert_eq!(fl.range_count(), 2);
+
+    // Free b (128) bridging a and c -> coalesces into single [0..640) range.
+    fl.free(b, 128);
+    assert_eq!(fl.range_count(), 1);
+    assert_eq!(fl.total_free_bytes(), 640);
+
+    // Reallocate `[0..128)`, `[128..384)`, and `[384..640)`, keeping `[384..640)`
+    // busy as a barrier between hole `[128..384)` (256 B) and tail `[640..1024)` (384 B).
+    let e = fl.alloc_from_existing(128).unwrap();
+    let hole = fl.alloc_from_existing(256).unwrap();
+    let barrier = fl.alloc_from_existing(256).unwrap();
+    assert_eq!((e, hole, barrier), (0, 128, 384));
+    fl.free(hole, 256);
+    fl.free(d, 384);
+    assert_eq!(fl.range_count(), 2);
+    assert_eq!(fl.trailing_free_bytes(), 384);
+
+    // Grow 1024 -> 2048 coalesces with trailing [640..1024) into [640..2048) (1408B).
+    fl.grow(2048);
+    assert_eq!(fl.capacity(), 2048);
+    assert_eq!(fl.range_count(), 2);
+    assert_eq!(fl.trailing_free_bytes(), 1408);
+
+    // Best-fit prefers smaller hole [128..384) (256B) over tail [640..2048) (1408B).
+    let f = fl.alloc_from_existing(200).unwrap();
+    assert_eq!(f, 128);
+    assert_eq!(fl.range_count(), 1);
+}
+
+#[test]
+#[should_panic(expected = "Double-free or overlapping free range")]
+fn test_slot_free_list_panics_on_double_free() {
+    let mut fl = SlotFreeList::new(256);
+    let a = fl.alloc_from_existing(128).unwrap();
+    fl.free(a, 128);
+    fl.free(a, 128);
+}
+
+#[test]
+fn test_slot_planner_age1_age2_pingpong_and_full_fallback() {
+    let mut planner = LocalShmSlotPlanner::new(1);
+    let sid = WlSurfaceId(42);
+    let key = LocalShmSlotKey {
+        width: 100,
+        height: 80,
+        format: BufferFormat::Argb8888,
+    };
+
+    // Frame 1 triggers lazy init (`>= 4 MiB`, power of two).
+    match planner.plan_step(sid, key, None) {
+        PlanStep::NeedInit { initial_size } => {
+            assert_eq!(initial_size, INITIAL_LOCAL_SHM_POOL_BYTES);
+            planner.on_pool_initialized(initial_size);
+        },
+        other => panic!("expected NeedInit, got {other:?}"),
+    }
+    assert_eq!(planner.take_pending_resize(), None);
+
+    let res1 = match planner.plan_step(sid, key, None) {
+        PlanStep::Ready(res) => res,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert!(!res1.reused);
+    assert_eq!(res1.copy_plan, CopyPlan::Full);
+    let (ref1, dmg1) = planner.commit_reservation(res1, 1);
+    assert_eq!(dmg1, None);
+    assert!(planner.has_synced_surface(sid));
+
+    // Release slot 1 before frame 2 -> age == 1 copies ONLY current damage.
+    planner.on_slot_released(ref1.pool_id, ref1.slot_id);
+    let r2 = vec![Rectangle::new(10, 10, 20, 15)];
+    let res2 = match planner.plan_step(sid, key, Some(&r2)) {
+        PlanStep::Ready(res) => res,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert!(res2.reused);
+    assert_eq!(res2.slot_id, ref1.slot_id);
+    assert_eq!(
+        res2.copy_plan,
+        CopyPlan::Partial {
+            copy_rects: r2.clone(),
+            wire_damage: r2.clone(),
+        }
+    );
+    let (ref2, dmg2) = planner.commit_reservation(res2, 2);
+    assert_eq!(dmg2, Some(r2));
+
+    // Frame 3 while slot 1 is STILL busy -> allocates fresh slot 2 (Full copy).
+    let r3 = vec![Rectangle::new(30, 20, 10, 10)];
+    let res3 = match planner.plan_step(sid, key, Some(&r3)) {
+        PlanStep::Ready(res) => res,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert!(!res3.reused);
+    assert_ne!(res3.slot_id, ref2.slot_id);
+    assert_eq!(res3.copy_plan, CopyPlan::Full);
+    let (ref3, dmg3) = planner.commit_reservation(res3, 3);
+    assert_eq!(dmg3, None);
+
+    // Release slot 1 (gen=2) while slot 2 (gen=3) is busy -> Frame 4 (gen=4)
+    // reuses slot 1 with age == 2: copies `r3 ∪ r4`, wires ONLY `r4`!
+    planner.on_slot_released(ref2.pool_id, ref2.slot_id);
+    let r4 = vec![Rectangle::new(50, 40, 12, 8)];
+    let res4 = match planner.plan_step(sid, key, Some(&r4)) {
+        PlanStep::Ready(res) => res,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert!(res4.reused);
+    assert_eq!(res4.slot_id, ref2.slot_id);
+    assert_eq!(
+        res4.copy_plan,
+        CopyPlan::Partial {
+            copy_rects: vec![r3[0], r4[0]],
+            wire_damage: r4.clone(),
+        }
+    );
+    let (ref4, dmg4) = planner.commit_reservation(res4, 4);
+    assert_eq!(dmg4, Some(r4.clone()));
+
+    // Release slot 2 (gen=3), commit Frame 5 with > 64 combined rects -> Full copy!
+    planner.on_slot_released(ref3.pool_id, ref3.slot_id);
+    let many_rects: Vec<Rectangle<i32>> = (0..=LOCAL_SHM_MAX_PARTIAL_RECTS)
+        .map(|i| Rectangle::new(i as i32, 0, 1, 1))
+        .collect();
+    let res5 = match planner.plan_step(sid, key, Some(&many_rects)) {
+        PlanStep::Ready(res) => res,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert!(res5.reused);
+    assert_eq!(res5.slot_id, ref3.slot_id);
+    assert_eq!(res5.copy_plan, CopyPlan::Full);
+    let (ref5, dmg5) = planner.commit_reservation(res5, 5);
+    assert_eq!(dmg5, None);
+
+    // Release slot 1 (gen=4), Frame 6 (gen=6, age=2): Frame 5 was Full so must copy Full!
+    planner.on_slot_released(ref4.pool_id, ref4.slot_id);
+    let r6 = vec![Rectangle::new(1, 1, 4, 4)];
+    let res6 = match planner.plan_step(sid, key, Some(&r6)) {
+        PlanStep::Ready(res) => res,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert!(res6.reused);
+    assert_eq!(res6.copy_plan, CopyPlan::Full);
+    let (ref6, _) = planner.commit_reservation(res6, 6);
+
+    // Release slot 2 (gen=5), commit Frame 7 (reusing slot 2 -> gen=7) and Frame 8
+    // while keeping slot 1 (gen=6) released; commit Frame 9 -> slot 1 has age == 3 -> Full!
+    planner.on_slot_released(ref5.pool_id, ref5.slot_id);
+    let r7 = vec![Rectangle::new(2, 2, 4, 4)];
+    let res7 = match planner.plan_step(sid, key, Some(&r7)) {
+        PlanStep::Ready(res) => res,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    let (ref7, _) = planner.commit_reservation(res7, 7);
+    planner.on_slot_released(ref6.pool_id, ref6.slot_id); // slot 1 is at gen=6
+    let res8 = match planner.plan_step(sid, key, Some(&r7)) {
+        PlanStep::Ready(res) => res,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    // `res8` picked slot 1 (gen=6, age=2); commit it as gen=8.
+    let (ref8, _) = planner.commit_reservation(res8, 8);
+    // Keep slot 2 (gen=7) busy while committing gen=9 into a fresh slot, then release slot 2 (gen=7)
+    // and commit gen=10 -> age = 10 - 7 = 3 -> Full!
+    let res9 = match planner.plan_step(sid, key, Some(&r7)) {
+        PlanStep::Ready(res) => res,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    let (_ref9, _) = planner.commit_reservation(res9, 9);
+    planner.on_slot_released(ref7.pool_id, ref7.slot_id); // slot 2 is at gen=7
+    let res10 = match planner.plan_step(sid, key, Some(&r7)) {
+        PlanStep::Ready(res) => res,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert!(res10.reused);
+    assert_eq!(res10.slot_id, ref7.slot_id);
+    assert_eq!(res10.copy_plan, CopyPlan::Full);
+    let _ = planner.commit_reservation(res10, 10);
+    planner.on_slot_released(ref8.pool_id, ref8.slot_id);
+
+    let stats = planner.stats(true);
+    assert!(stats.active);
+    assert_eq!(stats.pool_id, 1);
+    assert_eq!(stats.frames_sent, 10);
+    assert!(stats.partial_damage_frames >= 3);
+    assert!(stats.slot_reuses >= 6);
+    assert_eq!(stats.pool_resizes, 0);
+}
+
+#[test]
+fn test_slot_planner_resize_eviction_grow_max_cap_and_badmap_rollback() {
+    let mut planner = LocalShmSlotPlanner::new(1);
+    let s1 = WlSurfaceId(1);
+    let s2 = WlSurfaceId(2);
+    // 1024 x 512 x 4 = 2 MiB per slot -> 2 slots fit inside initial 4 MiB pool.
+    let key_2m = LocalShmSlotKey {
+        width: 1024,
+        height: 512,
+        format: BufferFormat::Xrgb8888,
+    };
+
+    let PlanStep::NeedInit { initial_size } = planner.plan_step(s1, key_2m, None) else {
+        panic!("expected NeedInit");
+    };
+    assert_eq!(initial_size, INITIAL_LOCAL_SHM_POOL_BYTES);
+    planner.on_pool_initialized(initial_size);
+
+    let PlanStep::Ready(r1) = planner.plan_step(s1, key_2m, None) else {
+        panic!("expected Ready for s1");
+    };
+    let (ref1, _) = planner.commit_reservation(r1, 1);
+
+    let PlanStep::Ready(r2) = planner.plan_step(s2, key_2m, None) else {
+        panic!("expected Ready for s2");
+    };
+    let (ref2, _) = planner.commit_reservation(r2, 2);
+
+    // Release s1 (2 MiB FreeCached), keep s2 busy (2 MiB).
+    // Now commit a 3rd surface s3 (2 MiB): MUST evict s1's LRU FreeCached slot
+    // WITHOUT growing the pool!
+    planner.on_slot_released(ref1.pool_id, ref1.slot_id);
+    let s3 = WlSurfaceId(3);
+    let PlanStep::Ready(r3) = planner.plan_step(s3, key_2m, None) else {
+        panic!("expected Ready via LRU eviction without growth");
+    };
+    assert_eq!(planner.stats(true).pool_resizes, 0);
+    let (ref3, _) = planner.commit_reservation(r3, 3);
+
+    // Now BOTH s2 and s3 (4 MiB total) are BUSY -> committing s1 MUST grow 4 MiB -> 8 MiB.
+    match planner.plan_step(s1, key_2m, None) {
+        PlanStep::NeedGrow { new_size } => {
+            assert_eq!(new_size, 8 * 1024 * 1024);
+            planner.on_pool_grown(new_size);
+        },
+        other => panic!("expected NeedGrow(8 MiB), got {other:?}"),
+    }
+    assert_eq!(planner.take_pending_resize(), Some((1, 8 * 1024 * 1024)));
+    assert_eq!(planner.take_pending_resize(), None);
+
+    // Test BadMap rollback: reserve a slot, then roll back -> bytes return to free list
+    // and frames_sent / surface_history do NOT advance.
+    let frames_before = planner.stats(true).frames_sent;
+    let PlanStep::Ready(bad_res) = planner.plan_step(s1, key_2m, None) else {
+        panic!("expected Ready after grow");
+    };
+    let free_during = planner.free_list.total_free_bytes();
+    planner.rollback_reservation(bad_res);
+    assert_eq!(
+        planner.free_list.total_free_bytes(),
+        free_during + 2 * 1024 * 1024
+    );
+    assert_eq!(planner.stats(true).frames_sent, frames_before);
+
+    // Resize s2 while ref2 is BUSY -> marks ref2 evict_on_release and clears history.
+    let key_small = LocalShmSlotKey {
+        width: 64,
+        height: 64,
+        format: BufferFormat::Argb8888,
+    };
+    let PlanStep::Ready(r2_small) = planner.plan_step(s2, key_small, None) else {
+        panic!("expected Ready for resized s2");
+    };
+    let (ref2_small, _) = planner.commit_reservation(r2_small, 4);
+    let free_before_rel = planner.free_list.total_free_bytes();
+    planner.on_slot_released(ref2.pool_id, ref2.slot_id);
+    assert_eq!(
+        planner.free_list.total_free_bytes(),
+        free_before_rel + 2 * 1024 * 1024,
+        "Resized busy slot must evict straight back to free list on release"
+    );
+
+    // Invalidate s2 and s3; unknown/duplicate releases are ignored safely.
+    planner.invalidate_surface(s2);
+    assert!(!planner.has_synced_surface(s2));
+    planner.on_slot_released(ref2_small.pool_id, ref2_small.slot_id);
+    planner.on_slot_released(ref3.pool_id, ref3.slot_id);
+    planner.invalidate_surface(s3);
+    planner.on_slot_released(99, 1);
+    planner.on_slot_released(1, 999_999);
+    planner.on_slot_released(ref3.pool_id, ref3.slot_id);
+
+    // Fill up to MAX_LOCAL_SHM_POOL_BYTES (512 MiB) with busy 256 MiB slots,
+    // then verify the 3rd busy 256 MiB slot returns FallbackToSpeshka!
+    let key_256m = LocalShmSlotKey {
+        width: 8192,
+        height: 8192,
+        format: BufferFormat::Xrgb8888,
+    };
+    for idx in 10u64..12u64 {
+        let sid = WlSurfaceId(idx);
+        loop {
+            match planner.plan_step(sid, key_256m, None) {
+                PlanStep::NeedGrow { new_size } => planner.on_pool_grown(new_size),
+                PlanStep::Ready(res) => {
+                    let _ = planner.commit_reservation(res, idx);
+                    break;
+                },
+                other => panic!("unexpected plan step {other:?} for slot {idx}"),
+            }
+        }
+    }
+    assert_eq!(planner.pool_size_bytes(), MAX_LOCAL_SHM_POOL_BYTES);
+    assert!(matches!(
+        planner.plan_step(WlSurfaceId(12), key_256m, None),
+        PlanStep::FallbackToSpeshka
+    ));
+    assert_eq!(planner.stats(true).speshka_fallbacks, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_shared_memfd_map_seal_write_and_grow() {
+    let mut map = SharedMemfdMap::try_new(4096).unwrap();
+    assert_eq!(map.len(), 4096);
+
+    let seals = SealFlag::from_bits_retain(fcntl(map.fd(), FcntlArg::F_GET_SEALS).unwrap());
+    assert!(seals.contains(SealFlag::F_SEAL_SHRINK));
+    assert!(!seals.contains(SealFlag::F_SEAL_GROW));
+    assert!(!seals.contains(SealFlag::F_SEAL_SEAL));
+
+    // Shrinking an F_SEAL_SHRINK memfd must be rejected with EPERM.
+    assert_eq!(unistd::ftruncate(map.fd(), 1024), Err(Errno::EPERM));
+
+    // SAFETY: No other process holds this test memfd.
+    let slot0 = unsafe { map.slot_slice_mut(0, 64) };
+    slot0.fill(0x5A);
+
+    map.grow(16_384).unwrap();
+    assert_eq!(map.len(), 16_384);
+
+    // SAFETY: No other process holds this test memfd.
+    let slot0_after = unsafe { map.slot_slice_mut(0, 64) };
+    assert!(slot0_after.iter().all(|&b| b == 0x5A));
+
+    // SAFETY: No other process holds this test memfd.
+    let slot_tail = unsafe { map.slot_slice_mut(16_384 - 64, 64) };
+    assert!(slot_tail.iter().all(|&b| b == 0));
+    slot_tail.fill(0xA5);
+
+    let mut verify = [0u8; 64];
+    pread_exact(map.fd(), &mut verify, 16_384 - 64).unwrap();
+    assert!(verify.iter().all(|&b| b == 0xA5));
+}

@@ -1,0 +1,40 @@
+[package]
+name = "xwayland-xdg-shell"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+tracy = ["dep:tracy-client", "dep:tracing-tracy"]
+tracy-allocator = ["tracy"]
+
+[dependencies]
+anyhow.workspace = true
+bimap.workspace = true
+bpaf.workspace = true
+calloop.workspace = true
+enum-as-inner.workspace = true
+home.workspace = true
+libc.workspace = true
+nix.workspace = true
+optional_struct.workspace = true
+ron.workspace = true
+sctk-adwaita.workspace = true
+serde.workspace = true
+serde_derive.workspace = true
+serde_json.workspace = true
+smithay = { workspace = true, features = ["xwayland"] }
+smithay-client-toolkit.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-tracy = { workspace = true, optional = true }
+tracy-client = { workspace = true, optional = true }
+x11rb.workspace = true
+
+[[bin]]
+name = "xwayland-xdg-shell"
+path = "src/bin/xwayland-xdg-shell/main.rs"
+
+[lints]
+workspace = true

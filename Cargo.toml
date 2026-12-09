@@ -1,10 +1,26 @@
-[package]
-name = "wprs"
+[workspace]
+resolver = "2"
+members = [
+    "crates/speshka",
+    "crates/wprs-proto",
+    "crates/wprsd",
+    "crates/wprsc",
+    "crates/xwayland-xdg-shell",
+    "crates/wprs-replay",
+    "crates/wprs-e2e",
+]
+exclude = [
+    "fuzz",
+    "wlcs",
+    "fidofwd",
+    "audiofwd",
+    "shellfwd",
+]
+
+[workspace.package]
 version = "0.1.0"
-authors = ["Nicolas Avrutin <rasputin@google.com>"]
 license = "Apache-2.0"
 edition = "2024"
-build = "build.rs"
 
 # Production binaries already terminate on panic via `exit_on_thread_panic()`.
 # Linux targets keep `.eh_frame` unwind tables by default so
@@ -29,142 +45,74 @@ codegen-units = 1
 [profile.bench]
 inherits = "release-lto"
 
-[dependencies]
+[workspace.dependencies]
 anyhow = "1.0.104"
 bimap = "0.6.3"
 bpaf = "0.9.29"
 bytemuck = "1.25.2"
 bytes = "1.12.1"
 calloop = { version = "0.14.5", features = ["signals"] }
+cc = "1.11.2"
+cmake = "0.1.58"
+criterion = { version = "0.8.2", features = ["html_reports"] }
 crossbeam-channel = "0.5.17"
 enum-as-inner = "0.7.0"
 hashbrown = { version = "0.17.1", default-features = false }
 home = "0.5.12"
-iroh = { version = "1.6.0", optional = true, default-features = false, features = ["tls-ring", "fast-apple-datapath"] }
-iroh-mdns-address-lookup = { version = "0.6.1", optional = true }
-itertools = "0.15.0"
+hwcodec-svt-av1-src = "0.1.0"
+iroh = { version = "1.6.0", default-features = false, features = ["tls-ring", "fast-apple-datapath"] }
+iroh-mdns-address-lookup = "0.6.1"
+libc = "0.2.191"
 nix = { version = "0.31.3", features = ["fs", "mman", "net", "poll", "socket", "uio", "user"] }
 num_enum = "0.7.6"
 optional_struct = "0.5.2"
-rav1d = { package = "glycin-ng-rav1d", version = "1.1.1", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+png = "0.18.1"
+proc-macro2 = { version = "1.0.107", default-features = false }
+proptest = "1.12.0"
+quote = { version = "1.0.47", default-features = false }
+rav1d = { package = "glycin-ng-rav1d", version = "1.1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 rkyv = { version = "0.8.18" }
 ron = "0.12.3"
 sctk-adwaita = { version = "0.12.0", default-features = false, features = ["skrifa"] }
 serde = "1.0.229"
 serde_derive = "1.0.229"
 serde_json = "1.0.154"
-smithay = { git = "https://github.com/Smithay/smithay.git", rev = "57e69728632a5bff49a1f278d5fc1559e847e57e", default-features = false, features = [
-    "desktop",
-    "xwayland",
-    "wayland_frontend",
-] }
+smithay = { git = "https://github.com/Smithay/smithay.git", rev = "57e69728632a5bff49a1f278d5fc1559e847e57e", default-features = false, features = ["desktop", "wayland_frontend"] }
 smithay-client-toolkit = "0.21.1"
 socket2 = { version = "0.6.5", features = ["all"] }
 static_assertions = "1.1.0"
-tokio = { version = "1.49", optional = true, features = ["rt-multi-thread", "sync", "time", "io-util"] }
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
+tokio = { version = "1.49", features = ["rt-multi-thread", "sync", "time", "io-util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["parking_lot"] }
-tracing-tracy = { version = "0.12.0", optional = true, features = [
-    "only-localhost",
-    "ondemand",
-] }
-tracy-client = { version = "0.19.0", optional = true, features = [
-    "only-localhost",
-    "ondemand",
-] }
+tracing-tracy = { version = "0.12.0", features = ["only-localhost", "ondemand"] }
+tracy-client = { version = "0.19.0", features = ["only-localhost", "ondemand"] }
+trybuild = "1.0.122"
 turbojpeg = { version = "1.5.1", default-features = false, features = ["cmake", "require-simd"] }
 turbojpeg-sys = { version = "1.2.0", default-features = false, features = ["cmake", "require-simd"] }
 url = "2.5.9"
 vsock = "0.5.5"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", default-features = false }
 # TODO: Remove once Chrome and other major apps migrate from experimental
 # `xx_session_manager_v1` to staging `xdg_session_manager_v1`.
-wayland-protocols-experimental = { version = "20251230.0.3", features = ["client", "server"] }
+wayland-protocols-experimental = { version = "20251230.0.3", default-features = false }
+wayland-protocols-wlr = { version = "0.3.12", default-features = false }
 # TODO: Remove once `wayland-protocols` exposes `xdg::session_management::v1`
 # (the XML ships in 0.32.13, but `src/xdg.rs` does not yet wire it up).
 wayland-scanner = "0.31.11"
+wayland-server = "0.31.14"
 whoami = "2.1.3"
 x11rb = { version = "0.14.0", features = ["shape"] }
-yuv = { version = "0.8.21", optional = true }
-zbus = { version = "5.19.0", optional = true, default-features = false, features = ["async-io", "blocking-api"] }
+xkbcommon = "0.8.0"
+yuv = "0.8.21"
+zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 zstd = { version = "0.14.4", features = ["experimental"] }
 
-[build-dependencies]
-cc = "1.11.2"
-cmake = { version = "0.1.58", optional = true }
-hwcodec-svt-av1-src = { version = "0.1.0", optional = true }
-proc-macro2 = { version = "1.0.107", default-features = false }
-quote = { version = "1.0.47", default-features = false }
-syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(miri_tree_borrows)'] }
 
-[features]
-default = ["av1", "rav1d-asm", "dbus", "dmabuf"]
-# Enables per-surface AV1 video mode (SVT-AV1 encoder + rav1d decoder + yuv).
-av1 = ["dep:rav1d", "dep:yuv", "dep:hwcodec-svt-av1-src", "dep:cmake"]
-# Enables hand-tuned x86/ARM64 assembly kernels inside rav1d.
-rav1d-asm = ["av1", "rav1d/asm", "rav1d/asm_arm64_dotprod", "rav1d/asm_arm64_i8mm"]
-# Enables host D-Bus session lock/unlock monitoring and the optional wprs-tray binary via zbus.
-dbus = ["dep:zbus"]
-# Enables Linux DMA-BUF (`zwp_linux_dmabuf_v1`), explicit sync
-# (`wp_linux_drm_syncobj_manager_v1`), and worker-thread GLES readback in `wprsd`.
-dmabuf = ["smithay/backend_drm", "smithay/backend_egl", "smithay/renderer_gl"]
-# Enables opt-in mutually authenticated QUIC transport via iroh (TLS 1.3 RPK,
-# 3 independent reliable streams, 0-RTT reconnect, connection migration).
-quic = ["dep:iroh", "dep:iroh-mdns-address-lookup", "dep:tokio"]
-# Enables exporting data to the Tracy profiler.
-# NOTE: opens a port on localhost.
-# NOTE: breaks client reconnection due to sigpipe handling.
-tracy = ["dep:tracy-client", "dep:tracing-tracy"]
-# Enables memory allocation tracking for tracy. NOTE: severely decreases
-# allocation performance.
-tracy-allocator = ["tracy"]
-
-[dev-dependencies]
-criterion = { version = "0.8.2", features = ["html_reports"] }
-png = "0.18.1"
-proc-macro2 = { version = "1.0.107", default-features = false }
-proptest = "1.12.0"
-quote = { version = "1.0.47", default-features = false }
-syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
-trybuild = "1.0.122"
-
-# Benchmark usage:
-#   cargo bench --bench serialize
-#   cargo bench --bench image_compression
-#   WPRS_BENCH_IMAGE_DIR=/path/to/pngs cargo bench --bench image_compression
-#
-# When `WPRS_BENCH_IMAGE_DIR` is unset, `image_compression` runs built-in
-# deterministic synthetic workloads across static lossless/hybrid, incremental/
-# temporal (scroll, overlay scrollbar, tab switch, popup, editor, typing), and
-# AV1 video benchmarks. Setting `WPRS_BENCH_IMAGE_DIR` adds per-image PNG
-# benchmarks and derives the 4K/1080p composite workloads from those images
-# (recommended corpus: `screenshot_web` from `qoi_benchmark_suite.tar` at
-# https://qoiformat.org/benchmark/).
-#
-# Optional environment variables for `image_compression`:
-#   WPRS_BENCH_1T=1                 Pin codec and AV1 pools to 1 thread.
-#   WPRS_BENCH_THREADS=<N>          Default worker count for encode and decode.
-#   WPRS_BENCH_ENC_THREADS=<N>      Override compressor worker count.
-#   WPRS_BENCH_DEC_THREADS=<N>      Override decompressor worker count.
-#   WPRS_BENCH_SUMMARY_TSV=<path>   Write per-frame TSV summary (ms/f, B/f, ratio, PSNR, SSIM).
-#   WPRS_BENCH_SUMMARY_CSV=<path>   Write per-frame CSV summary.
-#
-# Criterion baselines natively compare both wall-time speed and `CompressedBytes`
-# wire bytes / compression ratios (`-- --save-baseline base` / `-- --baseline base`).
-
-[[bin]]
-name = "wprs-tray"
-path = "src/bin/wprs-tray/main.rs"
-required-features = ["dbus"]
-
-[[bench]]
-name = "image_compression"
-harness = false
-
-[[bench]]
-name = "serialize"
-harness = false
-
-[lints.clippy]
+[workspace.lints.clippy]
 # TODO(https://github.com/rust-lang/rust-clippy/issues/11440): replace with
 # the new rule from that bug.
 enum_glob_use = "deny"

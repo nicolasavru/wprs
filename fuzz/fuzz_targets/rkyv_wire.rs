@@ -21,10 +21,10 @@ use std::io::Cursor;
 use libfuzzer_sys::fuzz_target;
 use rkyv::rancor::Error as RancorError;
 use rkyv::util::AlignedVec;
-use wprs::serialization::Event;
-use wprs::serialization::Request;
-use wprs::serialization::Serializable;
-use wprs::serialization::framing::ObjectDecompressor;
+use wprs_proto::serialization::Event;
+use wprs_proto::serialization::Request;
+use wprs_proto::serialization::Serializable;
+use wprs_proto::serialization::framing::ObjectDecompressor;
 
 const MAX_FRAMED_OBJECTS: usize = 8;
 

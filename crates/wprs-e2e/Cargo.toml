@@ -1,0 +1,58 @@
+[package]
+name = "wprs-e2e"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish = false
+
+[features]
+default = ["av1", "rav1d-asm", "dmabuf"]
+av1 = ["wprsd/av1", "wprsc/av1", "wprs-replay/av1"]
+rav1d-asm = ["av1", "wprsc/rav1d-asm", "wprs-replay/rav1d-asm"]
+dmabuf = ["wprsd/dmabuf"]
+quic = ["wprs-proto/quic", "wprsd/quic", "wprsc/quic"]
+tracy = ["wprs-proto/tracy", "wprsd/tracy", "wprsc/tracy"]
+tracy-allocator = [
+    "tracy",
+    "wprs-proto/tracy-allocator",
+    "wprsd/tracy-allocator",
+    "wprsc/tracy-allocator",
+]
+
+[dev-dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+calloop.workspace = true
+criterion.workspace = true
+crossbeam-channel.workspace = true
+nix.workspace = true
+png.workspace = true
+rkyv.workspace = true
+serde.workspace = true
+serde_derive.workspace = true
+serde_json.workspace = true
+smithay = { workspace = true, features = ["xwayland"] }
+smithay-client-toolkit.workspace = true
+speshka = { path = "../speshka", default-features = false, features = ["encode", "decode", "jpeg"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+wayland-client.workspace = true
+wayland-protocols = { workspace = true, features = ["client", "server", "staging", "unstable"] }
+wayland-protocols-experimental = { workspace = true, features = ["client", "server"] }
+wayland-protocols-wlr = { workspace = true, features = ["client", "server"] }
+wayland-server.workspace = true
+wprs-proto = { path = "../wprs-proto", features = ["test-support"] }
+wprs-replay = { path = "../wprs-replay", default-features = false }
+wprsc = { path = "../wprsc", default-features = false }
+wprsd = { path = "../wprsd", default-features = false }
+x11rb.workspace = true
+xkbcommon.workspace = true
+xwayland-xdg-shell = { path = "../xwayland-xdg-shell" }
+
+[[bench]]
+name = "image_compression"
+harness = false
+
+[lints]
+workspace = true

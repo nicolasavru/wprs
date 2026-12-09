@@ -1,0 +1,59 @@
+[package]
+name = "wprsc"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[features]
+default = ["av1", "rav1d-asm", "dbus"]
+av1 = ["dep:rav1d", "dep:yuv"]
+rav1d-asm = ["av1", "rav1d/asm", "rav1d/asm_arm64_dotprod", "rav1d/asm_arm64_i8mm"]
+dbus = ["dep:zbus"]
+quic = ["wprs-proto/quic"]
+tracy = ["wprs-proto/tracy"]
+tracy-allocator = ["tracy", "wprs-proto/tracy-allocator"]
+
+[dependencies]
+anyhow.workspace = true
+bimap.workspace = true
+bpaf.workspace = true
+bytemuck.workspace = true
+calloop.workspace = true
+crossbeam-channel.workspace = true
+enum-as-inner.workspace = true
+nix.workspace = true
+optional_struct.workspace = true
+rav1d = { workspace = true, optional = true }
+ron.workspace = true
+serde.workspace = true
+serde_derive.workspace = true
+serde_json.workspace = true
+smithay-client-toolkit.workspace = true
+speshka = { path = "../speshka", default-features = false, features = ["decode", "jpeg"] }
+tracing.workspace = true
+wayland-protocols-experimental = { workspace = true, features = ["client"] }
+wayland-scanner.workspace = true
+wprs-proto = { path = "../wprs-proto" }
+yuv = { workspace = true, optional = true }
+zbus = { workspace = true, optional = true }
+
+[dev-dependencies]
+speshka = { path = "../speshka", default-features = false, features = ["encode", "decode", "jpeg"] }
+vsock.workspace = true
+wayland-protocols = { workspace = true, features = ["server", "staging", "unstable"] }
+wayland-protocols-wlr = { workspace = true, features = ["server"] }
+wayland-server.workspace = true
+wprs-proto = { path = "../wprs-proto", features = ["test-support"] }
+xkbcommon.workspace = true
+
+[[bin]]
+name = "wprsc"
+path = "src/bin/wprsc/main.rs"
+
+[[bin]]
+name = "wprs-tray"
+path = "src/bin/wprs-tray/main.rs"
+required-features = ["dbus"]
+
+[lints]
+workspace = true

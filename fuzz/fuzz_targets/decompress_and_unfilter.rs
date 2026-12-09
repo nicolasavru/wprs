@@ -19,12 +19,12 @@ use std::io::Cursor;
 use std::num::NonZeroUsize;
 
 use libfuzzer_sys::fuzz_target;
-use wprs::filtering;
-use wprs::filtering::ClientTileCache;
-use wprs::filtering::ValidatedTileStream;
-use wprs::serialization::framing::CompressedTileStream;
-use wprs::serialization::framing::TileCacheConfig;
-use wprs::sharding_compression::ShardingDecompressor;
+use speshka::filtering;
+use speshka::filtering::ClientTileCache;
+use speshka::filtering::ValidatedTileStream;
+use speshka::sharding_compression::ShardingDecompressor;
+use wprs_proto::serialization::framing::CompressedTileStream;
+use wprs_proto::serialization::framing::TileCacheConfig;
 
 /// Cap per-iteration canvas allocations so valid huge headers (e.g. 16384x16384)
 /// still exercise `ValidatedTileStream::new` without exhausting libFuzzer's RSS

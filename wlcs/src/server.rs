@@ -55,23 +55,25 @@ use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::Connection;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use tracing::warn;
-use wprs::client::ClientOptions;
-use wprs::client::WprsClientState;
-use wprs::serialization::ClientConnectOptions;
-use wprs::serialization::ClientId;
-use wprs::serialization::Event;
-use wprs::serialization::RecvType;
-use wprs::serialization::Request;
-use wprs::serialization::SendType;
-use wprs::serialization::Serializer;
-use wprs::serialization::SerializerWriter;
-use wprs::serialization::ServerOptions;
-use wprs::serialization::TileCacheResumeToken;
-use wprs::serialization::wayland::ClientSurface;
-use wprs::serialization::wayland::WlSurfaceId;
-use wprs::server::WprsServerState;
-use wprs::server::smithay_handlers::ClientState;
-use wprs::video;
+use wprs_proto::serialization::ClientConnectOptions;
+use wprs_proto::serialization::ClientId;
+use wprs_proto::serialization::Event;
+use wprs_proto::serialization::RecvType;
+use wprs_proto::serialization::Request;
+use wprs_proto::serialization::SendType;
+use wprs_proto::serialization::Serializer;
+use wprs_proto::serialization::SerializerWriter;
+use wprs_proto::serialization::ServerOptions;
+use wprs_proto::serialization::TileCacheResumeToken;
+use wprs_proto::serialization::wayland::ClientSurface;
+use wprs_proto::serialization::wayland::WlSurfaceId;
+use wprsc::client::ClientOptions;
+use wprsc::client::WprsClientState;
+use wprsc::video;
+use wprsd::proto_conv::ClientIdExt;
+use wprsd::proto_conv::WlSurfaceIdExt;
+use wprsd::server::WprsServerState;
+use wprsd::server::smithay_handlers::ClientState;
 
 use crate::host::WlcsHost;
 
@@ -210,7 +212,7 @@ impl WprsdNode {
             .handle()
             .insert_client(stream, Arc::new(ClientState::new(writer)))
             .expect("Failed to insert WLCS client into wprsd Display.");
-        let client_id = ClientId::new(&client);
+        let client_id = ClientId::from_client(&client);
         (client, client_id)
     }
 
@@ -618,7 +620,7 @@ impl WlcsRuntime {
         };
         let client_surface = ClientSurface {
             client: wprsd_client_id,
-            surface: WlSurfaceId::new(&wprsd_surface),
+            surface: WlSurfaceId::from_surface(&wprsd_surface),
         };
 
         let found = self.pump_until("host window materialization", |rt| {

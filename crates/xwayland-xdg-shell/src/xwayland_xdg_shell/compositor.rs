@@ -1,0 +1,1448 @@
+// Copyright 2024 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::ffi::OsStr;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::process::Stdio;
+use std::time::Duration;
+use std::time::Instant;
+
+use calloop::RegistrationToken;
+use serde_derive::Deserialize;
+use serde_derive::Serialize;
+use smithay::backend::renderer::utils::on_commit_buffer_handler;
+use smithay::input::Seat;
+use smithay::input::SeatHandler;
+use smithay::input::SeatState;
+use smithay::input::dnd::DndGrabHandler;
+use smithay::input::dnd::DndTarget;
+use smithay::input::keyboard::KeyboardHandle;
+use smithay::input::pointer::CursorImageStatus;
+use smithay::input::pointer::CursorImageSurfaceData;
+use smithay::output::Output;
+use smithay::output::PhysicalProperties;
+use smithay::reexports::calloop::LoopHandle;
+use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::backend::GlobalId;
+use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::IsAlive;
+use smithay::utils::Logical;
+use smithay::utils::Point as SmithayPoint;
+use smithay::utils::Rectangle;
+use smithay::utils::SERIAL_COUNTER;
+use smithay::wayland::buffer::BufferHandler;
+use smithay::wayland::compositor;
+use smithay::wayland::compositor::BufferAssignment;
+use smithay::wayland::compositor::CompositorClientState;
+use smithay::wayland::compositor::CompositorHandler;
+use smithay::wayland::compositor::CompositorState;
+use smithay::wayland::compositor::SurfaceAttributes;
+use smithay::wayland::compositor::SurfaceData;
+use smithay::wayland::fixes::FixesState;
+use smithay::wayland::output::OutputHandler;
+use smithay::wayland::output::OutputManagerState;
+use smithay::wayland::output::WlOutputData;
+use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
+use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::selection::SelectionSource;
+use smithay::wayland::selection::SelectionTarget;
+use smithay::wayland::selection::data_device;
+use smithay::wayland::selection::data_device::DataDeviceHandler;
+use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::selection::data_device::WaylandDndGrabHandler;
+use smithay::wayland::selection::primary_selection;
+use smithay::wayland::selection::primary_selection::PrimarySelectionHandler;
+use smithay::wayland::selection::primary_selection::PrimarySelectionState;
+use smithay::wayland::shm::ShmHandler;
+use smithay::wayland::shm::ShmState;
+use smithay::wayland::xwayland_shell::XWaylandShellHandler;
+use smithay::wayland::xwayland_shell::XWaylandShellState;
+use smithay::xwayland::X11Surface;
+use smithay::xwayland::X11Wm;
+use smithay::xwayland::XWayland;
+use smithay::xwayland::XWaylandClientData;
+use smithay::xwayland::XWaylandEvent;
+use smithay::xwayland::xwm::XwmId;
+use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform as SctkTransform;
+use smithay_client_toolkit::reexports::csd_frame::DecorationsFrame;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_surface;
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::xdg::XdgSurface;
+
+use crate::client_utils::FrameDamage;
+use crate::compositor_utils;
+use crate::prelude::*;
+use crate::types::OutputInfo;
+use crate::types::Point;
+use crate::types::Region as SerRegion;
+use crate::types::Transform as SerTransform;
+use crate::xwayland_xdg_shell::WprsState;
+use crate::xwayland_xdg_shell::XWaylandSurface;
+use crate::xwayland_xdg_shell::client::Role;
+use crate::xwayland_xdg_shell::client::XWaylandBuffer;
+use crate::xwayland_xdg_shell::dnd::XWaylandPointerFocus;
+use crate::xwayland_xdg_shell::keyboard_grab::XWaylandKeyboardGrabServerState;
+use crate::xwayland_xdg_shell::reconnect::RetainedBuffer;
+use crate::xwayland_xdg_shell::shape::X11ShapeMirror;
+use crate::xwayland_xdg_shell::shape::masked_retained_buffer;
+use crate::xwayland_xdg_shell::shape::x11_shape_input_region;
+use crate::xwayland_xdg_shell::wmname;
+
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
+pub enum DecorationBehavior {
+    #[default]
+    Auto,
+    AlwaysEnabled,
+    AlwaysDisabled,
+}
+
+pub struct XwaylandOptions<K, V, I>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    pub display: Option<u32>,
+    pub env: I,
+}
+
+pub(crate) fn format_xwayland_spawn_error(display: Option<u32>, err: &io::Error) -> String {
+    if err.kind() == io::ErrorKind::AddrInUse {
+        match display {
+            Some(display) => format!(
+                "Failed to start Xwayland on display :{display}: /tmp/.X11-unix/X{display} or \
+                 /tmp/.X{display}-lock is already in use or stale. Remove any stale socket or \
+                 lockfile, or select another display via --display or --xwayland-display."
+            ),
+            None => "Failed to start Xwayland: no free X11 display socket was available. Remove \
+                     any stale X11 sockets or select a display via --display or \
+                     --xwayland-display."
+                .to_string(),
+        }
+    } else {
+        match display {
+            Some(display) => format!("Failed to start Xwayland on display :{display}: {err}."),
+            None => format!("Failed to start Xwayland: {err}."),
+        }
+    }
+}
+
+/// Clears keyboard, clipboard, and primary selection focus on `seat`.
+pub(crate) fn clear_seat_focus_and_selection<D>(dh: &DisplayHandle, seat: &Seat<D>, state: &mut D)
+where
+    D: SeatHandler + DataDeviceHandler + PrimarySelectionHandler + 'static,
+{
+    if let Some(keyboard) = seat.get_keyboard()
+        && keyboard.is_focused()
+    {
+        keyboard.set_focus(state, None, SERIAL_COUNTER.next_serial());
+    }
+    data_device::set_data_device_focus(dh, seat, None);
+    primary_selection::set_primary_focus(dh, seat, None);
+}
+
+/// Applies a keyboard focus enter with `wayland.xml` selection ordering:
+/// clears stale keyboard/selection focus, runs `prepare_unfocused` while
+/// unfocused, and sends clipboard and primary selection offers immediately
+/// before `wl_keyboard.enter`.
+pub(crate) fn focus_seat_with_selection<D, F>(
+    dh: &DisplayHandle,
+    seat: &Seat<D>,
+    state: &mut D,
+    keyboard: &KeyboardHandle<D>,
+    target: F,
+    client: Client,
+    prepare_unfocused: impl FnOnce(&mut D) -> Result<()>,
+) -> Result<()>
+where
+    D: SeatHandler<KeyboardFocus = F> + DataDeviceHandler + PrimarySelectionHandler + 'static,
+    F: Clone,
+{
+    clear_seat_focus_and_selection(dh, seat, state);
+    prepare_unfocused(state)?;
+    data_device::set_data_device_focus(dh, seat, Some(client.clone()));
+    primary_selection::set_primary_focus(dh, seat, Some(client));
+    keyboard.set_focus(state, Some(target), SERIAL_COUNTER.next_serial());
+    Ok(())
+}
+
+/// Returns an output's logical bounding rectangle matching what Smithay
+/// advertises over `zxdg_output_v1` (position plus oriented scaled size).
+pub(crate) fn output_logical_rect(output: &Output) -> Option<Rectangle<i32, Logical>> {
+    let mode = output.current_mode()?;
+    let logical_size = output.current_transform().transform_size(
+        mode.size
+            .to_f64()
+            .to_logical(output.current_scale().fractional_scale())
+            .to_i32_round(),
+    );
+    Some(Rectangle::new(output.current_location(), logical_size))
+}
+
+/// Computes the X11 virtual screen origin shift needed to keep all outputs at
+/// non-negative X11 root coordinates.
+fn x11_screen_origin(outputs: &[(u32, Rectangle<i32, Logical>)]) -> (i32, i32) {
+    let min_x = outputs
+        .iter()
+        .map(|(_, r)| r.loc.x)
+        .min()
+        .unwrap_or(0)
+        .min(0);
+    let min_y = outputs
+        .iter()
+        .map(|(_, r)| r.loc.y)
+        .min()
+        .unwrap_or(0)
+        .min(0);
+    (min_x, min_y)
+}
+
+/// Computes an X11 root-coordinate top-left placement for a toplevel window of
+/// `window_size` on the real output layout without inflating screen dimensions.
+///
+/// Maximized/fullscreen or screen-sized windows land at the target output's
+/// origin; smaller windows are centered inside the target output so popups and
+/// pointer drags have real positive screen margin on every side.
+pub(crate) fn compute_toplevel_x11_location(
+    outputs: &[(u32, Rectangle<i32, Logical>)],
+    surface_output_ids: &HashSet<u32>,
+    window_size: (i32, i32),
+    maximized_or_fullscreen: bool,
+) -> Point<i32> {
+    if outputs.is_empty() {
+        return (0, 0).into();
+    }
+    let (min_x, min_y) = x11_screen_origin(outputs);
+    let target = outputs
+        .iter()
+        .filter(|(id, _)| surface_output_ids.contains(id))
+        .min_by_key(|(id, r)| (r.loc.x, r.loc.y, *id))
+        .or_else(|| outputs.iter().min_by_key(|(id, r)| (r.loc.x, r.loc.y, *id)))
+        .unwrap()
+        .1;
+
+    let origin_x = target.loc.x - min_x;
+    let origin_y = target.loc.y - min_y;
+    if maximized_or_fullscreen {
+        return (origin_x, origin_y).into();
+    }
+
+    let x = origin_x + (target.size.w - window_size.0).max(0) / 2;
+    let y = origin_y + (target.size.h - window_size.1).max(0) / 2;
+    (x, y).into()
+}
+
+/// Returns true when a configured toplevel's X11 geometry center no longer
+/// lies inside any of the outputs its Wayland surface currently occupies.
+pub(crate) fn toplevel_needs_output_reposition(
+    outputs: &[(u32, Rectangle<i32, Logical>)],
+    surface_output_ids: &HashSet<u32>,
+    current_geometry: Rectangle<i32, Logical>,
+) -> bool {
+    if outputs.is_empty() || surface_output_ids.is_empty() {
+        return false;
+    }
+    let (min_x, min_y) = x11_screen_origin(outputs);
+    let center_x = current_geometry.loc.x + current_geometry.size.w / 2;
+    let center_y = current_geometry.loc.y + current_geometry.size.h / 2;
+    let mut matched_any = false;
+    for (id, rect) in outputs {
+        if !surface_output_ids.contains(id) {
+            continue;
+        }
+        matched_any = true;
+        let x0 = rect.loc.x - min_x;
+        let y0 = rect.loc.y - min_y;
+        if center_x >= x0
+            && center_x < x0 + rect.size.w
+            && center_y >= y0
+            && center_y < y0 + rect.size.h
+        {
+            return false;
+        }
+    }
+    matched_any
+}
+
+fn create_or_update_output<D>(
+    outputs: &mut HashMap<u32, (Output, GlobalId)>,
+    dh: &DisplayHandle,
+    output: OutputInfo,
+) -> Output
+where
+    D: smithay::reexports::wayland_server::GlobalDispatch<
+            smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
+            WlOutputData,
+        > + 'static,
+{
+    match outputs.entry(output.id) {
+        Entry::Occupied(mut entry) => {
+            let local_output = &mut entry.get_mut().0;
+            compositor_utils::update_output(local_output, output);
+            local_output.clone()
+        },
+        Entry::Vacant(entry) => {
+            let mut new_output = Output::new(
+                format!("{}_{}", output.id, output.name.as_deref().unwrap_or("None")),
+                PhysicalProperties {
+                    size: output.physical_size.into(),
+                    subpixel: output.subpixel.into(),
+                    make: output.make.clone(),
+                    model: output.model.clone(),
+                    serial_number: String::new(),
+                },
+            );
+            compositor_utils::update_output(&mut new_output, output);
+            let global_id = new_output.create_global::<D>(dh);
+            entry.insert((new_output.clone(), global_id));
+            new_output
+        },
+    }
+}
+
+#[derive(Debug)]
+pub struct WprsCompositorState {
+    pub dh: DisplayHandle,
+    pub compositor_state: CompositorState,
+    pub start_time: Instant,
+    pub shm_state: ShmState,
+    pub seat_state: SeatState<WprsState>,
+    pub output_manager_state: OutputManagerState,
+    pub data_device_state: DataDeviceState,
+    pub xwayland_shell_state: XWaylandShellState,
+    pub xwayland_keyboard_grab_state: XWaylandKeyboardGrabServerState,
+    pub primary_selection_state: PrimarySelectionState,
+    pub fixes_state: FixesState,
+    pub decoration_behavior: DecorationBehavior,
+
+    pub seat: Seat<WprsState>,
+
+    pub outputs: HashMap<u32, (Output, GlobalId)>,
+    pub(crate) pressed_keys: HashSet<u32>,
+    pub(crate) pressed_buttons: HashSet<u32>,
+
+    pub xwm: Option<X11Wm>,
+    pub x11_display_number: Option<u32>,
+    pub(crate) x11_shape_mirror: Option<X11ShapeMirror>,
+}
+
+#[cfg(all(test, not(miri)))]
+#[derive(Default)]
+pub(crate) struct TestXWaylandClientData {
+    pub(crate) compositor_state: CompositorClientState,
+}
+
+#[cfg(all(test, not(miri)))]
+impl smithay::reexports::wayland_server::backend::ClientData for TestXWaylandClientData {
+    fn initialized(&self, _client_id: smithay::reexports::wayland_server::backend::ClientId) {}
+    fn disconnected(
+        &self,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        _reason: smithay::reexports::wayland_server::backend::DisconnectReason,
+    ) {
+    }
+}
+
+impl WprsCompositorState {
+    fn new_without_xwayland(
+        dh: DisplayHandle,
+        decoration_behavior: DecorationBehavior,
+    ) -> Result<Self> {
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(&dh, "wprs");
+        let _keyboard = seat
+            .add_keyboard(
+                Default::default(),
+                compositor_utils::DEFAULT_KEYBOARD_REPEAT_DELAY_MS,
+                compositor_utils::DEFAULT_KEYBOARD_REPEAT_RATE_HZ,
+            )
+            .location(loc!())?;
+        let _pointer = seat.add_pointer();
+        Ok(Self {
+            dh: dh.clone(),
+            compositor_state: CompositorState::new::<WprsState>(&dh),
+            start_time: Instant::now(),
+            shm_state: ShmState::new::<WprsState>(&dh, Vec::new()),
+            seat_state,
+            output_manager_state: OutputManagerState::new_with_xdg_output::<WprsState>(&dh),
+            xwayland_shell_state: XWaylandShellState::new::<WprsState>(&dh),
+            xwayland_keyboard_grab_state: XWaylandKeyboardGrabServerState::new(&dh),
+            data_device_state: DataDeviceState::new::<WprsState>(&dh),
+            primary_selection_state: PrimarySelectionState::new::<WprsState>(&dh),
+            fixes_state: FixesState::new::<WprsState>(&dh),
+            decoration_behavior,
+            seat,
+            outputs: HashMap::new(),
+            pressed_keys: HashSet::new(),
+            pressed_buttons: HashSet::new(),
+            xwm: None,
+            x11_display_number: None,
+            x11_shape_mirror: None,
+        })
+    }
+
+    #[cfg(all(test, not(miri)))]
+    pub(crate) fn new_for_test(
+        dh: DisplayHandle,
+        decoration_behavior: DecorationBehavior,
+    ) -> Result<Self> {
+        Self::new_without_xwayland(dh, decoration_behavior)
+    }
+
+    pub fn new<K, V, I>(
+        dh: DisplayHandle,
+        event_loop_handle: &LoopHandle<'static, WprsState>,
+        decoration_behavior: DecorationBehavior,
+        xwayland_options: XwaylandOptions<K, V, I>,
+        registration_tokens: &mut Vec<RegistrationToken>,
+    ) -> Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        let state = Self::new_without_xwayland(dh.clone(), decoration_behavior).location(loc!())?;
+
+        let requested_display = xwayland_options.display;
+        let (xwayland, client) = match XWayland::spawn(
+            &dh,
+            requested_display,
+            xwayland_options.env,
+            [] as [&OsStr; 0],
+            false,
+            Stdio::inherit(),
+            Stdio::inherit(),
+            |_| {},
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let message = format_xwayland_spawn_error(requested_display, &err);
+                return Err(err).with_context(loc!(), || message);
+            },
+        };
+
+        let ret = event_loop_handle.insert_source(xwayland, move |event, _, data| match event {
+            XWaylandEvent::Ready {
+                x11_socket,
+                display_number,
+            } => {
+                let wm = X11Wm::start_wm(
+                    data.event_loop_handle.clone(),
+                    &data.compositor_state.dh,
+                    x11_socket,
+                    client.clone(),
+                )
+                .expect("Failed to attach X11 Window Manager.");
+
+                // Oh Java...
+                wmname::set_wmname(Some(&format!(":{display_number}")), "LG3D")
+                    .expect("Failed to set WM name.");
+
+                data.compositor_state.xwm = Some(wm);
+                data.on_xwayland_ready(display_number);
+            },
+            XWaylandEvent::Error => {
+                data.on_xwayland_error();
+            },
+        });
+
+        match ret {
+            Ok(token) => {
+                registration_tokens.push(token);
+            },
+            Err(e) => {
+                error!(
+                    "Failed to insert the XWaylandSource into the event loop: {}",
+                    e
+                );
+            },
+        }
+
+        Ok(state)
+    }
+
+    pub(crate) fn output_logical_rects(&self) -> Vec<(u32, Rectangle<i32, Logical>)> {
+        self.outputs
+            .iter()
+            .filter_map(|(&id, (output, _))| Some((id, output_logical_rect(output)?)))
+            .collect()
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn new_output(&mut self, output: OutputInfo) -> Output {
+        create_or_update_output::<WprsState>(&mut self.outputs, &self.dh, output)
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn update_output(&mut self, output: OutputInfo) {
+        let (local_output, _) = match self.outputs.entry(output.id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(_) => {
+                warn!("update to unknown display {:?}", output.id);
+                return;
+            },
+        };
+
+        compositor_utils::update_output(local_output, output);
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn destroy_output_by_id(&mut self, output_id: u32) -> Option<Output> {
+        if let Some((_, (local_output, global_id))) = self.outputs.remove_entry(&output_id) {
+            self.dh.remove_global::<WprsState>(global_id);
+            Some(local_output)
+        } else {
+            None
+        }
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    pub(crate) fn destroy_output(&mut self, output: OutputInfo) -> Option<Output> {
+        self.destroy_output_by_id(output.id)
+    }
+}
+
+impl BufferHandler for WprsState {
+    #[instrument(skip(self), level = "debug")]
+    fn buffer_destroyed(&mut self, buffer: &WlBuffer) {}
+}
+
+impl SelectionHandler for WprsState {
+    type SelectionUserData = ();
+
+    // We need to implement this trait for copying to clients, but all our
+    // clients are xwayland clients and so the methods below should never be
+    // called.
+
+    #[instrument(skip(self, _seat), level = "debug")]
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        error!("new_selection called");
+    }
+
+    #[instrument(skip(self, _fd, _seat, _user_data), level = "debug")]
+    fn send_selection(
+        &mut self,
+        ty: SelectionTarget,
+        mime_type: String,
+        _fd: OwnedFd,
+        _seat: Seat<Self>,
+        _user_data: &Self::SelectionUserData,
+    ) {
+        error!("new_selection called");
+    }
+}
+
+impl DataDeviceHandler for WprsState {
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.compositor_state.data_device_state
+    }
+}
+
+impl PrimarySelectionHandler for WprsState {
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.compositor_state.primary_selection_state
+    }
+}
+
+impl DndGrabHandler for WprsState {
+    fn dropped(
+        &mut self,
+        _target: Option<DndTarget<'_, Self>>,
+        _validated: bool,
+        _seat: Seat<Self>,
+        _location: SmithayPoint<f64, Logical>,
+    ) {
+        self.on_inner_dnd_grab_dropped();
+    }
+
+    fn cancelled(&mut self, _seat: Seat<Self>, _location: SmithayPoint<f64, Logical>) {
+        self.on_inner_dnd_grab_cancelled();
+    }
+}
+impl WaylandDndGrabHandler for WprsState {}
+
+impl XWaylandShellHandler for WprsState {
+    fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+        &mut self.compositor_state.xwayland_shell_state
+    }
+
+    #[instrument(skip(self, _xwm), level = "debug")]
+    fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
+        debug!(
+            "X11 window {:?} associated with surface {:?}",
+            surface, wl_surface
+        );
+        associate_x11_surface(self, &wl_surface, surface).log_and_ignore(loc!());
+    }
+}
+
+impl CompositorHandler for WprsState {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        #[cfg(all(test, not(miri)))]
+        if let Some(data) = client.get_data::<TestXWaylandClientData>() {
+            return &data.compositor_state;
+        }
+        &client
+            .get_data::<XWaylandClientData>()
+            .unwrap()
+            .compositor_state
+    }
+
+    fn new_surface(&mut self, surface: &WlSurface) {
+        compositor::add_destruction_hook(surface, |state: &mut Self, surface| {
+            state.on_compositor_surface_destroyed_keyboard_grabs(&surface.id());
+            state.remove_surface(&surface.id());
+        });
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn commit(&mut self, surface: &WlSurface) {
+        if surface.alive() {
+            commit(surface, self).log_and_ignore(loc!());
+        }
+    }
+}
+
+#[instrument(skip(state), level = "debug")]
+pub fn commit(surface: &WlSurface, state: &mut WprsState) -> Result<()> {
+    compositor::with_states(surface, |surface_data| -> Result<()> {
+        commit_inner(surface, surface_data, state).location(loc!())?;
+        Ok(())
+    })
+    .location(loc!())?;
+    on_commit_buffer_handler::<WprsState>(surface);
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct X11ParentForToplevel {
+    pub(crate) surface_id: ObjectId,
+    pub(crate) xdg_toplevel: XdgToplevel,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct X11ParentForPopup {
+    pub(crate) surface_id: ObjectId,
+    pub(crate) xdg_surface: xdg_surface::XdgSurface,
+    pub(crate) x11_loc: Point<i32>,
+    pub(crate) frame_offset: Point<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum X11RoleTarget {
+    Toplevel(Option<X11ParentForToplevel>),
+    Popup(X11ParentForPopup),
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum CandidateRole {
+    Toplevel,
+    Popup,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ParentCandidate<Id> {
+    pub(crate) id: Id,
+    pub(crate) x11_window_id: u32,
+    pub(crate) pid: Option<u32>,
+    pub(crate) geometry: Rectangle<i32, Logical>,
+    pub(crate) role: CandidateRole,
+}
+
+fn role_priority(role: CandidateRole) -> u8 {
+    match role {
+        CandidateRole::Popup => 0,
+        CandidateRole::Toplevel => 1,
+    }
+}
+
+/// Returns `true` if setting `child_id`'s parent to `candidate_parent_id` would
+/// create an ancestor cycle (including self-parenting), walking `parent_of` up
+/// to a bounded depth.
+pub(crate) fn would_create_parent_cycle<'a, Id: Eq + 'a>(
+    child_id: &Id,
+    candidate_parent_id: &'a Id,
+    mut parent_of: impl FnMut(&'a Id) -> Option<&'a Id>,
+) -> bool {
+    let mut cur = Some(candidate_parent_id);
+    for _ in 0..64 {
+        let Some(id) = cur else {
+            return false;
+        };
+        if id == child_id {
+            return true;
+        }
+        cur = parent_of(id);
+    }
+    true
+}
+
+fn point_distance_sq_to_rect(p: Point<i32>, rect: Rectangle<i32, Logical>) -> i64 {
+    let min_x = i64::from(rect.loc.x);
+    let max_x = i64::from(rect.loc.x) + i64::from(rect.size.w.max(0));
+    let min_y = i64::from(rect.loc.y);
+    let max_y = i64::from(rect.loc.y) + i64::from(rect.size.h.max(0));
+    let px = i64::from(p.x);
+    let py = i64::from(p.y);
+    let dx = if px < min_x {
+        min_x - px
+    } else if px > max_x {
+        px - max_x
+    } else {
+        0
+    };
+    let dy = if py < min_y {
+        min_y - py
+    } else if py > max_y {
+        py - max_y
+    } else {
+        0
+    };
+    dx * dx + dy * dy
+}
+
+fn rect_contains_point(rect: Rectangle<i32, Logical>, p: Point<i32>) -> bool {
+    p.x >= rect.loc.x
+        && p.x < rect.loc.x + rect.size.w
+        && p.y >= rect.loc.y
+        && p.y < rect.loc.y + rect.size.h
+}
+
+fn rects_intersect(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>) -> bool {
+    let aw = a.size.w.max(1);
+    let ah = a.size.h.max(1);
+    let bw = b.size.w.max(1);
+    let bh = b.size.h.max(1);
+    a.loc.x < b.loc.x + bw
+        && a.loc.x + aw > b.loc.x
+        && a.loc.y < b.loc.y + bh
+        && a.loc.y + ah > b.loc.y
+}
+
+fn candidate_near_child(
+    candidate: Rectangle<i32, Logical>,
+    child: Rectangle<i32, Logical>,
+) -> bool {
+    // Allow a small margin so popups flipped or offset slightly past a parent's
+    // border still match the parent that spawned them.
+    const PROXIMITY_MARGIN_PX: i64 = 64;
+    rect_contains_point(candidate, child.loc.into())
+        || rects_intersect(candidate, child)
+        || point_distance_sq_to_rect(child.loc.into(), candidate)
+            <= PROXIMITY_MARGIN_PX * PROXIMITY_MARGIN_PX
+}
+
+fn best_candidate_by_geometry<'a, Id: Copy + 'a>(
+    child_geometry: Rectangle<i32, Logical>,
+    pool: impl Iterator<Item = &'a ParentCandidate<Id>>,
+) -> Option<Id> {
+    let child_loc: Point<i32> = child_geometry.loc.into();
+    pool.min_by_key(|c| {
+        let overlap_rank = if rect_contains_point(c.geometry, child_loc) {
+            0u8
+        } else if rects_intersect(c.geometry, child_geometry) {
+            1u8
+        } else {
+            2u8
+        };
+        (
+            overlap_rank,
+            point_distance_sq_to_rect(child_loc, c.geometry),
+            role_priority(c.role),
+        )
+    })
+    .map(|c| c.id)
+}
+
+/// Selects the best mapped parent surface for an X11 popup or transient window.
+///
+/// Priority order:
+/// 1. Explicit `WM_TRANSIENT_FOR` (never self).
+/// 2. Focused surface (`last_pointer`, then `last_keyboard`) matching `child_pid`
+///    whose geometry is near `child_geometry`.
+/// 3. Focused surface (`last_pointer`, then `last_keyboard`) matching `child_pid`
+///    (handles popups mapped at `(0, 0)` before their initial `ConfigureNotify`).
+/// 4. Closest/containing mapped surface matching `child_pid`.
+/// 5. Focused surface (`last_pointer`, then `last_keyboard`) regardless of PID
+///    (for clients without `_NET_WM_PID`), preferring one near `child_geometry`.
+/// 6. Closest/containing mapped surface regardless of PID.
+pub(crate) fn select_x11_parent_id<Id: Eq + Copy>(
+    child_id: Id,
+    child_transient_for: Option<u32>,
+    child_pid: Option<u32>,
+    child_geometry: Rectangle<i32, Logical>,
+    last_pointer: Option<Id>,
+    last_keyboard: Option<Id>,
+    candidates: &[ParentCandidate<Id>],
+) -> Option<Id> {
+    let valid = |c: &&ParentCandidate<Id>| c.id != child_id;
+
+    if let Some(transient_window_id) = child_transient_for
+        && let Some(parent) = candidates
+            .iter()
+            .filter(valid)
+            .find(|c| c.x11_window_id == transient_window_id)
+    {
+        return Some(parent.id);
+    }
+
+    let focused_candidates = |pid_filter: Option<u32>| -> Vec<&ParentCandidate<Id>> {
+        [last_pointer, last_keyboard]
+            .into_iter()
+            .flatten()
+            .filter(|&id| id != child_id)
+            .filter_map(|id| {
+                candidates
+                    .iter()
+                    .find(|c| c.id == id && pid_filter.is_none_or(|pid| c.pid == Some(pid)))
+            })
+            .collect()
+    };
+
+    if let Some(pid) = child_pid {
+        let focused_same_pid = focused_candidates(Some(pid));
+        if let Some(near) = focused_same_pid
+            .iter()
+            .find(|c| candidate_near_child(c.geometry, child_geometry))
+        {
+            return Some(near.id);
+        }
+        if let Some(first) = focused_same_pid.first() {
+            return Some(first.id);
+        }
+        if let Some(by_geo) = best_candidate_by_geometry(
+            child_geometry,
+            candidates
+                .iter()
+                .filter(valid)
+                .filter(|c| c.pid == Some(pid)),
+        ) {
+            return Some(by_geo);
+        }
+    }
+
+    let focused_any = focused_candidates(None);
+    if let Some(near) = focused_any
+        .iter()
+        .find(|c| candidate_near_child(c.geometry, child_geometry))
+    {
+        return Some(near.id);
+    }
+    if let Some(first) = focused_any.first() {
+        return Some(first.id);
+    }
+
+    best_candidate_by_geometry(child_geometry, candidates.iter().filter(valid))
+}
+
+fn find_toplevel_ancestor(
+    state: &WprsState,
+    child_id: &ObjectId,
+    start_id: &ObjectId,
+) -> Option<X11ParentForToplevel> {
+    let mut cur_id = Some(start_id);
+    for _ in 0..64 {
+        let id = cur_id?;
+        if id == child_id {
+            return None;
+        }
+        let surface = state.surfaces.get(id)?;
+        match &surface.role {
+            Some(Role::XdgToplevel(toplevel)) => {
+                if would_create_parent_cycle(child_id, id, |sid| {
+                    state.surfaces.get(sid).and_then(|s| s.parent_id.as_ref())
+                }) {
+                    return None;
+                }
+                return Some(X11ParentForToplevel {
+                    surface_id: id.clone(),
+                    xdg_toplevel: toplevel.local_window.xdg_toplevel().clone(),
+                });
+            },
+            Some(Role::XdgPopup(_)) => {
+                cur_id = surface.parent_id.as_ref();
+            },
+            Some(Role::Cursor) | None => return None,
+        }
+    }
+    None
+}
+
+fn build_popup_parent(state: &WprsState, parent_id: &ObjectId) -> Option<X11ParentForPopup> {
+    let parent = state.surfaces.get(parent_id)?;
+    let parent_geo = parent.get_x11_surface().ok()?.geometry();
+    let parent_loc: Point<i32> = parent_geo.loc.into();
+
+    match &parent.role {
+        Some(Role::XdgToplevel(toplevel)) => Some(X11ParentForPopup {
+            surface_id: parent_id.clone(),
+            xdg_surface: toplevel.xdg_surface().clone(),
+            x11_loc: parent_loc,
+            frame_offset: toplevel.frame_offset,
+        }),
+        Some(Role::XdgPopup(popup)) => Some(X11ParentForPopup {
+            surface_id: parent_id.clone(),
+            xdg_surface: popup.xdg_surface().clone(),
+            x11_loc: parent_loc,
+            frame_offset: (0, 0).into(),
+        }),
+        Some(Role::Cursor) | None => None,
+    }
+}
+
+pub(crate) fn popup_parent_origin(
+    surfaces: &HashMap<ObjectId, XWaylandSurface>,
+    parent_id: &ObjectId,
+) -> Option<(Point<i32>, Point<i32>)> {
+    let parent = surfaces.get(parent_id)?;
+    let parent_loc: Point<i32> = parent.get_x11_surface().ok()?.geometry().loc.into();
+    let frame_offset = match &parent.role {
+        Some(Role::XdgToplevel(toplevel)) => toplevel.frame_offset,
+        Some(Role::XdgPopup(_)) => (0, 0).into(),
+        _ => return None,
+    };
+    Some((parent_loc, frame_offset))
+}
+
+fn parent_candidates(state: &WprsState) -> Vec<ParentCandidate<&ObjectId>> {
+    state
+        .surfaces
+        .iter()
+        .filter_map(|(id, xwls)| {
+            let role = match &xwls.role {
+                Some(Role::XdgToplevel(_)) => CandidateRole::Toplevel,
+                Some(Role::XdgPopup(_)) => CandidateRole::Popup,
+                Some(Role::Cursor) | None => return None,
+            };
+            let x11_surface = xwls.x11_surface.as_ref()?;
+            Some(ParentCandidate {
+                id,
+                x11_window_id: x11_surface.window_id(),
+                pid: x11_surface.pid(),
+                geometry: x11_surface.geometry(),
+                role,
+            })
+        })
+        .collect()
+}
+
+fn find_explicit_transient_parent_id(
+    state: &WprsState,
+    child_id: &ObjectId,
+    x11_surface: &X11Surface,
+) -> Option<ObjectId> {
+    let transient_window_id = x11_surface.is_transient_for()?;
+    parent_candidates(state)
+        .into_iter()
+        .find(|c| c.id != child_id && c.x11_window_id == transient_window_id)
+        .map(|c| c.id.clone())
+}
+
+pub(crate) fn resolve_toplevel_parent(
+    state: &WprsState,
+    child_id: &ObjectId,
+    x11_surface: &X11Surface,
+) -> Option<X11ParentForToplevel> {
+    let explicit_parent_id = find_explicit_transient_parent_id(state, child_id, x11_surface)?;
+    find_toplevel_ancestor(state, child_id, &explicit_parent_id)
+}
+
+fn resolve_popup_parent(
+    state: &WprsState,
+    child_id: &ObjectId,
+    x11_surface: &X11Surface,
+) -> Option<X11ParentForPopup> {
+    let candidates = parent_candidates(state);
+    let last_pointer = state
+        .client_state()
+        .and_then(|cs| cs.last_pointer_surface.as_ref());
+    let last_keyboard = state
+        .client_state()
+        .and_then(|cs| cs.last_keyboard_surface.as_ref());
+    let parent_id = select_x11_parent_id(
+        child_id,
+        x11_surface.is_transient_for(),
+        x11_surface.pid(),
+        x11_surface.geometry(),
+        last_pointer,
+        last_keyboard,
+        &candidates,
+    )?
+    .clone();
+    build_popup_parent(state, &parent_id)
+}
+
+#[instrument(skip(state), level = "debug")]
+pub fn associate_x11_surface(
+    state: &mut WprsState,
+    surface: &WlSurface,
+    x11_surface: X11Surface,
+) -> Result<()> {
+    if !surface.alive() {
+        return Ok(());
+    }
+
+    state.ensure_x11_window_shape_tracked(&x11_surface);
+
+    if state.outer.is_none() {
+        let client_win = x11_surface.window_id();
+        let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
+        xwayland_surface.x11_surface = Some(x11_surface.clone());
+        state.apply_x11_shape_to_surface(client_win);
+        // Send a synthetic configure so newly-mapped X11 windows do not block
+        // waiting for initial ConfigureNotify while detached.
+        x11_surface.configure(None).log_and_ignore(loc!());
+        return Ok(());
+    }
+
+    let role_target = match crate::xwayland_xdg_shell::classify_wayland_window_type(
+        x11_surface.window_type(),
+        x11_surface.is_override_redirect(),
+    ) {
+        crate::xwayland_xdg_shell::WaylandWindowType::Toplevel => {
+            X11RoleTarget::Toplevel(resolve_toplevel_parent(state, &surface.id(), &x11_surface))
+        },
+        crate::xwayland_xdg_shell::WaylandWindowType::Popup => {
+            match resolve_popup_parent(state, &surface.id(), &x11_surface) {
+                Some(popup_parent) => X11RoleTarget::Popup(popup_parent),
+                None => {
+                    debug!(
+                        "creating xdg_toplevel for {x11_surface:?} instead of popup because parent was None"
+                    );
+                    X11RoleTarget::Toplevel(None)
+                },
+            }
+        },
+    };
+
+    let assigned_parent_id = {
+        let client_win = x11_surface.window_id();
+        let (bounding_rects, input_rects) = state
+            .compositor_state
+            .x11_shape_mirror
+            .as_ref()
+            .and_then(|mirror| mirror.window_shape(client_win))
+            .unwrap_or((None, None));
+        let outer = state
+            .outer
+            .as_mut()
+            .expect("Outer session verified present above.");
+        let client_state = &mut outer.client_state;
+        let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
+        if !xwayland_surface.has_client_surface() {
+            xwayland_surface
+                .update_local_surface(
+                    surface,
+                    &client_state.compositor_state,
+                    &client_state.qh,
+                    &mut state.surface_bimap,
+                )
+                .location(loc!())?;
+        }
+
+        let shape_input_region =
+            x11_shape_input_region(bounding_rects, input_rects, xwayland_surface.buffer_scale);
+        xwayland_surface
+            .update_x11_surface(
+                x11_surface,
+                role_target,
+                shape_input_region,
+                bounding_rects.is_some(),
+                client_state,
+                state.compositor_state.decoration_behavior,
+            )
+            .location(loc!())?;
+
+        if let Some(pool) = client_state.pool.as_mut() {
+            if let Some(bounding_rects) = bounding_rects {
+                if xwayland_surface.unmasked_buffer.is_none() {
+                    if let Some(buffer) = &xwayland_surface.buffer {
+                        let slot = buffer.active_buffer.slot();
+                        let raw = pool.raw_data_mut(&slot);
+                        xwayland_surface.unmasked_buffer =
+                            RetainedBuffer::from_slice(buffer.metadata, raw);
+                    } else if let Some(retained) = xwayland_surface.retained_buffer.take() {
+                        xwayland_surface.unmasked_buffer = Some(retained);
+                    }
+                }
+                if let Some(unmasked) = xwayland_surface.unmasked_buffer.take() {
+                    let res =
+                        xwayland_surface.update_shaped_buffer(&unmasked, bounding_rects, pool);
+                    xwayland_surface.unmasked_buffer = Some(unmasked);
+                    res.location(loc!())?;
+                    xwayland_surface.retained_buffer = None;
+                    xwayland_surface.damage = FrameDamage::Full;
+                    xwayland_surface.buffer_attached = false;
+                }
+            } else if xwayland_surface.buffer.is_none()
+                && let Some(retained) = xwayland_surface.retained_buffer.as_ref()
+            {
+                let buffer = XWaylandBuffer::from_slice(retained.metadata, &retained.pixels, pool)
+                    .location(loc!())?;
+                xwayland_surface.buffer = Some(buffer);
+                xwayland_surface.retained_buffer = None;
+                xwayland_surface.damage = FrameDamage::Full;
+                xwayland_surface.buffer_attached = false;
+            }
+        }
+
+        xwayland_surface.parent_id.clone()
+    };
+
+    state.materialize_keyboard_shortcuts_inhibitor_for_surface(&surface.id());
+
+    if let Some(parent_id) = assigned_parent_id
+        && parent_id != surface.id()
+        && let Some(parent_xwayland_surface) = state.surfaces.get_mut(&parent_id)
+    {
+        debug!(
+            "registering child {:?} with parent {:?}",
+            surface.id(),
+            &parent_id
+        );
+        parent_xwayland_surface.children.insert(surface.id());
+    }
+
+    // Flush any queued buffer if this surface is already configured and ready;
+    // newly created toplevels and popups flush their queued buffer once the
+    // host sends their initial configure in response to `set_role`'s commit.
+    if let Some(xwayland_surface) = state.surfaces.get_mut(&surface.id())
+        && xwayland_surface.ready()
+        && !xwayland_surface.buffer_attached
+        && xwayland_surface.buffer.is_some()
+        && let Some(outer) = state.outer.as_ref()
+    {
+        xwayland_surface.commit_buffer(&outer.client_state.qh);
+    }
+
+    Ok(())
+}
+
+#[instrument(skip(state), level = "debug")]
+pub fn commit_inner(
+    surface: &WlSurface,
+    surface_data: &SurfaceData,
+    state: &mut WprsState,
+) -> Result<()> {
+    let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
+    let surface_attributes = guard.current();
+    compositor_utils::cap_surface_damage(&mut surface_attributes.damage);
+
+    let xwayland_surface = state.surfaces.entry(surface.id()).or_default();
+    let (bounding_rects, input_rects) = xwayland_surface
+        .x11_surface
+        .as_ref()
+        .and_then(|x11| {
+            state
+                .compositor_state
+                .x11_shape_mirror
+                .as_ref()?
+                .window_shape(x11.window_id())
+        })
+        .unwrap_or((None, None));
+
+    let client_transform: SctkTransform =
+        SerTransform::from(surface_attributes.buffer_transform).into();
+    xwayland_surface
+        .sync_buffer_scale_and_transform(surface_attributes.buffer_scale, client_transform);
+
+    xwayland_surface.inner_input_region = surface_attributes
+        .input_region
+        .as_ref()
+        .map(SerRegion::from);
+    xwayland_surface.inner_opaque_region = surface_attributes
+        .opaque_region
+        .as_ref()
+        .map(SerRegion::from);
+    let shape_input_region =
+        x11_shape_input_region(bounding_rects, input_rects, xwayland_surface.buffer_scale);
+    let outer_compositor_state = state
+        .outer
+        .as_ref()
+        .map(|outer| outer.client_state.compositor_state.as_ref());
+    xwayland_surface
+        .sync_effective_regions(
+            shape_input_region,
+            bounding_rects.is_some(),
+            outer_compositor_state,
+        )
+        .location(loc!())?;
+
+    debug!("buffer assignment: {:?}", &surface_attributes.buffer);
+
+    let Some(outer) = state.outer.as_mut() else {
+        match &surface_attributes.buffer {
+            Some(BufferAssignment::NewBuffer(buffer)) => {
+                compositor_utils::with_buffer_contents(buffer, |data, spec| -> Result<()> {
+                    let damage = compositor_utils::damage_to_buffer_rects(
+                        &surface_attributes.damage,
+                        surface_attributes.buffer_scale,
+                        surface_attributes.buffer_transform.into(),
+                        (spec.width, spec.height),
+                    );
+                    if let Some(bounding_rects) = bounding_rects {
+                        xwayland_surface
+                            .update_unmasked_buffer(&spec, data, &damage)
+                            .location(loc!())?;
+                        if let Some(unmasked) = &xwayland_surface.unmasked_buffer {
+                            xwayland_surface.retained_buffer =
+                                masked_retained_buffer(unmasked, bounding_rects);
+                        }
+                    } else {
+                        xwayland_surface.unmasked_buffer = None;
+                        xwayland_surface
+                            .update_retained_buffer(&spec, data, &damage)
+                            .location(loc!())?;
+                    }
+                    Ok(())
+                })
+                .location(loc!())?
+                .location(loc!())?;
+                surface_attributes.damage.clear();
+            },
+            Some(BufferAssignment::Removed) => {
+                surface_attributes.damage.clear();
+                xwayland_surface.retained_buffer = None;
+                xwayland_surface.unmasked_buffer = None;
+            },
+            None => {},
+        }
+
+        // Fire frame callbacks immediately while detached so X11 applications
+        // do not stall waiting on an absent outer compositor.
+        compositor_utils::send_frames(
+            surface,
+            &surface_data.data_map,
+            surface_attributes,
+            state.compositor_state.start_time.elapsed(),
+            Duration::ZERO,
+        )
+        .location(loc!())?;
+        return Ok(());
+    };
+
+    match &surface_attributes.buffer {
+        Some(BufferAssignment::NewBuffer(buffer)) => {
+            let damage =
+                compositor_utils::with_buffer_contents(buffer, |data, spec| -> Result<_> {
+                    // Xwayland surfaces have no viewport (`viewport_state` is `None`),
+                    // while `(spec.width, spec.height)` clamps damage to the buffer
+                    // bounds and inverts rotating/flipping `buffer_transform`s.
+                    let damage = compositor_utils::damage_to_buffer_rects(
+                        &surface_attributes.damage,
+                        surface_attributes.buffer_scale,
+                        surface_attributes.buffer_transform.into(),
+                        (spec.width, spec.height),
+                    );
+                    let pool = outer.client_state.pool.as_mut().location(loc!())?;
+                    if let Some(bounding_rects) = bounding_rects {
+                        xwayland_surface
+                            .update_unmasked_buffer(&spec, data, &damage)
+                            .location(loc!())?;
+                        if let Some(unmasked) = xwayland_surface.unmasked_buffer.take() {
+                            let res = xwayland_surface.update_shaped_buffer(
+                                &unmasked,
+                                bounding_rects,
+                                pool,
+                            );
+                            xwayland_surface.unmasked_buffer = Some(unmasked);
+                            res?;
+                        }
+                    } else {
+                        xwayland_surface.unmasked_buffer = None;
+                        xwayland_surface.update_buffer(&spec, data, &damage, pool)?;
+                    }
+                    Ok(damage)
+                })
+                .location(loc!())?
+                .location(loc!())?;
+
+            // Clear `surface_attributes.damage` only after the fallible buffer
+            // update succeeds so a failed commit leaves its damage queued.
+            surface_attributes.damage.clear();
+            xwayland_surface.damage.merge_commit(Some(damage), true);
+            xwayland_surface.buffer_attached = false;
+        },
+        Some(BufferAssignment::Removed) => {
+            surface_attributes.damage.clear();
+            xwayland_surface.buffer = None;
+            xwayland_surface.retained_buffer = None;
+            xwayland_surface.unmasked_buffer = None;
+            xwayland_surface.buffer_attached = false;
+            xwayland_surface.damage = FrameDamage::Empty;
+            if xwayland_surface.has_client_surface() {
+                xwayland_surface.wl_surface().attach(None, 0, 0);
+            }
+        },
+        // Retain `surface_attributes.damage` across bufferless commits (bounded
+        // by `cap_surface_damage`) until the next `NewBuffer` or `Removed` commit.
+        None => {},
+    }
+
+    if let Some(Role::XdgToplevel(toplevel)) = &mut xwayland_surface.role
+        && toplevel.configured
+        && let Some(frame) = toplevel.window_frame.as_mut()
+        && !frame.is_hidden()
+        && frame.is_dirty()
+    {
+        frame.draw();
+    }
+
+    if xwayland_surface.ready() {
+        xwayland_surface.frame(&outer.client_state.qh);
+        xwayland_surface.try_draw_buffer();
+        xwayland_surface.commit();
+    }
+
+    if xwayland_surface.x11_surface.is_none() || matches!(xwayland_surface.role, Some(Role::Cursor))
+    {
+        compositor_utils::send_frames(
+            surface,
+            &surface_data.data_map,
+            surface_attributes,
+            state.compositor_state.start_time.elapsed(),
+            Duration::ZERO,
+        )
+        .location(loc!())?;
+    }
+    Ok(())
+}
+
+impl ShmHandler for WprsState {
+    fn shm_state(&self) -> &ShmState {
+        &self.compositor_state.shm_state
+    }
+}
+
+impl SeatHandler for WprsState {
+    type KeyboardFocus = X11Surface;
+    type PointerFocus = XWaylandPointerFocus;
+    type TouchFocus = XWaylandPointerFocus;
+
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.compositor_state.seat_state
+    }
+
+    #[instrument(skip(self, _seat), level = "debug")]
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        let Some(outer) = self.outer.as_mut() else {
+            return;
+        };
+        let client_state = &mut outer.client_state;
+        // TODO: support multiple seats
+        let Some(themed_pointer) = client_state
+            .seat_objects
+            .last()
+            .and_then(|seat| seat.pointer.as_ref())
+        else {
+            return;
+        };
+        let pointer = themed_pointer.pointer();
+
+        match image {
+            CursorImageStatus::Hidden => {
+                themed_pointer.hide_cursor().log_and_ignore(loc!());
+            },
+            CursorImageStatus::Surface(surface) => {
+                let (hotspot, buffer_scale, buffer_transform) =
+                    compositor::with_states(&surface, |surface_data| {
+                        let hotspot = surface_data
+                            .data_map
+                            .get::<CursorImageSurfaceData>()
+                            .unwrap()
+                            .lock()
+                            .unwrap()
+                            .hotspot;
+                        let mut guard = surface_data.cached_state.get::<SurfaceAttributes>();
+                        let attrs = guard.current();
+                        (
+                            hotspot,
+                            attrs.buffer_scale,
+                            SerTransform::from(attrs.buffer_transform).into(),
+                        )
+                    });
+
+                let xwayland_surface = self.surfaces.entry(surface.id()).or_default();
+                if !xwayland_surface.has_client_surface() {
+                    log_and_return!(xwayland_surface.update_local_surface(
+                        &surface,
+                        &client_state.compositor_state,
+                        &client_state.qh,
+                        &mut self.surface_bimap,
+                    ));
+                }
+
+                xwayland_surface.role = Some(Role::Cursor);
+                xwayland_surface.sync_buffer_scale_and_transform(buffer_scale, buffer_transform);
+                if xwayland_surface.buffer.is_none()
+                    && let Some(retained) = xwayland_surface.retained_buffer.as_ref()
+                    && let Some(pool) = client_state.pool.as_mut()
+                    && let Ok(buffer) =
+                        XWaylandBuffer::from_slice(retained.metadata, &retained.pixels, pool)
+                {
+                    xwayland_surface.buffer = Some(buffer);
+                    xwayland_surface.retained_buffer = None;
+                    xwayland_surface.damage = FrameDamage::Full;
+                    xwayland_surface.buffer_attached = false;
+                }
+                if !xwayland_surface.buffer_attached && xwayland_surface.buffer.is_some() {
+                    xwayland_surface.try_draw_buffer();
+                    xwayland_surface.commit();
+                }
+
+                // TODO: expose serial to this function, then remove
+                // last_enter_serial on client.
+                pointer.set_cursor(
+                    client_state.last_enter_serial,
+                    Some(xwayland_surface.wl_surface()),
+                    hotspot.x,
+                    hotspot.y,
+                );
+            },
+            CursorImageStatus::Named(name) => {
+                themed_pointer
+                    .set_cursor(&client_state.conn, name)
+                    .log_and_ignore(loc!());
+            },
+        }
+    }
+}
+
+impl PointerConstraintsHandler for WprsState {}
+
+impl OutputHandler for WprsState {}
+
+smithay::delegate_dispatch2!(WprsState);
+
+#[cfg(test)]
+#[path = "compositor_tests.rs"]
+mod tests;
