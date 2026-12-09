@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::path::PathBuf;
+use std::process;
+
 use super::*;
 
 #[test]
@@ -491,6 +494,7 @@ fn test_systemd_notifier_filesystem_and_abstract_sockets() {
     _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_validate_and_prepare_inherited_listener() {

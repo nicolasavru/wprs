@@ -139,25 +139,32 @@ impl Default for LoopbackTimingConfig {
 ///
 /// Always restricted to loopback addresses (`127.0.0.0/8` for IPv4, `::1` for
 /// IPv6). Production uses [`Self::DEFAULT`] (`127.0.0.1` + `[::1]`); tests can
-/// override IPv4 to `127.0.0.2` to run both client and server on one host
-/// without a self-connect loop.
+/// override IPv4 to `127.0.0.2` (on Linux) or IPv6-only `[::1]` (on platforms
+/// such as macOS where `lo0` assigns only `127.0.0.1` and `::1`) to run both
+/// client and server on one host without a self-connect loop.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct LoopbackDialAddrs {
-    ipv4: Ipv4Addr,
+    ipv4: Option<Ipv4Addr>,
     ipv6: Option<Ipv6Addr>,
 }
 
 impl LoopbackDialAddrs {
     /// Standard loopback dial addresses (`127.0.0.1` and `[::1]`).
     pub const DEFAULT: Self = Self {
-        ipv4: Ipv4Addr::LOCALHOST,
+        ipv4: Some(Ipv4Addr::LOCALHOST),
         ipv6: Some(Ipv6Addr::LOCALHOST),
     };
 
-    /// Creates a validated loopback dial configuration.
-    pub fn new(ipv4: Ipv4Addr, ipv6: Option<Ipv6Addr>) -> Result<Self> {
-        if !ipv4.is_loopback() {
-            bail!("Loopback IPv4 dial address must be in 127.0.0.0/8, got {ipv4}.");
+    /// Creates a validated loopback dial configuration requiring at least one
+    /// loopback IPv4 (`127.0.0.0/8`) or IPv6 (`::1`) address.
+    pub fn new(ipv4: Option<Ipv4Addr>, ipv6: Option<Ipv6Addr>) -> Result<Self> {
+        if ipv4.is_none() && ipv6.is_none() {
+            bail!("Loopback dial configuration requires at least one IPv4 or IPv6 address.");
+        }
+        if let Some(v4) = ipv4
+            && !v4.is_loopback()
+        {
+            bail!("Loopback IPv4 dial address must be in 127.0.0.0/8, got {v4}.");
         }
         if let Some(v6) = ipv6
             && !v6.is_loopback()
@@ -168,20 +175,28 @@ impl LoopbackDialAddrs {
     }
 
     pub(crate) fn plan(&self, port: u16, prefer_ipv6: bool) -> DialPlan {
-        let v4 = SocketAddr::V4(SocketAddrV4::new(self.ipv4, port));
+        let v4 = self
+            .ipv4
+            .map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, port)));
         let v6 = self
             .ipv6
             .map(|ip| SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)));
-        if prefer_ipv6 && let Some(v6_addr) = v6 {
-            DialPlan {
-                first: v6_addr,
-                second: Some(v4),
-            }
-        } else {
-            DialPlan {
+        match (prefer_ipv6, v4, v6) {
+            (true, v4, Some(v6)) => DialPlan {
+                first: v6,
+                second: v4,
+            },
+            (_, Some(v4), v6) => DialPlan {
                 first: v4,
                 second: v6,
-            }
+            },
+            (false, None, Some(v6)) => DialPlan {
+                first: v6,
+                second: None,
+            },
+            (_, None, None) => {
+                unreachable!("LoopbackDialAddrs::new enforces at least one loopback address")
+            },
         }
     }
 }

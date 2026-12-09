@@ -70,10 +70,11 @@ impl Write for ScriptedWriter {
 
 #[test]
 fn dial_addrs_validation_and_ordering() {
-    assert!(LoopbackDialAddrs::new(Ipv4Addr::new(192, 0, 2, 1), None).is_err());
+    assert!(LoopbackDialAddrs::new(None, None).is_err());
+    assert!(LoopbackDialAddrs::new(Some(Ipv4Addr::new(192, 0, 2, 1)), None).is_err());
     assert!(
         LoopbackDialAddrs::new(
-            Ipv4Addr::LOCALHOST,
+            Some(Ipv4Addr::LOCALHOST),
             Some(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
         )
         .is_err()
@@ -105,11 +106,19 @@ fn dial_addrs_validation_and_ordering() {
         Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080)))
     );
 
-    let v4_only = LoopbackDialAddrs::new(Ipv4Addr::new(127, 0, 0, 2), None).unwrap();
+    let v4_only = LoopbackDialAddrs::new(Some(Ipv4Addr::new(127, 0, 0, 2)), None).unwrap();
     let plan = v4_only.plan(9090, true);
     assert_eq!(
         plan.first,
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 9090))
+    );
+    assert_eq!(plan.second, None);
+
+    let v6_only = LoopbackDialAddrs::new(None, Some(Ipv6Addr::LOCALHOST)).unwrap();
+    let plan = v6_only.plan(9091, false);
+    assert_eq!(
+        plan.first,
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 9091, 0, 0))
     );
     assert_eq!(plan.second, None);
 }
@@ -427,6 +436,45 @@ fn bind_ephemeral_on(ip: Ipv4Addr) -> (TcpListener, u16) {
     (listener, port)
 }
 
+/// Binds a mock remote listener on a loopback address that will not collide
+/// with `ClientLoopbackForwarder`'s `127.0.0.1:<port>` bind on the same host.
+///
+/// Uses `127.0.0.2` where supported (Linux), falling back to `[::1]` with
+/// `IPV6_V6ONLY` on platforms whose loopback interface assigns only `127.0.0.1`
+/// and `::1` by default (such as macOS).
+fn bind_test_remote_listener() -> (TcpListener, u16, LoopbackDialAddrs) {
+    let secondary_v4 = Ipv4Addr::new(127, 0, 0, 2);
+    match TcpListener::bind(SocketAddrV4::new(secondary_v4, 0)) {
+        Ok(listener) => {
+            let port = listener.local_addr().unwrap().port();
+            assert!(port >= MIN_LOOPBACK_FORWARD_PORT);
+            (
+                listener,
+                port,
+                LoopbackDialAddrs::new(Some(secondary_v4), None).unwrap(),
+            )
+        },
+        Err(err) if err.kind() == ErrorKind::AddrNotAvailable => {
+            let listener = bind_loopback_listener(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::LOCALHOST,
+                0,
+                0,
+                0,
+            )))
+            .unwrap();
+            listener.set_nonblocking(false).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            assert!(port >= MIN_LOOPBACK_FORWARD_PORT);
+            (
+                listener,
+                port,
+                LoopbackDialAddrs::new(None, Some(Ipv6Addr::LOCALHOST)).unwrap(),
+            )
+        },
+        Err(err) => panic!("failed to bind mock remote loopback listener: {err}"),
+    }
+}
+
 fn drive_until(
     event_loop: &mut EventLoop<'static, RelayHarness>,
     harness: &mut RelayHarness,
@@ -449,8 +497,7 @@ fn drive_until(
 #[test]
 #[cfg_attr(miri, ignore)]
 fn live_oauth_http_callback_roundtrip_and_auto_expiry() {
-    let remote_ip = Ipv4Addr::new(127, 0, 0, 2);
-    let (remote_listener, port) = bind_ephemeral_on(remote_ip);
+    let (remote_listener, port, dial_addrs) = bind_test_remote_listener();
 
     let remote_thread = thread::spawn(move || {
         let (mut stream, _) = remote_listener.accept().unwrap();
@@ -480,11 +527,7 @@ fn live_oauth_http_callback_roundtrip_and_auto_expiry() {
         connect_timeout: Duration::from_secs(5),
     };
     let mut event_loop: EventLoop<'static, RelayHarness> = EventLoop::try_new().unwrap();
-    let mut harness = RelayHarness::new(
-        event_loop.handle(),
-        timing,
-        LoopbackDialAddrs::new(remote_ip, None).unwrap(),
-    );
+    let mut harness = RelayHarness::new(event_loop.handle(), timing, dial_addrs);
 
     let target = LoopbackTarget {
         port,
@@ -548,8 +591,7 @@ fn live_oauth_http_callback_roundtrip_and_auto_expiry() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn live_multi_chunk_bidirectional_transfer_exceeding_64kib() {
-    let remote_ip = Ipv4Addr::new(127, 0, 0, 2);
-    let (remote_listener, port) = bind_ephemeral_on(remote_ip);
+    let (remote_listener, port, dial_addrs) = bind_test_remote_listener();
 
     let payload_len = 192 * 1024 + 317;
     let client_payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
@@ -575,7 +617,7 @@ fn live_multi_chunk_bidirectional_transfer_exceeding_64kib() {
     let mut harness = RelayHarness::new(
         event_loop.handle(),
         LoopbackTimingConfig::default(),
-        LoopbackDialAddrs::new(remote_ip, None).unwrap(),
+        dial_addrs,
     );
     let target = LoopbackTarget {
         port,
@@ -841,15 +883,14 @@ fn live_addr_in_use_enforcement_and_same_host_passthrough() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn live_unauthorized_port_rejected_without_dialing_server() {
-    let remote_ip = Ipv4Addr::new(127, 0, 0, 2);
-    let (remote_listener, port) = bind_ephemeral_on(remote_ip);
+    let (remote_listener, port, dial_addrs) = bind_test_remote_listener();
     remote_listener.set_nonblocking(true).unwrap();
 
     let event_loop: EventLoop<'static, RelayHarness> = EventLoop::try_new().unwrap();
     let mut harness = RelayHarness::new(
         event_loop.handle(),
         LoopbackTimingConfig::default(),
-        LoopbackDialAddrs::new(remote_ip, None).unwrap(),
+        dial_addrs,
     );
 
     let mut replies = Vec::new();
@@ -877,15 +918,14 @@ fn live_unauthorized_port_rejected_without_dialing_server() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn live_oversized_chunk_and_disconnect_clear_all_cleanup() {
-    let remote_ip = Ipv4Addr::new(127, 0, 0, 2);
-    let (remote_listener, port) = bind_ephemeral_on(remote_ip);
+    let (remote_listener, port, dial_addrs) = bind_test_remote_listener();
     remote_listener.set_nonblocking(true).unwrap();
 
     let mut event_loop: EventLoop<'static, RelayHarness> = EventLoop::try_new().unwrap();
     let mut harness = RelayHarness::new(
         event_loop.handle(),
         LoopbackTimingConfig::default(),
-        LoopbackDialAddrs::new(remote_ip, None).unwrap(),
+        dial_addrs,
     );
     let target = LoopbackTarget {
         port,

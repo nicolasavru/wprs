@@ -23,9 +23,12 @@ use std::fs::File;
 use std::io;
 use std::io::Read;
 use std::mem;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::os::fd::BorrowedFd;
+#[cfg(target_os = "linux")]
 use std::os::fd::FromRawFd;
 use std::os::fd::OwnedFd;
 use std::os::fd::RawFd;
@@ -38,7 +41,9 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Component;
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::process;
 use std::process::Command;
 use std::ptr;
@@ -58,11 +63,17 @@ use calloop::Token;
 use calloop::TokenFactory;
 use calloop::generic::Generic;
 use nix::errno::Errno;
+#[cfg(target_os = "linux")]
 use nix::fcntl;
+#[cfg(target_os = "linux")]
 use nix::fcntl::FcntlArg;
+#[cfg(target_os = "linux")]
 use nix::fcntl::FdFlag;
+#[cfg(target_os = "linux")]
 use nix::sys::socket;
+#[cfg(target_os = "linux")]
 use nix::sys::socket::UnixAddr;
+#[cfg(target_os = "linux")]
 use nix::sys::socket::sockopt;
 
 use crate::prelude::*;
@@ -120,6 +131,7 @@ pub struct ResolvedListenFds {
 
 /// Validated, `FD_CLOEXEC`-marked listening `AF_UNIX` `SOCK_STREAM` socket
 /// adopted from systemd or `--wayland-fd`.
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct AdoptedListener {
     pub listener: UnixListener,
@@ -127,6 +139,7 @@ pub struct AdoptedListener {
 }
 
 /// Result of systemd startup activation for `wprsd`.
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct SystemdActivation {
     pub transport_listener: Option<AdoptedListener>,
@@ -628,6 +641,7 @@ impl SystemdNotifier {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn validate_listening_unix_socket_options(fd: BorrowedFd<'_>, raw_fd: RawFd) -> Result<()> {
     let sock_type = socket::getsockopt(&fd, sockopt::SockType).with_context(loc!(), || {
         format!("Failed to query SO_TYPE on inherited fd {raw_fd}.")
@@ -647,6 +661,7 @@ fn validate_listening_unix_socket_options(fd: BorrowedFd<'_>, raw_fd: RawFd) -> 
 /// Validates that `fd` is an `AF_UNIX`, `SOCK_STREAM` socket currently in the
 /// listening state (`SO_ACCEPTCONN == 1`), returning its bound filesystem path
 /// when path-backed.
+#[cfg(target_os = "linux")]
 pub fn validate_listening_unix_socket(fd: BorrowedFd<'_>) -> Result<Option<PathBuf>> {
     let raw_fd = fd.as_raw_fd();
     let addr = socket::getsockname::<UnixAddr>(raw_fd).with_context(loc!(), || {
@@ -658,6 +673,7 @@ pub fn validate_listening_unix_socket(fd: BorrowedFd<'_>) -> Result<Option<PathB
 
 /// Validates an owned file descriptor as a listening `AF_UNIX` `SOCK_STREAM`
 /// socket, sets `FD_CLOEXEC`, and converts it into an [`AdoptedListener`].
+#[cfg(target_os = "linux")]
 pub fn prepare_inherited_listener(fd: OwnedFd) -> Result<AdoptedListener> {
     let bound_path = validate_listening_unix_socket(fd.as_fd()).location(loc!())?;
     let raw_fd = fd.as_raw_fd();
@@ -677,6 +693,7 @@ pub fn prepare_inherited_listener(fd: OwnedFd) -> Result<AdoptedListener> {
 ///
 /// The caller must ensure `raw_fd` is not concurrently closed or reassigned on
 /// another thread for the duration of this call.
+#[cfg(target_os = "linux")]
 unsafe fn validate_raw_listening_socket(raw_fd: RawFd) -> Result<Option<PathBuf>> {
     if raw_fd < SD_LISTEN_FDS_START {
         bail!(
@@ -714,6 +731,7 @@ unsafe fn validate_raw_listening_socket(raw_fd: RawFd) -> Result<Option<PathBuf>
 /// other owner in this process. Exclusive ownership transfers to the returned
 /// [`AdoptedListener`] (or the descriptor is closed on error inside this
 /// function).
+#[cfg(target_os = "linux")]
 unsafe fn adopt_validated_listener(
     raw_fd: RawFd,
     bound_path: Option<PathBuf>,
@@ -750,6 +768,7 @@ unsafe fn adopt_validated_listener(
 /// `cli_wayland_fd` are not owned or concurrently closed by any other code in
 /// this process. On `Ok`, exclusive ownership of every adopted descriptor
 /// transfers to the returned [`UnixListener`]s.
+#[cfg(target_os = "linux")]
 #[instrument(skip(env), fields(cli_wayland_fd), level = "debug")]
 pub unsafe fn activate_from_env(
     env: &SystemdEnv,

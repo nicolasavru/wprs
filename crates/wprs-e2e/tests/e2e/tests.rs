@@ -21020,7 +21020,7 @@ fn e2e_open_url_loopback_forwarding() {
     let remote_ip = Ipv4Addr::new(127, 0, 0, 2);
     h.server
         .state_mut()
-        .set_loopback_dial_addrs(LoopbackDialAddrs::new(remote_ip, None).unwrap());
+        .set_loopback_dial_addrs(LoopbackDialAddrs::new(Some(remote_ip), None).unwrap());
 
     // 1. Full OAuth callback roundtrip: wprs-open -> wprsd -> wire -> wprsc
     //    binds 127.0.0.1:<port> before spawning opener, then tunnels HTTP/1.1

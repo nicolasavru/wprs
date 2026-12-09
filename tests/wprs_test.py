@@ -14862,23 +14862,46 @@ class DesktopCommandTest(_WprsTestCase):
       self.assertIn(expected_line, unit_text)
 
     if shutil.which('systemd-analyze') is not None:
-      verify = subprocess.run(
-          [
-              'systemd-analyze',
-              '--user',
-              'verify',
-              unit_path,
-              os.path.join(repo_root, 'wprsd.service'),
-              os.path.join(repo_root, 'wprsd.socket'),
-          ],
-          capture_output=True,
-          text=True,
-      )
-      self.assertEqual(
-          verify.returncode,
-          0,
-          f'systemd-analyze verify failed: {verify.stderr or verify.stdout}',
-      )
+      true_bin = shutil.which('true') or '/bin/true'
+      with tempfile.TemporaryDirectory() as verify_dir:
+        wprs_script = os.path.join(repo_root, 'wprs')
+        staged_units = []
+        for name, replacements in (
+            (
+                'wprs-desktop.service',
+                [('ExecStart=/usr/bin/wprs ', f'ExecStart={wprs_script} ')],
+            ),
+            (
+                'wprsd.service',
+                [('ExecStart=/usr/bin/wprsd', f'ExecStart={true_bin}')],
+            ),
+            ('wprsd.socket', []),
+        ):
+          with open(
+              os.path.join(repo_root, name), 'r', encoding='utf-8'
+          ) as src_f:
+            text = src_f.read()
+
+          for old, new in replacements:
+            self.assertIn(old, text)
+            text = text.replace(old, new, 1)
+
+          staged_path = os.path.join(verify_dir, name)
+          with open(staged_path, 'w', encoding='utf-8') as dst_f:
+            dst_f.write(text)
+
+          staged_units.append(staged_path)
+
+        verify = subprocess.run(
+            ['systemd-analyze', '--user', 'verify', *staged_units],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            verify.returncode,
+            0,
+            f'systemd-analyze verify failed: {verify.stderr or verify.stdout}',
+        )
 
     with open(os.path.join(repo_root, 'PKGBUILD'), 'r', encoding='utf-8') as f:
       self.assertIn(

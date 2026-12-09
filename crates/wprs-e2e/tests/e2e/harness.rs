@@ -100,6 +100,23 @@ use crate::mock_host::MockHost;
 use crate::pipe_io::AsyncPipeReader;
 use crate::remote_app::RemoteApp;
 
+/// Resolves the Cargo profile directory (`<target>[/<triple>]/<profile>`) for a
+/// test executable across both classic (`<profile>/deps/<test>`) and nightly
+/// build-dir (`<profile>/build/<pkg>/<hash>/out/<test>`) layouts.
+fn resolve_profile_dir(exe: &Path) -> Option<&Path> {
+    let dir = exe.parent()?;
+    if dir.file_name().is_some_and(|n| n == "deps") {
+        return dir.parent();
+    }
+    if dir.file_name().is_some_and(|n| n == "out")
+        && let Some(build_dir) = dir.parent().and_then(Path::parent).and_then(Path::parent)
+        && build_dir.file_name().is_some_and(|n| n == "build")
+    {
+        return build_dir.parent();
+    }
+    Some(dir)
+}
+
 /// Resolves a sibling workspace binary (e.g. `wprsd`, `wprsc`, `wprs-open`)
 /// from `CARGO_BIN_EXE_<name>` or the current test executable's profile
 /// directory (`<target>/<profile>/<name>`).
@@ -112,16 +129,8 @@ pub(crate) fn workspace_bin(name: &str) -> PathBuf {
         }
     }
     let current = env::current_exe().expect("failed to resolve current test executable path");
-    let profile_dir = current
-        .parent()
-        .and_then(|dir| {
-            if dir.file_name().is_some_and(|n| n == "deps") {
-                dir.parent()
-            } else {
-                Some(dir)
-            }
-        })
-        .expect("unexpected test executable directory layout");
+    let profile_dir =
+        resolve_profile_dir(&current).expect("unexpected test executable directory layout");
     let candidate = profile_dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
     assert!(
         candidate.is_file(),
