@@ -26,7 +26,9 @@ use bpaf::Parser;
 use bpaf::construct;
 use bpaf::long;
 use wprs_proto::state_dir::default_runtime_dir;
+use wprs_web_session::config::DEFAULT_SESSION_SOCKET;
 
+use crate::desktop_entry::validate_desktop_environment;
 use crate::session_control::validate_systemd_unit_name;
 
 /// Default plain HTTP bind address.
@@ -78,9 +80,13 @@ pub struct ProxyConfig {
     pub static_dir: Option<PathBuf>,
     pub auto_start_desktop: bool,
     pub desktop_service: String,
+    pub allow_de: Vec<String>,
     pub allow_desktop_app: Vec<String>,
     pub apps_config: Option<PathBuf>,
+    pub app_desktop_dirs: Vec<PathBuf>,
     pub worker_fd: Option<RawFd>,
+    pub multi_user: bool,
+    pub session_socket: PathBuf,
     pub log_level: String,
 }
 
@@ -100,7 +106,22 @@ impl ProxyConfig {
             _ => {},
         }
 
-        if let Some(fd) = self.worker_fd {
+        if self.multi_user {
+            if self.worker_fd.is_some() {
+                bail!("--multi-user cannot be combined with --worker-fd.");
+            }
+            if self.auth != CliAuthMode::Pam {
+                bail!(
+                    "--multi-user requires --auth=pam (cannot be combined with --auth=token or --auth=none)."
+                );
+            }
+            if self.token_file.is_some() {
+                bail!("--multi-user cannot be combined with --token-file.");
+            }
+            if self.session_socket.as_os_str().is_empty() {
+                bail!("--session-socket must not be empty in --multi-user mode.");
+            }
+        } else if let Some(fd) = self.worker_fd {
             if fd < 0 {
                 bail!("--worker-fd must be a non-negative file descriptor (got {fd}).");
             }
@@ -125,6 +146,9 @@ impl ProxyConfig {
             }
         }
 
+        for de in &self.allow_de {
+            validate_desktop_environment(de)?;
+        }
         validate_systemd_unit_name(&self.desktop_service)?;
         Ok(())
     }
@@ -212,6 +236,11 @@ pub fn cli_parser_with_runtime_dir(default_runtime: PathBuf) -> OptionParser<Pro
         .argument::<String>("UNIT")
         .fallback(DEFAULT_DESKTOP_SERVICE.to_string());
 
+    let allow_de = long("allow-de")
+        .help("Restrict POST /api/desktop/start to an allowlisted desktop environment subset (repeatable).")
+        .argument::<String>("DE")
+        .many();
+
     let allow_desktop_app = long("allow-desktop-app")
         .help("Allowlist an XDG .desktop application ID for POST /api/launch (repeatable).")
         .argument::<String>("ID")
@@ -222,10 +251,24 @@ pub fn cli_parser_with_runtime_dir(default_runtime: PathBuf) -> OptionParser<Pro
         .argument::<PathBuf>("PATH")
         .optional();
 
+    let app_desktop_dirs = long("app-desktop-dirs")
+        .help("Override XDG .desktop search directories used for --allow-desktop-app (repeatable).")
+        .argument::<PathBuf>("DIR")
+        .many();
+
     let worker_fd = long("worker-fd")
-        .help("Serve HTTP/WebSocket directly over an inherited AF_UNIX SOCK_STREAM file descriptor from a supervisor.")
+        .help("Serve HTTP/WebSocket directly over an inherited AF_UNIX SOCK_STREAM or SOCK_SEQPACKET descriptor from a supervisor.")
         .argument::<RawFd>("FD")
         .optional();
+
+    let multi_user = long("multi-user")
+        .help("Run as unprivileged multi-user front-end delegating PAM login and per-user workers to wprs-web-session.")
+        .switch();
+
+    let session_socket = long("session-socket")
+        .help("Path to wprs-web-session control Unix socket in --multi-user mode.")
+        .argument::<PathBuf>("PATH")
+        .fallback(PathBuf::from(DEFAULT_SESSION_SOCKET));
 
     let log_level = long("log-level")
         .help("Tracing log filter directive (default: info).")
@@ -247,9 +290,13 @@ pub fn cli_parser_with_runtime_dir(default_runtime: PathBuf) -> OptionParser<Pro
         static_dir,
         auto_start_desktop,
         desktop_service,
+        allow_de,
         allow_desktop_app,
         apps_config,
+        app_desktop_dirs,
         worker_fd,
+        multi_user,
+        session_socket,
         log_level,
     })
     .to_options()

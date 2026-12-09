@@ -1,0 +1,651 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Per-user `wprs-web-proxy --worker-fd <fd>` spawning with strict
+//! async-signal-safe privilege dropping, descriptor scrubbing, and bounded
+//! `SIGTERM` -> `SIGKILL` reaping.
+
+use std::ffi::CString;
+use std::ffi::OsString;
+use std::fmt;
+use std::io;
+use std::mem;
+use std::os::fd::AsRawFd;
+use std::os::fd::FromRawFd;
+use std::os::fd::OwnedFd;
+use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Child;
+use std::process::Command;
+use std::process::Stdio;
+use std::ptr;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::bail;
+use tracing::debug;
+use tracing::warn;
+
+use crate::config::WorkerLaunchConfig;
+use crate::fd_passing::create_seqpacket_pair;
+use crate::passwd::UserAccount;
+
+/// Handle to a running per-user worker process managed by `SessionManager`.
+pub trait WorkerHandle: Send + fmt::Debug {
+    /// Non-blocking check whether the worker has exited (reaping it if so).
+    fn try_wait(&mut self) -> Result<bool>;
+
+    /// Escalates `SIGTERM` -> bounded wait -> `SIGKILL` and reaps the worker.
+    fn terminate_and_reap(&mut self, grace: Duration);
+}
+
+/// Factory spawning per-user worker processes and returning their paired
+/// front-end channel and [`WorkerHandle`].
+pub trait WorkerSpawner: Send + Sync + fmt::Debug {
+    type Channel: Send + fmt::Debug;
+    type Worker: WorkerHandle;
+
+    fn spawn_worker(
+        &self,
+        account: &UserAccount,
+        groups: &[u32],
+        env: &[(String, String)],
+    ) -> Result<(Self::Channel, Self::Worker)>;
+}
+
+/// Expands optional `{uid}` placeholders and resolves relative socket paths
+/// against the target user's runtime directory.
+pub fn resolve_user_socket_path(template: &Path, uid: u32, runtime_dir: &Path) -> PathBuf {
+    let raw = template.to_string_lossy();
+    let expanded = raw.replace("{uid}", &uid.to_string());
+    let path = PathBuf::from(expanded);
+    if path.is_absolute() {
+        path
+    } else {
+        runtime_dir.join(path)
+    }
+}
+
+/// Constructs the CLI argument list passed to `wprs-web-proxy --worker-fd <fd>`.
+pub fn build_worker_args(
+    cfg: &WorkerLaunchConfig,
+    account: &UserAccount,
+    worker_fd: RawFd,
+) -> Vec<OsString> {
+    let runtime_dir = cfg
+        .runtime_dir_override
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", account.uid)));
+
+    let mut args: Vec<OsString> = vec![
+        OsString::from("--worker-fd"),
+        OsString::from(worker_fd.to_string()),
+        OsString::from("--trust-proxy"),
+        OsString::from("--desktop-service"),
+        OsString::from(&cfg.desktop_service),
+        OsString::from("--log-level"),
+        OsString::from(&cfg.log_level),
+    ];
+
+    if cfg.auto_start_desktop {
+        args.push(OsString::from("--auto-start-desktop"));
+    }
+    for de in &cfg.allow_de {
+        args.push(OsString::from("--allow-de"));
+        args.push(OsString::from(de));
+    }
+    for app_id in &cfg.allow_desktop_app {
+        args.push(OsString::from("--allow-desktop-app"));
+        args.push(OsString::from(app_id));
+    }
+    if let Some(apps_cfg) = &cfg.apps_config {
+        args.push(OsString::from("--apps-config"));
+        args.push(apps_cfg.as_os_str().to_os_string());
+    }
+    for dir in &cfg.app_desktop_dirs {
+        args.push(OsString::from("--app-desktop-dirs"));
+        args.push(dir.as_os_str().to_os_string());
+    }
+    if let Some(sock) = &cfg.wprsd_socket {
+        args.push(OsString::from("--wprsd-socket"));
+        args.push(resolve_user_socket_path(sock, account.uid, &runtime_dir).into_os_string());
+    }
+    if let Some(ctrl_sock) = &cfg.wprsd_control_socket {
+        args.push(OsString::from("--wprsd-control-socket"));
+        args.push(resolve_user_socket_path(ctrl_sock, account.uid, &runtime_dir).into_os_string());
+    }
+    if let Some(audio_sock) = &cfg.audiofwd_socket {
+        args.push(OsString::from("--audiofwd-socket"));
+        args.push(resolve_user_socket_path(audio_sock, account.uid, &runtime_dir).into_os_string());
+    }
+
+    args
+}
+
+/// Live OS child worker process backed by [`std::process::Child`].
+#[derive(Debug)]
+pub struct ChildWorker {
+    child: Child,
+    exited: bool,
+}
+
+impl ChildWorker {
+    /// Returns the OS process ID of the worker child.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn send_signal(&self, sig: libc::c_int) {
+        let Ok(pid) = libc::pid_t::try_from(self.child.id()) else {
+            return;
+        };
+        if pid <= 0 {
+            return;
+        }
+        // SAFETY: `libc::kill` with a positive PID and valid signal number has
+        // no memory-safety preconditions.
+        let rc = unsafe { libc::kill(pid, sig) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                debug!(pid, sig, error = %err, "Failed signaling worker process.");
+            }
+        }
+    }
+}
+
+impl WorkerHandle for ChildWorker {
+    fn try_wait(&mut self) -> Result<bool> {
+        if self.exited {
+            return Ok(true);
+        }
+        match self
+            .child
+            .try_wait()
+            .context("waitpid(WNOHANG) on worker failed.")?
+        {
+            Some(status) => {
+                debug!(pid = self.child.id(), %status, "Per-user web worker exited.");
+                self.exited = true;
+                Ok(true)
+            },
+            None => Ok(false),
+        }
+    }
+
+    fn terminate_and_reap(&mut self, grace: Duration) {
+        if self.exited {
+            return;
+        }
+        if matches!(self.try_wait(), Ok(true)) {
+            return;
+        }
+
+        self.send_signal(libc::SIGTERM);
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if matches!(self.try_wait(), Ok(true)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        warn!(
+            pid = self.child.id(),
+            "Per-user web worker did not exit after SIGTERM grace period; sending SIGKILL."
+        );
+        self.send_signal(libc::SIGKILL);
+        match self.child.wait() {
+            Ok(status) => {
+                debug!(pid = self.child.id(), %status, "Reaped worker after SIGKILL.");
+                self.exited = true;
+            },
+            Err(err) => {
+                warn!(pid = self.child.id(), error = %err, "Failed waiting on worker after SIGKILL.");
+                self.exited = true;
+            },
+        }
+    }
+}
+
+impl Drop for ChildWorker {
+    fn drop(&mut self) {
+        if !self.exited {
+            self.terminate_and_reap(Duration::from_millis(200));
+        }
+    }
+}
+
+/// Ensures `fd` has a descriptor number `> 2` so stdin/stdout/stderr setup
+/// cannot collide with it.
+fn ensure_fd_above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() > 2 {
+        return Ok(fd);
+    }
+    #[cfg(target_os = "linux")]
+    let cmd = libc::F_DUPFD_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let cmd = libc::F_DUPFD;
+
+    // SAFETY: `fd` is an open `OwnedFd`; `fcntl(F_DUPFD[_CLOEXEC], 3)` returns
+    // a new open descriptor `>= 3` or `-1` on error.
+    let duped = unsafe { libc::fcntl(fd.as_raw_fd(), cmd, 3 as libc::c_int) };
+    if duped < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `duped >= 3` is a freshly duplicated open fd exclusively owned
+    // by `owned`.
+    let owned = unsafe { OwnedFd::from_raw_fd(duped) };
+    #[cfg(not(target_os = "linux"))]
+    {
+        nix::fcntl::fcntl(
+            &owned,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+        )
+        .map_err(|err| io::Error::from_raw_os_error(err as i32))?;
+    }
+    Ok(owned)
+}
+
+fn max_open_fd_limit() -> libc::c_int {
+    // SAFETY: `libc::sysconf` has no memory-safety preconditions.
+    let raw = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    if raw <= 0 {
+        4096
+    } else {
+        raw.clamp(1024, 65_536) as libc::c_int
+    }
+}
+
+/// Async-signal-safe helper resetting the signal mask and default signal
+/// dispositions in the post-fork child before `execve`.
+///
+/// # Safety
+///
+/// Must only be invoked inside a post-`fork()` child (`pre_exec`) with no
+/// concurrent threads running in the child address space.
+unsafe fn reset_signals_async_signal_safe() -> io::Result<()> {
+    // SAFETY: `libc::sigset_t` and `libc::sigaction` are C POD types;
+    // `sigemptyset`, `sigprocmask`, and `sigaction` are async-signal-safe per
+    // POSIX `signal-safety(7)`.
+    unsafe {
+        let mut empty: libc::sigset_t = mem::zeroed();
+        if libc::sigemptyset(&raw mut empty) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut dfl: libc::sigaction = mem::zeroed();
+        dfl.sa_sigaction = libc::SIG_DFL;
+        if libc::sigemptyset(&raw mut dfl.sa_mask) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for sig in [
+            libc::SIGINT,
+            libc::SIGTERM,
+            libc::SIGHUP,
+            libc::SIGQUIT,
+            libc::SIGPIPE,
+            libc::SIGCHLD,
+            libc::SIGALRM,
+            libc::SIGUSR1,
+            libc::SIGUSR2,
+        ] {
+            if libc::sigaction(sig, &raw const dfl, ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Async-signal-safe helper marking every file descriptor `> 2` except
+/// `keep_fd` as `FD_CLOEXEC` (so `execve` closes them atomically without
+/// disrupting `std::process::Command`'s internal exec-error pipe) and clearing
+/// `FD_CLOEXEC` on `keep_fd`.
+///
+/// # Safety
+///
+/// Must only be invoked in a single-threaded post-`fork()` child (`pre_exec`)
+/// where `keep_fd > 2` is a valid open descriptor.
+unsafe fn scrub_fds_for_exec(keep_fd: RawFd, max_fd: libc::c_int) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let used_close_range = {
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        let mut ok = true;
+        if keep_fd > 3 {
+            let last = (keep_fd - 1) as libc::c_uint;
+            // SAFETY: Direct `SYS_close_range` syscall with
+            // `CLOSE_RANGE_CLOEXEC` is async-signal-safe and touches only fd
+            // flags in `[3, keep_fd - 1]`.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    last,
+                    CLOSE_RANGE_CLOEXEC,
+                )
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+                    ok = false;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+        if ok {
+            let first = (keep_fd + 1) as libc::c_uint;
+            // SAFETY: Direct `SYS_close_range` syscall with
+            // `CLOSE_RANGE_CLOEXEC` marks all descriptors `> keep_fd` as
+            // close-on-exec without closing Rust's exec-error reporting pipe.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    first,
+                    libc::c_uint::MAX,
+                    CLOSE_RANGE_CLOEXEC,
+                )
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+                    ok = false;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+        ok
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let used_close_range = false;
+
+    if !used_close_range {
+        for fd in 3..max_fd {
+            if fd == keep_fd {
+                continue;
+            }
+            // SAFETY: `fcntl(F_GETFD)` / `fcntl(F_SETFD)` are async-signal-safe
+            // and fail cleanly with `EBADF` for unused descriptor numbers.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+    }
+
+    // Clear `FD_CLOEXEC` on `keep_fd` so the worker inherits it across `execve`.
+    // SAFETY: `keep_fd` is open per `# Safety` and `fcntl` is async-signal-safe.
+    unsafe {
+        let flags = libc::fcntl(keep_fd, libc::F_GETFD);
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::fcntl(keep_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+struct SpawnRequest {
+    account: UserAccount,
+    groups: Vec<u32>,
+    env: Vec<(String, String)>,
+    reply: mpsc::SyncSender<Result<(OwnedFd, ChildWorker)>>,
+}
+
+struct SpawnerThread {
+    tx: Mutex<Option<mpsc::Sender<SpawnRequest>>>,
+    join: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl fmt::Debug for SpawnerThread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpawnerThread").finish_non_exhaustive()
+    }
+}
+
+impl Drop for SpawnerThread {
+    fn drop(&mut self) {
+        if let Ok(mut tx_guard) = self.tx.lock() {
+            let _ = tx_guard.take();
+        }
+        if let Ok(mut join_guard) = self.join.lock()
+            && let Some(handle) = join_guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Production [`WorkerSpawner`] spawning per-user `wprs-web-proxy --worker-fd`
+/// processes with full privilege dropping and fd/env isolation.
+///
+/// All child processes are forked from a single persistent spawner thread that
+/// stays alive for the lifetime of this spawner so Linux's
+/// `PR_SET_PDEATHSIG(SIGTERM)` fires only if the session helper exits or
+/// crashes, never when a short-lived control-connection thread finishes.
+#[derive(Debug, Clone)]
+pub struct PrivilegeDroppingSpawner {
+    inner: Arc<SpawnerThread>,
+}
+
+fn spawn_worker_direct(
+    cfg: &WorkerLaunchConfig,
+    account: &UserAccount,
+    groups: &[u32],
+    env: &[(String, String)],
+) -> Result<(OwnedFd, ChildWorker)> {
+    if !cfg.proxy_bin.exists() {
+        bail!("Worker binary {} does not exist.", cfg.proxy_bin.display());
+    }
+
+    let (frontend_fd, worker_fd_raw) =
+        create_seqpacket_pair().context("Failed creating worker SOCK_SEQPACKET pair.")?;
+    let worker_fd = ensure_fd_above_stdio(worker_fd_raw)
+        .context("Failed moving worker fd above stdio descriptors.")?;
+    let worker_raw = worker_fd.as_raw_fd();
+
+    let args = build_worker_args(cfg, account, worker_raw);
+    let home_c = CString::new(account.home.as_os_str().as_bytes())
+        .context("User home directory contains an interior NUL byte.")?;
+    let groups_vec: Vec<libc::gid_t> = groups.to_vec();
+    let target_uid: libc::uid_t = account.uid;
+    let target_gid: libc::gid_t = account.gid;
+    let current_euid = nix::unistd::Uid::effective().as_raw();
+    let current_egid = nix::unistd::Gid::effective().as_raw();
+    let drop_privs = current_euid == 0 || target_uid != current_euid || target_gid != current_egid;
+    // SAFETY: `libc::getpid` has no memory-safety preconditions.
+    let parent_pid = unsafe { libc::getpid() };
+    let max_fd = max_open_fd_limit();
+
+    let mut cmd = Command::new(&cfg.proxy_bin);
+    cmd.args(&args)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+
+    // SAFETY:
+    // Operation: `CommandExt::pre_exec`.
+    // Contract: The closure runs after `fork()` and before `execve()` in a
+    // potentially multithreaded parent, so it must only call
+    // async-signal-safe functions and never allocate, lock mutexes, or log.
+    // Evidence:
+    // - `home_c`, `groups_vec`, `target_uid`, `target_gid`, `parent_pid`,
+    //   `max_fd`, and `worker_raw` were all prepared before `fork()`.
+    // - The closure calls only async-signal-safe syscalls: `sigemptyset`,
+    //   `sigprocmask`, `sigaction`, `prctl`, `close_range`/`fcntl`,
+    //   `setgroups`, `setgid`, `setuid`, `getuid`/`geteuid`/`getgid`/
+    //   `getegid`, `getppid`, and `chdir`.
+    // - Any syscall failure returns `Err(io::Error)` directly without heap
+    //   allocation (`io::Error::last_os_error` / `from_raw_os_error`).
+    unsafe {
+        cmd.pre_exec(move || {
+            reset_signals_async_signal_safe()?;
+
+            // Disable core dumps/ptrace BEFORE dropping privileges so the
+            // target user cannot attach to the pre-exec address space.
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+
+            scrub_fds_for_exec(worker_raw, max_fd)?;
+
+            if drop_privs {
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::setgroups(groups_vec.len() as _, groups_vec.as_ptr()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                if libc::setgid(target_gid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setuid(target_uid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+
+            // Fail hard if real or effective credentials do not match target.
+            if libc::geteuid() != target_uid
+                || libc::getegid() != target_gid
+                || libc::getuid() != target_uid
+                || libc::getgid() != target_gid
+            {
+                return Err(io::Error::from_raw_os_error(libc::EPERM));
+            }
+
+            // Re-apply PR_SET_DUMPABLE and set PR_SET_PDEATHSIG AFTER
+            // credential transitions (setuid resets both on Linux) and check
+            // `getppid()` to close the fork-to-prctl race.
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    return Err(io::Error::from_raw_os_error(libc::EPIPE));
+                }
+            }
+
+            if libc::chdir(home_c.as_ptr()) != 0 && libc::chdir(c"/".as_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            Ok(())
+        });
+    }
+
+    let child = cmd.spawn().with_context(|| {
+        format!(
+            "Failed to spawn per-user worker {} for {:?} (uid {}).",
+            cfg.proxy_bin.display(),
+            account.username,
+            account.uid
+        )
+    })?;
+    // Parent drops its copy of `worker_fd` immediately so only the child
+    // holds the worker end of the anonymous SEQPACKET pair.
+    drop(worker_fd);
+
+    Ok((
+        frontend_fd,
+        ChildWorker {
+            child,
+            exited: false,
+        },
+    ))
+}
+
+impl PrivilegeDroppingSpawner {
+    /// Creates a spawner backed by a persistent spawner thread using `cfg`.
+    pub fn new(cfg: WorkerLaunchConfig) -> Self {
+        let (tx, rx) = mpsc::channel::<SpawnRequest>();
+        let join = thread::Builder::new()
+            .name("worker-spawner".to_string())
+            .spawn(move || {
+                while let Ok(req) = rx.recv() {
+                    let res = spawn_worker_direct(&cfg, &req.account, &req.groups, &req.env);
+                    let _ = req.reply.send(res);
+                }
+            })
+            .expect("Failed to spawn persistent worker-spawner thread.");
+        Self {
+            inner: Arc::new(SpawnerThread {
+                tx: Mutex::new(Some(tx)),
+                join: Mutex::new(Some(join)),
+            }),
+        }
+    }
+}
+
+impl WorkerSpawner for PrivilegeDroppingSpawner {
+    type Channel = OwnedFd;
+    type Worker = ChildWorker;
+
+    fn spawn_worker(
+        &self,
+        account: &UserAccount,
+        groups: &[u32],
+        env: &[(String, String)],
+    ) -> Result<(Self::Channel, Self::Worker)> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let req = SpawnRequest {
+            account: account.clone(),
+            groups: groups.to_vec(),
+            env: env.to_vec(),
+            reply: reply_tx,
+        };
+        {
+            let tx_guard = self.inner.tx.lock().expect("Spawner mutex poisoned.");
+            let Some(tx) = tx_guard.as_ref() else {
+                bail!("Worker spawner thread has shut down.");
+            };
+            tx.send(req)
+                .map_err(|_| anyhow::anyhow!("Worker spawner thread exited unexpectedly."))?;
+        }
+        reply_rx
+            .recv()
+            .context("Worker spawner thread dropped reply channel.")?
+    }
+}
+
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod tests;

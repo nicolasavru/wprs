@@ -14924,6 +14924,138 @@ class DesktopCommandTest(_WprsTestCase):
       self.assertIn('disable wprs-desktop.service', preset_text)
       self.assertNotIn('enable wprs-desktop.service', preset_text)
 
+  def test_multi_user_web_systemd_pam_and_sysusers_files(self) -> None:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    with open(
+        os.path.join(repo_root, 'wprs-web-session.socket'),
+        'r',
+        encoding='utf-8',
+    ) as f:
+      socket_text = f.read()
+
+    for expected_line in (
+        'ListenStream=/run/wprs-web-session/session.sock',
+        'SocketUser=root',
+        'SocketGroup=wprs-web',
+        'SocketMode=0660',
+        'RemoveOnStop=yes',
+        'WantedBy=sockets.target',
+    ):
+      self.assertIn(expected_line, socket_text)
+
+    with open(
+        os.path.join(repo_root, 'wprs-web-session.service'),
+        'r',
+        encoding='utf-8',
+    ) as f:
+      session_svc_text = f.read()
+
+    for expected_line in (
+        'Requires=wprs-web-session.socket',
+        'After=wprs-web-session.socket',
+        'User=root',
+        'ExecStart=/usr/bin/wprs-web-session',
+        'NoNewPrivileges=no',
+        'ProtectHome=no',
+        'PrivateTmp=yes',
+    ):
+      self.assertIn(expected_line, session_svc_text)
+
+    with open(
+        os.path.join(repo_root, 'wprs-web-proxy-system.service'),
+        'r',
+        encoding='utf-8',
+    ) as f:
+      proxy_svc_text = f.read()
+
+    for expected_line in (
+        'User=wprs-web',
+        'Group=wprs-web',
+        'Requires=wprs-web-session.socket',
+        'After=network-online.target wprs-web-session.socket',
+        'ExecStart=/usr/bin/wprs-web-proxy --multi-user --session-socket /run/wprs-web-session/session.sock',
+        'NoNewPrivileges=yes',
+        'PrivateTmp=yes',
+        'ProtectSystem=strict',
+        'ProtectHome=yes',
+        'CapabilityBoundingSet=',
+        'AmbientCapabilities=',
+        'MemoryDenyWriteExecute=yes',
+    ):
+      self.assertIn(expected_line, proxy_svc_text)
+
+    with open(
+        os.path.join(repo_root, 'wprs-web.pam'), 'r', encoding='utf-8'
+    ) as f:
+      pam_text = f.read()
+
+    self.assertIn('pam_unix.so', pam_text)
+    self.assertIn('pam_systemd.so', pam_text)
+
+    with open(
+        os.path.join(repo_root, 'wprs-web.sysusers'), 'r', encoding='utf-8'
+    ) as f:
+      sysusers_text = f.read()
+
+    self.assertIn('u wprs-web - "wprs unprivileged web proxy"', sysusers_text)
+
+    with open(
+        os.path.join(repo_root, 'debian', '50-wprs-web.preset'),
+        'r',
+        encoding='utf-8',
+    ) as f:
+      preset_text = f.read()
+
+    for unit in (
+        'wprs-web-session.socket',
+        'wprs-web-session.service',
+        'wprs-web-proxy-system.service',
+    ):
+      self.assertIn(f'disable {unit}', preset_text)
+      self.assertNotIn(f'enable {unit}', preset_text)
+
+    if shutil.which('systemd-analyze') is not None:
+      true_bin = shutil.which('true') or '/bin/true'
+      with tempfile.TemporaryDirectory() as verify_dir:
+        staged_units = []
+        for name, replacements in (
+            ('wprs-web-session.socket', []),
+            (
+                'wprs-web-session.service',
+                [('ExecStart=/usr/bin/wprs-web-session', f'ExecStart={true_bin}')],
+            ),
+            (
+                'wprs-web-proxy-system.service',
+                [('ExecStart=/usr/bin/wprs-web-proxy ', f'ExecStart={true_bin} ')],
+            ),
+        ):
+          with open(
+              os.path.join(repo_root, name), 'r', encoding='utf-8'
+          ) as src_f:
+            text = src_f.read()
+
+          for old, new in replacements:
+            self.assertIn(old, text)
+            text = text.replace(old, new, 1)
+
+          staged_path = os.path.join(verify_dir, name)
+          with open(staged_path, 'w', encoding='utf-8') as dst_f:
+            dst_f.write(text)
+
+          staged_units.append(staged_path)
+
+        verify = subprocess.run(
+            ['systemd-analyze', '--recursive-errors=no', 'verify', *staged_units],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            verify.returncode,
+            0,
+            f'systemd-analyze verify failed: {verify.stderr or verify.stdout}',
+        )
+
 
 if __name__ == '__main__':
   unittest.main()

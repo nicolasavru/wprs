@@ -9,6 +9,7 @@ members = [
     "crates/wprs-replay",
     "crates/wprs-e2e",
     "crates/wprs-web-proxy",
+    "crates/wprs-web-session",
     "crates/wprsc-web",
 ]
 default-members = [

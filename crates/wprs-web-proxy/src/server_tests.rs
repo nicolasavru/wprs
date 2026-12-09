@@ -1047,3 +1047,699 @@ async fn http_serves_embedded_web_bundle_with_mime_and_coop_coep() {
     srv.await.unwrap().unwrap();
     let _ = std::fs::remove_dir_all(&rig.dir);
 }
+
+#[derive(Debug)]
+struct E2ePamHandle {
+    username: String,
+    pw: Option<wprs_web_session::zeroize::ZeroizingBytes>,
+}
+
+#[derive(Debug)]
+struct E2ePamBackend {
+    expected_password: String,
+    events: StdMutex<Vec<String>>,
+    closed_count: AtomicUsize,
+}
+
+impl wprs_web_session::pam::PamSessionBackend for E2ePamBackend {
+    type Handle = E2ePamHandle;
+
+    fn start(
+        &self,
+        _service: &str,
+        username: &str,
+        password: wprs_web_session::zeroize::ZeroizingBytes,
+    ) -> Result<Self::Handle> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("start:{username}"));
+        Ok(E2ePamHandle {
+            username: username.to_string(),
+            pw: Some(password),
+        })
+    }
+
+    fn set_rhost(
+        &self,
+        handle: &mut Self::Handle,
+        client_ip: &str,
+    ) -> std::result::Result<(), wprs_web_session::pam::PamCallError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("rhost:{}:{client_ip}", handle.username));
+        Ok(())
+    }
+
+    fn authenticate(
+        &self,
+        handle: &mut Self::Handle,
+    ) -> std::result::Result<(), wprs_web_session::pam::PamCallError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("auth:{}", handle.username));
+        let ok = handle
+            .pw
+            .as_ref()
+            .is_some_and(|p| p.as_bytes() == self.expected_password.as_bytes());
+        if ok {
+            Ok(())
+        } else {
+            Err(wprs_web_session::pam::PamCallError {
+                code: 7,
+                message: "denied".to_string(),
+            })
+        }
+    }
+
+    fn clear_password(&self, handle: &mut Self::Handle) {
+        if let Some(mut pw) = handle.pw.take() {
+            pw.clear();
+        }
+    }
+
+    fn acct_mgmt(
+        &self,
+        handle: &mut Self::Handle,
+    ) -> std::result::Result<(), wprs_web_session::pam::PamCallError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("acct:{}", handle.username));
+        Ok(())
+    }
+
+    fn establish_cred(
+        &self,
+        handle: &mut Self::Handle,
+    ) -> std::result::Result<(), wprs_web_session::pam::PamCallError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("setcred_est:{}", handle.username));
+        Ok(())
+    }
+
+    fn open_session(
+        &self,
+        handle: &mut Self::Handle,
+    ) -> std::result::Result<(), wprs_web_session::pam::PamCallError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("open:{}", handle.username));
+        Ok(())
+    }
+
+    fn getenvlist(&self, _handle: &mut Self::Handle) -> Vec<(String, String)> {
+        vec![("XDG_SESSION_ID".to_string(), "e2e-1".to_string())]
+    }
+
+    fn close_session(
+        &self,
+        handle: &mut Self::Handle,
+    ) -> std::result::Result<(), wprs_web_session::pam::PamCallError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("close:{}", handle.username));
+        self.closed_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn delete_cred(
+        &self,
+        handle: &mut Self::Handle,
+    ) -> std::result::Result<(), wprs_web_session::pam::PamCallError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("setcred_del:{}", handle.username));
+        Ok(())
+    }
+
+    fn end(&self, handle: Self::Handle, status: i32) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("end:{}:{status}", handle.username));
+    }
+}
+
+#[derive(Debug)]
+struct E2eUserLookup {
+    account: wprs_web_session::passwd::UserAccount,
+}
+
+impl wprs_web_session::passwd::UserLookup for E2eUserLookup {
+    fn lookup_by_name(
+        &self,
+        username: &str,
+    ) -> Result<Option<wprs_web_session::passwd::UserAccount>> {
+        if username == self.account.username {
+            Ok(Some(self.account.clone()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn supplementary_groups(
+        &self,
+        account: &wprs_web_session::passwd::UserAccount,
+    ) -> Result<Vec<u32>> {
+        Ok(vec![account.gid])
+    }
+}
+
+#[derive(Debug)]
+struct InProcessWorkerHandle {
+    exited: Arc<AtomicBool>,
+    stop_tx: Option<oneshot::Sender<()>>,
+}
+
+impl wprs_web_session::worker::WorkerHandle for InProcessWorkerHandle {
+    fn try_wait(&mut self) -> Result<bool> {
+        Ok(self.exited.load(Ordering::SeqCst))
+    }
+
+    fn terminate_and_reap(&mut self, _grace: std::time::Duration) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        self.exited.store(true, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug)]
+struct InProcessSeqpacketSpawner {
+    rt: tokio::runtime::Handle,
+    worker_state: Arc<ProxyState>,
+    spawned_count: AtomicUsize,
+}
+
+impl wprs_web_session::worker::WorkerSpawner for InProcessSeqpacketSpawner {
+    type Channel = OwnedFd;
+    type Worker = InProcessWorkerHandle;
+
+    fn spawn_worker(
+        &self,
+        _account: &wprs_web_session::passwd::UserAccount,
+        _groups: &[u32],
+        _env: &[(String, String)],
+    ) -> Result<(Self::Channel, Self::Worker)> {
+        let (front_fd, worker_fd) = wprs_web_session::fd_passing::create_seqpacket_pair()?;
+        let raw_worker_fd = worker_fd.into_raw_fd();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_bg = Arc::clone(&exited);
+        let state = Arc::clone(&self.worker_state);
+        self.spawned_count.fetch_add(1, Ordering::SeqCst);
+
+        self.rt.spawn(async move {
+            let _ = serve_worker_fd(raw_worker_fd, state, async {
+                let _ = stop_rx.await;
+            })
+            .await;
+            exited_bg.store(true, Ordering::SeqCst);
+        });
+
+        Ok((
+            front_fd,
+            InProcessWorkerHandle {
+                exited,
+                stop_tx: Some(stop_tx),
+            },
+        ))
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore)]
+async fn multi_user_end_to_end_login_concurrent_ws_rate_limits_logout_and_drop() {
+    use std::sync::atomic::AtomicU64;
+
+    use crate::multi_user::MultiUserFrontEnd;
+    use crate::multi_user::SessionHelperClient;
+    use crate::multi_user::UnixSessionHelperClient;
+
+    let worker_rig = make_rig(
+        "multiuser-worker",
+        Authenticator::WorkerImplicit {
+            username: "alice".to_string(),
+        },
+        true,
+        true,
+        true,
+        true,
+    );
+
+    // Mock wprsd Unix socket (accepts multiple sequential/concurrent connections).
+    let wprsd_listener = UnixListener::bind(&worker_rig.state.wprsd_socket).unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = wprsd_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = stream.read(&mut buf).await {
+                    let mut reply = b"wprsd:".to_vec();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = stream.write_all(&reply).await;
+                }
+            });
+        }
+    });
+
+    // Mock audiofwd Unix socket.
+    let audio_listener =
+        UnixListener::bind(worker_rig.state.audiofwd_socket.as_ref().unwrap()).unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = audio_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = stream.read(&mut buf).await {
+                    let mut reply = b"audio:".to_vec();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = stream.write_all(&reply).await;
+                }
+            });
+        }
+    });
+
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let gid = nix::unistd::Gid::effective().as_raw();
+    let helper_sock = worker_rig.dir.join("session.sock");
+    let (helper_listener, _helper_guard) =
+        wprs_web_session::systemd::bind_control_socket(&helper_sock, 0o600, None).unwrap();
+
+    let pam = Arc::new(E2ePamBackend {
+        expected_password: "correct-password".to_string(),
+        events: StdMutex::new(Vec::new()),
+        closed_count: AtomicUsize::new(0),
+    });
+    let spawner = Arc::new(InProcessSeqpacketSpawner {
+        rt: tokio::runtime::Handle::current(),
+        worker_state: Arc::clone(&worker_rig.state),
+        spawned_count: AtomicUsize::new(0),
+    });
+    let users = Arc::new(E2eUserLookup {
+        account: wprs_web_session::passwd::UserAccount {
+            username: "alice".to_string(),
+            uid: uid.max(1000),
+            gid,
+            home: worker_rig.dir.clone(),
+            shell: "/bin/sh".to_string(),
+        },
+    });
+    #[derive(Debug)]
+    struct TestIdGen(AtomicU64);
+    impl wprs_web_session::session_manager::SessionIdGenerator for TestIdGen {
+        fn generate(&self) -> Result<String> {
+            Ok(format!("sid-{}", self.0.fetch_add(1, Ordering::SeqCst) + 1))
+        }
+    }
+
+    let helper_mgr = Arc::new(wprs_web_session::session_manager::SessionManager::new(
+        wprs_web_session::session_manager::SessionManagerPolicy {
+            pam_service: "wprs-web".to_string(),
+            min_uid: 1000,
+            allow_root: false,
+            max_sessions: 8,
+            max_sessions_per_user: 4,
+            session_ttl_ms: 60_000,
+            terminate_grace: std::time::Duration::from_millis(100),
+            runtime_dir_override: Some(worker_rig.dir.clone()),
+        },
+        Arc::clone(&pam),
+        Arc::clone(&spawner),
+        users,
+        Arc::new(TestIdGen(AtomicU64::new(0))),
+        // Helper-side account cap of 3 (lower than front-end's 10 so we can
+        // trigger BOTH helper-side 429 and front-end 429!).
+        wprs_web_session::rate_limit::LoginRateLimiter::new(10, 3, 60_000, 64),
+    ));
+
+    let helper_stop = Arc::new(AtomicBool::new(false));
+    let helper_stop_bg = Arc::clone(&helper_stop);
+    let helper_mgr_bg = Arc::clone(&helper_mgr);
+    let helper_thread = std::thread::spawn(move || {
+        wprs_web_session::server::serve_control_listener(
+            helper_listener,
+            wprs_web_session::fd_passing::PeerPolicy::new(Some(uid), None).unwrap(),
+            helper_mgr_bg,
+            &helper_stop_bg,
+            std::time::Duration::from_millis(25),
+        )
+        .unwrap();
+    });
+
+    // Spin up unprivileged --multi-user front-end TCP server.
+    let helper_client = Arc::new(UnixSessionHelperClient::new(helper_sock.clone()));
+    let multi_user = Arc::new(MultiUserFrontEnd::new(Arc::clone(&helper_client) as _));
+    let front_state = Arc::new(ProxyState::new_multi_user(
+        Arc::clone(&multi_user),
+        StaticBundle::embedded(),
+        true,
+        true,
+    ));
+    // Front-end per-IP cap = 5, per-account = 10 -> helper per-account cap (3)
+    // fires first on a single account, and front-end per-IP cap fires on 6th!
+    *front_state.rate_limiter.lock().unwrap() = LoginRateLimiter::new(5, 10, 60_000, 64);
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let host = format!("127.0.0.1:{}", addr.port());
+    let origin = format!("https://{host}");
+    let (tx_front_stop, rx_front_stop) = oneshot::channel::<()>();
+    let front_srv = tokio::spawn(serve_tcp(tcp, None, Arc::clone(&front_state), async {
+        let _ = rx_front_stop.await;
+    }));
+
+    // 1. GET /api/auth/status reports auth_mode == "pam", unauthenticated.
+    let (status, _, body) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/auth/status")
+            .header(header::HOST, &host)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["authenticated"], false);
+    assert_eq!(json["auth_mode"], "pam");
+
+    // 2. Unauthenticated /api/session and /ws are rejected with 401.
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/session")
+            .header(header::HOST, &host)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("/ws")
+            .header(header::HOST, &host)
+            .header(header::UPGRADE, "websocket")
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 3. POST /api/login succeeds, sets HttpOnly + SameSite=Strict + Secure cookie.
+    let (status, headers, body) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/login")
+            .header(header::HOST, &host)
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", "198.51.100.50")
+            .header(header::ORIGIN, &origin)
+            .body(Full::new(Bytes::from_static(
+                br#"{"username":"alice","password":"correct-password"}"#,
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(set_cookie.contains("Secure"));
+    let login_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(login_json["authenticated"], true);
+    assert_eq!(login_json["username"], "alice");
+    let cookie = extract_cookie_pair(&headers);
+    assert_eq!(spawner.spawned_count.load(Ordering::SeqCst), 1);
+
+    // 4. Concurrent /api/session, /api/targets, /ws, and /ws-audio ALL flow
+    // through the per-user worker over SCM_RIGHTS SOCK_SEQPACKET!
+    let sess_fut = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/session")
+            .header(header::HOST, &host)
+            .header("x-forwarded-proto", "https")
+            .header(header::COOKIE, &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    );
+    let targets_fut = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/targets")
+            .header(header::HOST, &host)
+            .header("x-forwarded-proto", "https")
+            .header(header::COOKIE, &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    );
+    let ws_fut = async {
+        let tcp_ws = TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = client_http1::handshake(TokioIo::new(tcp_ws)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let resp = sender
+            .send_request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/ws")
+                    .header(header::HOST, &host)
+                    .header("x-forwarded-proto", "https")
+                    .header(header::ORIGIN, &origin)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::UPGRADE, "websocket")
+                    .header(header::CONNECTION, "Upgrade")
+                    .header(header::SEC_WEBSOCKET_VERSION, "13")
+                    .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+        let mut ws = tokio_websockets::ClientBuilder::new().take_over(TokioIo::new(upgraded));
+        ws.send(Message::binary(Bytes::from_static(b"hello-wprs")))
+            .await
+            .unwrap();
+        let msg = ws.next().await.unwrap().unwrap();
+        msg.as_payload().to_vec()
+    };
+    let audio_fut = async {
+        let tcp_ws = TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = client_http1::handshake(TokioIo::new(tcp_ws)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let resp = sender
+            .send_request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/ws-audio")
+                    .header(header::HOST, &host)
+                    .header("x-forwarded-proto", "https")
+                    .header(header::ORIGIN, &origin)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::UPGRADE, "websocket")
+                    .header(header::CONNECTION, "Upgrade")
+                    .header(header::SEC_WEBSOCKET_VERSION, "13")
+                    .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+        let mut ws = tokio_websockets::ClientBuilder::new().take_over(TokioIo::new(upgraded));
+        ws.send(Message::binary(Bytes::from_static(b"pcm-frame")))
+            .await
+            .unwrap();
+        let msg = ws.next().await.unwrap().unwrap();
+        msg.as_payload().to_vec()
+    };
+
+    let ((s1, _, b1), (s2, _, b2), ws_reply, audio_reply) =
+        tokio::join!(sess_fut, targets_fut, ws_fut, audio_fut);
+    assert_eq!(s1, StatusCode::OK);
+    let sess_json: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+    assert_eq!(sess_json["wprsd_reachable"], true);
+    assert_eq!(sess_json["wayland_display"], "wprs-9");
+    assert_eq!(s2, StatusCode::OK);
+    let targets_json: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+    assert_eq!(targets_json["apps"][0]["id"], "foot");
+    assert_eq!(ws_reply, b"wprsd:hello-wprs");
+    assert_eq!(audio_reply, b"audio:pcm-frame");
+    assert_eq!(worker_rig.systemd.starts.load(Ordering::SeqCst), 1);
+
+    // 5. Brute-force triggers 429 + Retry-After from BOTH session helper AND front-end.
+    for _ in 0..3 {
+        let (st, _, _) = send_http(
+            TcpStream::connect(addr).await.unwrap(),
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/login")
+                .header(header::HOST, &host)
+                .header("x-forwarded-proto", "https")
+                .header("x-forwarded-for", "203.0.113.99")
+                .header(header::ORIGIN, &origin)
+                .body(Full::new(Bytes::from_static(
+                    br#"{"username":"bob","password":"wrong"}"#,
+                )))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    // 4th attempt for "bob" passes front-end limiter (4 <= 5) and hits
+    // wprs-web-session's defense-in-depth account limiter -> 429 + Retry-After.
+    let (st, hdrs, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/login")
+            .header(header::HOST, &host)
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", "203.0.113.99")
+            .header(header::ORIGIN, &origin)
+            .body(Full::new(Bytes::from_static(
+                br#"{"username":"bob","password":"wrong"}"#,
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    assert!(hdrs.contains_key(header::RETRY_AFTER));
+
+    // 5th attempt consumes front-end IP cap; 6th hits front-end 429 + Retry-After.
+    let _ = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/login")
+            .header(header::HOST, &host)
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", "203.0.113.99")
+            .header(header::ORIGIN, &origin)
+            .body(Full::new(Bytes::from_static(
+                br#"{"username":"charlie","password":"wrong"}"#,
+            )))
+            .unwrap(),
+    )
+    .await;
+    let (st, hdrs, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/login")
+            .header(header::HOST, &host)
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", "203.0.113.99")
+            .header(header::ORIGIN, &origin)
+            .body(Full::new(Bytes::from_static(
+                br#"{"username":"dave","password":"wrong"}"#,
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    assert!(hdrs.contains_key(header::RETRY_AFTER));
+
+    // 6. POST /api/logout tears down worker, runs pam_close_session, and invalidates cookie.
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/logout")
+            .header(header::HOST, &host)
+            .header("x-forwarded-proto", "https")
+            .header(header::ORIGIN, &origin)
+            .header(header::COOKIE, &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pam.closed_count.load(Ordering::SeqCst), 1);
+    assert_eq!(helper_mgr.active_count(), 0);
+
+    // Cookie is now invalidated -> 401.
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/session")
+            .header(header::HOST, &host)
+            .header(header::COOKIE, &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 7. Dropping front-end SEQPACKET fd directly (simulating abrupt front-end
+    // crash without CloseSession) causes worker EOF exit and automatic PAM
+    // session close via the helper's reaper thread.
+    let direct_open = helper_client
+        .open_session(
+            "alice",
+            wprs_web_session::zeroize::ZeroizingBytes::from_bytes(b"correct-password"),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 52)),
+        )
+        .unwrap();
+    let frontend_fd = match direct_open {
+        crate::multi_user::HelperOpenResult::Opened { frontend_fd, .. } => frontend_fd,
+        other => panic!("expected Opened, got {other:?}"),
+    };
+    assert_eq!(helper_mgr.active_count(), 1);
+    drop(frontend_fd);
+    let wait_until = Instant::now() + std::time::Duration::from_secs(3);
+    while pam.closed_count.load(Ordering::SeqCst) < 2 && Instant::now() < wait_until {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(pam.closed_count.load(Ordering::SeqCst), 2);
+    assert_eq!(helper_mgr.active_count(), 0);
+
+    // Verify strict PAM call sequence for alice.
+    let events = pam.events.lock().unwrap().clone();
+    assert_eq!(
+        &events[0..9],
+        &[
+            "start:alice",
+            "rhost:alice:198.51.100.50",
+            "auth:alice",
+            "acct:alice",
+            "setcred_est:alice",
+            "open:alice",
+            "close:alice",
+            "setcred_del:alice",
+            "end:alice:0",
+        ]
+    );
+
+    let _ = tx_front_stop.send(());
+    front_srv.await.unwrap().unwrap();
+    helper_stop.store(true, Ordering::Release);
+    helper_thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&worker_rig.dir);
+}

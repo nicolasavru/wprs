@@ -52,7 +52,7 @@ jobs:
       - run: cargo test --manifest-path shellfwd/Cargo.toml --locked
 
   wasm32-web:
-    name: wasm32 browser client & wprs-web-proxy
+    name: wasm32 browser client, wprs-web-proxy, & wprs-web-session
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -74,10 +74,13 @@ jobs:
           cargo clippy --target wasm32-unknown-unknown -p wprsc-web --locked -- -D warnings
       - name: Type-check wprsc-web TypeScript browser client
         run: npx --yes -p typescript@5.9.3 tsc -p crates/wprsc-web/web/tsconfig.json --noEmit
-      - name: Test pure-Rust decode, wprsc-web, & wprs-web-proxy
+      - name: Build, clippy, & test pure-Rust decode, wprsc-web, wprs-web-session, & wprs-web-proxy
         run: |
           cargo test -p speshka --locked --no-default-features --features pure-rust-decode
           cargo test -p wprsc-web --locked
+          cargo build -p wprs-web-session -p wprs-web-proxy --locked --bins
+          cargo clippy -p wprs-web-session -p wprs-web-proxy --locked --all-targets -- -D warnings
+          cargo test -p wprs-web-session --locked
           cargo test -p wprs-web-proxy --locked
 
   test-x86-simd:

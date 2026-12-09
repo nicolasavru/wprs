@@ -11,9 +11,9 @@ base64.workspace = true
 bpaf.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
-http.workspace = true
+http = { workspace = true }
 http-body-util.workspace = true
-hyper.workspace = true
+hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true
 libc.workspace = true
 nix.workspace = true
@@ -33,9 +33,9 @@ tokio-websockets.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 wprs-proto = { path = "../wprs-proto" }
+wprs-web-session = { path = "../wprs-web-session" }
 
 [dev-dependencies]
-hyper = { workspace = true, features = ["client"] }
 tokio-websockets = { workspace = true, features = ["client", "rand"] }
 
 [lints]

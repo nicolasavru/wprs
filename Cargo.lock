@@ -5743,6 +5743,23 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wprs-proto",
+ "wprs-web-session",
+]
+
+[[package]]
+name = "wprs-web-session"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bpaf",
+ "libc",
+ "nix",
+ "rand",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

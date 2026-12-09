@@ -76,4 +76,33 @@ fn config_validation_rejects_incomplete_tls_missing_token_and_conflicting_worker
         "/tmp/key.pem",
     ]);
     assert!(worker_tls.validate().is_err());
+
+    // Multi-user validation rules.
+    let multi_ok = parse_args(&[
+        "--multi-user",
+        "--session-socket",
+        "/run/wprs-web-session/session.sock",
+    ]);
+    assert!(multi_ok.multi_user);
+    assert!(multi_ok.validate().is_ok());
+
+    let multi_with_worker = parse_args(&["--multi-user", "--worker-fd", "3"]);
+    assert!(multi_with_worker.validate().is_err());
+
+    let multi_with_token = parse_args(&[
+        "--multi-user",
+        "--auth",
+        "token",
+        "--token-file",
+        "/tmp/tok",
+    ]);
+    assert!(multi_with_token.validate().is_err());
+
+    let multi_with_none = parse_args(&["--multi-user", "--auth", "none"]);
+    assert!(multi_with_none.validate().is_err());
+
+    let bad_de = parse_args(&["--allow-de", "evil"]);
+    assert!(bad_de.validate().is_err());
+    let good_de = parse_args(&["--allow-de", "sway", "--allow-de", "labwc"]);
+    assert!(good_de.validate().is_ok());
 }
