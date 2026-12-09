@@ -1,0 +1,949 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::os::fd::IntoRawFd;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+use bytes::Bytes;
+use futures_util::SinkExt;
+use futures_util::StreamExt;
+use http::Method;
+use http::Request;
+use http::StatusCode;
+use http::header;
+use http_body_util::BodyExt;
+use http_body_util::Full;
+use hyper::client::conn::http1 as client_http1;
+use hyper_util::rt::TokioIo;
+use rustls::ClientConfig;
+use rustls::RootCertStore;
+use rustls_pki_types::ServerName;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWrite;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+use tokio::net::UnixListener;
+use tokio::net::UnixStream;
+use tokio::sync::oneshot;
+use tokio_rustls::TlsConnector;
+use tokio_websockets::Message;
+use wprs_proto::control_server::BuildInfo;
+use wprs_proto::control_server::FrameCountersSummary;
+use wprs_proto::control_server::LinkEstimatorSummary;
+use wprs_proto::control_server::LocalDmabufServerStats;
+use wprs_proto::control_server::LocalShmServerStats;
+use wprs_proto::control_server::ServerTileCacheSummary;
+use wprs_proto::control_server::ShadowBufferSummary;
+use wprs_proto::control_server::WprsdInfo;
+use wprs_proto::serialization::CompressionMode;
+
+use super::*;
+use crate::auth::PamOutcome;
+use crate::auth::PamVerifier;
+use crate::auth::TokenVerifier;
+use crate::desktop_entry::AppTarget;
+use crate::desktop_entry::TargetRegistry;
+use crate::session_control::AppLauncher;
+use crate::session_control::SystemdController;
+use crate::session_control::WprsdControlClient;
+use crate::tls::load_tls_acceptor;
+use crate::tls::ring_crypto_provider;
+use crate::tls::test_pki::generate_ephemeral_localhost_pem;
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "wprs-web-proxy-srv-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[derive(Debug)]
+struct TestPam {
+    password: String,
+    calls: AtomicUsize,
+}
+
+impl PamVerifier for TestPam {
+    fn verify(&self, _service: &str, _username: &str, password: &str) -> Result<PamOutcome> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if password == self.password {
+            Ok(PamOutcome::Authenticated)
+        } else {
+            Ok(PamOutcome::Denied("bad password".to_string()))
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TestWprsdCtrl {
+    surface_count: AtomicUsize,
+}
+
+impl WprsdControlClient for TestWprsdCtrl {
+    fn query_info(&self) -> Result<WprsdInfo> {
+        Ok(WprsdInfo {
+            build: BuildInfo {
+                version: "0.1.0".to_string(),
+                schema_hash: "test".to_string(),
+                simd_tier: "scalar".to_string(),
+                features: vec![],
+            },
+            pid: 100,
+            wayland_display: Some("wprs-9".to_string()),
+            xwayland_backend: "none".to_string(),
+            xwayland_display: None,
+            dmabuf_mode: "off".to_string(),
+            dmabuf_backend: "none".to_string(),
+            dmabuf_explicit_sync: false,
+            connected: true,
+            compression_mode: CompressionMode::Lossless,
+            effective_compression_mode: CompressionMode::Lossless,
+            adaptive_hybrid_enabled: false,
+            adaptive_tier: None,
+            video_mode_enabled: false,
+            peer_supports_av1: false,
+            session_locked: false,
+            file_dnd_enabled: false,
+            in_flight_frames: 0,
+            max_in_flight_frames: 2,
+            deferred_surfaces: 0,
+            deferred_surface_ids: vec![],
+            surface_count: self.surface_count.load(Ordering::SeqCst),
+            shadow_buffers: ShadowBufferSummary::default(),
+            tile_cache: ServerTileCacheSummary::default(),
+            link_estimator: LinkEstimatorSummary::default(),
+            frame_counters: FrameCountersSummary::default(),
+            local_shm: LocalShmServerStats::default(),
+            local_dmabuf: LocalDmabufServerStats::default(),
+            log_levels: None,
+            quic_endpoint_id: None,
+            quic_listen_addrs: vec![],
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct TestSystemd {
+    active: AtomicBool,
+    starts: AtomicUsize,
+    stops: AtomicUsize,
+    restarts: AtomicUsize,
+}
+
+impl SystemdController for TestSystemd {
+    fn is_active(&self, _unit: &str) -> Result<bool> {
+        Ok(self.active.load(Ordering::SeqCst))
+    }
+
+    fn start_unit(&self, _unit: &str) -> Result<()> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        self.active.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn stop_unit(&self, _unit: &str) -> Result<()> {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        self.active.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn restart_unit(&self, _unit: &str) -> Result<()> {
+        self.restarts.fetch_add(1, Ordering::SeqCst);
+        self.active.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+struct TestLauncher {
+    launched: StdMutex<Vec<(String, String)>>,
+}
+
+impl AppLauncher for TestLauncher {
+    fn spawn_app(&self, target: &AppTarget, wayland_display: &str) -> Result<u32> {
+        self.launched
+            .lock()
+            .unwrap()
+            .push((target.id.clone(), wayland_display.to_string()));
+        Ok(4242)
+    }
+}
+
+struct TestRig {
+    dir: PathBuf,
+    systemd: Arc<TestSystemd>,
+    launcher: Arc<TestLauncher>,
+    state: Arc<ProxyState>,
+}
+
+fn make_rig(
+    tag: &str,
+    auth: Authenticator,
+    trust_proxy: bool,
+    coop_coep: bool,
+    auto_start_desktop: bool,
+    with_audio: bool,
+) -> TestRig {
+    let dir = unique_temp_dir(tag);
+    let wprsd_sock = dir.join("wprs.sock");
+    let audio_sock = with_audio.then(|| dir.join("audiofwd.sock"));
+    let systemd = Arc::new(TestSystemd::default());
+    let launcher = Arc::new(TestLauncher::default());
+    let mut targets = TargetRegistry::default();
+    targets
+        .insert(AppTarget {
+            id: "foot".to_string(),
+            name: "Foot Terminal".to_string(),
+            program: "/usr/bin/foot".to_string(),
+            args: vec![],
+        })
+        .unwrap();
+
+    let session_control = SessionController::new(
+        Arc::new(TestWprsdCtrl {
+            surface_count: AtomicUsize::new(0),
+        }),
+        systemd.clone(),
+        launcher.clone(),
+        targets,
+        "wprs-desktop.service".to_string(),
+        dir.join("wprs-desktop.env"),
+        auto_start_desktop,
+    );
+
+    let state = Arc::new(ProxyState::new(
+        auth,
+        StaticBundle::embedded(),
+        session_control,
+        wprsd_sock,
+        audio_sock,
+        trust_proxy,
+        coop_coep,
+    ));
+    TestRig {
+        dir,
+        systemd,
+        launcher,
+        state,
+    }
+}
+
+async fn send_http<I>(io: I, req: Request<Full<Bytes>>) -> (StatusCode, http::HeaderMap, Bytes)
+where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(io)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, body)
+}
+
+fn extract_cookie_pair(headers: &http::HeaderMap) -> String {
+    let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    set_cookie.split(';').next().unwrap().to_string()
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn tcp_pam_auth_origin_rate_limit_launch_and_ws_bridge() {
+    let pam = Arc::new(TestPam {
+        password: "secret-password".to_string(),
+        calls: AtomicUsize::new(0),
+    });
+    let rig = make_rig(
+        "pam-ws",
+        Authenticator::Pam {
+            expected_username: "alice".to_string(),
+            service: "wprs-web".to_string(),
+            verifier: pam.clone(),
+        },
+        false,
+        true,
+        true,
+        true,
+    );
+    // Lower rate limit so we verify 429 + Retry-After cleanly.
+    *rig.state.rate_limiter.lock().unwrap() = LoginRateLimiter::new(4, 3, 60_000, 64);
+
+    // Spawn mock wprsd echo Unix listener + audiofwd echo Unix listener.
+    let wprsd_listener = UnixListener::bind(&rig.state.wprsd_socket).unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = wprsd_listener.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = stream.read(&mut buf).await {
+                let mut reply = b"wprsd:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = stream.write_all(&reply).await;
+            }
+        }
+    });
+
+    let audio_listener = UnixListener::bind(rig.state.audiofwd_socket.as_ref().unwrap()).unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = audio_listener.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = stream.read(&mut buf).await {
+                let mut reply = b"audio:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = stream.write_all(&reply).await;
+            }
+        }
+    });
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let host = format!("127.0.0.1:{}", addr.port());
+    let origin = format!("http://{host}");
+    let (tx_stop, rx_stop) = oneshot::channel::<()>();
+    let srv = tokio::spawn(serve_tcp(tcp, None, Arc::clone(&rig.state), async {
+        let _ = rx_stop.await;
+    }));
+
+    // 1. Static asset returns embedded HTML with COOP/COEP headers.
+    let (status, headers, body) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header(header::HOST, &host)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get("cross-origin-opener-policy").unwrap(),
+        "same-origin"
+    );
+    assert_eq!(
+        headers.get("cross-origin-embedder-policy").unwrap(),
+        "require-corp"
+    );
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("wprs Web Proxy")
+    );
+
+    // 2. Unauthenticated /api/session fails with 401.
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/session")
+            .header(header::HOST, &host)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 3. POST /api/login without Origin fails with 403.
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/login")
+            .header(header::HOST, &host)
+            .body(Full::new(Bytes::from_static(
+                br#"{"username":"alice","password":"secret-password"}"#,
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 4. Wrong user is rejected without invoking PAM.
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/login")
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, &origin)
+            .body(Full::new(Bytes::from_static(
+                br#"{"username":"other","password":"secret-password"}"#,
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(pam.calls.load(Ordering::SeqCst), 0);
+
+    // 5. Valid PAM login returns 200 + HttpOnly SameSite=Strict cookie (no Secure on plain HTTP).
+    let (status, headers, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/login")
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, &origin)
+            .body(Full::new(Bytes::from_static(
+                br#"{"username":"alice","password":"secret-password"}"#,
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(!set_cookie.contains("Secure"));
+    let cookie = extract_cookie_pair(&headers);
+
+    // 6. Rate limiter triggers 429 + Retry-After on burst of attempts.
+    for _ in 0..2 {
+        let _ = send_http(
+            TcpStream::connect(addr).await.unwrap(),
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/login")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .body(Full::new(Bytes::from_static(
+                    br#"{"username":"alice","password":"wrong"}"#,
+                )))
+                .unwrap(),
+        )
+        .await;
+    }
+    let (status, headers, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/login")
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, &origin)
+            .body(Full::new(Bytes::from_static(
+                br#"{"username":"alice","password":"wrong"}"#,
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.get(header::RETRY_AFTER).is_some());
+
+    // 7. Authenticated launch accepts allowlisted target and rejects unknown command.
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/launch")
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, &origin)
+            .header(header::COOKIE, &cookie)
+            .body(Full::new(Bytes::from_static(br#"{"target_id":"foot"}"#)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        rig.launcher.launched.lock().unwrap().as_slice(),
+        &[("foot".to_string(), "wprs-9".to_string())]
+    );
+
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/launch")
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, &origin)
+            .header(header::COOKIE, &cookie)
+            .body(Full::new(Bytes::from_static(br#"{"target_id":"/bin/sh"}"#)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 8. Cross-origin /ws upgrade is rejected with 403.
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("/ws")
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, "http://evil.example")
+            .header(header::COOKIE, &cookie)
+            .header(header::UPGRADE, "websocket")
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 9. Same-origin /ws upgrades, auto-starts desktop once, and bridges binary frames.
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(stream)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/ws")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header(header::COOKIE, &cookie)
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::SEC_WEBSOCKET_VERSION, "13")
+                .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(rig.systemd.starts.load(Ordering::SeqCst), 1);
+
+    let upgraded = hyper::upgrade::on(resp).await.unwrap();
+    let mut ws = tokio_websockets::ClientBuilder::new().take_over(TokioIo::new(upgraded));
+    ws.send(Message::binary(Bytes::from_static(b"ping-wire")))
+        .await
+        .unwrap();
+    let reply = ws.next().await.unwrap().unwrap();
+    assert_eq!(reply.as_payload().as_ref(), b"wprsd:ping-wire");
+
+    // 10. Same-origin /ws-audio bridges binary frames to audiofwd socket.
+    let audio_tcp = TcpStream::connect(addr).await.unwrap();
+    let (mut audio_sender, audio_conn) = client_http1::handshake(TokioIo::new(audio_tcp))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = audio_conn.with_upgrades().await;
+    });
+    let resp = audio_sender
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/ws-audio")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header(header::COOKIE, &cookie)
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::SEC_WEBSOCKET_VERSION, "13")
+                .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let audio_up = hyper::upgrade::on(resp).await.unwrap();
+    let mut audio_ws = tokio_websockets::ClientBuilder::new().take_over(TokioIo::new(audio_up));
+    audio_ws
+        .send(Message::binary(Bytes::from_static(b"pcm")))
+        .await
+        .unwrap();
+    let audio_reply = audio_ws.next().await.unwrap().unwrap();
+    assert_eq!(audio_reply.as_payload().as_ref(), b"audio:pcm");
+
+    // 11. Logout revokes session cookie.
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/logout")
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, &origin)
+            .header(header::COOKIE, &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/session")
+            .header(header::HOST, &host)
+            .header(header::COOKIE, &cookie)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let _ = tx_stop.send(());
+    srv.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn tls_https_and_token_auth_sets_secure_cookie() {
+    let token_verifier =
+        TokenVerifier::from_secret("0123456789abcdef-secret-token", "alice".to_string()).unwrap();
+    let rig = make_rig(
+        "tls-token",
+        Authenticator::Token(token_verifier),
+        false,
+        false,
+        false,
+        false,
+    );
+
+    let (cert_pem, key_pem, cert_der) = generate_ephemeral_localhost_pem();
+    let cert_path = rig.dir.join("cert.pem");
+    let key_path = rig.dir.join("key.pem");
+    std::fs::write(&cert_path, cert_pem).unwrap();
+    std::fs::write(&key_path, key_pem).unwrap();
+    let acceptor = load_tls_acceptor(&cert_path, &key_path).unwrap();
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let host = format!("localhost:{}", addr.port());
+    let (tx_stop, rx_stop) = oneshot::channel::<()>();
+    let srv = tokio::spawn(serve_tcp(
+        tcp,
+        Some(acceptor),
+        Arc::clone(&rig.state),
+        async {
+            let _ = rx_stop.await;
+        },
+    ));
+
+    let mut roots = RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let client_cfg = ClientConfig::builder_with_provider(ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+
+    let tls_io = connector
+        .connect(
+            ServerName::try_from("localhost").unwrap(),
+            TcpStream::connect(addr).await.unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let (status, headers, _) = send_http(
+        tls_io,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/login")
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, format!("https://{host}"))
+            .body(Full::new(Bytes::from_static(
+                br#"{"token":"0123456789abcdef-secret-token"}"#,
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(set_cookie.contains("Secure"));
+    assert!(set_cookie.contains("HttpOnly"));
+
+    let _ = tx_stop.send(());
+    srv.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn worker_fd_unix_socketpair_serves_api_and_ws_without_pam_reauth() {
+    let rig = make_rig(
+        "worker-fd",
+        Authenticator::WorkerImplicit {
+            username: "bob".to_string(),
+        },
+        true,
+        true,
+        false,
+        false,
+    );
+
+    let wprsd_listener = UnixListener::bind(&rig.state.wprsd_socket).unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = wprsd_listener.accept().await {
+            let mut buf = [0u8; 32];
+            if let Ok(n) = stream.read(&mut buf).await {
+                let mut reply = b"worker-ok:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = stream.write_all(&reply).await;
+            }
+        }
+    });
+
+    let (parent_std, worker_std) = std::os::unix::net::UnixStream::pair().unwrap();
+    let worker_raw_fd = worker_std.into_raw_fd();
+    parent_std.set_nonblocking(true).unwrap();
+    let parent_stream = UnixStream::from_std(parent_std).unwrap();
+
+    let (tx_stop, rx_stop) = oneshot::channel::<()>();
+    let worker_task = tokio::spawn(serve_worker_fd(
+        worker_raw_fd,
+        Arc::clone(&rig.state),
+        async {
+            let _ = rx_stop.await;
+        },
+    ));
+
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(parent_stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+
+    // 1. Implicitly authenticated GET /api/session succeeds over the worker fd.
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/session")
+                .header(header::HOST, "proxy.example")
+                .header("x-forwarded-proto", "https")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["wprsd_reachable"], true);
+    assert_eq!(json["wayland_display"], "wprs-9");
+
+    // 2. Unconfigured /ws-audio returns 404 (with valid Origin matching X-Forwarded-Proto: https).
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/ws-audio")
+                .header(header::HOST, "proxy.example")
+                .header("x-forwarded-proto", "https")
+                .header(header::ORIGIN, "https://proxy.example")
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::SEC_WEBSOCKET_VERSION, "13")
+                .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 3. Mismatched Origin on POST /api/desktop/start is still rejected with 403.
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/desktop/start")
+                .header(header::HOST, "proxy.example")
+                .header("x-forwarded-proto", "https")
+                .header(header::ORIGIN, "http://proxy.example")
+                .body(Full::new(Bytes::from_static(br#"{"de":"sway"}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. WebSocket /ws upgrade over the same worker socketpair bridges directly to wprsd.
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/ws")
+                .header(header::HOST, "proxy.example")
+                .header("x-forwarded-proto", "https")
+                .header(header::ORIGIN, "https://proxy.example")
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::SEC_WEBSOCKET_VERSION, "13")
+                .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let upgraded = hyper::upgrade::on(resp).await.unwrap();
+    let mut ws = tokio_websockets::ClientBuilder::new().take_over(TokioIo::new(upgraded));
+    ws.send(Message::binary(Bytes::from_static(b"hi")))
+        .await
+        .unwrap();
+    let msg = ws.next().await.unwrap().unwrap();
+    assert_eq!(msg.as_payload().as_ref(), b"worker-ok:hi");
+
+    let _ = tx_stop.send(());
+    worker_task.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn worker_fd_listening_unix_socket_accepts_multiple_connections() {
+    let rig = make_rig(
+        "worker-listen",
+        Authenticator::WorkerImplicit {
+            username: "carol".to_string(),
+        },
+        false,
+        true,
+        false,
+        false,
+    );
+    let sock_path = rig.dir.join("worker.sock");
+    let std_listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    let raw_fd = std_listener.into_raw_fd();
+
+    let (tx_stop, rx_stop) = oneshot::channel::<()>();
+    let worker_task = tokio::spawn(serve_worker_fd(raw_fd, Arc::clone(&rig.state), async {
+        let _ = rx_stop.await;
+    }));
+
+    for _ in 0..2 {
+        let conn = UnixStream::connect(&sock_path).await.unwrap();
+        let (status, _, body) = send_http(
+            conn,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/auth/status")
+                .header(header::HOST, "localhost")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["authenticated"], true);
+        assert_eq!(json["auth_mode"], "worker");
+        assert_eq!(json["username"], "carol");
+    }
+
+    let _ = tx_stop.send(());
+    worker_task.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn trust_proxy_honors_forwarded_proto_and_ip_rate_limit() {
+    let token_verifier =
+        TokenVerifier::from_secret("trust-proxy-token-secret-1234", "alice".to_string()).unwrap();
+    let rig = make_rig(
+        "trust-proxy",
+        Authenticator::Token(token_verifier),
+        true,
+        true,
+        false,
+        false,
+    );
+    *rig.state.rate_limiter.lock().unwrap() = LoginRateLimiter::new(1, 10, 60_000, 64);
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let host = "wprs.example";
+    let (tx_stop, rx_stop) = oneshot::channel::<()>();
+    let srv = tokio::spawn(serve_tcp(tcp, None, Arc::clone(&rig.state), async {
+        let _ = rx_stop.await;
+    }));
+
+    // Client A via X-Forwarded-For + X-Forwarded-Proto: https gets Secure cookie.
+    let (status, headers, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/login")
+            .header(header::HOST, host)
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", "198.51.100.10")
+            .header(header::ORIGIN, "https://wprs.example")
+            .body(Full::new(Bytes::from_static(
+                br#"{"token":"trust-proxy-token-secret-1234"}"#,
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Secure")
+    );
+
+    // Second attempt from same X-Forwarded-For IP hits 429.
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/login")
+            .header(header::HOST, host)
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", "198.51.100.10")
+            .header(header::ORIGIN, "https://wprs.example")
+            .body(Full::new(Bytes::from_static(br#"{"token":"wrong"}"#)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Different X-Forwarded-For IP is not blocked by Client A's per-IP bucket.
+    let (status, _, _) = send_http(
+        TcpStream::connect(addr).await.unwrap(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/login")
+            .header(header::HOST, host)
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", "198.51.100.20")
+            .header(header::ORIGIN, "https://wprs.example")
+            .body(Full::new(Bytes::from_static(
+                br#"{"token":"trust-proxy-token-secret-1234"}"#,
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let _ = tx_stop.send(());
+    srv.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}

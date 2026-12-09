@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::any::Any;
-use std::cell::UnsafeCell;
 #[cfg(any(feature = "encode", all(feature = "decode", feature = "jpeg"),))]
 use std::ffi::CStr;
 #[cfg(all(feature = "jpeg", any(feature = "encode", feature = "decode")))]
@@ -24,24 +22,9 @@ use std::ffi::c_int;
 use std::ffi::c_uint;
 #[cfg(feature = "encode")]
 use std::ffi::c_void;
-use std::hint;
 use std::num::NonZeroUsize;
-use std::panic;
-use std::panic::AssertUnwindSafe;
-use std::ptr;
-use std::sync::Arc;
-use std::sync::Condvar;
-use std::sync::Mutex;
-use std::sync::PoisonError;
-use std::sync::atomic::AtomicBool;
-#[cfg(all(target_os = "linux", not(miri)))]
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
-use std::thread::JoinHandle;
-#[cfg(not(miri))]
-use std::time::Instant;
 
 #[cfg(any(feature = "encode", feature = "decode"))]
 use zstd::bulk::Decompressor;
@@ -54,297 +37,349 @@ use zstd::zstd_safe::zstd_sys;
 use crate::filtering::palette::PaletteScratch;
 #[cfg(feature = "encode")]
 use crate::format::EncodedBytes;
-#[cfg(all(feature = "jpeg", any(feature = "encode", feature = "decode")))]
+#[cfg(any(
+    all(feature = "jpeg", any(feature = "encode", feature = "decode")),
+    feature = "pure-rust-decode",
+))]
 use crate::format::JpegQuality;
 #[cfg(all(feature = "encode", feature = "jpeg"))]
 use crate::format::JpegSubsamp;
-#[cfg(any(feature = "encode", feature = "decode"))]
+#[cfg(any(feature = "encode", feature = "decode", feature = "pure-rust-decode"))]
 use crate::format::TILE_PIXELS;
-#[cfg(any(feature = "encode", feature = "decode"))]
+#[cfg(any(feature = "encode", feature = "decode", feature = "pure-rust-decode"))]
 use crate::format::TILE_W;
+#[cfg(any(feature = "encode", feature = "decode", feature = "pure-rust-decode"))]
 use crate::prelude::*;
-#[cfg(feature = "decode")]
+#[cfg(feature = "pure-rust-decode")]
+use crate::pure_rust_decode::PureRustJpegDecompressor;
+#[cfg(feature = "pure-rust-decode")]
+use crate::pure_rust_decode::PureRustZstdDecompressor;
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 use crate::vec4u8::Vec4u8;
 
-// Packed `job_state` layout (`u64`):
-//   bits  0..32 : low 32 bits of the published `epoch`
-//   bits 32..48 : `remaining` unclaimed worker slots (`0..=MAX_WORKERS`)
-//   bits 48..62 : `active` workers currently executing `f` (`0..=MAX_WORKERS`)
-//   bit  62     : `CALLER_WAITING_BIT` (set under `done.mutex` before sleeping)
-//   bit  63     : `CLOSED_BIT` (set by `ActiveJobGuard::drop`)
-const EPOCH_MASK: u64 = 0xFFFF_FFFF;
-const REMAINING_SHIFT: u32 = 32;
-const REMAINING_MASK: u64 = 0xFFFF << REMAINING_SHIFT;
-const REMAINING_ONE: u64 = 1 << REMAINING_SHIFT;
-const ACTIVE_SHIFT: u32 = 48;
-const ACTIVE_MASK: u64 = 0x3FFF << ACTIVE_SHIFT;
-const ACTIVE_ONE: u64 = 1 << ACTIVE_SHIFT;
-const CALLER_WAITING_BIT: u64 = 1 << 62;
-const CLOSED_BIT: u64 = 1 << 63;
-const SHUTDOWN_EPOCH: u64 = u64::MAX;
-const MAX_WORKERS: usize = 0x3FFF;
-
-// Brief wall-clock spin budgets on uncontended CPUs so consecutive intra-frame
-// barriers (Phase A -> Phase B, decode Step 1 -> Step 2, back-to-back frames)
-// dispatch with zero syscalls while idle workers park within ~120 us (0% idle
-// CPU). Under Miri, use minimal iteration counts to keep interpretation fast.
-#[cfg(not(miri))]
-const WORKER_SPIN_US: u64 = 120;
-#[cfg(not(miri))]
-const CALLER_SPIN_US: u64 = 20;
-#[cfg(not(miri))]
-const SPIN_CHUNK_ITERS: u32 = 64;
-
-#[cfg(miri)]
-const MIRI_SPIN_ITERS: u32 = 2;
-
-#[cfg(all(target_os = "linux", not(miri)))]
-const SHUTDOWN_FUTEX_WORD: u32 = u32::MAX;
-#[cfg(all(target_os = "linux", not(miri)))]
-const CONTENTION_POLL_STRIDE: u32 = 4;
-#[cfg(all(target_os = "linux", not(miri)))]
-const CONTENTION_SAMPLE_INTERVAL_US: u64 = 50_000;
-// Process-wide involuntary context-switch rate (preemptions/sec) thresholds
-// with hysteresis: pause spinning when external load contends for CPU cores,
-// resume once preemptions subside.
-#[cfg(all(target_os = "linux", not(miri)))]
-const CONTENTION_DISABLE_NIVCSW_PER_SEC: u64 = 80;
-#[cfg(all(target_os = "linux", not(miri)))]
-const CONTENTION_ENABLE_NIVCSW_PER_SEC: u64 = 40;
-
-#[cfg(all(target_os = "linux", not(miri)))]
-#[inline]
-const fn epoch_futex_word(epoch: u64) -> u32 {
-    if epoch == 0 {
-        0
-    } else if epoch == SHUTDOWN_EPOCH {
-        SHUTDOWN_FUTEX_WORD
-    } else {
-        // Map live epochs into `1..u32::MAX` so they never collide with `0`
-        // (initial idle) or `u32::MAX` (shutdown).
-        ((epoch - 1) % ((u32::MAX - 1) as u64)) as u32 + 1
-    }
-}
-
-#[cfg(all(target_os = "linux", not(miri)))]
-#[inline]
-fn futex_wait(word: &AtomicU32, expected: u32) {
-    // SAFETY: `word.as_ptr()` points to a live, 4-byte-aligned `AtomicU32`
-    // inside `PoolShared` (kept alive by `Arc` until the worker exits), and
-    // `FUTEX_WAIT | FUTEX_PRIVATE_FLAG` with null timeout only reads `*word`
-    // atomically.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-            expected,
-            ptr::null::<libc::timespec>(),
-            ptr::null::<u32>(),
-            0u32,
-        );
-    }
-}
-
-#[cfg(all(target_os = "linux", not(miri)))]
-#[inline]
-fn futex_wake(word: &AtomicU32, count: i32) {
-    // SAFETY: `word.as_ptr()` points to a live, 4-byte-aligned `AtomicU32`.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            word.as_ptr(),
-            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-            count,
-            ptr::null::<libc::timespec>(),
-            ptr::null::<u32>(),
-            0u32,
-        );
-    }
-}
-
-#[cfg(all(target_os = "linux", not(miri)))]
-#[inline]
-fn process_involuntary_csw() -> Option<u64> {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-    // SAFETY: `RUSAGE_SELF` writes a valid `rusage` struct into `usage`.
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
-    if rc == 0 {
-        // SAFETY: `getrusage` returned 0, initializing `usage`.
-        let u = unsafe { usage.assume_init() };
-        Some(u.ru_nivcsw.max(0) as u64)
-    } else {
-        None
-    }
-}
-
-#[cfg(all(target_os = "linux", not(miri)))]
-struct ContentionMonitor {
-    poll_countdown: u32,
-    last_sample: Instant,
-    last_nivcsw: u64,
-    enabled: bool,
-}
-
-#[cfg(all(target_os = "linux", not(miri)))]
-impl ContentionMonitor {
-    fn new(enabled: bool) -> Self {
-        Self {
-            poll_countdown: CONTENTION_POLL_STRIDE,
-            last_sample: Instant::now(),
-            last_nivcsw: if enabled {
-                process_involuntary_csw().unwrap_or(0)
-            } else {
-                0
-            },
-            enabled,
-        }
-    }
-
-    #[inline]
-    fn poll(&mut self, spin_enabled: &AtomicBool) {
-        if !self.enabled {
-            return;
-        }
-        self.poll_countdown -= 1;
-        if self.poll_countdown > 0 {
-            return;
-        }
-        self.poll_countdown = CONTENTION_POLL_STRIDE;
-
-        let elapsed_us = self.last_sample.elapsed().as_micros() as u64;
-        if elapsed_us < CONTENTION_SAMPLE_INTERVAL_US {
-            return;
-        }
-        self.last_sample = Instant::now();
-        let Some(cur_nivcsw) = process_involuntary_csw() else {
-            return;
-        };
-        let delta = cur_nivcsw.saturating_sub(self.last_nivcsw);
-        self.last_nivcsw = cur_nivcsw;
-        let rate_per_sec = delta.saturating_mul(1_000_000) / elapsed_us.max(1);
-        let currently_on = spin_enabled.load(Ordering::Relaxed);
-        if currently_on && rate_per_sec >= CONTENTION_DISABLE_NIVCSW_PER_SEC {
-            spin_enabled.store(false, Ordering::Relaxed);
-        } else if !currently_on && rate_per_sec <= CONTENTION_ENABLE_NIVCSW_PER_SEC {
-            spin_enabled.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
-#[inline]
-const fn pack_job_state(epoch: u64, n_active_target: usize) -> u64 {
-    ((n_active_target as u64) << REMAINING_SHIFT) | (epoch & EPOCH_MASK)
-}
-
-#[inline]
-const fn active_count(state: u64) -> u64 {
-    (state & ACTIVE_MASK) >> ACTIVE_SHIFT
-}
-
-struct PoolJob<S> {
-    epoch: u64,
-    func: unsafe fn(*const (), &mut S),
-    ctx: *const (),
-}
-
-impl<S> Copy for PoolJob<S> {}
-
-impl<S> Clone for PoolJob<S> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-unsafe fn noop_job<S>(_ctx: *const (), _state: &mut S) {}
-
-/// Caller-published dispatch line: written only by the `&mut WorkerPool<S>`
-/// caller and read-only by spinning/active workers (stays Shared in L1d).
-#[repr(align(64))]
-struct PublishLine<S> {
-    epoch: AtomicU64,
+#[cfg(not(target_arch = "wasm32"))]
+mod threaded_pool {
+    use std::any::Any;
+    use std::cell::UnsafeCell;
+    use std::hint;
+    use std::num::NonZeroUsize;
+    use std::panic;
+    use std::panic::AssertUnwindSafe;
+    use std::ptr;
+    use std::sync::Arc;
+    use std::sync::Condvar;
+    use std::sync::Mutex;
+    use std::sync::PoisonError;
+    use std::sync::atomic::AtomicBool;
     #[cfg(all(target_os = "linux", not(miri)))]
-    futex_word: AtomicU32,
-    spin_enabled: AtomicBool,
-    job: UnsafeCell<PoolJob<S>>,
-}
+    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+    use std::thread::JoinHandle;
+    #[cfg(not(miri))]
+    use std::time::Instant;
 
-/// Hot worker-contended atomic claim/active counter, isolated on its own cache
-/// line so worker RMWs never false-share with `PublishLine` or `ParkLine`.
-#[repr(align(64))]
-struct JobStateLine {
-    state: AtomicU64,
-}
+    use crate::prelude::LocationContextExt;
+    use crate::prelude::Result;
+    use crate::prelude::bail;
+    use crate::prelude::loc;
 
-/// Worker sleep-tracking line, isolated from `JobStateLine` so `parked_workers`
-/// stays clean/Shared in the caller's L1d while workers are spinning.
-#[repr(align(64))]
-struct ParkLine {
+    // Packed `job_state` layout (`u64`):
+    //   bits  0..32 : low 32 bits of the published `epoch`
+    //   bits 32..48 : `remaining` unclaimed worker slots (`0..=MAX_WORKERS`)
+    //   bits 48..62 : `active` workers currently executing `f` (`0..=MAX_WORKERS`)
+    //   bit  62     : `CALLER_WAITING_BIT` (set under `done.mutex` before sleeping)
+    //   bit  63     : `CLOSED_BIT` (set by `ActiveJobGuard::drop`)
+    const EPOCH_MASK: u64 = 0xFFFF_FFFF;
+    const REMAINING_SHIFT: u32 = 32;
+    const REMAINING_MASK: u64 = 0xFFFF << REMAINING_SHIFT;
+    const REMAINING_ONE: u64 = 1 << REMAINING_SHIFT;
+    const ACTIVE_SHIFT: u32 = 48;
+    const ACTIVE_MASK: u64 = 0x3FFF << ACTIVE_SHIFT;
+    const ACTIVE_ONE: u64 = 1 << ACTIVE_SHIFT;
+    const CALLER_WAITING_BIT: u64 = 1 << 62;
+    const CLOSED_BIT: u64 = 1 << 63;
+    const SHUTDOWN_EPOCH: u64 = u64::MAX;
+    const MAX_WORKERS: usize = 0x3FFF;
+
+    // Brief wall-clock spin budgets on uncontended CPUs so consecutive intra-frame
+    // barriers (Phase A -> Phase B, decode Step 1 -> Step 2, back-to-back frames)
+    // dispatch with zero syscalls while idle workers park within ~120 us (0% idle
+    // CPU). Under Miri, use minimal iteration counts to keep interpretation fast.
+    #[cfg(not(miri))]
+    const WORKER_SPIN_US: u64 = 120;
+    #[cfg(not(miri))]
+    const CALLER_SPIN_US: u64 = 20;
+    #[cfg(not(miri))]
+    const SPIN_CHUNK_ITERS: u32 = 64;
+
+    #[cfg(miri)]
+    const MIRI_SPIN_ITERS: u32 = 2;
+
     #[cfg(all(target_os = "linux", not(miri)))]
-    parked_workers: AtomicU32,
-    #[cfg(not(all(target_os = "linux", not(miri))))]
-    word0: AtomicU64,
-    #[cfg(not(all(target_os = "linux", not(miri))))]
-    extra: Box<[AtomicU64]>,
-}
+    const SHUTDOWN_FUTEX_WORD: u32 = u32::MAX;
+    #[cfg(all(target_os = "linux", not(miri)))]
+    const CONTENTION_POLL_STRIDE: u32 = 4;
+    #[cfg(all(target_os = "linux", not(miri)))]
+    const CONTENTION_SAMPLE_INTERVAL_US: u64 = 50_000;
+    // Process-wide involuntary context-switch rate (preemptions/sec) thresholds
+    // with hysteresis: pause spinning when external load contends for CPU cores,
+    // resume once preemptions subside.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    const CONTENTION_DISABLE_NIVCSW_PER_SEC: u64 = 80;
+    #[cfg(all(target_os = "linux", not(miri)))]
+    const CONTENTION_ENABLE_NIVCSW_PER_SEC: u64 = 40;
 
-/// Cold completion-wait and panic-reporting line, only touched when the caller
-/// sleeps for straggler workers or when a worker unwinds.
-#[repr(align(64))]
-struct DoneLine {
-    mutex: Mutex<()>,
-    cv: Condvar,
-    has_panic: AtomicBool,
-    panic_payload: Mutex<Option<Box<dyn Any + Send + 'static>>>,
-}
-
-struct PoolShared<S> {
-    publish: PublishLine<S>,
-    job_state: JobStateLine,
-    park: ParkLine,
-    done: DoneLine,
-}
-
-#[cfg(not(all(target_os = "linux", not(miri))))]
-impl<S> PoolShared<S> {
+    #[cfg(all(target_os = "linux", not(miri)))]
     #[inline]
-    fn parked_word(&self, word_idx: usize) -> &AtomicU64 {
-        if word_idx == 0 {
-            &self.park.word0
+    const fn epoch_futex_word(epoch: u64) -> u32 {
+        if epoch == 0 {
+            0
+        } else if epoch == SHUTDOWN_EPOCH {
+            SHUTDOWN_FUTEX_WORD
         } else {
-            &self.park.extra[word_idx - 1]
+            // Map live epochs into `1..u32::MAX` so they never collide with `0`
+            // (initial idle) or `u32::MAX` (shutdown).
+            ((epoch - 1) % ((u32::MAX - 1) as u64)) as u32 + 1
         }
     }
-}
 
-// SAFETY: `PoolShared<S>` owns no `S` values. `publish.job` is written solely
-// by the `&mut WorkerPool<S>` caller while `CLOSED_BIT` is set and
-// `active_count == 0`, released through `job_state.state` (`Release`), and read
-// only by workers holding an `active >= 1` claim (`AcqRel`) on the same epoch.
-unsafe impl<S> Send for PoolShared<S> {}
-// SAFETY: See `Send` impl above.
-unsafe impl<S> Sync for PoolShared<S> {}
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[inline]
+    fn futex_wait(word: &AtomicU32, expected: u32) {
+        // SAFETY: `word.as_ptr()` points to a live, 4-byte-aligned `AtomicU32`
+        // inside `PoolShared` (kept alive by `Arc` until the worker exits), and
+        // `FUTEX_WAIT | FUTEX_PRIVATE_FLAG` with null timeout only reads `*word`
+        // atomically.
+        unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                word.as_ptr(),
+                libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                expected,
+                ptr::null::<libc::timespec>(),
+                ptr::null::<u32>(),
+                0u32,
+            );
+        }
+    }
 
-struct ActiveJobGuard<'a, S> {
-    shared: &'a PoolShared<S>,
-    caller_completed: bool,
-}
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[inline]
+    fn futex_wake(word: &AtomicU32, count: i32) {
+        // SAFETY: `word.as_ptr()` points to a live, 4-byte-aligned `AtomicU32`.
+        unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                word.as_ptr(),
+                libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+                count,
+                ptr::null::<libc::timespec>(),
+                ptr::null::<u32>(),
+                0u32,
+            );
+        }
+    }
 
-impl<S> Drop for ActiveJobGuard<'_, S> {
-    fn drop(&mut self) {
-        let prev = self
-            .shared
-            .job_state
-            .state
-            .fetch_or(CLOSED_BIT, Ordering::AcqRel);
-        if active_count(prev) != 0 {
-            let mut done = false;
-            if self.shared.publish.spin_enabled.load(Ordering::Relaxed) {
-                #[cfg(not(miri))]
-                {
-                    let start = Instant::now();
-                    loop {
-                        for _ in 0..SPIN_CHUNK_ITERS {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[inline]
+    fn process_involuntary_csw() -> Option<u64> {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: `RUSAGE_SELF` writes a valid `rusage` struct into `usage`.
+        let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+        if rc == 0 {
+            // SAFETY: `getrusage` returned 0, initializing `usage`.
+            let u = unsafe { usage.assume_init() };
+            Some(u.ru_nivcsw.max(0) as u64)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    struct ContentionMonitor {
+        poll_countdown: u32,
+        last_sample: Instant,
+        last_nivcsw: u64,
+        enabled: bool,
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    impl ContentionMonitor {
+        fn new(enabled: bool) -> Self {
+            Self {
+                poll_countdown: CONTENTION_POLL_STRIDE,
+                last_sample: Instant::now(),
+                last_nivcsw: if enabled {
+                    process_involuntary_csw().unwrap_or(0)
+                } else {
+                    0
+                },
+                enabled,
+            }
+        }
+
+        #[inline]
+        fn poll(&mut self, spin_enabled: &AtomicBool) {
+            if !self.enabled {
+                return;
+            }
+            self.poll_countdown -= 1;
+            if self.poll_countdown > 0 {
+                return;
+            }
+            self.poll_countdown = CONTENTION_POLL_STRIDE;
+
+            let elapsed_us = self.last_sample.elapsed().as_micros() as u64;
+            if elapsed_us < CONTENTION_SAMPLE_INTERVAL_US {
+                return;
+            }
+            self.last_sample = Instant::now();
+            let Some(cur_nivcsw) = process_involuntary_csw() else {
+                return;
+            };
+            let delta = cur_nivcsw.saturating_sub(self.last_nivcsw);
+            self.last_nivcsw = cur_nivcsw;
+            let rate_per_sec = delta.saturating_mul(1_000_000) / elapsed_us.max(1);
+            let currently_on = spin_enabled.load(Ordering::Relaxed);
+            if currently_on && rate_per_sec >= CONTENTION_DISABLE_NIVCSW_PER_SEC {
+                spin_enabled.store(false, Ordering::Relaxed);
+            } else if !currently_on && rate_per_sec <= CONTENTION_ENABLE_NIVCSW_PER_SEC {
+                spin_enabled.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    const fn pack_job_state(epoch: u64, n_active_target: usize) -> u64 {
+        ((n_active_target as u64) << REMAINING_SHIFT) | (epoch & EPOCH_MASK)
+    }
+
+    #[inline]
+    const fn active_count(state: u64) -> u64 {
+        (state & ACTIVE_MASK) >> ACTIVE_SHIFT
+    }
+
+    struct PoolJob<S> {
+        epoch: u64,
+        func: unsafe fn(*const (), &mut S),
+        ctx: *const (),
+    }
+
+    impl<S> Copy for PoolJob<S> {}
+
+    impl<S> Clone for PoolJob<S> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+
+    unsafe fn noop_job<S>(_ctx: *const (), _state: &mut S) {}
+
+    /// Caller-published dispatch line: written only by the `&mut WorkerPool<S>`
+    /// caller and read-only by spinning/active workers (stays Shared in L1d).
+    #[repr(align(64))]
+    struct PublishLine<S> {
+        epoch: AtomicU64,
+        #[cfg(all(target_os = "linux", not(miri)))]
+        futex_word: AtomicU32,
+        spin_enabled: AtomicBool,
+        job: UnsafeCell<PoolJob<S>>,
+    }
+
+    /// Hot worker-contended atomic claim/active counter, isolated on its own cache
+    /// line so worker RMWs never false-share with `PublishLine` or `ParkLine`.
+    #[repr(align(64))]
+    struct JobStateLine {
+        state: AtomicU64,
+    }
+
+    /// Worker sleep-tracking line, isolated from `JobStateLine` so `parked_workers`
+    /// stays clean/Shared in the caller's L1d while workers are spinning.
+    #[repr(align(64))]
+    pub(super) struct ParkLine {
+        #[cfg(all(target_os = "linux", not(miri)))]
+        pub(super) parked_workers: AtomicU32,
+        #[cfg(not(all(target_os = "linux", not(miri))))]
+        pub(super) word0: AtomicU64,
+        #[cfg(not(all(target_os = "linux", not(miri))))]
+        extra: Box<[AtomicU64]>,
+    }
+
+    /// Cold completion-wait and panic-reporting line, only touched when the caller
+    /// sleeps for straggler workers or when a worker unwinds.
+    #[repr(align(64))]
+    struct DoneLine {
+        mutex: Mutex<()>,
+        cv: Condvar,
+        has_panic: AtomicBool,
+        panic_payload: Mutex<Option<Box<dyn Any + Send + 'static>>>,
+    }
+
+    pub(super) struct PoolShared<S> {
+        publish: PublishLine<S>,
+        job_state: JobStateLine,
+        pub(super) park: ParkLine,
+        done: DoneLine,
+    }
+
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    impl<S> PoolShared<S> {
+        #[inline]
+        fn parked_word(&self, word_idx: usize) -> &AtomicU64 {
+            if word_idx == 0 {
+                &self.park.word0
+            } else {
+                &self.park.extra[word_idx - 1]
+            }
+        }
+    }
+
+    // SAFETY: `PoolShared<S>` owns no `S` values. `publish.job` is written solely
+    // by the `&mut WorkerPool<S>` caller while `CLOSED_BIT` is set and
+    // `active_count == 0`, released through `job_state.state` (`Release`), and read
+    // only by workers holding an `active >= 1` claim (`AcqRel`) on the same epoch.
+    unsafe impl<S> Send for PoolShared<S> {}
+    // SAFETY: See `Send` impl above.
+    unsafe impl<S> Sync for PoolShared<S> {}
+
+    struct ActiveJobGuard<'a, S> {
+        shared: &'a PoolShared<S>,
+        caller_completed: bool,
+    }
+
+    impl<S> Drop for ActiveJobGuard<'_, S> {
+        fn drop(&mut self) {
+            let prev = self
+                .shared
+                .job_state
+                .state
+                .fetch_or(CLOSED_BIT, Ordering::AcqRel);
+            if active_count(prev) != 0 {
+                let mut done = false;
+                if self.shared.publish.spin_enabled.load(Ordering::Relaxed) {
+                    #[cfg(not(miri))]
+                    {
+                        let start = Instant::now();
+                        loop {
+                            for _ in 0..SPIN_CHUNK_ITERS {
+                                if active_count(self.shared.job_state.state.load(Ordering::Acquire))
+                                    == 0
+                                {
+                                    done = true;
+                                    break;
+                                }
+                                hint::spin_loop();
+                            }
+                            if done || start.elapsed().as_micros() as u64 >= CALLER_SPIN_US {
+                                break;
+                            }
+                        }
+                    }
+                    #[cfg(miri)]
+                    {
+                        for _ in 0..MIRI_SPIN_ITERS {
                             if active_count(self.shared.job_state.state.load(Ordering::Acquire))
                                 == 0
                             {
@@ -353,428 +388,538 @@ impl<S> Drop for ActiveJobGuard<'_, S> {
                             }
                             hint::spin_loop();
                         }
-                        if done || start.elapsed().as_micros() as u64 >= CALLER_SPIN_US {
-                            break;
-                        }
                     }
                 }
-                #[cfg(miri)]
-                {
-                    for _ in 0..MIRI_SPIN_ITERS {
-                        if active_count(self.shared.job_state.state.load(Ordering::Acquire)) == 0 {
-                            done = true;
-                            break;
+
+                if !done {
+                    let mut guard = self
+                        .shared
+                        .done
+                        .mutex
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    // Set `CALLER_WAITING_BIT` while holding `done.mutex` so the
+                    // last active worker's `fetch_sub(ACTIVE_ONE, AcqRel)` either
+                    // precedes this RMW (giving `active_count(prev) == 0` below) or
+                    // follows it (observing `CLOSED_BIT | CALLER_WAITING_BIT` and
+                    // notifying `done.cv` under `done.mutex`).
+                    let prev = self
+                        .shared
+                        .job_state
+                        .state
+                        .fetch_or(CALLER_WAITING_BIT, Ordering::AcqRel);
+                    if active_count(prev) > 0 {
+                        while active_count(self.shared.job_state.state.load(Ordering::Acquire)) > 0
+                        {
+                            guard = self
+                                .shared
+                                .done
+                                .cv
+                                .wait(guard)
+                                .unwrap_or_else(PoisonError::into_inner);
                         }
-                        hint::spin_loop();
                     }
                 }
             }
 
-            if !done {
-                let mut guard = self
+            // If the caller's closure panicked, discard any worker panic recorded
+            // for this job so the pool stays clean for subsequent `execute` calls.
+            if !self.caller_completed && self.shared.done.has_panic.load(Ordering::Acquire) {
+                *self
                     .shared
                     .done
-                    .mutex
+                    .panic_payload
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                // Set `CALLER_WAITING_BIT` while holding `done.mutex` so the
-                // last active worker's `fetch_sub(ACTIVE_ONE, AcqRel)` either
-                // precedes this RMW (giving `active_count(prev) == 0` below) or
-                // follows it (observing `CLOSED_BIT | CALLER_WAITING_BIT` and
-                // notifying `done.cv` under `done.mutex`).
-                let prev = self
-                    .shared
-                    .job_state
-                    .state
-                    .fetch_or(CALLER_WAITING_BIT, Ordering::AcqRel);
-                if active_count(prev) > 0 {
-                    while active_count(self.shared.job_state.state.load(Ordering::Acquire)) > 0 {
-                        guard = self
-                            .shared
-                            .done
-                            .cv
-                            .wait(guard)
-                            .unwrap_or_else(PoisonError::into_inner);
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                self.shared.done.has_panic.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    unsafe fn call_closure<F, S>(ctx: *const (), state: &mut S)
+    where
+        F: Fn(&mut S) + Sync,
+    {
+        // SAFETY: `ctx` points to `f` on `WorkerPool::execute`'s stack frame, which
+        // outlives all worker executions via `ActiveJobGuard`.
+        unsafe { (&*ctx.cast::<F>())(state) };
+    }
+
+    /// Waits until `publish.epoch` advances past `last_seen_epoch`, returning
+    /// `(new_epoch, woke_hot)` where `woke_hot` is `true` if the epoch change was
+    /// observed without entering the kernel sleep path.
+    fn wait_for_epoch<S>(
+        shared: &PoolShared<S>,
+        #[cfg_attr(all(target_os = "linux", not(miri)), allow(unused_variables))] worker_idx: usize,
+        last_seen_epoch: u64,
+        allow_spin: bool,
+    ) -> (u64, bool) {
+        let cur = shared.publish.epoch.load(Ordering::Acquire);
+        if cur != last_seen_epoch {
+            return (cur, true);
+        }
+
+        if allow_spin && shared.publish.spin_enabled.load(Ordering::Relaxed) {
+            #[cfg(not(miri))]
+            {
+                let start = Instant::now();
+                loop {
+                    for _ in 0..SPIN_CHUNK_ITERS {
+                        hint::spin_loop();
+                        let cur = shared.publish.epoch.load(Ordering::Acquire);
+                        if cur != last_seen_epoch {
+                            return (cur, true);
+                        }
+                    }
+                    if start.elapsed().as_micros() as u64 >= WORKER_SPIN_US {
+                        break;
                     }
                 }
             }
-        }
-
-        // If the caller's closure panicked, discard any worker panic recorded
-        // for this job so the pool stays clean for subsequent `execute` calls.
-        if !self.caller_completed && self.shared.done.has_panic.load(Ordering::Acquire) {
-            *self
-                .shared
-                .done
-                .panic_payload
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = None;
-            self.shared.done.has_panic.store(false, Ordering::Release);
-        }
-    }
-}
-
-unsafe fn call_closure<F, S>(ctx: *const (), state: &mut S)
-where
-    F: Fn(&mut S) + Sync,
-{
-    // SAFETY: `ctx` points to `f` on `WorkerPool::execute`'s stack frame, which
-    // outlives all worker executions via `ActiveJobGuard`.
-    unsafe { (&*ctx.cast::<F>())(state) };
-}
-
-/// Waits until `publish.epoch` advances past `last_seen_epoch`, returning
-/// `(new_epoch, woke_hot)` where `woke_hot` is `true` if the epoch change was
-/// observed without entering the kernel sleep path.
-fn wait_for_epoch<S>(
-    shared: &PoolShared<S>,
-    #[cfg_attr(all(target_os = "linux", not(miri)), allow(unused_variables))] worker_idx: usize,
-    last_seen_epoch: u64,
-    allow_spin: bool,
-) -> (u64, bool) {
-    let cur = shared.publish.epoch.load(Ordering::Acquire);
-    if cur != last_seen_epoch {
-        return (cur, true);
-    }
-
-    if allow_spin && shared.publish.spin_enabled.load(Ordering::Relaxed) {
-        #[cfg(not(miri))]
-        {
-            let start = Instant::now();
-            loop {
-                for _ in 0..SPIN_CHUNK_ITERS {
+            #[cfg(miri)]
+            {
+                for _ in 0..MIRI_SPIN_ITERS {
                     hint::spin_loop();
                     let cur = shared.publish.epoch.load(Ordering::Acquire);
                     if cur != last_seen_epoch {
                         return (cur, true);
                     }
                 }
-                if start.elapsed().as_micros() as u64 >= WORKER_SPIN_US {
-                    break;
-                }
-            }
-        }
-        #[cfg(miri)]
-        {
-            for _ in 0..MIRI_SPIN_ITERS {
-                hint::spin_loop();
-                let cur = shared.publish.epoch.load(Ordering::Acquire);
-                if cur != last_seen_epoch {
-                    return (cur, true);
-                }
-            }
-        }
-    }
-
-    #[cfg(all(target_os = "linux", not(miri)))]
-    {
-        let expected_fw = epoch_futex_word(last_seen_epoch);
-        // Publish parked count before re-checking `epoch` (`SeqCst` pairs with
-        // caller's `epoch.store(..., SeqCst)` + `parked_workers.load(SeqCst)`).
-        shared.park.parked_workers.fetch_add(1, Ordering::SeqCst);
-        loop {
-            let cur = shared.publish.epoch.load(Ordering::SeqCst);
-            if cur != last_seen_epoch {
-                shared.park.parked_workers.fetch_sub(1, Ordering::Relaxed);
-                return (cur, false);
-            }
-            futex_wait(&shared.publish.futex_word, expected_fw);
-        }
-    }
-
-    #[cfg(not(all(target_os = "linux", not(miri))))]
-    {
-        let word = shared.parked_word(worker_idx / 64);
-        let bit = 1u64 << (worker_idx % 64);
-        loop {
-            // Publish our parked bit before checking `epoch` (`SeqCst` pairs
-            // with caller's `epoch.store(..., SeqCst)` + `word.load(SeqCst)`).
-            word.fetch_or(bit, Ordering::SeqCst);
-            let cur = shared.publish.epoch.load(Ordering::SeqCst);
-            if cur != last_seen_epoch {
-                word.fetch_and(!bit, Ordering::Relaxed);
-                return (cur, false);
-            }
-            thread::park();
-            let cur = shared.publish.epoch.load(Ordering::Acquire);
-            if cur != last_seen_epoch {
-                if (word.load(Ordering::Relaxed) & bit) != 0 {
-                    word.fetch_and(!bit, Ordering::Relaxed);
-                }
-                return (cur, false);
-            }
-        }
-    }
-}
-
-fn worker_loop<S>(worker_idx: usize, mut state: S, shared: Arc<PoolShared<S>>) {
-    let mut last_seen_epoch = 0u64;
-    let mut allow_spin = false;
-
-    'outer: loop {
-        let (cur_epoch, woke_hot) =
-            wait_for_epoch(&shared, worker_idx, last_seen_epoch, allow_spin);
-        if cur_epoch == SHUTDOWN_EPOCH {
-            return;
-        }
-
-        let cur_epoch_lo = cur_epoch & EPOCH_MASK;
-        let mut s = shared.job_state.state.load(Ordering::Acquire);
-        loop {
-            if (s & EPOCH_MASK) != cur_epoch_lo {
-                // Preempted past `cur_epoch`; advance `last_seen_epoch` and
-                // immediately inspect the newer epoch without parking.
-                last_seen_epoch = cur_epoch;
-                allow_spin = false;
-                continue 'outer;
-            }
-            if (s & CLOSED_BIT) != 0 || (s & REMAINING_MASK) == 0 {
-                last_seen_epoch = cur_epoch;
-                // Keep already-hot workers spinning briefly across a short
-                // low-parallelism barrier (e.g. a 1..3-tile Phase B between
-                // two full-width Phase A scans) while letting cold wakes park
-                // immediately.
-                allow_spin = woke_hot;
-                continue 'outer;
-            }
-            // Atomically claim a slot: `remaining -= 1`, `active += 1`.
-            // `remaining > 0` prevents borrow from `active`, and
-            // `active < n_workers <= MAX_WORKERS` prevents overflow into
-            // `CALLER_WAITING_BIT`.
-            let next = (s - REMAINING_ONE) + ACTIVE_ONE;
-            match shared.job_state.state.compare_exchange_weak(
-                s,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => s = actual,
             }
         }
 
-        // SAFETY: Our successful `AcqRel` CAS synchronized with caller's
-        // `Release` store to `job_state.state`, and `active >= 1` prevents
-        // `ActiveJobGuard::drop` from returning or overwriting `publish.job`
-        // until our `fetch_sub(ACTIVE_ONE, AcqRel)` below.
-        let job = unsafe { *shared.publish.job.get() };
-        last_seen_epoch = job.epoch;
-
-        let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: `job.ctx` points to `f` in `WorkerPool::execute`, kept
-            // alive by `active >= 1` until `ActiveJobGuard::drop` completes.
-            unsafe { (job.func)(job.ctx, &mut state) };
-        }));
-
-        if let Err(payload) = res {
-            let mut slot = shared
-                .done
-                .panic_payload
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if slot.is_none() {
-                *slot = Some(payload);
-                shared.done.has_panic.store(true, Ordering::Release);
-            }
-        }
-
-        let prev = shared
-            .job_state
-            .state
-            .fetch_sub(ACTIVE_ONE, Ordering::AcqRel);
-        if (prev & (CLOSED_BIT | CALLER_WAITING_BIT)) == (CLOSED_BIT | CALLER_WAITING_BIT)
-            && active_count(prev) == 1
-        {
-            let _guard = shared
-                .done
-                .mutex
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            shared.done.cv.notify_one();
-        }
-        allow_spin = true;
-    }
-}
-
-pub struct WorkerPool<S> {
-    shared: Arc<PoolShared<S>>,
-    inline_state: S,
-    n_workers: usize,
-    next_epoch: u64,
-    #[cfg(all(target_os = "linux", not(miri)))]
-    contention: ContentionMonitor,
-    handles: Vec<JoinHandle<()>>,
-}
-
-impl<S: Send + 'static> WorkerPool<S> {
-    pub fn new(
-        total_parallelism: NonZeroUsize,
-        mut make_state: impl FnMut() -> Result<S>,
-    ) -> Result<Self> {
-        let n_workers = total_parallelism.get().saturating_sub(1);
-        if n_workers > MAX_WORKERS {
-            bail!(
-                "WorkerPool supports at most {} workers, got {n_workers}",
-                MAX_WORKERS
-            );
-        }
-        let inline_state = make_state().location(loc!())?;
-        // Build every worker state before spawning so a `make_state` error
-        // leaks no parked threads.
-        let mut worker_states = Vec::with_capacity(n_workers);
-        for _ in 0..n_workers {
-            worker_states.push(make_state().location(loc!())?);
-        }
-
-        #[cfg(not(all(target_os = "linux", not(miri))))]
-        let extra = {
-            let extra_words = n_workers.div_ceil(64).saturating_sub(1);
-            (0..extra_words)
-                .map(|_| AtomicU64::new(0))
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
-        };
-
-        // Disable spinning up front when the pool alone oversubscribes the
-        // machine's available CPU quota (e.g. cgroup/taskset core caps).
-        let allow_spin = total_parallelism.get()
-            <= thread::available_parallelism()
-                .map(NonZeroUsize::get)
-                .unwrap_or(1);
-        let shared = Arc::new(PoolShared {
-            publish: PublishLine {
-                epoch: AtomicU64::new(0),
-                #[cfg(all(target_os = "linux", not(miri)))]
-                futex_word: AtomicU32::new(0),
-                spin_enabled: AtomicBool::new(allow_spin),
-                job: UnsafeCell::new(PoolJob {
-                    epoch: 0,
-                    func: noop_job::<S>,
-                    ctx: ptr::null(),
-                }),
-            },
-            job_state: JobStateLine {
-                state: AtomicU64::new(CLOSED_BIT),
-            },
-            park: ParkLine {
-                #[cfg(all(target_os = "linux", not(miri)))]
-                parked_workers: AtomicU32::new(0),
-                #[cfg(not(all(target_os = "linux", not(miri))))]
-                word0: AtomicU64::new(0),
-                #[cfg(not(all(target_os = "linux", not(miri))))]
-                extra,
-            },
-            done: DoneLine {
-                mutex: Mutex::new(()),
-                cv: Condvar::new(),
-                has_panic: AtomicBool::new(false),
-                panic_payload: Mutex::new(None),
-            },
-        });
-
-        let mut handles = Vec::with_capacity(n_workers);
-        for (worker_idx, state) in worker_states.into_iter().enumerate() {
-            let shared_clone = shared.clone();
-            handles.push(thread::spawn(move || {
-                worker_loop(worker_idx, state, shared_clone);
-            }));
-        }
-
-        Ok(Self {
-            shared,
-            inline_state,
-            n_workers,
-            next_epoch: 1,
-            #[cfg(all(target_os = "linux", not(miri)))]
-            contention: ContentionMonitor::new(allow_spin),
-            handles,
-        })
-    }
-
-    /// Total number of threads participating in [`Self::execute`] (caller plus
-    /// background workers).
-    #[inline]
-    pub fn parallelism(&self) -> usize {
-        self.n_workers + 1
-    }
-
-    #[inline]
-    fn wake_workers(&self, to_wake: usize) {
         #[cfg(all(target_os = "linux", not(miri)))]
         {
-            let parked = self.shared.park.parked_workers.load(Ordering::SeqCst);
-            if parked > 0 {
-                let count = if to_wake >= self.n_workers || to_wake >= parked as usize {
-                    i32::MAX
-                } else {
-                    to_wake as i32
-                };
-                futex_wake(&self.shared.publish.futex_word, count);
+            let expected_fw = epoch_futex_word(last_seen_epoch);
+            // Publish parked count before re-checking `epoch` (`SeqCst` pairs with
+            // caller's `epoch.store(..., SeqCst)` + `parked_workers.load(SeqCst)`).
+            shared.park.parked_workers.fetch_add(1, Ordering::SeqCst);
+            loop {
+                let cur = shared.publish.epoch.load(Ordering::SeqCst);
+                if cur != last_seen_epoch {
+                    shared.park.parked_workers.fetch_sub(1, Ordering::Relaxed);
+                    return (cur, false);
+                }
+                futex_wait(&shared.publish.futex_word, expected_fw);
             }
         }
 
         #[cfg(not(all(target_os = "linux", not(miri))))]
         {
-            let mut to_wake = to_wake;
-            let total_words = 1 + self.shared.park.extra.len();
-            if to_wake >= self.n_workers {
-                for word_idx in 0..total_words {
-                    let word = self.shared.parked_word(word_idx);
-                    if word.load(Ordering::SeqCst) == 0 {
-                        continue;
-                    }
-                    let mut bits = word.swap(0, Ordering::AcqRel);
-                    let base = word_idx * 64;
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        self.handles[base + tz].thread().unpark();
-                    }
+            let word = shared.parked_word(worker_idx / 64);
+            let bit = 1u64 << (worker_idx % 64);
+            loop {
+                // Publish our parked bit before checking `epoch` (`SeqCst` pairs
+                // with caller's `epoch.store(..., SeqCst)` + `word.load(SeqCst)`).
+                word.fetch_or(bit, Ordering::SeqCst);
+                let cur = shared.publish.epoch.load(Ordering::SeqCst);
+                if cur != last_seen_epoch {
+                    word.fetch_and(!bit, Ordering::Relaxed);
+                    return (cur, false);
                 }
+                thread::park();
+                let cur = shared.publish.epoch.load(Ordering::Acquire);
+                if cur != last_seen_epoch {
+                    if (word.load(Ordering::Relaxed) & bit) != 0 {
+                        word.fetch_and(!bit, Ordering::Relaxed);
+                    }
+                    return (cur, false);
+                }
+            }
+        }
+    }
+
+    fn worker_loop<S>(worker_idx: usize, mut state: S, shared: Arc<PoolShared<S>>) {
+        let mut last_seen_epoch = 0u64;
+        let mut allow_spin = false;
+
+        'outer: loop {
+            let (cur_epoch, woke_hot) =
+                wait_for_epoch(&shared, worker_idx, last_seen_epoch, allow_spin);
+            if cur_epoch == SHUTDOWN_EPOCH {
                 return;
             }
 
-            for word_idx in 0..total_words {
-                let word = self.shared.parked_word(word_idx);
-                let mut cur = word.load(Ordering::SeqCst);
-                while cur != 0 && to_wake > 0 {
-                    let clear_mask = if (cur.count_ones() as usize) <= to_wake {
-                        cur
+            let cur_epoch_lo = cur_epoch & EPOCH_MASK;
+            let mut s = shared.job_state.state.load(Ordering::Acquire);
+            loop {
+                if (s & EPOCH_MASK) != cur_epoch_lo {
+                    // Preempted past `cur_epoch`; advance `last_seen_epoch` and
+                    // immediately inspect the newer epoch without parking.
+                    last_seen_epoch = cur_epoch;
+                    allow_spin = false;
+                    continue 'outer;
+                }
+                if (s & CLOSED_BIT) != 0 || (s & REMAINING_MASK) == 0 {
+                    last_seen_epoch = cur_epoch;
+                    // Keep already-hot workers spinning briefly across a short
+                    // low-parallelism barrier (e.g. a 1..3-tile Phase B between
+                    // two full-width Phase A scans) while letting cold wakes park
+                    // immediately.
+                    allow_spin = woke_hot;
+                    continue 'outer;
+                }
+                // Atomically claim a slot: `remaining -= 1`, `active += 1`.
+                // `remaining > 0` prevents borrow from `active`, and
+                // `active < n_workers <= MAX_WORKERS` prevents overflow into
+                // `CALLER_WAITING_BIT`.
+                let next = (s - REMAINING_ONE) + ACTIVE_ONE;
+                match shared.job_state.state.compare_exchange_weak(
+                    s,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => s = actual,
+                }
+            }
+
+            // SAFETY: Our successful `AcqRel` CAS synchronized with caller's
+            // `Release` store to `job_state.state`, and `active >= 1` prevents
+            // `ActiveJobGuard::drop` from returning or overwriting `publish.job`
+            // until our `fetch_sub(ACTIVE_ONE, AcqRel)` below.
+            let job = unsafe { *shared.publish.job.get() };
+            last_seen_epoch = job.epoch;
+
+            let res = panic::catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: `job.ctx` points to `f` in `WorkerPool::execute`, kept
+                // alive by `active >= 1` until `ActiveJobGuard::drop` completes.
+                unsafe { (job.func)(job.ctx, &mut state) };
+            }));
+
+            if let Err(payload) = res {
+                let mut slot = shared
+                    .done
+                    .panic_payload
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(payload);
+                    shared.done.has_panic.store(true, Ordering::Release);
+                }
+            }
+
+            let prev = shared
+                .job_state
+                .state
+                .fetch_sub(ACTIVE_ONE, Ordering::AcqRel);
+            if (prev & (CLOSED_BIT | CALLER_WAITING_BIT)) == (CLOSED_BIT | CALLER_WAITING_BIT)
+                && active_count(prev) == 1
+            {
+                let _guard = shared
+                    .done
+                    .mutex
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                shared.done.cv.notify_one();
+            }
+            allow_spin = true;
+        }
+    }
+
+    pub struct WorkerPool<S> {
+        pub(super) shared: Arc<PoolShared<S>>,
+        inline_state: S,
+        n_workers: usize,
+        next_epoch: u64,
+        #[cfg(all(target_os = "linux", not(miri)))]
+        contention: ContentionMonitor,
+        handles: Vec<JoinHandle<()>>,
+    }
+
+    impl<S: Send + 'static> WorkerPool<S> {
+        pub fn new(
+            total_parallelism: NonZeroUsize,
+            mut make_state: impl FnMut() -> Result<S>,
+        ) -> Result<Self> {
+            let n_workers = total_parallelism.get().saturating_sub(1);
+            if n_workers > MAX_WORKERS {
+                bail!(
+                    "WorkerPool supports at most {} workers, got {n_workers}",
+                    MAX_WORKERS
+                );
+            }
+            let inline_state = make_state().location(loc!())?;
+            // Build every worker state before spawning so a `make_state` error
+            // leaks no parked threads.
+            let mut worker_states = Vec::with_capacity(n_workers);
+            for _ in 0..n_workers {
+                worker_states.push(make_state().location(loc!())?);
+            }
+
+            #[cfg(not(all(target_os = "linux", not(miri))))]
+            let extra = {
+                let extra_words = n_workers.div_ceil(64).saturating_sub(1);
+                (0..extra_words)
+                    .map(|_| AtomicU64::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            };
+
+            // Disable spinning up front when the pool alone oversubscribes the
+            // machine's available CPU quota (e.g. cgroup/taskset core caps).
+            let allow_spin = total_parallelism.get()
+                <= thread::available_parallelism()
+                    .map(NonZeroUsize::get)
+                    .unwrap_or(1);
+            let shared = Arc::new(PoolShared {
+                publish: PublishLine {
+                    epoch: AtomicU64::new(0),
+                    #[cfg(all(target_os = "linux", not(miri)))]
+                    futex_word: AtomicU32::new(0),
+                    spin_enabled: AtomicBool::new(allow_spin),
+                    job: UnsafeCell::new(PoolJob {
+                        epoch: 0,
+                        func: noop_job::<S>,
+                        ctx: ptr::null(),
+                    }),
+                },
+                job_state: JobStateLine {
+                    state: AtomicU64::new(CLOSED_BIT),
+                },
+                park: ParkLine {
+                    #[cfg(all(target_os = "linux", not(miri)))]
+                    parked_workers: AtomicU32::new(0),
+                    #[cfg(not(all(target_os = "linux", not(miri))))]
+                    word0: AtomicU64::new(0),
+                    #[cfg(not(all(target_os = "linux", not(miri))))]
+                    extra,
+                },
+                done: DoneLine {
+                    mutex: Mutex::new(()),
+                    cv: Condvar::new(),
+                    has_panic: AtomicBool::new(false),
+                    panic_payload: Mutex::new(None),
+                },
+            });
+
+            let mut handles = Vec::with_capacity(n_workers);
+            for (worker_idx, state) in worker_states.into_iter().enumerate() {
+                let shared_clone = shared.clone();
+                handles.push(thread::spawn(move || {
+                    worker_loop(worker_idx, state, shared_clone);
+                }));
+            }
+
+            Ok(Self {
+                shared,
+                inline_state,
+                n_workers,
+                next_epoch: 1,
+                #[cfg(all(target_os = "linux", not(miri)))]
+                contention: ContentionMonitor::new(allow_spin),
+                handles,
+            })
+        }
+
+        /// Total number of threads participating in [`Self::execute`] (caller plus
+        /// background workers).
+        #[inline]
+        pub fn parallelism(&self) -> usize {
+            self.n_workers + 1
+        }
+
+        #[inline]
+        fn wake_workers(&self, to_wake: usize) {
+            #[cfg(all(target_os = "linux", not(miri)))]
+            {
+                let parked = self.shared.park.parked_workers.load(Ordering::SeqCst);
+                if parked > 0 {
+                    let count = if to_wake >= self.n_workers || to_wake >= parked as usize {
+                        i32::MAX
                     } else {
-                        let mut m = 0u64;
-                        let mut rem = cur;
-                        for _ in 0..to_wake {
-                            let lsb = rem.isolate_lowest_one();
-                            m |= lsb;
-                            rem ^= lsb;
-                        }
-                        m
+                        to_wake as i32
                     };
-                    let mut bits = word.fetch_and(!clear_mask, Ordering::AcqRel) & clear_mask;
-                    let base = word_idx * 64;
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        self.handles[base + tz].thread().unpark();
-                        to_wake -= 1;
+                    futex_wake(&self.shared.publish.futex_word, count);
+                }
+            }
+
+            #[cfg(not(all(target_os = "linux", not(miri))))]
+            {
+                let mut to_wake = to_wake;
+                let total_words = 1 + self.shared.park.extra.len();
+                if to_wake >= self.n_workers {
+                    for word_idx in 0..total_words {
+                        let word = self.shared.parked_word(word_idx);
+                        if word.load(Ordering::SeqCst) == 0 {
+                            continue;
+                        }
+                        let mut bits = word.swap(0, Ordering::AcqRel);
+                        let base = word_idx * 64;
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            self.handles[base + tz].thread().unpark();
+                        }
                     }
-                    if to_wake == 0 {
-                        return;
+                    return;
+                }
+
+                for word_idx in 0..total_words {
+                    let word = self.shared.parked_word(word_idx);
+                    let mut cur = word.load(Ordering::SeqCst);
+                    while cur != 0 && to_wake > 0 {
+                        let clear_mask = if (cur.count_ones() as usize) <= to_wake {
+                            cur
+                        } else {
+                            let mut m = 0u64;
+                            let mut rem = cur;
+                            for _ in 0..to_wake {
+                                let lsb = rem.isolate_lowest_one();
+                                m |= lsb;
+                                rem ^= lsb;
+                            }
+                            m
+                        };
+                        let mut bits = word.fetch_and(!clear_mask, Ordering::AcqRel) & clear_mask;
+                        let base = word_idx * 64;
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            self.handles[base + tz].thread().unpark();
+                            to_wake -= 1;
+                        }
+                        if to_wake == 0 {
+                            return;
+                        }
+                        cur = word.load(Ordering::Acquire);
                     }
-                    cur = word.load(Ordering::Acquire);
+                }
+            }
+        }
+
+        /// Runs `f` concurrently across the caller thread and up to
+        /// `(max_tasks - 1).min(self.n_workers)` background worker threads, passing
+        /// each participant its exclusive `&mut S` state. Each worker enters `f` at
+        /// most once per call, so `f` must self-schedule work items (e.g. via an
+        /// `AtomicUsize` counter) until no work remains. Does nothing if
+        /// `max_tasks == 0`. Blocks until all participants return. If the caller
+        /// thread's `f` panics, that panic propagates after all workers finish;
+        /// otherwise the first worker panic is re-raised.
+        pub fn execute<F>(&mut self, max_tasks: usize, f: F)
+        where
+            F: Fn(&mut S) + Sync,
+        {
+            if max_tasks == 0 {
+                return;
+            }
+
+            let n_active_target = (max_tasks - 1).min(self.n_workers);
+            if n_active_target == 0 {
+                f(&mut self.inline_state);
+                return;
+            }
+
+            let epoch = self.next_epoch;
+            self.next_epoch = if epoch == SHUTDOWN_EPOCH - 1 {
+                1
+            } else {
+                epoch + 1
+            };
+
+            let job = PoolJob {
+                epoch,
+                func: call_closure::<F, S>,
+                ctx: (&raw const f).cast::<()>(),
+            };
+
+            // SAFETY: `&mut self` guarantees exclusive caller access, and the
+            // previous job's `ActiveJobGuard::drop` ensured `CLOSED_BIT` is set and
+            // `active_count == 0`, so no worker can read `publish.job` right now.
+            unsafe {
+                *self.shared.publish.job.get() = job;
+            }
+            self.shared
+                .job_state
+                .state
+                .store(pack_job_state(epoch, n_active_target), Ordering::Release);
+            #[cfg(all(target_os = "linux", not(miri)))]
+            self.shared
+                .publish
+                .futex_word
+                .store(epoch_futex_word(epoch), Ordering::Relaxed);
+            self.shared.publish.epoch.store(epoch, Ordering::SeqCst);
+            self.wake_workers(n_active_target);
+
+            {
+                let mut guard = ActiveJobGuard {
+                    shared: &self.shared,
+                    caller_completed: false,
+                };
+                f(&mut self.inline_state);
+                guard.caller_completed = true;
+            }
+
+            #[cfg(all(target_os = "linux", not(miri)))]
+            self.contention.poll(&self.shared.publish.spin_enabled);
+
+            if self.shared.done.has_panic.load(Ordering::Acquire) {
+                self.shared.done.has_panic.store(false, Ordering::Relaxed);
+                if let Some(payload) = self
+                    .shared
+                    .done
+                    .panic_payload
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    panic::resume_unwind(payload);
                 }
             }
         }
     }
 
-    /// Runs `f` concurrently across the caller thread and up to
-    /// `(max_tasks - 1).min(self.n_workers)` background worker threads, passing
-    /// each participant its exclusive `&mut S` state. Each worker enters `f` at
-    /// most once per call, so `f` must self-schedule work items (e.g. via an
-    /// `AtomicUsize` counter) until no work remains. Does nothing if
-    /// `max_tasks == 0`. Blocks until all participants return. If the caller
-    /// thread's `f` panics, that panic propagates after all workers finish;
-    /// otherwise the first worker panic is re-raised.
+    impl<S> Drop for WorkerPool<S> {
+        fn drop(&mut self) {
+            #[cfg(all(target_os = "linux", not(miri)))]
+            self.shared
+                .publish
+                .futex_word
+                .store(SHUTDOWN_FUTEX_WORD, Ordering::Relaxed);
+            self.shared
+                .publish
+                .epoch
+                .store(SHUTDOWN_EPOCH, Ordering::SeqCst);
+            #[cfg(all(target_os = "linux", not(miri)))]
+            futex_wake(&self.shared.publish.futex_word, i32::MAX);
+            #[cfg(not(all(target_os = "linux", not(miri))))]
+            for handle in &self.handles {
+                handle.thread().unpark();
+            }
+            for handle in self.handles.drain(..) {
+                _ = handle.join();
+            }
+        }
+    }
+} // mod threaded_pool
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use threaded_pool::WorkerPool;
+
+/// Single-threaded inline [`WorkerPool`] fallback for `wasm32` targets where
+/// OS threads are unavailable.
+#[cfg(target_arch = "wasm32")]
+pub struct WorkerPool<S> {
+    inline_state: S,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl<S: Send + 'static> WorkerPool<S> {
+    pub fn new(
+        _total_parallelism: NonZeroUsize,
+        mut make_state: impl FnMut() -> Result<S>,
+    ) -> Result<Self> {
+        Ok(Self {
+            inline_state: make_state().location(loc!())?,
+        })
+    }
+
+    #[inline]
+    pub fn parallelism(&self) -> usize {
+        1
+    }
+
     pub fn execute<F>(&mut self, max_tasks: usize, f: F)
     where
         F: Fn(&mut S) + Sync,
@@ -782,113 +927,43 @@ impl<S: Send + 'static> WorkerPool<S> {
         if max_tasks == 0 {
             return;
         }
-
-        let n_active_target = (max_tasks - 1).min(self.n_workers);
-        if n_active_target == 0 {
-            f(&mut self.inline_state);
-            return;
-        }
-
-        let epoch = self.next_epoch;
-        self.next_epoch = if epoch == SHUTDOWN_EPOCH - 1 {
-            1
-        } else {
-            epoch + 1
-        };
-
-        let job = PoolJob {
-            epoch,
-            func: call_closure::<F, S>,
-            ctx: (&raw const f).cast::<()>(),
-        };
-
-        // SAFETY: `&mut self` guarantees exclusive caller access, and the
-        // previous job's `ActiveJobGuard::drop` ensured `CLOSED_BIT` is set and
-        // `active_count == 0`, so no worker can read `publish.job` right now.
-        unsafe {
-            *self.shared.publish.job.get() = job;
-        }
-        self.shared
-            .job_state
-            .state
-            .store(pack_job_state(epoch, n_active_target), Ordering::Release);
-        #[cfg(all(target_os = "linux", not(miri)))]
-        self.shared
-            .publish
-            .futex_word
-            .store(epoch_futex_word(epoch), Ordering::Relaxed);
-        self.shared.publish.epoch.store(epoch, Ordering::SeqCst);
-        self.wake_workers(n_active_target);
-
-        {
-            let mut guard = ActiveJobGuard {
-                shared: &self.shared,
-                caller_completed: false,
-            };
-            f(&mut self.inline_state);
-            guard.caller_completed = true;
-        }
-
-        #[cfg(all(target_os = "linux", not(miri)))]
-        self.contention.poll(&self.shared.publish.spin_enabled);
-
-        if self.shared.done.has_panic.load(Ordering::Acquire) {
-            self.shared.done.has_panic.store(false, Ordering::Relaxed);
-            if let Some(payload) = self
-                .shared
-                .done
-                .panic_payload
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-            {
-                panic::resume_unwind(payload);
-            }
-        }
-    }
-}
-
-impl<S> Drop for WorkerPool<S> {
-    fn drop(&mut self) {
-        #[cfg(all(target_os = "linux", not(miri)))]
-        self.shared
-            .publish
-            .futex_word
-            .store(SHUTDOWN_FUTEX_WORD, Ordering::Relaxed);
-        self.shared
-            .publish
-            .epoch
-            .store(SHUTDOWN_EPOCH, Ordering::SeqCst);
-        #[cfg(all(target_os = "linux", not(miri)))]
-        futex_wake(&self.shared.publish.futex_word, i32::MAX);
-        #[cfg(not(all(target_os = "linux", not(miri))))]
-        for handle in &self.handles {
-            handle.thread().unpark();
-        }
-        for handle in self.handles.drain(..) {
-            _ = handle.join();
-        }
+        f(&mut self.inline_state);
     }
 }
 
 // Perceptual YCbCr luma base quantization matrix (`kBaseQuantMatrixYCbCr[0..64]`)
 // and low-quality frequency exponents (`kExponent`) from upstream `libjxl`
 // (`lib/jpegli/quant.cc`), stored in natural 8x8 row-major DCT order.
-#[cfg(all(feature = "jpeg", any(feature = "encode", feature = "decode")))]
+#[cfg(any(
+    all(feature = "jpeg", any(feature = "encode", feature = "decode")),
+    feature = "pure-rust-decode",
+))]
 const JPEGLI_YCBCR_GLOBAL_SCALE: f32 = 1.7396601;
 // Chroma-to-luma quantization ratio (`YC135`): balanced 2-table perceptual
 // chroma scaling without aggressive Cb rolloff on saturated desktop UI edges.
-#[cfg(all(feature = "jpeg", any(feature = "encode", feature = "decode")))]
+#[cfg(any(
+    all(feature = "jpeg", any(feature = "encode", feature = "decode")),
+    feature = "pure-rust-decode",
+))]
 const JPEGLI_YC135_CHROMA_RATIO: f32 = 1.35;
 // Butteraugli-equivalent distance target at `quality == 90`, matching stock
 // Annex K Q90 bitrate while sharply reducing ringing and chroma bleed.
-#[cfg(all(feature = "jpeg", any(feature = "encode", feature = "decode")))]
+#[cfg(any(
+    all(feature = "jpeg", any(feature = "encode", feature = "decode")),
+    feature = "pure-rust-decode",
+))]
 const JPEGLI_Q90_DISTANCE: f32 = 1.15;
 // Non-linear low-frequency scaling knee (`kDist0` in `lib/jpegli/quant.cc`).
-#[cfg(all(feature = "jpeg", any(feature = "encode", feature = "decode")))]
+#[cfg(any(
+    all(feature = "jpeg", any(feature = "encode", feature = "decode")),
+    feature = "pure-rust-decode",
+))]
 const JPEGLI_NONLINEAR_DIST0: f32 = 1.5;
 
-#[cfg(all(feature = "jpeg", any(feature = "encode", feature = "decode")))]
+#[cfg(any(
+    all(feature = "jpeg", any(feature = "encode", feature = "decode")),
+    feature = "pure-rust-decode",
+))]
 #[rustfmt::skip]
 const JPEGLI_YCBCR_Y_BASE: [f32; 64] = [
     1.239741, 1.7227116, 2.9212167, 2.8127375, 3.3398197, 3.4636037, 3.8409152, 3.86956,
@@ -901,7 +976,10 @@ const JPEGLI_YCBCR_Y_BASE: [f32; 64] = [
     3.86956, 4.0353246, 4.2374477, 4.605934, 5.4853334, 6.0872254, 5.403736, 4.377871,
 ];
 
-#[cfg(all(feature = "jpeg", any(feature = "encode", feature = "decode")))]
+#[cfg(any(
+    all(feature = "jpeg", any(feature = "encode", feature = "decode")),
+    feature = "pure-rust-decode",
+))]
 #[rustfmt::skip]
 const JPEGLI_DISTANCE_EXPONENT: [f32; 64] = [
     1.00, 0.51, 0.67, 0.74, 1.00, 1.00, 1.00, 1.00,
@@ -917,7 +995,10 @@ const JPEGLI_DISTANCE_EXPONENT: [f32; 64] = [
 /// Maps JPEG quality `1..=100` to `jpegli` Butteraugli distance
 /// (`jpegli_quality_to_distance` in upstream `libjxl` `lib/jpegli/encode.cc`),
 /// returning `1.0` at `quality == 90`.
-#[cfg(all(feature = "jpeg", any(feature = "encode", feature = "decode")))]
+#[cfg(any(
+    all(feature = "jpeg", any(feature = "encode", feature = "decode")),
+    feature = "pure-rust-decode",
+))]
 fn jpegli_quality_to_distance(quality: JpegQuality) -> f32 {
     let q = quality.get();
     if q >= 100 {
@@ -933,11 +1014,14 @@ fn jpegli_quality_to_distance(quality: JpegQuality) -> f32 {
 /// Computes the baseline 8-bit (`1..=255`) `jpegli-YC135` luma (`Y`) and
 /// chroma (`Cb`/`Cr`) quantization tables in natural 8x8 DCT order for
 /// `quality` (`1..=100`), normalized to `d = 1.15` at `quality == 90`.
-#[cfg(all(feature = "jpeg", any(feature = "encode", feature = "decode")))]
-fn compute_jpegli_yc135_tables(quality: JpegQuality) -> ([c_uint; 64], [c_uint; 64]) {
+#[cfg(any(
+    all(feature = "jpeg", any(feature = "encode", feature = "decode")),
+    feature = "pure-rust-decode",
+))]
+pub(crate) fn compute_jpegli_yc135_tables(quality: JpegQuality) -> ([u32; 64], [u32; 64]) {
     let distance = jpegli_quality_to_distance(quality) * JPEGLI_Q90_DISTANCE;
-    let mut y_table = [1 as c_uint; 64];
-    let mut c_table = [1 as c_uint; 64];
+    let mut y_table = [1u32; 64];
+    let mut c_table = [1u32; 64];
     for k in 0..64 {
         let dist_scale = if distance < JPEGLI_NONLINEAR_DIST0 {
             distance
@@ -948,8 +1032,8 @@ fn compute_jpegli_yc135_tables(quality: JpegQuality) -> ([c_uint; 64], [c_uint; 
         };
         let y_f = JPEGLI_YCBCR_GLOBAL_SCALE * dist_scale * JPEGLI_YCBCR_Y_BASE[k];
         let c_f = y_f * JPEGLI_YC135_CHROMA_RATIO;
-        y_table[k] = (y_f.round() as i32).clamp(1, 255) as c_uint;
-        c_table[k] = (c_f.round() as i32).clamp(1, 255) as c_uint;
+        y_table[k] = (y_f.round() as i32).clamp(1, 255) as u32;
+        c_table[k] = (c_f.round() as i32).clamp(1, 255) as u32;
     }
     (y_table, c_table)
 }
@@ -1082,8 +1166,8 @@ impl RawJpegCompressor {
 
         if self.cached_quality != Some(quality) {
             let (y_table, c_table) = compute_jpegli_yc135_tables(quality);
-            self.y_table = y_table;
-            self.c_table = c_table;
+            self.y_table = y_table.map(|v| v as c_uint);
+            self.c_table = c_table.map(|v| v as c_uint);
             self.cached_quality = Some(quality);
         }
 
@@ -1215,8 +1299,8 @@ impl RawJpegDecompressor {
 
         if self.cached_quality != Some(quality) {
             let (y_table, c_table) = compute_jpegli_yc135_tables(quality);
-            self.y_table = y_table;
-            self.c_table = c_table;
+            self.y_table = y_table.map(|v| v as c_uint);
+            self.c_table = c_table.map(|v| v as c_uint);
             self.cached_quality = Some(quality);
         }
 
@@ -1706,59 +1790,153 @@ pub(crate) fn compress_bytes(
     EncodedBytes::Uncompressed(data.to_vec())
 }
 
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
+pub(crate) enum TileZstdDecompressor {
+    #[cfg(feature = "decode")]
+    Native(Option<Decompressor<'static>>),
+    #[cfg(feature = "pure-rust-decode")]
+    PureRust(Option<Box<PureRustZstdDecompressor>>),
+}
+
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
+impl TileZstdDecompressor {
+    #[cfg(feature = "decode")]
+    fn new_native() -> Self {
+        Self::Native(None)
+    }
+
+    #[cfg(feature = "pure-rust-decode")]
+    fn new_pure_rust() -> Self {
+        Self::PureRust(None)
+    }
+
+    pub(crate) fn decompress_exact(&mut self, src: &[u8], dst: &mut [u8]) -> Result<()> {
+        match self {
+            #[cfg(feature = "decode")]
+            Self::Native(slot) => {
+                let decomp = match slot {
+                    Some(d) => d,
+                    None => slot.insert(Decompressor::new().location(loc!())?),
+                };
+                let written = decomp.decompress_to_buffer(src, dst).location(loc!())?;
+                if written != dst.len() {
+                    bail!(
+                        "decompressed payload len {written} != expected {}",
+                        dst.len()
+                    );
+                }
+                Ok(())
+            },
+            #[cfg(feature = "pure-rust-decode")]
+            Self::PureRust(slot) => {
+                let decomp = slot.get_or_insert_with(|| Box::new(PureRustZstdDecompressor::new()));
+                decomp.decompress_exact(src, dst)
+            },
+        }
+    }
+}
+
+#[cfg(any(
+    all(feature = "decode", feature = "jpeg"),
+    feature = "pure-rust-decode"
+))]
+enum TileJpegDecompressor {
+    #[cfg(all(feature = "decode", feature = "jpeg"))]
+    Native(Option<RawJpegDecompressor>),
+    #[cfg(all(feature = "decode", not(feature = "jpeg")))]
+    Unsupported,
+    #[cfg(feature = "pure-rust-decode")]
+    PureRust(Option<Box<PureRustJpegDecompressor>>),
+}
+
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub(crate) struct DecompressorWorkerState {
     pub(crate) worker_idx: usize,
-    pub(crate) decompressor: Option<Decompressor<'static>>,
+    pub(crate) decompressor: TileZstdDecompressor,
     pub(crate) filt_bgr: Vec<u8>,
     pub(crate) dec_row_a: Vec<u8>,
     pub(crate) dec_row_b: Vec<u8>,
     pub(crate) alpha_filt: Vec<u8>,
     pub(crate) alpha_row_a: Vec<u8>,
     pub(crate) alpha_row_b: Vec<u8>,
-    #[cfg(feature = "jpeg")]
-    jpeg_decompressor: Option<RawJpegDecompressor>,
-    #[cfg(feature = "jpeg")]
+    #[cfg(any(
+        all(feature = "decode", feature = "jpeg"),
+        feature = "pure-rust-decode"
+    ))]
+    jpeg_decompressor: TileJpegDecompressor,
+    #[cfg(any(
+        all(feature = "decode", feature = "jpeg"),
+        feature = "pure-rust-decode"
+    ))]
     pub(crate) jpeg_pixels: Vec<u8>,
     pub(crate) quad_scratch_pixels: Vec<Vec4u8>,
 }
 
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 impl DecompressorWorkerState {
+    #[cfg(feature = "decode")]
     fn new(worker_idx: usize) -> Result<Self> {
         Ok(Self {
             worker_idx,
-            decompressor: None,
+            decompressor: TileZstdDecompressor::new_native(),
             filt_bgr: vec![0u8; TILE_PIXELS * 3],
             dec_row_a: vec![0u8; TILE_W * 3],
             dec_row_b: vec![0u8; TILE_W * 3],
             alpha_filt: Vec::new(),
             alpha_row_a: Vec::new(),
             alpha_row_b: Vec::new(),
-            #[cfg(feature = "jpeg")]
-            jpeg_decompressor: None,
-            #[cfg(feature = "jpeg")]
+            #[cfg(all(feature = "decode", feature = "jpeg"))]
+            jpeg_decompressor: TileJpegDecompressor::Native(None),
+            #[cfg(all(
+                feature = "decode",
+                not(feature = "jpeg"),
+                feature = "pure-rust-decode"
+            ))]
+            jpeg_decompressor: TileJpegDecompressor::Unsupported,
+            #[cfg(any(
+                all(feature = "decode", feature = "jpeg"),
+                feature = "pure-rust-decode"
+            ))]
+            jpeg_pixels: Vec::new(),
+            quad_scratch_pixels: Vec::new(),
+        })
+    }
+
+    #[cfg(feature = "pure-rust-decode")]
+    fn new_pure_rust(worker_idx: usize) -> Result<Self> {
+        Ok(Self {
+            worker_idx,
+            decompressor: TileZstdDecompressor::new_pure_rust(),
+            filt_bgr: vec![0u8; TILE_PIXELS * 3],
+            dec_row_a: vec![0u8; TILE_W * 3],
+            dec_row_b: vec![0u8; TILE_W * 3],
+            alpha_filt: Vec::new(),
+            alpha_row_a: Vec::new(),
+            alpha_row_b: Vec::new(),
+            jpeg_decompressor: TileJpegDecompressor::PureRust(None),
             jpeg_pixels: Vec::new(),
             quad_scratch_pixels: Vec::new(),
         })
     }
 
     /// Validates the JPEG header matches `expected_w x expected_h` (8-bit
-    /// single-scan baseline YCbCr) in a single pass with deterministic
-    /// `jpegli-YC135(quality)` quantization tables and static Annex K Huffman
-    /// tables pre-seeded, and decodes `data` directly into `dst` (with row
-    /// stride `pitch >= expected_w * 4` bytes) as `JCS_EXT_BGRA` (guaranteeing
-    /// byte 3 is `0xFF` for every decoded pixel).
+    /// single-scan baseline YCbCr) with deterministic `jpegli-YC135(quality)`
+    /// quantization tables and static Annex K Huffman tables pre-seeded, and
+    /// decodes `data` into `dst` (with row stride `pitch >= expected_w * 4`
+    /// bytes) as BGRA (guaranteeing byte 3 is `0xFF` for every decoded pixel).
     ///
     /// # Safety
     /// `dst` must be writable (may be uninitialized) for `expected_h` rows of
     /// `expected_w * 4` bytes at stride `pitch`, and no other thread may
     /// concurrently read or write bytes within
     /// `[row * pitch .. row * pitch + expected_w * 4)`. Sibling workers writing
-    /// disjoint columns on the same frame rows are safe because libjpeg-turbo
+    /// disjoint columns on the same frame rows are safe because every backend
     /// strictly writes `[0..expected_w * 4]` per row and no spanning Rust
     /// `&mut [u8]` slice is created.
-    #[cfg(feature = "jpeg")]
+    #[cfg(any(
+        all(feature = "decode", feature = "jpeg"),
+        feature = "pure-rust-decode"
+    ))]
     pub(crate) unsafe fn decompress_jpeg_into_raw(
         &mut self,
         data: &[u8],
@@ -1768,25 +1946,50 @@ impl DecompressorWorkerState {
         dst: *mut u8,
         pitch: usize,
     ) -> Result<()> {
-        let decomp = match &mut self.jpeg_decompressor {
-            Some(d) => d,
-            None => self
-                .jpeg_decompressor
-                .insert(RawJpegDecompressor::new().location(loc!())?),
-        };
-        // SAFETY:
-        // Operation: `RawJpegDecompressor::decompress_bgrx_into`.
-        // Evidence: Caller upholds this function's `# Safety` contract that
-        // `dst` is writable for `expected_h` rows of `expected_w * 4` bytes at
-        // stride `pitch` with no concurrent access within each row.
-        unsafe { decomp.decompress_bgrx_into(data, quality, expected_w, expected_h, dst, pitch) }
-            .location(loc!())
+        match &mut self.jpeg_decompressor {
+            #[cfg(all(feature = "decode", feature = "jpeg"))]
+            TileJpegDecompressor::Native(slot) => {
+                let decomp = match slot {
+                    Some(d) => d,
+                    None => slot.insert(RawJpegDecompressor::new().location(loc!())?),
+                };
+                // SAFETY:
+                // Operation: `RawJpegDecompressor::decompress_bgrx_into`.
+                // Evidence: Caller upholds this function's `# Safety` contract that
+                // `dst` is writable for `expected_h` rows of `expected_w * 4` bytes at
+                // stride `pitch` with no concurrent access within each row.
+                unsafe {
+                    decomp.decompress_bgrx_into(data, quality, expected_w, expected_h, dst, pitch)
+                }
+                .location(loc!())
+            },
+            #[cfg(all(feature = "decode", not(feature = "jpeg")))]
+            TileJpegDecompressor::Unsupported => {
+                bail!("JPEG tile decoding requires the `jpeg` feature")
+            },
+            #[cfg(feature = "pure-rust-decode")]
+            TileJpegDecompressor::PureRust(slot) => {
+                let decomp = slot.get_or_insert_with(|| Box::new(PureRustJpegDecompressor::new()));
+                // SAFETY:
+                // Operation: `PureRustJpegDecompressor::decompress_bgrx_into`.
+                // Evidence: Caller upholds this function's `# Safety` contract that
+                // `dst` is writable for `expected_h` rows of `expected_w * 4` bytes at
+                // stride `pitch` with no concurrent access within each row.
+                unsafe {
+                    decomp.decompress_bgrx_into(data, quality, expected_w, expected_h, dst, pitch)
+                }
+                .location(loc!())
+            },
+        }
     }
 
     /// Validates the JPEG header matches `expected_w x expected_h` and decodes
     /// `data` into `self.jpeg_pixels[..expected_w * expected_h * 4]` as BGRA
     /// (byte 3 guaranteed `0xFF`).
-    #[cfg(feature = "jpeg")]
+    #[cfg(any(
+        all(feature = "decode", feature = "jpeg"),
+        feature = "pure-rust-decode"
+    ))]
     pub(crate) fn decompress_jpeg_to_scratch(
         &mut self,
         data: &[u8],
@@ -1801,21 +2004,39 @@ impl DecompressorWorkerState {
         if self.jpeg_pixels.len() < byte_len {
             self.jpeg_pixels.resize(byte_len, 0);
         }
-        let dst = self.jpeg_pixels.as_mut_ptr();
-        // SAFETY:
-        // Operation: `Self::decompress_jpeg_into_raw`.
-        // Evidence: `self.jpeg_pixels` was resized to at least `byte_len ==
-        // expected_w * expected_h * 4` writable bytes, is exclusively owned by
-        // `&mut self`, and is disjoint from `self.jpeg_decompressor`.
-        unsafe {
-            self.decompress_jpeg_into_raw(
-                data,
-                quality,
-                expected_w,
-                expected_h,
-                dst,
-                expected_w * 4,
-            )
+        match &mut self.jpeg_decompressor {
+            #[cfg(feature = "pure-rust-decode")]
+            TileJpegDecompressor::PureRust(slot) => {
+                let decomp = slot.get_or_insert_with(|| Box::new(PureRustJpegDecompressor::new()));
+                decomp
+                    .decompress_bgra_into_slice(
+                        data,
+                        quality,
+                        expected_w,
+                        expected_h,
+                        &mut self.jpeg_pixels[..byte_len],
+                    )
+                    .location(loc!())
+            },
+            #[cfg(feature = "decode")]
+            _ => {
+                let dst = self.jpeg_pixels.as_mut_ptr();
+                // SAFETY:
+                // Operation: `Self::decompress_jpeg_into_raw`.
+                // Evidence: `self.jpeg_pixels` was resized to at least `byte_len ==
+                // expected_w * expected_h * 4` writable bytes, is exclusively owned by
+                // `&mut self`, and is disjoint from `self.jpeg_decompressor`.
+                unsafe {
+                    self.decompress_jpeg_into_raw(
+                        data,
+                        quality,
+                        expected_w,
+                        expected_h,
+                        dst,
+                        expected_w * 4,
+                    )
+                }
+            },
         }
     }
 }
@@ -1827,8 +2048,10 @@ impl DecompressorWorkerState {
 /// while avoiding 17-band Phase-A diminishing returns, cross-NUMA scatter,
 /// contended-host oversubscription, and linear per-worker scratch RSS growth on
 /// 32+ core systems.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_DEFAULT_WORKERS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn clamp_default_worker_count(avail: NonZeroUsize) -> NonZeroUsize {
     avail.min(MAX_DEFAULT_WORKERS)
@@ -1836,10 +2059,18 @@ fn clamp_default_worker_count(avail: NonZeroUsize) -> NonZeroUsize {
 
 /// Returns the default worker-pool parallelism for `ShardingCompressor` and
 /// `ShardingDecompressor`, sized to `std::thread::available_parallelism()`
-/// (respecting OS affinity and cgroup CPU quotas) and capped at `16`.
+/// (respecting OS affinity and cgroup CPU quotas) and capped at `16` (or `1` on
+/// `wasm32`).
 pub fn default_worker_count() -> NonZeroUsize {
-    let avail = thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-    clamp_default_worker_count(avail)
+    #[cfg(target_arch = "wasm32")]
+    {
+        NonZeroUsize::MIN
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let avail = thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+        clamp_default_worker_count(avail)
+    }
 }
 
 #[cfg(feature = "encode")]
@@ -1866,19 +2097,40 @@ impl ShardingCompressor {
     }
 }
 
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 pub struct ShardingDecompressor {
     pub(crate) pool: WorkerPool<DecompressorWorkerState>,
 }
 
-#[cfg(feature = "decode")]
+#[cfg(any(feature = "decode", feature = "pure-rust-decode"))]
 impl ShardingDecompressor {
     pub fn new(n_decompressors: NonZeroUsize) -> Result<Self> {
+        #[cfg(feature = "decode")]
+        {
+            let mut next_worker_idx = 0usize;
+            let pool = WorkerPool::new(n_decompressors, || {
+                let worker_idx = next_worker_idx;
+                next_worker_idx += 1;
+                DecompressorWorkerState::new(worker_idx)
+            })
+            .location(loc!())?;
+            Ok(Self { pool })
+        }
+        #[cfg(all(not(feature = "decode"), feature = "pure-rust-decode"))]
+        {
+            Self::new_pure_rust(n_decompressors)
+        }
+    }
+
+    /// Creates a decompressor backed by pure-Rust Zstd (`ruzstd`) and JPEG
+    /// (`zune-jpeg`) decoders with zero C FFI dependencies.
+    #[cfg(feature = "pure-rust-decode")]
+    pub fn new_pure_rust(n_decompressors: NonZeroUsize) -> Result<Self> {
         let mut next_worker_idx = 0usize;
         let pool = WorkerPool::new(n_decompressors, || {
             let worker_idx = next_worker_idx;
             next_worker_idx += 1;
-            DecompressorWorkerState::new(worker_idx)
+            DecompressorWorkerState::new_pure_rust(worker_idx)
         })
         .location(loc!())?;
         Ok(Self { pool })

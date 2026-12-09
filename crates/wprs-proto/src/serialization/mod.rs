@@ -12,44 +12,72 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Debug;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::BufReader;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::BufWriter;
 use std::io::Read;
 use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
 use std::mem;
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::Shutdown;
+#[cfg(not(target_arch = "wasm32"))]
 use std::os::fd::OwnedFd;
+#[cfg(not(target_arch = "wasm32"))]
 use std::os::unix::net::UnixListener;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
 use std::os::unix::net::UnixStream;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Condvar;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
+#[cfg(not(target_arch = "wasm32"))]
 use calloop::EventLoop;
+#[cfg(not(target_arch = "wasm32"))]
 use calloop::Interest;
+#[cfg(not(target_arch = "wasm32"))]
 use calloop::LoopSignal;
+#[cfg(not(target_arch = "wasm32"))]
 use calloop::Mode;
+#[cfg(not(target_arch = "wasm32"))]
 use calloop::PostAction;
+#[cfg(not(target_arch = "wasm32"))]
 use calloop::channel;
+#[cfg(not(target_arch = "wasm32"))]
 use calloop::channel::Channel;
+#[cfg(not(target_arch = "wasm32"))]
 use calloop::generic::Generic;
+#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::Receiver;
+#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::RecvTimeoutError;
+#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::Sender;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
 use crossbeam_channel::TryRecvError;
 use num_enum::IntoPrimitive;
 use num_enum::TryFromPrimitive;
@@ -64,23 +92,39 @@ use rkyv::rancor::Error as RancorError;
 use rkyv::ser::allocator::ArenaHandle;
 use rkyv::util::AlignedVec;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::local_fd;
 use crate::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::MULTI_STREAM_CLOSE_DISPLACED;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::MULTI_STREAM_CLOSE_NORMAL;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::MultiStreamClose;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::MultiStreamConnection;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::MultiStreamDialer;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::MultiStreamListener;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::MultiStreamListenerClose;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::ServerTransportListener;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::TransportConnection;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::TransportEndpoint;
 use crate::transport::TransportLane;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::TransportListener;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::TransportStream;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::utils;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::utils::OwnedSocketPath;
 
 pub mod framing;
@@ -96,32 +140,44 @@ use framing::CompressedTileStream;
 pub use framing::CompressionMode;
 use framing::Framed;
 pub use framing::JpegSubsamp;
+#[cfg(not(target_arch = "wasm32"))]
 use framing::ObjectCompressor;
+#[cfg(not(target_arch = "wasm32"))]
 use framing::ObjectDecompressor;
 pub use framing::PendingVideoFrame;
 use framing::StreamingCompressedTiles;
 pub use framing::TileCacheConfig;
+#[cfg(not(target_arch = "wasm32"))]
 use framing::TileInterleaveAction;
+#[cfg(not(target_arch = "wasm32"))]
 use framing::TileStreamMarker;
+#[cfg(not(target_arch = "wasm32"))]
 use framing::TileStreamReadOutcome;
+#[cfg(not(target_arch = "wasm32"))]
 use framing::TileStreamWriteOutcome;
 pub use framing::VideoCodec;
 pub use framing::VideoColorSpace;
 pub use framing::VideoFrame;
+#[cfg(not(target_arch = "wasm32"))]
 use handshake::CLIENT_HANDSHAKE_TIMEOUT;
 pub use handshake::ClientAttachInfo;
 pub use handshake::ClientConnectOptions;
-use handshake::ClientHandshake;
+pub use handshake::ClientHandshake;
 pub use handshake::DisconnectReason;
+#[cfg(not(target_arch = "wasm32"))]
 use handshake::HandshakeDecision;
-use handshake::HandshakeStatus;
+pub use handshake::HandshakeStatus;
+#[cfg(not(target_arch = "wasm32"))]
 use handshake::MAX_CONCURRENT_HANDSHAKES;
+#[cfg(not(target_arch = "wasm32"))]
 use handshake::SERVER_CONTROL_WRITE_TIMEOUT;
+#[cfg(not(target_arch = "wasm32"))]
 use handshake::SERVER_HANDSHAKE_READ_TIMEOUT;
-use handshake::ServerHandshake;
+pub use handshake::ServerHandshake;
 pub use handshake::ServerOptions;
 pub use handshake::TILE_CACHE_RESUME_TOKEN_LEN;
 pub use handshake::TileCacheResumeToken;
+#[cfg(not(target_arch = "wasm32"))]
 use handshake::decide_handshake;
 pub use handshake::decide_tile_cache_resume;
 
@@ -408,12 +464,14 @@ pub enum Event {
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const CHANNEL_SIZE: usize = 1024;
 
 /// Maximum number of `High`-priority objects interleaved inside a single
 /// `RawBuffer` tile stream. Keeping this strictly below `CHANNEL_SIZE` ensures
 /// `read_loop` can never block on `output_channel` while `wprsc`'s main thread
 /// is inside `handle_buffer` waiting for the remaining tiles of that frame.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_INTERLEAVED_OBJECTS_PER_RAW_BUFFER: usize = CHANNEL_SIZE / 2;
 
 /// Outbound scheduling priority lane for `write_loop`.
@@ -647,7 +705,25 @@ pub fn serialization_version() -> &'static str {
     env!("SERIALIZATION_TREE_HASH")
 }
 
-#[cfg(any(test, feature = "test-support"))]
+/// Serializes a wire protocol object (`Request` or `Event`) into `buf` using `rkyv`.
+pub fn serialize_object_into<T>(obj: &T, buf: AlignedVec) -> Result<AlignedVec>
+where
+    T: Serializable,
+{
+    rkyv::api::high::to_bytes_in::<_, RancorError>(obj, buf).location(loc!())
+}
+
+/// Validates and deserializes a wire protocol object (`Request` or `Event`) from `rkyv` bytes.
+pub fn deserialize_object<T>(bytes: &[u8]) -> Result<T>
+where
+    T: Serializable,
+    T::Archived: Deserialize<T, HighDeserializer<RancorError>>
+        + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>,
+{
+    rkyv::from_bytes(bytes).location(loc!())
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
 pub fn test_client_handshake(stream: &mut UnixStream, force: bool) -> Result<()> {
     ClientHandshake::new(
         force,
@@ -780,12 +856,14 @@ impl Framed for MessageType {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 trait Coalesce {
     fn can_coalesce_with(&self, _newer: &Self) -> bool {
         false
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<ST> Coalesce for SendType<ST>
 where
     ST: Serializable,
@@ -800,12 +878,13 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl Coalesce for &'static str {}
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl Coalesce for u32 {}
 
+#[cfg(not(target_arch = "wasm32"))]
 struct PriorityQueueState<T> {
     high: VecDeque<T>,
     normal: VecDeque<T>,
@@ -816,6 +895,7 @@ struct PriorityQueueState<T> {
     receiver_closed: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct PriorityQueueInner<T> {
     state: Mutex<PriorityQueueState<T>>,
     not_empty: Condvar,
@@ -836,6 +916,7 @@ struct PriorityQueueInner<T> {
     queued_len: AtomicUsize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Eq, PartialEq)]
 enum PriorityRecv<T> {
     Item(T),
@@ -843,6 +924,7 @@ enum PriorityRecv<T> {
     Closed,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn peek_next_locked<T>(state: &PriorityQueueState<T>) -> Option<&T> {
     state
         .high
@@ -851,6 +933,7 @@ fn peek_next_locked<T>(state: &PriorityQueueState<T>) -> Option<&T> {
         .or_else(|| state.bulk.front())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn pop_next_locked<T>(
     state: &mut PriorityQueueState<T>,
     inner: &PriorityQueueInner<T>,
@@ -875,11 +958,13 @@ fn pop_next_locked<T>(
     Some(item)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct PrioritySender<T> {
     inner: Arc<PriorityQueueInner<T>>,
     high_notify_tx: Sender<()>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T> PrioritySender<T> {
     /// Marks this outbound channel as displaced, discarding any queued frames
     /// and waking `write_loop` immediately so it emits a `Displaced` control
@@ -929,6 +1014,7 @@ impl<T> PrioritySender<T> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T: Coalesce> PrioritySender<T> {
     fn send(&self, priority: OutboundPriority, item: T) -> bool {
         let mut state = self.inner.state.lock().unwrap();
@@ -968,6 +1054,7 @@ impl<T: Coalesce> PrioritySender<T> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T> Drop for PrioritySender<T> {
     fn drop(&mut self) {
         let mut state = self.inner.state.lock().unwrap();
@@ -977,6 +1064,7 @@ impl<T> Drop for PrioritySender<T> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn send_bulk_paced_inner<T: Coalesce>(
     inner: &PriorityQueueInner<T>,
     item: T,
@@ -1026,11 +1114,13 @@ fn send_bulk_paced_inner<T: Coalesce>(
     true
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct PriorityReceiver<T> {
     inner: Arc<PriorityQueueInner<T>>,
     high_notify_rx: Receiver<()>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T> PriorityReceiver<T> {
     fn is_displaced(&self) -> bool {
         self.inner.displaced.load(Ordering::Acquire)
@@ -1145,6 +1235,7 @@ impl<T> PriorityReceiver<T> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T> Drop for PriorityReceiver<T> {
     fn drop(&mut self) {
         let mut state = self.inner.state.lock().unwrap();
@@ -1153,6 +1244,7 @@ impl<T> Drop for PriorityReceiver<T> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn priority_channel<T>() -> (PrioritySender<T>, PriorityReceiver<T>) {
     let inner = Arc::new(PriorityQueueInner {
         state: Mutex::new(PriorityQueueState {
@@ -1183,6 +1275,7 @@ fn priority_channel<T>() -> (PrioritySender<T>, PriorityReceiver<T>) {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum ConnectionSender<T> {
     Single(PrioritySender<T>),
     Multi {
@@ -1192,6 +1285,7 @@ enum ConnectionSender<T> {
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T> ConnectionSender<T> {
     fn mark_displaced(&self) {
         match self {
@@ -1216,6 +1310,7 @@ impl<T> ConnectionSender<T> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T: Coalesce> ConnectionSender<T> {
     fn send(&self, priority: OutboundPriority, lane: TransportLane, item: T) -> bool {
         match self {
@@ -1233,11 +1328,13 @@ impl<T: Coalesce> ConnectionSender<T> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum SessionCloseHandle {
     ByteStream(TransportStream),
     MultiStream(Arc<dyn MultiStreamClose>),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SessionCloseHandle {
     fn close_local(&self) {
         match self {
@@ -1252,6 +1349,7 @@ impl SessionCloseHandle {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum ConnectionSession<T> {
     Disconnected,
     Pending {
@@ -1266,16 +1364,19 @@ enum ConnectionSession<T> {
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ConnectionState<T> {
     next_conn_id: u64,
     session: ConnectionSession<T>,
     disconnect_reason: Option<DisconnectReason>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ConnectionSlot<T> {
     state: Mutex<ConnectionState<T>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T> ConnectionSlot<T> {
     fn new_disconnected() -> Arc<Self> {
         Arc::new(Self {
@@ -1465,12 +1566,14 @@ impl<T> ConnectionSlot<T> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct SerializerWriter<ST>(Arc<ConnectionSlot<SendType<ST>>>)
 where
     ST: Serializable,
     ST::Archived: Deserialize<ST, HighDeserializer<RancorError>>
         + for<'a> bytecheck::CheckBytes<HighValidator<'a, RancorError>>;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<ST> fmt::Debug for SerializerWriter<ST>
 where
     ST: Serializable,
@@ -1482,6 +1585,7 @@ where
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<ST> SerializerWriter<ST>
 where
     ST: Serializable,
@@ -1562,6 +1666,7 @@ where
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<ST> Clone for SerializerWriter<ST>
 where
     ST: Serializable,
@@ -1573,6 +1678,7 @@ where
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 enum ReadLoopExit {
     /// Peer explicitly signaled that a newer client displaced this connection.
@@ -1585,10 +1691,12 @@ enum ReadLoopExit {
     Error(anyhow::Error),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
     cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_and_forward_object<R, RT>(
     conn_id: u64,
     stream: &mut R,
@@ -1623,6 +1731,7 @@ where
         .location(loc!())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_loop<R, RT>(
     conn_id: u64,
     stream: R,
@@ -1760,8 +1869,10 @@ where
 /// buffer (`256 KiB` retains `<= 64 KiB` clipboard chunks at `128 KiB`
 /// power-of-two capacity without reallocating, while dropping oversized buffers
 /// so idle RSS does not stay inflated).
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_RETAINED_SERIALIZE_BUF_BYTES: usize = 256 * 1024;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_serialized_object<W, ST, T>(
     tag: T,
     obj: &ST,
@@ -1789,17 +1900,21 @@ where
 
 /// Maximum buffered wire bytes of already-queued same-lane `Object`s batched
 /// into a single `BufWriter::flush()` call in `write_loop`.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_BATCHED_OBJECT_BYTES: usize = 64 * 1024;
 
 /// Minimum framing header overhead per serialized `MessageType::Object`
 /// (`1 B` `MessageType` + `4 B` uncompressed length + `1 B` compression tag).
+#[cfg(not(target_arch = "wasm32"))]
 const OBJECT_FRAME_OVERHEAD_BYTES: usize = 6;
 
+#[cfg(not(target_arch = "wasm32"))]
 enum VideoFrameWaitOutcome {
     Frame(Option<VideoFrame>),
     Displaced,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn recv_video_frame_or_drain_high<W, ST>(
     frame_rx: &Receiver<Option<VideoFrame>>,
     stream: &mut W,
@@ -1894,6 +2009,7 @@ where
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_loop<W, ST>(stream: W, input_channel: PriorityReceiver<SendType<ST>>) -> Result<()>
 where
     W: Write,
@@ -1904,6 +2020,7 @@ where
     write_loop_with_displaced_hook(stream, input_channel, |_| {})
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_loop_with_displaced_hook<W, ST, F>(
     stream: W,
     input_channel: PriorityReceiver<SendType<ST>>,
@@ -2105,6 +2222,7 @@ where
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum ServerControlMsg {
     IncomingClient {
         conn: TransportConnection,
@@ -2116,6 +2234,7 @@ enum ServerControlMsg {
     Shutdown,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum ActivePeerTransport {
     ByteStream {
         stream: TransportStream,
@@ -2131,16 +2250,19 @@ enum ActivePeerTransport {
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ActivePeer {
     conn_id: u64,
     cancelled: Arc<AtomicBool>,
     transport: ActivePeerTransport,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct PendingHandshakeGuard {
     counter: Arc<AtomicUsize>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl PendingHandshakeGuard {
     fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
         let mut current = counter.load(Ordering::Acquire);
@@ -2165,12 +2287,14 @@ impl PendingHandshakeGuard {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for PendingHandshakeGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn drain_and_drop_stream(mut stream: TransportStream) {
     // Drain any unread bytes queued from the displaced peer before closing the
     // socket so Linux AF_UNIX delivers clean EOF instead of ECONNRESET after
@@ -2187,6 +2311,7 @@ fn drain_and_drop_stream(mut stream: TransportStream) {
     drop(stream);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn reject_connection_with_handshake(
     conn: TransportConnection,
     reply: &ServerHandshake,
@@ -2215,6 +2340,7 @@ fn reject_connection_with_handshake(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[instrument(skip(stream, control_tx, shutdown, server_version), level = "debug")]
 fn handle_incoming_handshake(
     mut stream: TransportStream,
@@ -2265,6 +2391,7 @@ fn handle_incoming_handshake(
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[instrument(skip(conn, control_tx, shutdown, server_version), level = "debug")]
 fn handle_incoming_multi_handshake(
     mut conn: MultiStreamConnection,
@@ -2325,12 +2452,14 @@ fn handle_incoming_multi_handshake(
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 enum AcceptStopper {
     ByteStream(LoopSignal),
     MultiStream(Arc<dyn MultiStreamListenerClose>),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl AcceptStopper {
     fn wake(&self) {
         match self {
@@ -2340,6 +2469,7 @@ impl AcceptStopper {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn wake_all_server_accepts(shutdown: &AtomicBool, accept_stoppers: &[AcceptStopper]) {
     shutdown.store(true, Ordering::Release);
     for stopper in accept_stoppers {
@@ -2347,6 +2477,7 @@ fn wake_all_server_accepts(shutdown: &AtomicBool, accept_stoppers: &[AcceptStopp
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn server_accept_loop(
     listener: TransportListener,
     control_tx: Sender<ServerControlMsg>,
@@ -2463,6 +2594,7 @@ fn server_accept_loop(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn server_accept_loop_multi(
     listener: Box<dyn MultiStreamListener>,
     control_tx: Sender<ServerControlMsg>,
@@ -2508,6 +2640,7 @@ fn server_accept_loop_multi(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[instrument(
     skip(active_peer, slot, read_channel_tx),
     fields(conn_id = active_peer.conn_id, displaced, notify_server),
@@ -2645,6 +2778,7 @@ where
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[instrument(skip_all, level = "debug")]
 fn server_coordinator_loop<ST, RT>(
     control_rx: Receiver<ServerControlMsg>,
@@ -2994,6 +3128,7 @@ fn server_coordinator_loop<ST, RT>(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ServerShutdown {
     shutdown: Arc<AtomicBool>,
     accept_stoppers: Vec<AcceptStopper>,
@@ -3002,6 +3137,7 @@ struct ServerShutdown {
     coordinator_thread: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for ServerShutdown {
     fn drop(&mut self) {
         wake_all_server_accepts(&self.shutdown, &self.accept_stoppers);
@@ -3015,6 +3151,7 @@ impl Drop for ServerShutdown {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn client_loop<ST, RT>(
     stream: TransportStream,
     read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
@@ -3082,8 +3219,10 @@ fn client_loop<ST, RT>(
 /// after a secondary lane (`Interactive` or `Bulk`) ends, so an in-flight
 /// `MessageType::Displaced` notice on Stream 0 is not aborted by an early
 /// client-initiated connection close.
+#[cfg(not(target_arch = "wasm32"))]
 const MULTI_STREAM_PRIMARY_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+#[cfg(not(target_arch = "wasm32"))]
 fn wait_for_multi_stream_read_exit(
     done_rx: &Receiver<TransportLane>,
     close_handle: &dyn MultiStreamClose,
@@ -3114,6 +3253,7 @@ fn wait_for_multi_stream_read_exit(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn client_loop_multi<ST, RT>(
     conn: MultiStreamConnection,
     read_channel_tx: channel::SyncSender<(u64, RecvType<RT>)>,
@@ -3212,6 +3352,7 @@ fn client_loop_multi<ST, RT>(
     drop(keepalive_tx);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Serializer<ST, RT>
 where
     ST: Serializable,
@@ -3230,6 +3371,7 @@ where
     used_0rtt: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<ST, RT> Drop for Serializer<ST, RT>
 where
     ST: Serializable,
@@ -3249,6 +3391,7 @@ where
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<ST, RT> Serializer<ST, RT>
 where
     ST: Serializable,
@@ -3853,6 +3996,7 @@ where
 /// Handshake rejections (`AlreadyConnected`, `VersionMismatch`, `Displaced`)
 /// are never masked by fallback. Returns the connected [`Serializer`] together
 /// with the active [`TransportEndpoint`] that succeeded.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn connect_client_with_fallback(
     endpoint: &TransportEndpoint,
     fallback_endpoint: Option<&TransportEndpoint>,
@@ -3885,7 +4029,7 @@ pub fn connect_client_with_fallback(
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
 impl<ST, RT> Serializer<ST, RT>
 where
     ST: Serializable,

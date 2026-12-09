@@ -1,0 +1,16 @@
+[Unit]
+Description=wprs HTTP/WebSocket web proxy
+Documentation=https://github.com/wayland-transpositor/wprs
+Requires=wprsd.socket
+After=wprsd.service
+
+[Service]
+Type=simple
+EnvironmentFile=-%E/wprs/web-proxy.env
+ExecStart=/usr/bin/wprs-web-proxy
+Restart=on-failure
+RestartSec=2
+Slice=session.slice
+
+[Install]
+WantedBy=default.target

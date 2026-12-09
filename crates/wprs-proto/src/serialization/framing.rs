@@ -20,6 +20,7 @@ use std::num::NonZeroU8;
 
 use bytes::Buf;
 use bytes::BufMut;
+#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::Receiver;
 use rkyv::Archive;
 use rkyv::Deserialize;
@@ -27,6 +28,8 @@ use rkyv::Serialize;
 use rkyv::bytecheck;
 use rkyv::rancor;
 use rkyv::util::AlignedVec;
+#[cfg(target_arch = "wasm32")]
+use speshka::channel::Receiver;
 pub use speshka::format::AlphaChannel;
 pub use speshka::format::BufferFormat;
 pub use speshka::format::BufferMetadata;
@@ -87,15 +90,14 @@ pub use speshka::format::validate_copy_rects;
 use speshka::format::write_fixed;
 use static_assertions::const_assert;
 use static_assertions::const_assert_eq;
-use zstd::bulk::Compressor;
-use zstd::bulk::Decompressor;
-use zstd::zstd_safe;
 
 use crate::prelude::*;
 use crate::serialization::ClientId;
 pub use crate::serialization::wayland::VideoCodec;
 pub use crate::serialization::wayland::VideoColorSpace;
 use crate::serialization::wayland::WlSurfaceId;
+use crate::zstd_codec::ObjectCompressorBackend;
+use crate::zstd_codec::ObjectDecompressorBackend;
 
 const_assert!(mem::size_of::<usize>() >= mem::size_of::<u32>());
 
@@ -479,16 +481,26 @@ const MAX_RAW_OBJECT_BYTES: usize = 4096;
 const_assert!(MAX_RAW_OBJECT_BYTES <= MAX_OBJECT_UNCOMPRESSED_BYTES);
 
 pub struct ObjectCompressor {
-    compressor: Compressor<'static>,
+    compressor: ObjectCompressorBackend,
     zstd_scratch: Vec<u8>,
 }
 
 impl ObjectCompressor {
     pub fn new(compression_level: i32) -> Result<Self> {
         Ok(Self {
-            compressor: Compressor::new(compression_level).location(loc!())?,
+            compressor: ObjectCompressorBackend::new(compression_level).location(loc!())?,
             zstd_scratch: Vec::new(),
         })
+    }
+
+    /// Creates an [`ObjectCompressor`] that emits RFC 8878 single-frame
+    /// raw-block Zstd frames in pure Rust (zero C `libzstd` dependency).
+    #[cfg(feature = "pure-rust-zstd")]
+    pub fn new_pure_rust() -> Self {
+        Self {
+            compressor: ObjectCompressorBackend::new_pure_rust(),
+            zstd_scratch: Vec::new(),
+        }
     }
 
     pub fn write_framed<W: Write>(&mut self, data: &[u8], stream: &mut W) -> Result<usize> {
@@ -500,12 +512,9 @@ impl ObjectCompressor {
         }
         let uncompressed_len = data.len() as u32;
         if data.len() > MAX_RAW_OBJECT_BYTES {
-            let bound = zstd_safe::compress_bound(data.len());
-            self.zstd_scratch.clear();
-            self.zstd_scratch.reserve(bound);
             let compressed_len = self
                 .compressor
-                .compress_to_buffer(data, &mut self.zstd_scratch)
+                .compress(data, &mut self.zstd_scratch)
                 .location(loc!())?;
             if compressed_len > MAX_OBJECT_COMPRESSED_BYTES {
                 bail!(
@@ -547,7 +556,7 @@ fn grow_output(buf: &mut AlignedVec, len: usize) -> &mut [u8] {
 }
 
 pub struct ObjectDecompressor {
-    decompressor: Decompressor<'static>,
+    decompressor: ObjectDecompressorBackend,
     compressed_scratch: Vec<u8>,
     output_buf: AlignedVec,
 }
@@ -555,10 +564,21 @@ pub struct ObjectDecompressor {
 impl ObjectDecompressor {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            decompressor: Decompressor::new().location(loc!())?,
+            decompressor: ObjectDecompressorBackend::new().location(loc!())?,
             compressed_scratch: Vec::new(),
             output_buf: AlignedVec::with_capacity(64 * 1024),
         })
+    }
+
+    /// Creates an [`ObjectDecompressor`] backed by pure-Rust `ruzstd` with
+    /// pre-allocation `Frame_Content_Size` validation.
+    #[cfg(feature = "pure-rust-zstd")]
+    pub fn new_pure_rust() -> Self {
+        Self {
+            decompressor: ObjectDecompressorBackend::new_pure_rust(),
+            compressed_scratch: Vec::new(),
+            output_buf: AlignedVec::with_capacity(64 * 1024),
+        }
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -597,18 +617,18 @@ impl ObjectDecompressor {
                         "unexpected EOF reading compressed object: expected {compressed_len} bytes, got {read}"
                     );
                 }
-                let frame_size = zstd_safe::get_frame_content_size(&self.compressed_scratch)
-                    .ok()
-                    .flatten();
+                let frame_size = self
+                    .decompressor
+                    .frame_content_size(&self.compressed_scratch);
                 if frame_size != Some(uncompressed_size as u64) {
                     bail!(
                         "zstd frame content size {frame_size:?} does not match header uncompressed_size {uncompressed_size}"
                     );
                 }
                 let out = grow_output(&mut self.output_buf, uncompressed_size);
-                // zstd enforces decoded length == `frameContentSize` (validated above).
+                // Backend enforces decoded length == `frameContentSize` (validated above).
                 self.decompressor
-                    .decompress_to_buffer(&self.compressed_scratch, out)
+                    .decompress_exact(&self.compressed_scratch, out)
                     .location(loc!())?;
                 out
             },

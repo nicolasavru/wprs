@@ -19,9 +19,9 @@ use anyhow::Context;
 pub use anyhow::Result;
 pub use anyhow::anyhow;
 pub use anyhow::bail;
-#[cfg(any(feature = "encode", feature = "decode"))]
+#[cfg(any(feature = "encode", feature = "decode", feature = "pure-rust-decode"))]
 pub use tracing::debug_span;
-#[cfg(any(feature = "encode", feature = "decode"))]
+#[cfg(any(feature = "encode", feature = "decode", feature = "pure-rust-decode"))]
 pub use tracing::instrument;
 
 macro_rules! fname {

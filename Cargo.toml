@@ -8,6 +8,16 @@ members = [
     "crates/xwayland-xdg-shell",
     "crates/wprs-replay",
     "crates/wprs-e2e",
+    "crates/wprs-web-proxy",
+]
+default-members = [
+    "crates/speshka",
+    "crates/wprs-proto",
+    "crates/wprsd",
+    "crates/wprsc",
+    "crates/xwayland-xdg-shell",
+    "crates/wprs-replay",
+    "crates/wprs-e2e",
 ]
 exclude = [
     "fidofwd",
@@ -46,6 +56,7 @@ inherits = "release-lto"
 
 [workspace.dependencies]
 anyhow = "1.0.104"
+base64 = "0.22.1"
 bimap = "0.6.3"
 bpaf = "0.9.29"
 bytemuck = "1.25.2"
@@ -56,9 +67,14 @@ cmake = "0.1.58"
 criterion = { version = "0.8.2", features = ["html_reports"] }
 crossbeam-channel = "0.5.17"
 enum-as-inner = "0.7.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 hashbrown = { version = "0.17.1", default-features = false }
 home = "0.5.12"
+http = "1.6.0"
+http-body-util = "0.1.5"
 hwcodec-svt-av1-src = "0.1.0"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["http1", "server", "tokio"] }
 iroh = { version = "1.6.0", default-features = false, features = ["tls-ring", "fast-apple-datapath"] }
 iroh-mdns-address-lookup = "0.6.1"
 libc = "0.2.191"
@@ -69,19 +85,29 @@ png = "0.18.1"
 proc-macro2 = { version = "1.0.107", default-features = false }
 proptest = "1.12.0"
 quote = { version = "1.0.47", default-features = false }
+rand = "0.10.3"
 rav1d = { package = "glycin-ng-rav1d", version = "1.1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+ring = "0.17.14"
 rkyv = { version = "0.8.18" }
 ron = "0.12.3"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.16.0"
+ruzstd = "0.9.1"
 sctk-adwaita = { version = "0.12.0", default-features = false, features = ["skrifa"] }
 serde = "1.0.229"
 serde_derive = "1.0.229"
 serde_json = "1.0.154"
+sha1_smol = "1.0.1"
+sha2 = "0.11.3"
 smithay = { git = "https://github.com/Smithay/smithay.git", rev = "57e69728632a5bff49a1f278d5fc1559e847e57e", default-features = false, features = ["desktop", "wayland_frontend"] }
 smithay-client-toolkit = "0.21.1"
 socket2 = { version = "0.6.5", features = ["all"] }
 static_assertions = "1.1.0"
+subtle = "2.6.1"
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
 tokio = { version = "1.49", features = ["rt-multi-thread", "sync", "time", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-websockets = { version = "0.13.3", default-features = false, features = ["ring", "server"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["parking_lot"] }
 tracing-tracy = { version = "0.12.0", features = ["only-localhost", "ondemand"] }
@@ -107,6 +133,7 @@ xkbcommon = "0.8.0"
 yuv = "0.8.21"
 zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 zstd = { version = "0.14.4", features = ["experimental"] }
+zune-jpeg = "0.5.15"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(miri_tree_borrows)'] }

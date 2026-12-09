@@ -51,6 +51,31 @@ jobs:
       - run: cargo test --manifest-path audiofwd/Cargo.toml --locked
       - run: cargo test --manifest-path shellfwd/Cargo.toml --locked
 
+  wasm32-web:
+    name: wasm32 decode target & wprs-web-proxy
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+          rustup target add wasm32-unknown-unknown
+          rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y cmake nasm
+      - name: Check wasm32-unknown-unknown decode targets
+        run: |
+          cargo check --target wasm32-unknown-unknown -p speshka --locked --no-default-features --features pure-rust-decode
+          RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown -p speshka --locked --no-default-features --features pure-rust-decode
+          cargo check --target wasm32-unknown-unknown -p wprs-proto --locked --no-default-features --features wasm
+          cargo clippy --target wasm32-unknown-unknown -p speshka --locked --no-default-features --features pure-rust-decode -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown -p wprs-proto --locked --no-default-features --features wasm -- -D warnings
+      - name: Test pure-Rust decode & wprs-web-proxy
+        run: |
+          cargo test -p speshka --locked --no-default-features --features pure-rust-decode
+          cargo test -p wprs-web-proxy --locked
+
   test-x86-simd:
     name: cargo test x86 SIMD tiers
     runs-on: ubuntu-26.04

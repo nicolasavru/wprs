@@ -1,0 +1,267 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! CLI arguments and strict startup configuration validation.
+
+use std::net::SocketAddr;
+use std::os::fd::RawFd;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use anyhow::Result;
+use anyhow::bail;
+use bpaf::OptionParser;
+use bpaf::Parser;
+use bpaf::construct;
+use bpaf::long;
+use wprs_proto::state_dir::default_runtime_dir;
+
+use crate::session_control::validate_systemd_unit_name;
+
+/// Default plain HTTP bind address.
+pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080";
+
+/// Default PAM service name when `--auth=pam`.
+pub const DEFAULT_PAM_SERVICE: &str = "wprs-web";
+
+/// Default user systemd service controlled by desktop start/stop/auto-start.
+pub const DEFAULT_DESKTOP_SERVICE: &str = "wprs-desktop.service";
+
+/// Authentication strategy selected via `--auth`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum CliAuthMode {
+    Pam,
+    Token,
+    None,
+}
+
+impl FromStr for CliAuthMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "pam" => Ok(Self::Pam),
+            "token" => Ok(Self::Token),
+            "none" => Ok(Self::None),
+            other => Err(format!(
+                "Invalid --auth value {other:?}; expected one of: pam, token, none."
+            )),
+        }
+    }
+}
+
+/// Parsed and validated CLI configuration for `wprs-web-proxy`.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ProxyConfig {
+    pub listen: SocketAddr,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub trust_proxy: bool,
+    pub no_coop_coep: bool,
+    pub auth: CliAuthMode,
+    pub pam_service: String,
+    pub token_file: Option<PathBuf>,
+    pub wprsd_socket: PathBuf,
+    pub wprsd_control_socket: PathBuf,
+    pub audiofwd_socket: Option<PathBuf>,
+    pub static_dir: Option<PathBuf>,
+    pub auto_start_desktop: bool,
+    pub desktop_service: String,
+    pub allow_desktop_app: Vec<String>,
+    pub apps_config: Option<PathBuf>,
+    pub worker_fd: Option<RawFd>,
+    pub log_level: String,
+}
+
+impl ProxyConfig {
+    /// Returns `true` when COOP/COEP headers should be sent on static assets.
+    pub fn coop_coep(&self) -> bool {
+        !self.no_coop_coep
+    }
+
+    /// Validates mutually exclusive and paired flags, failing loudly on any
+    /// misconfiguration.
+    pub fn validate(&self) -> Result<()> {
+        match (&self.tls_cert, &self.tls_key) {
+            (Some(_), None) | (None, Some(_)) => {
+                bail!("--tls-cert and --tls-key must either both be set or both be omitted.");
+            },
+            _ => {},
+        }
+
+        if let Some(fd) = self.worker_fd {
+            if fd < 0 {
+                bail!("--worker-fd must be a non-negative file descriptor (got {fd}).");
+            }
+            if self.tls_cert.is_some() || self.tls_key.is_some() {
+                bail!("--worker-fd cannot be combined with --tls-cert/--tls-key.");
+            }
+            if self.token_file.is_some() {
+                bail!("--worker-fd cannot be combined with --token-file.");
+            }
+        } else {
+            match self.auth {
+                CliAuthMode::Token if self.token_file.is_none() => {
+                    bail!("--auth=token requires --token-file <path>.");
+                },
+                CliAuthMode::Pam | CliAuthMode::None if self.token_file.is_some() => {
+                    bail!("--token-file is only valid with --auth=token.");
+                },
+                CliAuthMode::Pam if self.pam_service.trim().is_empty() => {
+                    bail!("--pam-service must not be empty.");
+                },
+                _ => {},
+            }
+        }
+
+        validate_systemd_unit_name(&self.desktop_service)?;
+        Ok(())
+    }
+}
+
+/// Resolves the runtime directory used for default socket paths and desktop env
+/// overrides.
+pub fn runtime_dir() -> PathBuf {
+    default_runtime_dir()
+}
+
+/// Builds the `bpaf` CLI option parser for `wprs-web-proxy` using an explicit
+/// default runtime directory.
+pub fn cli_parser_with_runtime_dir(default_runtime: PathBuf) -> OptionParser<ProxyConfig> {
+    let default_wprsd_socket = default_runtime.join("wprs.sock");
+    let default_wprsd_ctrl = default_runtime.join("wprsd-ctrl.sock");
+    let default_listen: SocketAddr = DEFAULT_LISTEN_ADDR.parse().unwrap();
+
+    let listen = long("listen")
+        .help("Bind address for HTTP/HTTPS serving (e.g. 127.0.0.1:8080, 0.0.0.0:8080, [::]:8080).")
+        .argument::<SocketAddr>("ADDR")
+        .fallback(default_listen);
+
+    let tls_cert = long("tls-cert")
+        .help(
+            "Path to PEM TLS certificate chain (enables native HTTPS when paired with --tls-key).",
+        )
+        .argument::<PathBuf>("PATH")
+        .optional();
+
+    let tls_key = long("tls-key")
+        .help("Path to PEM TLS private key (must be paired with --tls-cert).")
+        .argument::<PathBuf>("PATH")
+        .optional();
+
+    let trust_proxy = long("trust-proxy")
+        .help("Honor X-Forwarded-Proto and X-Forwarded-For from a trusted upstream reverse proxy.")
+        .switch();
+
+    let no_coop_coep = long("no-coop-coep")
+        .help("Disable default Cross-Origin-Opener-Policy / Cross-Origin-Embedder-Policy headers.")
+        .switch();
+
+    let auth = long("auth")
+        .help("Authentication mode: pam (default), token, or none.")
+        .argument::<CliAuthMode>("MODE")
+        .fallback(CliAuthMode::Pam);
+
+    let pam_service = long("pam-service")
+        .help("Linux-PAM service name used when --auth=pam (default: wprs-web).")
+        .argument::<String>("SERVICE")
+        .fallback(DEFAULT_PAM_SERVICE.to_string());
+
+    let token_file = long("token-file")
+        .help("Path to file containing the shared secret token when --auth=token.")
+        .argument::<PathBuf>("PATH")
+        .optional();
+
+    let wprsd_socket = long("wprsd-socket")
+        .help("Path to wprsd Unix socket (default: $XDG_RUNTIME_DIR/wprs.sock).")
+        .argument::<PathBuf>("PATH")
+        .fallback(default_wprsd_socket);
+
+    let wprsd_control_socket = long("wprsd-control-socket")
+        .help("Path to wprsd control socket (default: $XDG_RUNTIME_DIR/wprsd-ctrl.sock).")
+        .argument::<PathBuf>("PATH")
+        .fallback(default_wprsd_ctrl);
+
+    let audiofwd_socket = long("audiofwd-socket")
+        .help("Optional path to audiofwd Unix socket exposed via /ws-audio.")
+        .argument::<PathBuf>("PATH")
+        .optional();
+
+    let static_dir = long("static-dir")
+        .help("Optional filesystem directory overriding the embedded web bundle.")
+        .argument::<PathBuf>("DIR")
+        .optional();
+
+    let auto_start_desktop = long("auto-start-desktop")
+        .help("Automatically start --desktop-service on first /ws connect when wprsd has zero surfaces.")
+        .switch();
+
+    let desktop_service = long("desktop-service")
+        .help("User systemd unit controlled by desktop start/stop/auto-start (default: wprs-desktop.service).")
+        .argument::<String>("UNIT")
+        .fallback(DEFAULT_DESKTOP_SERVICE.to_string());
+
+    let allow_desktop_app = long("allow-desktop-app")
+        .help("Allowlist an XDG .desktop application ID for POST /api/launch (repeatable).")
+        .argument::<String>("ID")
+        .many();
+
+    let apps_config = long("apps-config")
+        .help("Optional JSON file declaring server-allowlisted applications for POST /api/launch.")
+        .argument::<PathBuf>("PATH")
+        .optional();
+
+    let worker_fd = long("worker-fd")
+        .help("Serve HTTP/WebSocket directly over an inherited AF_UNIX SOCK_STREAM file descriptor from a supervisor.")
+        .argument::<RawFd>("FD")
+        .optional();
+
+    let log_level = long("log-level")
+        .help("Tracing log filter directive (default: info).")
+        .argument::<String>("FILTER")
+        .fallback("info".to_string());
+
+    construct!(ProxyConfig {
+        listen,
+        tls_cert,
+        tls_key,
+        trust_proxy,
+        no_coop_coep,
+        auth,
+        pam_service,
+        token_file,
+        wprsd_socket,
+        wprsd_control_socket,
+        audiofwd_socket,
+        static_dir,
+        auto_start_desktop,
+        desktop_service,
+        allow_desktop_app,
+        apps_config,
+        worker_fd,
+        log_level,
+    })
+    .to_options()
+    .descr("Unprivileged HTTP/WebSocket bridge to wprsd.")
+}
+
+/// Builds the `bpaf` CLI option parser for `wprs-web-proxy` using the process
+/// runtime directory.
+pub fn cli_parser() -> OptionParser<ProxyConfig> {
+    cli_parser_with_runtime_dir(runtime_dir())
+}
+
+#[cfg(test)]
+#[path = "config_tests.rs"]
+mod tests;

@@ -24,14 +24,15 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use zstd::bulk::Decompressor;
-
 use crate::filtering::AosKernel;
 use crate::filtering::RowDiffKernel;
 use crate::filtering::RowKernel;
 use crate::filtering::arch;
 use crate::filtering::arch::UnsafeWithRowKernel;
-#[cfg(feature = "jpeg")]
+#[cfg(any(
+    all(feature = "decode", feature = "jpeg"),
+    feature = "pure-rust-decode"
+))]
 use crate::filtering::arch::WithRowKernel;
 use crate::filtering::ensure_len;
 use crate::filtering::palette::decode_palette_tile;
@@ -70,23 +71,15 @@ use crate::format::validate_tile_rects;
 use crate::prelude::*;
 use crate::sharding_compression::DecompressorWorkerState;
 use crate::sharding_compression::ShardingDecompressor;
+use crate::sharding_compression::TileZstdDecompressor;
 use crate::vec4u8::Vec4u8;
-
-fn get_zstd_decompressor<'a>(
-    slot: &'a mut Option<Decompressor<'static>>,
-) -> Result<&'a mut Decompressor<'static>> {
-    match slot {
-        Some(d) => Ok(d),
-        None => Ok(slot.insert(Decompressor::new().location(loc!())?)),
-    }
-}
 
 #[inline]
 fn decode_encoded_bytes<'a>(
     encoded: &'a EncodedBytes,
     expected_len: usize,
     scratch: &'a mut [u8],
-    decompressor: &mut Option<Decompressor<'static>>,
+    decompressor: &mut TileZstdDecompressor,
 ) -> Result<&'a [u8]> {
     match encoded {
         EncodedBytes::Uncompressed(data) => {
@@ -100,12 +93,7 @@ fn decode_encoded_bytes<'a>(
         },
         EncodedBytes::Zstd(data) => {
             let out = &mut scratch[..expected_len];
-            let written = get_zstd_decompressor(decompressor)?
-                .decompress_to_buffer(data, out)
-                .location(loc!())?;
-            if written != expected_len {
-                bail!("decompressed payload len {written} != expected {expected_len}");
-            }
+            decompressor.decompress_exact(data, out).location(loc!())?;
             Ok(out)
         },
     }
@@ -115,7 +103,7 @@ fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
     alpha: &'a AlphaChannel,
     n_px: usize,
     alpha_filt: &'a mut Vec<u8>,
-    decompressor: &mut Option<Decompressor<'static>>,
+    decompressor: &mut TileZstdDecompressor,
 ) -> Result<(Option<u8>, Option<&'a [u8]>)> {
     match alpha {
         AlphaChannel::Omitted => Ok((Some(0xFF), None)),
@@ -139,18 +127,21 @@ fn prepare_alpha_decode<'a, const HAS_ALPHA: bool>(
                 bail!("AlphaChannel::Zstd on Xrgb8888 buffer");
             }
             ensure_len(alpha_filt, TILE_PIXELS);
-            let written = get_zstd_decompressor(decompressor)?
-                .decompress_to_buffer(bytes, &mut alpha_filt[..n_px])
+            decompressor
+                .decompress_exact(bytes, &mut alpha_filt[..n_px])
                 .location(loc!())?;
-            if written != n_px {
-                bail!("decompressed alpha len {written} != expected {n_px}");
-            }
             Ok((None, Some(&alpha_filt[..n_px])))
         },
     }
 }
 
-#[cfg(feature = "jpeg")]
+/// # Safety
+/// When `STREAM` is `true`, every row pointer in `dst` must be aligned to
+/// `K::STREAM_ALIGN` and `dst.width().is_multiple_of(16)` must hold.
+#[cfg(any(
+    all(feature = "decode", feature = "jpeg"),
+    feature = "pure-rust-decode"
+))]
 #[inline(always)]
 unsafe fn decode_jpeg_alpha_rows_with<K: AosKernel, const STREAM: bool, const CONST_ALPHA: bool>(
     kernel: K,
@@ -205,7 +196,10 @@ unsafe fn decode_jpeg_alpha_rows_with<K: AosKernel, const STREAM: bool, const CO
     }
 }
 
-#[cfg(feature = "jpeg")]
+#[cfg(any(
+    all(feature = "decode", feature = "jpeg"),
+    feature = "pure-rust-decode"
+))]
 #[inline(always)]
 fn decode_jpeg_alpha_rows_in_place_with<K: AosKernel, const CONST_ALPHA: bool>(
     kernel: K,
@@ -249,7 +243,10 @@ fn decode_jpeg_alpha_rows_in_place_with<K: AosKernel, const CONST_ALPHA: bool>(
     }
 }
 
-#[cfg(feature = "jpeg")]
+#[cfg(any(
+    all(feature = "decode", feature = "jpeg"),
+    feature = "pure-rust-decode"
+))]
 struct DecodeJpegAlphaRowsInPlace<'a, const CONST_ALPHA: bool> {
     a_filt: &'a [u8],
     const_alpha: u8,
@@ -258,7 +255,10 @@ struct DecodeJpegAlphaRowsInPlace<'a, const CONST_ALPHA: bool> {
     alpha_row_b: &'a mut Vec<u8>,
 }
 
-#[cfg(feature = "jpeg")]
+#[cfg(any(
+    all(feature = "decode", feature = "jpeg"),
+    feature = "pure-rust-decode"
+))]
 impl<const CONST_ALPHA: bool> WithRowKernel for DecodeJpegAlphaRowsInPlace<'_, CONST_ALPHA> {
     type Output = ();
 
@@ -275,7 +275,10 @@ impl<const CONST_ALPHA: bool> WithRowKernel for DecodeJpegAlphaRowsInPlace<'_, C
     }
 }
 
-#[cfg(feature = "jpeg")]
+#[cfg(any(
+    all(feature = "decode", feature = "jpeg"),
+    feature = "pure-rust-decode"
+))]
 struct DecodeJpegAlphaRows<'a, const STREAM: bool, const CONST_ALPHA: bool> {
     a_filt: &'a [u8],
     const_alpha: u8,
@@ -285,7 +288,10 @@ struct DecodeJpegAlphaRows<'a, const STREAM: bool, const CONST_ALPHA: bool> {
     alpha_row_b: &'a mut Vec<u8>,
 }
 
-#[cfg(feature = "jpeg")]
+#[cfg(any(
+    all(feature = "decode", feature = "jpeg"),
+    feature = "pure-rust-decode"
+))]
 impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
     for DecodeJpegAlphaRows<'_, STREAM, CONST_ALPHA>
 {
@@ -323,7 +329,10 @@ impl<const STREAM: bool, const CONST_ALPHA: bool> UnsafeWithRowKernel
     }
 }
 
-#[cfg(feature = "jpeg")]
+#[cfg(any(
+    all(feature = "decode", feature = "jpeg"),
+    feature = "pure-rust-decode"
+))]
 #[inline(never)]
 fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     tier: arch::Tier,
@@ -474,7 +483,10 @@ fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     Ok(stream_rows)
 }
 
-#[cfg(not(feature = "jpeg"))]
+#[cfg(not(any(
+    all(feature = "decode", feature = "jpeg"),
+    feature = "pure-rust-decode"
+)))]
 fn unfilter_jpeg_leaf<const HAS_ALPHA: bool>(
     _tier: arch::Tier,
     _allow_stream: bool,

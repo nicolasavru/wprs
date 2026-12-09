@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>wprs Web</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #111318;
+      color: #e6e9ef;
+    }
+    main {
+      max-width: 34rem;
+      padding: 2rem;
+      border-radius: 0.75rem;
+      background: #1a1e26;
+      border: 1px solid #2b3140;
+    }
+    h1 {
+      margin-top: 0;
+      font-size: 1.35rem;
+    }
+    p {
+      line-height: 1.5;
+      color: #b4bccb;
+    }
+    code {
+      background: #111318;
+      padding: 0.1rem 0.35rem;
+      border-radius: 0.25rem;
+      color: #e6e9ef;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>wprs Web Proxy</h1>
+    <p>
+      The HTTP and WebSocket bridge is running. API endpoints are served under
+      <code>/api/*</code> and the display transport is exposed at <code>/ws</code>.
+    </p>
+  </main>
+</body>
+</html>

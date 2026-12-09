@@ -27,13 +27,20 @@ use std::str::FromStr;
 
 use bytes::Buf;
 use bytes::BufMut;
+#[cfg(not(target_arch = "wasm32"))]
 use crossbeam_channel::Receiver;
+#[cfg(not(target_arch = "wasm32"))]
+use crossbeam_channel::TryRecvError;
 use enum_as_inner::EnumAsInner;
 use num_enum::IntoPrimitive;
 use num_enum::TryFromPrimitive;
 use static_assertions::const_assert;
 use static_assertions::const_assert_eq;
 
+#[cfg(target_arch = "wasm32")]
+use crate::channel::Receiver;
+#[cfg(target_arch = "wasm32")]
+use crate::channel::TryRecvError;
 use crate::filtering::scroll::FrameHints;
 use crate::prelude::*;
 
@@ -453,8 +460,13 @@ pub const DEFAULT_TILE_CACHE_L1_BYTES: usize = DEFAULT_TILE_CACHE_L1_MIB as usiz
 /// Default compressed S3-FIFO L2 tile cache budget in bytes (`256 MiB`).
 pub const DEFAULT_TILE_CACHE_L2_BYTES: usize = DEFAULT_TILE_CACHE_L2_MIB as usize * 1024 * 1024;
 
-/// Hard upper bound on client-local raw L1 tile cache budget in bytes (`4 GiB`).
-pub const MAX_TILE_CACHE_L1_BYTES: usize = MAX_TILE_CACHE_L1_MIB as usize * 1024 * 1024;
+/// Hard upper bound on client-local raw L1 tile cache budget in bytes (`4 GiB`
+/// on 64-bit targets, `1 GiB` on 32-bit targets).
+pub const MAX_TILE_CACHE_L1_BYTES: usize = if usize::BITS >= 64 {
+    (MAX_TILE_CACHE_L1_MIB as usize).saturating_mul(1024 * 1024)
+} else {
+    1024 * 1024 * 1024
+};
 
 /// Hard upper bound on negotiated compressed L2 tile cache budget in bytes (`1 GiB`).
 pub const MAX_TILE_CACHE_L2_BYTES: usize = MAX_TILE_CACHE_L2_MIB as usize * 1024 * 1024;
@@ -2176,7 +2188,10 @@ impl TilePayload {
 
     /// Validates a non-`CacheHit` payload structurally in O(1) without
     /// decompressing, used when skipping pixel decode in `puts_only` mode.
-    #[cfg_attr(not(feature = "decode"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "decode", feature = "pure-rust-decode")),
+        allow(dead_code)
+    )]
     pub(crate) fn validate_put(&self, rect: TileRect, has_alpha: bool) -> Result<()> {
         match self {
             Self::Leaf(leaf) => {
@@ -2496,6 +2511,23 @@ where
     W: Write,
     F: FnMut(&mut W) -> Result<TileInterleaveAction>,
 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(notify_rx) = *high_notify
+            && matches!(notify_rx.try_recv(), Err(TryRecvError::Disconnected))
+        {
+            *high_notify = None;
+        }
+        if drain_high_and_flush(stream, drain_high)? == TileInterleaveAction::Displaced {
+            return Ok(None);
+        }
+        tiles
+            .recv()
+            .map(Some)
+            .context(loc!(), "tile sender dropped before sending all tiles")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     loop {
         let Some(notify_rx) = *high_notify else {
             return tiles
@@ -2504,8 +2536,8 @@ where
                 .context(loc!(), "tile sender dropped before sending all tiles");
         };
         match notify_rx.try_recv() {
-            Ok(()) | Err(crossbeam_channel::TryRecvError::Empty) => {},
-            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+            Ok(()) | Err(TryRecvError::Empty) => {},
+            Err(TryRecvError::Disconnected) => {
                 *high_notify = None;
                 if drain_high_and_flush(stream, drain_high)? == TileInterleaveAction::Displaced {
                     return Ok(None);
@@ -2596,10 +2628,10 @@ impl StreamingCompressedTiles {
 
             let tile = match self.tiles.try_recv() {
                 Ok(tile) => tile,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                Err(TryRecvError::Disconnected) => {
                     bail!("tile sender dropped before sending all tiles");
                 },
-                Err(crossbeam_channel::TryRecvError::Empty) => {
+                Err(TryRecvError::Empty) => {
                     let Some(tile) = recv_tile_or_interleave(
                         &self.tiles,
                         stream,
@@ -2682,7 +2714,11 @@ impl CompressedTileStream {
         let has_alpha = header.metadata.format == BufferFormat::Argb8888;
         let tile_rects = header.tile_rects.clone();
         let n_tiles = tile_rects.len();
+        #[cfg(not(target_arch = "wasm32"))]
         let (tiles_tx, tiles_rx) = crossbeam_channel::unbounded();
+        #[cfg(target_arch = "wasm32")]
+        let (tiles_tx, tiles_rx) = crate::channel::unbounded();
+        #[cfg(not(target_arch = "wasm32"))]
         on_stream(Self {
             header,
             tiles: tiles_rx,
@@ -2716,6 +2752,15 @@ impl CompressedTileStream {
                 }
             };
             _ = tiles_tx.send(Ok(tile));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            drop(tiles_tx);
+            on_stream(Self {
+                header,
+                tiles: tiles_rx,
+            })
+            .location(loc!())?;
         }
         Ok(TileStreamReadOutcome::Completed)
     }
