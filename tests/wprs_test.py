@@ -59,7 +59,10 @@ class _WprsTestCase(unittest.TestCase):
     super().setUp()
     wprs.clear_caches()
     self.addCleanup(wprs.clear_caches)
-    self.runtime_dir = self.enter_context(tempfile.TemporaryDirectory())
+    runtime_base = '/tmp' if sys.platform == 'darwin' else None
+    self.runtime_dir = self.enter_context(
+        tempfile.TemporaryDirectory(dir=runtime_base, prefix='w')
+    )
     self.state_dir = self.enter_context(tempfile.TemporaryDirectory())
     self.config_dir = self.enter_context(tempfile.TemporaryDirectory())
     self.enter_context(
@@ -97,7 +100,11 @@ class SshArgsAndHashingTest(_WprsTestCase):
         ],
     )
 
-    other_dir = self.enter_context(tempfile.TemporaryDirectory())
+    other_dir = self.enter_context(
+        tempfile.TemporaryDirectory(
+            dir='/tmp' if sys.platform == 'darwin' else None, prefix='w'
+        )
+    )
     self.enter_context(
         mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': other_dir})
     )
@@ -1359,7 +1366,7 @@ class StartRemoteCommandAndQuotingTest(_WprsTestCase):
         )
     )
 
-    args = self.parse_args(['myhost', 'attach'])
+    args = self.parse_args(['--audio-forwarding=true', 'myhost', 'attach'])
     wprs.forward_sockets(args)
 
     self.assertEqual(
@@ -1453,7 +1460,7 @@ class StartRemoteCommandAndQuotingTest(_WprsTestCase):
         )
     )
 
-    args = self.parse_args(['myhost', 'attach'])
+    args = self.parse_args(['--audio-forwarding=true', 'myhost', 'attach'])
     wprs.cancel_socket_forwards(args)
 
     self.assertEqual(
@@ -1539,7 +1546,7 @@ class AttachAndRetryTest(_WprsTestCase):
             return_value='hash1',
         )
     )
-    args = self.parse_args(['myhost', 'attach'])
+    args = self.parse_args(['--audio-forwarding=true', 'myhost', 'attach'])
     wprs_sock = wprs.get_wprs_socket_path(args)
     audio_sock = wprs.get_audiofwd_socket_path(args)
     ctrl_sock = wprs.get_wprs_control_socket_path(args)
@@ -1633,7 +1640,7 @@ class AttachAndRetryTest(_WprsTestCase):
             return_value='hash2',
         )
     )
-    args = self.parse_args(['myhost', 'attach'])
+    args = self.parse_args(['--audio-forwarding=true', 'myhost', 'attach'])
     wprs_sock = wprs.get_wprs_socket_path(args)
     audio_sock = wprs.get_audiofwd_socket_path(args)
     ctrl_sock = wprs.get_wprs_control_socket_path(args)
@@ -1782,7 +1789,7 @@ class AttachAndRetryTest(_WprsTestCase):
         mock.patch.object(wprs, 'maybe_start_audiofwd', autospec=True)
     )
 
-    args = self.parse_args(['myhost', 'attach'])
+    args = self.parse_args(['--audio-forwarding=true', 'myhost', 'attach'])
     caps = wprs.attach(args)
 
     self.assertEqual(caps, expected_caps)
@@ -1845,7 +1852,7 @@ class AttachAndRetryTest(_WprsTestCase):
         mock.patch.object(wprs, 'maybe_start_audiofwd', autospec=True)
     )
 
-    args = self.parse_args(['myhost', 'attach'])
+    args = self.parse_args(['--audio-forwarding=true', 'myhost', 'attach'])
     wprs.attach(args)
 
     self.assertEqual(mock_cancel.mock_calls, [])
@@ -1907,7 +1914,7 @@ class AttachAndRetryTest(_WprsTestCase):
         mock.patch.object(wprs, 'maybe_start_audiofwd', autospec=True)
     )
 
-    args = self.parse_args(['myhost', 'attach'])
+    args = self.parse_args(['--audio-forwarding=true', 'myhost', 'attach'])
     wprs.attach(args)
 
     self.assertEqual(mock_cancel.mock_calls, [])
@@ -2025,6 +2032,7 @@ class AttachAndRetryTest(_WprsTestCase):
 
     args = self.parse_args([
         '--title-prefix-fqdn=true',
+        '--audio-forwarding=true',
         f'--audiofwd-path={fake_audiofwd}',
         'myhost',
         'run',
@@ -3647,10 +3655,15 @@ class LocalDirectConnectionTest(_WprsTestCase):
     )
     self.assertEqual(wprs.local_wprsd_socket_dir(), run_user_dir)
 
-    # 6. Otherwise falls back to socket_dir() (TMPDIR).
+    # 6. Otherwise falls back to socket_dir() (TMPDIR on Linux, TMPDIR/wprs-<uid> on macOS).
     mock_isdir.side_effect = lambda _p: False
     mock_access.side_effect = lambda _p, _m: False
+    self.enter_context(mock.patch.object(sys, 'platform', 'linux'))
     self.assertEqual(wprs.local_wprsd_socket_dir(), tmp_root)
+    self.enter_context(mock.patch.object(sys, 'platform', 'darwin'))
+    self.assertEqual(
+        wprs.local_wprsd_socket_dir(), os.path.join(tmp_root, 'wprs-424242')
+    )
 
   def test_local_attach_fails_fast_when_wprs_sock_missing(self) -> None:
     mock_run = self.enter_context(
@@ -8879,7 +8892,9 @@ class DirectTransportTest(_WprsTestCase):
 
     # 1. Default `--quic` (`--quic-fallback=true`): forwards fallback SSH socket
     #    and passes both `--socket=quic://...` and `--fallback-socket=...`.
-    args_fb = self.parse_args(['--quic', 'myhost', 'attach'])
+    args_fb = self.parse_args(
+        ['--quic', '--audio-forwarding=true', 'myhost', 'attach']
+    )
     caps = wprs.attach(args_fb)
     self.assertEqual(
         caps, wprs.Capabilities(xwayland=True, xwayland_display=100)
@@ -8929,7 +8944,7 @@ class DirectTransportTest(_WprsTestCase):
         ],
     )
 
-    # 3. `--quic --quic-fallback=false` with default audio forwarding forwards
+    # 3. `--quic --quic-fallback=false` with audio forwarding enabled forwards
     #    ONLY audiofwd (`forward_wprs_socket=False`) and starts audiofwd.
     mock_forward.reset_mock()
     mock_maybe_start.reset_mock()
@@ -8937,6 +8952,7 @@ class DirectTransportTest(_WprsTestCase):
     args_audio = self.parse_args([
         '--quic',
         '--quic-fallback=false',
+        '--audio-forwarding=true',
         'myhost',
         'attach',
     ])
@@ -9005,7 +9021,9 @@ class DirectTransportTest(_WprsTestCase):
     # 1. Local wprsc missing `quic` feature: `--transport=auto` falls back to SSH,
     #    while `--quic --quic-fallback=false` raises loudly.
     err_buf = io.StringIO()
-    args_auto = self.parse_args(['--transport=auto', 'myhost', 'attach'])
+    args_auto = self.parse_args(
+        ['--transport=auto', '--audio-forwarding=true', 'myhost', 'attach']
+    )
     with contextlib.redirect_stderr(err_buf):
       wprs.attach(args_auto)
 
@@ -9036,7 +9054,9 @@ class DirectTransportTest(_WprsTestCase):
     mock_probe.return_value = ('33' * 32, None)
 
     err_buf2 = io.StringIO()
-    args_fb = self.parse_args(['--quic', 'myhost', 'attach'])
+    args_fb = self.parse_args(
+        ['--quic', '--audio-forwarding=true', 'myhost', 'attach']
+    )
     with contextlib.redirect_stderr(err_buf2):
       wprs.attach(args_fb)
 
@@ -9195,7 +9215,8 @@ class FidofwdAndLauncherConfigTest(_WprsTestCase):
     )
     wprs.attach(args)
     self.assertEqual(mock_start_fido.mock_calls, [])
-    self.assertEqual(mock_start_audio.mock_calls, [mock.call(args)])
+    expected_audio_calls = [mock.call(args)] if sys.platform != 'darwin' else []
+    self.assertEqual(mock_start_audio.mock_calls, expected_audio_calls)
 
   def test_launcher_config_default_explicit_and_cli_precedence(self) -> None:
     self.assertEqual(
@@ -9493,6 +9514,7 @@ class FidofwdAndLauncherConfigTest(_WprsTestCase):
     )
 
     args = self.parse_args([
+        '--audio-forwarding=true',
         '--fido-forwarding=true',
         '--fidofwd-remote-socket=/run/fidofwd/custom.sock',
         'myhost',
@@ -10370,6 +10392,11 @@ class AudiofwdIntegrationTest(_WprsTestCase):
   def test_audio_defaults_enabled_disable_flag_and_legacy_pulseaudio_removed(
       self,
   ) -> None:
+    self.enter_context(mock.patch.object(sys, 'platform', 'darwin'))
+    darwin_args = self.parse_args(['myhost', 'attach'])
+    self.assertFalse(darwin_args.audio_forwarding)
+
+    self.enter_context(mock.patch.object(sys, 'platform', 'linux'))
     args = self.parse_args(['myhost', 'attach'])
     self.assertTrue(args.audio_forwarding)
     self.assertEqual(args.audiofwd_path, 'audiofwd')
@@ -10604,7 +10631,7 @@ class AudiofwdIntegrationTest(_WprsTestCase):
     )
     for dest in destinations:
       with self.subTest(destination=dest):
-        args = self.parse_args([dest, 'attach'])
+        args = self.parse_args(['--audio-forwarding=true', dest, 'attach'])
         self.assertTrue(args.audio_forwarding)
         self.assertEqual(wprs.attach(args), expected_caps)
         # Direct call to maybe_start_audiofwd is also a clean no-op.
@@ -10645,7 +10672,9 @@ class AudiofwdIntegrationTest(_WprsTestCase):
     )
 
     # 1. Default dynamic `<remote_dir>/audiofwd.sock`.
-    args_default = self.parse_args(['myhost', 'attach'])
+    args_default = self.parse_args(
+        ['--audio-forwarding=true', 'myhost', 'attach']
+    )
     wprs_sock = wprs.get_wprs_socket_path(args_default)
     audio_sock = wprs.get_audiofwd_socket_path(args_default)
     self.assertEqual(
@@ -10691,6 +10720,7 @@ class AudiofwdIntegrationTest(_WprsTestCase):
     mock_run.reset_mock()
     mock_remote_dir.reset_mock()
     args_custom = self.parse_args([
+        '--audio-forwarding=true',
         '--audiofwd-remote-socket=/run/custom/audiofwd.sock',
         'myhost',
         'attach',
@@ -10961,6 +10991,7 @@ class AudiofwdIntegrationTest(_WprsTestCase):
     args = self.parse_args([
         '--quic',
         '--quic-fallback=false',
+        '--audio-forwarding=true',
         f'--audiofwd-path={fake_audiofwd}',
         '--audiofwd-args=--bitrate-kbps 192 --dtx=false',
         'myhost',
@@ -11091,6 +11122,7 @@ class AudiofwdIntegrationTest(_WprsTestCase):
     )
 
     args = self.parse_args([
+        '--audio-forwarding=true',
         f'--audiofwd-path={fake_audiofwd}',
         '--audiofwd-args=--min-jitter-ms=60',
         'myhost',
@@ -11185,9 +11217,12 @@ class AudiofwdIntegrationTest(_WprsTestCase):
         )
     )
     missing_bin = os.path.join(self.runtime_dir, 'no-such-audiofwd')
-    args_missing = self.parse_args(
-        [f'--audiofwd-path={missing_bin}', 'myhost', 'attach']
-    )
+    args_missing = self.parse_args([
+        '--audio-forwarding=true',
+        f'--audiofwd-path={missing_bin}',
+        'myhost',
+        'attach',
+    ])
     with self.assertRaisesRegex(
         FileNotFoundError,
         f'{re.escape(missing_bin)}.*{re.escape("audiofwd/")}'
@@ -11201,9 +11236,12 @@ class AudiofwdIntegrationTest(_WprsTestCase):
       f.write('not executable\n')
 
     os.chmod(non_exec, 0o644)
-    args_non_exec = self.parse_args(
-        [f'--audiofwd-path={non_exec}', 'myhost', 'attach']
-    )
+    args_non_exec = self.parse_args([
+        '--audio-forwarding=true',
+        f'--audiofwd-path={non_exec}',
+        'myhost',
+        'attach',
+    ])
     with self.assertRaisesRegex(
         FileNotFoundError,
         f'{re.escape(non_exec)}.*{re.escape("audiofwd/")}'
@@ -11230,9 +11268,12 @@ class AudiofwdIntegrationTest(_WprsTestCase):
             side_effect=subprocess.CalledProcessError(1, ['systemd-run']),
         )
     )
-    args_sysd = self.parse_args(
-        [f'--audiofwd-path={fake_audiofwd}', 'myhost', 'attach']
-    )
+    args_sysd = self.parse_args([
+        '--audio-forwarding=true',
+        f'--audiofwd-path={fake_audiofwd}',
+        'myhost',
+        'attach',
+    ])
     with self.assertRaisesRegex(
         RuntimeError,
         f'{re.escape("wprs-audiofwd-cafebabe1234.service")}'
@@ -11577,6 +11618,7 @@ class AudiofwdIntegrationTest(_WprsTestCase):
     self._write_json(
         wprs.default_config_file_path(),
         {
+            'audio_forwarding': True,
             'mic_forwarding': True,
             'mic_device': 'alsa_input.usb-mic',
             'mic_bitrate_kbps': 48,
@@ -11706,6 +11748,7 @@ class AudiofwdIntegrationTest(_WprsTestCase):
     )
     for dest in ('localhost', 'unix:///tmp/wprs.sock', 'tcp://127.0.0.1:4444'):
       local_args = self.parse_args([
+          '--audio-forwarding=true',
           '--mic-forwarding=true',
           '--mic-device=alsa_input.usb',
           '--mic-bitrate-kbps=32',
@@ -11748,6 +11791,7 @@ class AudiofwdIntegrationTest(_WprsTestCase):
 
     # 1. Start with --mic-forwarding=true + device + bitrate -> passes all flags.
     args_mic_on = self.parse_args([
+        '--audio-forwarding=true',
         f'--audiofwd-path={fake_audiofwd}',
         '--mic-forwarding=true',
         '--mic-device=alsa_input.usb',
@@ -11836,6 +11880,7 @@ class AudiofwdIntegrationTest(_WprsTestCase):
 
     # 2. Toggling to --mic-forwarding=false stops old audiofwd and restarts without --mic!
     args_mic_off = self.parse_args([
+        '--audio-forwarding=true',
         f'--audiofwd-path={fake_audiofwd}',
         '--mic-forwarding=false',
         '--mic-device=alsa_input.usb',
@@ -13003,6 +13048,308 @@ class ShellfwdIntegrationTest(_WprsTestCase):
     )
 
     _ = mock_pid_alive
+
+
+class MacOsWawonaLauncherTest(_WprsTestCase):
+  """Tests macOS (darwin) runtime-dir, sun_path, and non-systemd supervision."""
+
+  def test_macos_socket_dir_fallback_private_dir_and_symlink_rejection(
+      self,
+  ) -> None:
+    tmp_root = self.enter_context(tempfile.TemporaryDirectory())
+    uid = os.getuid()
+    self.enter_context(mock.patch.object(sys, 'platform', 'darwin'))
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {'XDG_RUNTIME_DIR': '', 'TMPDIR': tmp_root},
+            clear=False,
+        )
+    )
+
+    expected_dir = os.path.join(tmp_root, f'wprs-{uid}')
+    self.assertEqual(wprs.socket_dir(), expected_dir)
+
+    created = wprs._ensure_runtime_socket_dir()
+    self.assertEqual(created, expected_dir)
+    self.assertTrue(os.path.isdir(expected_dir))
+    self.assertEqual(stat.S_IMODE(os.lstat(expected_dir).st_mode), 0o700)
+
+    # Explicit XDG_RUNTIME_DIR still takes precedence on macOS.
+    explicit_xdg = os.path.join(tmp_root, 'custom-xdg')
+    os.mkdir(explicit_xdg, 0o700)
+    self.enter_context(
+        mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': explicit_xdg})
+    )
+    self.assertEqual(wprs.socket_dir(), explicit_xdg)
+
+    # Reject a pre-existing symlink at the fallback directory path.
+    os.rmdir(expected_dir)
+    target_dir = os.path.join(tmp_root, 'symlink-target')
+    os.mkdir(target_dir, 0o755)
+    os.symlink(target_dir, expected_dir)
+    self.enter_context(mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': ''}))
+    with self.assertRaisesRegex(PermissionError, 'symlink'):
+      wprs._ensure_runtime_socket_dir()
+
+  def test_macos_long_tmpdir_truncates_hashed_sockets_and_ssh_control_path(
+      self,
+  ) -> None:
+    long_tmpdir = '/var/folders/ab/cdefghijklmnopqrstuvwxyz123456/T'
+    dest_hash = 'a1b2c3d4e5f60718' * 4
+    uid = os.getuid()
+
+    self.enter_context(mock.patch.object(sys, 'platform', 'darwin'))
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {'XDG_RUNTIME_DIR': '', 'TMPDIR': long_tmpdir},
+            clear=False,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+
+    args = self.parse_args(['myhost', 'attach'])
+    wprs_sock = wprs.get_wprs_socket_path(args)
+    ctrl_sock = wprs.get_wprs_control_socket_path(args)
+    audio_sock = wprs.get_audiofwd_socket_path(args)
+    fido_sock = wprs.get_fidofwd_socket_path(args)
+    shell_sock = wprs.get_shellfwd_socket_path(args)
+
+    expected_base = os.path.join(long_tmpdir, f'wprs-{uid}')
+    self.assertEqual(
+        wprs_sock, os.path.join(expected_base, f'wprs_{dest_hash[:16]}.sock')
+    )
+    self.assertEqual(
+        ctrl_sock,
+        os.path.join(expected_base, f'wprsc-ctrl_{dest_hash[:16]}.sock'),
+    )
+    for sock_path in (wprs_sock, ctrl_sock, audio_sock, fido_sock, shell_sock):
+      self.assertLessEqual(len(os.fsencode(sock_path)), 103)
+
+    # OpenSSH `%C` expands by 57 bytes, so long macOS TMPDIR falls back to /tmp.
+    control_dir = wprs._ssh_control_socket_dir()
+    self.assertEqual(control_dir, os.path.join('/tmp', f'wprs-ssh-{uid}'))
+    control_path = wprs._ssh_control_path()
+    self.assertEqual(control_path, os.path.join(control_dir, 'wprs-%C'))
+    self.assertIn(f'ControlPath={control_path}', wprs.ssh_common_args())
+    expanded_control_len = (
+        len(os.fsencode(control_path.removesuffix('%C'))) + 57
+    )
+    self.assertLessEqual(expanded_control_len, 103)
+
+    # Linux never truncates socket hashes or moves ControlPath out of socket_dir.
+    self.enter_context(mock.patch.object(sys, 'platform', 'linux'))
+    self.assertEqual(
+        wprs.get_wprs_control_socket_path(args),
+        os.path.join(long_tmpdir, f'wprsc-ctrl_{dest_hash}.sock'),
+    )
+    self.assertEqual(
+        wprs._ssh_control_path(),
+        os.path.join(long_tmpdir, 'ssh', 'wprs-%C'),
+    )
+
+  def test_macos_has_systemd_user_and_is_pid_alive_without_proc(self) -> None:
+    self.enter_context(mock.patch.object(sys, 'platform', 'darwin'))
+    self.enter_context(
+        mock.patch.object(shutil, 'which', autospec=True, return_value=None)
+    )
+    self.assertFalse(wprs.has_systemd_user())
+
+    mock_isdir = self.enter_context(
+        mock.patch.object(
+            os.path,
+            'isdir',
+            autospec=True,
+            side_effect=AssertionError('/proc should not be queried on darwin'),
+        )
+    )
+    mock_kill = self.enter_context(
+        mock.patch.object(os, 'kill', autospec=True, return_value=None)
+    )
+    self.assertTrue(wprs.is_pid_alive(7777))
+    mock_kill.side_effect = PermissionError()
+    self.assertTrue(wprs.is_pid_alive(7777))
+    mock_kill.side_effect = ProcessLookupError()
+    self.assertFalse(wprs.is_pid_alive(7777))
+    self.assertEqual(mock_isdir.mock_calls, [])
+
+  def test_macos_detached_supervision_info_and_detach(self) -> None:
+    tmp_root = self.enter_context(
+        tempfile.TemporaryDirectory(dir='/tmp', prefix='wm')
+    )
+    dest_hash = '0123456789abcdef' * 4
+    self.enter_context(mock.patch.object(sys, 'platform', 'darwin'))
+    self.enter_context(
+        mock.patch.dict(
+            os.environ,
+            {'XDG_RUNTIME_DIR': '', 'TMPDIR': tmp_root},
+            clear=False,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value=dest_hash,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'has_systemd_user', autospec=True, return_value=False
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs, 'check_ssh_tunnel', autospec=True, return_value=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'prepare_remote_attach',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'remote_socket_dir',
+            autospec=True,
+            return_value='/run/user/1000',
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'query_capabilities',
+            autospec=True,
+            return_value=wprs.Capabilities(xwayland=False),
+        )
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(
+            subprocess,
+            'run',
+            autospec=True,
+            return_value=subprocess.CompletedProcess(args=['ssh'], returncode=0),
+        )
+    )
+    wprsc_proc = mock.create_autospec(subprocess.Popen, instance=True)
+    wprsc_proc.pid = 8421
+    mock_popen = self.enter_context(
+        mock.patch.object(
+            subprocess, 'Popen', autospec=True, return_value=wprsc_proc
+        )
+    )
+
+    args = self.parse_args(['myhost', 'attach'])
+    self.assertFalse(args.audio_forwarding)
+    wprs.attach(args)
+
+    # Only wprs.sock is forwarded and only detached wprsc is spawned (no audiofwd).
+    self.assertEqual(len(mock_run.mock_calls), 1)
+    forward_cmd = mock_run.mock_calls[0].args[0]
+    self.assertFalse(any('audiofwd' in tok for tok in forward_cmd))
+    self.assertEqual(len(mock_popen.mock_calls), 1)
+    self.assertEqual(mock_popen.mock_calls[0].args[0][0], 'wprsc')
+
+    session_entry = wprs.find_session_by_hash(dest_hash)
+    assert session_entry is not None
+    _, record = session_entry
+    self.assertEqual(record.supervisor, 'detached')
+    self.assertEqual(record.pid, 8421)
+    self.assertIsNone(record.audiofwd_pid)
+
+    # `wprs info` reports the active detached session without touching /proc.
+    self.enter_context(
+        mock.patch.object(wprs, 'is_pid_alive', autospec=True, return_value=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_local_binary',
+            autospec=True,
+            return_value={'path': '/opt/homebrew/bin/wprsc', 'error': None},
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_resolve_local_wprsd_binary_path',
+            autospec=True,
+            return_value=None,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_check_ssh_control_master_silent',
+            autospec=True,
+            return_value=True,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            '_probe_remote_doctor',
+            autospec=True,
+            return_value={'reachable': False, 'error': 'skipped'},
+        )
+    )
+    snap, _ = wprs.collect_info_snapshot(self.parse_args(['info', 'myhost']))
+    self.assertEqual(snap['local']['session']['supervisor'], 'detached')
+    self.assertTrue(snap['local']['session']['alive'])
+    self.assertEqual(snap['local']['session']['pid'], 8421)
+
+    # `wprs detach` stops detached wprsc, exits SSH ControlMaster, and cleans record.
+    mock_stop_pid = self.enter_context(
+        mock.patch.object(wprs, 'stop_detached_pid', autospec=True)
+    )
+    wprs.detach(self.parse_args(['myhost', 'detach']))
+    self.assertEqual(mock_stop_pid.mock_calls, [mock.call(8421)])
+    self.assertIsNone(wprs.find_session_by_hash(dest_hash))
+
+  def test_macos_explicit_audio_forwarding_enabled_fails_loudly_without_binary(
+      self,
+  ) -> None:
+    self.enter_context(mock.patch.object(sys, 'platform', 'darwin'))
+    self.enter_context(
+        mock.patch.object(
+            wprs,
+            'get_hashed_destination_params',
+            autospec=True,
+            return_value='darwin_audio_hash',
+        )
+    )
+
+    default_args = self.parse_args(['myhost', 'attach'])
+    self.assertFalse(default_args.audio_forwarding)
+    # Disabled by default -> no-op even when audiofwd binary is absent.
+    wprs.maybe_start_audiofwd(default_args)
+
+    missing_bin = os.path.join(self.runtime_dir, 'missing-audiofwd')
+    explicit_args = self.parse_args([
+        '--audio-forwarding=true',
+        f'--audiofwd-path={missing_bin}',
+        'myhost',
+        'attach',
+    ])
+    self.assertTrue(explicit_args.audio_forwarding)
+    with self.assertRaisesRegex(
+        FileNotFoundError,
+        f'{re.escape(missing_bin)}.*{re.escape("--audio-forwarding=false")}',
+    ):
+      wprs.maybe_start_audiofwd(explicit_args)
 
 
 if __name__ == '__main__':

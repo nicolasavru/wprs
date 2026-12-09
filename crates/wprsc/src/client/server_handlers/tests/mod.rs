@@ -5712,3 +5712,55 @@ fn make_client_surface_state(
         xdg_surface_state: None,
     }
 }
+
+/// Creates a seeked-to-0 temporary backing file populated with `bytes`, using
+/// `memfd_create` on Linux and an immediately unlinked `0o600` temp file on
+/// non-Linux Unix targets.
+fn create_temp_keymap_file(bytes: &[u8]) -> File {
+    use std::io::Seek;
+    use std::io::SeekFrom;
+    use std::io::Write;
+
+    #[cfg(target_os = "linux")]
+    let mut file = {
+        let fd = nix::sys::memfd::memfd_create(
+            c"wprs-test-keymap",
+            nix::sys::memfd::MFdFlags::MFD_CLOEXEC,
+        )
+        .unwrap();
+        File::from(fd)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut file = {
+        use std::env;
+        use std::fs;
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::process;
+        use std::sync::atomic::AtomicU64;
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let pid = process::id();
+        loop {
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(".wprsc-test-keymap-{pid}-{seq}"));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => {
+                    let _ = fs::remove_file(&path);
+                    break file;
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("Failed to create temp keymap file: {err}"),
+            }
+        }
+    };
+    file.write_all(bytes).unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file
+}

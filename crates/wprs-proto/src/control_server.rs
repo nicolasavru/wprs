@@ -18,13 +18,14 @@
 //! [`MAX_CONTROL_LINE_BYTES`]) and receive newline-terminated JSON responses
 //! containing `{ "status": "Ok" | "Err", "payload": "..." }`.
 
-use std::fs;
+use std::fs::DirBuilder;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::io::BufWriter;
 use std::io::Read;
 use std::io::Write;
 use std::net::Shutdown;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
@@ -744,7 +745,11 @@ where
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).location(loc!())?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .location(loc!())?;
     }
     let (listener, socket_guard) = utils::bind_user_socket_owned(path).location(loc!())?;
     let active_clients = Arc::new(AtomicUsize::new(0));

@@ -44,6 +44,7 @@ use calloop::generic::Generic;
 use calloop::timer::TimeoutAction;
 use calloop::timer::Timer;
 use nix::fcntl::FcntlArg;
+use nix::fcntl::FdFlag;
 use nix::fcntl::OFlag;
 use nix::fcntl::fcntl;
 use nix::unistd;
@@ -101,6 +102,17 @@ pub trait PipePumpHost: Sized + 'static {
     fn pipe_pump_mut(&mut self) -> &mut PipePump<Self>;
 }
 
+/// Marks `fd` close-on-exec (`FD_CLOEXEC`) while preserving all other
+/// descriptor flags.
+pub fn set_cloexec(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let raw_flags = fcntl(fd, FcntlArg::F_GETFD).map_err(io::Error::from)?;
+    let flags = FdFlag::from_bits_retain(raw_flags);
+    if !flags.contains(FdFlag::FD_CLOEXEC) {
+        fcntl(fd, FcntlArg::F_SETFD(flags | FdFlag::FD_CLOEXEC)).map_err(io::Error::from)?;
+    }
+    Ok(())
+}
+
 /// Marks `fd` non-blocking while preserving all existing open-file-description
 /// flags.
 pub fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
@@ -112,12 +124,46 @@ pub fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates a `CLOEXEC` pipe portably across Linux (`pipe2(O_CLOEXEC)`) and
+/// non-Linux Unix (`pipe()` followed by `fcntl(F_SETFD, FD_CLOEXEC)` on both
+/// ends, closing both descriptors if `fcntl` fails).
+pub fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    #[cfg(target_os = "linux")]
+    {
+        unistd::pipe2(OFlag::O_CLOEXEC).map_err(io::Error::from)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (read_fd, write_fd) = unistd::pipe().map_err(io::Error::from)?;
+        set_cloexec(read_fd.as_fd())?;
+        set_cloexec(write_fd.as_fd())?;
+        Ok((read_fd, write_fd))
+    }
+}
+
+/// Creates a `CLOEXEC` pipe with both ends marked `O_NONBLOCK` (atomic
+/// `pipe2(O_NONBLOCK | O_CLOEXEC)` on Linux, portable POSIX `pipe()` +
+/// `fcntl` on non-Linux Unix).
+pub fn create_nonblocking_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    #[cfg(target_os = "linux")]
+    {
+        unistd::pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).map_err(io::Error::from)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (read_fd, write_fd) = create_cloexec_pipe()?;
+        set_nonblocking(read_fd.as_fd())?;
+        set_nonblocking(write_fd.as_fd())?;
+        Ok((read_fd, write_fd))
+    }
+}
+
 /// Creates a `CLOEXEC` pipe whose read end is marked `O_NONBLOCK` for
 /// [`PipePump::start_read`] while keeping the write end blocking so external
 /// Wayland clients calling blocking `write_all` do not observe unexpected
 /// `EAGAIN`.
 pub fn create_nonblocking_read_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let (read_fd, write_fd) = unistd::pipe2(OFlag::O_CLOEXEC).map_err(io::Error::from)?;
+    let (read_fd, write_fd) = create_cloexec_pipe()?;
     set_nonblocking(read_fd.as_fd())?;
     Ok((read_fd, write_fd))
 }

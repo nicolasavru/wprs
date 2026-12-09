@@ -34,7 +34,6 @@ use smithay_client_toolkit::shell::xdg::popup;
 use smithay_client_toolkit::shell::xdg::window::Window;
 use smithay_client_toolkit::shell::xdg::window::WindowDecorations;
 use smithay_client_toolkit::shm::Shm;
-use smithay_client_toolkit::shm::raw::RawPool;
 
 use crate::client::HostToplevelTagManager;
 use crate::client::HostXdgDialog;
@@ -49,6 +48,7 @@ use crate::client::WprsClientState;
 use crate::client::find_output;
 use crate::client::host_color::Rgba8;
 use crate::client::icon_badge::composite_icon_badge;
+use crate::client::shm_pool::PortableRawPool;
 use crate::client::toplevel_tag::ToplevelTagAction;
 use crate::client::toplevel_tag::plan_toplevel_tag_update;
 use crate::client::window_border::BorderSyncContext;
@@ -160,7 +160,7 @@ impl DragResizePacer {
 struct HostToplevelIcon {
     icon: XdgToplevelIconV1,
     buffers: Vec<WlBuffer>,
-    _pool: Option<RawPool>,
+    _pool: Option<PortableRawPool>,
 }
 
 impl HostToplevelIcon {
@@ -177,7 +177,7 @@ impl HostToplevelIcon {
         let total_bytes: usize = icon.buffers.iter().map(|b| b.data.len()).sum();
         let mut pool = if total_bytes > 0 {
             Some(
-                RawPool::new(total_bytes, shm_state)
+                PortableRawPool::new(total_bytes, shm_state)
                     .context(loc!(), "failed to create shm pool for toplevel icon")?,
             )
         } else {

@@ -647,7 +647,7 @@ fn test_force_and_allow_force_disconnect_cli_parsing() {
             .run_inner(&["--socket", "vsock://host:5000"][..])
             .unwrap(),
         Some(TransportEndpoint::Vsock {
-            cid: vsock::VMADDR_CID_HOST,
+            cid: crate::transport::VSOCK_CID_HOST,
             port: 5000,
         })
     );

@@ -64,6 +64,7 @@ use crate::serialization::wayland::DataToTransfer;
 pub use crate::serialization::wayland::FileDropMessage;
 pub use crate::serialization::wayland::FileDropMimeKind;
 use crate::serialization::wayland::TransferId;
+use crate::state_dir;
 
 /// RFC 2483 URI list MIME type used by cross-application file drag-and-drop.
 pub const MIME_URI_LIST: &str = "text/uri-list";
@@ -1019,12 +1020,16 @@ pub enum FileDropOutcome {
 }
 
 /// Returns the default user-private drop staging base directory:
-/// `$XDG_RUNTIME_DIR/wprs-drops`, falling back to `$TMPDIR/wprs-drops-<uid>`.
+/// `$XDG_RUNTIME_DIR/wprs-drops`, falling back to `<tmpdir>/wprs-<uid>/wprs-drops`
+/// on macOS and `$TMPDIR/wprs-drops-<uid>` on other platforms.
 pub fn default_drop_staging_dir() -> PathBuf {
     if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR")
         && !runtime_dir.is_empty()
     {
         return PathBuf::from(runtime_dir).join("wprs-drops");
+    }
+    if cfg!(target_os = "macos") {
+        return state_dir::default_runtime_dir().join("wprs-drops");
     }
     let uid = Uid::effective().as_raw();
     env::temp_dir().join(format!("wprs-drops-{uid}"))
@@ -1047,13 +1052,20 @@ fn ensure_secure_dir_0700(dir: &Path, create_parents: bool) -> Result<()> {
             }
         },
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            if create_parents && let Some(parent) = dir.parent() {
-                fs::create_dir_all(parent).with_context(loc!(), || {
-                    format!(
-                        "Failed to create parent directory for file-drop staging dir {}.",
-                        dir.display()
-                    )
-                })?;
+            if create_parents
+                && let Some(parent) = dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .with_context(loc!(), || {
+                        format!(
+                            "Failed to create parent directory for file-drop staging dir {}.",
+                            dir.display()
+                        )
+                    })?;
             }
             match DirBuilder::new().mode(0o700).create(dir) {
                 Ok(()) => {},

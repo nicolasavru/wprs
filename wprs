@@ -127,7 +127,43 @@ def xdg_runtime_dir() -> str | None:
 
 
 def socket_dir() -> str:
-  return xdg_runtime_dir() or os.getenv('TMPDIR') or '/tmp'
+  if xrd := xdg_runtime_dir():
+    return xrd
+
+  tmpdir = os.getenv('TMPDIR') or '/tmp'
+  if sys.platform == 'darwin':
+    return os.path.join(tmpdir, f'wprs-{os.getuid()}')
+
+  return tmpdir
+
+
+def _ensure_private_dir(path: str) -> None:
+  clean = path.rstrip(os.path.sep) or os.path.sep
+  if not os.path.lexists(clean):
+    os.makedirs(clean, mode=0o700, exist_ok=True)
+
+  st = os.lstat(clean)
+  if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise PermissionError(
+        f'Refusing to use non-directory or symlink path {clean!r}.'
+    )
+
+  if st.st_uid != os.getuid():
+    raise PermissionError(
+        f'Refusing to use directory {clean!r} owned by uid {st.st_uid}.'
+    )
+
+  os.chmod(clean, 0o700)
+
+
+def _ensure_runtime_socket_dir() -> str:
+  runtime_dir = socket_dir()
+  if sys.platform == 'darwin' and not xdg_runtime_dir():
+    _ensure_private_dir(runtime_dir)
+  else:
+    os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
+
+  return runtime_dir
 
 
 def local_wprsd_socket_dir() -> str:
@@ -180,11 +216,6 @@ def sessions_dir() -> str:
   return os.path.join(socket_dir(), 'wprs', 'sessions')
 
 
-def _ensure_private_dir(path: str) -> None:
-  os.makedirs(path, mode=0o700, exist_ok=True)
-  os.chmod(path, 0o700)
-
-
 def unlink_if_exists(path: str) -> None:
   try:
     os.unlink(path)
@@ -203,8 +234,30 @@ def _resolve_binary_path(binary_arg: str) -> str | None:
     return shutil.which(binary_arg)
 
 
+_MACOS_UNIX_SUN_PATH_MAX = 103
+# OpenSSH `%C` expands to 40 hex chars plus a 17-char temporary bind suffix.
+_OPENSSH_CONTROL_EXPANSION_LEN = 57
+
+
+def _ssh_control_socket_dir() -> str:
+  default_dir = os.path.join(socket_dir(), 'ssh')
+  if sys.platform == 'darwin':
+    expanded_len = (
+        len(os.fsencode(os.path.join(default_dir, 'wprs-')))
+        + _OPENSSH_CONTROL_EXPANSION_LEN
+    )
+    if expanded_len > _MACOS_UNIX_SUN_PATH_MAX:
+      return os.path.join('/tmp', f'wprs-ssh-{os.getuid()}')
+
+  return default_dir
+
+
+def _ssh_control_path() -> str:
+  return os.path.join(_ssh_control_socket_dir(), 'wprs-%C')
+
+
 def ssh_common_args() -> list[str]:
-  control_path = os.path.join(socket_dir(), 'ssh', 'wprs-%C')
+  control_path = _ssh_control_path()
   return [
       'ssh',
       '-o', 'ControlMaster=auto',
@@ -453,25 +506,33 @@ def _ssh_command_prefix(args: argparse.Namespace) -> list[str]:
   )
 
 
+def _hashed_socket_path(prefix: str, destination_hash: str) -> str:
+  base_dir = socket_dir()
+  full_path = os.path.join(base_dir, f'{prefix}_{destination_hash}.sock')
+  if (
+      sys.platform == 'darwin'
+      and len(os.fsencode(full_path)) > _MACOS_UNIX_SUN_PATH_MAX
+  ):
+    return os.path.join(base_dir, f'{prefix}_{destination_hash[:16]}.sock')
+  else:
+    return full_path
+
+
 def get_wprs_socket_path(args: argparse.Namespace) -> str:
   if is_local_destination(args):
     return os.path.join(local_wprsd_socket_dir(), 'wprs.sock')
   elif is_direct_transport_destination(args):
     return _canonical_direct_destination(args.destination)
   else:
-    return os.path.join(
-        socket_dir(), f'wprs_{get_hashed_destination_params(args)}.sock'
-    )
+    return _hashed_socket_path('wprs', get_hashed_destination_params(args))
 
 
 def get_wprs_control_socket_path(args: argparse.Namespace) -> str:
-  return os.path.join(
-      socket_dir(), f'wprsc-ctrl_{get_hashed_destination_params(args)}.sock'
-  )
+  return _hashed_socket_path('wprsc-ctrl', get_hashed_destination_params(args))
 
 
 def _fidofwd_socket_path_for_hash(destination_hash: str) -> str:
-  return os.path.join(socket_dir(), f'fidofwd_{destination_hash}.sock')
+  return _hashed_socket_path('fidofwd', destination_hash)
 
 
 def get_fidofwd_socket_path(args: argparse.Namespace) -> str:
@@ -479,7 +540,7 @@ def get_fidofwd_socket_path(args: argparse.Namespace) -> str:
 
 
 def _audiofwd_socket_path_for_hash(destination_hash: str) -> str:
-  return os.path.join(socket_dir(), f'audiofwd_{destination_hash}.sock')
+  return _hashed_socket_path('audiofwd', destination_hash)
 
 
 def get_audiofwd_socket_path(args: argparse.Namespace) -> str:
@@ -487,7 +548,7 @@ def get_audiofwd_socket_path(args: argparse.Namespace) -> str:
 
 
 def _shellfwd_socket_path_for_hash(destination_hash: str) -> str:
-  return os.path.join(socket_dir(), f'shellfwd_{destination_hash}.sock')
+  return _hashed_socket_path('shellfwd', destination_hash)
 
 
 def get_shellfwd_socket_path(args: argparse.Namespace) -> str:
@@ -727,6 +788,7 @@ def find_session_by_hash(
 
 
 def save_session_record(record: SessionRecord) -> str:
+  _ensure_runtime_socket_dir()
   parent_dir = os.path.join(socket_dir(), 'wprs')
   _ensure_private_dir(parent_dir)
   dir_path = sessions_dir()
@@ -764,9 +826,8 @@ def save_session_record(record: SessionRecord) -> str:
 
 
 def start_ssh_tunnel(args: argparse.Namespace) -> None:
-  ssh_socket_dir = os.path.join(socket_dir(), 'ssh')
-  os.makedirs(ssh_socket_dir, exist_ok=True)
-  os.chmod(ssh_socket_dir, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+  _ensure_runtime_socket_dir()
+  _ensure_private_dir(_ssh_control_socket_dir())
   cmd = (
       ssh_common_args()
       + ['-f', '-N', '-T']
@@ -1121,6 +1182,7 @@ def forward_sockets(
   if not forward_args:
     return
 
+  _ensure_runtime_socket_dir()
   cmd = ssh_common_args() + ['-O', 'forward'] + forward_args + [args.destination]
   print(f'Forwarding sockets: {cmd!r}')
   subprocess.run(cmd, env=os.environ, check=True)
@@ -2440,9 +2502,7 @@ def detach_all() -> int:
     if record.transport == 'ssh':
       paths_to_unlink.insert(0, record.socket_path)
     elif record.transport == 'quic':
-      fallback_sock = os.path.join(
-          socket_dir(), f'wprs_{record.destination_hash}.sock'
-      )
+      fallback_sock = _hashed_socket_path('wprs', record.destination_hash)
       paths_to_unlink.insert(0, fallback_sock)
       if '://' not in record.socket_path and record.socket_path != fallback_sock:
         paths_to_unlink.insert(0, record.socket_path)
@@ -3616,7 +3676,7 @@ def _probe_remote_doctor(
   if control_master_up is None:
     control_master_up = _check_ssh_control_master_silent(args)
 
-  control_path = os.path.join(socket_dir(), 'ssh', 'wprs-%C')
+  control_path = _ssh_control_path()
   ssh_cmd = [
       'ssh',
       '-o', 'ControlMaster=no',
@@ -6607,6 +6667,20 @@ class _LauncherOptionSpec:
   default: Any
 
 
+def _default_audio_forwarding() -> bool:
+  return sys.platform != 'darwin'
+
+
+def _option_default(spec: _LauncherOptionSpec) -> Any:
+  if spec.dest == 'audio_forwarding':
+    return _default_audio_forwarding()
+
+  if spec.kind == 'args_list':
+    return list(spec.default)
+
+  return spec.default
+
+
 _LAUNCHER_CONFIG_SPECS: Mapping[str, _LauncherOptionSpec] = {
     'audio_forwarding': _LauncherOptionSpec('audio_forwarding', 'bool', True),
     'audiofwd_path': _LauncherOptionSpec(
@@ -7014,18 +7088,12 @@ class _WprsArgumentParser(argparse.ArgumentParser):
         continue
 
       if cli_has_title_prefix and spec.dest in _TITLE_PREFIX_DESTS:
-        default_val = (
-            list(spec.default) if spec.kind == 'args_list' else spec.default
-        )
-        setattr(parsed, spec.dest, default_val)
+        setattr(parsed, spec.dest, _option_default(spec))
       elif spec.dest in config_values:
         val = config_values[spec.dest]
         setattr(parsed, spec.dest, list(val) if isinstance(val, list) else val)
       else:
-        default_val = (
-            list(spec.default) if spec.kind == 'args_list' else spec.default
-        )
-        setattr(parsed, spec.dest, default_val)
+        setattr(parsed, spec.dest, _option_default(spec))
 
     for opt_flag, attr_name in (
         ('--audiofwd-path', 'audiofwd_path'),
@@ -7192,7 +7260,8 @@ def build_parser() -> argparse.ArgumentParser:
       default=argparse.SUPPRESS,
       help=(
           'Forward the remote audiofwdd Unix socket over SSH (-L) and supervise'
-          ' local audiofwd on attach/detach (default True).'
+          ' local audiofwd on attach/detach (default True on Linux, False on'
+          ' macOS).'
       ),
   )
   parser.add_argument(

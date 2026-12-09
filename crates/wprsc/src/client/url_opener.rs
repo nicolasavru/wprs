@@ -29,15 +29,16 @@ use wprs_proto::prelude::*;
 use wprs_proto::url_open;
 use wprs_proto::url_open::ValidatedOpenUrl;
 
-/// Platform default command used to open validated `http://`/`https://` URLs
-/// when `--open-url-command` is not specified.
-#[cfg(target_os = "macos")]
-pub const DEFAULT_OPEN_URL_COMMAND: &str = "open";
+/// Returns the platform default URL opener command (`"open"` on macOS,
+/// `"xdg-open"` on Linux and other Unix platforms).
+pub const fn default_open_url_command_for_os(is_macos: bool) -> &'static str {
+    if is_macos { "open" } else { "xdg-open" }
+}
 
 /// Platform default command used to open validated `http://`/`https://` URLs
 /// when `--open-url-command` is not specified.
-#[cfg(not(target_os = "macos"))]
-pub const DEFAULT_OPEN_URL_COMMAND: &str = "xdg-open";
+pub const DEFAULT_OPEN_URL_COMMAND: &str =
+    default_open_url_command_for_os(cfg!(target_os = "macos"));
 
 /// Maximum number of remote URL opens permitted within [`URL_OPEN_RATE_WINDOW`].
 pub const MAX_URL_OPENS_PER_WINDOW: usize = 5;

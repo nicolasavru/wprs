@@ -963,33 +963,8 @@ impl TerminationSignalSource {
     /// self-pipe. May only be called once per process.
     #[instrument(level = "debug")]
     pub fn install() -> Result<Self> {
-        let mut fds = [-1 as RawFd; 2];
-        // SAFETY:
-        // Operation: `libc::pipe2(fds.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC)`.
-        // Contract: `fds.as_mut_ptr()` must point to writable storage for 2
-        // `c_int` values.
-        // Evidence: `fds` is a local `[RawFd; 2]` array valid for writes of 2
-        // `c_int` values.
-        let rc = unsafe {
-            nix::libc::pipe2(
-                fds.as_mut_ptr(),
-                nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error())
-                .context(loc!(), "Failed to create termination signal self-pipe.");
-        }
-        // SAFETY:
-        // Operation: `OwnedFd::from_raw_fd(fds[0])` and `OwnedFd::from_raw_fd(fds[1])`.
-        // Contract: Each fd must be a freshly opened valid descriptor (`!= -1`)
-        // with exclusive ownership transferred to `OwnedFd`.
-        // Evidence: `pipe2` just returned `0`, initializing `fds[0]` and
-        // `fds[1]` to two distinct open pipe descriptors owned exclusively by
-        // this function.
-        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        // SAFETY: Same proof as `read_fd` above (`pipe2` succeeded).
-        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let (read_fd, write_fd) = crate::pipe_pump::create_nonblocking_pipe()
+            .context(loc!(), "Failed to create termination signal self-pipe.")?;
         let write_raw = write_fd.as_raw_fd();
 
         if TERMINATION_PIPE_WRITE_OWNER.set(write_fd).is_err() {

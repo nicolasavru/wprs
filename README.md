@@ -31,6 +31,23 @@ The launcher (`wprs`) requires:
 * python3
 * ssh client (for remote destinations)
 
+### macOS client (Wawona, experimental)
+
+The Wayland client (`wprsc`) and launcher (`wprs`) support macOS on top of a
+macOS Wayland compositor such as Wawona (`wprsd` remains Linux-only). This
+support is compile-checked and CI-tested on `macos-latest`, and has **not**
+been tested on physical macOS hardware.
+
+```bash
+brew install cmake pkg-config libxkbcommon
+cargo build --profile=release-lto -p wprsc
+```
+
+On macOS, `wprsc` and `wprs` fall back to a private per-user runtime directory
+under `$TMPDIR/wprs-<uid>` when `XDG_RUNTIME_DIR` is unset, `wprsc` opens URLs
+with `open`, and `wprs` defaults `--audio-forwarding` to `False` and uses
+detached background process supervision without `systemd-run`.
+
 ## Packaging
 
 We officially maintain [deb](#debian) instructions for Debian-based distros.

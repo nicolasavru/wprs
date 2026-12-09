@@ -16,6 +16,7 @@
 //! `wprs`.
 
 pub mod args;
+#[cfg(target_os = "linux")]
 pub mod child_supervisor;
 pub mod constants;
 pub mod control_server;

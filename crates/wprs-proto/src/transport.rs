@@ -16,7 +16,9 @@
 //! `wprsd <-> wprsc` (`unix://`, `tcp://`, `vsock://`, and `quic://`).
 
 use std::fmt;
+#[cfg(all(target_os = "linux", not(miri)))]
 use std::fs;
+use std::fs::DirBuilder;
 use std::io;
 use std::io::Read;
 use std::io::Write;
@@ -29,6 +31,7 @@ use std::net::TcpStream;
 use std::net::ToSocketAddrs;
 use std::os::fd::AsFd;
 use std::os::fd::BorrowedFd;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -49,8 +52,11 @@ use socket2::Socket;
 use socket2::TcpKeepalive;
 use socket2::Type;
 use url::Url;
+#[cfg(target_os = "linux")]
 use vsock::VsockAddr;
+#[cfg(target_os = "linux")]
 use vsock::VsockListener;
+#[cfg(target_os = "linux")]
 use vsock::VsockStream;
 
 use crate::prelude::*;
@@ -60,6 +66,10 @@ use crate::utils::OwnedSocketPath;
 /// Fallback socket and userspace write buffer size (`256 KiB`) used when kernel
 /// limits cannot be queried or on platforms without `/proc/sys/net/core/*`.
 pub const DEFAULT_SOCKET_BUF_BYTES: usize = 256 * 1024;
+
+/// Conservative fallback socket buffer size (`1 MiB`) used on macOS when
+/// `kern.ipc.maxsockbuf` cannot be queried via `sysctlbyname`.
+pub const MACOS_FALLBACK_SOCKET_BUF_BYTES: usize = 1024 * 1024;
 
 /// Upper cap (`4 MiB`) for userspace [`std::io::BufWriter`] allocation in the
 /// wire write loop even when `net.core.wmem_max` is configured much larger.
@@ -77,10 +87,26 @@ pub const MULTI_STREAM_CLOSE_NORMAL: u32 = 0;
 /// newer `wprsc` connection.
 pub const MULTI_STREAM_CLOSE_DISPLACED: u32 = 1;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const VSOCK_CID_LOCAL: u32 = vsock::VMADDR_CID_LOCAL;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-const VSOCK_CID_LOCAL: u32 = 1;
+/// Vsock wildcard CID (`VMADDR_CID_ANY`).
+pub const VSOCK_CID_ANY: u32 = u32::MAX;
+
+/// Vsock hypervisor CID (`VMADDR_CID_HYPERVISOR`).
+pub const VSOCK_CID_HYPERVISOR: u32 = 0;
+
+/// Vsock local loopback CID (`VMADDR_CID_LOCAL`).
+pub const VSOCK_CID_LOCAL: u32 = 1;
+
+/// Vsock host CID (`VMADDR_CID_HOST`).
+pub const VSOCK_CID_HOST: u32 = 2;
+
+#[cfg(target_os = "linux")]
+static_assertions::const_assert_eq!(VSOCK_CID_ANY, vsock::VMADDR_CID_ANY);
+#[cfg(target_os = "linux")]
+static_assertions::const_assert_eq!(VSOCK_CID_HYPERVISOR, vsock::VMADDR_CID_HYPERVISOR);
+#[cfg(target_os = "linux")]
+static_assertions::const_assert_eq!(VSOCK_CID_LOCAL, vsock::VMADDR_CID_LOCAL);
+#[cfg(target_os = "linux")]
+static_assertions::const_assert_eq!(VSOCK_CID_HOST, vsock::VMADDR_CID_HOST);
 
 fn hex_nibble(byte: u8) -> Option<u8> {
     match byte {
@@ -577,11 +603,11 @@ fn parse_vsock_endpoint(rest: &str, full: &str) -> Result<TransportEndpoint> {
     }
 
     let cid = if cid_str.eq_ignore_ascii_case("any") {
-        vsock::VMADDR_CID_ANY
+        VSOCK_CID_ANY
     } else if cid_str.eq_ignore_ascii_case("host") {
-        vsock::VMADDR_CID_HOST
+        VSOCK_CID_HOST
     } else if cid_str.eq_ignore_ascii_case("hypervisor") {
-        vsock::VMADDR_CID_HYPERVISOR
+        VSOCK_CID_HYPERVISOR
     } else if cid_str.eq_ignore_ascii_case("local") {
         VSOCK_CID_LOCAL
     } else {
@@ -675,7 +701,7 @@ impl TransportEndpoint {
                 Ok(())
             },
             Self::Vsock { cid, port } => {
-                if *cid == vsock::VMADDR_CID_ANY {
+                if *cid == VSOCK_CID_ANY {
                     bail!(
                         "Cannot connect to vsock wildcard CID 'any' ({self}): specify a concrete peer CID (for example vsock://host:{port} or vsock://2:{port})."
                     );
@@ -756,9 +782,9 @@ impl fmt::Display for TransportEndpoint {
                 }
             },
             Self::Vsock { cid, port } => {
-                if *cid == vsock::VMADDR_CID_ANY {
+                if *cid == VSOCK_CID_ANY {
                     write!(f, "vsock://any:{port}")
-                } else if *cid == vsock::VMADDR_CID_HOST {
+                } else if *cid == VSOCK_CID_HOST {
                     write!(f, "vsock://host:{port}")
                 } else if *cid == VSOCK_CID_LOCAL {
                     write!(f, "vsock://local:{port}")
@@ -842,22 +868,144 @@ fn linux_socket_buffer_limits() -> (usize, usize) {
     (rmem, wmem)
 }
 
+/// Parses the raw native-endian bytes written by macOS
+/// `sysctlbyname("kern.ipc.maxsockbuf", ...)`.
+///
+/// XNU currently exposes `kern.ipc.maxsockbuf` as a 32-bit `u_int` (`4` bytes),
+/// and accepting an 8-byte `u64` also handles any future widening cleanly.
+pub fn parse_macos_maxsockbuf_bytes(buf: &[u8; 8], len: usize) -> Option<usize> {
+    let raw = match len {
+        4 => u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize,
+        8 => usize::try_from(u64::from_ne_bytes(*buf)).ok()?,
+        _ => return None,
+    };
+    (raw > 0).then_some(raw)
+}
+
+/// Computes the usable macOS `SO_RCVBUF` / `SO_SNDBUF` target from
+/// `kern.ipc.maxsockbuf`.
+///
+/// XNU's `sbreserve` rejects socket buffer requests that exceed `sb_max_adj`
+/// (~80-89% of `kern.ipc.maxsockbuf` due to mbuf accounting overhead) with
+/// `ENOBUFS`. Applying a 75% headroom factor stays within Darwin's usable
+/// budget while capping at [`MAX_SOCKET_BUF_BYTES`]. Falls back to
+/// [`MACOS_FALLBACK_SOCKET_BUF_BYTES`] when `maxsockbuf` is unavailable (`None`
+/// or `Some(0)`).
+pub const fn compute_macos_socket_buf_limit(maxsockbuf: Option<usize>) -> usize {
+    let Some(raw) = maxsockbuf else {
+        return MACOS_FALLBACK_SOCKET_BUF_BYTES;
+    };
+    if raw == 0 {
+        return MACOS_FALLBACK_SOCKET_BUF_BYTES;
+    }
+    // 75% of `raw` without intermediate overflow: `(raw / 4) * 3 + ((raw % 4) * 3) / 4`.
+    let usable = (raw / 4) * 3 + ((raw % 4) * 3) / 4;
+    if usable == 0 {
+        MACOS_FALLBACK_SOCKET_BUF_BYTES
+    } else if usable > MAX_SOCKET_BUF_BYTES {
+        MAX_SOCKET_BUF_BYTES
+    } else {
+        usable
+    }
+}
+
+/// Builds a descending step-down sequence of socket buffer sizes starting at
+/// `initial` and halving down to [`DEFAULT_SOCKET_BUF_BYTES`] so Darwin
+/// `setsockopt` calls recover cleanly from `ENOBUFS` / `EINVAL`.
+pub fn macos_socket_buf_candidates(initial: usize) -> Vec<usize> {
+    let mut size = initial.clamp(1, MAX_SOCKET_BUF_BYTES);
+    let mut out = vec![size];
+    while size > DEFAULT_SOCKET_BUF_BYTES {
+        let next = (size / 2).max(DEFAULT_SOCKET_BUF_BYTES);
+        if next == size {
+            break;
+        }
+        out.push(next);
+        size = next;
+    }
+    out
+}
+
+#[cfg(any(test, not(all(target_os = "linux", not(miri)))))]
+fn is_sockbuf_size_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code) if code == libc::ENOBUFS || code == libc::EINVAL
+    )
+}
+
+#[cfg(any(test, not(all(target_os = "linux", not(miri)))))]
+fn apply_socket_buf_stepdown(
+    candidates: &[usize],
+    mut set_size: impl FnMut(usize) -> io::Result<()>,
+) -> std::result::Result<usize, io::Error> {
+    let mut last_err = None;
+    for &size in candidates {
+        match set_size(size) {
+            Ok(()) => return Ok(size),
+            Err(err) if is_sockbuf_size_error(&err) => last_err = Some(err),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "No socket buffer size candidates provided.",
+        )
+    }))
+}
+
+#[cfg(all(target_os = "macos", not(miri)))]
+fn read_macos_maxsockbuf() -> Option<usize> {
+    let mut buf = [0u8; std::mem::size_of::<u64>()];
+    let mut len = buf.len();
+    // SAFETY:
+    // Operation: `libc::sysctlbyname(c"kern.ipc.maxsockbuf".as_ptr(), buf.as_mut_ptr().cast(), &raw mut len, std::ptr::null_mut(), 0)`.
+    // Contract:
+    // - `name` points to a valid NUL-terminated C string for the duration of the call.
+    // - `oldp` points to writable memory of at least `*oldlenp` bytes.
+    // - `oldlenp` points to a valid initialized `size_t` holding `oldp`'s capacity.
+    // - `newp` is null and `newlen` is `0` for a read-only query.
+    // Evidence: `c"kern.ipc.maxsockbuf"` is a static NUL-terminated `CStr`,
+    // `buf` is an 8-byte stack array, and `len` is initialized to `buf.len()`.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.ipc.maxsockbuf".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    parse_macos_maxsockbuf_bytes(&buf, len)
+}
+
 /// Returns the clamped userspace write buffer capacity (`256 KiB..=4 MiB`) for
 /// `BufWriter` in the wire write loop.
 pub fn write_buffer_capacity() -> usize {
     #[cfg(all(target_os = "linux", not(miri)))]
     let raw = read_linux_socket_buf_limit("/proc/sys/net/core/wmem_max")
         .unwrap_or(DEFAULT_SOCKET_BUF_BYTES);
-    #[cfg(not(all(target_os = "linux", not(miri))))]
+    #[cfg(all(target_os = "macos", not(miri)))]
+    let raw = compute_macos_socket_buf_limit(read_macos_maxsockbuf());
+    #[cfg(not(any(
+        all(target_os = "linux", not(miri)),
+        all(target_os = "macos", not(miri))
+    )))]
     let raw = DEFAULT_SOCKET_BUF_BYTES;
     raw.clamp(DEFAULT_SOCKET_BUF_BYTES, MAX_SOCKET_BUF_BYTES)
 }
 
-/// Enlarges `SO_RCVBUF` and `SO_SNDBUF` on `fd` portably without `unsafe`.
+/// Enlarges `SO_RCVBUF` and `SO_SNDBUF` on `fd` via `socket2::SockRef`.
 ///
 /// On Linux, reads `/proc/sys/net/core/{r,w}mem_max` (falling back to
-/// [`DEFAULT_SOCKET_BUF_BYTES`]). On other Unix platforms, steps down from
-/// `4 MiB` to `256 KiB` until `setsockopt` succeeds.
+/// [`DEFAULT_SOCKET_BUF_BYTES`]). On macOS, queries `kern.ipc.maxsockbuf` via
+/// `sysctlbyname`, applies Darwin's usable headroom cap, and steps down on
+/// `ENOBUFS` / `EINVAL`. On other Unix platforms, steps down from `4 MiB` to
+/// `256 KiB`.
 pub fn enlarge_socket_buffer<F: AsFd>(fd: &F) {
     let sock = SockRef::from(fd);
 
@@ -878,7 +1026,26 @@ pub fn enlarge_socket_buffer<F: AsFd>(fd: &F) {
         }
     }
 
-    #[cfg(not(all(target_os = "linux", not(miri))))]
+    #[cfg(all(target_os = "macos", not(miri)))]
+    {
+        let initial = compute_macos_socket_buf_limit(read_macos_maxsockbuf());
+        let candidates = macos_socket_buf_candidates(initial);
+        if let Err(err) =
+            apply_socket_buf_stepdown(&candidates, |size| sock.set_recv_buffer_size(size))
+        {
+            warn!("Failed to enlarge SO_RCVBUF on transport socket: {err}");
+        }
+        if let Err(err) =
+            apply_socket_buf_stepdown(&candidates, |size| sock.set_send_buffer_size(size))
+        {
+            warn!("Failed to enlarge SO_SNDBUF on transport socket: {err}");
+        }
+    }
+
+    #[cfg(not(any(
+        all(target_os = "linux", not(miri)),
+        all(target_os = "macos", not(miri))
+    )))]
     {
         const SOCKET_BUF_STEPS: [usize; 5] = [
             MAX_SOCKET_BUF_BYTES,
@@ -887,31 +1054,14 @@ pub fn enlarge_socket_buffer<F: AsFd>(fd: &F) {
             512 * 1024,
             DEFAULT_SOCKET_BUF_BYTES,
         ];
-        let mut last_recv_err = None;
-        for size in SOCKET_BUF_STEPS {
-            match sock.set_recv_buffer_size(size) {
-                Ok(()) => {
-                    last_recv_err = None;
-                    break;
-                },
-                Err(err) => last_recv_err = Some(err),
-            }
-        }
-        if let Some(err) = last_recv_err {
+        if let Err(err) =
+            apply_socket_buf_stepdown(&SOCKET_BUF_STEPS, |size| sock.set_recv_buffer_size(size))
+        {
             warn!("Failed to enlarge SO_RCVBUF on transport socket: {err}");
         }
-
-        let mut last_send_err = None;
-        for size in SOCKET_BUF_STEPS {
-            match sock.set_send_buffer_size(size) {
-                Ok(()) => {
-                    last_send_err = None;
-                    break;
-                },
-                Err(err) => last_send_err = Some(err),
-            }
-        }
-        if let Some(err) = last_send_err {
+        if let Err(err) =
+            apply_socket_buf_stepdown(&SOCKET_BUF_STEPS, |size| sock.set_send_buffer_size(size))
+        {
             warn!("Failed to enlarge SO_SNDBUF on transport socket: {err}");
         }
     }
@@ -1000,11 +1150,12 @@ fn bind_tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
 }
 
 /// Listening transport socket accepting `wprsc` connections over Unix domain
-/// sockets, TCP, or virtio vsock.
+/// sockets, TCP, or (on Linux) virtio vsock.
 #[derive(Debug)]
 pub enum TransportListener {
     Unix(UnixListener),
     Tcp(TcpListener),
+    #[cfg(target_os = "linux")]
     Vsock(VsockListener),
 }
 
@@ -1023,12 +1174,16 @@ impl TransportListener {
                 if let Some(parent) = path.parent()
                     && !parent.as_os_str().is_empty()
                 {
-                    fs::create_dir_all(parent).with_context(loc!(), || {
-                        format!(
-                            "Failed to create parent directory for Unix socket {}.",
-                            path.display()
-                        )
-                    })?;
+                    DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)
+                        .with_context(loc!(), || {
+                            format!(
+                                "Failed to create parent directory for Unix socket {}.",
+                                path.display()
+                            )
+                        })?;
                 }
                 let (listener, guard) = utils::bind_user_socket_owned(path).location(loc!())?;
                 enlarge_socket_buffer(&listener);
@@ -1052,6 +1207,7 @@ impl TransportListener {
                 let (addr, err) = last_err.expect("resolve_tcp_addrs returns non-empty Vec");
                 Err(err).with_context(loc!(), || format!("Failed to bind TCP listener on {addr}."))
             },
+            #[cfg(target_os = "linux")]
             TransportEndpoint::Vsock { cid, port } => {
                 let listener = VsockListener::bind(&VsockAddr::new(*cid, *port))
                     .with_context(loc!(), || {
@@ -1059,6 +1215,10 @@ impl TransportListener {
                     })?;
                 enlarge_socket_buffer(&listener);
                 Ok((Self::Vsock(listener), None))
+            },
+            #[cfg(not(target_os = "linux"))]
+            TransportEndpoint::Vsock { .. } => {
+                bail!("vsock:// transport is only supported on Linux (cannot bind {endpoint}).");
             },
             TransportEndpoint::Quic(_) => {
                 #[cfg(not(feature = "quic"))]
@@ -1082,6 +1242,7 @@ impl TransportListener {
         let stream = match self {
             Self::Unix(listener) => TransportStream::Unix(listener.accept()?.0),
             Self::Tcp(listener) => TransportStream::Tcp(listener.accept()?.0),
+            #[cfg(target_os = "linux")]
             Self::Vsock(listener) => TransportStream::Vsock(listener.accept()?.0),
         };
         stream.configure_for_wprs();
@@ -1093,6 +1254,7 @@ impl TransportListener {
         match self {
             Self::Unix(listener) => listener.set_nonblocking(nonblocking),
             Self::Tcp(listener) => listener.set_nonblocking(nonblocking),
+            #[cfg(target_os = "linux")]
             Self::Vsock(listener) => listener.set_nonblocking(nonblocking),
         }
     }
@@ -1121,6 +1283,7 @@ impl TransportListener {
                     port: addr.port(),
                 })
             },
+            #[cfg(target_os = "linux")]
             Self::Vsock(listener) => {
                 let addr = listener.local_addr()?;
                 Ok(TransportEndpoint::Vsock {
@@ -1144,6 +1307,7 @@ impl AsFd for TransportListener {
         match self {
             Self::Unix(listener) => listener.as_fd(),
             Self::Tcp(listener) => listener.as_fd(),
+            #[cfg(target_os = "linux")]
             Self::Vsock(listener) => listener.as_fd(),
         }
     }
@@ -1154,6 +1318,7 @@ impl AsFd for TransportListener {
 pub enum TransportStream {
     Unix(UnixStream),
     Tcp(TcpStream),
+    #[cfg(target_os = "linux")]
     Vsock(VsockStream),
 }
 
@@ -1196,6 +1361,7 @@ impl TransportStream {
                     format!("Failed to connect to TCP endpoint {addr}.")
                 })
             },
+            #[cfg(target_os = "linux")]
             TransportEndpoint::Vsock { cid, port } => {
                 let stream = VsockStream::connect(&VsockAddr::new(*cid, *port))
                     .with_context(loc!(), || {
@@ -1204,6 +1370,12 @@ impl TransportStream {
                 let stream = Self::Vsock(stream);
                 stream.configure_for_wprs();
                 Ok(stream)
+            },
+            #[cfg(not(target_os = "linux"))]
+            TransportEndpoint::Vsock { .. } => {
+                bail!(
+                    "vsock:// transport is only supported on Linux (cannot connect to {endpoint})."
+                );
             },
             TransportEndpoint::Quic(_) => {
                 #[cfg(not(feature = "quic"))]
@@ -1221,6 +1393,7 @@ impl TransportStream {
         match self {
             Self::Unix(stream) => stream.try_clone().map(Self::Unix),
             Self::Tcp(stream) => stream.try_clone().map(Self::Tcp),
+            #[cfg(target_os = "linux")]
             Self::Vsock(stream) => stream.try_clone().map(Self::Vsock),
         }
     }
@@ -1230,6 +1403,7 @@ impl TransportStream {
         match self {
             Self::Unix(stream) => stream.shutdown(how),
             Self::Tcp(stream) => stream.shutdown(how),
+            #[cfg(target_os = "linux")]
             Self::Vsock(stream) => stream.shutdown(how),
         }
     }
@@ -1239,6 +1413,7 @@ impl TransportStream {
         match self {
             Self::Unix(stream) => stream.set_nonblocking(nonblocking),
             Self::Tcp(stream) => stream.set_nonblocking(nonblocking),
+            #[cfg(target_os = "linux")]
             Self::Vsock(stream) => stream.set_nonblocking(nonblocking),
         }
     }
@@ -1248,6 +1423,7 @@ impl TransportStream {
         match self {
             Self::Unix(stream) => stream.set_read_timeout(dur),
             Self::Tcp(stream) => stream.set_read_timeout(dur),
+            #[cfg(target_os = "linux")]
             Self::Vsock(stream) => stream.set_read_timeout(dur),
         }
     }
@@ -1257,6 +1433,7 @@ impl TransportStream {
         match self {
             Self::Unix(stream) => stream.set_write_timeout(dur),
             Self::Tcp(stream) => stream.set_write_timeout(dur),
+            #[cfg(target_os = "linux")]
             Self::Vsock(stream) => stream.set_write_timeout(dur),
         }
     }
@@ -1267,7 +1444,9 @@ impl TransportStream {
     pub fn as_unix_mut(&mut self) -> Option<&mut UnixStream> {
         match self {
             Self::Unix(stream) => Some(stream),
-            Self::Tcp(_) | Self::Vsock(_) => None,
+            Self::Tcp(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Vsock(_) => None,
         }
     }
 
@@ -1292,6 +1471,7 @@ impl Read for TransportStream {
         match self {
             Self::Unix(stream) => stream.read(buf),
             Self::Tcp(stream) => stream.read(buf),
+            #[cfg(target_os = "linux")]
             Self::Vsock(stream) => stream.read(buf),
         }
     }
@@ -1302,6 +1482,7 @@ impl Write for TransportStream {
         match self {
             Self::Unix(stream) => stream.write(buf),
             Self::Tcp(stream) => stream.write(buf),
+            #[cfg(target_os = "linux")]
             Self::Vsock(stream) => stream.write(buf),
         }
     }
@@ -1310,6 +1491,7 @@ impl Write for TransportStream {
         match self {
             Self::Unix(stream) => stream.flush(),
             Self::Tcp(stream) => stream.flush(),
+            #[cfg(target_os = "linux")]
             Self::Vsock(stream) => stream.flush(),
         }
     }
@@ -1320,6 +1502,7 @@ impl AsFd for TransportStream {
         match self {
             Self::Unix(stream) => stream.as_fd(),
             Self::Tcp(stream) => stream.as_fd(),
+            #[cfg(target_os = "linux")]
             Self::Vsock(stream) => stream.as_fd(),
         }
     }

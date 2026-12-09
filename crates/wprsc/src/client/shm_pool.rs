@@ -16,18 +16,42 @@
 //! simultaneous read/write slices (`(&[u8], &mut [u8])`) to disjoint buffers in
 //! the same pool for zero-bounce swapchain copies.
 
+#[cfg(any(not(target_os = "linux"), test))]
+use std::env;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::ffi::c_void;
 use std::fmt;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::fs;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::fs::File;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::fs::OpenOptions;
 use std::io;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::num::NonZeroUsize;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsFd;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::io::BorrowedFd;
 use std::os::unix::io::OwnedFd;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::path::Path;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::process;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::ptr::NonNull;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::slice;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
 use std::sync::Weak;
 use std::sync::atomic::AtomicU8;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -38,8 +62,22 @@ use nix::errno::Errno;
 use nix::fcntl::FallocateFlags;
 #[cfg(target_os = "linux")]
 use nix::fcntl::fallocate;
+#[cfg(any(not(target_os = "linux"), test))]
+use nix::sys::mman::MapFlags;
+#[cfg(any(not(target_os = "linux"), test))]
+use nix::sys::mman::ProtFlags;
+#[cfg(any(not(target_os = "linux"), test))]
+use nix::sys::mman::mmap;
+#[cfg(any(not(target_os = "linux"), test))]
+use nix::sys::mman::munmap;
 use smithay_client_toolkit::globals::ProvidesBoundGlobal;
+#[cfg(not(target_os = "linux"))]
+use smithay_client_toolkit::reexports::client::Dispatch;
 use smithay_client_toolkit::reexports::client::Proxy;
+#[cfg(not(target_os = "linux"))]
+use smithay_client_toolkit::reexports::client::QueueHandle;
+#[cfg(not(target_os = "linux"))]
+use smithay_client_toolkit::reexports::client::WEnum;
 use smithay_client_toolkit::reexports::client::backend::Backend;
 use smithay_client_toolkit::reexports::client::backend::ObjectData;
 use smithay_client_toolkit::reexports::client::backend::ObjectId;
@@ -47,11 +85,16 @@ use smithay_client_toolkit::reexports::client::backend::protocol::Message;
 use smithay_client_toolkit::reexports::client::backend::protocol::same_interface;
 use smithay_client_toolkit::reexports::client::protocol::wl_buffer;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm;
+#[cfg(not(target_os = "linux"))]
+use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface;
 use smithay_client_toolkit::registry::SimpleGlobal;
 use smithay_client_toolkit::shm::CreatePoolError;
+#[cfg(target_os = "linux")]
 use smithay_client_toolkit::shm::raw::RawPool;
 use tracing::debug;
+#[cfg(any(not(target_os = "linux"), test))]
+use wprs_proto::state_dir;
 
 /// Byte alignment for every allocated slot inside the `wl_shm_pool`, ensuring
 /// 64-byte cache-line and SIMD streaming-store alignment.
@@ -538,7 +581,7 @@ impl FreeList {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(target_os = "linux")]
     fn clear_entry_reclaim_timer(&mut self, chunk_start: usize) {
         let idx = self
             .entries
@@ -754,12 +797,344 @@ impl Drop for ShmBuffer {
     }
 }
 
-/// Shared-memory pool wrapping SCTK's [`RawPool`] with a coalescing 64-byte
+/// Unlinked regular-file `mmap` backing used on non-Linux Unix targets (such as
+/// macOS / Wawona) where `smithay-client-toolkit`'s `RawPool` fails on
+/// `shm_open` (`ENAMETOOLONG` past macOS's 31-byte `PSHMNAMLEN`) and rejects
+/// repeated `ftruncate` growth on POSIX shm descriptors with `EINVAL`.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(crate) struct FileBackedMmap {
+    file: File,
+    ptr: NonNull<c_void>,
+    len: usize,
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl fmt::Debug for FileBackedMmap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileBackedMmap")
+            .field("fd", &self.file.as_raw_fd())
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+// SAFETY:
+// Operation: `impl Send for FileBackedMmap`.
+// Contract: All owned fields and resources may safely transfer across threads.
+// Evidence: `self.file` (`std::fs::File`) is `Send`, and the process-wide
+// `MAP_SHARED` mapping `[self.ptr, self.ptr + self.len)` is exclusively owned
+// by this `FileBackedMmap` instance with no thread-local affinity.
+#[cfg(any(not(target_os = "linux"), test))]
+unsafe impl Send for FileBackedMmap {}
+
+// SAFETY:
+// Operation: `impl Sync for FileBackedMmap`.
+// Contract: Concurrent `&FileBackedMmap` access must not introduce data races.
+// Evidence: `&self` methods expose only `len()` and `as_fd()`; mutable slice
+// access and remapping require `&mut self`, and `std::fs::File` is `Sync`.
+#[cfg(any(not(target_os = "linux"), test))]
+unsafe impl Sync for FileBackedMmap {}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl FileBackedMmap {
+    fn create_unlinked_file_in(base_dir: &Path) -> io::Result<File> {
+        static NEXT_SHM_SEQ: AtomicU64 = AtomicU64::new(1);
+        let pid = process::id();
+        loop {
+            let seq = NEXT_SHM_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = base_dir.join(format!(".wprsc-shm-{pid}-{seq}"));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => {
+                    // Unlink immediately while holding the open descriptor so
+                    // no backing files linger on disk even after `SIGKILL`.
+                    if let Err(err) = fs::remove_file(&path)
+                        && err.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(err);
+                    }
+                    return Ok(file);
+                },
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn create_default_unlinked_file() -> io::Result<File> {
+        let runtime_dir = state_dir::default_runtime_dir();
+        let temp_dir = env::temp_dir();
+        if runtime_dir != temp_dir
+            && state_dir::ensure_private_dir_0700(&runtime_dir).is_ok()
+            && let Ok(file) = Self::create_unlinked_file_in(&runtime_dir)
+        {
+            return Ok(file);
+        }
+        Self::create_unlinked_file_in(&temp_dir)
+    }
+
+    fn map_file(file: &File, len: usize) -> io::Result<NonNull<c_void>> {
+        if len == 0 || len > MAX_POOL_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid wl_shm pool length {len}: expected 1..={MAX_POOL_LEN}."),
+            ));
+        }
+        let nz_len = NonZeroUsize::new(len).expect("len validated non-zero");
+        // SAFETY:
+        // Operation: `nix::sys::mman::mmap(None, nz_len, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0)`.
+        // Contract:
+        // - `addr` is `None`, so the kernel picks an unused address range and
+        //   never overwrites existing process mappings.
+        // - `file` is a valid open read-write regular file whose length was
+        //   already extended to `>= len` via `file.set_len`, so all mapped
+        //   pages are backed and zero-initialized.
+        // - `offset` is `0` (page-aligned).
+        unsafe {
+            mmap(
+                None,
+                nz_len,
+                ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
+                MapFlags::MAP_SHARED,
+                file,
+                0,
+            )
+            .map_err(io::Error::from)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_in(base_dir: &Path, len: usize) -> io::Result<Self> {
+        if len == 0 || len > MAX_POOL_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid wl_shm pool length {len}: expected 1..={MAX_POOL_LEN}."),
+            ));
+        }
+        let file = Self::create_unlinked_file_in(base_dir)?;
+        file.set_len(len as u64)?;
+        let ptr = Self::map_file(&file, len)?;
+        Ok(Self { file, ptr, len })
+    }
+
+    pub(crate) fn new(len: usize) -> io::Result<Self> {
+        if len == 0 || len > MAX_POOL_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid wl_shm pool length {len}: expected 1..={MAX_POOL_LEN}."),
+            ));
+        }
+        let file = Self::create_default_unlinked_file()?;
+        file.set_len(len as u64)?;
+        let ptr = Self::map_file(&file, len)?;
+        Ok(Self { file, ptr, len })
+    }
+
+    #[allow(clippy::len_without_is_empty)]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn resize(&mut self, new_len: usize) -> io::Result<()> {
+        if new_len <= self.len {
+            return Ok(());
+        }
+        if new_len > MAX_POOL_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid wl_shm pool resize {new_len}: exceeds {MAX_POOL_LEN}."),
+            ));
+        }
+        self.file.set_len(new_len as u64)?;
+        let new_ptr = Self::map_file(&self.file, new_len)?;
+        let old_ptr = self.ptr;
+        let old_len = self.len;
+        self.ptr = new_ptr;
+        self.len = new_len;
+        // SAFETY:
+        // Operation: `nix::sys::mman::munmap(old_ptr, old_len)`.
+        // Contract: `(old_ptr, old_len)` came from a prior `Self::map_file`
+        // call, has not been unmapped yet, and `&mut self` guarantees no live
+        // slice references into the old mapping remain.
+        let _ = unsafe { munmap(old_ptr, old_len) };
+        Ok(())
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY:
+        // Operation: `slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<u8>(), self.len)`.
+        // Contract:
+        // - `self.ptr` is non-null and valid for reads and writes across
+        //   `self.len` contiguous bytes (page-aligned, `u8` alignment is 1).
+        // - All bytes are initialized (zero-filled by `ftruncate` or written
+        //   through prior `&mut [u8]` access).
+        // - `self.len <= MAX_POOL_LEN <= isize::MAX`.
+        // - `&mut self` guarantees exclusive Rust aliasing for the returned
+        //   slice's lifetime.
+        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<u8>(), self.len) }
+    }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl AsFd for FileBackedMmap {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl Drop for FileBackedMmap {
+    fn drop(&mut self) {
+        // SAFETY:
+        // Operation: `nix::sys::mman::munmap(self.ptr, self.len)`.
+        // Contract: `(self.ptr, self.len)` came from `Self::map_file`, has not
+        // been unmapped before, and `&mut self` in `Drop` guarantees no live
+        // references into the mapping remain.
+        let _ = unsafe { munmap(self.ptr, self.len) };
+    }
+}
+
+/// Platform-appropriate raw `wl_shm_pool` backing: SCTK's [`RawPool`] on Linux
+/// (`memfd_create`) and an unlinked regular-file `mmap` pool on non-Linux Unix
+/// targets (avoiding macOS `shm_open` name-length and `ftruncate` `EINVAL`
+/// limits).
+#[cfg(target_os = "linux")]
+pub(crate) type PortableRawPool = RawPool;
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct PortableShmPoolData;
+
+#[cfg(not(target_os = "linux"))]
+impl ObjectData for PortableShmPoolData {
+    fn event(
+        self: Arc<Self>,
+        _backend: &Backend,
+        _msg: Message<ObjectId, OwnedFd>,
+    ) -> Option<Arc<dyn ObjectData>> {
+        unreachable!("wl_shm_pool has no protocol events");
+    }
+
+    fn destroyed(&self, _object_id: ObjectId) {}
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+pub(crate) struct PortableRawPool {
+    pool: wl_shm_pool::WlShmPool,
+    backing: FileBackedMmap,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl PortableRawPool {
+    pub(crate) fn new(
+        len: usize,
+        shm: &impl ProvidesBoundGlobal<wl_shm::WlShm, 1>,
+    ) -> Result<Self, CreatePoolError> {
+        let shm = shm.bound_global()?;
+        let backing = FileBackedMmap::new(len)?;
+        let size = i32::try_from(len).expect("FileBackedMmap::new bounds len to MAX_POOL_LEN");
+        let pool = shm
+            .send_constructor(
+                wl_shm::Request::CreatePool {
+                    fd: backing.as_fd(),
+                    size,
+                },
+                Arc::new(PortableShmPoolData),
+            )
+            .unwrap_or_else(|_| Proxy::inert(shm.backend().clone()));
+        Ok(Self { pool, backing })
+    }
+
+    #[allow(clippy::len_without_is_empty)]
+    pub(crate) const fn len(&self) -> usize {
+        self.backing.len()
+    }
+
+    pub(crate) fn resize(&mut self, size: usize) -> io::Result<()> {
+        if size <= self.backing.len() {
+            return Ok(());
+        }
+        self.backing.resize(size)?;
+        let size_i32 =
+            i32::try_from(size).expect("FileBackedMmap::resize bounds size to MAX_POOL_LEN");
+        self.pool.resize(size_i32);
+        Ok(())
+    }
+
+    pub(crate) fn mmap(&mut self) -> &mut [u8] {
+        self.backing.as_mut_slice()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_buffer<D, U>(
+        &mut self,
+        offset: i32,
+        width: i32,
+        height: i32,
+        stride: i32,
+        format: wl_shm::Format,
+        udata: U,
+        qh: &QueueHandle<D>,
+    ) -> wl_buffer::WlBuffer
+    where
+        D: Dispatch<wl_buffer::WlBuffer, U> + 'static,
+        U: Send + Sync + 'static,
+    {
+        self.pool
+            .create_buffer(offset, width, height, stride, format, qh, udata)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_buffer_raw(
+        &mut self,
+        offset: i32,
+        width: i32,
+        height: i32,
+        stride: i32,
+        format: wl_shm::Format,
+        data: Arc<dyn ObjectData + 'static>,
+    ) -> wl_buffer::WlBuffer {
+        self.pool
+            .send_constructor(
+                wl_shm_pool::Request::CreateBuffer {
+                    offset,
+                    width,
+                    height,
+                    stride,
+                    format: WEnum::Value(format),
+                },
+                data,
+            )
+            .unwrap_or_else(|_| Proxy::inert(self.pool.backend().clone()))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl AsFd for PortableRawPool {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.backing.as_fd()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for PortableRawPool {
+    fn drop(&mut self) {
+        self.pool.destroy();
+    }
+}
+
+/// Shared-memory pool wrapping `PortableRawPool` with a coalescing 64-byte
 /// aligned slot allocator, safe disjoint `(&[u8], &mut [u8])` slice access, and
 /// idle backing-page reclamation.
 #[derive(Debug)]
 pub struct ShmSlotPool {
-    inner: RawPool,
+    inner: PortableRawPool,
     shm: SimpleGlobal<wl_shm::WlShm, 1>,
     rollover_len: usize,
     reclaim_grace_period: Duration,
@@ -810,7 +1185,7 @@ impl ShmSlotPool {
         shm: &impl ProvidesBoundGlobal<wl_shm::WlShm, 1>,
     ) -> Result<Self, CreatePoolError> {
         let bound_shm = SimpleGlobal::from_bound(shm.bound_global()?);
-        let inner = RawPool::new(len, &bound_shm)?;
+        let inner = PortableRawPool::new(len, &bound_shm)?;
         let rollover_len = inner.len().min(ROLLOVER_POOL_THRESHOLD_BYTES);
         let free_list = Arc::new(Mutex::new(FreeList::new_with_page_size(
             inner.len(),
@@ -882,7 +1257,7 @@ impl ShmSlotPool {
             )
         };
 
-        let new_inner = RawPool::new(self.rollover_len, &self.shm)?;
+        let new_inner = PortableRawPool::new(self.rollover_len, &self.shm)?;
         let mut new_free =
             FreeList::new_with_page_size(new_inner.len(), page_size, punch_hole_supported);
         new_free.reclaim_notifier = reclaim_notifier;

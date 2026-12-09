@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Suspend-aware monotonic timestamps backed by Linux `CLOCK_BOOTTIME`.
+//! Suspend-aware monotonic timestamps backed by Linux `CLOCK_BOOTTIME` and
+//! macOS `CLOCK_MONOTONIC_RAW`.
 //!
-//! `std::time::Instant` uses `CLOCK_MONOTONIC` on Linux, which pauses while the
-//! machine is suspended (`S3`/`s2idle`). Heartbeat and stall timers use
-//! [`BootTime`] instead so laptop lid-close sleep advances elapsed time and is
-//! detected immediately on wake rather than waiting another full stall timeout.
+//! `std::time::Instant` uses `CLOCK_MONOTONIC` on Linux (and `CLOCK_UPTIME_RAW`
+//! on macOS), which pauses while the machine is suspended (`S3`/`s2idle`).
+//! Heartbeat and stall timers use [`BootTime`] instead so laptop lid-close
+//! sleep advances elapsed time and is detected immediately on wake rather than
+//! waiting another full stall timeout.
 
 use std::ops::Add;
 use std::ops::Sub;
@@ -25,36 +27,48 @@ use std::time::Duration;
 
 /// Monotonic timestamp that continues advancing across system suspend.
 ///
-/// Backed by `CLOCK_BOOTTIME` on Linux (outside Miri) and a process-local
-/// monotonic [`std::time::Instant`] epoch on non-Linux targets and under Miri.
+/// Backed by `CLOCK_BOOTTIME` on Linux and `CLOCK_MONOTONIC_RAW` (Darwin's
+/// `mach_continuous_time`-backed continuous monotonic clock) on macOS outside
+/// Miri, and a process-local monotonic [`std::time::Instant`] epoch on other
+/// targets and under Miri.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct BootTime(Duration);
 
 impl BootTime {
     /// Returns the current suspend-aware timestamp.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
     pub fn now() -> Self {
+        #[cfg(target_os = "linux")]
+        const CLOCK_ID: nix::libc::clockid_t = nix::libc::CLOCK_BOOTTIME;
+        #[cfg(target_os = "linux")]
+        const CLOCK_NAME: &str = "CLOCK_BOOTTIME";
+        #[cfg(target_os = "macos")]
+        const CLOCK_ID: nix::libc::clockid_t = nix::libc::CLOCK_MONOTONIC_RAW;
+        #[cfg(target_os = "macos")]
+        const CLOCK_NAME: &str = "CLOCK_MONOTONIC_RAW";
+
         let mut ts = std::mem::MaybeUninit::<nix::libc::timespec>::uninit();
         // SAFETY:
-        // Operation: FFI syscall `libc::clock_gettime(CLOCK_BOOTTIME, ts.as_mut_ptr())`.
+        // Operation: FFI syscall `libc::clock_gettime(CLOCK_ID, ts.as_mut_ptr())`.
         // Contract: `ts.as_mut_ptr()` points to valid, aligned, writable stack
         // storage of `size_of::<libc::timespec>()` bytes for the duration of
-        // the call, and `CLOCK_BOOTTIME` is a valid Linux clock ID.
-        let rc = unsafe { nix::libc::clock_gettime(nix::libc::CLOCK_BOOTTIME, ts.as_mut_ptr()) };
+        // the call, and `CLOCK_ID` is a valid platform clock ID (`CLOCK_BOOTTIME`
+        // on Linux, `CLOCK_MONOTONIC_RAW` on macOS).
+        let rc = unsafe { nix::libc::clock_gettime(CLOCK_ID, ts.as_mut_ptr()) };
         assert_eq!(
             rc,
             0,
-            "clock_gettime(CLOCK_BOOTTIME) failed: {}",
+            "clock_gettime({CLOCK_NAME}) failed: {}",
             std::io::Error::last_os_error(),
         );
         // SAFETY:
         // Operation: `MaybeUninit::assume_init` on `ts`.
-        // Contract: `clock_gettime` returned `0`, so Linux guarantees both
+        // Contract: `clock_gettime` returned `0`, so the OS guarantees both
         // `tv_sec` and `tv_nsec` were written and initialized.
         let ts = unsafe { ts.assume_init() };
         assert!(
             ts.tv_sec >= 0 && (0..1_000_000_000).contains(&ts.tv_nsec),
-            "clock_gettime(CLOCK_BOOTTIME) returned out-of-range timespec: ({}, {})",
+            "clock_gettime({CLOCK_NAME}) returned out-of-range timespec: ({}, {})",
             ts.tv_sec,
             ts.tv_nsec,
         );
@@ -62,8 +76,8 @@ impl BootTime {
     }
 
     /// Returns the current monotonic timestamp using a process-local epoch on
-    /// non-Linux targets and under Miri.
-    #[cfg(not(all(target_os = "linux", not(miri))))]
+    /// unsupported targets and under Miri.
+    #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(miri))))]
     pub fn now() -> Self {
         use std::sync::OnceLock;
         use std::time::Instant;

@@ -9808,3 +9808,45 @@ fn test_wprsc_wire_record_control_commands_and_info() {
 
     let _ = fs::remove_file(&trace_path);
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_wprsc_plain_pointer_cursor_degrades_gracefully_and_releases_on_drop() {
+    use wprs_proto::serialization::wayland::CursorShape;
+
+    use super::HostPointerLifecycleReq;
+    use crate::client::HostPointer;
+
+    let mut h = ClientDndHarness::new_with_relative_pointer(None, false);
+    let seat = h.client.input.seat_objects[0].seat.clone();
+    let plain_wl_ptr = h
+        .client
+        .globals
+        .seat_state
+        .get_pointer(&h.client.qh, &seat)
+        .unwrap();
+    let plain_pointer = HostPointer::with_plain(plain_wl_ptr, None, None);
+
+    // `set_shape` degrades cleanly to a non-panicking `Ok(())` no-op.
+    plain_pointer
+        .set_shape(&h.conn, 1, CursorShape::Pointer)
+        .unwrap();
+    // `hide` forwards `wl_pointer.set_cursor(serial, None, 0, 0)` cleanly.
+    plain_pointer.hide(1);
+    h.conn.flush().unwrap();
+    h.display.dispatch_clients(&mut h.host).unwrap();
+    h.display.flush_clients().unwrap();
+
+    h.host.pg_lifecycle.clear();
+    drop(plain_pointer);
+    h.conn.flush().unwrap();
+    h.display.dispatch_clients(&mut h.host).unwrap();
+    h.display.flush_clients().unwrap();
+    assert!(
+        h.host
+            .pg_lifecycle
+            .contains(&HostPointerLifecycleReq::PointerRelease),
+        "HostPointer::with_plain must release wl_pointer on drop: {:?}",
+        h.host.pg_lifecycle,
+    );
+}

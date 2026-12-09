@@ -21,11 +21,10 @@ use std::os::fd::AsFd;
 use std::thread;
 use std::time::Duration;
 
-use nix::fcntl::OFlag;
-use nix::unistd;
 use wayland_server::Resource;
 use wayland_server::protocol::wl_data_device_manager::DndAction as ServerDndAction;
 use wayland_server::protocol::wl_pointer as server_pointer;
+use wprs_proto::pipe_pump::create_cloexec_pipe;
 use wprs_proto::selection::DataControlProtocol;
 use wprs_proto::selection::SELECTION_ECHO_MARKER_MIME;
 use wprs_proto::serialization::ClientId;
@@ -368,7 +367,7 @@ fn test_wprsc_start_drag_origin_subsurface_leave_and_silent_host_reject() {
     h.sync();
 
     let host_source = h.host.last_source.clone().unwrap();
-    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (r_fd, w_fd) = create_cloexec_pipe().unwrap();
     host_source.target(Some("text/plain".to_string()));
     host_source.action(ServerDndAction::Move);
     host_source.dnd_drop_performed();
@@ -560,7 +559,7 @@ fn test_wprsc_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
             .collect(),
     ];
     for expected in recv_cases {
-        let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+        let (r_fd, w_fd) = create_cloexec_pipe().unwrap();
         host_source.send("text/plain".to_string(), w_fd.as_fd());
         drop(w_fd);
         h.sync();
@@ -615,7 +614,7 @@ fn test_wprsc_chunked_clipboard_roundtrip_broken_pipe_and_disconnect() {
 
     // BrokenPipe: host destination drops read end immediately; multi-chunk
     // delivery discards cleanly and `pipe_pump` clears immediately.
-    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (r_fd, w_fd) = create_cloexec_pipe().unwrap();
     host_source.send("text/plain".to_string(), w_fd.as_fd());
     drop(w_fd);
     drop(r_fd);
@@ -801,7 +800,7 @@ fn test_wprsc_session_locked_rejects_transfer_clears_pipes_and_resyncs_on_unlock
         })
         .unwrap();
 
-    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (r_fd, w_fd) = create_cloexec_pipe().unwrap();
     let in_flight_tid = h.client.selection.coordinator.allocate_transfer_id();
     h.client.pipe_pump.start_write(in_flight_tid, w_fd);
     assert!(!h.client.pipe_pump.is_empty());
@@ -983,7 +982,7 @@ fn test_wprsc_ext_data_control_background_sync_echo_dedup_lock_and_finished_fall
 
     // Host reads Primary from the active `ext_data_control_source_v1`.
     let primary_src = h.host.last_ext_dc_source.clone().unwrap();
-    let (r_fd, w_fd) = unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+    let (r_fd, w_fd) = create_cloexec_pipe().unwrap();
     primary_src.send("text/plain;charset=utf-8".to_string(), w_fd.as_fd());
     drop(w_fd);
     h.sync();

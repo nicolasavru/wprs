@@ -136,6 +136,7 @@ use speshka::filtering;
 use speshka::filtering::SlotCopyRegion;
 use crate::local_dmabuf::DmabufV3SyncData;
 use crate::local_dmabuf::HostDmabufDefaultFeedback;
+#[cfg(target_os = "linux")]
 use crate::local_dmabuf::HostDmabufParamsFactory;
 use crate::local_dmabuf::HostSyncobjManager;
 use crate::local_dmabuf::HostSyncobjSurface;
@@ -712,6 +713,7 @@ pub(crate) struct WaylandGlobals {
     pub(crate) subcompositor: WlSubcompositor,
     pub(crate) shm_state: Shm,
     pub(crate) dmabuf_default_feedback: Option<HostDmabufDefaultFeedback>,
+    #[cfg(target_os = "linux")]
     pub(crate) dmabuf_params_factory: Option<HostDmabufParamsFactory>,
     pub(crate) dmabuf_state: DmabufState,
     pub(crate) syncobj_manager: Option<HostSyncobjManager>,
@@ -755,6 +757,7 @@ impl WaylandGlobals {
             XdgShell::bind(globals, qh).context(loc!(), "xdg shell is not available")?;
         let xdg_dialog_manager = HostXdgWmDialog::bind(globals, &xdg_shell_state, qh);
         let dmabuf_state = DmabufState::new(globals, qh);
+        #[cfg(target_os = "linux")]
         let dmabuf_params_factory = HostDmabufParamsFactory::bind(globals, qh);
         let dmabuf_default_feedback = if dmabuf_state.version() >= Some(4) {
             dmabuf_state
@@ -779,6 +782,7 @@ impl WaylandGlobals {
                 .context(loc!(), "wl_subcompositor is not available")?,
             shm_state: Shm::bind(globals, qh).context(loc!(), "wl_shm is not available")?,
             dmabuf_default_feedback,
+            #[cfg(target_os = "linux")]
             dmabuf_params_factory,
             dmabuf_state,
             syncobj_manager,
@@ -898,19 +902,27 @@ enum HostPointerCursor {
         shape_device: WpCursorShapeDeviceV1,
     },
     Themed(ThemedPointer),
+    Plain(WlPointer),
 }
 
 impl Drop for HostPointerCursor {
     fn drop(&mut self) {
-        if let Self::Shape {
-            pointer,
-            shape_device,
-        } = self
-        {
-            shape_device.destroy();
-            if pointer.version() >= 3 {
-                pointer.release();
-            }
+        match self {
+            Self::Shape {
+                pointer,
+                shape_device,
+            } => {
+                shape_device.destroy();
+                if pointer.version() >= 3 {
+                    pointer.release();
+                }
+            },
+            Self::Themed(_) => {},
+            Self::Plain(pointer) => {
+                if pointer.version() >= 3 {
+                    pointer.release();
+                }
+            },
         }
     }
 }
@@ -967,9 +979,24 @@ impl HostPointer {
         }
     }
 
+    pub(crate) fn with_plain(
+        pointer: WlPointer,
+        gestures: Option<HostPointerGestures>,
+        relative_pointer: Option<HostRelativePointer>,
+    ) -> Self {
+        Self {
+            gestures,
+            relative_pointer,
+            constraints: HashMap::new(),
+            pending_constraint_events: Vec::new(),
+            relative_motion_state: RelativePointerFrameState::default(),
+            cursor: HostPointerCursor::Plain(pointer),
+        }
+    }
+
     pub(crate) fn pointer(&self) -> &WlPointer {
         match &self.cursor {
-            HostPointerCursor::Shape { pointer, .. } => pointer,
+            HostPointerCursor::Shape { pointer, .. } | HostPointerCursor::Plain(pointer) => pointer,
             HostPointerCursor::Themed(themed) => themed.pointer(),
         }
     }
@@ -1171,6 +1198,13 @@ impl HostPointer {
                     Ok(())
                 },
                 Err(err) => Err(err).location(loc!()),
+            },
+            HostPointerCursor::Plain(_) => {
+                debug!(
+                    ?shape,
+                    "Host lacks wp_cursor_shape_v1 and xcursor theming; leaving cursor shape unchanged."
+                );
+                Ok(())
             },
         }
     }

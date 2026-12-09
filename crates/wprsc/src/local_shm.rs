@@ -47,6 +47,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_shm;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format as SctkShmFormat;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm_pool;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface;
+#[cfg(target_os = "linux")]
 use smithay_client_toolkit::shm::Shm;
 #[cfg(target_os = "linux")]
 use wprs_proto::local_fd::MAX_CLIENT_LOCAL_POOLS;
@@ -427,16 +428,6 @@ impl LocalShmClientState {
                 warn!(pool_id, "Failed creating host wl_shm_pool: {err:?}");
             },
         }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn import_pool(
-        &mut self,
-        _pool_id: u32,
-        _initial_size: u32,
-        _fd: OwnedFd,
-        _shm_state: &Shm,
-    ) {
     }
 
     pub(crate) fn handle_pool_resize(&mut self, pool_id: u32, new_size: u32) -> Result<()> {

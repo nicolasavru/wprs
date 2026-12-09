@@ -172,3 +172,70 @@ fn test_app_session_key_formatting_and_validation() {
     let too_long = "x".repeat(max_name_len + 1);
     assert!(!is_valid_app_toplevel_name(sid, &too_long));
 }
+
+#[test]
+fn test_resolve_runtime_dir_linux_and_macos() {
+    // Non-empty XDG_RUNTIME_DIR wins on both Linux and macOS.
+    assert_eq!(
+        resolve_runtime_dir(
+            Some(OsStr::new("/run/user/1000")),
+            Path::new("/tmp"),
+            1000,
+            false,
+        ),
+        PathBuf::from("/run/user/1000"),
+    );
+    assert_eq!(
+        resolve_runtime_dir(
+            Some(OsStr::new("/custom/runtime")),
+            Path::new("/var/folders/ab/cd/T"),
+            501,
+            true,
+        ),
+        PathBuf::from("/custom/runtime"),
+    );
+
+    // Unset or empty XDG_RUNTIME_DIR falls back to `<temp_dir>/wprs-<uid>` on
+    // macOS and `temp_dir` on Linux.
+    for missing in [None, Some(OsStr::new(""))] {
+        assert_eq!(
+            resolve_runtime_dir(missing, Path::new("/var/folders/ab/cd/T"), 501, true),
+            PathBuf::from("/var/folders/ab/cd/T/wprs-501"),
+        );
+        assert_eq!(
+            resolve_runtime_dir(missing, Path::new("/tmp"), 1000, false),
+            PathBuf::from("/tmp"),
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_ensure_private_dir_0700_creates_tightens_and_rejects_symlinks() {
+    let dir = TempTestDir::new("private-runtime");
+    let target = dir.path().join("nested/wprs-501");
+
+    ensure_private_dir_0700(&target).unwrap();
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o700,
+    );
+
+    // Widened permissions are tightened back to 0o700.
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_private_dir_0700(&target).unwrap();
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o700,
+    );
+
+    // Symlinked target is refused.
+    let link_path = dir.path().join("link-runtime");
+    std::os::unix::fs::symlink(&target, &link_path).unwrap();
+    assert!(ensure_private_dir_0700(&link_path).is_err());
+
+    // Regular file target is refused.
+    let file_path = dir.path().join("file-runtime");
+    fs::write(&file_path, b"x").unwrap();
+    assert!(ensure_private_dir_0700(&file_path).is_err());
+}

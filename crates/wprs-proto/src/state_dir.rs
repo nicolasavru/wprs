@@ -25,6 +25,7 @@ use std::hash::BuildHasher;
 use std::io;
 use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -34,6 +35,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
+
+use nix::unistd::Uid;
 
 use crate::prelude::*;
 
@@ -130,6 +133,109 @@ pub fn default_wprs_state_dir() -> Option<PathBuf> {
         env::var_os("XDG_STATE_HOME").as_deref(),
         home::home_dir().as_deref(),
     )
+}
+
+/// Resolves the runtime directory for sockets and transient per-user state from
+/// explicit environment and platform inputs.
+///
+/// Prefers a non-empty `XDG_RUNTIME_DIR` on all platforms. When unset or empty:
+/// - on macOS (`is_macos == true`), returns `<temp_dir>/wprs-<uid>` so callers
+///   use a private per-user runtime directory rather than sharing `$TMPDIR`
+///   directly;
+/// - on other platforms, returns `temp_dir`.
+pub fn resolve_runtime_dir(
+    xdg_runtime_dir: Option<&OsStr>,
+    temp_dir: &Path,
+    uid: u32,
+    is_macos: bool,
+) -> PathBuf {
+    if let Some(dir) = xdg_runtime_dir
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if is_macos {
+        return temp_dir.join(format!("wprs-{uid}"));
+    }
+    temp_dir.to_path_buf()
+}
+
+/// Resolves the default per-user runtime directory (`$XDG_RUNTIME_DIR` when set
+/// and non-empty; `<temp_dir>/wprs-<uid>` on macOS; `std::env::temp_dir()` on
+/// other platforms).
+pub fn default_runtime_dir() -> PathBuf {
+    resolve_runtime_dir(
+        env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        &env::temp_dir(),
+        Uid::effective().as_raw(),
+        cfg!(target_os = "macos"),
+    )
+}
+
+/// Ensures `dir` exists as a real (non-symlink) directory owned by the
+/// effective UID with `0o700` permissions.
+pub fn ensure_private_dir_0700(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing to use symlinked private runtime directory {}.",
+                        dir.display()
+                    ),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Private runtime path {} is not a directory.", dir.display()),
+                ));
+            }
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            match DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => {},
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {},
+                Err(create_err) => return Err(create_err),
+            }
+        },
+        Err(err) => return Err(err),
+    }
+
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Private runtime path {} is not a real directory.",
+                dir.display()
+            ),
+        ));
+    }
+    let expected_uid = Uid::effective().as_raw();
+    if meta.uid() != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Private runtime directory {} is owned by uid {}, expected {expected_uid}.",
+                dir.display(),
+                meta.uid(),
+            ),
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Formats a 128-bit identifier as 32 lowercase hexadecimal characters.
