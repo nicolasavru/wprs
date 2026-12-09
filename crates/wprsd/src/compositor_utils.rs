@@ -800,6 +800,10 @@ pub fn sync_keyboard_modifiers<D>(
     });
 }
 
+#[cfg(kani)]
+#[path = "compositor_utils_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "compositor_utils_tests.rs"]
 mod tests;

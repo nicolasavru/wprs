@@ -15,12 +15,15 @@
 //! Server-side synchronized subsurface dirty/deferred-ancestor tracking for
 //! `wprsd`.
 
+#[cfg(not(kani))]
 use std::collections::BTreeSet;
 
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor;
 use wprs_proto::serialization::wayland::WlSurfaceId;
 
+#[cfg(kani)]
+use crate::kani_collections::KaniBTreeSet as BTreeSet;
 use crate::proto_conv::WlSurfaceIdExt;
 use crate::server::FrameBackpressure;
 
@@ -352,6 +355,10 @@ impl SyncTreeTracker {
         )
     }
 }
+
+#[cfg(kani)]
+#[path = "sync_tree_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "sync_tree_tests.rs"]

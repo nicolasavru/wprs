@@ -15,6 +15,8 @@
 //! Server daemon (`wprsd`) and URL-opener (`wprs-open`) crate for `wprs`.
 
 pub mod compositor_utils;
+#[cfg(kani)]
+pub mod kani_collections;
 pub mod local_shm;
 pub mod proto_conv;
 pub mod serial_map;

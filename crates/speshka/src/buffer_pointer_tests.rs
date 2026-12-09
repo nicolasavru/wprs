@@ -198,6 +198,15 @@ fn test_array_chunks_and_known_size() {
 }
 
 #[test]
+fn test_copy_to_nonoverlapping_empty_inside_dst() {
+    let mut a: [u32; 4] = test_arr();
+    let mid_ptr = unsafe { a.as_ptr().add(2) };
+    let empty = unsafe { BufferPointer::new(&mid_ptr, 0) };
+    empty.copy_to_nonoverlapping(&mut a);
+    assert_eq!(a, [0, 1, 2, 3]);
+}
+
+#[test]
 #[should_panic]
 fn test_known_size_get_out_of_bounds() {
     let a: [u32; 4] = test_arr();

@@ -16,7 +16,6 @@ use std::array;
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
 use std::mem;
-use std::ops::Range;
 use std::ptr::NonNull;
 
 struct AssertN<const N: usize>;
@@ -164,19 +163,21 @@ impl<'a, T: 'a + Copy> BufferPointer<'a, T> {
         ArrayChunks::new(self)
     }
 
-    fn as_ptr_range(&self) -> Range<*const T> {
-        let start = self.ptr();
-        // SAFETY: precondition for BufferPointer::new requires self.ptr to be valid
-        // for reads of self.len elements.
-        start..unsafe { start.add(self.len) }
-    }
-
     /// # Panics
     /// If `dst.len() < self.len()` or if `dst` overlaps with `self`.
     pub fn copy_to_nonoverlapping(self, dst: &mut [T]) {
         assert!(dst.len() >= self.len());
-        assert!(!self.as_ptr_range().contains(&dst.as_ptr()));
-        assert!(!dst.as_ptr_range().contains(&self.ptr()));
+        let src_start = self.ptr().addr();
+        let src_end = src_start + self.len() * mem::size_of::<T>();
+        let dst_start = dst.as_ptr().addr();
+        let dst_end = dst_start + mem::size_of_val(dst);
+        assert!(
+            self.is_empty()
+                || mem::size_of::<T>() == 0
+                || src_end <= dst_start
+                || dst_end <= src_start,
+            "BufferPointer::copy_to_nonoverlapping ranges overlap"
+        );
 
         // SAFETY: precondition for BufferPointer::new requires self.ptr to be
         // valid for reads of self.len elements and we verified that dst.len()
@@ -346,6 +347,10 @@ impl<'a, T: 'a + Copy, const N: usize> KnownSizeBufferPointer<'a, T, N> {
         })
     }
 }
+
+#[cfg(kani)]
+#[path = "buffer_pointer_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "buffer_pointer_tests.rs"]

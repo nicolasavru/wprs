@@ -141,7 +141,7 @@ zstd = { version = "0.14.4", features = ["experimental"] }
 zune-jpeg = "0.5.15"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(miri_tree_borrows)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(miri_tree_borrows)'] }
 
 [workspace.lints.clippy]
 # TODO(https://github.com/rust-lang/rust-clippy/issues/11440): replace with

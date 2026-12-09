@@ -1784,6 +1784,10 @@ pub fn handle_incoming_file_drop<D: PipePumpHost + FileDropStoreHost>(
     }
 }
 
+#[cfg(kani)]
+#[path = "file_dnd_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "file_dnd_tests.rs"]
 mod tests;

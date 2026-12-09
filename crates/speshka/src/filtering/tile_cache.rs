@@ -4246,3 +4246,7 @@ impl ClientTileCache {
 #[cfg(test)]
 #[path = "tile_cache_tests.rs"]
 mod tests;
+
+#[cfg(kani)]
+#[path = "tile_cache_kani.rs"]
+mod kani_proofs;

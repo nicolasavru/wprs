@@ -1444,6 +1444,10 @@ impl AsFd for ShmSlotPool {
     }
 }
 
+#[cfg(kani)]
+#[path = "shm_pool_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "shm_pool_tests.rs"]
 pub(super) mod tests;

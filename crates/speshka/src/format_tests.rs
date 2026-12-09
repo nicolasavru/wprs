@@ -178,6 +178,31 @@ fn test_tile_rect_bounds_and_overlap() {
         w: 10,
         h: 10,
     }));
+
+    // Zero-area rectangles share no pixels even when strictly inside `a`.
+    for empty in [
+        TileRect {
+            x: 5,
+            y: 5,
+            w: 0,
+            h: 1,
+        },
+        TileRect {
+            x: 5,
+            y: 5,
+            w: 1,
+            h: 0,
+        },
+        TileRect {
+            x: 5,
+            y: 5,
+            w: 0,
+            h: 0,
+        },
+    ] {
+        assert!(!a.overlaps(empty));
+        assert!(!empty.overlaps(a));
+    }
     assert!(a.overlaps(a));
 }
 

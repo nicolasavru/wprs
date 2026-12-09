@@ -25,6 +25,10 @@ use std::collections::HashSet;
 
 use wprs_proto::serialization::wayland::WlSurfaceId;
 
+#[cfg(kani)]
+#[path = "surface_lifecycle_kani.rs"]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "surface_lifecycle_tests.rs"]
 mod tests;
@@ -138,6 +142,23 @@ pub const fn plan_surface_commit_action(role: Option<SurfaceRoleKind>) -> Surfac
     }
 }
 
+fn chain_depth_in(
+    max_depth: usize,
+    id: WlSurfaceId,
+    next_parent: impl Fn(WlSurfaceId) -> Option<WlSurfaceId>,
+) -> usize {
+    let mut depth = 0usize;
+    let mut cur = id;
+    while depth < max_depth {
+        let Some(parent) = next_parent(cur) else {
+            break;
+        };
+        depth += 1;
+        cur = parent;
+    }
+    depth
+}
+
 /// Returns the nesting depth of `id` in its `xdg_popup` parent chain (`0` if
 /// `id` is not an `xdg_popup`), bounded by `surfaces.len()` to guard against
 /// malformed cyclic graphs.
@@ -145,19 +166,12 @@ pub fn popup_chain_depth<S: SurfaceLifecycleNode>(
     surfaces: &HashMap<WlSurfaceId, S>,
     id: WlSurfaceId,
 ) -> usize {
-    let max_depth = surfaces.len();
-    let mut depth = 0usize;
-    let mut cur = id;
-    while depth < max_depth {
-        let Some(SurfaceRoleKind::XdgPopup { parent, .. }) =
-            surfaces.get(&cur).and_then(SurfaceLifecycleNode::role_kind)
-        else {
-            break;
-        };
-        depth += 1;
-        cur = parent;
-    }
-    depth
+    chain_depth_in(surfaces.len(), id, |cur| {
+        match surfaces.get(&cur).and_then(SurfaceLifecycleNode::role_kind) {
+            Some(SurfaceRoleKind::XdgPopup { parent, .. }) => Some(parent),
+            _ => None,
+        }
+    })
 }
 
 /// Returns the nesting depth of `id` in its `wl_subsurface` parent chain (`0`
@@ -167,19 +181,12 @@ pub fn subsurface_chain_depth<S: SurfaceLifecycleNode>(
     surfaces: &HashMap<WlSurfaceId, S>,
     id: WlSurfaceId,
 ) -> usize {
-    let max_depth = surfaces.len();
-    let mut depth = 0usize;
-    let mut cur = id;
-    while depth < max_depth {
-        let Some(SurfaceRoleKind::SubSurface { parent, .. }) =
-            surfaces.get(&cur).and_then(SurfaceLifecycleNode::role_kind)
-        else {
-            break;
-        };
-        depth += 1;
-        cur = parent;
-    }
-    depth
+    chain_depth_in(surfaces.len(), id, |cur| {
+        match surfaces.get(&cur).and_then(SurfaceLifecycleNode::role_kind) {
+            Some(SurfaceRoleKind::SubSurface { parent, .. }) => Some(parent),
+            _ => None,
+        }
+    })
 }
 
 fn popup_reaches_ancestor<S: SurfaceLifecycleNode>(

@@ -20,6 +20,7 @@
 //! `wprsd`'s frame-callback pipeline so WAN RTT never stalls nested Wayland
 //! compositors or video players.
 
+#[cfg(not(kani))]
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 #[cfg(all(target_os = "linux", not(miri)))]
@@ -36,6 +37,9 @@ use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_pre
 use smithay::wayland::presentation::PresentationFeedbackCallback;
 use smithay::wayland::presentation::Refresh;
 use wprs_proto::serialization::wayland::WlSurfaceId;
+
+#[cfg(kani)]
+use crate::kani_collections::KaniBTreeMap as BTreeMap;
 
 /// POSIX clock ID advertised via `wp_presentation.clock_id`.
 pub(crate) const PRESENTATION_CLOCK_ID: u32 = libc::CLOCK_MONOTONIC as u32;
@@ -444,6 +448,10 @@ impl Drop for PresentationFeedbackBatch {
         }
     }
 }
+
+#[cfg(kani)]
+#[path = "presentation_kani.rs"]
+mod kani_proofs;
 
 #[cfg(test)]
 #[path = "presentation_tests.rs"]
