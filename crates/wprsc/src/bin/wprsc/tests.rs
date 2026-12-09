@@ -95,6 +95,32 @@ fn test_wprsc_config_compression_cli_and_ron() {
             subsamp: JpegSubsamp::Sub422,
         }
     );
+    for argv in [
+        &["--mode=av1"][..],
+        &["--compression-mode", "av1"][..],
+        &["--mode", "video"][..],
+    ] {
+        let av1_cli = OptionalWprscConfig::args_parser()
+            .to_options()
+            .run_inner(argv)
+            .unwrap();
+        let mut av1_cfg = WprscConfig::default();
+        av1_cli.apply_to(&mut av1_cfg);
+        assert_eq!(av1_cfg.resolved_compression_mode(), CompressionMode::Video);
+    }
+    for ron_src in [
+        "(compression_mode: Video)",
+        "(compression_mode: \"av1\")",
+        "(compression_mode: Av1)",
+    ] {
+        let av1_ron: OptionalWprscConfig = Options::default()
+            .with_default_extension(Extensions::IMPLICIT_SOME)
+            .from_str(ron_src)
+            .unwrap();
+        let mut av1_cfg = WprscConfig::default();
+        av1_ron.apply_to(&mut av1_cfg);
+        assert_eq!(av1_cfg.resolved_compression_mode(), CompressionMode::Video);
+    }
     assert!(
         OptionalWprscConfig::args_parser()
             .to_options()

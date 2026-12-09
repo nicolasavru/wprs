@@ -271,6 +271,7 @@ impl WprscNode {
             cache_resume: TileCacheResumeToken::NONE,
             allow_local_shm: false,
             supported_video_codecs: video::supported_video_codecs(),
+            video_only: false,
         };
         let mut serializer: Serializer<Event, Request> =
             Serializer::new_client_with_options(socket_path, connect_options)

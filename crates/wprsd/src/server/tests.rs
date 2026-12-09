@@ -406,6 +406,9 @@ fn test_client_session_remove_surface_and_pruning() {
         60,
         None,
         false,
+        false,
+        #[cfg(feature = "av1")]
+        &wprs_proto::args::VideoModeConfig::default(),
     );
     let s1 = WlSurfaceId(10);
     let s2 = WlSurfaceId(20);
@@ -502,6 +505,9 @@ fn test_client_session_is_surface_paused_combines_session_locked_and_surface_pau
         60,
         None,
         false,
+        false,
+        #[cfg(feature = "av1")]
+        &wprs_proto::args::VideoModeConfig::default(),
     );
     let s_visible = WlSurfaceId(1);
     let s_suspended = WlSurfaceId(2);
@@ -614,6 +620,9 @@ fn test_compress_dormant_shadows_timeout_ordering_batch_cap_and_incompressible()
         60,
         None,
         false,
+        false,
+        #[cfg(feature = "av1")]
+        &wprs_proto::args::VideoModeConfig::default(),
     );
     session.set_synced_buffer(
         s_noise,

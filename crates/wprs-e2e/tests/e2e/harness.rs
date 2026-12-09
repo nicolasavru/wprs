@@ -692,6 +692,7 @@ impl WprscNode {
         options: ClientOptions,
         allow_local_shm: bool,
         supported_video_codecs: Vec<VideoCodec>,
+        video_only: bool,
     ) -> (Self, Client) {
         let connect_options = ClientConnectOptions {
             force: true,
@@ -699,6 +700,7 @@ impl WprscNode {
             cache_resume: TileCacheResumeToken::NONE,
             allow_local_shm,
             supported_video_codecs,
+            video_only,
         };
         Self::try_connect_endpoint(endpoint, host, options, connect_options)
             .expect("wprsc Serializer::new_client_at_endpoint failed.")
@@ -716,6 +718,7 @@ impl WprscNode {
             options,
             allow_local_shm,
             video::supported_video_codecs(),
+            false,
         )
     }
 
@@ -733,6 +736,7 @@ impl WprscNode {
         options: ClientOptions,
         allow_local_shm: bool,
         supported_video_codecs: Vec<VideoCodec>,
+        video_only: bool,
     ) -> (Self, Client) {
         let endpoint = TransportEndpoint::Unix(socket_path.to_path_buf());
         Self::connect_endpoint_with_options(
@@ -741,6 +745,7 @@ impl WprscNode {
             options,
             allow_local_shm,
             supported_video_codecs,
+            video_only,
         )
     }
 
@@ -794,6 +799,7 @@ impl WprscNode {
 pub struct E2eConfig {
     pub allow_local_shm: bool,
     pub supported_video_codecs: Vec<VideoCodec>,
+    pub video_only: bool,
     pub dmabuf_config: DmabufConfig,
 }
 
@@ -802,6 +808,7 @@ impl Default for E2eConfig {
         Self {
             allow_local_shm: false,
             supported_video_codecs: video::supported_video_codecs(),
+            video_only: false,
             dmabuf_config: DmabufConfig::off(),
         }
     }
@@ -969,6 +976,7 @@ impl E2eHarness {
         allow_local_shm: bool,
         use_raw_byte_proxy: bool,
         supported_video_codecs: Vec<VideoCodec>,
+        video_only: bool,
         dmabuf_config: DmabufConfig,
     ) -> Self {
         let expected_mode = options.compression_mode;
@@ -1000,6 +1008,7 @@ impl E2eHarness {
             options,
             allow_local_shm,
             supported_video_codecs,
+            video_only,
         );
 
         let mut harness = Self {
@@ -1039,6 +1048,7 @@ impl E2eHarness {
             config.allow_local_shm,
             false,
             config.supported_video_codecs,
+            config.video_only,
             config.dmabuf_config,
         )
     }
@@ -1072,6 +1082,7 @@ impl E2eHarness {
             config.allow_local_shm,
             true,
             config.supported_video_codecs,
+            config.video_only,
             config.dmabuf_config,
         )
     }
@@ -1087,6 +1098,7 @@ impl E2eHarness {
             false,
             false,
             video::supported_video_codecs(),
+            false,
             DmabufConfig::off(),
         )
     }
@@ -1107,6 +1119,7 @@ impl E2eHarness {
             false,
             false,
             video::supported_video_codecs(),
+            false,
             DmabufConfig::off(),
         )
     }
@@ -1122,6 +1135,7 @@ impl E2eHarness {
             false,
             false,
             video::supported_video_codecs(),
+            false,
             DmabufConfig::off(),
         )
     }
@@ -1141,6 +1155,7 @@ impl E2eHarness {
             false,
             false,
             video::supported_video_codecs(),
+            false,
             DmabufConfig::off(),
         )
     }
@@ -1307,6 +1322,7 @@ impl E2eHarness {
                 cache_resume: TileCacheResumeToken::NONE,
                 allow_local_shm: config.allow_local_shm,
                 supported_video_codecs: config.supported_video_codecs,
+                video_only: config.video_only,
             },
             auto_reconnect,
         )
@@ -1429,6 +1445,7 @@ impl E2eHarness {
                 cache_resume: TileCacheResumeToken::NONE,
                 allow_local_shm,
                 supported_video_codecs,
+                video_only: false,
             },
             auto_reconnect,
             initial_backoff,
@@ -1571,6 +1588,7 @@ impl E2eHarness {
                 cache_resume: TileCacheResumeToken::NONE,
                 allow_local_shm: true,
                 supported_video_codecs: video::supported_video_codecs(),
+                video_only: false,
             },
             false,
         )

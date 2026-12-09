@@ -23,8 +23,12 @@ use std::collections::VecDeque;
 use std::time::Duration;
 use std::time::Instant;
 
+use wprs_proto::args::MIN_FULL_AV1_DIM;
 use wprs_proto::args::MIN_VIDEO_MODE_DIM;
 use wprs_proto::args::VideoModeConfig;
+use wprs_proto::serialization::framing::MAX_VIDEO_ENCODED_HEIGHT;
+use wprs_proto::serialization::framing::MAX_VIDEO_ENCODED_PIXELS;
+use wprs_proto::serialization::framing::MAX_VIDEO_ENCODED_WIDTH;
 use wprs_proto::serialization::framing::SUBTILE_H;
 use wprs_proto::serialization::framing::SUBTILE_W;
 use wprs_proto::serialization::framing::TileRect;
@@ -179,6 +183,19 @@ impl VideoRect {
     }
 }
 
+/// Policy governing how [`VideoModeTracker`] admits, retains, and exits AV1
+/// video encoding for a surface.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum VideoPolicy {
+    /// Automatic per-surface AV1 mode under `CompressionMode::Hybrid` (gated on
+    /// content classification, frame-rate warmup, and link pressure).
+    AutoHybrid,
+    /// Opt-in full-AV1 mode under `CompressionMode::Video` (bypasses content
+    /// heuristics, warmup, scroll hints, and link-bandwidth gates for opaque
+    /// non-cursor surfaces meeting AV1 codec dimensions).
+    FullAv1,
+}
+
 /// Active AV1 video encoding target region for a surface.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum ActiveVideoRegion {
@@ -322,19 +339,51 @@ pub fn compute_target_bitrate_kbps(
         .clamp(config.min_bitrate_kbps, config.max_bitrate_kbps)
 }
 
+/// Returns whether `(width, height)` satisfies AV1 codec bounds under `policy`.
 #[inline]
-fn surface_geometry_eligible(config: &VideoModeConfig, width: u32, height: u32) -> bool {
-    width >= MIN_VIDEO_MODE_DIM
-        && height >= MIN_VIDEO_MODE_DIM
-        && u64::from(width).saturating_mul(u64::from(height)) >= config.min_area_px
+pub fn video_geometry_eligible(
+    config: &VideoModeConfig,
+    policy: VideoPolicy,
+    width: u32,
+    height: u32,
+) -> bool {
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if width > MAX_VIDEO_ENCODED_WIDTH
+        || height > MAX_VIDEO_ENCODED_HEIGHT
+        || pixels > MAX_VIDEO_ENCODED_PIXELS
+    {
+        return false;
+    }
+    match policy {
+        VideoPolicy::AutoHybrid => {
+            width >= MIN_VIDEO_MODE_DIM
+                && height >= MIN_VIDEO_MODE_DIM
+                && pixels >= config.min_area_px
+        },
+        VideoPolicy::FullAv1 => width >= MIN_FULL_AV1_DIM && height >= MIN_FULL_AV1_DIM,
+    }
 }
 
 #[inline]
-fn can_downscale_2x(config: &VideoModeConfig, display_w: u32, display_h: u32) -> bool {
+fn surface_geometry_eligible(config: &VideoModeConfig, width: u32, height: u32) -> bool {
+    video_geometry_eligible(config, VideoPolicy::AutoHybrid, width, height)
+}
+
+#[inline]
+fn can_downscale_2x(
+    config: &VideoModeConfig,
+    policy: VideoPolicy,
+    display_w: u32,
+    display_h: u32,
+) -> bool {
+    let min_dim = match policy {
+        VideoPolicy::AutoHybrid => MIN_VIDEO_MODE_DIM,
+        VideoPolicy::FullAv1 => MIN_FULL_AV1_DIM,
+    };
     config.downscale_threshold_px > 0
         && u64::from(display_w).saturating_mul(u64::from(display_h)) > config.downscale_threshold_px
-        && (display_w / 2) >= MIN_VIDEO_MODE_DIM
-        && (display_h / 2) >= MIN_VIDEO_MODE_DIM
+        && (display_w / 2) >= min_dim
+        && (display_h / 2) >= min_dim
 }
 
 /// Pure-Rust per-`128x128`-tile sustained photo-motion tracker and
@@ -545,6 +594,11 @@ pub struct VideoModeTracker {
     last_dst_rect: Option<VideoRect>,
     last_encoded_dims: Option<(u32, u32)>,
     active_bitrate_kbps: Option<u32>,
+    /// Set in `VideoPolicy::FullAv1` when an `Argb8888` surface is observed
+    /// containing translucent pixels (`alpha < 0xFF`), keeping same-metadata
+    /// commits on fast incremental `speshka` instead of repeatedly taking the
+    /// full-frame video fallback path.
+    translucent_fallback: bool,
 }
 
 impl VideoModeTracker {
@@ -621,6 +675,16 @@ impl VideoModeTracker {
         self.last_video_frame_at
     }
 
+    #[inline]
+    pub fn is_translucent_fallback(&self) -> bool {
+        self.translucent_fallback
+    }
+
+    #[inline]
+    pub fn clear_translucent_fallback(&mut self) {
+        self.translucent_fallback = false;
+    }
+
     /// Returns whether this tracker holds only default inactive state (so
     /// `SessionSurfaceState::is_empty` can prune idle surface entries).
     #[inline]
@@ -630,6 +694,7 @@ impl VideoModeTracker {
             && self.recent_enter_timestamps.is_empty()
             && self.subrect_tracker.is_empty()
             && self.last_video_frame_at.is_none()
+            && !self.translucent_fallback
     }
 
     /// Resets entry streak without clearing `dirty_video_region`.
@@ -666,6 +731,7 @@ impl VideoModeTracker {
         self.exit_to_speshka();
         self.dirty_video_region = None;
         self.last_video_frame_at = None;
+        self.translucent_fallback = false;
     }
 
     /// Feeds one completed `speshka` frame into the entry classifier. First
@@ -817,84 +883,134 @@ impl VideoModeTracker {
         false
     }
 
-    /// Pre-snapshot guard checked before taking the video fast path on an
-    /// active video surface. Returns `false` if the surface has exited video
-    /// mode (e.g., scroll pointer hint arrived, surface shrank, video mode was
-    /// disabled, or sustained link headroom returned).
+    /// Pre-snapshot guard checked before taking the video fast path on a
+    /// surface under `policy`.
+    ///
+    /// Under [`VideoPolicy::AutoHybrid`], returns `false` if the surface is
+    /// inactive or exited video mode (disabled, scroll hint, geometry shrank,
+    /// or sustained link headroom returned). Under [`VideoPolicy::FullAv1`],
+    /// bypasses content/scroll/link gates and checks only full-AV1 geometry
+    /// bounds.
     pub fn should_stay_active_before_snapshot(
         &mut self,
         config: &VideoModeConfig,
+        policy: VideoPolicy,
         display_w: u32,
         display_h: u32,
         has_scroll_hint: bool,
         link: LinkSnapshot,
     ) -> bool {
-        let Some(region) = self.active_region else {
-            return false;
-        };
-        let dst_rect = region.resolve(display_w, display_h);
-        if !config.enabled
-            || has_scroll_hint
-            || !dst_rect.fits_within(display_w, display_h)
-            || !surface_geometry_eligible(config, dst_rect.width, dst_rect.height)
-        {
-            self.exit_to_speshka();
-            return false;
-        }
+        match policy {
+            VideoPolicy::FullAv1 => {
+                if !video_geometry_eligible(config, VideoPolicy::FullAv1, display_w, display_h) {
+                    self.exit_to_speshka();
+                    return false;
+                }
+                true
+            },
+            VideoPolicy::AutoHybrid => {
+                let Some(region) = self.active_region else {
+                    return false;
+                };
+                let dst_rect = region.resolve(display_w, display_h);
+                if !config.enabled
+                    || has_scroll_hint
+                    || !dst_rect.fits_within(display_w, display_h)
+                    || !video_geometry_eligible(
+                        config,
+                        VideoPolicy::AutoHybrid,
+                        dst_rect.width,
+                        dst_rect.height,
+                    )
+                {
+                    self.exit_to_speshka();
+                    return false;
+                }
 
-        if has_link_headroom_for_exit(config, link) {
-            self.headroom_exit_streak = self.headroom_exit_streak.saturating_add(1);
-            if self.headroom_exit_streak >= LINK_HEADROOM_EXIT_FRAMES {
-                self.exit_to_speshka();
-                return false;
-            }
-        } else {
-            self.headroom_exit_streak = 0;
+                if has_link_headroom_for_exit(config, link) {
+                    self.headroom_exit_streak = self.headroom_exit_streak.saturating_add(1);
+                    if self.headroom_exit_streak >= LINK_HEADROOM_EXIT_FRAMES {
+                        self.exit_to_speshka();
+                        return false;
+                    }
+                } else {
+                    self.headroom_exit_streak = 0;
+                }
+                true
+            },
         }
-        true
     }
 
-    /// Evaluates one snapshotted frame on an active video surface, updating
-    /// low-motion exit hysteresis, ABR bitrate smoothing, and keyframe forcing.
+    /// Evaluates one snapshotted frame on an active (or `FullAv1`-eligible)
+    /// video surface, updating low-motion exit hysteresis (in `AutoHybrid`),
+    /// opacity fallback (in `FullAv1`), ABR bitrate smoothing, and keyframe
+    /// forcing.
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluate_active_snapshot(
         &mut self,
         config: &VideoModeConfig,
+        policy: VideoPolicy,
         display_w: u32,
         display_h: u32,
         stats: VideoSnapshotStats,
         link: LinkSnapshot,
         now: Instant,
     ) -> ActiveVideoDecision {
-        let Some(region) = self.active_region else {
-            return ActiveVideoDecision::ExitToSpeshka;
+        self.outside_subrect_streak = 0;
+        let region = match policy {
+            VideoPolicy::FullAv1 => {
+                if stats.has_translucent_alpha {
+                    self.translucent_fallback = true;
+                    self.exit_to_speshka();
+                    return ActiveVideoDecision::ExitToSpeshka;
+                }
+                self.translucent_fallback = false;
+                if !video_geometry_eligible(config, VideoPolicy::FullAv1, display_w, display_h) {
+                    self.exit_to_speshka();
+                    return ActiveVideoDecision::ExitToSpeshka;
+                }
+                if stats.dirty_pixels == 0 {
+                    return ActiveVideoDecision::Unchanged;
+                }
+                if self.active_region != Some(ActiveVideoRegion::FullSurface) {
+                    self.activate(ActiveVideoRegion::FullSurface);
+                }
+                ActiveVideoRegion::FullSurface
+            },
+            VideoPolicy::AutoHybrid => {
+                let Some(region) = self.active_region else {
+                    return ActiveVideoDecision::ExitToSpeshka;
+                };
+                let dst_rect = region.resolve(display_w, display_h);
+                if !config.enabled
+                    || stats.has_translucent_alpha
+                    || !dst_rect.fits_within(display_w, display_h)
+                {
+                    self.exit_to_speshka();
+                    return ActiveVideoDecision::ExitToSpeshka;
+                }
+                if stats.dirty_pixels == 0 {
+                    return ActiveVideoDecision::Unchanged;
+                }
+
+                let total_px = dst_rect.area_px();
+                let dirty_pct = stats.dirty_pixels.saturating_mul(100) / total_px.max(1);
+                let exit_dirty_pct = u64::from((config.min_dirty_pct / 2).max(5));
+                if dirty_pct < exit_dirty_pct {
+                    self.low_motion_streak = self.low_motion_streak.saturating_add(1);
+                    if self.low_motion_streak >= LOW_MOTION_EXIT_FRAMES {
+                        self.exit_to_speshka();
+                        return ActiveVideoDecision::ExitToSpeshka;
+                    }
+                } else {
+                    self.low_motion_streak = 0;
+                }
+                region
+            },
         };
         let dst_rect = region.resolve(display_w, display_h);
-        self.outside_subrect_streak = 0;
-        if !config.enabled
-            || stats.has_translucent_alpha
-            || !dst_rect.fits_within(display_w, display_h)
-        {
-            self.exit_to_speshka();
-            return ActiveVideoDecision::ExitToSpeshka;
-        }
-        if stats.dirty_pixels == 0 {
-            return ActiveVideoDecision::Unchanged;
-        }
 
-        let total_px = dst_rect.area_px();
-        let dirty_pct = stats.dirty_pixels.saturating_mul(100) / total_px.max(1);
-        let exit_dirty_pct = u64::from((config.min_dirty_pct / 2).max(5));
-        if dirty_pct < exit_dirty_pct {
-            self.low_motion_streak = self.low_motion_streak.saturating_add(1);
-            if self.low_motion_streak >= LOW_MOTION_EXIT_FRAMES {
-                self.exit_to_speshka();
-                return ActiveVideoDecision::ExitToSpeshka;
-            }
-        } else {
-            self.low_motion_streak = 0;
-        }
-
-        if !can_downscale_2x(config, dst_rect.width, dst_rect.height) {
+        if !can_downscale_2x(config, policy, dst_rect.width, dst_rect.height) {
             self.downscale_2x = false;
         }
         let (encoded_width, encoded_height) = if self.downscale_2x {
@@ -949,6 +1065,7 @@ impl VideoModeTracker {
     pub fn record_encode_duration(
         &mut self,
         config: &VideoModeConfig,
+        policy: VideoPolicy,
         region_w: u32,
         region_h: u32,
         encode_duration: Duration,
@@ -960,7 +1077,7 @@ impl VideoModeTracker {
             return;
         }
         self.last_video_frame_at = Some(now);
-        if !can_downscale_2x(config, region_w, region_h) {
+        if !can_downscale_2x(config, policy, region_w, region_h) {
             self.over_budget_streak = 0;
             self.under_budget_streak = 0;
             return;

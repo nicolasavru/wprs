@@ -1091,6 +1091,7 @@ impl WprsServerState {
         let (synced_meta, refresh_rects, optimize_coding) = {
             let session = self.session_ref();
             if session.session_locked
+                || session.client_video_only
                 || session.is_surface_paused(surface_id)
                 || session.frame_backpressure.is_deferred(surface_id)
                 || session
@@ -1261,6 +1262,7 @@ impl WprsServerState {
         let (synced_meta, pending_refresh) = {
             let session = self.session_ref();
             if session.session_locked
+                || session.client_video_only
                 || session.is_surface_paused(surface_id)
                 || session.frame_backpressure.is_deferred(surface_id)
                 || session
@@ -1474,10 +1476,14 @@ impl WprsServerState {
                         }
                         let synced = surface_state.synced_buffer.as_ref()?;
                         #[cfg(feature = "av1")]
-                        let video_due = surface_state
-                            .video_tracker
-                            .idle_lossless_refresh_due_at(&self.video_mode)
-                            .map(|due_at| (due_at, IdleRefreshKind::VideoLossless, id));
+                        let video_due = (!session.client_video_only)
+                            .then(|| {
+                                surface_state
+                                    .video_tracker
+                                    .idle_lossless_refresh_due_at(&self.video_mode)
+                                    .map(|due_at| (due_at, IdleRefreshKind::VideoLossless, id))
+                            })
+                            .flatten();
                         #[cfg(not(feature = "av1"))]
                         let video_due: Option<(
                             Instant,
@@ -1952,6 +1958,15 @@ impl WprsServerState {
         if had_local_dmabuf {
             let _ = self.dh.flush_clients();
         }
+        #[cfg(feature = "av1")]
+        {
+            let dropped_encoders = session.video_encoder_pool.clear();
+            let had_encoders = !dropped_encoders.is_empty();
+            drop(dropped_encoders);
+            if had_encoders {
+                crate::server::release_freed_heap_memory();
+            }
+        }
         self.pipe_pump.cancel_all(false);
         self.outbound_file_drops.cancel_all();
         self.file_drop_store.clear_all();
@@ -1967,6 +1982,7 @@ impl WprsServerState {
         let mut discarded_presentation = false;
         if let Some(in_flight) = &mut self.encode_in_flight {
             in_flight.discard_shadow = true;
+            in_flight.mark_discard_video_encoder();
             if in_flight.presentation_feedback.take().is_some() {
                 discarded_presentation = true;
             }
@@ -3083,6 +3099,9 @@ impl WprsServerState {
             self.resolve_base_framerate_hz(),
             attach_info.local_fd_channel,
             peer_supports_av1,
+            attach_info.video_only,
+            #[cfg(feature = "av1")]
+            &self.video_mode,
         ));
         self.notify_systemd_status(systemd::STATUS_ATTACHED);
         if let Some(in_flight) = &mut self.encode_in_flight {

@@ -106,6 +106,7 @@ impl WprscConfig {
                 quality: self.jpeg_quality,
                 subsamp: self.jpeg_subsamp,
             },
+            CompressionKind::Video => CompressionMode::Video,
         }
     }
 

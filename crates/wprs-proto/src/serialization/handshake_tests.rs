@@ -541,9 +541,66 @@ fn test_disconnect_reason_should_reconnect_and_display() {
     assert_eq!(default_client.cache_resume, TileCacheResumeToken::NONE);
     assert_eq!(default_client.allow_local_shm, cfg!(target_os = "linux"));
     assert!(default_client.supported_video_codecs.is_empty());
+    assert!(!default_client.video_only);
     let default_attach = ClientAttachInfo::default();
     assert_eq!(default_attach.cache_resume, TileCacheResumeToken::NONE);
     assert_eq!(default_attach.tile_cache_l2, TileCacheConfig::DISABLED);
     assert!(default_attach.local_fd_channel.is_none());
     assert!(default_attach.supported_video_codecs.is_empty());
+    assert!(!default_attach.video_only);
+}
+
+#[test]
+fn test_client_handshake_video_only_flag_roundtrip_and_validation() {
+    let base = ClientHandshake::new(
+        true,
+        false,
+        "v-video-only",
+        TileCacheResumeToken::NONE,
+        TileCacheConfig::DEFAULT,
+        vec![VideoCodec::Av1],
+    );
+    let video_only = base.clone().with_video_only(true);
+    assert!(!base.video_only);
+    assert!(video_only.video_only);
+
+    let mut base_wire = Vec::new();
+    base.write_to(&mut base_wire).unwrap();
+    let mut vo_wire = Vec::new();
+    video_only.write_to(&mut vo_wire).unwrap();
+
+    // Flag bit in byte 5 adds zero extra wire bytes.
+    assert_eq!(vo_wire.len(), base_wire.len());
+    assert_eq!(base_wire[5] & HANDSHAKE_FLAG_VIDEO_ONLY, 0);
+    assert_ne!(vo_wire[5] & HANDSHAKE_FLAG_VIDEO_ONLY, 0);
+
+    let decoded = ClientHandshake::read_from(&mut vo_wire.as_slice()).unwrap();
+    assert_eq!(decoded, video_only);
+
+    // Reject `video_only: true` without any supported video codec on both write
+    // and raw wire read.
+    let invalid = ClientHandshake::new(
+        true,
+        false,
+        "v-video-only",
+        TileCacheResumeToken::NONE,
+        TileCacheConfig::DISABLED,
+        Vec::new(),
+    )
+    .with_video_only(true);
+    assert!(invalid.write_to(&mut Vec::new()).is_err());
+
+    let mut raw_no_codec = Vec::new();
+    ClientHandshake::new(
+        true,
+        false,
+        "v-video-only",
+        TileCacheResumeToken::NONE,
+        TileCacheConfig::DISABLED,
+        Vec::new(),
+    )
+    .write_to(&mut raw_no_codec)
+    .unwrap();
+    raw_no_codec[5] |= HANDSHAKE_FLAG_VIDEO_ONLY;
+    assert!(ClientHandshake::read_from(&mut raw_no_codec.as_slice()).is_err());
 }

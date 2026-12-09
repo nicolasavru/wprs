@@ -16,6 +16,7 @@
 //! conversion (`yuv`), 2x box downscaling, and subsurface-scoped video-mode
 //! classification / ABR control.
 
+pub mod pool;
 #[cfg(feature = "av1")]
 pub mod svt_av1;
 pub mod tracker;

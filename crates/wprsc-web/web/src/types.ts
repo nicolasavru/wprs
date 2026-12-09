@@ -59,6 +59,7 @@ export interface LaunchResponse {
 export interface WebClientConfig {
   force?: boolean;
   av1_supported: boolean;
+  video_only?: boolean;
   tile_cache_l2_mib?: number;
   tile_cache_l1_mib?: number;
   parallel_workers: boolean;

@@ -682,17 +682,21 @@ fn test_pure_rust_object_zstd_roundtrip_and_bomb_rejection() {
     }
 
     // Round-trip a real `rkyv` Event through `serialize_object_into` + `deserialize_object`.
-    let ev = Event::SetCompressionMode(CompressionMode::Hybrid {
-        quality: JpegQuality::new(82).unwrap(),
-        subsamp: JpegSubsamp::Sub422,
-    });
-    let encoded = serialize_object_into(&ev, AlignedVec::new()).unwrap();
-    let mut wire = Vec::new();
-    comp.write_framed(&encoded, &mut wire).unwrap();
-    let decoded_ev: Event = decomp
-        .read_framed_with(&mut wire.as_slice(), deserialize_object)
-        .unwrap();
-    assert_eq!(decoded_ev, ev);
+    for ev in [
+        Event::SetCompressionMode(CompressionMode::Hybrid {
+            quality: JpegQuality::new(82).unwrap(),
+            subsamp: JpegSubsamp::Sub422,
+        }),
+        Event::SetCompressionMode(CompressionMode::Video),
+    ] {
+        let encoded = serialize_object_into(&ev, AlignedVec::new()).unwrap();
+        let mut wire = Vec::new();
+        comp.write_framed(&encoded, &mut wire).unwrap();
+        let decoded_ev: Event = decomp
+            .read_framed_with(&mut wire.as_slice(), deserialize_object)
+            .unwrap();
+        assert_eq!(decoded_ev, ev);
+    }
 
     // Reject Zstd frame with omitted Frame_Content_Size (Single_Segment = 0, FCS_Flag = 0).
     let no_fcs_zstd = [

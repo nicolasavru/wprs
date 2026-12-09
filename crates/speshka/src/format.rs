@@ -400,7 +400,9 @@ impl FromStr for JpegSubsamp {
     }
 }
 
-/// Frame compression mode: lossless or opt-in hybrid `TextSafe` TurboJPEG.
+/// Frame compression mode: lossless, opt-in hybrid `TextSafe` TurboJPEG, or
+/// opt-in full-video mode (with lossless `speshka` fallback for non-video
+/// surfaces).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub enum CompressionMode {
     #[default]
@@ -409,6 +411,7 @@ pub enum CompressionMode {
         quality: JpegQuality,
         subsamp: JpegSubsamp,
     },
+    Video,
 }
 
 impl CompressionMode {

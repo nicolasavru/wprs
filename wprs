@@ -4152,6 +4152,8 @@ def _format_bytes(num_bytes: int) -> str:
 def _format_compression_mode(mode: Any) -> str:
   if mode == 'Lossless':
     return 'lossless'
+  if mode == 'Video':
+    return 'av1'
 
   if isinstance(mode, Mapping):
     hybrid = mode.get('Hybrid')
@@ -4532,9 +4534,24 @@ def format_info_human(snapshot: Mapping[str, Any]) -> str:
         f'{_format_compression_mode(server_info.get("effective_compression_mode"))}'
         f'  adaptive={server_info.get("adaptive_hybrid_enabled")} ({tier_str})'
     )
+    av1_enc_active = server_info.get('av1_encoders_active')
+    av1_enc_max = server_info.get('av1_encoders_max')
+    av1_enc_str = (
+        f'  av1_encoders={av1_enc_active}/{av1_enc_max}'
+        if isinstance(av1_enc_active, int)
+        and not isinstance(av1_enc_active, bool)
+        and isinstance(av1_enc_max, int)
+        and not isinstance(av1_enc_max, bool)
+        else ''
+    )
+    video_only_str = (
+        '  video_only=True' if server_info.get('client_video_only') else ''
+    )
     lines.append(
         f'  video={server_info.get("video_mode_enabled")}'
         f'  peer_av1={server_info.get("peer_supports_av1")}'
+        f'{av1_enc_str}'
+        f'{video_only_str}'
         f'  locked={server_info.get("session_locked")}'
         f'  file_dnd={server_info.get("file_dnd_enabled")}'
     )
@@ -4724,6 +4741,8 @@ def show_info(args: argparse.Namespace) -> int:
 def _build_compression_mode_payload(args: argparse.Namespace) -> Any:
   if args.compression_mode == 'lossless':
     return 'Lossless'
+  if args.compression_mode == 'av1':
+    return 'Video'
   else:
     quality = (
         args.quality if args.quality is not None else _DEFAULT_HYBRID_QUALITY
@@ -8177,7 +8196,7 @@ class _WprsArgumentParser(argparse.ArgumentParser):
 
       if (
           ctl_action == 'mode'
-          and getattr(parsed, 'compression_mode', None) == 'lossless'
+          and getattr(parsed, 'compression_mode', None) in ('lossless', 'av1')
           and (
               getattr(parsed, 'quality', None) is not None
               or getattr(parsed, 'subsamp', None) is not None
@@ -8304,7 +8323,7 @@ def build_parser() -> argparse.ArgumentParser:
           '       %(prog)s [options] info [destination] [--json]'
           ' [--watch [SECONDS]]\n'
           '       %(prog)s [options] ctl <destination> mode'
-          ' {lossless,hybrid} [--quality 1..100] [--subsamp {444,422,420}]'
+          ' {lossless,hybrid,av1} [--quality 1..100] [--subsamp {444,422,420}]'
           ' [--adaptive | --no-adaptive]\n'
           '       %(prog)s [options] ctl <destination> log-level <FILTER>'
           ' [--target {all,stderr,file}] [--daemon {both,client,server}]\n'
@@ -8726,11 +8745,11 @@ def build_parser() -> argparse.ArgumentParser:
   )
   parser_ctl_mode = ctl_subparsers.add_parser(
       'mode',
-      help='Switch live compression mode (lossless or hybrid).',
+      help='Switch live compression mode (lossless, hybrid, or av1).',
   )
   parser_ctl_mode.add_argument(
       'compression_mode',
-      choices=('lossless', 'hybrid'),
+      choices=('lossless', 'hybrid', 'av1'),
       help='Target compression mode.',
   )
   parser_ctl_mode.add_argument(

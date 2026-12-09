@@ -109,6 +109,7 @@ impl InspectArgs {
                 quality: self.quality,
                 subsamp: self.subsamp,
             },
+            CompressionKind::Video => CompressionMode::Video,
         }
     }
 }
@@ -2250,6 +2251,7 @@ fn format_mode(mode: CompressionMode) -> String {
         CompressionMode::Hybrid { quality, subsamp } => {
             format!("hybrid(q={quality}, {subsamp})")
         },
+        CompressionMode::Video => "av1".to_string(),
     }
 }
 

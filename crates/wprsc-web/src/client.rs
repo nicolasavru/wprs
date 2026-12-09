@@ -119,6 +119,8 @@ pub struct WebClientConfig {
     pub force: bool,
     #[serde(default)]
     pub av1_supported: bool,
+    #[serde(default)]
+    pub video_only: bool,
     #[serde(default = "default_tile_cache_l2_mib")]
     pub tile_cache_l2_mib: u32,
     #[serde(default = "default_tile_cache_l1_mib")]
@@ -162,6 +164,7 @@ impl Default for WebClientConfig {
         Self {
             force: true,
             av1_supported: false,
+            video_only: false,
             tile_cache_l2_mib: default_tile_cache_l2_mib(),
             tile_cache_l1_mib: default_tile_cache_l1_mib(),
             parallel_workers: false,
@@ -546,6 +549,9 @@ pub struct WebClient {
 impl WebClient {
     /// Creates a new [`WebClient`] configured by `config`.
     pub fn new(config: WebClientConfig) -> Result<Self> {
+        if config.video_only && !config.av1_supported {
+            bail!("Invalid WebClientConfig: video_only requires av1_supported to be true.");
+        }
         let l2_bytes = (config.tile_cache_l2_mib as usize).saturating_mul(1024 * 1024);
         let l1_bytes = (config.tile_cache_l1_mib as usize).saturating_mul(1024 * 1024);
         let tile_cache_config = TileCacheConfig::from_l2_bytes(l2_bytes);
@@ -603,7 +609,8 @@ impl WebClient {
             TileCacheResumeToken::NONE,
             self.tile_cache_config,
             supported_video_codecs,
-        );
+        )
+        .with_video_only(self.config.video_only);
         self.writer.write_client_handshake(&handshake)
     }
 

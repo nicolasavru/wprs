@@ -496,6 +496,7 @@ fn run_reencode(args: &ReencodeArgs) -> Result<ReencodeReport> {
             quality: args.quality,
             subsamp: args.subsamp,
         },
+        CompressionKind::Video => CompressionMode::Video,
     };
     let tile_cache_l2_config = match args.tile_cache_l2_mib {
         Some(mib) => TileCacheConfig::from_l2_bytes(mib.bytes()),

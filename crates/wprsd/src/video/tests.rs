@@ -44,6 +44,7 @@ use crate::video::tracker::PendingVideoRefresh;
 use crate::video::tracker::SpeshkaFrameObservation;
 use crate::video::tracker::SubrectMotionTracker;
 use crate::video::tracker::VideoModeTracker;
+use crate::video::tracker::VideoPolicy;
 use crate::video::tracker::VideoRect;
 use crate::video::tracker::compute_target_bitrate_kbps;
 use crate::video::tracker::has_link_pressure;
@@ -344,7 +345,14 @@ fn test_video_tracker_entry_hysteresis_and_guards() {
     assert!(tracker.is_active());
 
     // 6. Scroll hint while active exits immediately so CopyRect takes over.
-    assert!(!tracker.should_stay_active_before_snapshot(&cfg, 640, 360, true, wan_link));
+    assert!(!tracker.should_stay_active_before_snapshot(
+        &cfg,
+        VideoPolicy::AutoHybrid,
+        640,
+        360,
+        true,
+        wan_link,
+    ));
     assert!(!tracker.is_active());
 }
 
@@ -404,6 +412,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
     // First active frame forces keyframe at native 4K.
     let d0 = tracker.evaluate_active_snapshot(
         &cfg,
+        VideoPolicy::AutoHybrid,
         3840,
         2160,
         VideoSnapshotStats {
@@ -428,6 +437,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
     for i in 0..3 {
         tracker.record_encode_duration(
             &cfg,
+            VideoPolicy::AutoHybrid,
             3840,
             2160,
             Duration::from_millis(25),
@@ -438,6 +448,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
 
     let d1 = tracker.evaluate_active_snapshot(
         &cfg,
+        VideoPolicy::AutoHybrid,
         3840,
         2160,
         VideoSnapshotStats {
@@ -461,6 +472,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
     for i in 0..20 {
         tracker.record_encode_duration(
             &cfg,
+            VideoPolicy::AutoHybrid,
             3840,
             2160,
             Duration::from_millis(3),
@@ -473,6 +485,7 @@ fn test_video_tracker_abr_and_downscale_hysteresis() {
     for i in 0..16 {
         tracker.record_encode_duration(
             &cfg,
+            VideoPolicy::AutoHybrid,
             3840,
             2160,
             Duration::from_millis(3),
@@ -524,6 +537,7 @@ fn test_video_tracker_record_encode_duration_refreshes_idle_anchor_without_downs
     let t_dispatch = t0 + Duration::from_millis(66);
     let decision = tracker.evaluate_active_snapshot(
         &cfg,
+        VideoPolicy::AutoHybrid,
         384,
         256,
         VideoSnapshotStats {
@@ -549,7 +563,7 @@ fn test_video_tracker_record_encode_duration_refreshes_idle_anchor_without_downs
     // `can_downscale_2x` is false, so idle refresh is not immediately due.
     let encode_dur = Duration::from_millis(750);
     let t_done = t_dispatch + encode_dur;
-    tracker.record_encode_duration(&cfg, 384, 256, encode_dur, t_done);
+    tracker.record_encode_duration(&cfg, VideoPolicy::AutoHybrid, 384, 256, encode_dur, t_done);
     assert!(!tracker.is_downscaled());
     assert_eq!(tracker.last_video_frame_at(), Some(t_done));
     assert_eq!(
@@ -559,7 +573,14 @@ fn test_video_tracker_record_encode_duration_refreshes_idle_anchor_without_downs
 
     // Once inactive, `record_encode_duration` must not touch `last_video_frame_at`.
     tracker.exit_to_speshka();
-    tracker.record_encode_duration(&cfg, 384, 256, encode_dur, t_done + Duration::from_secs(2));
+    tracker.record_encode_duration(
+        &cfg,
+        VideoPolicy::AutoHybrid,
+        384,
+        256,
+        encode_dur,
+        t_done + Duration::from_secs(2),
+    );
     assert_eq!(tracker.last_video_frame_at(), Some(t_done));
 }
 
@@ -601,6 +622,7 @@ fn test_video_tracker_note_frame_acked_advances_idle_deadline() {
     assert!(matches!(
         tracker.evaluate_active_snapshot(
             &cfg,
+            VideoPolicy::AutoHybrid,
             384,
             256,
             VideoSnapshotStats {
@@ -704,6 +726,7 @@ fn test_subrect_motion_tracker_clustering_bounds_and_resets() {
     // First active sub-rect snapshot forces keyframe and marks only `SubRect` dirty.
     let d0 = tracker.evaluate_active_snapshot(
         &cfg,
+        VideoPolicy::AutoHybrid,
         3840,
         2160,
         VideoSnapshotStats {
@@ -1045,4 +1068,381 @@ fn test_prepare_shadow_region_frame_scopes_idle_lossless_refresh_to_subrect() {
         assert!(rect.x >= 256 && rect.x + rect.w <= 640);
         assert!(rect.y >= 256 && rect.y + rect.h <= 512);
     }
+}
+
+#[test]
+fn test_video_tracker_full_av1_bypasses_content_and_link_gates() {
+    use wprs_proto::args::MIN_FULL_AV1_DIM;
+    use wprs_proto::serialization::framing::MAX_VIDEO_ENCODED_HEIGHT;
+    use wprs_proto::serialization::framing::MAX_VIDEO_ENCODED_WIDTH;
+
+    use crate::video::tracker::video_geometry_eligible;
+
+    // Even with automatic hybrid video_mode disabled, strict bandwidth cap, and
+    // high enter_frames, FullAv1 bypasses content/warmup/link/scroll gates for
+    // opaque surfaces >= 64x64.
+    let cfg = VideoModeConfig {
+        enabled: false,
+        enter_frames: 20,
+        min_dirty_pct: 90,
+        min_photo_pct: 90,
+        max_bandwidth_bps: 1_000_000,
+        exit_idle_ms: 250,
+        ..VideoModeConfig::default()
+    };
+    let fast_localhost = LinkSnapshot {
+        estimated_bps: Some(10_000_000_000),
+        queue_delay: Duration::ZERO,
+        in_flight_frames: 0,
+        tier_idx: 0,
+        target_framerate_hz: 60,
+    };
+
+    // Geometry bounds: >= 64x64 and within codec maximums.
+    assert!(!video_geometry_eligible(
+        &cfg,
+        VideoPolicy::FullAv1,
+        MIN_FULL_AV1_DIM - 1,
+        64,
+    ));
+    assert!(!video_geometry_eligible(
+        &cfg,
+        VideoPolicy::FullAv1,
+        64,
+        MIN_FULL_AV1_DIM - 1,
+    ));
+    assert!(video_geometry_eligible(
+        &cfg,
+        VideoPolicy::FullAv1,
+        MIN_FULL_AV1_DIM,
+        MIN_FULL_AV1_DIM,
+    ));
+    assert!(!video_geometry_eligible(
+        &cfg,
+        VideoPolicy::FullAv1,
+        MAX_VIDEO_ENCODED_WIDTH + 1,
+        64,
+    ));
+    assert!(!video_geometry_eligible(
+        &cfg,
+        VideoPolicy::FullAv1,
+        64,
+        MAX_VIDEO_ENCODED_HEIGHT + 1,
+    ));
+
+    let t0 = Instant::now();
+    let mut tracker = VideoModeTracker::default();
+
+    // Scroll hint and fast localhost link do NOT block FullAv1.
+    assert!(tracker.should_stay_active_before_snapshot(
+        &cfg,
+        VideoPolicy::FullAv1,
+        64,
+        64,
+        true,
+        fast_localhost,
+    ));
+
+    // Unchanged commit before activation stays inactive and returns Unchanged.
+    assert_eq!(
+        tracker.evaluate_active_snapshot(
+            &cfg,
+            VideoPolicy::FullAv1,
+            64,
+            64,
+            VideoSnapshotStats {
+                dirty_pixels: 0,
+                has_translucent_alpha: false,
+            },
+            fast_localhost,
+            t0,
+        ),
+        ActiveVideoDecision::Unchanged
+    );
+    assert!(!tracker.is_active());
+
+    // First dirty opaque frame (even 1 changed pixel) immediately encodes an AV1 keyframe.
+    let d1 = tracker.evaluate_active_snapshot(
+        &cfg,
+        VideoPolicy::FullAv1,
+        800,
+        600,
+        VideoSnapshotStats {
+            dirty_pixels: 1,
+            has_translucent_alpha: false,
+        },
+        fast_localhost,
+        t0 + Duration::from_millis(16),
+    );
+    assert!(matches!(
+        d1,
+        ActiveVideoDecision::Encode {
+            dst_rect: VideoRect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            encoded_width: 800,
+            encoded_height: 600,
+            force_keyframe: true,
+            ..
+        }
+    ));
+    assert!(tracker.is_active());
+    assert!(!tracker.is_translucent_fallback());
+    assert!(tracker.needs_full_speshka_refresh());
+
+    // Low-motion 1-pixel updates and sustained fast link NEVER exit FullAv1.
+    for i in 1..=30u32 {
+        assert!(tracker.should_stay_active_before_snapshot(
+            &cfg,
+            VideoPolicy::FullAv1,
+            800,
+            600,
+            true,
+            fast_localhost,
+        ));
+        let d = tracker.evaluate_active_snapshot(
+            &cfg,
+            VideoPolicy::FullAv1,
+            800,
+            600,
+            VideoSnapshotStats {
+                dirty_pixels: 1,
+                has_translucent_alpha: false,
+            },
+            fast_localhost,
+            t0 + Duration::from_millis(16 * u64::from(i + 1)),
+        );
+        assert!(matches!(
+            d,
+            ActiveVideoDecision::Encode {
+                force_keyframe: false,
+                ..
+            }
+        ));
+    }
+
+    // Translucent alpha exits immediately to speshka and latches `translucent_fallback`.
+    assert_eq!(
+        tracker.evaluate_active_snapshot(
+            &cfg,
+            VideoPolicy::FullAv1,
+            800,
+            600,
+            VideoSnapshotStats {
+                dirty_pixels: 800 * 600,
+                has_translucent_alpha: true,
+            },
+            fast_localhost,
+            t0 + Duration::from_secs(1),
+        ),
+        ActiveVideoDecision::ExitToSpeshka
+    );
+    assert!(!tracker.is_active());
+    assert!(tracker.is_translucent_fallback());
+    assert!(!tracker.is_empty());
+
+    // An opaque commit (e.g., after format switch or resize) clears `translucent_fallback`
+    // and re-activates with a forced keyframe.
+    let d_back = tracker.evaluate_active_snapshot(
+        &cfg,
+        VideoPolicy::FullAv1,
+        800,
+        600,
+        VideoSnapshotStats {
+            dirty_pixels: 100,
+            has_translucent_alpha: false,
+        },
+        fast_localhost,
+        t0 + Duration::from_secs(2),
+    );
+    assert!(matches!(
+        d_back,
+        ActiveVideoDecision::Encode {
+            force_keyframe: true,
+            ..
+        }
+    ));
+    assert!(!tracker.is_translucent_fallback());
+
+    // Shrinking below 64x64 exits cleanly to speshka.
+    assert!(!tracker.should_stay_active_before_snapshot(
+        &cfg,
+        VideoPolicy::FullAv1,
+        48,
+        48,
+        false,
+        fast_localhost,
+    ));
+    assert!(!tracker.is_active());
+
+    tracker.reset_all();
+    assert!(tracker.is_empty());
+}
+
+#[test]
+fn test_av1_encoder_pool_caps_eviction_hysteresis_and_memory_budget() {
+    use wprs_proto::serialization::wayland::WlSurfaceId;
+
+    use crate::video::pool::AcquireOutcome;
+    use crate::video::pool::Av1EncoderPool;
+    use crate::video::pool::Av1PoolLimits;
+    use crate::video::pool::estimated_encoder_rss_bytes;
+
+    let t0 = Instant::now();
+    let s1 = WlSurfaceId(1);
+    let s2 = WlSurfaceId(2);
+    let s3 = WlSurfaceId(3);
+    let s4 = WlSurfaceId(4);
+
+    // 1. Instance cap (`max_encoders = 2`) with 500ms cooldown hysteresis.
+    let mut pool: Av1EncoderPool<u32> = Av1EncoderPool::new(Av1PoolLimits {
+        max_encoders: 2,
+        max_memory_bytes: 256 * 1024 * 1024,
+        eviction_cooldown: Duration::from_millis(500),
+    });
+
+    // Admit s1 and s2 and complete their dispatches.
+    match pool.acquire_for_dispatch(s1, 640, 480, t0) {
+        AcquireOutcome::Acquired { encoder, evicted } => {
+            assert_eq!(encoder, None);
+            assert!(evicted.is_empty());
+        },
+        AcquireOutcome::FallbackToSpeshka => panic!("s1 must be admitted"),
+    }
+    assert_eq!(pool.active_count(), 1);
+    assert_eq!(
+        pool.complete_dispatch(s1, Some(101), t0 + Duration::from_millis(10), true),
+        None
+    );
+
+    match pool.acquire_for_dispatch(s2, 640, 480, t0 + Duration::from_millis(20)) {
+        AcquireOutcome::Acquired { encoder, evicted } => {
+            assert_eq!(encoder, None);
+            assert!(evicted.is_empty());
+        },
+        AcquireOutcome::FallbackToSpeshka => panic!("s2 must be admitted"),
+    }
+    assert_eq!(
+        pool.complete_dispatch(s2, Some(202), t0 + Duration::from_millis(30), true),
+        None
+    );
+    assert_eq!(pool.active_count(), 2);
+
+    // Within cooldown (< 500ms), s3 must fall back to speshka without evicting s1/s2.
+    let t_hot = t0 + Duration::from_millis(200);
+    assert!(!pool.can_admit(s3, Some(estimated_encoder_rss_bytes(640, 480)), t_hot));
+    assert!(matches!(
+        pool.acquire_for_dispatch(s3, 640, 480, t_hot),
+        AcquireOutcome::FallbackToSpeshka
+    ));
+    assert_eq!(pool.active_count(), 2);
+    assert!(pool.contains(s1) && pool.contains(s2));
+
+    // Refresh s2 so s1 becomes the sole LRU idle slot past cooldown.
+    match pool.acquire_for_dispatch(s2, 640, 480, t0 + Duration::from_millis(400)) {
+        AcquireOutcome::Acquired { encoder, evicted } => {
+            assert_eq!(encoder, Some(202));
+            assert!(evicted.is_empty());
+        },
+        AcquireOutcome::FallbackToSpeshka => panic!("s2 reuse must succeed"),
+    }
+    assert_eq!(
+        pool.complete_dispatch(s2, Some(202), t0 + Duration::from_millis(410), true),
+        None
+    );
+
+    // At t0 + 600ms, s1 has been idle 590ms >= 500ms while s2 was active 190ms ago:
+    // admitting s3 atomically evicts s1 and returns s1's encoder handle for drop.
+    let t_evict = t0 + Duration::from_millis(600);
+    assert!(pool.can_admit(s3, Some(estimated_encoder_rss_bytes(640, 480)), t_evict));
+    match pool.acquire_for_dispatch(s3, 640, 480, t_evict) {
+        AcquireOutcome::Acquired { encoder, evicted } => {
+            assert_eq!(encoder, None);
+            assert_eq!(evicted, vec![(s1, Some(101))]);
+        },
+        AcquireOutcome::FallbackToSpeshka => panic!("s3 must evict idle s1"),
+    }
+    assert_eq!(pool.active_count(), 2);
+    assert!(!pool.contains(s1) && pool.contains(s2) && pool.contains(s3));
+
+    // In-flight s3 must NOT be evicted even far past cooldown!
+    let t_far = t0 + Duration::from_secs(10);
+    match pool.acquire_for_dispatch(s4, 640, 480, t_far) {
+        AcquireOutcome::Acquired { encoder, evicted } => {
+            assert_eq!(encoder, None);
+            // Only non-in-flight s2 may be evicted; in-flight s3 stays protected.
+            assert_eq!(evicted, vec![(s2, Some(202))]);
+        },
+        AcquireOutcome::FallbackToSpeshka => panic!("s4 must evict idle s2"),
+    }
+    assert!(pool.contains(s3) && pool.contains(s4));
+
+    // Releasing s3 while in-flight drops its slot immediately; later complete_dispatch
+    // returns the orphaned encoder for immediate drop.
+    assert_eq!(pool.release(s3), None);
+    assert!(!pool.contains(s3));
+    assert_eq!(
+        pool.complete_dispatch(s3, Some(303), t_far + Duration::from_millis(10), true),
+        Some(303)
+    );
+    assert_eq!(
+        pool.complete_dispatch(s4, Some(404), t_far + Duration::from_millis(10), false),
+        Some(404)
+    );
+    assert!(pool.is_empty());
+    assert_eq!(pool.estimated_memory_bytes(), 0);
+
+    // 2. Memory budget enforcement (`256 MiB` default):
+    //    4x1080p fits (`~174 MiB <= 256 MiB`), whereas 2x4K (`~277 MiB > 256 MiB`)
+    //    must reject the second 4K surface without evicting an active 4K slot.
+    let mut mem_pool: Av1EncoderPool<u32> = Av1EncoderPool::new(Av1PoolLimits::default());
+    for (idx, sid) in [s1, s2, s3, s4].into_iter().enumerate() {
+        let now = t0 + Duration::from_millis(idx as u64 * 10);
+        assert!(matches!(
+            mem_pool.acquire_for_dispatch(sid, 1920, 1080, now),
+            AcquireOutcome::Acquired { .. }
+        ));
+        assert_eq!(
+            mem_pool.complete_dispatch(sid, Some(idx as u32), now, true),
+            None
+        );
+    }
+    assert_eq!(mem_pool.active_count(), 4);
+    assert!(mem_pool.estimated_memory_bytes() <= mem_pool.max_memory_bytes());
+
+    // Lowering limits via `reconfigure` immediately evicts oldest non-in-flight slots.
+    let reconf_evicted = mem_pool.reconfigure(Av1PoolLimits {
+        max_encoders: 2,
+        max_memory_bytes: 256 * 1024 * 1024,
+        eviction_cooldown: Duration::from_millis(500),
+    });
+    assert_eq!(reconf_evicted, vec![(s1, Some(0)), (s2, Some(1))]);
+    assert_eq!(mem_pool.active_count(), 2);
+
+    // Clear and test 4K + 4K exceeding 256 MiB memory budget.
+    assert_eq!(mem_pool.clear().len(), 2);
+    assert_eq!(mem_pool.estimated_memory_bytes(), 0);
+    assert!(matches!(
+        mem_pool.acquire_for_dispatch(s1, 3840, 2160, t0),
+        AcquireOutcome::Acquired { .. }
+    ));
+    assert_eq!(mem_pool.complete_dispatch(s1, Some(11), t0, true), None);
+    // Second active 4K within cooldown exceeds 256 MiB -> FallbackToSpeshka, s1 untouched.
+    assert!(matches!(
+        mem_pool.acquire_for_dispatch(s2, 3840, 2160, t0 + Duration::from_millis(100)),
+        AcquireOutcome::FallbackToSpeshka
+    ));
+    assert_eq!(mem_pool.active_count(), 1);
+    assert!(mem_pool.contains(s1));
+
+    // Oversized single surface exceeding the entire budget evicts NOTHING (atomic).
+    assert!(matches!(
+        mem_pool.acquire_for_dispatch(s2, 7680, 4320, t0 + Duration::from_secs(5)),
+        AcquireOutcome::FallbackToSpeshka
+    ));
+    assert_eq!(mem_pool.active_count(), 1);
+    assert!(mem_pool.contains(s1));
 }

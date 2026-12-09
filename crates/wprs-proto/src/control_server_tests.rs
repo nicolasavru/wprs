@@ -161,6 +161,10 @@ fn wprsc_and_wprsd_control_request_json_roundtrip() {
             mode: hybrid,
             adaptive_hybrid: Some(true),
         },
+        WprscControlRequest::SetCompressionMode {
+            mode: CompressionMode::Video,
+            adaptive_hybrid: None,
+        },
     ] {
         let encoded = serde_json::to_string(&req).unwrap();
         let decoded: WprscControlRequest = serde_json::from_str(&encoded).unwrap();
@@ -179,12 +183,22 @@ fn wprsc_and_wprsd_control_request_json_roundtrip() {
         }
     );
     assert_eq!(
+        serde_json::from_str::<WprscControlRequest>(
+            r#"{"cmd":"set_compression_mode","mode":"Video"}"#,
+        )
+        .unwrap(),
+        WprscControlRequest::SetCompressionMode {
+            mode: CompressionMode::Video,
+            adaptive_hybrid: None,
+        }
+    );
+    assert_eq!(
         serde_json::from_str::<WprsdControlRequest>(
-            r#"{"cmd":"set_compression_mode","mode":"Lossless"}"#,
+            r#"{"cmd":"set_compression_mode","mode":"Video"}"#,
         )
         .unwrap(),
         WprsdControlRequest::SetCompressionMode {
-            mode: CompressionMode::Lossless,
+            mode: CompressionMode::Video,
             adaptive_hybrid: None,
         }
     );
@@ -219,6 +233,10 @@ fn wprsc_and_wprsd_control_request_json_roundtrip() {
         WprsdControlRequest::SetCompressionMode {
             mode: hybrid,
             adaptive_hybrid: Some(true),
+        },
+        WprsdControlRequest::SetCompressionMode {
+            mode: CompressionMode::Video,
+            adaptive_hybrid: None,
         },
         WprsdControlRequest::SetLogLevel {
             filter: "info,wprs::server=debug".to_string(),

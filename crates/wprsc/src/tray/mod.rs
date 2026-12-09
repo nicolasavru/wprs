@@ -140,6 +140,7 @@ pub enum ActiveMode {
     Lossless,
     HybridFixed,
     Adaptive,
+    Video,
 }
 
 /// Point-in-time probed state of a single recorded `wprsc` session.
@@ -209,7 +210,7 @@ pub fn toplevel_window_count(info: &WprscInfo) -> usize {
 }
 
 /// Resolves which compression mode radio option (`Lossless`, `Hybrid (fixed)`,
-/// or `Adaptive`) is active for `info`.
+/// `Adaptive`, or `AV1`) is active for `info`.
 pub fn active_mode_for_info(info: &WprscInfo) -> ActiveMode {
     match info.compression_mode {
         CompressionMode::Lossless => ActiveMode::Lossless,
@@ -226,6 +227,7 @@ pub fn active_mode_for_info(info: &WprscInfo) -> ActiveMode {
                 ActiveMode::HybridFixed
             }
         },
+        CompressionMode::Video => ActiveMode::Video,
     }
 }
 
@@ -284,14 +286,16 @@ pub fn format_compression_mode(mode: CompressionMode) -> String {
         CompressionMode::Hybrid { quality, subsamp } => {
             format!("Hybrid Q{} {}", quality.get(), format_subsamp(subsamp))
         },
+        CompressionMode::Video => "AV1".to_string(),
     }
 }
 
 /// Formats the active codec mode and adaptive tier for a session (for example
-/// `"Lossless"`, `"Hybrid Q90 4:4:4"`, or `"Adaptive T0 Q90 4:4:4"`).
+/// `"Lossless"`, `"Hybrid Q90 4:4:4"`, `"Adaptive T0 Q90 4:4:4"`, or `"AV1"`).
 pub fn format_session_mode_summary(info: &WprscInfo) -> String {
     match active_mode_for_info(info) {
         ActiveMode::Lossless => "Lossless".to_string(),
+        ActiveMode::Video => "AV1".to_string(),
         ActiveMode::HybridFixed => {
             let mode = info
                 .server_info
@@ -314,6 +318,7 @@ pub fn format_session_mode_summary(info: &WprscInfo) -> String {
                 .and_then(|server| server.adaptive_tier);
             match effective {
                 CompressionMode::Lossless => "Lossless".to_string(),
+                CompressionMode::Video => "AV1".to_string(),
                 CompressionMode::Hybrid { quality, subsamp } => match tier {
                     Some(tier_idx) => format!(
                         "Adaptive T{tier_idx} Q{} {}",
